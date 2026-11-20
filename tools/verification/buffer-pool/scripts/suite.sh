@@ -3,14 +3,17 @@
 # completes with no violation, every rule left out violates a property, and every
 # hazard of the system as built that is modelled violates one; z3 answers
 # `unsat` to every goal of the address arithmetic; the pinned properties match
-# their pins. Prints one line per run and exits non-zero when a run differs
-# from what is stated here.
-#   suite.sh [pins|design|mutations|hazards|validation|addresses]...      (all six by default)
+# their pins; plus in-place Verus proof, Rust->TLC step checks, TLC->Rust
+# bidirectional replay, and Rust-side hazards. Prints one line per run and exits
+# non-zero when a run differs from what is stated here.
+#   suite.sh [pins|design|mutations|hazards|validation|addresses|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
+root=$(cd ../../../.. && pwd)
+PYTHON=${PYTHON:-$root/.venv/bin/python}
 export TLC_LOGS=${TLC_LOGS:-$(mktemp -d)}
 export TLC_WORKERS=${TLC_WORKERS:-24}
-parts=${*:-pins design mutations hazards validation addresses}
+parts=${*:-pins design mutations hazards validation addresses verus trace bidirectional rust-hazards}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -112,6 +115,34 @@ for part in $parts; do
             answers=$("${TLA_TOOLS:-/workspace/dev/tools/tla}"/tlaps/lib/tlapm/backends/bin/z3 ../proof/addresses.smt2 | sort | uniq -c | tr -s ' ' | tr '\n' ';')
             if [ "$answers" = " 13 unsat;" ]; then echo "ok    addresses: 13 goals unsat" >> "$results"
             else echo "FAIL  addresses: expected 13 unsat, got:$answers" >> "$results"; fi ;;
+        verus)
+            out=$(./verus.sh 2>&1)
+            if echo "$out" | grep -q "0 errors"; then
+                echo "ok    Verus crates/core/src/buffer_pool/: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+            else
+                echo "FAIL  Verus crates/core/src/buffer_pool/: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        trace)
+            if out=$(./agreement_steps.sh core 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust->tlc buffer-pool core: see lines above" >> "$results"
+            fi ;;
+        bidirectional)
+            if out=$("$PYTHON" ./tlc_drive.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  tlc->rust buffer-pool: see lines above" >> "$results"
+            fi ;;
+        rust-hazards)
+            if out=$("$PYTHON" ./rust_hazards.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust-hazards buffer-pool: see lines above" >> "$results"
+            fi ;;
     esac
 done
 wait

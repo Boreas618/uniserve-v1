@@ -1,11 +1,14 @@
 #!/bin/bash
 # Full verification suite for Registry: design safety configs, hazards,
-# non-vacuity witnesses, liveness (without symmetry), and Verus handle proof.
-#   suite.sh [design|hazards|witnesses|liveness|verus]...
+# witnesses, liveness (without symmetry), in-place Verus proof, Rust->TLC
+# traces, TLC->Rust bidirectional replay, and Rust-side hazards.
+#   suite.sh [design|hazards|witnesses|liveness|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
-export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/registry/suite}
-parts=${*:-design hazards witnesses liveness verus}
+ROOT=$(cd ../../../.. && pwd)
+PYTHON=${PYTHON:-$ROOT/.venv/bin/python}
+export TLC_LOGS=${TLC_LOGS:-$ROOT/artifacts/verification/registry/suite}
+parts=${*:-design hazards witnesses liveness verus trace bidirectional rust-hazards}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -75,9 +78,28 @@ for part in $parts; do
         verus)
             out=$(./verus.sh 2>&1)
             if echo "$out" | grep -q "0 errors"; then
-                echo "ok    Verus Handles<T>: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+                echo "ok    Verus crates/core/src/{handles,registry}.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
             else
-                echo "FAIL  Verus Handles<T>: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+                echo "FAIL  Verus crates/core/src/{handles,registry}.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        trace)
+            if out=$("$PYTHON" ./trace.py --export 2>&1); then
+                echo "ok    rust->tlc registry: $(echo "$out" | tail -1)" >> "$results"
+            else
+                echo "FAIL  rust->tlc registry: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        bidirectional)
+            if out=$("$PYTHON" "$ROOT/tools/verification/tlc_drive.py" registry 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "FAIL  tlc->rust registry: $(echo "$out" | tail -5 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        rust-hazards)
+            if out=$("$PYTHON" "$ROOT/tools/verification/rust_hazards.py" registry 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust-hazards registry: see lines above" >> "$results"
             fi ;;
     esac
 done

@@ -4,7 +4,7 @@
     mutations.py [RULE...]          (R1 to R11 by default)
 
 For each rule R1 to R11 of specs/buffer-pool.md §9, the guard that enforces
-it in crates/storage-server/src/buffer_pool is replaced as stated below, the
+it in crates/core/src/buffer_pool is replaced as stated below, the
 crate's buffer pool tests are run, and the source is restored. A rule is
 caught when the mutated crate compiles and at least one test fails. Prints
 one line per rule with the tests that caught it and exits non-zero when a
@@ -13,131 +13,191 @@ exactly once), or the mutated crate does not compile.
 
 Run it with nothing else building the crate: it edits the source in place.
 """
+
 import pathlib
 import re
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
-SOURCE = ROOT / "crates/storage-server/src/buffer_pool"
+SOURCE = ROOT / "crates/core/src/buffer_pool"
 
 # rule: what is left out, and the replacements (file, text, replacement).
 MUTATIONS = {
-    "R1": ("an allocation at an occupied position is taken", [(
-        "mod.rs",
-        """        if count == 0 || !self.free_positions(client, owner, class, at, count) {
+    "R1": (
+        "an allocation at an occupied position is taken",
+        [
+            (
+                "mod.rs",
+                """        if count == 0 || !self.free_positions(client, owner, class, at, count) {
             return Err(Cause::Position);
         }
-        let regions =""",
-        """        let regions =""",
-    )]),
-    "R2": ("runs return to their region while other holders remain", [(
-        "mod.rs",
-        """        if let Ok(block) = Rc::try_unwrap(block) {
-            for run in block.runs.into_inner() {""",
-        """        {
-            for run in block.runs.borrow().iter().map(Run::again) {""",
-    ), (
-        "region.rs",
-        """    /// Splits off the first `count` units; the rest stays in `self`.""",
-        """    pub(super) fn again(&self) -> Run {
-        Run { region: self.region, first: self.first, count: self.count }
-    }
-
-    /// Splits off the first `count` units; the rest stays in `self`.""",
-    )]),
-    "R3": ("stamped work takes effect when it is taken", [(
-        "mod.rs",
-        """                && found.completed < *stamp
-""",
-        """                && found.completed < *stamp
-                && false
-""",
-    ), (
-        "mod.rs",
-        """                && found.completed < stamp
-""",
-        """                && found.completed < stamp
-                && false
-""",
-    )]),
-    "R4": ("a second block is committed under a cached key", [(
-        "mod.rs",
-        """        if cached {
+        let regions: Vec<u8> =""",
+                """        let regions: Vec<u8> =""",
+            )
+        ],
+    ),
+    "R2": (
+        "runs return to their region while other holders remain",
+        [
+            (
+                "mod.rs",
+                """        if refs > 1 {
+            self.set_block_refs(id, refs - 1);
+            self.touch(id);
+            return;
+        }""",
+                """        if false && refs > 1 {
+            self.set_block_refs(id, refs - 1);
+            self.touch(id);
+            return;
+        }""",
+            )
+        ],
+    ),
+    "R3": (
+        "stamped work takes effect when it is taken",
+        [
+            (
+                "mod.rs",
+                """            if let Some(gidx) = self.groups_find(client, group) {
+                if self.groups[gidx].1.completed < stamp {""",
+                """            if let Some(gidx) = self.groups_find(client, group) {
+                if false && self.groups[gidx].1.completed < stamp {""",
+            ),
+            (
+                "mod.rs",
+                """                if let Some(gidx) = self.groups_find(client, group) {
+                    if self.groups[gidx].1.completed < stamp {""",
+                """                if let Some(gidx) = self.groups_find(client, group) {
+                    if false && self.groups[gidx].1.completed < stamp {""",
+            ),
+        ],
+    ),
+    "R4": (
+        "a second block is committed under a cached key",
+        [
+            (
+                "mod.rs",
+                """        if cached {
             self.reclaim(block);
             return Completion::Duplicate;""",
-        """        if cached && false {
+                """        if cached && false {
             self.reclaim(block);
             return Completion::Duplicate;""",
-    )]),
-    "R5": ("a clone hands out the cached block as private", [(
-        "copies.rs",
-        """        let region = source.region();
-        let size = source.units();
-""",
-        """        if let Some(found) = self.owners.get_mut(&(client, owner)) {
-            found.tables[usize::from(class)].insert(at, Held::Private(Rc::clone(&source)));
+            )
+        ],
+    ),
+    "R5": (
+        "a clone hands out the cached block as private",
+        [
+            (
+                "copies.rs",
+                """        let region = self.block_region(source);
+        let size = self.block_units(source);""",
+                """        if let Some(oidx) = self.owners_find(client, owner) {
+            self.retain_block(source);
+            self.own_block(source);
+            let _ = self.owner_table_insert(oidx, class, at, Held::Private(source));
             return Ok(Some(Completion::Cloned));
         }
-        let region = source.region();
-        let size = source.units();
-""",
-    )]),
-    "R6": ("a commit is cancelled when its owner let go of the block", [(
-        "mod.rs",
-        """        // R4: a key that is cached keeps its block; this one stays private.
+        let region = self.block_region(source);
+        let size = self.block_units(source);""",
+            )
+        ],
+    ),
+    "R6": (
+        "a commit is cancelled when its owner let go of the block",
+        [
+            (
+                "mod.rs",
+                """        // R4: a key that is cached keeps its block; this one stays private.
         if cached {""",
-        """        let holds = self.owners.get(&(client, owner)).is_some_and(|found| {
-            let held = found.tables[usize::from(class)].get(&at);
-            matches!(held, Some(Held::Private(other)) if Rc::ptr_eq(other, &block))
-        });
+                """        let holds = match self.owners_find(client, owner) {
+            Some(oidx) if (class as usize) < self.owners[oidx].1.tables.len() => {
+                matches!(
+                    table_get(self.owners[oidx].1.tables[class as usize].as_slice(), at),
+                    Some(Held::Private(other)) if other == block
+                )
+            }
+            _ => false,
+        };
         if !holds {
             self.reclaim(block);
             return Completion::Duplicate;
         }
         if cached {""",
-    )]),
-    "R7": ("an eviction takes a block that has a pin", [(
-        "mod.rs",
-        """block.region() == region && Rc::strong_count(block) == 1;""",
-        """block.region() == region;""",
-    )]),
-    "R8": ("a copy made on trial is visible to every epoch", [(
-        "mod.rs",
-        """        maker.is_none_or(|maker| self.sessions.get(&client) == Some(&maker))""",
-        """        true || maker.is_none_or(|maker| self.sessions.get(&client) == Some(&maker))""",
-    )]),
-    "R9": ("a task's blocks are released at its deadline", [(
-        "tasks.rs",
-        """            self.stopped.push(task);
-            if let Some(completion) = completion {""",
-        """            for copy in self.copies.remove(&task).unwrap_or_default() {
-                for block in copy.reads {
-                    self.reclaim(block);
+            )
+        ],
+    ),
+    "R7": (
+        "an eviction takes a block that has a pin",
+        [
+            (
+                "mod.rs",
+                """            if self.block_region(bid) == region && self.block_refs(bid) == 1 {""",
+                """            if self.block_region(bid) == region {""",
+            )
+        ],
+    ),
+    "R8": (
+        "a copy made on trial is visible to every epoch",
+        [
+            (
+                "mod.rs",
+                """    pub(crate) fn visible(&self, maker: Option<u64>, client: ClientId) -> bool {
+        match maker {""",
+                """    pub(crate) fn visible(&self, maker: Option<u64>, client: ClientId) -> bool {
+        if true { return true; }
+        match maker {""",
+            )
+        ],
+    ),
+    "R9": (
+        "a task's blocks are released at its deadline",
+        [
+            (
+                "tasks.rs",
+                """            self.stopped.push_back(task);
+            if let Some(comp) = completion {""",
+                """            if let Some(dropped) = self.copies_remove(task) {
+                for cp in dropped {
+                    self.drop_copy(task.0.0, cp);
                 }
-                self.reclaim(copy.write);
             }
-            self.stopped.push(task);
-            if let Some(completion) = completion {""",
-    )]),
-    "R10": ("a unit joins a region whatever holds its bytes", [(
-        "mod.rs",
-        """                take_units(quota, offset, unit_bytes, units)""",
-        """                {
-                    take_units(quota, offset, unit_bytes, units);
-                    units
-                }""",
-    )]),
-    "R11": ("a host copy is loaded and restored whatever host parts hold it", [(
-        "mod.rs",
-        """        host.valid.get().holds(self.parts(client, group, class))""",
-        """        true || host.valid.get().holds(self.parts(client, group, class))""",
-    )]),
+            self.stopped.push_back(task);
+            if let Some(comp) = completion {""",
+            )
+        ],
+    ),
+    "R10": (
+        "a unit joins a region whatever holds its bytes",
+        [
+            (
+                "region.rs",
+                """                let taken = take_units(quota, (unit as u64) * self.unit_bytes, self.unit_bytes, wanted);""",
+                """                let _ = take_units(quota, (unit as u64) * self.unit_bytes, self.unit_bytes, wanted);
+                let taken = wanted;""",
+            )
+        ],
+    ),
+    "R11": (
+        "a host copy is loaded and restored whatever host parts hold it",
+        [
+            (
+                "mod.rs",
+                """        self.block_valid(host_id)
+            .holds(self.parts(client, group, class))""",
+                """        true || self.block_valid(host_id)
+            .holds(self.parts(client, group, class))""",
+            )
+        ],
+    ),
 }
 
 
 def run_tests():
-    command = ["cargo", "test", "-p", "storage-server", "--lib", "buffer_pool"]
+    command = ["cargo", "test", "-p", "uniserve-core", "--lib", "buffer_pool"]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     output = result.stdout + result.stderr
     compiled = "could not compile" not in output

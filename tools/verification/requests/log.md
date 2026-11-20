@@ -24,3 +24,37 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - `RequestsProof`: All 17 obligations proved (0 failed).
   - `RequestsStep`: All 253 obligations proved (0 failed).
   - Total: **270 obligations proved, 0 failed** (exit 0).
+
+## 3. Implementation trace alignment (`trace.py`), 2026-11-25
+
+- **Scope:** End-to-end trace alignment of `crates/core/src/requests.rs` (`Requests`) against `model/Requests.tla` via `model/RequestsTrace.tla` and `scripts/trace.py`, driven by `crates/core/tests/trace_alignment.rs` (`export_requests_traces` and `shared_harness_replay_and_mutation_across_core_machines`).
+- **Decisions:**
+  - Map `RequestId` (`q`) and `seed` (`s`) to string model identifiers (`"q1"`, `"s42"`, ...) so TLC can compare them homogeneously with `NONE == "none"` across `seed \in Seeds \cup {NONE}` and `step[q].req \in Requests \cup {NONE}` while keeping `Tokens` and `Ranks` as integers.
+  - Check the full 13-variable `View` after every accepted or refused transition, with `Output::Rejected` verified via `~ENABLED` of the corresponding `Requests.tla` action.
+- **Command:** `.venv/bin/python tools/verification/requests/scripts/trace.py`
+- **Outcome:**
+  - **Positive traces (3/3 accepted, 114 steps total, checking `TypeOK`, `Safety` Q1/Q3/Q4, `Q2_TokensAppendOnly`, and `Accepted`):**
+    - `pos_chunked_prefill_and_decode`: ACCEPTED (37 steps, depth 38).
+    - `pos_engine_loss_two_phase`: ACCEPTED (41 steps, depth 42).
+    - `pos_multi_req_isolation`: ACCEPTED (36 steps, depth 37).
+  - **Negative tampered traces (4/4 explicitly rejected by TLC at exact violated step):**
+    - `neg_partial_rank_commit`: REJECTED at step 10 (`ContextCommit`).
+    - `neg_truncate_tokens_on_loss`: REJECTED at step 12 (`LoseEngine`).
+    - `neg_record_before_context`: REJECTED at step 13 (`RecordCommitPosOnly`).
+    - `neg_unlaunched_token`: REJECTED at step 37 (`RecordCommitToken`).
+  - **Artifacts:** `artifacts/verification/requests/trace-alignment/summary.json` and per-scenario TLC logs under `artifacts/verification/requests/trace-alignment/runs/*/TraceRun.log`.
+
+## 4. In-place Verus proof (`crates/core/src/requests.rs`), TLC → Rust replay, and Rust-side hazards, 2026-11-25
+
+- **Proof target:** Shipped `crates/core/src/requests.rs` directly (zero `assume`, `admit`, `external_body`, `external_fn_specification`, `verifier::external`, `unsafe`, or `serde`).
+- **Prediction:** Verus verifies `requests` with 0 errors against 1-to-1 `Requests.tla` `spec fn` actions and Q1–Q4 invariants; TLC `-simulate` behaviours drive shipped `Requests` with 0 output/state mismatches; all 9 Rust-side hazards break their exact target properties.
+- **Commands:**
+  - `tools/verification/requests/scripts/verus.sh`
+  - `tools/verification/requests/scripts/suite.sh bidirectional rust-hazards`
+- **Outcome:**
+  - **In-place Verus (`crates/core/src/requests.rs`):** **81 verified, 0 errors**, zero escapes.
+  - **TLC → Rust bidirectional replay (`tools/verification/tlc_drive.py requests`):**
+    - `MC_Decode`: 20 traces, 315 steps, 8 actions, **0 mismatches**.
+    - `MC_Loss`: 30 traces, 601 steps, 10/10 actions, **0 mismatches**.
+    - `MC_MultiReq`: 30 traces, 937 steps, 9 actions, **0 mismatches**.
+  - **Rust-side hazards (`tools/verification/rust_hazards.py requests`):** baseline PASS; **9/9** surgical guard mutations on shipped `crates/core/src/requests.rs` broke their exact target properties (`PartialRankCommit` → `Q1_TokenFromCompletedStep`, `UnlaunchedToken` → `Q1_TokenFromCompletedStep`, `WrongRequestToken` → `Q1_TokenFromCompletedStep`, `OverwriteToken` → `Q2_TokensAppendOnly`, `RecordBeforeContext` → `Q3_PositionCommitted`, `DropSeedOnLoss` → `Q4_ResumableAfterLoss`, `DropBlocksOnLoss` → `Q3_PositionCommitted`, `KeepStepOnLoss` → `Q4_ResumableAfterLoss`, `TruncateTokensOnLoss` → `Q2_TokensAppendOnly`).

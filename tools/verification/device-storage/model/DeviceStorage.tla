@@ -133,8 +133,9 @@ Retainer(p) == <<Dep(p), Scope(p), proc[p].e>>
 (***************************************************************************)
 (* Sums and maxima.                                                        *)
 (***************************************************************************)
-RECURSIVE SumOf(_, _)
-SumOf(S, f) == IF S = {} THEN 0 ELSE LET x == CHOOSE x \in S : TRUE IN f[x] + SumOf(S \ {x}, f)
+SumOf(S, f) ==
+    LET sum[T \in SUBSET S] == IF T = {} THEN 0 ELSE LET x == CHOOSE x \in T : TRUE IN f[x] + sum[T \ {x}]
+    IN sum[S]
 Max(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A n \in S : n <= m
 Min(S) == CHOOSE m \in S : \A n \in S : m <= n
 

@@ -1,0 +1,104 @@
+--------------------------- MODULE ConnectionsTrace --------------------------
+(***************************************************************************)
+(* A run of `uniserve-core`'s `Connections` machine checked as one         *)
+(* behaviour of `Connections` (`model/Connections.tla`) from its initial   *)
+(* state.                                                                  *)
+(*                                                                         *)
+(* Multi-byte `Read` and `Respond` inputs expand to per-byte `SocketRead`  *)
+(* and `HandlerRespond` steps; pipelined partial `AcceptCommit` (`consumed *)
+(* < flight.len`) refines cleanly to `AcceptNeedMore`, `AcceptStart(c,     *)
+(* consumed)`, and `AcceptCommit(c)`; every refused input (`Output::Fault`) *)
+(* is checked as `Same` with the corresponding model action disabled.      *)
+(***************************************************************************)
+EXTENDS Connections, ConnectionsSafety, Sequences, TLC
+
+CONSTANTS
+    RunAt(_),   \* the run's i-th action record: [act, check, view, ...args]
+    RunLength,  \* number of actions in the trace
+    Start       \* initial machine state as `View` states it
+
+VARIABLE k      \* index of the next action in `Run` (1 .. RunLength + 1)
+
+View ==
+    [listeners |-> listeners,
+     cstate |-> cstate,
+     rxBuf |-> rxBuf,
+     rxOff |-> rxOff,
+     txBuf |-> txBuf,
+     txOff |-> txOff,
+     execing |-> execing,
+     execCount |-> execCount,
+     engineAlive |-> engineAlive,
+     engineGen |-> engineGen,
+     lossCount |-> lossCount,
+     acceptFlight |-> acceptFlight,
+     delivered |-> delivered,
+     written |-> written]
+
+TraceInit == Init /\ k = 1 /\ View = Start
+
+Same == UNCHANGED vars
+
+Act(m) ==
+    CASE m.act = "Accept" -> Accept(m.l, m.c)
+      [] m.act = "AcceptRefused" ->
+            (IF m.l \notin Listeners \/ m.c \notin Conns THEN TRUE
+             ELSE ~ENABLED Accept(m.l, m.c)) /\ Same
+      [] m.act = "Connect" -> Connect(m.c)
+      [] m.act = "ConnectRefused" ->
+            (IF m.c \notin Conns THEN TRUE ELSE ~ENABLED Connect(m.c)) /\ Same
+      [] m.act = "SocketRead" -> SocketRead(m.c, m.b)
+      [] m.act = "ReadRefused" ->
+            (IF m.c \notin Conns THEN TRUE
+             ELSE \A b \in Bytes : ~ENABLED SocketRead(m.c, b)) /\ Same
+      [] m.act = "AcceptStart" -> AcceptStart(m.c, m.n)
+      [] m.act = "AcceptStartRefused" ->
+            (IF m.c \notin Conns \/ m.n <= 0 \/ m.n > MaxIn THEN TRUE
+             ELSE ~ENABLED AcceptStart(m.c, m.n)) /\ Same
+      [] m.act = "AcceptNeedMore" -> AcceptNeedMore(m.c)
+      [] m.act = "AcceptNeedMoreRefused" ->
+            (IF m.c \notin Conns \/ m.gen # engineGen THEN TRUE
+             ELSE ~ENABLED AcceptNeedMore(m.c)) /\ Same
+      [] m.act = "AcceptCommit" -> AcceptCommit(m.c)
+      [] m.act = "AcceptCommitRefused" ->
+            (IF m.c \notin Conns
+                \/ m.gen # engineGen
+                \/ m.consumed <= 0
+                \/ ~acceptFlight[m.c].active
+                \/ m.consumed > acceptFlight[m.c].len
+             THEN TRUE
+             ELSE ~ENABLED AcceptCommit(m.c)) /\ Same
+      [] m.act = "HandlerRespond" -> HandlerRespond(m.c, m.b)
+      [] m.act = "RespondRefused" ->
+            (IF m.c \notin Conns \/ m.gen # engineGen THEN TRUE
+             ELSE \A b \in Bytes : ~ENABLED HandlerRespond(m.c, b)) /\ Same
+      [] m.act = "SocketWrite" -> SocketWrite(m.c, m.cnt)
+      [] m.act = "WrittenRefused" ->
+            (IF m.c \notin Conns \/ m.cnt <= 0 \/ m.cnt > MaxOut THEN TRUE
+             ELSE ~ENABLED SocketWrite(m.c, m.cnt)) /\ Same
+      [] m.act = "WriteError" -> WriteError(m.c)
+      [] m.act = "WriteErrorRefused" ->
+            (IF m.c \notin Conns THEN TRUE ELSE ~ENABLED WriteError(m.c)) /\ Same
+      [] m.act = "CloseConn" -> CloseConn(m.c)
+      [] m.act = "CloseRefused" ->
+            (IF m.c \notin Conns THEN TRUE ELSE ~ENABLED CloseConn(m.c)) /\ Same
+      [] m.act = "DaemonExecStart" -> DaemonExecStart
+      [] m.act = "DaemonExecStartRefused" -> ~ENABLED DaemonExecStart /\ Same
+      [] m.act = "DaemonExecFinish" -> DaemonExecFinish
+      [] m.act = "DaemonExecFinishRefused" -> ~ENABLED DaemonExecFinish /\ Same
+      [] m.act = "LoseEngine" -> LoseEngine
+      [] m.act = "LoseEngineRefused" -> ~ENABLED LoseEngine /\ Same
+      [] m.act = "RestartEngine" -> RestartEngine
+      [] m.act = "RestartEngineRefused" -> ~ENABLED RestartEngine /\ Same
+      [] m.act = "Same" -> Same
+
+TraceNext ==
+    /\ k <= RunLength
+    /\ Act(RunAt(k))
+    /\ RunAt(k).check => View' = RunAt(k).view
+    /\ k' = k + 1
+
+TraceSpec == TraceInit /\ [][TraceNext]_<<vars, k>>
+
+Accepted == TLCGet("stats").diameter = RunLength + 1
+=============================================================================

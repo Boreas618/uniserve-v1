@@ -63,7 +63,7 @@ def observations(paths: list[Path]) -> dict[str, list[dict]]:
                 regions.append({"avail": avail, "word": word, "stale": stale, "fulls": fulls})
             traces.setdefault(name, []).append(
                 {"step": int(fields["step"]), "ready": int(fields["ready"]),
-                 "answered": int(fields.get("answered", "true") == "true"),
+                 "answered": int(fields.get("responded", fields.get("answered", "true")) == "true"),
                  "formed": int(fields["formed"]), "regions": regions})
     return traces
 

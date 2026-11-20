@@ -80,3 +80,51 @@ Each entry is written before the run it names and is not edited afterwards; the 
 - **Prediction:** none was written before this run; it is recorded as it happened.
 - **Outcome:** `generation` and `epoch-refused-spawn` are every transition a step; the five epoch configurations each fail at the first target's hello (`epoch` 4 transitions no step, `epoch-claims` 8, `epoch-hosts` 56, `epoch-replicas` 4, `epoch-weights` 4). The hello writes the build its engines run into the epoch's record (`Update::hello`, `record.config.executable`), and the trace named the record's build configuration by the digest of the whole configuration, the build included (`tmods`, and `mods` of the record), so the name changed at the hello, which the model's `Hello` leaves alone; with the module set named instead (before `75c84559b2`) the build was no part of the name. The design is the model's: what built the epoch does not change when its build is learnt, which the model states apart (`build`). Fixed in the trace, the code's projection onto the model: `trace::config_name` names a build configuration without its build, for `tmods`, `mods` and `prev`. `epoch-hosts` aborted in its first run, the test binary out of memory maps for the probe threads each daemon `Recorder` of the enumeration starts (the defect stage-probes fixes in `crates/daemon/src/probes.rs`); it ran with that change.
 - **Outcome, on the fix:** at `981b165e3f` with `trace::config_name` and the probes change (`artifacts/verification/f6/enumeration-981b165e3f/`): every configuration passes and every transition is a step of `Updater.tla` with its outputs: `generation` 705 transitions (44 states), `epoch` 15,871 (702), `epoch-weights` 24,409 (1,035), `epoch-hosts` 221,150 (8,623), `epoch-replicas` 20,218 (891), `epoch-claims` 33,581 (880), `epoch-refused-spawn` 24 (1): 315,958 transitions, as entry 8.
+
+## 14. TLC regression suite after `Fold` rewrite and `Receive(l)` dead-engine guard, 2026-11-25
+
+- **Model:** `Updater.tla` and `Convergence.tla` rewritten from `RECURSIVE` operators to `Fold` (and `DeliverOne` / `Deliver(env, out) == Fold(out, env, DeliverOne)`) so TLAPS can reason by induction over sequences without `RECURSIVE` definitions. In `Convergence.tla`'s `Receive(l)`, the `~Alive(l)` drop is factored out of `CASE` into `IF ~Alive(l) THEN UNCHANGED ... ELSE CASE ...` so dead-engine command dropping is deterministic under TLA+ semantics (previously `~Alive(l)` overlapped with command arms such as `m.k = "rollback"`, which TLC resolved by branch order while TLA+ `CASE` allows nondeterministic choice).
+- **Prediction:** every configuration of `suite.sh` (all 7 design configurations, 15 hazards, 19 witnesses, and 6 validation checks = 47 runs) reproduces entry 12's exact distinct state counts and verdicts.
+- **Outcome:** as predicted, 47/47 `ok` with zero violations on design configs and identical distinct state counts to entry 12:
+  - **Design (7/7 complete, 0 errors, `artifacts/verification/convergence/suite-final-design/*.out`):**
+    - `MC_Revisions`: 73,448 states generated, 25,128 distinct states (00s)
+    - `MC_GenerationWake`: 6,267,417 generated, 1,114,014 distinct (01m 20s)
+    - `MC_Shared`: 8,896,501 generated, 1,532,635 distinct (02m 17s)
+    - `MC_Replicas`: 36,268,969 generated, 4,478,208 distinct (05m 29s)
+    - `MC_Generation`: 44,584,735 generated, 8,346,294 distinct (06m 10s)
+    - `MC_Epoch`: 44,254,105 generated, 6,972,477 distinct (08m 09s)
+    - `MC_EpochFaults`: 110,368,831 generated, 10,619,697 distinct (25m 15s)
+  - **Hazards & witnesses (34/34 `ok`, `artifacts/verification/convergence/suite-receive-check/suite.txt`):** all 15 hazards violate their target properties; all 19 witnesses are reached.
+  - **Validation (6/6 `ok`, `artifacts/verification/convergence/suite-final/suite.txt`):** `RoleFlush`, `Rebind`, `ShrinkHeld`, `RetireEarly` violate `Faithful` alone; `RollbackPerRank` violates `OneGeneration` alone; `ReleaseAtSwitch` violates `HeldGraphs` alone.
+
+## 15. TLAPS safety proofs of `Revisions` (C1) and `Convergence` (C2, C3, E1 to E4), 2026-11-25
+
+- **Model:** as entry 14 (`Updater.tla`, `Convergence.tla`, `Revisions.tla`). Proof modules in `proof/`: `RevisionsInductive.tla` + `RevisionsProof.tla` for C1 under `Design /\ Sizes` (`Hazards = {}` and `MaxRevision \in Nat`), and `ConvergenceInductive.tla` + 17 proof modules culminating in `ConvergenceProof.tla` for C2 (`OneGeneration`, `HeldGraphs`, `NoNewAfterRollback`, `ReleasedAfterCommit`), C3 (`Faithful`, `Holding`), and E1 to E4 (`RoleOnly`, `SwitchMovesNoBlock`, `KeptEpoch`, `OneAtATime`) under `Design /\ Sizes` (`Hazards = {}` and well-formed model constants with `Len(Plan) \in {0, 1}`).
+- **Command:** `TLAPS_THREADS=8 TLAPS_STRETCH=2 Z3_MEMORY_MB=8000 Z3_SECONDS=15 tools/verification/convergence/scripts/prove.sh` (summary in `artifacts/verification/convergence/prove-all.txt`, per-module logs in `tools/verification/convergence/proof/<module>.log`).
+- **Outcome:** all 18/18 modules proved with **15,682 obligations proved, 0 failed**:
+  - `RevisionsProof`: 346/346 (`proof/RevisionsProof.log`)
+  - `ConvergenceBase`: 522/522 (`proof/ConvergenceBase.log`)
+  - `ConvergenceActions`: 645/645 (`proof/ConvergenceActions.log`)
+  - `ConvergenceEngine1`: 1,605/1,605 (`proof/ConvergenceEngine1.log`)
+  - `ConvergenceEngine2`: 695/695 (`proof/ConvergenceEngine2.log`)
+  - `ConvergenceReceive1`: 1,121/1,121 (`proof/ConvergenceReceive1.log`)
+  - `ConvergenceReceive2`: 1,200/1,200 (`proof/ConvergenceReceive2.log`)
+  - `ConvergenceUpdater1`: 947/947 (`proof/ConvergenceUpdater1.log`)
+  - `ConvergenceUpdater`: 1,050/1,050 (`proof/ConvergenceUpdater.log`)
+  - `ConvergenceDaemonBase`: 342/342 (`proof/ConvergenceDaemonBase.log`)
+  - `ConvergenceDaemonGen1`: 774/774 (`proof/ConvergenceDaemonGen1.log`)
+  - `ConvergenceDaemonGen`: 1,542/1,542 (`proof/ConvergenceDaemonGen.log`)
+  - `ConvergenceDaemonEpoch1`: 394/394 (`proof/ConvergenceDaemonEpoch1.log`)
+  - `ConvergenceDaemonEpoch2`: 1,654/1,654 (`proof/ConvergenceDaemonEpoch2.log`)
+  - `ConvergenceDaemonEpoch3`: 915/915 (`proof/ConvergenceDaemonEpoch3.log`)
+  - `ConvergenceDaemonEpoch`: 1,595/1,595 (`proof/ConvergenceDaemonEpoch.log`)
+  - `ConvergenceDaemon`: 216/216 (`proof/ConvergenceDaemon.log`)
+  - `ConvergenceProof`: 119/119 (`proof/ConvergenceProof.log`)
+
+## 16. In-place Verus proof of shipped `crates/core/src/updater/mod.rs` and bidirectional TLC ↔ Rust + dual-side hazards (`verus.sh`, `suite.sh bidirectional rust-hazards`), 2026-11-25
+
+- **Proof object:** shipped `crates/core/src/updater/mod.rs` (`Updater` implementing `Machine`, zero `unsafe`/`serde`, zero `assume`/`admit`/`external_body`).
+- **Verus proof:** `tools/verification/convergence/scripts/verus.sh` -> **286 verified, 0 errors**. 1-to-1 `spec fn`s match `Updater.tla` / `Convergence.tla` / `Revisions.tla`; Verus proves `Updater::take` performs a `spec_step` preserving `inv()` and C1 (`CurrentConverged`, `CurrentCommitted`, `ServesCurrent`), C2 (`OneGeneration`, `HeldGraphs`, `NoNewAfterRollback`, `ReleasedAfterCommit`), C3 (`Faithful`, `Holding`), and E1–E4 (`RoleOnly`, `SwitchMovesNoBlock`, `KeptEpoch`, `OneAtATime`).
+- **Bidirectional cross-check (`tlc_drive.py`) & Rust hazards (`rust_hazards.py`):** `tools/verification/convergence/scripts/suite.sh bidirectional rust-hazards` -> **23/23 `ok` (exit 0)**:
+  - `bidirectional` (all 7 configs, 2,654 total TLC steps / 709 daemon transitions cross-checked item-for-item via `steps.py`, 0 mismatches): `MC_Generation` (414 steps), `MC_GenerationWake` (275), `MC_Epoch` (311), `MC_EpochFaults` (214), `MC_Shared` (208), `MC_Replicas` (632), `MC_Revisions` (600).
+  - `rust-hazards`: unmutated baseline passes + all 15/15 hazards (`PerRankSwitch`, `RollbackPerRank`, `UninstalledSwitch`, `ReleaseAtSwitch`, `EarlyRolledBack` generation + epoch, `RetireEarly`, `ShrinkHeld`, `Rebind`, `RoleFlush`, `KeepPublishes`, `EarlyCurrent`, `PruneCurrent`, `UncheckedConverge`, `StartNewest`) violate their stated properties when the corresponding shipped guard is mutated.

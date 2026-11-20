@@ -1,10 +1,14 @@
 #!/bin/bash
-# Full verification suite for Connections: design configs, hazards, witnesses, liveness.
-#   suite.sh [design|hazards|witnesses|liveness]...
+# Full verification suite for Connections: design configs, hazards, witnesses,
+# liveness, in-place Verus proof, Rust->TLC traces, TLC->Rust bidirectional
+# replay, and Rust-side hazards.
+#   suite.sh [design|hazards|witnesses|liveness|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
-export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/connections/suite}
-parts=${*:-design hazards witnesses liveness}
+ROOT=$(cd ../../../.. && pwd)
+PYTHON=${PYTHON:-$ROOT/.venv/bin/python}
+export TLC_LOGS=${TLC_LOGS:-$ROOT/artifacts/verification/connections/suite}
+parts=${*:-design hazards witnesses liveness verus trace bidirectional rust-hazards}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -73,6 +77,32 @@ for part in $parts; do
                 TLC_WORKERS=16 TLC_HEAP=16g LIVE=1 run "$cfg FairSpec" "$cfg" none &
             done
             wait ;;
+        verus)
+            out=$(./verus.sh 2>&1)
+            if echo "$out" | grep -q "0 errors"; then
+                echo "ok    Verus crates/core/src/connections.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+            else
+                echo "FAIL  Verus crates/core/src/connections.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        trace)
+            if out=$("$PYTHON" ./trace.py --export 2>&1); then
+                echo "ok    rust->tlc connections: $(echo "$out" | tail -1)" >> "$results"
+            else
+                echo "FAIL  rust->tlc connections: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        bidirectional)
+            if out=$("$PYTHON" ./tlc_drive.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "FAIL  tlc->rust connections: $(echo "$out" | tail -5 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        rust-hazards)
+            if out=$("$PYTHON" ./rust_hazards.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust-hazards connections: see lines above" >> "$results"
+            fi ;;
     esac
 done
 wait

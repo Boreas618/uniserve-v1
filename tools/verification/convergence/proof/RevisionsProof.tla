@@ -1,0 +1,407 @@
+--------------------------- MODULE RevisionsProof ---------------------------
+(***************************************************************************)
+(* The proof that `Revisions` preserves C1 under `Design` (no hazard) and  *)
+(* `Sizes` (`MaxRevision \in Nat`):                                        *)
+(*     Spec => [](CurrentConverged /\ CurrentCommitted /\ ServesCurrent)   *)
+(***************************************************************************)
+EXTENDS RevisionsInductive, NaturalsInduction, SequenceTheorems, TLAPS
+
+ASSUME Assumptions == Design /\ Sizes
+
+(* Every non-empty subset of 1..k has a maximum element.                   *)
+LEMMA HasMax ==
+  \A k \in Nat : \A S \in SUBSET (1..k) : S # {} => \E m \in S : \A y \in S : y <= m
+  <1> DEFINE P(k) == \A S \in SUBSET (1..k) : S # {} => \E m \in S : \A y \in S : y <= m
+  <1>1. P(0)
+    BY DEF P
+  <1>2. \A k \in Nat : P(k) => P(k + 1)
+    <2> SUFFICES ASSUME NEW k \in Nat, P(k), NEW S \in SUBSET (1..(k + 1)), S # {}
+                 PROVE  \E m \in S : \A y \in S : y <= m
+      BY DEF P
+    <2>1. CASE (k + 1) \in S
+      BY <2>1
+    <2>2. CASE (k + 1) \notin S
+      <3>1. S \in SUBSET (1..k)
+        BY <2>2
+      <3> QED
+        BY <3>1 DEF P
+    <2> QED
+      BY <2>1, <2>2
+  <1>3. \A k \in Nat : P(k)
+    BY <1>1, <1>2, NatInduction
+  <1> QED
+    BY <1>3 DEF P
+
+LEMMA NewestProp ==
+  ASSUME NEW S \in SUBSET (1..MaxRevision), S # {}
+  PROVE  Newest(S) \in S /\ \A y \in S : y <= Newest(S)
+  <1>1. MaxRevision \in Nat
+    BY Assumptions DEF Sizes
+  <1>2. \E m \in S : \A y \in S : y <= m
+    BY <1>1, HasMax
+  <1> QED
+    BY <1>2 DEF Newest
+
+(* Helper: RevisionStep fields under Design.                               *)
+LEMMA StepRevision ==
+  ASSUME NEW x, NEW inp, inp.k \in RevisionInputs
+  PROVE  Step(x, inp, {}) = RevisionStep(x, inp)
+  <1>1. inp.k \notin {"apply", "advance", "commit", "rollback", "threshold", "begin_trial",
+                       "relaunched", "room_made", "promote"}
+    BY DEF RevisionInputs
+  <1> QED
+    BY <1>1 DEF Step, Act, RevisionInputs
+
+LEMMA SetRevShape ==
+  ASSUME NEW x, DaemonShape(x), NEW n, NEW r
+  PROVE  /\ DaemonShape(SetRev(x, n, r))
+         /\ SetRev(x, n, r).active = x.active
+         /\ SetRev(x, n, r).cur = x.cur
+         /\ SetRev(x, n, r).ended = x.ended
+         /\ DOMAIN SetRev(x, n, r).revs = DOMAIN x.revs \cup {n}
+         /\ \A m \in DOMAIN x.revs \cup {n} :
+              SetRev(x, n, r).revs[m] = IF m = n THEN r ELSE x.revs[m]
+  BY DEF DaemonShape, SetRev
+
+LEMMA PruneProps ==
+  ASSUME NEW x, DaemonShape(x)
+  PROVE  /\ DaemonShape(Prune(x))
+         /\ Prune(x).active = x.active
+         /\ Prune(x).cur = x.cur
+         /\ Prune(x).ended = x.ended
+         /\ DOMAIN Prune(x).revs \subseteq DOMAIN x.revs
+         /\ \A m \in DOMAIN Prune(x).revs : Prune(x).revs[m] = x.revs[m]
+         /\ x.cur \in DOMAIN x.revs => x.cur \in DOMAIN Prune(x).revs
+  BY DEF DaemonShape, Prune
+
+-----------------------------------------------------------------------------
+THEOREM InitInv == Init => IndInv
+  <1> SUFFICES ASSUME Init PROVE IndInv
+    OBVIOUS
+  <1>1. MaxRevision \in Nat
+    BY Assumptions DEF Sizes
+  <1>2. TypeInv
+    <2>1. TypeOK
+      BY <1>1 DEF Init, TypeOK
+    <2>2. DaemonShape(d) /\ d.active = FALSE /\ d.cur = 0 /\ DOMAIN d.revs = {} /\ d.ended = << >>
+      BY DEF Init, InitDaemon, DaemonShape
+    <2>3. d.ended \in Seq((1..MaxRevision) \X EndPhases)
+      BY <2>2, EmptySeq
+    <2> QED
+      BY <1>1, <2>1, <2>2, <2>3 DEF TypeInv
+  <1>3. CurrentConverged /\ CurrentCommitted /\ ServesCurrent
+    BY DEF Init, InitDaemon, CurrentConverged, CurrentCommitted, ServesCurrent
+  <1> QED
+    BY <1>2, <1>3 DEF IndInv
+
+THEOREM InvSafe == IndInv => TypeOK /\ CurrentConverged /\ CurrentCommitted /\ ServesCurrent
+  BY DEF IndInv, TypeInv
+
+-----------------------------------------------------------------------------
+LEMMA StepBegin ==
+  ASSUME IndInv, Begin
+  PROVE  IndInv'
+  <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
+  <1> DEFINE nxt == IF DOMAIN d.revs = {} THEN d.cur + 1 ELSE Newest(DOMAIN d.revs) + 1
+             inp == [k |-> "begin", rev |-> nxt]
+  <1>1. leader /\ Converging = {} /\ nxt <= MaxRevision
+        /\ d' = Step(d, inp, {}) /\ serves' = serves /\ leader' = leader
+    BY DEF Begin
+  <1>2. nxt \in 1..MaxRevision /\ nxt \notin DOMAIN d.revs /\ nxt # d.cur
+    <2>1. CASE DOMAIN d.revs = {}
+      <3>1. d.cur = 0
+        BY <2>1 DEF CurrentConverged
+      <3> QED
+        BY <2>1, <3>1, <1>1
+    <2>2. CASE DOMAIN d.revs # {}
+      <3>1. Newest(DOMAIN d.revs) \in DOMAIN d.revs /\ \A y \in DOMAIN d.revs : y <= Newest(DOMAIN d.revs)
+        BY <2>2, NewestProp
+      <3>2. Newest(DOMAIN d.revs) \in 1..MaxRevision
+        BY <3>1
+      <3>3. nxt \in 1..MaxRevision /\ nxt \notin DOMAIN d.revs
+        BY <2>2, <3>1, <3>2, <1>1
+      <3>4. d.cur # 0 => d.cur \in DOMAIN d.revs
+        BY DEF CurrentConverged
+      <3> QED
+        BY <3>3, <3>4
+    <2> QED
+      BY <2>1, <2>2
+  <1>3. d' = SetRev(d, nxt, [result |-> "converging"])
+    <2>1. inp.k \in RevisionInputs
+      BY DEF RevisionInputs
+    <2>2. Step(d, inp, {}) = RevisionStep(d, inp)
+      BY <2>1, StepRevision
+    <2> QED
+      BY <1>1, <2>2 DEF RevisionStep
+  <1>4. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = d.cur /\ d'.ended = d.ended
+        /\ DOMAIN d'.revs = DOMAIN d.revs \cup {nxt}
+        /\ \A m \in DOMAIN d'.revs : d'.revs[m] = IF m = nxt THEN [result |-> "converging"] ELSE d.revs[m]
+    BY <1>3, SetRevShape
+  <1>5. TypeInv'
+    BY <1>1, <1>2, <1>4 DEF RevResults
+  <1>6. CurrentConverged'
+    BY <1>2, <1>4 DEF CurrentConverged
+  <1>7. CurrentCommitted'
+    BY <1>4 DEF CurrentCommitted, UpdateFailed, UpdateEnded
+  <1>8. ServesCurrent'
+    BY <1>1, <1>4 DEF ServesCurrent
+  <1> QED
+    BY <1>5, <1>6, <1>7, <1>8
+
+LEMMA StepEnds ==
+  ASSUME IndInv, NEW phase \in EndPhases, Ends(phase)
+  PROVE  IndInv'
+  <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
+  <1> DEFINE n == CHOOSE x \in Converging : TRUE
+  <1>1. leader /\ Converging # {} /\ d' = [d EXCEPT !.ended = Append(@, <<n, phase>>)]
+        /\ serves' = serves /\ leader' = leader
+    BY DEF Ends
+  <1>2. n \in Converging /\ n \in DOMAIN d.revs /\ n \in 1..MaxRevision /\ d.revs[n].result = "converging"
+    BY <1>1 DEF Converging
+  <1>3. n # d.cur
+    BY <1>2 DEF CurrentConverged
+  <1>4. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = d.cur /\ d'.revs = d.revs
+        /\ d'.ended = Append(d.ended, <<n, phase>>)
+    BY <1>1 DEF DaemonShape
+  <1>5. <<n, phase>> \in (1..MaxRevision) \X EndPhases
+    BY <1>2
+  <1>6. /\ d'.ended \in Seq((1..MaxRevision) \X EndPhases)
+        /\ DOMAIN d'.ended = 1..(Len(d.ended) + 1)
+        /\ \A k \in 1..Len(d.ended) : d'.ended[k] = d.ended[k]
+        /\ d'.ended[Len(d.ended) + 1] = <<n, phase>>
+    <2>1. Append(d.ended, <<n, phase>>) \in Seq((1..MaxRevision) \X EndPhases)
+          /\ Len(Append(d.ended, <<n, phase>>)) = Len(d.ended) + 1
+          /\ \A k \in 1..Len(d.ended) : Append(d.ended, <<n, phase>>)[k] = d.ended[k]
+          /\ Append(d.ended, <<n, phase>>)[Len(d.ended) + 1] = <<n, phase>>
+      BY <1>5, AppendProperties
+    <2>2. DOMAIN Append(d.ended, <<n, phase>>) = 1..(Len(d.ended) + 1)
+      BY <2>1, LenProperties
+    <2> QED
+      BY <1>4, <2>1, <2>2
+  <1>7. TypeInv'
+    BY <1>1, <1>4, <1>6
+  <1>8. CurrentConverged' /\ ServesCurrent'
+    BY <1>1, <1>4 DEF CurrentConverged, ServesCurrent
+  <1>9. CurrentCommitted'
+    <2> SUFFICES ASSUME d'.cur # 0, UpdateFailed(d', d'.cur) PROVE FALSE
+      BY DEF CurrentCommitted
+    <2>1. \E k \in DOMAIN d'.ended : d'.ended[k] = <<d.cur, "rolled_back">> \/ d'.ended[k] = <<d.cur, "abandoned">>
+      BY <1>4 DEF UpdateFailed, UpdateEnded
+    <2>2. PICK k \in DOMAIN d'.ended : d'.ended[k] = <<d.cur, "rolled_back">> \/ d'.ended[k] = <<d.cur, "abandoned">>
+      BY <2>1
+    <2>3. Len(d.ended) \in Nat /\ DOMAIN d.ended = 1..Len(d.ended)
+      BY LenProperties
+    <2>4. CASE k = Len(d.ended) + 1
+      BY <2>2, <2>4, <1>6, <1>3
+    <2>5. CASE k \in 1..Len(d.ended)
+      <3>1. d.ended[k] = <<d.cur, "rolled_back">> \/ d.ended[k] = <<d.cur, "abandoned">>
+        BY <2>2, <2>5, <1>6
+      <3>2. UpdateFailed(d, d.cur)
+        BY <3>1, <2>3, <2>5 DEF UpdateFailed, UpdateEnded
+      <3> QED
+        BY <3>2, <1>4 DEF CurrentCommitted
+    <2> QED
+      BY <2>2, <2>3, <2>4, <2>5, <1>6
+  <1> QED
+    BY <1>7, <1>8, <1>9
+
+LEMMA StepConverge ==
+  ASSUME IndInv, Converge
+  PROVE  IndInv'
+  <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
+  <1> DEFINE n == CHOOSE x \in Converging : TRUE
+             inp == [k |-> "converged", rev |-> n]
+  <1>1. leader /\ Converging # {} /\ Allowed(d, inp) /\ d' = Step(d, inp, {})
+        /\ serves' = n /\ leader' = leader
+    BY DEF Converge
+  <1>2. n \in DOMAIN d.revs /\ n \in 1..MaxRevision /\ ~UpdateFailed(d, n)
+    BY <1>1 DEF Converging, Allowed, ConvergeAllowed
+  <1> DEFINE d0 == SetRev(d, n, [d.revs[n] EXCEPT !.result = "converged"])
+             d1 == [d0 EXCEPT !.cur = n]
+  <1>3. d' = Prune(d1)
+    <2>1. inp.k \in RevisionInputs
+      BY DEF RevisionInputs
+    <2>2. Step(d, inp, {}) = RevisionStep(d, inp)
+      BY <2>1, StepRevision
+    <2> QED
+      BY <1>1, <2>2 DEF RevisionStep
+  <1>4. /\ DaemonShape(d0) /\ d0.active = FALSE /\ d0.ended = d.ended
+        /\ DOMAIN d0.revs = DOMAIN d.revs
+        /\ \A m \in DOMAIN d.revs :
+             d0.revs[m] = IF m = n THEN [d.revs[n] EXCEPT !.result = "converged"] ELSE d.revs[m]
+    BY <1>2, SetRevShape
+  <1>5. /\ DaemonShape(d1) /\ d1.active = FALSE /\ d1.cur = n /\ d1.ended = d.ended /\ d1.revs = d0.revs
+    BY <1>4 DEF DaemonShape
+  <1>6. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = n /\ d'.ended = d.ended
+        /\ DOMAIN d'.revs \subseteq DOMAIN d.revs
+        /\ \A m \in DOMAIN d'.revs : d'.revs[m] = d0.revs[m]
+        /\ n \in DOMAIN d'.revs
+    BY <1>2, <1>3, <1>4, <1>5, PruneProps
+  <1>7. [d.revs[n] EXCEPT !.result = "converged"] \in [result : RevResults]
+        /\ [d.revs[n] EXCEPT !.result = "converged"].result = "converged"
+    BY <1>2 DEF RevResults
+  <1>8. TypeInv'
+    BY <1>1, <1>2, <1>4, <1>6, <1>7
+  <1>9. CurrentConverged'
+    BY <1>2, <1>4, <1>6, <1>7 DEF CurrentConverged
+  <1>10. CurrentCommitted'
+    BY <1>2, <1>6 DEF CurrentCommitted, UpdateFailed, UpdateEnded
+  <1>11. ServesCurrent'
+    BY <1>1, <1>6 DEF ServesCurrent
+  <1> QED
+    BY <1>8, <1>9, <1>10, <1>11
+
+LEMMA StepEnd ==
+  ASSUME IndInv, End
+  PROVE  IndInv'
+  <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
+  <1> DEFINE n == CHOOSE x \in Converging : TRUE
+             inp == [k |-> "ended", rev |-> n, outcome |-> "rolled_back"]
+  <1>1. leader /\ Converging # {} /\ d' = Step(d, inp, {}) /\ serves' = serves /\ leader' = leader
+    BY DEF End
+  <1>2. n \in DOMAIN d.revs /\ d.revs[n].result = "converging" /\ n # d.cur
+    BY <1>1 DEF Converging, CurrentConverged
+  <1>3. d' = SetRev(d, n, [d.revs[n] EXCEPT !.result = "rolled_back"])
+    <2>1. inp.k \in RevisionInputs
+      BY DEF RevisionInputs
+    <2>2. Step(d, inp, {}) = RevisionStep(d, inp)
+      BY <2>1, StepRevision
+    <2> QED
+      BY <1>1, <2>2 DEF RevisionStep
+  <1>4. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = d.cur /\ d'.ended = d.ended
+        /\ DOMAIN d'.revs = DOMAIN d.revs
+        /\ \A m \in DOMAIN d.revs :
+             d'.revs[m] = IF m = n THEN [d.revs[n] EXCEPT !.result = "rolled_back"] ELSE d.revs[m]
+    BY <1>2, <1>3, SetRevShape
+  <1>5. [d.revs[n] EXCEPT !.result = "rolled_back"] \in [result : RevResults]
+    BY <1>2 DEF RevResults
+  <1>6. TypeInv'
+    BY <1>1, <1>4, <1>5
+  <1>7. CurrentConverged' /\ CurrentCommitted' /\ ServesCurrent'
+    BY <1>1, <1>2, <1>4 DEF CurrentConverged, CurrentCommitted, UpdateFailed, UpdateEnded, ServesCurrent
+  <1> QED
+    BY <1>6, <1>7
+
+LEMMA StepDiscard ==
+  ASSUME IndInv, NEW n \in 1..MaxRevision, Discard(n)
+  PROVE  IndInv'
+  <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
+  <1>1. n \in DOMAIN d.revs /\ n # d.cur /\ n \notin Converging
+        /\ d' = [d EXCEPT !.revs = [x \in DOMAIN @ \ {n} |-> @[x]]]
+        /\ serves' = serves /\ leader' = leader
+    BY DEF Discard
+  <1>2. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = d.cur /\ d'.ended = d.ended
+        /\ DOMAIN d'.revs = DOMAIN d.revs \ {n}
+        /\ \A m \in DOMAIN d'.revs : d'.revs[m] = d.revs[m]
+    BY <1>1 DEF DaemonShape
+  <1>3. TypeInv'
+    BY <1>1, <1>2
+  <1>4. CurrentConverged' /\ CurrentCommitted' /\ ServesCurrent'
+    BY <1>1, <1>2 DEF CurrentConverged, CurrentCommitted, UpdateFailed, UpdateEnded, ServesCurrent
+  <1> QED
+    BY <1>3, <1>4
+
+LEMMA StepCrash ==
+  ASSUME IndInv, Crash
+  PROVE  IndInv'
+  BY DEF Crash, IndInv, TypeInv, TypeOK, CurrentConverged, CurrentCommitted, ServesCurrent
+
+LEMMA StepRestart ==
+  ASSUME IndInv, Restart
+  PROVE  IndInv'
+  <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
+  <1> DEFINE abInp == [k |-> "abandon"]
+             d1 == Step(d, abInp, {})
+  <1>1. ~leader /\ leader' = TRUE
+        /\ IF d.cur = 0 THEN d' = d1 /\ serves' = 0
+           ELSE LET n == d1.cur
+                    inp == [k |-> "start", rev |-> n]
+                IN Allowed(d1, inp) /\ d' = Step(d1, inp, {}) /\ serves' = n
+    BY DEF Restart
+  <1>2. d1 = [d EXCEPT !.revs = [m \in DOMAIN d.revs |->
+                                   IF d.revs[m].result = "converging"
+                                   THEN [d.revs[m] EXCEPT !.result = "abandoned"]
+                                   ELSE d.revs[m]]]
+    <2>1. abInp.k \in RevisionInputs
+      BY DEF RevisionInputs
+    <2>2. Step(d, abInp, {}) = RevisionStep(d, abInp)
+      BY <2>1, StepRevision
+    <2> QED
+      BY <2>2 DEF RevisionStep
+  <1>3. /\ DaemonShape(d1) /\ d1.active = FALSE /\ d1.cur = d.cur /\ d1.ended = d.ended
+        /\ DOMAIN d1.revs = DOMAIN d.revs
+        /\ \A m \in DOMAIN d.revs :
+             d1.revs[m] = IF d.revs[m].result = "converging"
+                          THEN [d.revs[m] EXCEPT !.result = "abandoned"]
+                          ELSE d.revs[m]
+    BY <1>2 DEF DaemonShape
+  <1>4. d' = d1 /\ serves' = d.cur
+    <2>1. CASE d.cur = 0
+      BY <2>1, <1>1
+    <2>2. CASE d.cur # 0
+      <3> DEFINE inp == [k |-> "start", rev |-> d1.cur]
+      <3>1. inp.k \in RevisionInputs
+        BY DEF RevisionInputs
+      <3>2. Step(d1, inp, {}) = RevisionStep(d1, inp)
+        BY <3>1, StepRevision
+      <3>3. RevisionStep(d1, inp) = d1
+        BY DEF RevisionStep
+      <3> QED
+        BY <2>2, <1>1, <1>3, <3>2, <3>3
+    <2> QED
+      BY <2>1, <2>2
+  <1>5. \A m \in DOMAIN d.revs : d1.revs[m] \in [result : RevResults]
+    BY <1>3 DEF RevResults
+  <1>6. TypeInv'
+    BY <1>1, <1>3, <1>4, <1>5
+  <1>7. CurrentConverged'
+    BY <1>3, <1>4 DEF CurrentConverged
+  <1>8. CurrentCommitted'
+    BY <1>3, <1>4 DEF CurrentCommitted, UpdateFailed, UpdateEnded
+  <1>9. ServesCurrent'
+    BY <1>1, <1>3, <1>4 DEF ServesCurrent
+  <1> QED
+    BY <1>6, <1>7, <1>8, <1>9
+
+LEMMA Stutter ==
+  ASSUME IndInv, UNCHANGED vars
+  PROVE  IndInv'
+  BY DEF vars, IndInv, TypeInv, TypeOK, DaemonShape, CurrentConverged, CurrentCommitted,
+         UpdateFailed, UpdateEnded, ServesCurrent
+
+THEOREM IndStep == IndInv /\ [Next]_vars => IndInv'
+  <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE IndInv'
+    OBVIOUS
+  <1>1. CASE Begin
+    BY <1>1, StepBegin
+  <1>2. CASE Converge
+    BY <1>2, StepConverge
+  <1>3. CASE End
+    BY <1>3, StepEnd
+  <1>4. CASE Crash
+    BY <1>4, StepCrash
+  <1>5. CASE Restart
+    BY <1>5, StepRestart
+  <1>6. CASE \E phase \in {"committed", "rolled_back", "abandoned"} : Ends(phase)
+    BY <1>6, StepEnds DEF EndPhases
+  <1>7. CASE \E n \in 1..MaxRevision : Discard(n)
+    BY <1>7, StepDiscard
+  <1>8. CASE UNCHANGED vars
+    BY <1>8, Stutter
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
+
+THEOREM Invariant == Spec => []IndInv
+  <1>1. Init => IndInv
+    BY InitInv
+  <1>2. IndInv /\ [Next]_vars => IndInv'
+    BY IndStep
+  <1> QED
+    BY <1>1, <1>2, PTL DEF Spec
+
+THEOREM Safe == Spec => [](CurrentConverged /\ CurrentCommitted /\ ServesCurrent)
+  <1>1. IndInv => CurrentConverged /\ CurrentCommitted /\ ServesCurrent
+    BY InvSafe
+  <1> QED
+    BY <1>1, Invariant, PTL
+=============================================================================

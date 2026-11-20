@@ -161,19 +161,17 @@ Stopped(env, l) ==
     ELSE EndRequests([env EXCEPT !.eng[l].life = "stopped",
                                  !.exits = Append(@, [k |-> "exit", host |-> Info[l].host, launch |-> l])], l)
 
-RECURSIVE Deliver(_, _)
-Deliver(env, out) ==
-    IF out = << >> THEN env
-    ELSE LET m == Head(out)
-             e1 == CASE m.k \in {"prepare", "switch", "commit", "rollback", "promote", "drain", "grow", "room"} ->
-                          [env EXCEPT !.cmds[m.to] = Append(@, m)]
-                     [] m.k = "spawn" ->
-                          IF m.refused THEN env ELSE [env EXCEPT !.eng[m.launch].life = "starting"]
-                     [] m.k = "claim" -> IF m.refused THEN env ELSE ClaimEffect(env, m)
-                     [] m.k = "stop" -> Stopped(env, m.launch)
-                     [] m.k = "serve" -> [env EXCEPT !.served = m.epoch]
-                     [] OTHER -> env
-         IN Deliver(e1, Tail(out))
+DeliverOne(env, m) ==
+    CASE m.k \in {"prepare", "switch", "commit", "rollback", "promote", "drain", "grow", "room"} ->
+           [env EXCEPT !.cmds[m.to] = Append(@, m)]
+      [] m.k = "spawn" ->
+           IF m.refused THEN env ELSE [env EXCEPT !.eng[m.launch].life = "starting"]
+      [] m.k = "claim" -> IF m.refused THEN env ELSE ClaimEffect(env, m)
+      [] m.k = "stop" -> Stopped(env, m.launch)
+      [] m.k = "serve" -> [env EXCEPT !.served = m.epoch]
+      [] OTHER -> env
+
+Deliver(env, out) == Fold(out, env, DeliverOne)
 
 \* The daemon acts on `input` with the exits `xs` still queued after it took its own and the
 \* engines as `engines` states them; the nodes refuse any of `Refusals` meanwhile.
@@ -255,9 +253,9 @@ Receive(l) ==
     /\ LET m == Head(cmds[l])
            e == eng[l]
        IN /\ cmds' = [cmds EXCEPT ![l] = Tail(@)]
-          /\ CASE ~Alive(l) ->
-                    UNCHANGED <<eng, reports, stream, graph, released, switching, pages>>
-               [] m.k = "prepare" /\ e.life = "serving" /\ e.gst = "steady" ->
+          /\ IF ~Alive(l) THEN
+                UNCHANGED <<eng, reports, stream, graph, released, switching, pages>>
+             ELSE CASE m.k = "prepare" /\ e.life = "serving" /\ e.gst = "steady" ->
                     /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].next = e.numbered + 1,
                                           ![l].numbered = e.numbered + 1]
                     /\ UNCHANGED <<reports, stream, graph, released, switching, pages>>
