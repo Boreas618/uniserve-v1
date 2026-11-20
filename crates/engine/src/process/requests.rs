@@ -50,16 +50,16 @@ type Media = Option<Arc<dyn ArtifactMedia>>;
 /// One accepted request's stream: where its events go and what a takeover replays.
 pub(crate) struct RequestStream {
     /// The daemon front its events go to: the one that submitted it, until a `Takeover` moves it.
-    pub(crate) front: usize,
+    front: usize,
     /// The identity that front gives the request, which its events carry there.
-    pub(crate) local: RequestId,
+    local: RequestId,
     /// The scheduler that serves it, which its commands go to.
-    pub(crate) scheduler: usize,
+    scheduler: usize,
     /// The events written for it so far: the position a takeover names and a consumer reports.
-    pub(crate) sent: u64,
+    sent: u64,
     /// The events past the last position its consumer reported consumed, each at its position
     /// with the artifact bytes it travels with: positions `sent - kept.len() + 1 ..= sent`.
-    pub(crate) kept: VecDeque<(u64, wire::Event, Media)>,
+    kept: VecDeque<(u64, wire::Event, Media)>,
 }
 
 impl RequestStream {
@@ -73,6 +73,36 @@ impl RequestStream {
             sent: 0,
             kept: VecDeque::new(),
         }
+    }
+
+    /// The daemon front this stream currently sends events to.
+    pub(crate) fn front(&self) -> usize {
+        self.front
+    }
+
+    /// The request identity under which the current front addresses this stream.
+    pub(crate) fn local(&self) -> RequestId {
+        self.local
+    }
+
+    /// The scheduler serving this stream's request.
+    pub(crate) fn scheduler(&self) -> usize {
+        self.scheduler
+    }
+
+    /// Moves this stream to `front` under `local` and consumes events up to `from`, returning
+    /// the previous `(front, local)` pair, the scheduler index, and the newly consumed credit.
+    pub(crate) fn rebind(
+        &mut self,
+        front: usize,
+        local: RequestId,
+        from: u64,
+    ) -> ((usize, RequestId), usize, u64) {
+        let previous = (self.front, self.local);
+        self.front = front;
+        self.local = local;
+        let taken = self.consume(from);
+        (previous, self.scheduler, taken)
     }
 
     /// The position the request's consumer reported it consumed.
@@ -292,7 +322,7 @@ impl MainProcess {
             .map_or(0, |engine| engine.schedulers.len());
         let mut in_flight = vec![0_u32; count];
         for stream in self.streams.values() {
-            if let Some(held) = in_flight.get_mut(stream.scheduler) {
+            if let Some(held) = in_flight.get_mut(stream.scheduler()) {
                 *held = held.saturating_add(1);
             }
         }
@@ -336,7 +366,7 @@ impl MainProcess {
                 let Some(stream) = self.streams.get_mut(&id) else {
                     return;
                 };
-                let (scheduler, taken) = (stream.scheduler, stream.consume(consumed.events));
+                let (scheduler, taken) = (stream.scheduler(), stream.consume(consumed.events));
                 return self.return_credit(id, scheduler, taken);
             }
             Kind::Takeover(_) => return,
@@ -345,7 +375,7 @@ impl MainProcess {
                     return;
                 };
                 let tokens = u32::try_from(acknowledge.output_tokens).unwrap_or(u32::MAX);
-                (stream.scheduler, Message::Acknowledge(id, tokens))
+                (stream.scheduler(), Message::Acknowledge(id, tokens))
             }
             Kind::Cancel(_) => return self.finish(id, FinishReason::Cancelled),
             Kind::Stop(_) => return self.finish(id, FinishReason::Stop),
@@ -371,7 +401,7 @@ impl MainProcess {
     /// Ends the admitted request `id` for `reason`: its scheduler ends it.
     fn finish(&mut self, id: RequestId, reason: FinishReason) {
         if let Some(stream) = self.streams.get(&id)
-            && let Some(inbox) = self.inbox_of(stream.scheduler)
+            && let Some(inbox) = self.inbox_of(stream.scheduler())
         {
             let _ = inbox.send(Message::Cancel(id, reason));
         }
@@ -429,11 +459,9 @@ impl MainProcess {
         };
         match stream.replay(from) {
             Ok(replay) => {
-                self.named.remove(&(stream.front, stream.local));
-                stream.front = front;
-                stream.local = local;
+                let (previous, scheduler, taken) = stream.rebind(front, local, from);
+                self.named.remove(&previous);
                 self.named.insert((front, local), id);
-                let (scheduler, taken) = (stream.scheduler, stream.consume(from));
                 for (mut event, media) in replay {
                     // The journal holds the events as the previous front read them.
                     event.request = local.0;
@@ -469,11 +497,11 @@ impl MainProcess {
                 c"uniserve.process.event"
             };
             let _range = crate::profiling::ranges::range(name, Some(id.0));
-            let (event, media) = event.to_wire(stream.local);
+            let (event, media) = event.to_wire(stream.local());
             stream.record(event.clone(), media.clone());
-            let front = stream.front;
+            let front = stream.front();
             if terminal {
-                let local = stream.local;
+                let local = stream.local();
                 self.streams.remove(&id);
                 self.named.remove(&(front, local));
             }
@@ -502,7 +530,7 @@ impl MainProcess {
         self.named.clear();
         let streams = std::mem::take(&mut self.streams)
             .into_values()
-            .map(|stream| (stream.local, stream.front));
+            .map(|stream| (stream.local(), stream.front()));
         for (id, front) in streams.chain(held).collect::<Vec<_>>() {
             let (event, _) = lost.to_wire(id);
             self.send(front, from_engine::Kind::Event(event), None);
@@ -590,7 +618,8 @@ mod tests {
     use proto::request::wire::{command, to_engine};
     use service::Connection;
 
-    use super::super::start::{Engine, SchedulerThread, step_budget};
+    use super::super::shapes::step_budget;
+    use super::super::start::{Engine, SchedulerThread};
     use super::super::{Input, shapes};
     use super::*;
 
@@ -829,7 +858,7 @@ mod tests {
                 32,
                 "the predecessor reported first: {report_first}"
             );
-            assert_eq!(main.streams[&ENGINE].front, 1);
+            assert_eq!(main.streams[&ENGINE].front(), 1);
         }
     }
 

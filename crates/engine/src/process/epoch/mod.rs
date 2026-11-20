@@ -23,11 +23,12 @@
 //! model that keeps a recurrent state keeps its state blocks in the KV region beside its pages,
 //! so every job names a KV region whose memory the ranks change.
 
-use std::sync::Mutex;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::memory::cache::info::CacheTable;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::ParallelConfig;
 use proto::request::MigrationCause;
@@ -35,11 +36,10 @@ use service::lock;
 use storage::Segment;
 use storage::runtime::{GroupId, Open, Opened, Tier};
 
-use super::operations::{resume, stopped};
 use crate::memory::client::StorageClient;
 use crate::memory::room::RoomAsk;
 use crate::process::binding::{Released, WeightBinding};
-use crate::scheduler::Message;
+use crate::scheduler::{self, Message};
 
 /// Starts the drain of every scheduler (`specs/scheduler-design.md` §3.8): each admits nothing
 /// new from here on, ends its waiting requests as migratable at once and its running ones by
@@ -715,6 +715,248 @@ pub(super) fn grow_regions(
             Ok((number, reached))
         })
         .collect()
+}
+
+/// The scheduler at `index` of the session's has stopped: its thread ended, on a fault it
+/// reported itself (`Output::Failed`) or at its shutdown.
+pub(super) fn stopped(index: usize) -> anyhow::Error {
+    anyhow!("scheduler {index} has stopped")
+}
+
+/// Sends every scheduler the message `message` makes with a reply channel, then waits for every
+/// reply, and returns them in the schedulers' order. Every scheduler is asked before any reply is
+/// waited for, so they respond at once.
+///
+/// # Errors
+///
+/// When a scheduler has stopped before it replied.
+pub(super) fn ask<T>(
+    schedulers: &[Sender<Message>],
+    message: impl Fn(Sender<T>) -> Message,
+) -> Result<Vec<T>> {
+    let mut replies = Vec::with_capacity(schedulers.len());
+    for (index, inbox) in schedulers.iter().enumerate() {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        inbox.send(message(reply)).map_err(|_| stopped(index))?;
+        replies.push((index, replied));
+    }
+
+    replies
+        .into_iter()
+        .map(|(index, replied)| replied.recv().map_err(|_| stopped(index)))
+        .collect()
+}
+
+/// The first refusal among the schedulers' replies, naming the scheduler and `what` it refused.
+///
+/// # Errors
+///
+/// The first scheduler's refusal.
+pub(super) fn every(replies: Vec<Result<(), scheduler::Error>>, what: &str) -> Result<()> {
+    for (index, reply) in replies.into_iter().enumerate() {
+        reply.map_err(|error| anyhow!("scheduler {index} refused {what}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Sends `Resume` to every scheduler: each forms batches again from its next step, and one a
+/// drain parked admits again. A scheduler that has stopped reported its own end.
+pub(super) fn resume(schedulers: &[Sender<Message>]) {
+    for inbox in schedulers {
+        let _ = inbox.send(Message::Resume);
+    }
+}
+
+/// Runs `work` at one batch boundary of every scheduler (`specs/scheduler-design.md` §2.4): each
+/// is sent `Pause`, the work runs once every one replied that it has no batch in flight, and each
+/// is sent `Resume`, whether the work, or a pause, failed or not. The schedulers keep taking
+/// their messages while paused, so the work may send them `SetPolicy`, `Flush` or `Resize` and
+/// wait for the replies.
+///
+/// # Errors
+///
+/// What the work fails with, or a scheduler that stopped before it paused; the work does not
+/// run then.
+pub(crate) fn at_boundary<T>(
+    schedulers: &[Sender<Message>],
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let paused = ask(schedulers, Message::Pause);
+    let done = paused.and_then(|_| work());
+
+    resume(schedulers);
+    done
+}
+
+/// Coordinates a peer process's staged module load with the scheduler node's batch boundary so
+/// `cuLibraryLoadData` / `cuKernelGetFunction` never run on a peer while TP/EP collectives are in
+/// flight.
+///
+/// The peer's preparation thread compiles and reads modules off-boundary, then calls
+/// [`Self::stage_and_wait`] (when at least one uncached module needs a CUDA driver load) or
+/// [`Self::finish_early`] (when nothing needs loading or staging failed). The peer's operations
+/// thread handles [`DataOperation::AwaitModules`] and [`DataOperation::LoadModules`] from the
+/// scheduler node.
+#[derive(Default)]
+pub(crate) struct PeerModules {
+    state: Mutex<PeerModulesState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct PeerModulesState {
+    closed: bool,
+    entries: HashMap<u64, StagedPeer>,
+}
+
+enum StagedPeer {
+    /// Host staging succeeded; `load` is `Some` when a CUDA driver load is needed at the boundary.
+    Ready {
+        load: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+        done: Option<Sender<Result<()>>>,
+    },
+    /// Host staging failed before reaching the boundary.
+    Failed(String),
+    /// The generation was discarded or cancelled before the boundary ran.
+    Cancelled,
+}
+
+impl PeerModules {
+    /// Records that generation `generation` finished host staging without needing a CUDA driver
+    /// load (`Ok(())`) or failed before loading (`Err(reason)`).
+    pub(crate) fn finish_early(&self, generation: u64, result: std::result::Result<(), String>) {
+        let mut state = lock(&self.state);
+        if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
+            return;
+        }
+        let entry = match result {
+            Ok(()) => StagedPeer::Ready {
+                load: None,
+                done: None,
+            },
+            Err(reason) => StagedPeer::Failed(reason),
+        };
+        state.entries.insert(generation, entry);
+        self.changed.notify_all();
+    }
+
+    /// Publishes `load` for generation `generation` and waits until the scheduler node executes it
+    /// inside a batch boundary (`DataOperation::LoadModules`) or the generation is cancelled.
+    pub(crate) fn stage_and_wait(
+        &self,
+        generation: u64,
+        load: Box<dyn FnOnce() -> Result<()> + Send>,
+    ) -> Result<()> {
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        {
+            let mut state = lock(&self.state);
+            if state.closed {
+                bail!("the peer closed before loading generation {generation}'s modules");
+            }
+            if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
+                bail!("generation {generation} was discarded before its modules loaded");
+            }
+            state.entries.insert(
+                generation,
+                StagedPeer::Ready {
+                    load: Some(load),
+                    done: Some(done_tx),
+                },
+            );
+            self.changed.notify_all();
+        }
+        done_rx.recv().map_err(|_| {
+            anyhow!("generation {generation} was cancelled before its modules loaded")
+        })?
+    }
+
+    /// Waits on the peer's operations thread until host staging for `generation` completes and
+    /// returns whether `DataOperation::LoadModules` must run inside the scheduler node's boundary.
+    pub(crate) fn await_staged(&self, generation: u64, bound: Duration) -> Result<bool> {
+        let deadline = Instant::now() + bound;
+        let mut state = lock(&self.state);
+        loop {
+            if state.closed {
+                bail!("the peer closed while waiting for generation {generation}'s modules");
+            }
+            match state.entries.get(&generation) {
+                Some(StagedPeer::Ready { load, .. }) => {
+                    let needs_load = load.is_some();
+                    if !needs_load {
+                        state.entries.remove(&generation);
+                    }
+                    return Ok(needs_load);
+                }
+                Some(StagedPeer::Failed(reason)) => {
+                    let reason = reason.clone();
+                    state.entries.remove(&generation);
+                    bail!("staging generation {generation}'s modules failed: {reason}");
+                }
+                Some(StagedPeer::Cancelled) => {
+                    state.entries.remove(&generation);
+                    bail!("generation {generation} was cancelled while staging its modules");
+                }
+                None => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "this process did not stage generation {generation}'s modules within {} s",
+                    bound.as_secs()
+                );
+            }
+            let (guard, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+
+    /// Executes the staged CUDA module load for `generation` (called while the scheduler node
+    /// holds a batch boundary) and delivers the outcome to both the peer's preparation thread and
+    /// the scheduler node.
+    pub(crate) fn run_load(&self, generation: u64) -> Result<()> {
+        let entry = lock(&self.state).entries.remove(&generation);
+        let Some(StagedPeer::Ready { load, done }) = entry else {
+            return Ok(());
+        };
+        let result = match load {
+            Some(load) => load(),
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                if let Some(done) = done {
+                    let _ = done.send(Ok(()));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if let Some(done) = done {
+                    let _ = done.send(Err(anyhow!("{message}")));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Cancels any pending staged load for `generation`, waking both the preparation thread and
+    /// the peer operations thread.
+    pub(crate) fn cancel(&self, generation: u64) {
+        let mut state = lock(&self.state);
+        state.entries.insert(generation, StagedPeer::Cancelled);
+        self.changed.notify_all();
+    }
+
+    /// Marks the peer closed, waking any waiting thread so shutdown never blocks.
+    pub(crate) fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.entries.clear();
+        self.changed.notify_all();
+    }
 }
 
 #[cfg(test)]

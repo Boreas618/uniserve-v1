@@ -51,12 +51,11 @@
 //! [`Engine::close`] ends the epoch in the order its parts depend on one another: the schedulers,
 //! then the workers, the peer links, the session, and the devices' contexts.
 
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::batch::Phase;
 use crate::batch::{Capacity, Generations};
 use crate::executor::Route;
 use crate::executor::messages::{FromPeer, MainProcessResponse};
@@ -69,25 +68,23 @@ use anyhow::{Context as _, Result, bail};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
 use platform::DeviceId;
-use proto::config::{
-    DeviceKind, EngineArgs, EngineConfig, SchedulerConfig, Tuning, WorkerGroupConfig,
-};
+use proto::config::{DeviceKind, EngineArgs, SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::request::{GenerationFeatures, GenerationLimits};
 use storage::QueuePair;
 use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
-    Backing, FIRST_GENERATION, LoadedRank, Meeting, Place, Resolved, bind, capacities,
-    group_numbers, keep_warm_slots, kept_regions, layout, load_ranks, open_ranks, served, spawn,
+    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Resolved, bind,
+    capacities, group_numbers, keep_warm_slots, kept_regions, layout, load_ranks, open_ranks,
+    served, spawn, standby,
 };
+use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
 use crate::executor::{Executor, Shadow, WorkerExecutor};
 use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::memory::room::RoomAsk;
 use crate::parallel::Rendezvous;
 use crate::process::binding::{Target as LoadTarget, WeightBinding};
-use crate::process::ranks::rank::ModelRunner;
-use crate::process::ranks::rank::text::Keys;
 use crate::scheduler::{Ceilings, ceilings};
 use crate::scheduler::{Message, Output, Scheduler};
 
@@ -134,7 +131,7 @@ pub struct Engine {
     pub(crate) prepared: Option<Sender<operations::Preparation>>,
     /// On a peer, synchronizes staged module loads with the scheduler node's batch boundary so
     /// `cuLibraryLoadData` / `cuKernelGetFunction` never run concurrently with active collectives.
-    pub(crate) peer_modules: Option<Arc<operations::PeerModules>>,
+    pub(crate) peer_modules: Option<Arc<epoch::PeerModules>>,
     /// Whether every peer link still serves, which ends the process when one is lost.
     pub(crate) liveness: Option<Arc<Liveness>>,
     /// CUPTI's always-on counters of the ranks' streams and of the threads that wait for the
@@ -947,7 +944,7 @@ fn start_peer(
         .context("responding to the scheduler node's session")?;
 
     let (prepared, preparations) = crossbeam_channel::unbounded();
-    let peer_modules = Arc::new(operations::PeerModules::default());
+    let peer_modules = Arc::new(epoch::PeerModules::default());
     // A peer runs no scheduler: its step values are the launch's until the scheduler node relays
     // a revision's, which its control thread takes (its watchdog's bound, its report period, its
     // NVTX ranges); it waits for its own preparation of a generation within their comparison
@@ -1008,90 +1005,6 @@ fn start_peer(
         counters: Arc::new(Mutex::new(counters)),
         streams: Arc::new(streams),
     })
-}
-
-/// The tokens one scheduling step holds (`SchedulerConfig::max_num_batched_tokens`, SD §7.1): the
-/// deployment's `max_num_batched_tokens`; when it states none, what the workers' captured buckets
-/// bounds a step to, the widest prefill bucket of `ceilings`; and the longest sequence only when
-/// no group captured a prefill bucket. A scheduler budgets each step by the step values it
-/// reads, and by this figure where they state no token budget (`scheduler::Budget`).
-pub(crate) fn step_budget(config: &EngineConfig, ceilings: &Ceilings) -> usize {
-    // A deployment that captured no prefill bucket (a media pipeline) admits its longest
-    // sequence in one step.
-    let captured = match ceilings.tokens {
-        u32::MAX => usize::try_from(config.model.max_model_len).unwrap_or(usize::MAX),
-        tokens => usize::try_from(tokens).unwrap_or(usize::MAX),
-    };
-    config
-        .max_num_batched_tokens
-        .map_or(captured, NonZeroUsize::get)
-        .max(1)
-}
-
-/// `configured`, the generation limits a launch states, lowered to what the worker groups of
-/// `capacities`, whose captured buckets bound `ceilings`, were sized for: the limits the engine
-/// checks requests against and reports to its daemon.
-///
-/// An image encoding of a kind no group computes (`VisionEncode`, `LatentEncode`) has no
-/// capacity: its grid tokens and feature bytes are zero, and so are the encoder cache's entries
-/// when no group encodes at all. An encoding a group computes is written whole by one prefill
-/// into the cache, so its grid takes at most the tokens a step's budget holds, and its features
-/// the bytes of that many tokens of the widest row a group of that kind writes
-/// (`Capacity::feature_bytes`).
-pub(super) fn lowered(
-    configured: GenerationLimits,
-    capacities: &[(GroupId, Capacity)],
-    ceilings: &Ceilings,
-) -> GenerationLimits {
-    let mut limits = configured;
-    let tokens = ceilings.tokens;
-
-    // The grid tokens and the feature bytes a group of the kind that computes `phase` holds;
-    // nothing when no group does.
-    let held = |phase: Phase, grid: u32, bytes: u64| -> (u32, u64) {
-        let rows = capacities
-            .iter()
-            .map(|(_, capacity)| capacity)
-            .filter(|capacity| capacity.serves(phase))
-            .map(|capacity| u64::from(capacity.feature_bytes))
-            .max();
-        match rows {
-            Some(row) => {
-                let grid = grid.min(tokens);
-                (grid, bytes.min(u64::from(grid).saturating_mul(row)))
-            }
-            None => (0, 0),
-        }
-    };
-    (limits.max_vit_grid_tokens, limits.max_vision_feature_bytes) = held(
-        Phase::VisionEncode,
-        limits.max_vit_grid_tokens,
-        limits.max_vision_feature_bytes,
-    );
-    (limits.max_vae_grid_tokens, limits.max_latent_feature_bytes) = held(
-        Phase::LatentEncode,
-        limits.max_vae_grid_tokens,
-        limits.max_latent_feature_bytes,
-    );
-
-    let encodes = capacities.iter().any(|(_, capacity)| {
-        capacity.serves(Phase::VisionEncode) || capacity.serves(Phase::LatentEncode)
-    });
-    if !encodes {
-        limits.encoder_cache_entries = 0;
-    }
-    limits
-}
-
-/// Whether `launch` starts a standby of its epoch's serving engine: it succeeds an engine of its
-/// own epoch (a switch's target succeeds another epoch's), whose regions it maps and whose
-/// reservations in the GPUs' quotas the Storage Server keeps for the process that replaces it.
-/// It reserves its warm process and grows its regions once it is promoted.
-pub(super) fn standby(launch: &EngineArgs) -> bool {
-    launch
-        .predecessor
-        .as_ref()
-        .is_some_and(|predecessor| predecessor.epoch == launch.epoch)
 }
 
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, all
@@ -1189,30 +1102,8 @@ fn instrument(
 
     // A start of no device places no stamp, so its graphs carry none.
     if let Some(compiler) = compiler
-        && !model_runner.devices().is_empty()
+        && let Some(kernels) = model_runner.compile_range_markers(compiler)?
     {
-        let sources = [
-            (
-                kernels::range_marker::SOURCE,
-                kernels::range_marker::stamp(),
-            ),
-            (
-                kernels::range_marker::SOURCE,
-                kernels::range_marker::clock(),
-            ),
-        ];
-        let kernels = model_runner
-            .devices()
-            .iter()
-            .map(|&device| {
-                let images = compiler.images(device, &sources)?;
-                let kernels = crate::profiling::markers::Kernels {
-                    stamp: Arc::clone(&images[0]),
-                    clock: Arc::clone(&images[1]),
-                };
-                Ok((device, kernels))
-            })
-            .collect::<Result<Vec<_>>>()?;
         let markers = crate::profiling::markers::Markers::install(kernels, crate::probes::close)
             .context("installing the range markers")?;
         markers.place(0, crate::probes::device(package));

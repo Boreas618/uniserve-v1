@@ -50,7 +50,8 @@ use proto::config::WorkerGroupConfig;
 use storage::runtime::Segments;
 use tensor::DType;
 
-use super::ModelRunner;
+use super::model::ModelRunner;
+use crate::runner::causal_lm::speculation::DraftPool;
 
 /// What a profile run states of a rank's runner, which the division sizes the rank's pools by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,7 +93,7 @@ impl ModelRunner {
     /// When the driver cannot tell a device's peer access.
     pub(crate) fn peers(&self, device: DeviceId) -> Result<Vec<DeviceId>> {
         let served: Vec<DeviceId> = self
-            .launch()
+            .launch
             .devices
             .iter()
             .filter_map(|&ordinal| i32::try_from(ordinal).ok())
@@ -119,7 +120,7 @@ impl ModelRunner {
     /// When the driver cannot state the device's granularity, its bytes or its peers.
     pub(crate) fn segment_granularity(&self, device: DeviceId) -> Result<u64> {
         let granularity = granularity(device)?;
-        let served = self.launch().devices.len().max(1) as u64;
+        let served = self.launch.devices.len().max(1) as u64;
         let reach = 1 + self.peers(device)?.len() as u64;
         let total = device
             .memory_info()
@@ -806,6 +807,75 @@ pub(super) fn cache_dtype(
             bail!("this build lays out no KV cache in a model whose activations are {other:?}")
         }
     }
+}
+
+impl ModelRunner {
+    /// The config of the rank's runner of `model` over a cache of `layout` with `units` units
+    /// (step 7): the phases its buckets serve (`CausalLmRunner::served_phases`), the rank's
+    /// request slots, pages and longest sequence, the candidates a scored row reports, the
+    /// scratch page set of its paired forwards, a speculating deployment's drafts, and the draft
+    /// pool of a cache that lays the draft cache out, which a kernel generation of other drafts
+    /// verifies over whether or not the epoch speculates.
+    ///
+    /// The scratch page set is one set the rows of a paired forward share,
+    /// `ceil(T / page) + R` pages for the `T` tokens and `R` rows of the largest bucket
+    /// and for a model that keeps a recurrent state a state block for each of the `R` rows
+    /// (`CausalLmRunner::scratch_pages`); a batch whose rows' contexts need more is not
+    /// compared.
+    ///
+    /// # Errors
+    ///
+    /// A speculating deployment whose cache keeps no draft group.
+    pub(crate) fn causal_config(
+        &self,
+        model: &dyn TextModel,
+        layout: &CacheLayout,
+        units: u32,
+    ) -> Result<CausalLmConfig> {
+        let drafts = self.engine_config().speculative.num_draft_tokens;
+        let draft_pool = match (drafts, layout.draft_group()) {
+            (0, None) => None,
+            _ => Some(DraftPool::of(layout, units)?),
+        };
+        // A state field's frames are the cells its bytes fill (`CacheLayout::state`).
+        let state_class = layout
+            .state_group()
+            .map(|group| u8::try_from(group).context("more cache groups than a session numbers"))
+            .transpose()?;
+        let state_frames = layout.state_frames();
+        let state_units = layout.state_units();
+        let scratch_pages =
+            CausalLmRunner::scratch_pages(&self.buckets, self.page_tokens(), state_units);
+
+        Ok(CausalLmConfig {
+            phases: CausalLmRunner::served_phases(&self.buckets, model),
+            buckets: self.buckets.clone(),
+            slots: self.slots(),
+            page_size: self.page_tokens(),
+            max_kv_len: self.engine_config().model.max_model_len,
+            candidates: self.engine_config().max_logprobs,
+            scratch_pages,
+            drafts,
+            draft_pool,
+            state_class,
+            state_frames,
+            state_units,
+        })
+    }
+}
+
+/// The units of a product buffer of `slots` request slots whose slots' parts take `slot_units`
+/// each ([`slot_units`]): one unit for a rank that backs no product kind, whose slots take none.
+///
+/// # Errors
+///
+/// A buffer of more units than a region numbers.
+pub(super) fn buffer_units(slot_units: u64, slots: u32) -> Result<u32> {
+    let units = match slot_units {
+        0 => 1,
+        units => units.saturating_mul(u64::from(slots)),
+    };
+    u32::try_from(units).context("a product buffer of more units than u32")
 }
 
 #[cfg(test)]

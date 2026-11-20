@@ -51,12 +51,11 @@ mod start;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::executor::messages::{RankOperation, RankReports};
+use crate::executor::messages::RankOperation;
 use crate::executor::peers::Liveness;
-use crate::process::binding::WeightsUpdated;
 use crate::worker::watchdog::Watchdog;
 use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::{Receiver, Select, Sender};
@@ -69,20 +68,81 @@ use service::Connection;
 
 pub use daemon::connect;
 use lifecycle::{Lifecycle, Update};
+use reports::{compared, starting, weight_reports};
 use requests::RequestStream;
 pub use start::Engine;
 
-use crate::memory::client::StorageClient;
-use crate::scheduler::{Message, Output};
+use crate::scheduler::Output;
 use proto::config::Tuning;
 
 /// Builds the started epoch from the launch: the binary's rank start, or a test's fakes. It
 /// runs on a thread of its own while the control thread serves.
 pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
 
+/// Outcome produced by a background job and applied on the control thread.
+enum Completed {
+    Started(Box<Result<Engine>>),
+    Suspended(std::result::Result<(), crate::worker::Error>),
+    Opened(Result<()>),
+    LoadModules {
+        generation: u64,
+        job: Box<dyn FnOnce() -> Result<()> + Send>,
+        reply: Sender<Result<()>>,
+    },
+    Prepared {
+        generation: u64,
+        result: Box<Result<(Prepared, Vec<String>)>>,
+    },
+    Switched {
+        generation: u64,
+        shaped: Option<Box<Shaped>>,
+        result: Result<()>,
+    },
+    Committed {
+        generation: u64,
+        result: Result<()>,
+    },
+    RolledBack {
+        kept: u64,
+        reason: String,
+        result: Result<()>,
+    },
+    Draining {
+        epoch: u64,
+        replies: Result<Vec<Receiver<()>>>,
+    },
+    DrainRepliesDone {
+        epoch: u64,
+    },
+    Drained {
+        epoch: u64,
+    },
+    Shrunk {
+        region: u8,
+        units: u32,
+        released: Result<(binding::Released, u64)>,
+    },
+    Attached {
+        address: String,
+        result: Result<(Connection, NonZeroU32)>,
+    },
+    Operated {
+        front: usize,
+        id: u64,
+        result: Result<Option<wire::operated::Reports>>,
+    },
+    FractionsLowered {
+        front: usize,
+        id: u64,
+        config: Box<proto::config::EngineConfig>,
+        result: Result<()>,
+    },
+    Noop,
+}
+
 /// A job: work off the control thread, which returns what the control thread applies when it
 /// ends.
-type Job = Box<dyn FnOnce() -> Input + Send>;
+type Job = Box<dyn FnOnce() -> Completed + Send>;
 
 /// What reaches the control thread's inbox.
 pub(crate) enum Input {
@@ -105,13 +165,6 @@ pub(crate) enum Input {
         Vec<crate::memory::room::DeviceRoom>,
         Sender<std::result::Result<(), String>>,
     ),
-    /// A job ended: what it produced, applied on the control thread.
-    Done(Box<dyn FnOnce(&mut MainProcess) + Send>),
-}
-
-/// The `Done` of a job that applies `apply`.
-fn done(apply: impl FnOnce(&mut MainProcess) + Send + 'static) -> Input {
-    Input::Done(Box::new(apply))
 }
 
 /// A prepared generation's graph options where they differ from the serving ones, with the
@@ -127,46 +180,6 @@ struct Shaped {
 struct Prepared {
     schedule: Option<registry::Module>,
     shaped: Option<Shaped>,
-}
-
-/// The engine configuration `resize` lowers the shares of the GPUs of, and every deployment
-/// rank's share of its GPU under it, by the rank's number (`WorkerGroupConfig::device_fraction`):
-/// the deployment's `mem_fraction_static` and each group's own share the command states.
-///
-/// # Errors
-///
-/// A share that is no fraction of a GPU, or a rank the configuration's groups do not place.
-fn lowered_shares(
-    config: &proto::config::EngineConfig,
-    resize: &wire::ResizeCache,
-) -> Result<(proto::config::EngineConfig, BTreeMap<u32, f64>)> {
-    let share = |fraction: f64| fraction.is_finite() && fraction > 0.0 && fraction <= 1.0;
-    anyhow::ensure!(
-        share(resize.deployment_fraction) && resize.group_fractions.values().copied().all(share),
-        "the shares of the GPUs must be fractions in (0, 1]"
-    );
-    let mut lowered = config.clone();
-    lowered.mem_fraction_static = resize.deployment_fraction;
-    for group in &mut lowered.parallel.worker_groups {
-        if let Some(&fraction) = resize.group_fractions.get(group.id.0.as_str()) {
-            group.mem_fraction_static = Some(fraction);
-        }
-    }
-    let groups = &lowered.parallel.worker_groups;
-    let ranks: usize = groups.iter().map(|group| group.ranks.len()).sum();
-    let mut fractions = BTreeMap::new();
-    for rank in 0..ranks {
-        let (group, position) = proto::config::WorkerGroupConfig::place_rank(groups, rank)
-            .with_context(|| format!("the deployment's worker groups place no rank {rank}"))?;
-        let placed = &groups[group].ranks[position];
-        let fraction = proto::config::WorkerGroupConfig::device_fraction(
-            groups,
-            placed,
-            lowered.mem_fraction_static,
-        );
-        fractions.insert(u32::try_from(rank)?, fraction);
-    }
-    Ok((lowered, fractions))
 }
 
 /// Runs the main process `launch` describes, until its daemon commands
@@ -319,6 +332,8 @@ pub fn serve(
 pub(crate) struct MainProcess {
     /// The control thread's inbox, and the sender every reader, job and callback is given.
     inbox: (Sender<Input>, Receiver<Input>),
+    /// Completed background jobs applied on the control thread.
+    completed: (Sender<Completed>, Receiver<Completed>),
     /// The write half of each daemon front's request connection, by front: the launching
     /// daemon's first, then each that attached; `None` once it closed.
     fronts: Vec<Option<Connection>>,
@@ -398,6 +413,7 @@ impl MainProcess {
         launch: EngineArgs,
     ) -> Result<Self> {
         let inbox = crossbeam_channel::unbounded();
+        let completed = crossbeam_channel::unbounded();
         let front = requests
             .writer()
             .context("a write half of the request connection")?;
@@ -408,7 +424,7 @@ impl MainProcess {
         daemon::read_commands(process, inbox.0.clone())?;
 
         let (operations, jobs) = crossbeam_channel::unbounded::<Job>();
-        let done = inbox.0.clone();
+        let done = completed.0.clone();
         std::thread::Builder::new()
             .name("operations".to_owned())
             .spawn(move || {
@@ -424,6 +440,7 @@ impl MainProcess {
         let options = launch.engine_config.graph_options();
         Ok(Self {
             inbox,
+            completed,
             fronts: vec![Some(front)],
             windows: vec![window],
             agreed,
@@ -510,13 +527,13 @@ impl MainProcess {
         start: Start,
         filed: Vec<proto::process::Command>,
     ) -> std::result::Result<(), Failed> {
-        let inbox = self.inbox.0.clone();
+        let inbox = self.completed.0.clone();
         let launch = self.launch.clone();
         std::thread::Builder::new()
             .name("start".to_owned())
             .spawn(move || {
                 let started = start(&launch);
-                let _ = inbox.send(done(move |main| main.started(started)));
+                let _ = inbox.send(Completed::Started(Box::new(started)));
             })
             .context("starting the rank start's thread")?;
         for command in filed {
@@ -537,9 +554,11 @@ impl MainProcess {
                 .unwrap_or(self.next_metrics)
                 .min(self.next_metrics);
             let inbox = self.inbox.1.clone();
+            let completed = self.completed.1.clone();
             let outputs = self.outputs();
             let mut select = Select::new();
             select.recv(&inbox);
+            select.recv(&completed);
             for output in &outputs {
                 select.recv(output);
             }
@@ -551,8 +570,13 @@ impl MainProcess {
                             self.input(input);
                         }
                     }
+                    1 => {
+                        if let Ok(completed) = ready.recv(&completed) {
+                            self.apply_completed(completed);
+                        }
+                    }
                     index => {
-                        let scheduler = index - 1;
+                        let scheduler = index - 2;
                         match ready.recv(&outputs[scheduler]) {
                             Ok(output) => self.output(scheduler, output),
                             Err(_) => self.fail(
@@ -568,6 +592,90 @@ impl MainProcess {
                 }
             }
             self.watch(Instant::now());
+        }
+    }
+
+    /// Applies the typed outcome of a finished background job on the control thread.
+    fn apply_completed(&mut self, completed: Completed) {
+        match completed {
+            Completed::Started(started) => self.started(*started),
+            Completed::Suspended(Ok(())) => self.park(),
+            Completed::Suspended(Err(error)) => {
+                let reason = format!("suspending the graph storage: {error}");
+                self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Start, reason, None),
+                );
+            }
+            Completed::Opened(opened) => self.opened(opened),
+            Completed::LoadModules {
+                generation,
+                job,
+                reply,
+            } => self.load_modules(generation, job, reply),
+            Completed::Prepared { generation, result } => self.prepared(generation, *result),
+            Completed::Switched {
+                generation,
+                shaped,
+                result,
+            } => self.switched(generation, shaped.map(|shaped| *shaped), result),
+            Completed::Committed { generation, result } => self.committed(generation, result),
+            Completed::RolledBack {
+                kept,
+                reason,
+                result,
+            } => self.rolled_back(kept, reason, result),
+            Completed::Draining { epoch, replies } => self.draining(epoch, replies),
+            Completed::DrainRepliesDone { epoch } => {
+                self.outputs_sent();
+                self.serial(Box::new(move || Completed::Drained { epoch }));
+            }
+            Completed::Drained { epoch } => self.drained(epoch),
+            Completed::Shrunk {
+                region,
+                units,
+                released,
+            } => match released {
+                // One report per host whose quotas the release freed memory in: the daemon has
+                // the target engines with ranks there grow into it.
+                Ok((devices, bytes)) => {
+                    let launch = &self.launch;
+                    let hosts =
+                        epoch::by_host(&launch.engine_config.parallel, &launch.host, devices);
+                    for (host, devices) in hosts {
+                        let shrunk = proto::process::Shrunk {
+                            devices,
+                            bytes,
+                            host,
+                        };
+                        self.report(lifecycle::report(proto::process::report::Kind::Shrunk(
+                            shrunk,
+                        )));
+                    }
+                }
+                Err(error) => {
+                    let reason = format!("releasing region {region} past unit {units}: {error:#}");
+                    self.fail(
+                        reason.clone(),
+                        lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                    );
+                }
+            },
+            Completed::Attached { address, result } => self.attached(&address, result),
+            Completed::Operated { front, id, result } => self.operated(front, id, result),
+            Completed::FractionsLowered {
+                front,
+                id,
+                config,
+                result,
+            } => {
+                // A relaunch of this process's ranks divides the shares it serves with.
+                if result.is_ok() {
+                    self.launch.engine_config = *config;
+                }
+                self.operated(front, id, result.map(|()| None));
+            }
+            Completed::Noop => {}
         }
     }
 
@@ -592,7 +700,7 @@ impl MainProcess {
                 let streamed = self
                     .streams
                     .values()
-                    .filter(|stream| stream.front == front)
+                    .filter(|stream| stream.front() == front)
                     .count();
                 tracing::warn!(
                     front,
@@ -635,7 +743,6 @@ impl MainProcess {
                     fault,
                 );
             }
-            Input::Done(apply) => apply(self),
         }
     }
 
@@ -705,7 +812,7 @@ impl MainProcess {
 
     /// Runs `job` beside the batches, on a thread of its own.
     fn work(&mut self, job: Job) {
-        let inbox = self.inbox.0.clone();
+        let inbox = self.completed.0.clone();
         let spawned = std::thread::Builder::new()
             .name("work".to_owned())
             .spawn(move || {
@@ -834,17 +941,7 @@ impl MainProcess {
         {
             let binding = Arc::clone(&engine.binding);
             return self.serial(Box::new(move || {
-                let suspended = binding.suspend_graphs();
-                done(move |main| match suspended {
-                    Ok(()) => main.park(),
-                    Err(error) => {
-                        let reason = format!("suspending the graph storage: {error}");
-                        main.fail(
-                            reason.clone(),
-                            lifecycle::fault(proto::process::FaultKind::Start, reason, None),
-                        );
-                    }
-                })
+                Completed::Suspended(binding.suspend_graphs())
             }));
         }
         self.park();
@@ -877,7 +974,7 @@ impl MainProcess {
         let binding = Arc::clone(&engine.binding);
         self.serial(Box::new(move || {
             let opened = epoch::promote(&schedulers, head.as_deref(), &binding);
-            done(move |main| main.opened(opened))
+            Completed::Opened(opened)
         }));
     }
 
@@ -1010,7 +1107,7 @@ impl MainProcess {
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
-        let control = self.inbox.0.clone();
+        let control = self.completed.0.clone();
         // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
         // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
         // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
@@ -1018,9 +1115,11 @@ impl MainProcess {
         let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
             let (reply, replied) = crossbeam_channel::bounded(1);
             control
-                .send(done(move |main| {
-                    main.load_modules(generation, job, reply);
-                }))
+                .send(Completed::LoadModules {
+                    generation,
+                    job,
+                    reply,
+                })
                 .map_err(|_| anyhow::anyhow!("the control thread ended before loading modules"))?;
             replied
                 .recv()
@@ -1086,7 +1185,10 @@ impl MainProcess {
                 let prepared = Prepared { schedule, shaped };
                 Ok((prepared, uncompared))
             });
-            done(move |main| main.prepared(generation, prepared))
+            Completed::Prepared {
+                generation,
+                result: Box::new(prepared),
+            }
         }));
     }
 
@@ -1119,9 +1221,9 @@ impl MainProcess {
             return;
         }
         self.serial(Box::new(move || {
-            let result = operations::at_boundary(&schedulers, job);
+            let result = epoch::at_boundary(&schedulers, job);
             let _ = reply.send(result);
-            done(|_| {})
+            Completed::Noop
         }));
     }
 
@@ -1221,12 +1323,10 @@ impl MainProcess {
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
         self.serial(Box::new(move || {
-            let discarded = generation::discard(&shadows, &workers, &binding, generation);
-            done(move |_| {
-                if let Err(error) = discarded {
-                    tracing::warn!(generation, %error, "a discarded generation was not released");
-                }
-            })
+            if let Err(error) = generation::discard(&shadows, &workers, &binding, generation) {
+                tracing::warn!(generation, %error, "a discarded generation was not released");
+            }
+            Completed::Noop
         }));
     }
 
@@ -1270,7 +1370,11 @@ impl MainProcess {
                 &schedule,
                 limits.as_ref().map(|(next, kept)| (next, kept)),
             );
-            done(move |main| main.switched(generation, shaped, switched))
+            Completed::Switched {
+                generation,
+                shaped: shaped.map(Box::new),
+                result: switched,
+            }
         }));
     }
 
@@ -1328,7 +1432,10 @@ impl MainProcess {
                     .commit_regions(generation)
                     .and_then(|()| binding.commit_models(generation))
                     .map_err(anyhow::Error::from);
-                done(move |main| main.committed(generation, committed))
+                Completed::Committed {
+                    generation,
+                    result: committed,
+                }
             }));
         }
         let schedulers = engine.inboxes();
@@ -1341,7 +1448,10 @@ impl MainProcess {
                 (&workers, &binding),
                 generation,
             );
-            done(move |main| main.committed(generation, committed))
+            Completed::Committed {
+                generation,
+                result: committed,
+            }
         }));
     }
 
@@ -1396,7 +1506,11 @@ impl MainProcess {
                 (generation, kept),
                 limits.as_ref(),
             );
-            done(move |main| main.rolled_back(kept, reason, rolled))
+            Completed::RolledBack {
+                kept,
+                reason,
+                result: rolled,
+            }
         }));
     }
 
@@ -1427,12 +1541,10 @@ impl MainProcess {
             }
         };
         self.serial(Box::new(move || {
-            let grown = epoch::grow(&schedulers, &head, &binding);
-            done(move |_| {
-                if let Err(error) = grown {
-                    tracing::warn!(error = %format!("{error:#}"), "growing the cache back failed");
-                }
-            })
+            if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
+                tracing::warn!(error = %format!("{error:#}"), "growing the cache back failed");
+            }
+            Completed::Noop
         }));
     }
 
@@ -1495,7 +1607,7 @@ impl MainProcess {
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.serial(Box::new(move || {
             let replies = epoch::drain(&schedulers, deadline, shrink);
-            done(move |main| main.draining(epoch, replies))
+            Completed::Draining { epoch, replies }
         }));
     }
 
@@ -1516,10 +1628,7 @@ impl MainProcess {
             for reply in replies {
                 let _ = reply.recv();
             }
-            done(move |main| {
-                main.outputs_sent();
-                main.serial(Box::new(move || done(move |main| main.drained(epoch))));
-            })
+            Completed::DrainRepliesDone { epoch }
         }));
     }
 
@@ -1579,32 +1688,11 @@ impl MainProcess {
         let binding = Arc::clone(&engine.binding);
         self.serial(Box::new(move || {
             let released = epoch::release(&head, &binding, region, units);
-            done(move |main| match released {
-                // One report per host whose quotas the release freed memory in: the daemon has
-                // the target engines with ranks there grow into it.
-                Ok((devices, bytes)) => {
-                    let launch = &main.launch;
-                    let hosts =
-                        epoch::by_host(&launch.engine_config.parallel, &launch.host, devices);
-                    for (host, devices) in hosts {
-                        let shrunk = proto::process::Shrunk {
-                            devices,
-                            bytes,
-                            host,
-                        };
-                        main.report(lifecycle::report(proto::process::report::Kind::Shrunk(
-                            shrunk,
-                        )));
-                    }
-                }
-                Err(error) => {
-                    let reason = format!("releasing region {region} past unit {units}: {error:#}");
-                    main.fail(
-                        reason.clone(),
-                        lifecycle::fault(proto::process::FaultKind::Release, reason, None),
-                    );
-                }
-            })
+            Completed::Shrunk {
+                region,
+                units,
+                released,
+            }
         }));
     }
 
@@ -1623,12 +1711,10 @@ impl MainProcess {
             }
         };
         self.serial(Box::new(move || {
-            let grown = epoch::grow(&schedulers, &head, &binding);
-            done(move |_| {
-                if let Err(error) = grown {
-                    tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
-                }
-            })
+            if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
+                tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
+            }
+            Completed::Noop
         }));
     }
 
@@ -1657,15 +1743,16 @@ impl MainProcess {
                 // it.
                 let engine = self.launch.engine;
                 let agreed = self.agreed;
-                let inbox = self.inbox.0.clone();
+                let inbox = self.completed.0.clone();
                 let attaching =
                     std::thread::Builder::new()
                         .name("attach".to_owned())
                         .spawn(move || {
                             let attached = daemon::attach(&attach.requests, engine, agreed);
-                            let _ = inbox.send(done(move |main| {
-                                main.attached(&attach.requests, attached);
-                            }));
+                            let _ = inbox.send(Completed::Attached {
+                                address: attach.requests,
+                                result: attached,
+                            });
                         });
                 if let Err(error) = attaching {
                     tracing::warn!(%error, "an attach did not start");
@@ -1721,7 +1808,11 @@ impl MainProcess {
                 self.serial(Box::new(move || {
                     let reports = operations::commit_experts(&schedulers, &binding, &order)
                         .map(|reports| Some(weight_reports(reports)));
-                    done(move |main| main.operated(front, commit.id, reports))
+                    Completed::Operated {
+                        front,
+                        id: commit.id,
+                        result: reports,
+                    }
                 }));
             }
             Kind::FlushCache(_) => {
@@ -1734,100 +1825,13 @@ impl MainProcess {
                 };
                 let schedulers = engine.inboxes();
                 self.serial(Box::new(move || {
-                    let flushed = operations::flush(&schedulers);
-                    done(move |_| {
-                        if let Err(error) = flushed {
-                            tracing::warn!(error = %format!("{error:#}"), "a flush failed");
-                        }
-                    })
+                    if let Err(error) = operations::flush(&schedulers) {
+                        tracing::warn!(error = %format!("{error:#}"), "a flush failed");
+                    }
+                    Completed::Noop
                 }));
             }
         }
-    }
-
-    /// `Tune`: the step values of a configuration revision. Every peer holds them before any
-    /// scheduler of this process reads them, so a batch that names their revision reaches no
-    /// rank that lacks them: they are relayed to the peers first, on a thread of their own, and
-    /// then stored as the snapshot the schedulers share, which a step that runs does not see.
-    /// The control threads take what they read themselves at their next turn
-    /// ([`MainProcess::retune`]).
-    fn tune(&mut self, front: usize, tune: &proto::request::wire::Tune) {
-        let ((binding, snapshot), tuning) = match (self.engine.as_ref(), Tuning::of_command(tune)) {
-            (None, _) => return self.operated(front, tune.id, Err(starting())),
-            (_, None) => {
-                return self.operated(front, tune.id, Err(anyhow::anyhow!("a step of no call")));
-            }
-            (Some(engine), Some(tuning)) => (
-                (Arc::clone(&engine.binding), Arc::clone(&engine.tuning)),
-                tuning,
-            ),
-        };
-        let id = tune.id;
-        self.work(Box::new(move || {
-            let relayed = binding
-                .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
-                .map(|_| {
-                    snapshot.store(Arc::new(tuning));
-                    None
-                })
-                .map_err(anyhow::Error::from);
-            done(move |main| main.operated(front, id, relayed))
-        }));
-    }
-
-    /// `MeasureRoom`: what a generation update that captures the graphs again (`recapture`) or
-    /// of the command's graph options would take on every rank's device beside the serving
-    /// graphs, measured on a thread of its own ([`generation::room`]); nothing is loaded.
-    fn measure_room(&mut self, front: usize, measure: proto::request::wire::MeasureRoom) {
-        let Some(engine) = self.engine.as_ref() else {
-            return self.operated(front, measure.id, Err(starting()));
-        };
-        let workers = engine.workers.clone();
-        let binding = Arc::clone(&engine.binding);
-        let (id, recapture) = (measure.id, measure.recapture);
-        let stated = measure
-            .graphs
-            .map(proto::config::GraphOptions::try_from)
-            .transpose()
-            .map_err(|error| anyhow::anyhow!("the generation's graph options: {error}"));
-        let options = stated.and_then(|stated| match stated {
-            Some(stated) if stated != self.options => {
-                let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
-                // A generation whose package's probes attach to other device functions captures every
-                // graph again, with the stamps moved.
-                let recapture = crate::probes::device(stated.package.as_ref())
-                    != crate::probes::device(self.options.package.as_ref());
-                let compared = compared(&self.options, &stated, &self.launch.engine_config)
-                    .map_err(anyhow::Error::msg)?;
-                Ok(Some(generation::Options {
-                    stated,
-                    runners,
-                    recapture,
-                    compared,
-                }))
-            }
-            _ => Ok(None),
-        });
-        let options = match options {
-            Ok(options) => options,
-            Err(error) => return self.operated(front, id, Err(error)),
-        };
-        self.work(Box::new(move || {
-            let rooms =
-                generation::room(&workers, &binding, (recapture, options.as_ref())).map(|rooms| {
-                    let devices = rooms
-                        .into_iter()
-                        .map(|room| wire::DeviceRoom {
-                            gpu: room.gpu.to_vec(),
-                            extra: room.extra,
-                            room: room.room,
-                            kv_units: room.kv_units,
-                        })
-                        .collect();
-                    Some(wire::operated::Reports::Rooms(wire::Rooms { devices }))
-                });
-            done(move |main| main.operated(front, id, rooms))
-        }));
     }
 
     /// Takes the step values of the engine's snapshot this control thread reads itself, once per
@@ -1857,340 +1861,4 @@ impl MainProcess {
         crate::profiling::ranges::set_enabled(tuning.nvtx_ranges);
         self.tuned = Some(tuning);
     }
-
-    /// Runs `operation`, an operation the daemon commands on every rank, beside the batches, and
-    /// responds command `id` of front `front` with every rank's reports; an operation the command
-    /// could not state is refused, and so is one while the engine starts.
-    fn on_ranks(
-        &mut self,
-        front: usize,
-        id: u64,
-        operation: std::result::Result<RankOperation, String>,
-    ) {
-        let operation = match operation {
-            Ok(operation) => operation,
-            Err(refusal) => return self.operated(front, id, Err(anyhow::anyhow!(refusal))),
-        };
-        let Some(binding) = self
-            .engine
-            .as_ref()
-            .map(|engine| Arc::clone(&engine.binding))
-        else {
-            return self.operated(front, id, Err(starting()));
-        };
-        self.work(Box::new(move || {
-            let reports = operations::on_ranks(&binding, &operation).map(rank_reports);
-            done(move |main| main.operated(front, id, reports))
-        }));
-    }
-
-    /// `ReadSpans`: one page of every process's spans, this one's and its peers', that ended at
-    /// or after `since` (`service::span::page`), with the epoch that qualifies their batch ids.
-    /// Each process names its own spans and leaves out those that ended before `since`; the page
-    /// holds the earliest ends of all of them within `proto::SPAN_PAGE_BYTES`, so no response
-    /// exceeds what a message of the request interface takes, and states where the next starts.
-    fn read_spans(&mut self, front: usize, id: u64, since: u64) {
-        let Some(binding) = self
-            .engine
-            .as_ref()
-            .map(|engine| Arc::clone(&engine.binding))
-        else {
-            return self.operated(front, id, Err(starting()));
-        };
-        let epoch = self.launch.epoch;
-        self.work(Box::new(move || {
-            let read = operations::on_ranks(&binding, &RankOperation::ReadSpans { since })
-                .and_then(|reports| {
-                    let RankReports::Spans(processes) = reports else {
-                        anyhow::bail!(
-                            "the processes responded to a read of their spans with {reports:?}"
-                        );
-                    };
-                    let spans = processes.into_iter().flatten().collect();
-                    let (spans, next) = service::span::page(spans, since, proto::SPAN_PAGE_BYTES)?;
-                    Ok(Some(wire::operated::Reports::Spans(wire::Spans {
-                        spans,
-                        epoch,
-                        next,
-                    })))
-                });
-            done(move |main| main.operated(front, id, read))
-        }));
-    }
-
-    /// An attach ended: the daemon at `address` is a further front, told what this engine is.
-    fn attached(&mut self, address: &str, attached: Result<(Connection, NonZeroU32)>) {
-        let (connection, window) = match attached {
-            Ok(attached) => attached,
-            Err(error) => {
-                // A failed hot restart, not this engine's end: the fronts it has serve on.
-                tracing::warn!(daemon = address, error = %format!("{error:#}"), "an attach failed");
-                return;
-            }
-        };
-        let front = self.fronts.len();
-        let started = connection
-            .writer()
-            .map_err(anyhow::Error::from)
-            .and_then(|writer| {
-                daemon::read_requests(front, connection, self.inbox.0.clone())?;
-                Ok(writer)
-            });
-        match started {
-            Ok(writer) => {
-                self.fronts.push(Some(writer));
-                self.windows.push(window);
-            }
-            Err(error) => {
-                tracing::warn!(daemon = address, error = %format!("{error:#}"), "an attach failed");
-                return;
-            }
-        }
-        let state = wire::State {
-            state: self.lifecycle.state() as i32,
-            info: self.announced.clone(),
-            error: String::new(),
-        };
-        self.send(front, from_engine::Kind::State(state), None);
-        tracing::info!(daemon = address, front, "a daemon attached to this engine");
-    }
-
-    /// `ResizeCache`: a sleep, a wake, a growth or room made in the devices' quotas, each on the
-    /// operations thread, responded with `Hooked`.
-    fn resize_cache(&mut self, front: usize, resize: &wire::ResizeCache) {
-        let id = resize.id;
-        let change = wire::CacheChange::try_from(resize.change);
-        if matches!(
-            change,
-            Ok(wire::CacheChange::Sleep | wire::CacheChange::Wake)
-        ) && let Some(refusal) = self.lifecycle.boundary_refusal()
-        {
-            return self.operated(front, id, Err(anyhow::anyhow!(refusal)));
-        }
-        let (schedulers, head, binding) = match self.segment_parts() {
-            Ok(parts) => parts,
-            Err(error) => return self.operated(front, id, Err(error)),
-        };
-
-        // A change of the cache reports nothing beyond its success.
-        let job: Job = match change {
-            Ok(wire::CacheChange::Sleep) => Box::new(move || {
-                let slept = operations::sleep(&schedulers, &head, &binding);
-                done(move |main| main.operated(front, id, slept.map(|()| None)))
-            }),
-            Ok(wire::CacheChange::Wake) => Box::new(move || {
-                let woken = operations::wake(&schedulers, &head, &binding);
-                done(move |main| main.operated(front, id, woken.map(|_| None)))
-            }),
-            Ok(wire::CacheChange::Grow) => Box::new(move || {
-                let grown = epoch::grow(&schedulers, &head, &binding);
-                done(move |main| main.operated(front, id, grown.map(|_| None)))
-            }),
-            Ok(wire::CacheChange::MakeRoom) => {
-                let room = resize.room_bytes;
-                let devices = match device_bytes(&resize.device_bytes) {
-                    Ok(devices) => devices,
-                    Err(error) => return self.operated(front, id, Err(error)),
-                };
-                Box::new(move || {
-                    let made =
-                        operations::make_room(&schedulers, &head, &binding, room, &devices, false);
-                    done(move |main| main.operated(front, id, made.map(|()| None)))
-                })
-            }
-            Ok(wire::CacheChange::Fraction) => {
-                let (config, fractions) = match lowered_shares(&self.launch.engine_config, resize) {
-                    Ok(lowered) => lowered,
-                    Err(error) => return self.operated(front, id, Err(error)),
-                };
-                Box::new(move || {
-                    let lowered =
-                        operations::lower_fractions(&schedulers, &head, &binding, &fractions);
-                    done(move |main| {
-                        // A relaunch of this process's ranks divides the shares it serves with.
-                        if lowered.is_ok() {
-                            main.launch.engine_config = config;
-                        }
-                        main.operated(front, id, lowered.map(|()| None));
-                    })
-                })
-            }
-            Ok(wire::CacheChange::Unspecified) | Err(_) => {
-                let error = anyhow::anyhow!("a cache change that states no change");
-                return self.operated(front, id, Err(error));
-            }
-        };
-        self.serial(job);
-    }
-
-    /// What a job that changes the KV planes' segments reads: each scheduler's inbox, the head of
-    /// the session, which states each change of them, and the weight binding.
-    ///
-    /// # Errors
-    ///
-    /// While the engine starts, or for an engine that holds no session head of its own.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the three parts a segment job takes, each its own owner's type"
-    )]
-    fn segment_parts(
-        &self,
-    ) -> Result<(
-        Vec<Sender<Message>>,
-        Arc<Mutex<StorageClient>>,
-        Arc<crate::process::binding::WeightBinding>,
-    )> {
-        let engine = self.engine.as_ref().ok_or_else(starting)?;
-        let head = engine.head.clone().context(
-            "this engine holds no session with a Storage Server of its own, whose segments an \
-             operation would change",
-        )?;
-        Ok((engine.inboxes(), head, Arc::clone(&engine.binding)))
-    }
-
-    /// Responds to the engine command `id` of front `front` with `Hooked`: each rank's result, or why
-    /// the command failed.
-    fn operated(
-        &mut self,
-        front: usize,
-        id: u64,
-        reports: Result<Option<wire::operated::Reports>>,
-    ) {
-        let operated = match reports {
-            Ok(reports) => wire::Operated {
-                id,
-                error: String::new(),
-                reports,
-            },
-            Err(error) => wire::Operated {
-                id,
-                error: format!("{error:#}"),
-                reports: None,
-            },
-        };
-        // A response too long for a message is refused at the sender and the connection carries
-        // the next frame, so the daemon is told why instead of waiting for it.
-        let Some(Some(connection)) = self.fronts.get_mut(front) else {
-            return;
-        };
-        let sent = daemon::send(connection, from_engine::Kind::Operated(operated), None);
-        let refused = match sent {
-            Ok(()) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => error,
-            Err(error) => {
-                tracing::warn!(%error, front, "writing to a daemon front failed");
-                return;
-            }
-        };
-        let operated = wire::Operated {
-            id,
-            error: format!("the response cannot be sent: {refused}"),
-            reports: None,
-        };
-        self.send(front, from_engine::Kind::Operated(operated), None);
-    }
-}
-
-/// Why an operation is refused while the engine starts.
-fn starting() -> anyhow::Error {
-    anyhow::anyhow!("the engine is starting and holds nothing to operate on yet")
-}
-
-/// Each rank's report of an expert commit, as an `Operated` response states them.
-fn weight_reports(reports: Vec<WeightsUpdated>) -> wire::operated::Reports {
-    wire::operated::Reports::WeightReports(wire::WeightReports {
-        ranks: reports
-            .into_iter()
-            .map(|report| wire::WeightReport {
-                group: report.group,
-                rank: report.rank,
-                moved: report.moved as u64,
-            })
-            .collect(),
-    })
-}
-
-/// Every rank's reports of an operation the daemon commands on every rank, as an `Operated`
-/// response states them: none for an operation that reports nothing.
-fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
-    use wire::operated::Reports;
-
-    Some(match reports {
-        RankReports::None => return None,
-        RankReports::ExpertAllocations(ranks) => {
-            Reports::ExpertAllocations(wire::ExpertAllocations {
-                ranks: ranks
-                    .into_iter()
-                    .map(|allocation| wire::ExpertAllocation {
-                        order: allocation
-                            .orders
-                            .into_iter()
-                            .map(|(module, experts)| (module, wire::ExpertOrder { experts }))
-                            .collect(),
-                        gpu: allocation.gpu.to_vec(),
-                        bytes: allocation.bytes,
-                    })
-                    .collect(),
-            })
-        }
-        RankReports::Adapters(ranks) => Reports::AdapterReports(wire::AdapterReports {
-            ranks: ranks
-                .into_iter()
-                .map(|report| wire::AdapterReport {
-                    slot: report.slot,
-                    tensors: report.tensors,
-                })
-                .collect(),
-        }),
-        // A read of the spans responds with its own message ([`Main::read_spans`]).
-        RankReports::Spans(_) => return None,
-    })
-}
-
-/// The bytes a `MakeRoom` states for each GPU it names, by the GPU's identity.
-///
-/// # Errors
-///
-/// An identity that is not the sixteen bytes of a GPU's UUID.
-fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8; 16], u64>> {
-    devices
-        .iter()
-        .map(|device| {
-            let gpu: [u8; 16] = device.gpu.as_slice().try_into().map_err(|_| {
-                anyhow::anyhow!(
-                    "a GPU's identity is 16 bytes, and a room names one of {}",
-                    device.gpu.len()
-                )
-            })?;
-            Ok((gpu, device.bytes))
-        })
-        .collect()
-}
-
-/// The functions a generation of the graph options `stated` changes against the serving ones,
-/// `serving`: when the deployment module changed, every path either module registers a kernel at.
-/// A path the new module registers is computed by its kernel and compared with what the serving
-/// side computes the call with (the serving module's kernel covering the call, else the base's);
-/// a path only the serving module registers is computed by the base's kernel on the new side and
-/// compared with the serving module's. The second value is the deployment's tolerance of their
-/// difference (`worker_config.compare_tolerance`).
-///
-/// # Errors
-///
-/// A deployment module that does not build or whose `main` fails.
-fn compared(
-    serving: &proto::config::GraphOptions,
-    stated: &proto::config::GraphOptions,
-    config: &proto::config::EngineConfig,
-) -> std::result::Result<(Vec<String>, f32), String> {
-    if serving.package == stated.package {
-        return Ok((Vec::new(), 0.0));
-    }
-    let paths = |package| crate::package::kernels(package).map_err(|error| error.to_string());
-    let mut changed = paths(stated.package.as_ref())?;
-    changed.extend(paths(serving.package.as_ref())?);
-    Ok((
-        changed.into_iter().collect(),
-        config.worker.compare_tolerance,
-    ))
 }

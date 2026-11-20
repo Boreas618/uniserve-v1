@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::worker::completion::Status;
 
 use super::{commit, rollback, switch};
-use crate::process::operations::ask;
+use crate::process::epoch::ask;
 use crate::process::operations::tests::Node;
 use crate::scheduler::Message;
 use testkit::LONG;

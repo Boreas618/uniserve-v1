@@ -56,17 +56,17 @@ use nn::VideoRequest;
 use nn::family::{VideoCheckpoint, VideoModel, VideoPlacement};
 use ops::Generation;
 use platform::{DeviceId, Stream};
-use proto::config::{
-    BlockConfig, DEFAULT_BLOCK, HostBlock, Partition, WorkerGroupConfig, WorkerGroupRole,
-};
+use proto::config::{BlockConfig, HostBlock, Partition, WorkerGroupConfig, WorkerGroupRole};
 use proto::video::Layout;
 use strum::IntoEnumIterator as _;
 use tensor::DType;
 use uniserve::video::{Pipeline, Product};
 
-use super::ModelRunner;
-use super::memory::{Peaks, granularity, unreserved};
+use super::memory::{Peaks, buffer_units, granularity, unreserved};
+use super::model::{Collective, ModelRunner, placed_ranks, split};
+use super::placement::denoiser_axes;
 use super::text::Keys;
+use crate::batch::capacity::served_phases;
 
 /// The runners of a media rank that compute on the device, by the region of the graph pool
 /// each replays in. The media host computes nothing there.
@@ -183,7 +183,7 @@ impl VideoRank {
     ///
     /// A buffer of more units than a region numbers.
     pub(crate) fn product_units(&self, slots: u32) -> Result<u32> {
-        crate::process::ranks::buffer_units(self.slot_units, slots)
+        buffer_units(self.slot_units, slots)
     }
 
     /// The parts the rank's product buffer of `slots` slots is mapped in: one per slot, whose
@@ -225,7 +225,7 @@ impl ModelRunner {
     pub(super) fn media_ranks(&self) -> Result<Vec<Self>> {
         let groups = &self.engine_config().parallel.worker_groups;
         let mut ranks = Vec::new();
-        for (rank, index, _, device) in super::placed_ranks(self.launch())? {
+        for (rank, index, _, device) in placed_ranks(&self.launch)? {
             let group = &groups[index];
             if group.role == WorkerGroupRole::Experts {
                 bail!(
@@ -270,18 +270,6 @@ impl ModelRunner {
     /// As [`Self::load_video`].
     pub(crate) fn load_profiled(&self) -> Result<Arc<dyn VideoModel>> {
         self.load_stages(&nn::MetaWeights::new(), true)
-    }
-
-    /// The media pipeline the rank's checkpoint serves, as its family declares it (`uniserve::video`),
-    /// which [`ModelRunner::of`](super::ModelRunner::of) read and checked once.
-    ///
-    /// # Errors
-    ///
-    /// A rank of a text deployment, which serves no pipeline.
-    pub(crate) fn pipeline(&self) -> Result<&Pipeline> {
-        self.pipeline
-            .as_deref()
-            .context("a rank of a text deployment serves no media pipeline")
     }
 
     /// The stages of the video pipeline `sized` names ([`Self::profiled_stages`] when it holds,
@@ -393,27 +381,6 @@ impl ModelRunner {
         Ok(Some(stages))
     }
 
-    /// The deployment's configuration of this rank's worker group.
-    fn worker_group(&self) -> Option<&WorkerGroupConfig> {
-        self.engine_config()
-            .parallel
-            .worker_groups
-            .iter()
-            .find(|group| group.id.0 == self.group)
-    }
-
-    /// This rank's position in its worker group.
-    ///
-    /// # Errors
-    ///
-    /// A rank the deployment's groups do not place.
-    pub(crate) fn position(&self) -> Result<usize> {
-        let groups = &self.engine_config().parallel.worker_groups;
-        WorkerGroupConfig::place_rank(groups, self.rank as usize)
-            .map(|(_, position)| position)
-            .with_context(|| format!("the deployment's worker groups place no rank {}", self.rank))
-    }
-
     /// The element type the deployment computes in, which the daemon resolved against the
     /// checkpoint before it wrote this build config (a `dtype` of `auto` never reaches a main
     /// process as `auto`).
@@ -465,7 +432,7 @@ impl ModelRunner {
                 }
             };
             for axis in axes {
-                let mut collective = super::Collective {
+                let mut collective = Collective {
                     groups: Vec::new(),
                     member: None,
                 };
@@ -868,8 +835,7 @@ impl ModelRunner {
             )?;
             let config = self.encoder_config(model.as_ref(), classes)?;
             let (graphs, stream) = graphs(ENCODER, EncoderRunner::input_bytes(&config))?;
-            let (rank, ranks) =
-                super::split(text_split.rank() as usize, text_split.size() as usize);
+            let (rank, ranks) = split(text_split.rank() as usize, text_split.size() as usize);
             graphs.set_group(tensor, rank, ranks)?;
             let runner = EncoderRunner::new(
                 Arc::clone(model),
@@ -903,7 +869,7 @@ impl ModelRunner {
                 .into_iter()
                 .zip(places)
                 .map(|(group, place)| {
-                    let (rank, ranks) = super::split(place.rank() as usize, place.size() as usize);
+                    let (rank, ranks) = split(place.rank() as usize, place.size() as usize);
                     (group, rank, ranks)
                 })
                 .collect();
@@ -1463,7 +1429,7 @@ impl ModelRunner {
     ///
     /// The checkpoint's refusal: a whole pipeline of two networks, which a deployment file
     /// chooses between.
-    pub(crate) fn condition_capacity(&self, checkpoint: &dyn VideoCheckpoint) -> Result<u32> {
+    pub(super) fn condition_capacity(&self, checkpoint: &dyn VideoCheckpoint) -> Result<u32> {
         if let Some(rows) = self.engine_config().video.max_condition_rows {
             return Ok(rows);
         }
@@ -1519,50 +1485,6 @@ impl ModelRunner {
     }
 }
 
-pub(crate) use crate::batch::capacity::served_phases;
-
-/// Checks the blocks every media group of `groups` places against their owners' declarations,
-/// since the owner of a block states the forms it admits: each block is the whole model, a host
-/// block or a block of `pipeline`, of a form its partition admits (`Partition::admits`).
-///
-/// # Errors
-///
-/// The first block that is none of these, or of a form its owner does not admit, naming its
-/// worker group.
-pub(crate) fn check_blocks(pipeline: &Pipeline, groups: &[WorkerGroupConfig]) -> Result<()> {
-    for group in groups {
-        for (name, block) in &group.blocks {
-            let partition = if name == DEFAULT_BLOCK {
-                Partition::Group
-            } else if let Some(host) = HostBlock::of(name) {
-                host.partition()
-            } else {
-                pipeline
-                    .block(name)
-                    .with_context(|| {
-                        let declared: Vec<&str> = pipeline
-                            .blocks
-                            .iter()
-                            .map(|block| block.name.as_str())
-                            .chain(HostBlock::iter().map(|host| -> &str { host.name() }))
-                            .collect();
-                        format!(
-                            "worker group {}: block {name} is no part of the pipeline the model \
-                             family declares (blocks {})",
-                            group.id,
-                            declared.join(", ")
-                        )
-                    })?
-                    .partition
-            };
-            block.admits(partition).map_err(|refusal| {
-                anyhow::anyhow!("block {name} of worker group {}: {refusal}", group.id)
-            })?;
-        }
-    }
-    Ok(())
-}
-
 /// Whether `phase` is host work, which a host block serves on the main process's host
 /// ([`HostBlock::phases`]): a stage of host tasks rather than of device calls.
 fn host_phase(phase: Phase) -> bool {
@@ -1576,7 +1498,7 @@ fn host_phase(phase: Phase) -> bool {
 pub(crate) struct MediaCollective {
     pub(crate) block: String,
     pub(crate) axis: Option<usize>,
-    pub(crate) collective: super::Collective,
+    pub(crate) collective: Collective,
 }
 
 /// The axes of a block's model-parallel partition, in the order `nn::family::DenoiserSplit`
@@ -1597,7 +1519,7 @@ pub(crate) type DenoiserGroups = [Option<Arc<ops::Group>>; BLOCK_AXES];
 /// A degree of zero, or a block whose ranks do not number its degrees' product.
 fn block_fibers(block: &BlockConfig) -> Result<[Vec<Vec<usize>>; BLOCK_AXES]> {
     // Each axis's degree and the distance between two consecutive coordinates of it.
-    let (degrees, strides) = super::placement::denoiser_axes(block);
+    let (degrees, strides) = denoiser_axes(block);
     let [ulysses, gather, tensor, layers] = degrees;
     let width: usize = degrees.iter().product();
     if degrees.contains(&0) || width != block.ranks.len() {
@@ -1630,7 +1552,7 @@ fn block_fibers(block: &BlockConfig) -> Result<[Vec<Vec<usize>>; BLOCK_AXES]> {
 ///
 /// A block whose ranks repeat, or a place past them.
 fn add_fibers(
-    collective: &mut super::Collective,
+    collective: &mut Collective,
     (group, first, block): (&WorkerGroupConfig, usize, &BlockConfig),
     fibers: Vec<Vec<usize>>,
     own: Option<(&WorkerGroupConfig, usize)>,
@@ -2019,155 +1941,4 @@ pub(super) fn prompt_capacities(
         stated.push(longest);
     }
     Ok(stated)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::num::NonZeroU32;
-
-    use crate::batch::Phase;
-    use proto::config::{BlockConfig, BlockDistribution, WorkerGroupConfig, WorkerGroupId};
-
-    use super::{check_blocks, group_phases, prompt_capacities, served_phases};
-
-    /// Video options stating `capacities`, or none.
-    fn video(capacities: Option<&[u32]>) -> proto::config::VideoConfig {
-        proto::config::VideoConfig {
-            text_capacities: capacities.map(|capacities| {
-                capacities
-                    .iter()
-                    .map(|capacity| NonZeroU32::new(*capacity).unwrap())
-                    .collect()
-            }),
-            ..proto::config::VideoConfig::default()
-        }
-    }
-
-    /// The largest capacity is the prompt length the deployment admits, whether its options state
-    /// the ladder or take the default, so every admitted prompt has a capacity that holds it.
-    #[test]
-    fn the_admitted_prompt_length_is_the_largest_capacity() {
-        assert_eq!(prompt_capacities(&video(None), 1024).unwrap(), [1024]);
-        assert_eq!(
-            prompt_capacities(&video(None), 4096).unwrap(),
-            [1024, 3072, 4096]
-        );
-        assert_eq!(
-            prompt_capacities(&video(Some(&[1024])), 10240).unwrap(),
-            [1024, 10240]
-        );
-        assert_eq!(
-            prompt_capacities(&video(Some(&[1024, 2048])), 2048).unwrap(),
-            [1024, 2048]
-        );
-    }
-
-    /// A capacity above the admitted length, or a ladder that is not strictly increasing, is
-    /// refused.
-    #[test]
-    fn a_capacity_no_prompt_fills_is_refused() {
-        assert!(prompt_capacities(&video(Some(&[4096])), 2048).is_err());
-        assert!(prompt_capacities(&video(Some(&[2048, 1024])), 4096).is_err());
-        assert!(prompt_capacities(&video(None), 0).is_err());
-    }
-
-    /// A group of four ranks as `configs/minimax_h3/ulysses4.toml` places it: every rank encodes,
-    /// denoises and decodes its share of a round and encodes video; the audio track is decoded by
-    /// the audio block's first rank; the reader and the muxer are rank 0's.
-    #[test]
-    fn a_rank_serves_the_phases_of_the_blocks_that_hold_it() {
-        let every = || BlockConfig::parallel((0..4).collect());
-        let blocks = BTreeMap::from([
-            ("transformer".to_owned(), every()),
-            ("text_encoder".to_owned(), every()),
-            (
-                "video_decoder".to_owned(),
-                BlockConfig {
-                    distribution: Some(BlockDistribution::TemporalUnits),
-                    ..every()
-                },
-            ),
-            (
-                "audio_decoder".to_owned(),
-                BlockConfig {
-                    distribution: Some(BlockDistribution::TemporalUnits),
-                    ..every()
-                },
-            ),
-            (
-                "video_codec".to_owned(),
-                BlockConfig {
-                    distribution: Some(BlockDistribution::TemporalUnits),
-                    ..every()
-                },
-            ),
-            ("muxer".to_owned(), BlockConfig::parallel(vec![0])),
-            ("media_reader".to_owned(), BlockConfig::parallel(vec![0])),
-        ]);
-        let rank = proto::config::WorkerRank {
-            host: "localhost".to_owned(),
-            device: proto::config::RankDevice::cuda(0),
-        };
-        let group = WorkerGroupConfig {
-            id: WorkerGroupId("model".to_owned()),
-            role: Default::default(),
-            copies: 1,
-            ranks: vec![rank; 4],
-            blocks,
-            queue_depth: 6,
-            mem_fraction_static: None,
-        };
-
-        // In the order of the phases' ids, which a rank states them in.
-        let mut device = vec![
-            Phase::TextEncode,
-            Phase::LatentPrepare,
-            Phase::Denoise,
-            Phase::VideoDecode,
-            Phase::VideoEncode,
-        ];
-        device.sort_by_key(|phase| phase.index());
-        let mut first = device.clone();
-        first.extend([
-            Phase::MediaRead,
-            Phase::AudioDecode,
-            Phase::AudioEncode,
-            Phase::Mux,
-        ]);
-        first.sort_by_key(|phase| phase.index());
-        let pipeline = testkit::layouts::pipeline();
-        assert_eq!(served_phases(&pipeline, &group, 0).unwrap(), first);
-        for position in 1..4 {
-            assert_eq!(
-                served_phases(&pipeline, &group, position).unwrap(),
-                device,
-                "rank {position}"
-            );
-        }
-        assert_eq!(group_phases(&pipeline, &group).unwrap(), first);
-        check_blocks(&pipeline, std::slice::from_ref(&group)).unwrap();
-
-        // A block the pipeline does not declare is refused, not served as no phase.
-        let mut stray = group.clone();
-        stray
-            .blocks
-            .insert("video_postprocessor".to_owned(), every());
-        let refusal = served_phases(&pipeline, &stray, 0).unwrap_err();
-        assert!(
-            format!("{refusal:#}").contains("video_postprocessor"),
-            "{refusal:#}"
-        );
-
-        // A block of units that states no distribution is refused, whatever its name: a decoder
-        // the family declares and the engine's codec.
-        for name in ["video_decoder", "video_codec"] {
-            let mut grouped = group.clone();
-            grouped
-                .blocks
-                .insert(name.to_owned(), BlockConfig::parallel(vec![0]));
-            let refusal = check_blocks(&pipeline, &[grouped]).unwrap_err();
-            assert!(format!("{refusal:#}").contains(name), "{refusal:#}");
-        }
-    }
 }

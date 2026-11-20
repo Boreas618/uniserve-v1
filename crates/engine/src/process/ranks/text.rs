@@ -27,8 +27,6 @@ use crate::batch::Stage;
 use crate::memory::buffers::BufferMemory;
 use crate::memory::cache::{CacheLayout, KvCacheMemory};
 use crate::runner::causal_lm::experts::Member;
-use crate::runner::causal_lm::speculation::DraftPool;
-use crate::runner::causal_lm::wiring::page_work;
 use crate::runner::causal_lm::{CausalLmConfig, CausalLmRunner};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::TextModel;
@@ -38,66 +36,16 @@ use ops::Generation;
 use platform::Stream;
 use proto::config::WorkerGroupRole;
 
-use super::ModelRunner;
+use super::model::{ModelRunner, split};
+use crate::batch::capacity::variants;
+use crate::batch::{Capacity, Phase};
+use crate::memory::division::call_window;
 
 /// The kernels a rank's runner and owners launch, as `(operator, key)`: what the engine resolves
 /// the rank's serving generation for.
 pub(crate) use crate::modules::kernels::Keys;
 
 impl ModelRunner {
-    /// The config of the rank's runner of `model` over a cache of `layout` with `units` units
-    /// (step 7): the phases its buckets serve (`CausalLmRunner::served_phases`), the rank's
-    /// request slots, pages and longest sequence, the candidates a scored row reports, the
-    /// scratch page set of its paired forwards, a speculating deployment's drafts, and the draft
-    /// pool of a cache that lays the draft cache out, which a kernel generation of other drafts
-    /// verifies over whether or not the epoch speculates.
-    ///
-    /// The scratch page set is one set the rows of a paired forward share,
-    /// `ceil(T / page) + R` pages for the `T` tokens and `R` rows of the largest bucket
-    /// and for a model that keeps a recurrent state a state block for each of the `R` rows
-    /// (`CausalLmRunner::scratch_pages`); a batch whose rows' contexts need more is not
-    /// compared.
-    ///
-    /// # Errors
-    ///
-    /// A speculating deployment whose cache keeps no draft group.
-    pub(crate) fn causal_config(
-        &self,
-        model: &dyn TextModel,
-        layout: &CacheLayout,
-        units: u32,
-    ) -> Result<CausalLmConfig> {
-        let drafts = self.engine_config().speculative.num_draft_tokens;
-        let draft_pool = match (drafts, layout.draft_group()) {
-            (0, None) => None,
-            _ => Some(DraftPool::of(layout, units)?),
-        };
-        // A state field's frames are the cells its bytes fill (`CacheLayout::state`).
-        let state_class = layout
-            .state_group()
-            .map(|group| u8::try_from(group).context("more cache groups than a session numbers"))
-            .transpose()?;
-        let state_frames = layout.state_frames();
-        let state_units = layout.state_units();
-        let scratch_pages =
-            CausalLmRunner::scratch_pages(&self.buckets, self.page_tokens(), state_units);
-
-        Ok(CausalLmConfig {
-            phases: CausalLmRunner::served_phases(&self.buckets, model),
-            buckets: self.buckets.clone(),
-            slots: self.slots(),
-            page_size: self.page_tokens(),
-            max_kv_len: self.engine_config().model.max_model_len,
-            candidates: self.engine_config().max_logprobs,
-            scratch_pages,
-            drafts,
-            draft_pool,
-            state_class,
-            state_frames,
-            state_units,
-        })
-    }
-
     /// The runner of `model` under `config`, over the rank's `cache` and computing
     /// in `graphs`, which replay on `stream` (`None` for graphs that hold no device), profiled
     /// (steps 7 and 22).
@@ -128,17 +76,13 @@ impl ModelRunner {
         member: Option<Member>,
         kernels: &Generation,
     ) -> Result<CausalLmRunner> {
-        let mut runner = {
-            let cache = service::lock(cache);
-            CausalLmRunner::over(model, config, graphs, stream.clone(), &cache)
-                .context("building the rank's causal runner")?
-        };
-        runner.set_page_work(page_work(Arc::clone(cache), stream.clone()));
+        let mut runner = CausalLmRunner::over_cache(model, config, graphs, stream.clone(), cache)
+            .context("building the rank's causal runner")?;
 
         // The group's one axis is its whole width: a rank's split is its position among the
         // group's ranks. The meta contexts take the split alone: a profile run issues no
         // collective.
-        let (rank, ranks) = super::split(self.mapping.position as usize, self.world_size);
+        let (rank, ranks) = split(self.mapping.position as usize, self.world_size);
         crate::runner::Forward::graphs(&runner).set_group(group, rank, ranks)?;
 
         // A serving runner counts the tokens each routed layer's experts take. The ranks of a
@@ -198,7 +142,7 @@ impl ModelRunner {
         };
         let limits = &self.engine_config().model.generation_limits;
         let widest = self
-            .buckets()
+            .buckets
             .iter()
             .filter(|bucket| bucket.variant.stage() == Stage::Prefill)
             .map(|bucket| bucket.tokens)
@@ -293,4 +237,96 @@ pub(crate) fn profile(runner: &CausalLmRunner) -> Result<()> {
 /// None at present; the result keeps the callers' form.
 pub(crate) fn keys(runner: &CausalLmRunner) -> Result<Keys> {
     Ok(crate::runner::Forward::graphs(runner).keys())
+}
+
+impl ModelRunner {
+    /// The capacity of a text rank whose runner is of `config` over a cache of `layout`: the
+    /// phases its buckets serve, each held by every request slot at once (a token phase's
+    /// stage is the slots), the shapes it captured that a batch states, the cache groups in
+    /// class order with their page `seeds` and the deployment's cache configuration, and the
+    /// model's limits, control tokens and the token history `text_model` reads. A text rank
+    /// denoises nothing.
+    ///
+    /// A rank that encodes images of at most `rows` rows with the vision tower of `text_model`,
+    /// given as `images: Some(rows)` (`None` on a rank that encodes none,
+    /// `ModelRunner::encodes_images`), also serves their encodings, held by every request slot,
+    /// in the shapes its vision runner captures, and states the bytes of a row of their encoder
+    /// outputs (`Capacity::feature_bytes`).
+    ///
+    /// Every rank of a group states the same: its config and layout are the deployment's.
+    ///
+    /// # Errors
+    ///
+    /// A queue depth or a bucket of no rows, which bounds no window of calls; a tower that sizes
+    /// no image.
+    pub(crate) fn capacity(
+        &self,
+        config: &CausalLmConfig,
+        text_model: &dyn TextModel,
+        layout: &CacheLayout,
+        seeds: Vec<storage::Key>,
+        images: Option<u32>,
+    ) -> Result<Capacity> {
+        let mut phases = 0;
+        let mut rows = [0; Phase::COUNT];
+        for phase in &config.phases {
+            phases |= 1 << phase.index();
+            rows[phase.index()] = config.slots.max(1);
+        }
+
+        // The shapes a batch is formed against: a drafter's bucket is issued behind the batch it
+        // follows, and no batch states it.
+        let mut buckets: Vec<_> = config
+            .buckets
+            .iter()
+            .filter(|bucket| {
+                Phase::ALL
+                    .iter()
+                    .any(|phase| variants(*phase).contains(&bucket.variant))
+            })
+            .map(|bucket| bucket.shape())
+            .collect();
+
+        // The image encodings, one image a batch: each bucket the vision runner captures holds
+        // one.
+        let mut feature_bytes = 0;
+        if let Some(images) = images {
+            let encode = Phase::VisionEncode.index();
+            phases |= 1 << encode;
+            rows[encode] = config.slots.max(1);
+            let captured = VisionRunner::captured(text_model, images)?;
+            buckets.extend(captured.iter().map(|bucket| bucket.shape()));
+            feature_bytes = VisionRunner::feature_bytes(text_model);
+        }
+
+        let (calls, _) = config.buckets.bounds();
+        let window = call_window(self.queue_depth()?, calls as usize)
+            .context("bounding the calls of a request the group holds unresolved")?;
+        let model = &self.engine_config().model;
+
+        Ok(Capacity {
+            phases,
+            slots: config.slots,
+            kv_cache: Some(self.engine_config().kv_cache.clone()),
+            cache_groups: layout.cache_groups(),
+            seeds,
+            buckets,
+            rows,
+            max_model_len: model.max_model_len,
+            denoise_steps: 0,
+            bos_token_id: model.bos,
+            eos_token_ids: model.eos.clone(),
+            token_history: text_model
+                .token_history()
+                .map_or(0, |history| history.width),
+            feature_bytes,
+            // The group's encoder identity and latent seed are stated from its ranks' weights by
+            // the rank start (`crate::process::ranks::capacities`).
+            encoder_identity: String::new(),
+            latent_seed: 0,
+            media_bytes: Vec::new(),
+            pipeline: None,
+            call_window: u32::try_from(window).unwrap_or(u32::MAX),
+        })
+    }
 }

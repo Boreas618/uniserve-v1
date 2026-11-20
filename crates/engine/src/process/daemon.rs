@@ -124,7 +124,7 @@ pub(crate) fn claim(
     // The scopes are this process's ranks, each of the worker group that places it under its
     // number in the deployment, as each rank connects to the Storage Server.
     let groups = &launch.engine_config.parallel.worker_groups;
-    let ranks = crate::process::ranks::rank::placed_ranks(launch)?
+    let ranks = crate::process::ranks::placed_ranks(launch)?
         .into_iter()
         .map(|(rank, group, ..)| (groups[group].id.0.clone(), rank));
     process.deliver(&proto::process::Upstream {

@@ -85,6 +85,23 @@ impl CausalLmRunner {
         Ok(runner)
     }
 
+    /// A runner of `model` under `config` over the shared rank `cache`, wiring both the cache's
+    /// lent views and its per-batch page-work hook on `stream`.
+    pub(crate) fn over_cache(
+        model: Arc<dyn TextModel>,
+        config: CausalLmConfig,
+        graphs: Graphs,
+        stream: Option<Stream>,
+        cache: &Arc<Mutex<KvCacheMemory>>,
+    ) -> Result<Self> {
+        let mut runner = {
+            let cache = lock(cache);
+            Self::over(model, config, graphs, stream.clone(), &cache)?
+        };
+        runner.page_work = Some(page_work(Arc::clone(cache), stream));
+        Ok(runner)
+    }
+
     /// Lends the runner the draft cache of `cache` ([`CausalLmRunner::set_draft_cache`]).
     ///
     /// # Errors

@@ -1,60 +1,18 @@
 //! A rank's place in its deployment's parallel shape.
 
-use std::path::PathBuf;
-
 use anyhow::{Context as _, Result, bail};
 use nn::Split;
 use nn::family::{
     DenoiserSplit, GATHER_AXIS, LAYER_AXIS, Model, Projection, SequenceSplit, TENSOR_AXIS,
-    TextPlacement, ULYSSES_AXIS, VideoCheckpoint,
+    ULYSSES_AXIS,
 };
-use proto::config::{BlockConfig, EngineArgs, HeadProjection, WorkerGroupConfig};
+use proto::config::{BlockConfig, HeadProjection, SequenceParallel, WorkerGroupConfig};
 
 use crate::batch::Phase;
 
-use super::ModelRunner;
+use super::model::{Collective, ModelRunner, parallel_order};
 
 impl ModelRunner {
-    /// The checkpoint the deployment's family reads, which the model the executors compute opens
-    /// over: a causal model's shards, or a video pipeline composed from the deployment's sources
-    /// ([`Self::open_video_checkpoint`]).
-    ///
-    /// # Errors
-    ///
-    /// A checkpoint whose headers do not read, or sources that do not compose.
-    pub(crate) fn checkpoint_read(&self) -> Result<nn::Checkpoint> {
-        match self.family.model {
-            Model::Video(_) => Ok(self.open_video_checkpoint()?.0),
-            Model::Text => nn::Checkpoint::open(self.checkpoint())
-                .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display())),
-        }
-    }
-
-    /// This rank's video checkpoint as its family composes it from the deployment's sources (the
-    /// checkpoint the launch names, the base release it continues and the adapter fused into
-    /// it), with the family's reading of it under the epoch's precision policy.
-    ///
-    /// The launch carries the deployment's local paths, so each is a local source, whose files
-    /// are identified by their status.
-    pub(super) fn open_video_checkpoint(
-        &self,
-    ) -> Result<(nn::Checkpoint, Box<dyn VideoCheckpoint>)> {
-        let Model::Video(family) = self.family.model else {
-            bail!("a causal language model holds no video pipeline");
-        };
-        let model = &self.engine_config().model;
-        let local = |path: &String| nn::Source::Local(PathBuf::from(path));
-        let sources = nn::Sources {
-            checkpoint: nn::Source::Local(self.checkpoint().to_path_buf()),
-            base: model.base.as_ref().map(local),
-            adapter: model.lora_path.as_ref().map(local),
-        };
-
-        family
-            .open(&sources, &model.quantization)
-            .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
-    }
-
     /// The denoiser's partition and the text encoder's tensor split of this rank, as the
     /// deployment page states them for the blocks of the checkpoint's pipeline that denoise and
     /// that encode prompts: its own group's, at its position there.
@@ -97,95 +55,6 @@ impl ModelRunner {
                     .any(|name| name != proto::config::DEFAULT_BLOCK)
             })
             .then_some(groups.as_slice())
-    }
-}
-
-/// How this rank takes part in the deployment's parallel shape, as the build config
-/// fixes it and the daemon's launch places it.
-#[derive(Clone)]
-pub(crate) struct Mapping {
-    pub(super) tensor_parallel: u32,
-    pub(super) tensor_rank: u32,
-    /// The stages of a text group's pipeline, and this rank's stage.
-    pub(super) pipeline_parallel: u32,
-    pub(super) pipeline_rank: u32,
-    /// A text group's Ulysses sequence split and this rank's member of it.
-    pub(super) sequence: SequenceSplit,
-    /// This rank's position in its worker group's parallel order (`parallel_order`): its place
-    /// along the group's one axis and its part of every unit of the session's regions.
-    pub(super) position: u32,
-    /// The ranks of the expert union that share the routed experts, and which share this rank
-    /// keeps; one rank outside a union.
-    pub(super) expert_parallel: u32,
-    pub(super) expert_rank: u32,
-    /// This rank's place in the expert union, attention ranks first.
-    pub(super) union_rank: u32,
-    /// Leading ranks of the union that hold no experts.
-    pub(super) attention_ranks: u32,
-    /// Whether expert parallelism shards the routed experts over this rank's own worker group
-    /// rather than an expert union: each of the group's tensor-parallel ranks holds whole
-    /// experts and runs them over every token of the group's batches
-    /// ([`proto::config::EngineConfig::expert_union`]).
-    pub(super) group_experts: bool,
-}
-
-impl Mapping {
-    /// This rank's part of the epoch's parallel shape.
-    ///
-    /// Tensor parallelism splits every layer of the group's ranks. Expert parallelism splits the
-    /// routed experts of the deployment's schedulers when they form an expert union, and
-    /// otherwise those of each scheduler's group over its tensor-parallel ranks. A rank's
-    /// ordinal places it in both: its tensor rank is its position inside its scheduler's group,
-    /// and its expert rank in a union is which scheduler's share of the experts it keeps.
-    pub(super) fn of(launch: &EngineArgs, build: &proto::config::EngineConfig) -> Result<Self> {
-        let tensor_parallel = u32::try_from(build.parallel.tensor_parallel_size.get())
-            .context("a tensor-parallel degree larger than u32::MAX")?;
-        if tensor_parallel == 0 {
-            bail!("a tensor-parallel degree of zero splits nothing");
-        }
-        let data_parallel = u32::try_from(build.parallel.data_parallel_size.get())
-            .context("a data-parallel degree larger than u32::MAX")?;
-        let union = build.expert_union();
-        let expert_parallel = if union { data_parallel } else { 1 };
-        let tensor_rank = launch.rank % tensor_parallel;
-        Ok(Self {
-            tensor_parallel,
-            tensor_rank,
-            pipeline_parallel: 1,
-            pipeline_rank: 0,
-            sequence: SequenceSplit::WHOLE,
-            position: tensor_rank,
-            expert_parallel,
-            expert_rank: (launch.rank / tensor_parallel) % expert_parallel,
-            union_rank: 0,
-            attention_ranks: 0,
-            group_experts: build.moe.expert_parallel && !union,
-        })
-    }
-
-    /// The placement this rank's causal language model loads at, for a deployment that drafts
-    /// `draft_tokens` tokens a step: its tensor, pipeline and sequence splits, its share of the
-    /// expert union's experts, and, when expert parallelism shards its own group's experts,
-    /// whole experts of its tensor-parallel group's slots (`docs/expert_parallelism.md`).
-    ///
-    /// # Errors
-    ///
-    /// A split whose rank lies outside its degree.
-    pub(super) fn text_placement(&self, draft_tokens: u32) -> Result<TextPlacement> {
-        Ok(TextPlacement {
-            tensor: Split::new(self.tensor_parallel, self.tensor_rank)?,
-            pipeline: Split::new(self.pipeline_parallel, self.pipeline_rank)?,
-            sequence: self.sequence,
-            experts: Split::new(self.expert_parallel, self.expert_rank)?,
-            tensor_experts: self.group_experts,
-            // The drafter's layers load when the deployment speculates with them, and a model
-            // whose state keeps a window per request sizes it by the drafts.
-            drafter: draft_tokens > 0,
-            // No deployment option selects the tower: every tower a checkpoint declares is
-            // served.
-            vision: true,
-            draft_tokens,
-        })
     }
 }
 
@@ -412,6 +281,226 @@ pub(super) fn head_projection(stated: HeadProjection) -> Projection {
     match stated {
         HeadProjection::Gather => Projection::Gather,
         HeadProjection::Exchange => Projection::Exchange,
+    }
+}
+
+impl ModelRunner {
+    /// Refuses a text deployment whose serving groups do not split the model alike, or that
+    /// splits it over pipeline stages or sequence members beside an expert union of
+    /// `union_ranks` members (`specs/engine-worker-port.md` §7.1): the session states one KV unit
+    /// layout for every group, from the first rank's cache, and a prefill group's rank hands its
+    /// units to the decode group's rank of the same position.
+    ///
+    /// # Errors
+    ///
+    /// Two serving groups whose `model` blocks state other degrees, or a pipeline or sequence
+    /// split in an expert union.
+    pub(super) fn check_text_groups(&self, union_ranks: u32) -> Result<()> {
+        let groups = &self.engine_config().parallel.worker_groups;
+        let degrees = |group: &WorkerGroupConfig| {
+            group
+                .blocks
+                .get(proto::config::DEFAULT_BLOCK)
+                .map(|block| {
+                    (
+                        block.tensor_parallel_size,
+                        block.pipeline_parallel_size,
+                        block.sequence_parallel.clone(),
+                    )
+                })
+                .unwrap_or((1, 1, SequenceParallel::Local))
+        };
+        let mut serving = groups.iter().filter(|group| group.role.serves_requests());
+        let Some(first) = serving.next() else {
+            return Ok(());
+        };
+        let stated = degrees(first);
+        if let Some(other) = serving.find(|group| degrees(group) != stated) {
+            bail!(
+                "worker groups {} and {} split the model as {:?} and {:?}: every group of a text \
+                 deployment splits it alike, since its ranks lay their cache units out alike",
+                first.id,
+                other.id,
+                stated,
+                degrees(other)
+            );
+        }
+        let (_, pipeline, sequence) = &stated;
+        if union_ranks > 1 && (*pipeline > 1 || *sequence != SequenceParallel::Local) {
+            bail!(
+                "a deployment that splits its model over {pipeline} pipeline stages or the \
+                 sequence split {sequence:?} and exchanges its experts over {union_ranks} ranks: \
+                 pipeline and sequence groups are not served in an expert union"
+            );
+        }
+        Ok(())
+    }
+
+    /// This model runner as the deployment's rank `rank` in the text group that places it: its
+    /// group, its position in the group's parallel order (`parallel_order`) and its split along
+    /// the group's one axis (`specs/engine-worker-port.md` §7.1). The group's `model` block
+    /// states its degrees, of which one is the group's rank count and the others one.
+    ///
+    /// # Errors
+    ///
+    /// When no group places the rank, its `model` block does not hold it, its degrees are not
+    /// one axis of the group's ranks, or it states a sequence split other than Ulysses or an
+    /// overlapped projection step.
+    pub(super) fn placed(&self, rank: u32) -> Result<Self> {
+        let groups = &self.engine_config().parallel.worker_groups;
+        let (index, member) =
+            WorkerGroupConfig::place_rank(groups, rank as usize).with_context(|| {
+                format!("the deployment's worker groups place no rank {rank} for this process")
+            })?;
+        let group = &groups[index];
+        let ranks = group.ranks.len();
+        let whole = BlockConfig::parallel((0..ranks).collect());
+        let block = group
+            .blocks
+            .get(proto::config::DEFAULT_BLOCK)
+            .unwrap_or(&whole);
+
+        let (sequence, projection) = match &block.sequence_parallel {
+            SequenceParallel::Local => (1, Projection::Gather),
+            SequenceParallel::Ulysses {
+                ulysses_degree,
+                projection,
+                projection_rows,
+            } => {
+                if let Some(rows) = projection_rows {
+                    bail!(
+                        "worker group {} states `projection_rows = {rows}`, an overlapped \
+                         exchange step of the video denoiser's: a text group exchanges every row \
+                         of a projection at once",
+                        group.id
+                    );
+                }
+                (*ulysses_degree, head_projection(*projection))
+            }
+            other => bail!(
+                "worker group {} states the sequence split {other:?}: a text group splits its \
+                 sequence over Ulysses members alone",
+                group.id
+            ),
+        };
+        let degrees = [
+            block.tensor_parallel_size,
+            block.pipeline_parallel_size,
+            sequence,
+        ];
+        let axes = degrees.iter().filter(|degree| **degree > 1).count();
+        if axes > 1 || degrees.iter().product::<usize>() != ranks {
+            bail!(
+                "worker group {} places {ranks} ranks and its `{}` block states tensor, pipeline \
+                 and sequence degrees {degrees:?}: a text group's ranks are one parallel group \
+                 along one axis",
+                group.id,
+                proto::config::DEFAULT_BLOCK
+            );
+        }
+        // Expert parallelism outside an expert union shards a group's routed experts over its
+        // tensor-parallel ranks; a group split along its pipeline or its sequence has none.
+        if self.mapping.group_experts && block.tensor_parallel_size == 1 && ranks > 1 {
+            bail!(
+                "worker group {} splits its model over pipeline and sequence degrees ({}, {}) \
+                 with `moe_config.expert_parallel`: expert parallelism shards a group's routed \
+                 experts over its tensor-parallel ranks, or over an expert union of one-rank \
+                 schedulers or dedicated expert workers",
+                group.id,
+                block.pipeline_parallel_size,
+                sequence
+            );
+        }
+        // The stages of a pipeline meet on the host before each handoff an eager forward makes
+        // (`crate::process::ranks`, `pipeline_meetings`), at a barrier of one process.
+        if block.pipeline_parallel_size > 1
+            && group
+                .ranks
+                .iter()
+                .any(|placed| placed.host != group.ranks[0].host)
+        {
+            bail!(
+                "worker group {} places its pipeline stages on more than one host: a pipeline \
+                 group's stages are ranks of one process, which meet on the host before each \
+                 handoff of an eager forward",
+                group.id
+            );
+        }
+        let position = parallel_order(group)
+            .iter()
+            .position(|held| *held == member)
+            .with_context(|| {
+                format!(
+                    "the `{}` block of worker group {} holds ranks {:?}, not its rank {member}",
+                    proto::config::DEFAULT_BLOCK,
+                    group.id,
+                    block.ranks
+                )
+            })?;
+        let position =
+            u32::try_from(position).context("a group wider than the protocol addresses")?;
+        let along = |degree: usize| -> Result<Split> {
+            let size =
+                u32::try_from(degree).context("a degree wider than the protocol addresses")?;
+            Ok(Split::new(size, if size > 1 { position } else { 0 })?)
+        };
+        let (tensor, pipeline, sequence) = (
+            along(block.tensor_parallel_size)?,
+            along(block.pipeline_parallel_size)?,
+            along(sequence)?,
+        );
+
+        let mut placed = self.clone();
+        placed.rank = rank;
+        placed.group = group.id.0.clone();
+        placed.world_size = ranks;
+        placed.mapping.tensor_parallel = tensor.size();
+        placed.mapping.tensor_rank = tensor.rank();
+        placed.mapping.pipeline_parallel = pipeline.size();
+        placed.mapping.pipeline_rank = pipeline.rank();
+        placed.mapping.sequence = SequenceSplit {
+            split: sequence,
+            projection,
+        };
+        placed.mapping.position = position;
+        Ok(placed)
+    }
+
+    /// The parallel groups of a text deployment whose ranks are each one group's
+    /// ([`Self::ranks`]), with this rank's place among them: every worker group of more than one
+    /// rank, its ranks as members of the host group, whose members are the deployment's ranks,
+    /// in the group's parallel order (`parallel_order`), so a rank's place in its communicator is
+    /// its position. `None` for a member of an expert union, whose tensor group is the parallel
+    /// shape's over the whole host group.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::placed`] fails for this rank.
+    pub(crate) fn parallel_groups(&self) -> Result<Option<Collective>> {
+        if !matches!(self.family.model, Model::Text) || self.union.is_some() {
+            return Ok(None);
+        }
+        let groups = &self.engine_config().parallel.worker_groups;
+        let firsts = WorkerGroupConfig::first_ranks(groups);
+        let members: Vec<Vec<usize>> = firsts
+            .iter()
+            .zip(groups)
+            .map(|(first, group)| {
+                parallel_order(group)
+                    .into_iter()
+                    .map(|member| first + member)
+                    .collect()
+            })
+            .collect();
+        let placed = self.placed(self.rank)?;
+        let (group, _) =
+            WorkerGroupConfig::place_rank(groups, self.rank as usize).with_context(|| {
+                format!("the deployment's worker groups place no rank {}", self.rank)
+            })?;
+        Ok(Some(Collective {
+            groups: members,
+            member: Some((group, placed.mapping.position as usize)),
+        }))
     }
 }
 
