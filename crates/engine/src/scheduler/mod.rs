@@ -354,6 +354,11 @@ pub struct Scheduler {
     session: u32,
     requests: HashMap<RequestId, Request>,
     waiting: VecDeque<RequestId>,
+    /// Each `Prefetch` an admission asked whose response has not been read, with the request
+    /// whose admission asked it, in the order asked. A prefetch acts for no owner, and the
+    /// admissions waiting at once may read the same keys, so its response is applied to the
+    /// admission that asked it and to no other (`Scheduler::prefetched`).
+    prefetches: Vec<(RequestId, runtime::Request)>,
     running: Vec<RequestId>,
     groups: Vec<WorkerGroup>,
 
@@ -598,6 +603,7 @@ impl Scheduler {
             session: opened.session,
             requests: HashMap::new(),
             waiting: VecDeque::new(),
+            prefetches: Vec::new(),
             running: Vec::new(),
             groups: workers,
             queue,

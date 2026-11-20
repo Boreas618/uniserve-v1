@@ -1193,6 +1193,10 @@ impl Scheduler {
         for (region, units) in self.taken(&request) {
             self.kv.take(region, units);
         }
+        // A prefetch names no owner: which admission its response is for is kept here.
+        if let runtime::Request::Prefetch { .. } = request {
+            self.prefetches.push((id, request.clone()));
+        }
         if self.submit(request)
             && let Some(row) = self.requests.get_mut(&id)
         {

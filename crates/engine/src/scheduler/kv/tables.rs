@@ -3473,6 +3473,91 @@ mod tests {
         );
     }
 
+    /// Two admissions of one prompt wait at once, each for a prefetch of the blocks its pin lost:
+    /// the response to a prefetch loads what it found for the admission that asked it, at the
+    /// positions that admission lost, and asks nothing for the other, whose own reads fill the
+    /// same positions.
+    #[test]
+    fn a_prefetch_responds_to_the_admission_that_asked_it() {
+        let held = |blocks: u32| Completion::Pinned {
+            blocks: (0..blocks).map(|unit| vec![(4, unit + 1, 1)]).collect(),
+            host: 0,
+        };
+        let mut session = serving(&[full(64)], KvCacheConfig::default());
+        let first = session.request(1, (1..=1000).collect());
+        let second = session.request(2, (1..=1000).collect());
+        let keys = session.row(first).keys[0].clone();
+        let listed: Vec<(Key, u8, u8)> = keys[..10]
+            .iter()
+            .map(|key| (*key, 0, DEVICE | REMOTE))
+            .collect();
+        session.list(&listed);
+
+        // Both admissions pin the ten blocks `cache` expects on the device; the first pin finds
+        // two of them, the second five, and each asks the remote store for the blocks it lost.
+        let mut asks = session.scheduler.admission_requests(first);
+        asks.extend(session.scheduler.admission_requests(second));
+        for id in [first, second] {
+            session.row_mut(id).status = RequestStatus::WaitingForRemoteKvs;
+            session.scheduler.waiting.push_back(id);
+        }
+        let responses = [held(2), allocated(2), held(5), allocated(2)];
+        let follow = session.respond(&asks, &responses);
+        let mut prefetches = Vec::new();
+        for ((id, found), prefetch) in [(first, 2), (second, 5)].into_iter().zip(&follow) {
+            let runtime::Request::Prefetch { keys: wanted, .. } = prefetch else {
+                panic!("a prefetch from the remote store, not {prefetch:?}");
+            };
+            assert_eq!(wanted, &keys[found..10]);
+            prefetches.push((id, prefetch.clone()));
+        }
+        assert_eq!(follow.len(), 2);
+        for (id, prefetch) in &prefetches {
+            session.scheduler.ask(*id, prefetch.clone());
+        }
+
+        // The second admission's prefetch is responded to first, having found its five blocks.
+        session.scheduler.post().unwrap();
+        let mut record = Vec::new();
+        let mut written = Vec::new();
+        while session.pool.next_request(&mut record).unwrap() {
+            written.push(runtime::Request::decode(&record).unwrap());
+        }
+        let (number, _) = written
+            .iter()
+            .find(|(_, request)| *request == prefetches[1].1)
+            .expect("both prefetches are written");
+        record.clear();
+        let found = Completion::Prefetched {
+            found: 5,
+            evicted: Vec::new(),
+        };
+        found.encode(*number, &mut record);
+        assert!(session.pool.complete(&record).unwrap());
+        while let Some((number, owner, request, completion)) =
+            session.scheduler.next_completion().unwrap()
+        {
+            session
+                .scheduler
+                .responded(number, owner, request, completion);
+        }
+
+        // What it found is loaded for the second admission alone, at the positions its pin lost.
+        session.scheduler.post().unwrap();
+        let mut asked = Vec::new();
+        while session.pool.next_request(&mut record).unwrap() {
+            asked.push(runtime::Request::decode(&record).unwrap().1);
+        }
+        let load = runtime::Request::Load {
+            owner: OwnerId(2),
+            class: 0,
+            at: 5,
+            keys: keys[5..10].to_vec(),
+        };
+        assert_eq!(asked, [load]);
+        assert_eq!(session.row(first).pending, 1);
+    }
+
     #[test]
     fn a_window_that_falls_short_gives_up_the_blocks_it_no_longer_reads() {
         let mut session = serving(&[full(4), window(4, 4)], KvCacheConfig::default());
