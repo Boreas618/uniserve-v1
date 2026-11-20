@@ -7,10 +7,13 @@
 //! out          = routed + sigmoid(shared_expert_gate(x)) · shared_expert(x)
 //! ```
 //!
-//! The checkpoint stores a layer's experts as two stacks, `gate_up_proj` of `[experts, 2 ·
-//! intermediate, hidden]` (each expert's gate rows, then its up rows) and `down_proj` of
-//! `[experts, hidden, intermediate]`. The first product reads each expert's up rows before its
-//! gate rows, so the stack is read with its halves in that order.
+//! The Hugging Face checkpoint stores a layer's experts as two stacks, `gate_up_proj` of
+//! `[experts, 2 · intermediate, hidden]` (each expert's gate rows, then its up rows) and
+//! `down_proj` of `[experts, hidden, intermediate]`. The first product reads each expert's up rows
+//! before its gate rows, so the stack is read with its halves in that order. A quantized export
+//! (ModelOpt's) stores them one module an expert, `experts.<e>.{gate,up,down}_proj`, each in its
+//! encoded fields, which the base reads as the stacks of their representation
+//! (`Weights::experts`).
 //!
 //! Over a tensor-parallel group a rank holds its block of every expert's intermediate width and
 //! sums its partial output over the group; over an expert axis it holds a contiguous window of
@@ -72,14 +75,25 @@ pub fn sparse_moe(
         columns.clone(),
     ];
     let stacks = weights.at("experts");
-    let up_gate = stacks
-        .at("gate_up_proj")
-        .select(&[(0, &held), (1, &halves)])?;
-    let down = match tensor.parts {
-        1 => stacks.at("down_proj").select(&[(0, &held)])?,
-        _ => stacks
-            .at("down_proj")
-            .select(&[(0, &held), (2, &[columns])])?,
+    let (up_gate, down) = match stacks.at("gate_up_proj").holds()? {
+        true => {
+            let up_gate = stacks
+                .at("gate_up_proj")
+                .select(&[(0, &held), (1, &halves)])?;
+            let down = match tensor.parts {
+                1 => stacks.at("down_proj").select(&[(0, &held)])?,
+                _ => stacks
+                    .at("down_proj")
+                    .select(&[(0, &held), (2, &[columns])])?,
+            };
+            (up_gate, down)
+        }
+        false => stacks.experts(
+            ["up_proj", "gate_proj", "down_proj"],
+            (experts, &routing.block),
+            window.range(experts),
+            columns,
+        )?,
     };
 
     // The shared expert is split as every dense layer is, over the whole tensor group.

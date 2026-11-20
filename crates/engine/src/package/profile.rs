@@ -734,6 +734,61 @@ fn the_qwen36_package_profiles_its_buckets() {
     assert_rank_profiles("Qwen3.6-35B-A3B", &*model, &[], None);
 }
 
+/// Qwen3.6-35B-A3B exported by NVIDIA in ModelOpt's mixed precision: its attention and gated
+/// delta projections per-tensor FP8, its experts, shared experts and head weight-only NVFP4
+/// (`W4A16_NVFP4`), each expert one module.
+const QWEN3_6_35B_A3B_NVFP4: Release = Release {
+    repository: "nvidia/Qwen3.6-35B-A3B-NVFP4",
+    revision: "1355db6a052410cfd62085d94b58866fd0f2c3c5",
+};
+
+/// The Qwen3.6 package profiles the NVFP4 export on one rank: its weight-only experts are read
+/// as the export stores them, one module an expert, and multiplied by the products that decode
+/// them, whose expert group exchanges unencoded rows.
+#[test]
+#[ignore = "reads the Hugging Face release nvidia/Qwen3.6-35B-A3B-NVFP4 and builds a package for \
+            wasm32"]
+fn the_qwen36_package_profiles_a_weight_only_export() {
+    let model = model(
+        QWEN3_6_35B_A3B_NVFP4,
+        models::qwen3::family::HYBRID_FAMILY,
+        Some("qwen36"),
+        &TextPlacement::WHOLE,
+    );
+    assert!(model.experts().is_some_and(|experts| !experts.encoded));
+    assert_rank_profiles("Qwen3.6-35B-A3B-NVFP4", &*model, &[], None);
+}
+
+/// The Qwen3.6 package with the `chunked-gated-delta` kernel package profiles on one rank: its
+/// prompt steps' gated delta rule is the package's kernel, which reads the layers' state through
+/// the context's field.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
+fn the_chunked_gated_delta_package_profiles_qwen36() {
+    let model = model(
+        QWEN3_6_35B_A3B,
+        models::qwen3::family::HYBRID_FAMILY,
+        Some("qwen36-chunked-delta"),
+        &TextPlacement::WHOLE,
+    );
+    assert_rank_profiles("Qwen3.6-35B-A3B chunked", &*model, &[], None);
+}
+
+/// The Qwen3.6 package with the `f16-weights` representation profiles on one rank: its weights
+/// are loaded as FP16, and its activations follow them.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
+fn the_f16_weights_package_profiles_qwen36() {
+    let model = model(
+        QWEN3_6_35B_A3B,
+        models::qwen3::family::HYBRID_FAMILY,
+        Some("qwen36-f16"),
+        &TextPlacement::WHOLE,
+    );
+    assert_eq!(model.dtype(), DType::F16);
+    assert_rank_profiles("Qwen3.6-35B-A3B f16", &*model, &[], None);
+}
+
 /// The Qwen3.8 Flash Next package profiles on one rank: its contexts hold the attention layers'
 /// keys and values with their index keys, and an overwritten state of the gated delta layers,
 /// the indexer's ring and the PLE convolution's window; its forward reads the ids before each

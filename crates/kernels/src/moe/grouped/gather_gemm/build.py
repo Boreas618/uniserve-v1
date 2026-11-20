@@ -16,7 +16,7 @@ import gather_gemm as kernels
 from uniserve_compile import cute_dsl as driver
 
 #: The element types the kernel serves, by the operator's name.
-DTYPES = {"bf16": cutlass.BFloat16}
+DTYPES = {"bf16": cutlass.BFloat16, "f16": cutlass.Float16}
 
 #: The alignment, in bytes, of every operand's base: the activation rows are
 #: gathered with 16-byte copies and the weights and the product move by TMA.

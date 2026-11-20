@@ -79,6 +79,11 @@ impl Op for CausalConv1d {
 ///
 /// with `q̂`, `k̂` the L2-normalized query and key of the key head that serves the value head.
 /// A matrix is stored in the order [`axes`] names.
+///
+/// A call's key is `prefill` when a request of the batch computes several tokens and `decode`
+/// when each computes one ([`Op::key`]), so a package replaces the kernel of either alone, at
+/// `gated_delta_rule/prefill` or `gated_delta_rule/decode`. A kernel of a package reads and writes
+/// the layer's state through the context's field ([`crate::context::field`]).
 pub struct GatedDeltaRule;
 
 /// The orders a delta rule's matrix `S` of one value head is stored in: the `axes` argument of
@@ -116,6 +121,17 @@ pub struct GatedDeltaRuleArgs<'a> {
 impl Op for GatedDeltaRule {
     const NAME: &'static str = "gated_delta_rule";
     type Args<'a> = GatedDeltaRuleArgs<'a>;
+
+    /// `prefill` for a step that computes several tokens of a request, `decode` for one that
+    /// advances each request by one: an overwritten context's `past` holds one entry a request
+    /// (the block its state continues from), so the step computes more tokens than it has
+    /// requests exactly when it prefills.
+    fn key(arguments: &GatedDeltaRuleArgs<'_>) -> String {
+        match arguments.query.len() > arguments.past.len() {
+            true => "prefill".to_owned(),
+            false => "decode".to_owned(),
+        }
+    }
 
     fn arguments<'a>(arguments: &'a mut GatedDeltaRuleArgs<'_>) -> Vec<Arg<'a>> {
         vec![

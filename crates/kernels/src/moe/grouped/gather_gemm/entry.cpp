@@ -19,10 +19,10 @@ int32_t launch(const uniserve_gather_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
-  // The specialization is a BF16 kernel: the trade the operator records for a
-  // dtype it does not serve is a refusal here, not a reinterpreted buffer.
-  if (call->dtype != UNISERVE_DTYPE_BF16) {
-    return cute_dsl_refuse(call, "gather_gemm serves bf16 only");
+  // The specialization is a BF16 or an FP16 kernel, the element type its key names: a dtype
+  // it does not serve is a refusal here, not a reinterpreted buffer.
+  if (call->dtype != UNISERVE_DTYPE_BF16 && call->dtype != UNISERVE_DTYPE_F16) {
+    return cute_dsl_refuse(call, "gather_gemm serves bf16 and f16 only");
   }
   if (call->hidden == nullptr || call->weights == nullptr || call->out == nullptr) {
     return cute_dsl_refuse(call, "gather_gemm needs hidden, weights and out");

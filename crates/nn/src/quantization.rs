@@ -22,13 +22,16 @@
 //! each packed weight takes the scheme its module states: per-tensor FP8 ([`Scheme::Fp8`]) or
 //! NVFP4 with encoded activations ([`Scheme::Nvfp4`]).
 //!
-//! ## Representations without an operator
+//! ## Weight-only representations
 //!
-//! No operator of this build multiplies weight-only representations: NVFP4 weights under 16-bit
-//! activations (ModelOpt's `W4A16_NVFP4`) and FP8 weights scaled per block (ModelOpt's
-//! `FP8_PB_WO`, the `fp8` producer's `weight_block_size`, a `weight_scale_inv` beside a weight in
-//! a shard). A checkpoint that declares or stores one is refused, naming the module, until an
-//! operator serves it; it is never decoded into a dense matrix in its place.
+//! A weight-only export encodes its weights and keeps its activations in 16 bits: NVFP4 weights
+//! (ModelOpt's `W4A16_NVFP4`, [`Scheme::Nvfp4WeightOnly`]: the same four fields as a calibrated
+//! NVFP4 projection, its activation scale unread) and FP8 weights scaled per block (ModelOpt's
+//! `FP8_PB_WO`, [`Scheme::Fp8BlockWeightOnly`]: an E4M3 `weight` and an FP32 `weight_scale` of
+//! one entry per block of the matrix). Their products decode the stored weight tile by tile
+//! inside the product (`ops::dequant`); no dense matrix is made of them. The `fp8` producer's
+//! block-scaled checkpoints (a `weight_scale_inv` beside a weight) are refused: their
+//! declaration is another producer's, read under other names.
 //!
 //! ## The method follows the module
 //!
@@ -78,9 +81,11 @@ use crate::error::{Error, Result};
 pub(crate) mod dynamic;
 mod modelopt;
 mod nvfp4;
+mod weight_only;
 
 pub use modelopt::ModeloptManifest;
 pub use nvfp4::{Nvfp4Names, Nvfp4Share, Nvfp4Stack, Nvfp4Weight};
+pub use weight_only::{StackShare, WeightOnlyStack};
 
 /// The spelling of a ModelOpt unified checkpoint's calibrated NVFP4 projection: the four fields
 /// are tensors beside each other under the projection's module, the activation scale among
@@ -115,6 +120,14 @@ pub enum Scheme {
     /// stores them. Its product encodes each activation into NVFP4 at a scale measured from
     /// that activation on every call.
     DynamicNvfp4,
+    /// ModelOpt `W4A16_NVFP4`: an NVFP4 weight's packed values, block scales and tensor scale
+    /// under 16-bit activations, which its product reads as they are and multiplies with the
+    /// decoded weight; the export's activation scale is not read.
+    Nvfp4WeightOnly,
+    /// ModelOpt `FP8_PB_WO`: `weight` in `F8_E4M3` and `weight_scale` in F32, one scale per
+    /// block of the matrix (the blocks' extents are the two tables' ratio), under 16-bit
+    /// activations that its product multiplies with the decoded weight.
+    Fp8BlockWeightOnly,
 }
 
 /// What a checkpoint declares about the representation of its weights, before its shards are
@@ -225,10 +238,10 @@ impl Declaration {
     ///
     /// # Errors
     ///
-    /// When a shard stores block-scaled FP8 (a `weight_scale_inv` beside a weight), which no
-    /// operator of this build multiplies, or a manifest calibrates a module whose shard stores
-    /// no packed weight: the export states an activation scale for a product the checkpoint
-    /// cannot compute encoded.
+    /// When a shard stores the `fp8` producer's block-scaled FP8 (a `weight_scale_inv` beside a
+    /// weight), whose declaration this build does not read, or a manifest calibrates a module
+    /// whose shard stores no packed weight: the export states an activation scale for a product
+    /// the checkpoint cannot compute encoded.
     pub fn resolve(&self, checkpoint: &Checkpoint) -> Result<Representation> {
         let beside = |suffix: &'static str| -> BTreeSet<String> {
             checkpoint
@@ -242,9 +255,9 @@ impl Declaration {
         if let Some(weight) = beside("_scale_inv").into_iter().next() {
             return Err(Error::weight(
                 &weight,
-                "is stored block-scaled (a `weight_scale_inv` beside it), and no operator of \
-                 this build multiplies block-scaled FP8 weights: the checkpoint is refused \
-                 until one does",
+                "is stored block-scaled under the `fp8` producer's names (a `weight_scale_inv` \
+                 beside it); this build reads ModelOpt's block-scaled FP8 (`FP8_PB_WO`, a \
+                 `weight_scale` table beside the weight)",
             ));
         }
 
@@ -422,37 +435,28 @@ fn owns(module: &str, weight: &str) -> bool {
 /// the whole checkpoint's (`quant_algo`) or one module's (a `quantized_layers` entry), refused
 /// when no operator of this build serves it.
 ///
-/// Served are NVFP4 with encoded activations (`NVFP4`, over blocks of sixteen) and per-tensor
-/// FP8 (`FP8`). ModelOpt's weight-only algorithms are refused by name: `W4A16_NVFP4` keeps
-/// 16-bit activations against NVFP4 weights and `FP8_PB_WO` scales FP8 weights per block, and
-/// no operator of this build multiplies either.
+/// Served are NVFP4 with encoded activations (`NVFP4`, over blocks of sixteen), per-tensor FP8
+/// (`FP8`), and the two weight-only algorithms: NVFP4 weights under 16-bit activations
+/// (`W4A16_NVFP4`, over blocks of sixteen) and FP8 weights scaled per block (`FP8_PB_WO`).
 fn algorithm_scheme(owner: &str, module: &str, fields: &Fields<'_>) -> Result<Scheme> {
-    let algorithm = fields.text("quant_algo")?;
-    let scheme = match algorithm {
+    let scheme = match fields.text("quant_algo")? {
         "FP8" => Scheme::Fp8,
         "NVFP4" => Scheme::Nvfp4,
-        "W4A16_NVFP4" | "FP8_PB_WO" => {
-            return Err(refuse(
-                owner,
-                format!(
-                    "states `{algorithm}` for {module}: no operator of this build multiplies \
-                     its weight-only representation, so the checkpoint is refused until one does"
-                ),
-            ));
-        }
+        "W4A16_NVFP4" => Scheme::Nvfp4WeightOnly,
+        "FP8_PB_WO" => Scheme::Fp8BlockWeightOnly,
         other => {
             return Err(refuse(
                 owner,
                 format!(
-                    "states `{other}` for {module}; the algorithms served are NVFP4 and FP8, \
-                     and loading `{other}` as either would read its storage under the wrong \
-                     names"
+                    "states `{other}` for {module}; the algorithms served are NVFP4, FP8, \
+                     W4A16_NVFP4 and FP8_PB_WO, and loading `{other}` as one of them would read \
+                     its storage under the wrong names"
                 ),
             ));
         }
     };
 
-    if scheme == Scheme::Nvfp4
+    if matches!(scheme, Scheme::Nvfp4 | Scheme::Nvfp4WeightOnly)
         && let Some(group) = fields.optional_index("group_size")?
         && group != 16
     {
@@ -600,12 +604,56 @@ mod tests {
         }
     }
 
+    /// The weight-only algorithms take their own schemes, NVFP4's over blocks of sixteen alone,
+    /// and a weight-only export reads no activation encoder.
+    #[test]
+    fn a_weight_only_algorithm_states_its_own_scheme() {
+        let declaration = declared(serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "m.layers.0.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+                "m.layers.0.self_attn.q_proj": {"quant_algo": "FP8_PB_WO"},
+            }
+        }))
+        .unwrap();
+        assert!(!declaration.is_encoded());
+
+        let representation = packed(
+            declaration,
+            &[
+                "m.layers.0.mlp.experts.3.up_proj.weight",
+                "m.layers.0.self_attn.q_proj.weight",
+            ],
+        );
+        for (weight, scheme) in [
+            (
+                "m.layers.0.mlp.experts.3.up_proj.weight",
+                Scheme::Nvfp4WeightOnly,
+            ),
+            (
+                "m.layers.0.self_attn.q_proj.weight",
+                Scheme::Fp8BlockWeightOnly,
+            ),
+            ("m.layers.0.mlp.gate.weight", Scheme::Dense),
+        ] {
+            assert_eq!(representation.scheme(weight), scheme, "{weight}");
+        }
+
+        let error = declared(serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "W4A16_NVFP4",
+            "group_size": 32,
+        }))
+        .expect_err("NVFP4 blocks are sixteen");
+        assert!(error.to_string().contains("blocks of 32"), "{error}");
+    }
+
     /// A declaration states one algorithm or one per module; an algorithm no operator serves
-    /// is refused naming it, the weight-only ones among them, and a mixed export without
-    /// modules is refused.
+    /// is refused naming it, and a mixed export without modules is refused.
     #[test]
     fn an_algorithm_no_operator_serves_is_refused_by_name() {
-        for algorithm in ["INT4_AWQ", "W4A16_NVFP4", "FP8_PB_WO"] {
+        for algorithm in ["INT4_AWQ", "W8A8_SQ"] {
             let error = declared(serde_json::json!({
                 "quant_method": "modelopt",
                 "quant_algo": "MIXED_PRECISION",

@@ -634,6 +634,38 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
 
     linker.func_wrap(
         M,
+        "context_field",
+        |mut caller: Caller<'_, State<H>>, present: u32, layer: u64, operator: u32, len: u32| {
+            let operator = text(&mut caller, operator, len)?;
+            match caller
+                .data_mut()
+                .host
+                .context_field(present, layer, &operator)
+            {
+                Ok(handles) => {
+                    let bytes = abi::encode(&handles)
+                        .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+                    Ok(give(&mut caller, &bytes)? as i64)
+                }
+                Err(error) => Ok(i64::from(failed(&mut caller, error))),
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "checkpoint_holds",
+        |mut caller: Caller<'_, State<H>>, checkpoint: u32, name: u32, len: u32| {
+            let name = text(&mut caller, name, len)?;
+            match caller.data_mut().host.checkpoint_holds(checkpoint, &name) {
+                Ok(holds) => Ok(i32::from(holds)),
+                Err(error) => Ok(failed(&mut caller, error)),
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
         "checkpoint_tensor",
         |mut caller: Caller<'_, State<H>>,
          checkpoint: u32,

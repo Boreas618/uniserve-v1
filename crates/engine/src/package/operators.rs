@@ -168,7 +168,12 @@ impl TensorHost {
                 }
 
                 // A checkpoint tensor `open` casts is read converted: the model's representation
-                // of a weight is decided at load, as a module's pinned type is.
+                // of a weight is decided at load, as a module's pinned type is. A read `load` has
+                // not brought is read in that type alone, the stored one never on the device.
+                if self.is_stored(*x) {
+                    let made = self.brought(*x, Some(dtype))?;
+                    return Ok(vec![self.made(made)]);
+                }
                 if let Some(name) = self.read_name(*x).cloned() {
                     let extents = self.tensor(*x)?.dims().to_vec();
                     let made = self

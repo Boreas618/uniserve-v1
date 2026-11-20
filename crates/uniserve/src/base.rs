@@ -43,6 +43,13 @@ mod imports {
         ) -> i64;
         pub(super) fn checkpoint_select(checkpoint: u32, parts: *const u8, parts_len: usize)
         -> i64;
+        pub(super) fn checkpoint_holds(checkpoint: u32, name: *const u8, len: usize) -> i32;
+        pub(super) fn context_field(
+            present: u32,
+            layer: u64,
+            operator: *const u8,
+            len: usize,
+        ) -> i64;
         pub(super) fn expert_order(block: *const u8, len: usize) -> u64;
         pub(super) fn checkpoint_mesh(checkpoint: u32, component: *const u8, len: usize) -> i64;
 
@@ -287,6 +294,56 @@ pub fn checkpoint_select(checkpoint: &Checkpoint, parts: &[Part]) -> Result<Tens
         })?
         .map_err(Error::new)?;
         Ok(Tensor::from_handle(id))
+    }
+}
+
+/// Whether the checkpoint stores a tensor named `name`.
+pub fn checkpoint_holds(checkpoint: &Checkpoint, name: &str) -> Result<bool> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `name` outlives the call.
+        match unsafe { imports::checkpoint_holds(checkpoint.id, name.as_ptr(), name.len()) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(failure()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::with("checkpoint_holds", |host| {
+            host.checkpoint_holds(checkpoint.id, name)
+        })?
+        .map_err(Error::new)
+    }
+}
+
+/// The handles of what a kernel of `operator` reads and writes of layer `layer` of the
+/// overwritten context whose present half is `present`, in [`crate::context::Field`]'s order.
+pub fn context_field(present: &Tensor, layer: usize, operator: &str) -> Result<Vec<u32>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `operator` outlives the call; a non-negative result is a buffer passed on.
+        let packed = unsafe {
+            imports::context_field(
+                present.handle(),
+                layer as u64,
+                operator.as_ptr(),
+                operator.len(),
+            )
+        };
+        match u64::try_from(packed) {
+            Ok(packed) => crate::abi::decode(&crate::abi::guest::take(packed)),
+            Err(_) => Err(failure()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::with("context_field", |host| {
+            host.context_field(present.handle(), layer as u64, operator)
+        })?
+        .map_err(Error::new)
     }
 }
 

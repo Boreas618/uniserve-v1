@@ -80,6 +80,17 @@ impl Weights<'_> {
         }
     }
 
+    /// Whether the checkpoint stores a tensor at this position: how a model tells which of the
+    /// layouts its checkpoints are written in this one has, such as experts stacked in one
+    /// tensor a projection or stored one module an expert.
+    ///
+    /// # Errors
+    ///
+    /// The base's refusal.
+    pub fn holds(&self) -> Result<bool> {
+        base::checkpoint_holds(self.checkpoint, &self.path)
+    }
+
     /// The module path of this position, which names a layer's spans.
     pub fn path(&self) -> &str {
         &self.path

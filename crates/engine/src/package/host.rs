@@ -18,7 +18,9 @@ use std::sync::{Arc, Weak};
 use nn::family::{ExpertOrder, ExpertShape};
 use nn::functional::{self as f, Activation, StateAxes, WeightOrder};
 use nn::modules::{Precision, RotaryConfig, Spectrum};
-use nn::quantization::{Declaration, Nvfp4Share, Nvfp4Stack, Scheme};
+use nn::quantization::{
+    Declaration, Nvfp4Share, Nvfp4Stack, Representation, Scheme, StackShare, WeightOnlyStack,
+};
 use nn::weights::{PartBlock, WeightLayout, WeightSource};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use ops::moe::ExpertExchange as ExchangeOp;
@@ -85,10 +87,46 @@ pub(crate) enum Slot {
         dtype: DType,
     },
     Bound(Tensor),
+    /// A checkpoint tensor a package read and the `load` operator has not yet brought onto the
+    /// device, its extents and element type as the checkpoint stores them: the base's `load`
+    /// kernel brings it as stored, and a cast of it reads it converted, so a representation a
+    /// package's `load` kernel chooses is the only one on the device.
+    Stored {
+        shape: Vec<usize>,
+        dtype: DType,
+        read: StoredRead,
+    },
     /// A projection's weight its component's representation encodes (a calibrated export's
     /// packed weight, or one the deployment's precision converts at load), read by the base as
     /// the projection it is: its product, bias included, is the base's ([`Projection`]).
     Projection(Projection),
+}
+
+/// What a package's read of a checkpoint tensor names ([`Slot::Stored`]).
+#[derive(Clone, Debug)]
+pub(crate) enum StoredRead {
+    /// A whole tensor, by name.
+    Whole(String),
+    /// The part `split` of axis `axis` of a tensor.
+    Shard(String, u32, Split),
+    /// The selected entries of tensors, concatenated along their first axis.
+    Select(Vec<uniserve::base::Part>),
+}
+
+impl StoredRead {
+    /// The name `open` keeps the read under ([`opened_key`], [`selected_key`]), read in
+    /// `pinned` when that states a type.
+    fn key(&self, pinned: Option<DType>) -> String {
+        let key = match self {
+            Self::Whole(name) => name.clone(),
+            Self::Shard(name, axis, split) => opened_key(name, *axis, *split),
+            Self::Select(parts) => selected_key(parts),
+        };
+        match pinned {
+            Some(dtype) => format!("{key} as {dtype:?}"),
+            None => key,
+        }
+    }
 }
 
 /// A projection the base loaded for a package's read of its weight, in the representation its
@@ -153,6 +191,16 @@ pub(crate) struct TensorHost {
     opened: HashMap<String, Tensor>,
     /// The packed expert stacks `open` read, by name, which a model opened again binds as well.
     opened_stacks: HashMap<String, Nvfp4Stack>,
+    /// The weight-only expert stacks `open` read, by name, which a model opened again binds as
+    /// well.
+    opened_weight_only: HashMap<String, WeightOnlyStack>,
+    /// Whether the checkpoint holds each name an `open` asked of ([`Host::checkpoint_holds`]),
+    /// which a model opened again is answered the same from.
+    holds: HashMap<String, bool>,
+    /// The extents and element type of each read an `open` made, by the name it keeps the read
+    /// under ([`StoredRead::key`]): what a model opened again reads of them before it brings
+    /// them onto the device.
+    extents: HashMap<String, (Vec<usize>, DType)>,
     /// The projections whose weights their representation encodes, read as the shared library's
     /// projections of their scheme ([`TensorHost::projection`]), by the key the read named them
     /// by: a model opened again binds them as well.
@@ -160,6 +208,9 @@ pub(crate) struct TensorHost {
     /// The packed expert stacks the package holds, by the handle of the stack's values: the
     /// grouped products over such a handle run the stack's packed kernels.
     packed: HashMap<u32, Nvfp4Stack>,
+    /// The weight-only expert stacks the package holds, by the handle of the stack's values:
+    /// the grouped products over such a handle decode the stack.
+    weight_only: HashMap<u32, WeightOnlyStack>,
     /// The tables the expert exchange's one launch reads beside packed stacks laid out for it,
     /// by the handle of the stacked first projection's values.
     fused: HashMap<u32, FusedTables>,
@@ -198,6 +249,10 @@ pub(crate) struct TensorHost {
     /// The tensors a compared call writes, held while the candidate writes their shadow outputs
     /// through the same handles (`Host::lend`).
     lent: Vec<(u32, Tensor)>,
+    /// The state blocks a compared call's candidate reads through a context's field, as they
+    /// were before it ran ([`Host::context_field`]): each field's view, its blocks and their
+    /// snapshot, written back before the reference runs, so both sides advance the same states.
+    saved: Vec<(Tensor, Vec<i64>, Tensor)>,
     /// The instance of the model this host's model is prepared to replace, while an update
     /// prepares it ([`super::replaces`]): a compared call's reference is that instance's kernel
     /// where its module registers one covering the call (`Host::compare`).
@@ -254,12 +309,17 @@ pub(crate) fn selected_key(parts: &[uniserve::base::Part]) -> String {
 /// The keys each attention layer writes into a context, by the context's name and the layer's
 /// index in it: `[tokens, kv_heads, head_dim]` and their element type.
 /// What every `open` of a host read, for a host a model is opened again in: the tensors, the
-/// packed expert stacks and the projections the base loaded for encoded weights, by name.
-pub(crate) type Read = (
-    HashMap<String, Tensor>,
-    HashMap<String, Nvfp4Stack>,
-    HashMap<String, Projection>,
-);
+/// packed and weight-only expert stacks and the projections the base loaded for encoded
+/// weights, by name, and what it asked of the checkpoint's names.
+#[derive(Default)]
+pub(crate) struct Read {
+    tensors: HashMap<String, Tensor>,
+    stacks: HashMap<String, Nvfp4Stack>,
+    weight_only: HashMap<String, WeightOnlyStack>,
+    projections: HashMap<String, Projection>,
+    holds: HashMap<String, bool>,
+    extents: HashMap<String, (Vec<usize>, DType)>,
+}
 
 /// A routed block's expert stacks as the base holds them.
 pub(crate) enum ExpertStacks {
@@ -269,6 +329,52 @@ pub(crate) enum ExpertStacks {
     /// exchange's one launch's arrangement with its three `[held]` FP32 tables
     /// ([`FusedTables`]) when the rank's mesh exchanges the block's routes.
     Packed(Box<Nvfp4Stack>, Box<Nvfp4Stack>, Option<FusedTables>),
+    /// Weight-only stacks in the checkpoint's own encoding, which the grouped products decode.
+    WeightOnly(Box<WeightOnlyStack>, Box<WeightOnlyStack>),
+}
+
+/// The two stacks of a routed block's experts a product reads: dense, or weight-only.
+#[derive(Clone, Copy)]
+enum Stacks<'a> {
+    Dense(&'a Tensor, &'a Tensor),
+    WeightOnly(&'a WeightOnlyStack, &'a WeightOnlyStack),
+}
+
+impl Stacks<'_> {
+    /// The experts the stacks hold and each one's intermediate width.
+    fn extents(&self) -> (usize, usize) {
+        let up_gate = match self {
+            Self::Dense(up_gate, _) => *up_gate,
+            Self::WeightOnly(up_gate, _) => &up_gate.values,
+        };
+        (up_gate.dims()[0], up_gate.dims()[1] / 2)
+    }
+
+    /// The gated first product over `x`'s rows routed by `ids` and sorted into `maps`.
+    fn gather(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        maps: &Tensor,
+        activation: Activation,
+    ) -> nn::Result<Tensor> {
+        match self {
+            Self::Dense(up_gate, _) => f::gather_gemm(x, up_gate, ids, maps, activation),
+            Self::WeightOnly(up_gate, _) => {
+                f::gather_dequant_gemm(x, up_gate, maps, activation, ids.dims()[1])
+            }
+        }
+    }
+
+    /// The second product over the gated rows `gated` of the routes `ids` sorted into `maps`.
+    fn route(&self, gated: &Tensor, ids: &Tensor, maps: &Tensor) -> nn::Result<Tensor> {
+        match self {
+            Self::Dense(_, down) => f::route_gemm(gated, down, ids, maps),
+            Self::WeightOnly(_, down) => {
+                f::route_dequant_gemm(gated, down, maps, (ids.dims()[0], ids.dims()[1]))
+            }
+        }
+    }
 }
 
 /// The three `[held]` FP32 tables the expert exchange's one launch multiplies NVFP4 experts by
@@ -390,6 +496,81 @@ pub(crate) struct Overwritten {
     pub(crate) present: u32,
     pub(crate) first: usize,
     pub(crate) fields: Vec<&'static str>,
+    /// The elements one request's state of each field holds, in the fields' order.
+    pub(crate) elements: Vec<usize>,
+}
+
+/// The elements one request's state of field `field` of the overwritten context whose present
+/// half is `present` holds.
+fn state_elements(
+    overwritten: &[Overwritten],
+    present: u32,
+    _layer: u64,
+    field: &str,
+) -> Result<usize, String> {
+    overwritten
+        .iter()
+        .find(|context| context.present == present)
+        .and_then(|context| {
+            let index = context.fields.iter().position(|name| *name == field)?;
+            context.elements.get(index).copied()
+        })
+        .ok_or_else(|| format!("tensor {present} is the half of no context keeping `{field}`"))
+}
+
+/// The states of `blocks` of the field's view `view`, `[frames, frame_elements]` F32 whose block
+/// `b` holds `elements` from element `b · frame_elements`, copied into a `[blocks, elements]`
+/// snapshot (`cache_block_snapshot`).
+fn block_snapshot(view: &Tensor, blocks: &[i64], elements: usize) -> ops::Result<Tensor> {
+    let snapshot = ops::empty((blocks.len(), elements), view.dtype())?;
+    if blocks.is_empty() {
+        return Ok(snapshot);
+    }
+    let (field, indices) = block_operands(view, blocks, elements)?;
+
+    ops::call::<ops::block_copy::CacheBlockSnapshot>(ops::block_copy::SnapshotArgs {
+        field,
+        blocks: ops::operand(&indices)?,
+        snapshot: ops::operand(&snapshot)?,
+    })?;
+    Ok(snapshot)
+}
+
+/// Writes `snapshot`, a [`block_snapshot`] of `blocks`, back into the field's view `view`
+/// (`cache_block_scatter`).
+fn block_scatter(view: &Tensor, blocks: &[i64], snapshot: &Tensor) -> ops::Result<()> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let elements = snapshot.dims()[1];
+    let (field, indices) = block_operands(view, blocks, elements)?;
+
+    ops::call::<ops::block_copy::CacheBlockScatter>(ops::block_copy::ScatterArgs {
+        field,
+        blocks: ops::operand(&indices)?,
+        snapshot: ops::operand(snapshot)?,
+    })
+}
+
+/// The view `view` as `[frames, elements]` blocks one frame apart, and `blocks` as the `[count]`
+/// I64 device indices the block copies read.
+fn block_operands(
+    view: &Tensor,
+    blocks: &[i64],
+    elements: usize,
+) -> ops::Result<(ops::Operand, Tensor)> {
+    let whole = ops::operand(view)?;
+    let (frames, stride) = (whole.dim(0), whole.dim(1));
+    let field = ops::Operand::with_strides(
+        whole.ptr,
+        whole.dtype,
+        &[frames, elements as u64],
+        &[stride, 1],
+    );
+    let indices = Tensor::new(blocks, &Device::Cpu)
+        .and_then(|indices| indices.to_device(view.device()))
+        .map_err(|error| ops::Error::Shape(format!("the blocks' indices: {error}")))?;
+    Ok((field, indices))
 }
 
 /// The field a convolution's window is kept in, and the field a delta rule's matrices are.
@@ -480,8 +661,12 @@ impl TensorHost {
             loader: None,
             opened: HashMap::new(),
             opened_stacks: HashMap::new(),
+            opened_weight_only: HashMap::new(),
+            holds: HashMap::new(),
+            extents: HashMap::new(),
             opened_projections: HashMap::new(),
             packed: HashMap::new(),
+            weight_only: HashMap::new(),
             fused: HashMap::new(),
             declarations: BTreeMap::new(),
             opening: false,
@@ -496,6 +681,7 @@ impl TensorHost {
             overwritten: Vec::new(),
             modules: Vec::new(),
             lent: Vec::new(),
+            saved: Vec::new(),
             replaced: Weak::new(),
             rows: None,
             bracketed: Vec::new(),
@@ -555,14 +741,14 @@ impl TensorHost {
     /// The host of a model opened again from the checkpoint of `files`, in a new instance of its
     /// module: it holds what the earlier host's `open` read (`opened`), so the new `open` needs
     /// no loader and binds the same device memory.
-    pub(crate) fn reopened(
-        files: Files,
-        (opened, opened_stacks, opened_projections): Read,
-    ) -> Self {
+    pub(crate) fn reopened(files: Files, read: Read) -> Self {
         Self {
-            opened,
-            opened_stacks,
-            opened_projections,
+            opened: read.tensors,
+            opened_stacks: read.stacks,
+            opened_weight_only: read.weight_only,
+            holds: read.holds,
+            extents: read.extents,
+            opened_projections: read.projections,
             opening: true,
             ..Self::new(files)
         }
@@ -571,11 +757,56 @@ impl TensorHost {
     /// What every `open` of this host read through the loader, by name, for the host a model is
     /// opened again in.
     pub(crate) fn take_opened(&mut self) -> Read {
-        (
-            std::mem::take(&mut self.opened),
-            std::mem::take(&mut self.opened_stacks),
-            std::mem::take(&mut self.opened_projections),
-        )
+        Read {
+            tensors: std::mem::take(&mut self.opened),
+            stacks: std::mem::take(&mut self.opened_stacks),
+            weight_only: std::mem::take(&mut self.opened_weight_only),
+            projections: std::mem::take(&mut self.opened_projections),
+            holds: std::mem::take(&mut self.holds),
+            extents: std::mem::take(&mut self.extents),
+        }
+    }
+
+    /// A read of the checkpoint, held until `load` brings it onto the device: its extents and
+    /// element type from the checkpoint's headers, or from what the first `open` recorded for a
+    /// model opened again.
+    fn stored(
+        &mut self,
+        read: StoredRead,
+        extents: impl FnOnce(&WeightLoader<'static>) -> Result<(Vec<usize>, DType), String>,
+    ) -> Result<u32, String> {
+        let key = read.key(None);
+        let opened = self
+            .opened
+            .get(&key)
+            .map(|tensor| (tensor.dims().to_vec(), tensor.dtype()));
+        let (shape, dtype) = match self.extents.get(&key).cloned().or(opened) {
+            Some(known) => known,
+            None => {
+                let known = extents(self.loader()?)?;
+                self.extents.insert(key, known.clone());
+                known
+            }
+        };
+        Ok(self.tensors.adopt(Slot::Stored { shape, dtype, read }))
+    }
+
+    /// The tensor the read `handle` names brought onto the device as the checkpoint stores it,
+    /// or converted to `pinned` as it is read; any other tensor as it is.
+    pub(crate) fn brought(&mut self, handle: u32, pinned: Option<DType>) -> Result<Tensor, String> {
+        let Some(Slot::Stored { read, shape, .. }) = self.tensors.get(handle).cloned() else {
+            return self.tensor(handle).cloned();
+        };
+        let tensor = self.opened(read.key(pinned), |loader| match &read {
+            StoredRead::Whole(name) => read_tensor(loader, name, pinned),
+            StoredRead::Shard(name, axis, split) => {
+                read_shard(loader, name, (*axis, *split), pinned)
+            }
+            StoredRead::Select(parts) => read_select(loader, parts, pinned),
+        })?;
+        tensor
+            .reshape(Shape::from(shape))
+            .map_err(|error| format!("bringing tensor {handle} onto the device: {error}"))
     }
 
     /// The stacks of the experts `window` of `experts` under the checkpoint module `list`, whose
@@ -623,6 +854,15 @@ impl TensorHost {
             ));
         }
         if let (Some(up_gate), Some(down)) = (
+            self.opened_weight_only.get(&key("up_gate")),
+            self.opened_weight_only.get(&key("down")),
+        ) {
+            return Ok(ExpertStacks::WeightOnly(
+                Box::new(up_gate.clone()),
+                Box::new(down.clone()),
+            ));
+        }
+        if let (Some(up_gate), Some(down)) = (
             self.opened.get(&key("up_gate")),
             self.opened.get(&key("down")),
         ) {
@@ -656,7 +896,43 @@ impl TensorHost {
             ));
         }
         let shared = columns.len() < intermediate;
-        let packed = loader.scheme(&weight(first, up)) == Scheme::Nvfp4;
+        let scheme = loader.scheme(&weight(first, up));
+        let packed = scheme == Scheme::Nvfp4;
+
+        if matches!(scheme, Scheme::Nvfp4WeightOnly | Scheme::Fp8BlockWeightOnly) {
+            // The checkpoint's own encoding: a rank's block of the width is rows of the up and
+            // gate projections and columns of the down projection, whole blocks of their scales.
+            let (first_column, count) = (
+                u64::from(columns.start),
+                u64::from(columns.end - columns.start),
+            );
+            let (rows, columns) = match shared {
+                true => (
+                    Some(StackShare::Rows {
+                        first: first_column,
+                        count,
+                    }),
+                    Some(StackShare::Columns {
+                        first: first_column,
+                        count,
+                    }),
+                ),
+                false => (None, None),
+            };
+            let names = loader.representation().names();
+            let stack = |name: &str, projections: &[&str], share| {
+                loader
+                    .weight_only_stack(name, list, projections, window, scheme, names, share)
+                    .map_err(fail)
+            };
+            let up_gate = stack(&key("up_gate"), &[up, gate], rows)?;
+            let down = stack(&key("down"), &[down], columns)?;
+
+            self.opened_weight_only
+                .insert(key("up_gate"), up_gate.clone());
+            self.opened_weight_only.insert(key("down"), down.clone());
+            return Ok(ExpertStacks::WeightOnly(Box::new(up_gate), Box::new(down)));
+        }
 
         if packed {
             let representation = loader.representation().names();
@@ -941,7 +1217,7 @@ impl TensorHost {
             ));
         };
         let inputs = match scheme {
-            Scheme::Nvfp4 => 2 * columns,
+            Scheme::Nvfp4 | Scheme::Nvfp4WeightOnly => 2 * columns,
             _ => columns,
         };
         let split = |parts: usize, index: usize| {
@@ -991,7 +1267,7 @@ impl TensorHost {
             .stored_types()
             .into_iter()
             .map(|(dtype, _)| dtype)
-            .find(|dtype| ![DType::F8E4M3, DType::F4].contains(dtype))
+            .find(|dtype| matches!(dtype, DType::BF16 | DType::F16))
             .unwrap_or(DType::BF16);
         let projection = Projection {
             shape: vec![linear.n() as usize, linear.k() as usize],
@@ -1080,6 +1356,11 @@ impl TensorHost {
     }
 
     /// The checkpoint tensor handle `tensor` of the `open` in progress names, if it names one.
+    /// Whether `tensor` is a read of the checkpoint `load` has not brought onto the device.
+    pub(crate) fn is_stored(&self, tensor: u32) -> bool {
+        matches!(self.tensors.get(tensor), Some(Slot::Stored { .. }))
+    }
+
     pub(crate) fn read_name(&self, tensor: u32) -> Option<&String> {
         self.read.get(&tensor)
     }
@@ -1238,13 +1519,13 @@ impl TensorHost {
     fn exchange_routes(
         &self,
         (x, ids, weights): (&Tensor, &Tensor, &Tensor),
-        (up_gate, down): (&Tensor, &Tensor),
+        stacks: Stacks<'_>,
         experts: usize,
         activation: Activation,
         live_tokens: Option<&Tensor>,
         exchange: &ExpertExchange,
     ) -> nn::Result<Tensor> {
-        let (held, intermediate) = (up_gate.dims()[0], up_gate.dims()[1] / 2);
+        let (held, intermediate) = stacks.extents();
         let local = self.mesh.experts.range(experts);
         if local.len() != held {
             return Err(nn::Error::shape(
@@ -1287,8 +1568,8 @@ impl TensorHost {
 
             // 3. Both products over this rank's stacks, and each received row's sum left where
             //    the combine returns it from.
-            let gated = f::gather_gemm(&states, up_gate, &received_ids, &maps, activation)?;
-            let products = f::route_gemm(&gated, down, &received_ids, &maps)?;
+            let gated = stacks.gather(&states, &received_ids, &maps, activation)?;
+            let products = stacks.route(&gated, &received_ids, &maps)?;
             f::moe_unpermute(
                 &products,
                 &maps,
@@ -1356,13 +1637,24 @@ impl TensorHost {
             }
 
             let activation = activation(*code).map_err(nn::Error::Unsupported)?;
+            let (dense_up_gate, dense_down);
+            let stacks = match (
+                self.opened_weight_only.get(&up_gate.0),
+                self.opened_weight_only.get(&down.0),
+            ) {
+                (Some(gated), Some(projected)) => Stacks::WeightOnly(gated, projected),
+                _ => {
+                    (dense_up_gate, dense_down) = (stack(up_gate)?, stack(down)?);
+                    Stacks::Dense(&dense_up_gate, &dense_down)
+                }
+            };
             self.exchange_routes(
                 (
                     &none(&exchange.states)?,
                     &none(&exchange.ids)?,
                     &none(&exchange.weights)?,
                 ),
-                (&stack(up_gate)?, &stack(down)?),
+                stacks,
                 *experts,
                 activation,
                 None,
@@ -1432,6 +1724,9 @@ impl TensorHost {
             Some(Slot::Projection(_)) => Err(format!(
                 "tensor {handle} is a projection's encoded weight, which only its product reads"
             )),
+            Some(Slot::Stored { .. }) => Err(format!(
+                "tensor {handle} is a read of the checkpoint, which `load` brings onto the device"
+            )),
             None => Err(format!("no tensor is named {handle}")),
         }
     }
@@ -1455,6 +1750,22 @@ impl TensorHost {
             .ok_or_else(|| format!("no tensor is named {handle}"))
     }
 
+    /// The tensors of `written` a compared call's sides write as its outputs: every one but the
+    /// present half of an overwritten context, whose states a kernel advances in place through
+    /// the context's field and which the comparison keeps and restores by block instead.
+    fn outputs(&self, written: &[u32]) -> Vec<u32> {
+        written
+            .iter()
+            .copied()
+            .filter(|handle| {
+                !self
+                    .overwritten
+                    .iter()
+                    .any(|context| context.present == *handle)
+            })
+            .collect()
+    }
+
     /// Lends `tensor` for the call in progress.
     pub(crate) fn lend(&mut self, tensor: Tensor) -> u32 {
         self.tensors.lend(Slot::Bound(tensor))
@@ -1466,6 +1777,7 @@ impl TensorHost {
             Some(Slot::Bound(tensor)) => Ok(tensor),
             Some(Slot::Declared { .. }) => Err(format!("output {handle} was never written")),
             Some(Slot::Projection(_)) => Err(format!("output {handle} is a projection")),
+            Some(Slot::Stored { .. }) => Err(format!("output {handle} was never brought")),
             None => Err(format!("no tensor is named {handle}")),
         }
     }
@@ -1559,8 +1871,8 @@ impl TensorHost {
                     let projection = projection.clone();
                     return Ok(vec![self.tensors.adopt(Slot::Projection(projection))]);
                 }
-                // The checkpoint's tensor, as its loader read it onto the device.
-                let tensor = self.tensor(*stored)?.clone();
+                // The checkpoint's tensor, as its loader reads it onto the device.
+                let tensor = self.brought(*stored, None)?;
                 let handle = self.tensors.adopt(Slot::Bound(tensor));
                 if let Some(name) = self.read.get(stored).cloned() {
                     self.read.insert(handle, name);
@@ -1981,7 +2293,10 @@ impl TensorHost {
                     }
                     _ => self.exchange_routes(
                         routes,
-                        (self.tensor(*up_gate)?, self.tensor(*down)?),
+                        match (self.weight_only.get(up_gate), self.weight_only.get(down)) {
+                            (Some(gated), Some(projected)) => Stacks::WeightOnly(gated, projected),
+                            _ => Stacks::Dense(self.tensor(*up_gate)?, self.tensor(*down)?),
+                        },
                         *experts as usize,
                         activation(*code)?,
                         live,
@@ -2027,7 +2342,20 @@ impl TensorHost {
                     Argument::Output,
                 ],
             ) => {
-                // A packed stack's products encode the rows they read: the stack's own kernels.
+                // A packed stack's products encode the rows they read, a weight-only stack's decode
+                // the weights: the stack's own kernels.
+                if let Some(stack) = self.weight_only.get(up_gate) {
+                    let top = self.tensor(*ids)?.dims().get(1).copied().unwrap_or(0);
+                    let gated = f::gather_dequant_gemm(
+                        self.tensor(*hidden)?,
+                        stack,
+                        self.tensor(*maps)?,
+                        activation(*code)?,
+                        top,
+                    )
+                    .map_err(fail)?;
+                    return Ok(vec![self.tensors.adopt(Slot::Bound(gated))]);
+                }
                 let gated = match self.packed.get(up_gate) {
                     Some(stack) => {
                         let top = self.tensor(*ids)?.dims().get(1).copied().unwrap_or(0);
@@ -2061,6 +2389,17 @@ impl TensorHost {
                     Argument::Output,
                 ],
             ) => {
+                if let Some(stack) = self.weight_only.get(down) {
+                    let routes = self.tensor(*ids)?.dims().to_vec();
+                    let products = f::route_dequant_gemm(
+                        self.tensor(*gated)?,
+                        stack,
+                        self.tensor(*maps)?,
+                        (routes[0], routes[1]),
+                    )
+                    .map_err(fail)?;
+                    return Ok(vec![self.tensors.adopt(Slot::Bound(products))]);
+                }
                 let products = match self.packed.get(down) {
                     Some(stack) => {
                         let routes = self.tensor(*ids)?.dims().to_vec();
@@ -2217,6 +2556,13 @@ impl TensorHost {
                         self.tensors.adopt(Slot::Bound(up_gate)),
                         self.tensors.adopt(Slot::Bound(down)),
                     ]),
+                    ExpertStacks::WeightOnly(up_gate, down) => {
+                        let gated = self.tensors.adopt(Slot::Bound(up_gate.values.clone()));
+                        let projected = self.tensors.adopt(Slot::Bound(down.values.clone()));
+                        self.weight_only.insert(gated, *up_gate);
+                        self.weight_only.insert(projected, *down);
+                        Ok(vec![gated, projected])
+                    }
                     ExpertStacks::Packed(up_gate, down, fused) => {
                         let gated = self.tensors.adopt(Slot::Bound(up_gate.values.clone()));
                         let projected = self.tensors.adopt(Slot::Bound(down.values.clone()));
@@ -2467,6 +2813,78 @@ impl Host for TensorHost {
         self.files.read(name)
     }
 
+    fn context_field(
+        &mut self,
+        present: u32,
+        layer: u64,
+        operator: &str,
+    ) -> Result<Vec<u32>, String> {
+        let field = match operator {
+            "gated_delta_rule" => MATRICES,
+            "causal_conv1d" => WINDOW,
+            other => {
+                return Err(format!(
+                    "`{other}` keeps no field of an overwritten context"
+                ));
+            }
+        };
+        let (batch, view) = self.recurrent(present, layer, field)?;
+        if batch.token_blocks.is_some() {
+            return Err(format!(
+                "{operator}: the step keeps a state after each token (a verification), which \
+                 a kernel reading its field once per request does not serve"
+            ));
+        }
+        let (Some(offsets), Some(lengths), Some(blocks), Some(checkpoints), Some(kept)) = (
+            &batch.state_offsets,
+            &batch.state_lens,
+            &batch.state_blocks,
+            &batch.checkpoints,
+            &batch.checkpoint_blocks,
+        ) else {
+            return Err(format!(
+                "{operator}: the step states no state of its requests"
+            ));
+        };
+        let lent = [offsets, lengths, blocks, checkpoints, kept, view].map(Tensor::clone);
+
+        // A compared call's candidate advances the states the reference advances after it: the
+        // blocks it may write are kept as they are and written back when it ends
+        // ([`Host::restore`]).
+        if !self.lent.is_empty() {
+            let mut held: Vec<i64> = Vec::new();
+            for column in [&lent[2], &lent[4]] {
+                let values = column
+                    .to_device(&Device::Cpu)
+                    .and_then(|column| column.to_vec1::<u32>())
+                    .map_err(|error| format!("{operator}: reading the blocks: {error}"))?;
+                held.extend(
+                    values
+                        .into_iter()
+                        .filter(|block| *block != u32::MAX)
+                        .map(i64::from),
+                );
+            }
+            held.sort_unstable();
+            held.dedup();
+            let elements = state_elements(&self.overwritten, present, layer, field)?;
+            let snapshot = block_snapshot(&lent[5], &held, elements)
+                .map_err(|error| format!("{operator}: keeping the states: {error}"))?;
+            self.saved.push((lent[5].clone(), held, snapshot));
+        }
+
+        Ok(lent.into_iter().map(|tensor| self.lend(tensor)).collect())
+    }
+
+    fn checkpoint_holds(&mut self, _checkpoint: u32, name: &str) -> Result<bool, String> {
+        if let Some(holds) = self.holds.get(name) {
+            return Ok(*holds);
+        }
+        let holds = holds(self.loader()?.checkpoint(), name);
+        self.holds.insert(name.to_owned(), holds);
+        Ok(holds)
+    }
+
     fn checkpoint_tensor(
         &mut self,
         _checkpoint: u32,
@@ -2481,14 +2899,21 @@ impl Host for TensorHost {
         if let Some(projection) = self.projection(name, share)? {
             return Ok(self.tensors.adopt(Slot::Projection(projection)));
         }
-        let tensor = match split.parts {
-            1 => self.opened(name.to_owned(), |loader| read_tensor(loader, name, None))?,
-            _ => self.opened(opened_key(name, axis, split), |loader| {
-                read_shard(loader, name, (axis, split))
-            })?,
+        let read = match split.parts {
+            1 => StoredRead::Whole(name.to_owned()),
+            _ => StoredRead::Shard(name.to_owned(), axis, split),
         };
-
-        let handle = self.tensors.adopt(Slot::Bound(tensor));
+        let handle = self.stored(read, |loader| {
+            let (mut dims, dtype) = extents(loader.checkpoint(), name)
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+            if split.parts > 1 {
+                let (_, selection) = shard(name, &dims, (axis, split))?;
+                for (axis, runs) in selection {
+                    dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
+                }
+            }
+            Ok((dims, dtype))
+        })?;
         self.read.insert(handle, name.to_owned());
         Ok(handle)
     }
@@ -2646,42 +3071,26 @@ impl Host for TensorHost {
         {
             return Ok(self.tensors.adopt(Slot::Projection(projection)));
         }
-        let tensor = self.opened(selected_key(parts), |loader| {
-            // A pipeline's tensor names its component first, whose stage holds it.
+        self.stored(StoredRead::Select(parts.to_vec()), |loader| {
             let (stage, parts) = staged(loader.checkpoint(), parts)?;
-            let loader = loader
-                .reborrow(stage)
-                .map_err(|error| format!("reading a component's tensor: {error}"))?;
-            let (shape, blocks) = concatenated(&parts, |name| {
+            let (shape, _) = concatenated(&parts, |name| {
                 stage
                     .tensor(name)
                     .map(|stored| stored.shape.dims().to_vec())
             })?;
-            let shape = Shape::from(shape);
-            let name = parts.first().map_or("", |(name, _)| name.as_str());
-
-            loader
-                .root()
-                .load(
-                    name,
-                    &WeightSource::Blocks {
-                        parts: blocks,
-                        shape: shape.clone(),
-                    },
-                    WeightLayout::ROW_MAJOR,
-                    &shape,
-                    false,
-                )
-                .map_err(|error| format!("loading `{name}`: {error}"))
-        })?;
-
-        Ok(self.tensors.adopt(Slot::Bound(tensor)))
+            let (first, _) = parts.first().ok_or("a read of no parts")?;
+            let dtype = stage
+                .tensor(first)
+                .map(|stored| stored.dtype)
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
+            Ok((shape, dtype))
+        })
     }
 
     fn tensor_shape(&mut self, tensor: u32) -> Result<Vec<u64>, String> {
         let shape = match self.tensors.get(tensor) {
             Some(Slot::Bound(tensor)) => tensor.dims().to_vec(),
-            Some(Slot::Declared { shape, .. }) => shape.clone(),
+            Some(Slot::Declared { shape, .. } | Slot::Stored { shape, .. }) => shape.clone(),
             Some(Slot::Projection(projection)) => projection.shape.clone(),
             None => return Err(format!("no tensor is named {tensor}")),
         };
@@ -2691,7 +3100,7 @@ impl Host for TensorHost {
     fn tensor_dtype(&mut self, tensor: u32) -> Result<u32, String> {
         match self.tensors.get(tensor) {
             Some(Slot::Bound(tensor)) => code(tensor.dtype()),
-            Some(Slot::Declared { dtype, .. }) => code(*dtype),
+            Some(Slot::Declared { dtype, .. } | Slot::Stored { dtype, .. }) => code(*dtype),
             Some(Slot::Projection(projection)) => code(projection.dtype),
             None => Err(format!("no tensor is named {tensor}")),
         }
@@ -2759,6 +3168,7 @@ impl Host for TensorHost {
     fn lend(&mut self, written: &[u32]) -> Result<(), String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+        let written = &self.outputs(written);
         let tensors = written
             .iter()
             .map(|&handle| self.storage(handle))
@@ -2790,6 +3200,12 @@ impl Host for TensorHost {
     /// base binds tensors of its own there, whose bytes the comparison takes into the shadow
     /// outputs before the handles name the call's own tensors again.
     fn restore(&mut self, written: &[u32]) -> Result<(), String> {
+        let written = &self.outputs(written);
+        // The states the candidate advanced go back to what they were, which the reference
+        // advances.
+        for (view, blocks, snapshot) in std::mem::take(&mut self.saved) {
+            block_scatter(&view, &blocks, &snapshot).map_err(|error| error.to_string())?;
+        }
         if let Some((comparison, stream)) = ops::comparison::current() {
             let left = written
                 .iter()
@@ -2817,6 +3233,7 @@ impl Host for TensorHost {
     ) -> Result<(), String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+        let written = &self.outputs(written);
 
         // The reference: the replaced model's module's kernel where it registers one covering
         // the key, the base's otherwise.
@@ -3119,7 +3536,12 @@ fn shard(
 /// The part `split` of axis `axis` of the checkpoint's tensor `name`, as `loader` reads it: a
 /// tensor of the checkpoint's own shards, or of the pipeline component its name starts with
 /// ([`staged`]).
-fn read_shard(loader: &WeightLoader<'_>, name: &str, part: (u32, Split)) -> Result<Tensor, String> {
+fn read_shard(
+    loader: &WeightLoader<'_>,
+    name: &str,
+    part: (u32, Split),
+    pinned: Option<DType>,
+) -> Result<Tensor, String> {
     let (stage, named) = staged(loader.checkpoint(), &[(name.to_owned(), Vec::new())])?;
     let (tensor, _) = named.first().ok_or("a read of no parts")?;
     let dims = stage
@@ -3133,10 +3555,43 @@ fn read_shard(loader: &WeightLoader<'_>, name: &str, part: (u32, Split)) -> Resu
         .reborrow(stage)
         .map_err(|error| format!("reading a component's tensor: {error}"))?;
 
-    loader
-        .root()
+    pin(loader.root(), pinned)
         .load(
             tensor,
+            &WeightSource::Blocks {
+                parts: blocks,
+                shape: shape.clone(),
+            },
+            WeightLayout::ROW_MAJOR,
+            &shape,
+            false,
+        )
+        .map_err(|error| format!("loading `{name}`: {error}"))
+}
+
+/// The entries `parts` names of the checkpoint's tensors, concatenated along their first axis,
+/// read onto the device as stored or converted to `pinned`.
+fn read_select(
+    loader: &WeightLoader<'_>,
+    parts: &[uniserve::base::Part],
+    pinned: Option<DType>,
+) -> Result<Tensor, String> {
+    // A pipeline's tensor names its component first, whose stage holds it.
+    let (stage, parts) = staged(loader.checkpoint(), parts)?;
+    let loader = loader
+        .reborrow(stage)
+        .map_err(|error| format!("reading a component's tensor: {error}"))?;
+    let (shape, blocks) = concatenated(&parts, |name| {
+        stage
+            .tensor(name)
+            .map(|stored| stored.shape.dims().to_vec())
+    })?;
+    let shape = Shape::from(shape);
+    let name = parts.first().map_or("", |(name, _)| name.as_str());
+
+    pin(loader.root(), pinned)
+        .load(
+            name,
             &WeightSource::Blocks {
                 parts: blocks,
                 shape: shape.clone(),
@@ -3332,6 +3787,9 @@ pub(crate) struct ShapeHost {
     /// The record of the request whose `next` is asked ([`crate::package::Next`]), which the
     /// call's view names as request 0.
     pub(crate) record: Option<Record>,
+    /// How the checkpoint stores its weights, read when a forward first asks
+    /// ([`ShapeHost::scheme`]).
+    representation: Option<Representation>,
 }
 
 impl ShapeHost {
@@ -3358,7 +3816,25 @@ impl ShapeHost {
             order: ExpertOrder::new(),
             contexts: Vec::new(),
             record: None,
+            representation: None,
         }
+    }
+
+    /// How the checkpoint stores `weight`, as its declaration resolved against its shards states
+    /// it ([`Declaration::resolve`]), read once.
+    fn scheme(&mut self, weight: &str) -> Result<Scheme, String> {
+        if self.representation.is_none() {
+            let representation = Declaration::read(&self.checkpoint)
+                .and_then(|declaration| declaration.resolve(&self.checkpoint))
+                .map_err(|error| format!("the checkpoint's representation: {error}"))?;
+            self.representation = Some(representation);
+        }
+        Ok(self
+            .representation
+            .as_ref()
+            .map_or(Scheme::Dense, |representation| {
+                representation.scheme(weight)
+            }))
     }
 
     /// This host for a model whose routed blocks' experts are held in `order`.
@@ -3644,6 +4120,10 @@ fn broadcast(left: &[usize], right: &[usize]) -> Result<Vec<usize>, String> {
 impl Host for ShapeHost {
     fn checkpoint_file(&mut self, _checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
         Files::of(&self.checkpoint).read(name)
+    }
+
+    fn checkpoint_holds(&mut self, _checkpoint: u32, name: &str) -> Result<bool, String> {
+        Ok(holds(&self.checkpoint, name))
     }
 
     /// A pipeline's component over extents alone, as the scheduler's model and a profile run
@@ -3977,14 +4457,19 @@ impl Host for ShapeHost {
                         "{key}: projections of {up_dims:?} and {down_dims:?}"
                     ));
                 };
-                let packed = element == DType::U8;
+                // Packed codes are a calibrated export's encoded products, whose stacks are padded
+                // to whole tiles and whose exchange encodes its rows, or a weight-only export's,
+                // which its products decode as they are stored.
+                let weight_only = self.scheme(&format!("{list}.{first_expert}.{up}.weight"))?
+                    == Scheme::Nvfp4WeightOnly;
+                let packed = element == DType::U8 && !weight_only;
                 let share = *columns as usize;
                 let width = match (share < rows, packed) {
                     (true, true) => packed_width(share as u32) as usize,
                     _ => share,
                 };
                 // A packed row holds two codes a byte.
-                let down_width = match packed {
+                let down_width = match element == DType::U8 {
                     true => width / 2,
                     false => width,
                 };
@@ -4180,7 +4665,7 @@ mod tests {
     use tensor::{DType, Device, Tensor};
     use uniserve::mesh::Split;
 
-    use super::{Files, TensorHost};
+    use super::{Files, Read, TensorHost};
 
     /// A model opened again after a trap reads its weights from what its first `open` read: the
     /// new instance's host has no loader, and a weight stored as it is read binds the tensor the
@@ -4191,7 +4676,10 @@ mod tests {
         let opened = HashMap::from([("layers.0.mlp.down_proj.weight".to_owned(), weight)]);
         let mut host = TensorHost::reopened(
             Files::at(PathBuf::from("/nonexistent")),
-            (opened, HashMap::new(), HashMap::new()),
+            Read {
+                tensors: opened,
+                ..Read::default()
+            },
         );
 
         let handle = host
