@@ -172,7 +172,6 @@ impl Config {
             max_num_batched_tokens: Every,
             max_running_requests: Every,
             draft_tokens: Every,
-            graph_tiers: Every,
             block_tokens: Every,
             prefetch_timeout_base: Every,
             prefetch_timeout_per_ki_token: Every,
