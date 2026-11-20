@@ -1373,6 +1373,11 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
                 / u64::from(slots.max(1));
             let images = first.model_runner.image_rows(text.model.as_ref());
             let vision = (images > 0).then_some((text.model.as_ref(), images));
+            // The host tier takes at most half of what the host has available as the epoch
+            // opens its session: its parts are made then, beside everything else the host runs.
+            let host = platform::host::available_memory()
+                .context("reading the host's available memory, which bounds the host tier")?
+                / 2;
             text_layout(
                 launch,
                 &cache,
@@ -1380,6 +1385,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
                 tensor,
                 (slots, slot_bytes),
                 vision,
+                host,
             )
         }
         Loaded::Video(_) => media_layout(launch, ranks),
@@ -1391,7 +1397,8 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
 /// included, whose worker groups are `tensor` ranks wide, whose groups each hold `slots`
 /// request slots, each taking `slot_bytes` of one rank's device memory, and, when the engine
 /// admits images, whose model with a vision tower and the most rows of an image it encodes are
-/// `vision` (`ModelRunner::image_rows`; `None` otherwise):
+/// `vision` (`ModelRunner::image_rows`; `None` otherwise), on a host whose host tier may take
+/// `host` bytes:
 ///
 /// - **Regions.** Per scheduler, the device region of its KV units, the same units on every rank
 ///   and group of it, named by the layout alone (`units_region`) and numbered `units`. It
@@ -1436,6 +1443,7 @@ pub fn text_layout(
     tensor: u32,
     (slots, slot_bytes): (u32, u64),
     vision: Option<(&dyn TextModel, u32)>,
+    host: u64,
 ) -> Result<Open> {
     let config = &launch.engine_config;
     let groups = &config.parallel.worker_groups;
@@ -1484,14 +1492,18 @@ pub fn text_layout(
             .filter(|group| !group.draft())
             .count()
             .max(1) as u64;
-        let pages_of = |page_bytes: u64, group: &GroupLayout| -> u32 {
+        let pages_of = |page_bytes: u64, group: &GroupLayout| -> u64 {
             let device_pages = u64::from(units.saturating_sub(1) / group.units_per_page.max(1));
-            let pages = match kv.host_gib {
+            match kv.host_gib {
                 Some(gib) => (gib.get() << 30) / (page_bytes * tensor * stored).max(1),
                 None => (device_pages as f64 * kv.host_ratio) as u64 / stored,
-            };
-            u32::try_from(pages.max(1)).unwrap_or(u32::MAX)
+            }
         };
+
+        // The stored groups' pages as the ratio or the stated bytes size them, each page a part
+        // on every tensor rank of the host; when they take more than `host`, every group keeps
+        // the same share of its pages that `host` holds of them all.
+        let mut sized = Vec::new();
         for (index, group) in cache.groups.iter().enumerate() {
             // A draft page is given up first under pressure and never stored.
             if group.draft() {
@@ -1499,6 +1511,21 @@ pub fn text_layout(
             }
             let shape = host::page_shape(cache, index)?;
             let pages = pages_of(shape.page_bytes, group);
+            sized.push((index, shape, pages));
+        }
+        let wanted: u64 = sized
+            .iter()
+            .map(|(_, shape, pages)| pages.saturating_mul(shape.page_bytes * tensor))
+            .sum();
+        let held = |pages: u64| -> u32 {
+            let pages = match wanted > host {
+                true => (u128::from(pages) * u128::from(host) / u128::from(wanted)) as u64,
+                false => pages,
+            };
+            u32::try_from(pages.max(1)).unwrap_or(u32::MAX)
+        };
+        for (index, shape, pages) in sized {
+            let pages = held(pages);
             let name = format!("host kv {index} {}", short(&shape.layout.0));
             host_regions[index] = Some(region_index(&regions)?);
             regions.push(Region {

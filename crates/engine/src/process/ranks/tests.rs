@@ -1680,6 +1680,37 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
     assert!(reserved + slot_storage <= limit);
 }
 
+/// The host tier's regions take at most the host bytes the session's layout is given: given a
+/// quarter of what `host_ratio` sizes, every stored cache group keeps its share of that quarter,
+/// and a host that holds them whole keeps them whole.
+#[test]
+fn the_host_tier_takes_at_most_the_host_bytes_it_is_given() {
+    let launch = launch();
+    let cache = crate::memory::cache::layout::CacheLayout::dense(
+        64,
+        4,
+        2,
+        128,
+        proto::request::PrefixCacheDtype::BFloat16,
+    );
+    let host_bytes = |open: &storage::runtime::Open| -> u64 {
+        open.regions
+            .iter()
+            .filter(|region| region.tier == Tier::Host)
+            .map(|region| u64::from(region.units) * region.unit_bytes)
+            .sum()
+    };
+    let opened =
+        |host: u64| super::text_layout(&launch, &cache, 1025, 1, (SLOTS, 1), None, host).unwrap();
+
+    let whole = host_bytes(&opened(u64::MAX));
+    assert!(whole > 0, "the launch keeps a host tier");
+    assert_eq!(host_bytes(&opened(whole)), whole);
+
+    let quarter = host_bytes(&opened(whole / 4));
+    assert!(quarter <= whole / 4 && quarter > 0, "{quarter} of {whole}");
+}
+
 /// What the Storage Server and the device stated of case 4(a)'s Qwen3.6-35B-A3B rank on one GB200
 /// as it divided the GPU's quota (`artifacts/cases/bespoke/dev/failed/uniserve-qwen-mtp-quota/`,
 /// the division's line): the checkpoint's weights as the server retains them, and the process
