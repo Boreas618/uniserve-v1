@@ -1786,11 +1786,11 @@ impl Kv {
                 // The draft cache over the first chunk, where the deployment drafts: the prefill
                 // writes its entries, which count only in draft blocks the request holds (SD
                 // §4.4). Draft blocks are outside admission: a `Full` to them leaves the draft
-                // cache short (`admission_responded`). A draft cache that reads blocks of the hit
-                // grows past them only once they are held (`allocate_ahead`), so that a pin that
-                // falls short leaves no gap in its table, which the admission does not settle
-                // on (`settled`).
-                if step.config.draft_tokens == 0 || table.asked > table.first {
+                // cache short (`admission_responded`). A draft cache with a pin in flight
+                // (`table.asked > table.end`) waits for its pin to return (`Kv::filled`), so that
+                // a pin that falls short leaves no gap in its table, which the admission does not
+                // settle on (`settled`).
+                if step.config.draft_tokens == 0 || table.asked > table.end {
                     continue;
                 }
                 let wanted = end.div_ceil(block) + LOW_WATERMARK;
@@ -1950,6 +1950,23 @@ impl Kv {
         let draft =
             draft_class(request, groups).is_some_and(|(draft, _)| draft == usize::from(class));
         let read = count(keys.len());
+        let expected = request.num_cached_tokens;
+        let allocated_first_chunk = request.status == RequestStatus::WaitingForRemoteKvs
+            && request.queued
+            && (request.live_asked > 0
+                || shapes(request, groups).iter().zip(&request.blocks).any(
+                    |(&(kind, block), table)| {
+                        !kind.is_draft()
+                            && !kind.is_state()
+                            && table.asked > expected.div_ceil(block)
+                    },
+                ));
+        let draft_block = block(class);
+        let draft_wanted =
+            (draft && step.config.draft_tokens > 0 && allocated_first_chunk).then(|| {
+                let end = expected.saturating_add(first_chunk(request, expected, step.budget));
+                end.div_ceil(draft_block) + LOW_WATERMARK
+            });
         let Some(blocks) = request.blocks.get_mut(usize::from(class)) else {
             return follow;
         };
@@ -1975,6 +1992,20 @@ impl Kv {
             // positions the read lost, and a block allocated past them would leave a gap.
             if draft && held < read && blocks.asked == at.saturating_add(read) {
                 blocks.asked = blocks.end;
+            }
+            // Once a draft cache's pin covers the expected hit during an admission whose first
+            // chunk was already asked, allocate its private blocks for that chunk before the
+            // request runs: a model with a recurrent state cannot refill a draft cache that fell
+            // behind on its first prefill.
+            if let Some(wanted) = draft_wanted
+                && held == read
+                && blocks.asked == blocks.end
+                && blocks.end == expected / draft_block
+                && wanted > blocks.asked
+            {
+                let count = wanted - blocks.asked;
+                follow.push(allocate(owner, class, blocks.asked, count, 0));
+                blocks.asked = wanted;
             }
         } else if held > 0 {
             follow.push(release(owner, class, at, held));
@@ -3238,6 +3269,42 @@ mod tests {
             &session.scheduler.groups,
             &session.scheduler.budget
         ));
+        assert_eq!(draft_tokens(session.row(id), &session.scheduler.groups), 4);
+    }
+
+    #[test]
+    fn a_draft_cache_hit_allocates_its_first_chunk_before_admission_ends() {
+        let mut session = serving(
+            &[full(4), (CacheGroupKind::Draft, 4)],
+            KvCacheConfig::default(),
+        );
+        session.scheduler.config.draft_tokens = 3;
+        let id = session.request(1, (1..=8).collect());
+        session.row_mut(id).status = RequestStatus::WaitingForRemoteKvs;
+
+        // Round 1 pins the hit's full and draft blocks and allocates the full class's first chunk,
+        // holding back the draft allocation until its pin confirms block 0 is on device.
+        let keys = session.row(id).keys.clone();
+        session.list(&[(keys[0][0], 0, DEVICE), (keys[1][0], 1, DEVICE)]);
+        let asks = session.scheduler.admission_requests(id);
+        assert_eq!(
+            asks,
+            [
+                pin(1, 0, 0, &keys[0][..1]),
+                pin(1, 1, 0, &keys[1][..1]),
+                allocate(1, 0, 1, 2),
+            ]
+        );
+
+        // Once the draft pin lands, follow allocates the draft blocks covering the remaining
+        // prompt chunk and low watermark so the first prefill writes them before verifying.
+        let count = 2 + super::LOW_WATERMARK - 1;
+        let follow = session.respond(&asks, &[pinned(1), pinned(1), allocated(2)]);
+        assert_eq!(follow, [allocate(1, 1, 1, count)]);
+        let follow_next = session.respond(&follow, &[allocated(count)]);
+        assert!(follow_next.is_empty());
+        assert_eq!(session.row(id).blocks[1].shared, 1);
+        assert_eq!(session.row(id).blocks[1].end, 2 + super::LOW_WATERMARK);
         assert_eq!(draft_tokens(session.row(id), &session.scheduler.groups), 4);
     }
 
