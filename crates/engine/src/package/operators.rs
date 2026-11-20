@@ -222,8 +222,9 @@ impl TensorHost {
                 Ok(vec![self.made(made)])
             })(),
 
+            // A declared temporary takes its storage at its first write.
             ("slice_set", [Write(into), Read(src), Integer(axis), Integer(offset)]) => (|| {
-                self.tensor(*into)?
+                self.storage(*into)?
                     .slice_set(self.tensor(*src)?, *axis as usize, *offset as usize)
                     .map_err(tensor_fail)?;
                 Ok(Vec::new())
@@ -717,6 +718,34 @@ impl TensorHost {
                 .map_err(fail)?;
                 self.bind(*fine, folded)?;
                 Ok(Vec::new())
+            })(),
+
+            (
+                "vsa_compose_gated_rows",
+                [
+                    Read(fine),
+                    Read(compressed),
+                    Read(gate),
+                    Integer(tile_rows),
+                    Integer(first),
+                    Integer(count),
+                    Integer(members),
+                    Output,
+                ],
+            ) => (|| {
+                // Every member's rows land in its own block, in member order.
+                let slots: Vec<u32> = (0..*members as u32).collect();
+                let (first, count) = (*first as usize, *count as usize);
+                let made = f::vsa_compose_gated_rows(
+                    self.tensor(*fine)?,
+                    self.tensor(*compressed)?,
+                    self.tensor(*gate)?,
+                    *tile_rows as u32,
+                    first..first + count,
+                    &slots,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
             })(),
 
             ("broadcast_as", [Read(x), Text(shape), Output]) => (|| {

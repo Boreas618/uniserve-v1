@@ -5,15 +5,15 @@
 
 use crate::Result;
 use crate::checkpoint::Weights;
-use crate::mesh::Parallel;
+use crate::mesh::{Axis, Parallel, Split};
 use crate::nn::{Linear, RmsNorm};
 use crate::ops::{
     ActAndMul, ActAndMulArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, ModulatedRmsNorm,
     ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, Silu, SiluArgs,
     SparseAttention, SparseAttentionArgs, VsaAddGatedTiles, VsaAddGatedTilesArgs,
-    VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores,
-    VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs,
-    activation, call,
+    VsaComposeGatedRows, VsaComposeGatedRowsArgs, VsaCompressPooled, VsaCompressPooledArgs,
+    VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores, VsaScoresArgs, VsaSelectTiles,
+    VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, activation, call,
 };
 use crate::ops::{BroadcastAdd, BroadcastAddArgs, BroadcastMul, BroadcastMulArgs};
 use crate::tensor::{DType, Tensor};
@@ -36,43 +36,99 @@ fn vector(table: &Tensor, width: usize, index: usize) -> Result<Tensor> {
 /// A diffusers `FeedForward` of a packed SwiGLU: one projection writes the value half and then
 /// the gate half (`net.0.proj`), the gated product is `silu(gate) · value`, and `net.2` projects
 /// it back.
+///
+/// Split over the tensor axis, a rank holds its block of the gated width: its rows of the value
+/// half and its rows of the gate half, which are not one block of the packed rows, so it reads
+/// them as two projections (the value half's block `rank` and the gate half's block `parts +
+/// rank` of the `2 · parts` blocks of the packed rows), and the down projection's columns of
+/// the block, whose partial sums the tensor group adds.
 pub struct FeedForward {
-    packed: Linear,
+    inputs: Inputs,
     down: Linear,
     /// Whether `silu(gate)` rounds to the operands' type before the product, as a reference that
     /// computes the two in two steps does.
     stepwise: bool,
 }
 
+/// The input projections of a [`FeedForward`], as this rank holds them.
+enum Inputs {
+    /// The whole packed projection, the value half's rows first.
+    Packed(Linear),
+    /// This rank's rows of the value half and of the gate half.
+    Split { value: Linear, gate: Linear },
+}
+
 impl FeedForward {
     /// The feed-forward at `weights` (`ff`): `net.0.proj` and `net.2`, without biases.
     pub fn new(weights: Weights<'_>, stepwise: bool) -> Result<Self> {
+        Self::split(weights, stepwise, Split::WHOLE)
+    }
+
+    /// The feed-forward at `weights` as rank `tensor.index` of a tensor split of its gated width
+    /// holds it.
+    pub fn split(weights: Weights<'_>, stepwise: bool, tensor: Split) -> Result<Self> {
+        let packed = weights.at("net.0.proj");
+        let inputs = match tensor.parts {
+            1 => Inputs::Packed(Linear::new(packed, Parallel::None)?),
+            parts => {
+                let block = |index: u32| {
+                    Linear::new(
+                        packed.clone(),
+                        Parallel::Column(Split {
+                            parts: 2 * parts,
+                            index,
+                        }),
+                    )
+                };
+                Inputs::Split {
+                    value: block(tensor.index)?,
+                    gate: block(parts + tensor.index)?,
+                }
+            }
+        };
+        let down = match tensor.parts {
+            1 => Parallel::None,
+            _ => Parallel::Row(tensor),
+        };
+
         Ok(Self {
-            packed: Linear::new(weights.at("net.0.proj"), Parallel::None)?,
-            down: Linear::new(weights.at("net.2"), Parallel::None)?,
+            inputs,
+            down: Linear::new(weights.at("net.2"), down)?,
             stepwise,
         })
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let packed = self.packed.forward(x)?;
-        let axis = packed.shape().len() - 1;
-        let width = packed.width() / 2;
-        let value = packed.narrow(axis, 0, width)?;
-        let gate = packed.narrow(axis, width, width)?;
+        let gated = match &self.inputs {
+            Inputs::Packed(packed) => {
+                let packed = packed.forward(x)?;
+                let axis = packed.shape().len() - 1;
+                let width = packed.width() / 2;
+                let value = packed.narrow(axis, 0, width)?;
+                let gate = packed.narrow(axis, width, width)?;
 
-        let gated = crate::ops::made(|out| {
+                self.gated(&gate, &value)?
+            }
+            Inputs::Split { value, gate } => {
+                let (value, gate) = (value.forward(x)?, gate.forward(x)?);
+                self.gated(&gate, &value)?
+            }
+        };
+
+        self.down.forward(&gated)
+    }
+
+    /// `silu(gate) · value`.
+    fn gated(&self, gate: &Tensor, value: &Tensor) -> Result<Tensor> {
+        crate::ops::made(|out| {
             call::<ActAndMul>(ActAndMulArgs {
-                gate: &gate,
-                value: &value,
+                gate,
+                value,
                 activation: activation::SILU,
                 stepwise: usize::from(self.stepwise),
                 out,
             })
-        })?;
-        drop((value, gate, packed));
-
-        self.down.forward(&gated)
+        })
     }
 }
 
@@ -444,6 +500,149 @@ impl VsaAttention {
         drop(value);
 
         Ok((fine.flatten_from(1)?, compressed))
+    }
+
+    /// [`Self::attend`] on a rank of the gather axis, which holds one interval of the sequence's
+    /// tiles: its queries attend the whole sequence's keys, which the axis's ranks gather.
+    ///
+    /// `(query, key, value)` are the interval's projections, its first tile the sequence's tile
+    /// `first`, and `(cos, sin)` the interval's rotary factors; the tables are the whole
+    /// sequence's. The rank prepares its interval as a sequence of its own tiles, gathers every
+    /// rank's prepared keys and values and their tile means in rank order along
+    /// [`Axis::Gather`] (`ranks` of them, holding consecutive intervals of equal tiles),
+    /// selects its query tiles' key tiles among every tile and attends them. Returns the
+    /// interval's fine attention and its compressed branch.
+    pub fn attend_gathered(
+        &self,
+        (query, key, value): (Tensor, Tensor, Tensor),
+        (cos, sin): (&Tensor, &Tensor),
+        (sizes, segments, keep): (&Tensor, &Tensor, &Tensor),
+        (first, ranks): (usize, usize),
+        max_keys: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let Tiles { rows, rotated, .. } = self.tiles;
+        let max_tiles = max_keys / rows;
+        let dtype = crate::abi::dtype_code(self.output) as usize;
+        let own = query.len() / rows;
+        let own_sizes = sizes.narrow(0, first, own)?;
+
+        let mut query = self.headed(&query)?;
+        let mut key = self.headed(&key)?;
+        let mut value = self.headed(&value)?;
+        let pooled = crate::ops::made(|pooled| {
+            call::<VsaPrepareTiles>(VsaPrepareTilesArgs {
+                query: &mut query,
+                key: &mut key,
+                value: &mut value,
+                query_gain: &self.query_gain,
+                key_gain: &self.key_gain,
+                cos,
+                sin,
+                sizes: &own_sizes,
+                tile_rows: rows,
+                rotated,
+                eps: self.eps,
+                pooled,
+            })
+        })?;
+        let mean = |index: usize| -> Result<Tensor> {
+            let shape = pooled.shape();
+            pooled.narrow(0, index, 1)?.reshape(&shape[1..])
+        };
+
+        // Every rank's prepared keys and values and their tile means, in sequence order.
+        let gathered = |part: &Tensor| -> Result<Tensor> {
+            let mut whole = part.shape();
+            whole[0] *= ranks;
+            let mut gathered = Tensor::temporary(&whole, part.dtype());
+            crate::compute::collective::all_gather(Axis::Gather, part, &mut gathered)?;
+            Ok(gathered)
+        };
+        let (keys, values) = (gathered(&key)?, gathered(&value)?);
+        let (pooled_keys, pooled_values) = (gathered(&mean(1)?)?, gathered(&mean(2)?)?);
+        drop((key, value));
+
+        let scores = crate::ops::made(|out| {
+            call::<VsaScores>(VsaScoresArgs {
+                pooled_query: &mean(0)?,
+                pooled_key: &pooled_keys,
+                out,
+            })
+        })?;
+        let mut indices = Tensor::unbound();
+        let mut counts = Tensor::unbound();
+        call::<VsaSelectTiles>(VsaSelectTilesArgs {
+            scores: &scores,
+            sizes,
+            segments,
+            keep,
+            query_offset: first,
+            indices: &mut indices,
+            counts: &mut counts,
+        })?;
+
+        let mut fine = crate::ops::made(|out| {
+            call::<SparseAttention>(SparseAttentionArgs {
+                query: &query,
+                key: &keys,
+                value: &values,
+                indices: &indices,
+                counts: &counts,
+                sizes,
+                tile_rows: rows,
+                max_keys,
+                dtype,
+                out,
+            })
+        })?;
+        drop((query, keys, values, indices, counts));
+
+        call::<VsaZeroPadding>(VsaZeroPaddingArgs {
+            values: &mut fine,
+            sizes: &own_sizes,
+            tile_rows: rows,
+        })?;
+        let compressed = crate::ops::made(|out| {
+            call::<VsaCompressPooled>(VsaCompressPooledArgs {
+                scores: &scores,
+                values: &pooled_values,
+                sizes,
+                max_tiles,
+                dtype,
+                out,
+            })
+        })?;
+
+        Ok((fine.flatten_from(1)?, compressed))
+    }
+
+    /// One row interval of every member's gated rows, member by member: the send buffer of a
+    /// sequence split's return, `[members, rows.len(), heads, head_dim]`.
+    ///
+    /// `fine` and `gate` hold every member's rows of this rank's heads, `[members · owner rows,
+    /// heads · head_dim]`, and `compressed` the compressed branch of [`Self::attend`]; `rows` is
+    /// the interval of each owner's rows the result carries. On the device the owner rows and
+    /// the interval are whole 16-row blocks, which the sequence's layout provides.
+    pub fn compose(
+        &self,
+        fine: &Tensor,
+        compressed: &Tensor,
+        gate: &Tensor,
+        rows: std::ops::Range<usize>,
+        members: usize,
+    ) -> Result<Tensor> {
+        crate::ops::made(|out| {
+            call::<VsaComposeGatedRows>(VsaComposeGatedRowsArgs {
+                fine: &self.headed(fine)?,
+                compressed,
+                gate: &self.headed(gate)?,
+                tile_rows: self.tiles.rows,
+                first: rows.start,
+                count: rows.len(),
+                members,
+                out,
+            })
+        })
     }
 
     /// `fine + gate · compressed`, each row reading its tile's compression:
