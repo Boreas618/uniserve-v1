@@ -78,16 +78,23 @@ impl Series {
     /// without the label is in none, and a value is present only when a
     /// series carrying it has a bucket in the window.
     pub fn by(&self, span: Duration, key: &str) -> BTreeMap<String, Window> {
-        self.fold(span, Some(key)).1
+        self.fold(span, Some(Group::Label(key))).1
+    }
+
+    /// The selected series over the last `span`, one window per label set: each window combines
+    /// the series of one set across revisions, keyed by the set as Prometheus writes it
+    /// (`{kernel="kernel::gemm"}`, the empty string for a series of no label).
+    pub fn each(&self, span: Duration) -> BTreeMap<String, Window> {
+        self.fold(span, Some(Group::Labels)).1
     }
 
     /// One pass over the selected rows of the last `span`, combining each
-    /// row into the window of its value of label `key`, or into the one
-    /// window `""` when no key splits them.
+    /// row into the window of its `group`, or into the one window `""` when
+    /// no group splits them.
     fn fold(
         &self,
         span: Duration,
-        key: Option<&str>,
+        key: Option<Group<'_>>,
     ) -> (Option<Instrument>, BTreeMap<String, Window>) {
         let now = nanos(self.store.now());
         let start = now.saturating_sub(i64::try_from(span.as_nanos()).unwrap_or(i64::MAX));
@@ -121,10 +128,11 @@ impl Series {
                 }
                 let group = match key {
                     None => String::new(),
-                    Some(key) => match row.labels.get(key) {
+                    Some(Group::Label(key)) => match row.labels.get(key) {
                         Some(value) => value.clone(),
                         None => return,
                     },
+                    Some(Group::Labels) => labelled(row.labels),
                 };
 
                 folds
@@ -143,6 +151,28 @@ impl Series {
 
         (instrument, windows)
     }
+}
+
+/// What splits the rows of a selection into windows ([`Series::fold`]).
+#[derive(Clone, Copy)]
+enum Group<'a> {
+    /// The value of one label: a row without it is in no window.
+    Label(&'a str),
+    /// The whole label set.
+    Labels,
+}
+
+/// A label set as Prometheus' text format writes it after a metric's name: `{key="value",...}`
+/// in key order, or the empty string for no label.
+fn labelled(labels: &super::Labels) -> String {
+    if labels.is_empty() {
+        return String::new();
+    }
+    let pairs: Vec<String> = labels
+        .iter()
+        .map(|(key, value)| format!("{key}=\"{value}\""))
+        .collect();
+    format!("{{{}}}", pairs.join(","))
 }
 
 /// One window being combined from rows, with the newest row of the series
@@ -252,6 +282,43 @@ impl Window {
             buckets,
         };
         (part(before), part(after))
+    }
+
+    /// The window cut into consecutive intervals of `every`, aligned to the UNIX epoch, from
+    /// the interval of its oldest bucket to that of its newest: each interval's start
+    /// (nanoseconds since the UNIX epoch) and the window of its buckets, empty for an interval
+    /// that holds none. A window of no bucket has no interval.
+    pub fn intervals(&self, every: Duration) -> Vec<(i64, Window)> {
+        let step = i64::try_from(every.as_nanos()).unwrap_or(i64::MAX).max(1);
+        let (Some((first, _)), Some((last, _))) = (
+            self.buckets.first_key_value(),
+            self.buckets.last_key_value(),
+        ) else {
+            return Vec::new();
+        };
+
+        let mut intervals = Vec::new();
+        let mut start = first - first.rem_euclid(step);
+        while start <= *last {
+            let buckets: BTreeMap<i64, Value> = self
+                .buckets
+                .range(start..start.saturating_add(step))
+                .map(|(at, value)| (*at, value.clone()))
+                .collect();
+            intervals.push((
+                start,
+                Window {
+                    instrument: self.instrument,
+                    span: every,
+                    latest: buckets
+                        .last_key_value()
+                        .map_or(0.0, |(_, value)| value.number()),
+                    buckets,
+                },
+            ));
+            start = start.saturating_add(step);
+        }
+        intervals
     }
 
     fn numbers(&self) -> impl Iterator<Item = f64> + '_ {

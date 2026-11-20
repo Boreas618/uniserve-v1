@@ -501,6 +501,22 @@ impl Node {
         )
     }
 
+    /// The time series of the metrics `names` over the last `last`, every interval of `every`,
+    /// as `uniserve stats` prints them (`crate::probes::series`): the metrics the deployment's
+    /// probes wrote when `names` is empty.
+    pub(crate) fn series(
+        &self,
+        names: &[String],
+        last: std::time::Duration,
+        every: std::time::Duration,
+    ) -> Vec<String> {
+        let names = match names {
+            [] => self.recorder.probed(),
+            names => names.to_vec(),
+        };
+        crate::probes::series(&self.recorder.store().stats(), &names, last, every)
+    }
+
     fn routes(&self) -> Option<Arc<Routes>> {
         match &*service::lock(&self.serving) {
             Serving::Deployment(routes) => Some(Arc::clone(routes)),

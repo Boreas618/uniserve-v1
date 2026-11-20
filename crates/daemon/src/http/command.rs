@@ -5,7 +5,8 @@
 //! (`$XDG_RUNTIME_DIR/uniserve/deployments/<name>/`) once its listeners are bound. A command
 //! that finds the socket of its package's name accepting is the deployment's next package: it
 //! sends one [`Submit`] line and reads [`Report`] lines until the change ended. A command that
-//! finds no daemon there starts serving.
+//! finds no daemon there starts serving. A command that reads the deployment's time series
+//! (`uniserve stats`) sends a [`Submit::Stats`] line and reads one [`Report::Series`].
 //!
 //! The change is on trial while the command lives: the daemon rolls it back when the
 //! connection ends before the change converged (`super::node::Submission`), and the command's
@@ -41,6 +42,15 @@ pub enum Submit {
     /// The next package: its address, which the daemon reads itself, and the executable the
     /// command runs, which is the slow path when it is not the daemon's own.
     Package { address: String, image: PathBuf },
+    /// The deployment's time series (`uniserve stats`): the metrics `names`, every metric the
+    /// probes wrote when it is empty, over the last `last_s` seconds in intervals of `every_s`.
+    /// The daemon responds with one [`Report::Series`].
+    Stats {
+        #[serde(default)]
+        names: Vec<String>,
+        last_s: f64,
+        every_s: f64,
+    },
 }
 
 /// What the daemon responds: lines until [`Report::Ended`].
@@ -56,6 +66,9 @@ pub enum Report {
     /// Before the end, once the change switched: each probe metric before and after the switch,
     /// side by side.
     Comparison { lines: Vec<String> },
+    /// The time series a [`Submit::Stats`] asked for, one line each
+    /// (`crate::probes::series`).
+    Series { lines: Vec<String> },
     /// How the change ended: its revision's record, or why it was refused before a revision
     /// was written.
     Ended {
@@ -217,6 +230,29 @@ async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
             record: None,
             refused: Some(format!("the submission does not read: {error}")),
         },
+        Ok(Submit::Stats {
+            names,
+            last_s,
+            every_s,
+        }) => {
+            let seconds = |value: f64| {
+                std::time::Duration::try_from_secs_f64(value)
+                    .ok()
+                    .filter(|span| !span.is_zero())
+            };
+            match (seconds(last_s), seconds(every_s)) {
+                (Some(last), Some(every)) => Report::Series {
+                    lines: node.series(&names, last, every),
+                },
+                _ => Report::Ended {
+                    record: None,
+                    refused: Some(format!(
+                        "a series is read over a span and in intervals of more than zero \
+                         seconds, not {last_s} and {every_s}"
+                    )),
+                },
+            }
+        }
         Ok(Submit::Package { address, image }) => {
             // The command's end, before the change converged, rolls it back: its connection
             // reads end of file, or fails.

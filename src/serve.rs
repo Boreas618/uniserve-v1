@@ -124,6 +124,11 @@ fn exchange(mut stream: UnixStream, submit: &Submit) -> Result<Option<Record>> {
                     println!("uniserve:   {line}");
                 }
             }
+            Report::Series { lines } => {
+                for line in lines {
+                    println!("uniserve: {line}");
+                }
+            }
             Report::Ended {
                 refused: Some(refused),
                 ..

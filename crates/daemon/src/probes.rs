@@ -263,3 +263,43 @@ pub(crate) fn comparison(
         })
         .collect()
 }
+
+/// The time series of the metrics `names` over the last `last`, as `uniserve stats` prints
+/// them: for each metric and each of its label sets that holds a value in that span, a heading
+/// line, `name{labels}: reading` over the whole span, and one line per interval of `every`
+/// (aligned to the UNIX epoch, oldest first), `  HH:MM:SS reading`, the interval's start in UTC
+/// and `-` for an interval of no value. A metric the store holds no value of in the span gives
+/// one line, `name: -`.
+pub(crate) fn series(
+    stats: &Stats,
+    names: &[String],
+    last: std::time::Duration,
+    every: std::time::Duration,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for name in names {
+        let windows = stats.series(name).each(last);
+        let mut any = false;
+        for (labels, window) in &windows {
+            let Some(whole) = reading(window) else {
+                continue;
+            };
+            any = true;
+            lines.push(format!("{name}{labels}: {whole}"));
+            for (start, interval) in window.intervals(every) {
+                let at = start.div_euclid(1_000_000_000).rem_euclid(86_400);
+                let reading = reading(&interval).unwrap_or_else(|| "-".to_owned());
+                lines.push(format!(
+                    "  {:02}:{:02}:{:02} {reading}",
+                    at / 3_600,
+                    at % 3_600 / 60,
+                    at % 60
+                ));
+            }
+        }
+        if !any {
+            lines.push(format!("{name}: -"));
+        }
+    }
+    lines
+}
