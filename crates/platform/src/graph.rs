@@ -46,10 +46,16 @@ impl std::fmt::Debug for Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
         let (raw, context) = (self.raw as usize, self.context.clone());
         // The executable graphs' own releases are queued before this one, so
         // the template is destroyed after every executable of it.
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
             driver::in_context(context.raw(), |driver| {
                 driver.check(
                     // SAFETY: the graph is owned and destroyed once.
@@ -274,10 +280,16 @@ impl GraphExec {
 
 impl Drop for GraphExec {
     fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
         let (core, raw) = (Arc::clone(&self.core), self.raw as usize);
         // Queued before the template's own release, which the `core` clone
         // keeps from happening first.
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
             driver::in_context(core.context.raw(), |driver| {
                 driver.check(
                     // SAFETY: the executable is owned and destroyed once.

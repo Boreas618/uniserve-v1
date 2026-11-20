@@ -186,13 +186,15 @@ impl PrimaryContext {
     /// retains (PyTorch's) is never released before a rank process ends, so
     /// the rank destroys its contexts as the last step of an orderly end.
     ///
-    /// Releases queued on the reclaimer run first, since each needs its
-    /// context. Destroying a context waits for the work queued in it, so the
-    /// call does not return while some of that work cannot complete. A
+    /// Any release already in flight on the reclaimer finishes and queued
+    /// releases are discarded before contexts are reset, since the process uses
+    /// no device afterwards and exits immediately (freeing VMM handles in the
+    /// kernel driver). Destroying a context waits for the work queued in it, so
+    /// the call does not return while some of that work cannot complete. A
     /// process that never used the driver through this crate has no context
     /// to destroy here, and the call loads nothing. Every active context is
-    /// reset even when a reset or a queued release fails; the first failure
-    /// is returned.
+    /// reset even when a reset or a prior deferred release failed; the first
+    /// failure is returned.
     ///
     /// # Safety
     ///
@@ -205,7 +207,7 @@ impl PrimaryContext {
         let Some(driver) = crate::driver::initialized() else {
             return Ok(Vec::new());
         };
-        let mut result = crate::reclaim::flush();
+        let mut result = crate::reclaim::discard();
 
         let mut count = 0;
         // SAFETY: the driver writes the number of visible devices.

@@ -109,10 +109,16 @@ impl Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
         let (device, raw) = (self.device.clone(), self.raw as usize);
         // The release never blocks the dropping thread (see `reclaim`), and
         // the owner guarantees no executable graph still calls these kernels.
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
             let driver = driver::driver()?;
             let _context = device.enter()?;
             driver.check(

@@ -56,6 +56,9 @@ struct LinearMemory {
 
 impl Drop for LinearMemory {
     fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
         let (context, address) = (self.context.clone(), self.address);
         reclaim::defer(move || {
             in_context(context.raw(), |driver| {
@@ -341,6 +344,9 @@ impl PinnedBuffer {
 
 impl Drop for PinnedBuffer {
     fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
         let context = self.context.clone();
         let address = self.pointer.as_ptr() as usize;
         reclaim::defer(move || {
