@@ -314,7 +314,7 @@ const LINEAR_PROGRAMS: usize = 2 * DEVICE_SMS;
 /// The fewest channels of the depth one program of a split product sums.
 const LINEAR_CHUNK: usize = 512;
 
-/// The weight rows of one program of [`BlockLinear`]: the product's first operand.
+/// The weight rows of one program of [`BlockLinear`] at a decode: the product's first operand.
 const LINEAR_COLUMNS: usize = 128;
 
 impl Kernel<BlockLinear> for BlockLinearKernel {
@@ -342,12 +342,15 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
         }
 
         // The rows are the product's second operand: a decode's few rows take its narrowest
-        // tile, a prefill's the widest.
-        let tile = match rows {
-            0..=16 => 16,
-            17..=32 => 32,
-            33..=64 => 64,
-            _ => 128,
+        // tile; a prefill's take 64 against 256 weight rows, the fastest of a sweep of tiles,
+        // warps and stages over one rank's projections at 2048 rows on a GB200 (wq_a 124 -> 92
+        // us, the shared expert's up_gate 243 -> 177 us against 128 by 128).
+        let (tile, block_n) = match rows {
+            0..=16 => (16, LINEAR_COLUMNS),
+            17..=32 => (32, LINEAR_COLUMNS),
+            33..=64 => (64, LINEAR_COLUMNS),
+            65..=255 => (128, LINEAR_COLUMNS),
+            _ => (64, 2 * LINEAR_COLUMNS),
         };
         // An E4M3 weight is read 128 codes a row at a time, a 16-bit one 64.
         let block_k = if blocked { 128 } else { 64 };
@@ -355,7 +358,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
         // Few output tiles split the depth into runs that fill the device, each run's FP32 sum
         // a plane of a temporary that `linear_sum` adds in order: the same sum whatever the
         // schedule, rounded once.
-        let programs = columns.div_ceil(LINEAR_COLUMNS) * rows.div_ceil(tile) * a.groups;
+        let programs = columns.div_ceil(block_n) * rows.div_ceil(tile) * a.groups;
         let splits = LINEAR_PROGRAMS
             .div_ceil(programs)
             .clamp(1, (depth / LINEAR_CHUNK).max(1));
@@ -389,7 +392,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             ],
             &[
                 ("BLOCK_M", Value::from(tile)),
-                ("BLOCK_N", Value::from(LINEAR_COLUMNS)),
+                ("BLOCK_N", Value::from(block_n)),
                 ("BLOCK_K", Value::from(block_k)),
                 ("WEIGHT", Value::Integer(i64::from(blocked))),
                 ("SPLIT", Value::Bool(splits > 1)),
@@ -397,7 +400,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 ("num_stages", Value::Integer(3)),
             ],
             [
-                columns.div_ceil(LINEAR_COLUMNS),
+                columns.div_ceil(block_n),
                 rows.div_ceil(tile),
                 a.groups * splits,
             ],
