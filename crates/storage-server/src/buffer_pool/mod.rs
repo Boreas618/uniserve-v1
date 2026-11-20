@@ -1155,6 +1155,86 @@ impl BufferPool {
         (holds >= u64::from(blocks)).then_some(keys)
     }
 
+    /// The keys whose copies in `region` are to be evicted, in the order the queue pair installed
+    /// there, so that every `(blocks, size)` requirement in `needs` fits simultaneously when
+    /// allocated largest-`size` first. Returns `None` when the whole order cannot satisfy them
+    /// all. Used by `BufferPool::import` when multiple classes with different block sizes (such as
+    /// 1-unit KV blocks and multi-unit recurrent state blocks) share one region.
+    fn room_for(&self, queue: QueueId, region: u8, needs: &[(u32, u32)]) -> Option<Vec<Key>> {
+        if needs.iter().any(|&(_, size)| size == 0) {
+            return None;
+        }
+        if let &[(blocks, size)] = needs {
+            return self.room(queue, region, blocks, size);
+        }
+        let mut sorted: Vec<(u32, u32)> = needs
+            .iter()
+            .copied()
+            .filter(|&(blocks, _)| blocks > 0)
+            .collect();
+        sorted.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+
+        // Exact simulation of calling `Region::take(size)` in descending `size` order.
+        let fits = |runs: &BTreeMap<u32, u32>| -> bool {
+            let mut remaining: Vec<u32> = runs.values().copied().collect();
+            for &(blocks, size) in &sorted {
+                let mut need = blocks;
+                for length in &mut remaining {
+                    let take = (*length / size).min(need);
+                    *length -= take * size;
+                    need -= take;
+                    if need == 0 {
+                        break;
+                    }
+                }
+                if need > 0 {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let found = &self.regions[usize::from(region)];
+        let mut runs: BTreeMap<u32, u32> = found.free_runs().collect();
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        if fits(&runs) {
+            return Some(keys);
+        }
+        for key in found.orders.get(&queue).into_iter().flatten() {
+            let Some(block) = self.cache.get(key).and_then(|entry| entry.copy_in(region)) else {
+                continue;
+            };
+            if Rc::strong_count(block) != 1 || !seen.insert(*key) {
+                continue;
+            }
+            let held = block.runs.borrow();
+            for run in held.iter().filter(|run| run.region() == region) {
+                let (mut first, mut count) = (run.first(), run.count());
+                if let Some(next) = runs.remove(&(first + count)) {
+                    count += next;
+                }
+                let before = runs
+                    .range(..first)
+                    .next_back()
+                    .map(|(start, length)| (*start, *length));
+                if let Some((start, length)) = before
+                    && start + length == first
+                {
+                    runs.remove(&start);
+                    first = start;
+                    count += length;
+                }
+                runs.insert(first, count);
+            }
+            keys.push(*key);
+            if fits(&runs) {
+                return Some(keys);
+            }
+        }
+        None
+    }
+
     /// Removes a key's copy in a region from the cache when nothing else
     /// holds it, and reclaims it. Returns whether it left.
     fn evict_in(&mut self, key: &Key, region: u8) -> bool {

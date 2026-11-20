@@ -548,6 +548,7 @@ impl Server {
             .collect();
         let mut tensors = HashMap::with_capacity(handoff.tensors.len());
         let mut copies: HashMap<Key, Vec<Location>> = HashMap::new();
+        let mut exclusive_by_storage: HashMap<u64, usize> = HashMap::new();
         for (key, tensor) in handoff.tensors {
             let location = *locations.get(&tensor.storage).ok_or_else(|| {
                 io::Error::new(
@@ -555,6 +556,9 @@ impl Server {
                     format!("the handoff's tensor {} names no storage", tensor.name),
                 )
             })?;
+            if tensor.access == ::storage::protocol::Access::Exclusive {
+                *exclusive_by_storage.entry(tensor.storage).or_default() += 1;
+            }
             copies.entry(key).or_default().push(location);
             tensors.insert(
                 (key, location),
@@ -586,6 +590,7 @@ impl Server {
                     record,
                     _descriptor: next()?,
                     tensors: count,
+                    exclusive_tensors: exclusive_by_storage.remove(&id).unwrap_or(0),
                     moved_from: moved.get(&id).copied(),
                     moving: false,
                     part,

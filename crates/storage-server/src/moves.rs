@@ -299,6 +299,7 @@ impl Server {
                 record,
                 _descriptor: descriptor,
                 tensors: 0,
+                exclusive_tensors: 0,
                 moved_from,
                 moving: true,
                 part: false,
@@ -362,9 +363,10 @@ impl Server {
                     let Some(target) = item.target else {
                         continue;
                     };
-                    let count = self.relocate(item.source, target);
+                    let (count, exclusive) = self.relocate(item.source, target);
                     if let Some(entry) = self.storages.get_mut(&target) {
                         entry.tensors = count;
+                        entry.exclusive_tensors = exclusive;
                         entry.moving = false;
                     }
                     self.release_storage(item.source);
@@ -402,15 +404,15 @@ impl Server {
     /// The copies of tensors in storage `source` lie in `target` from now
     /// on, at its location: each is keyed anew by that location. A key that
     /// already has a copy there keeps that copy, which takes over this one's
-    /// retainers. Returns how many copies lie in `target`; the caller
-    /// releases `source`.
-    fn relocate(&mut self, source: StorageId, target: StorageId) -> usize {
+    /// retainers. Returns how many copies (total, exclusive) lie in `target`;
+    /// the caller releases `source`.
+    fn relocate(&mut self, source: StorageId, target: StorageId) -> (usize, usize) {
         let Some(location) = self
             .storages
             .get(&target)
             .map(|entry| entry.record.location)
         else {
-            return 0;
+            return (0, 0);
         };
         let moved: Vec<crate::TensorId> = self
             .tensors
@@ -419,6 +421,7 @@ impl Server {
             .map(|(id, _)| *id)
             .collect();
         let mut count = 0;
+        let mut exclusive = 0;
         for id in moved {
             let Some(mut tensor) = self.take_tensor(&id) else {
                 continue;
@@ -426,13 +429,16 @@ impl Server {
             match self.tensors.get_mut(&(id.0, location)) {
                 Some(existing) => existing.retainers.append(&mut tensor.retainers),
                 None => {
+                    if tensor.access == ::storage::protocol::Access::Exclusive {
+                        exclusive += 1;
+                    }
                     tensor.storage = target;
                     self.insert_tensor((id.0, location), tensor);
                     count += 1;
                 }
             }
         }
-        count
+        (count, exclusive)
     }
 
     /// Releases storage `storage`, which no tensor lies in any more.

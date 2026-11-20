@@ -44,13 +44,23 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext, Protection};
 
 use super::mooncake;
 use super::nixl;
 use super::storage::{HostMap, Mapping};
+
+/// How long an idle GPU transfer session without cross-host RDMA registrations stays warm after
+/// its last hold drops before its CUDA context and mappings are torn down.
+const IDLE_GRACE: Duration = Duration::from_secs(2);
+
+/// How long an idle GPU transfer session that holds cross-host NIXL or Mooncake DMABUF
+/// registrations stays warm after its last hold drops. Tearing down and re-registering hundreds of
+/// segmented KV regions takes tens of seconds in the RDMA driver, so cross-host sessions stay warm
+/// across serving phase lulls and still release when the deployment goes idle or shuts down.
+const RDMA_IDLE_GRACE: Duration = Duration::from_secs(120);
 
 /// A value made once, or why it could not be made.
 type Once<T> = OnceLock<Result<T, String>>;
@@ -95,12 +105,28 @@ impl Reservations {
     }
 }
 
+/// Idle sessions waiting out [`IDLE_GRACE`] on the reaper thread before tearing down.
+struct Reaper {
+    pending: Vec<(Instant, Arc<Slot>, u64)>,
+    stopping: bool,
+}
+
 /// The GPUs' contexts, one slot per GPU the process copies on.
 pub(super) struct Contexts {
     slots: Vec<Arc<Slot>>,
     /// The queue of the release thread, which drops the holds the main thread
     /// ends.
     releases: mpsc::Sender<Vec<Hold>>,
+    /// Shared queue of idle GPU sessions awaiting grace-period teardown.
+    reaper: Arc<(Mutex<Reaper>, Condvar)>,
+}
+
+impl Drop for Contexts {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.reaper;
+        ::service::lock(lock).stopping = true;
+        wake.notify_all();
+    }
 }
 
 impl Contexts {
@@ -121,6 +147,17 @@ impl Contexts {
                     drop(holds);
                 }
             })?;
+        let reaper = Arc::new((
+            Mutex::new(Reaper {
+                pending: Vec::new(),
+                stopping: false,
+            }),
+            Condvar::new(),
+        ));
+        let reap_state = Arc::clone(&reaper);
+        std::thread::Builder::new()
+            .name("uniserve-transfer-reap".into())
+            .spawn(move || reap_idle(&reap_state))?;
         Ok(Self {
             releases,
             slots: gpus
@@ -129,8 +166,10 @@ impl Contexts {
                     Arc::new(Slot {
                         gpu,
                         reservations: Arc::clone(&reservations),
+                        reaper: Arc::clone(&reaper),
                         state: Mutex::new(State {
                             holders: 0,
+                            generation: 0,
                             session: None,
                             changing: false,
                         }),
@@ -138,6 +177,7 @@ impl Contexts {
                     })
                 })
                 .collect(),
+            reaper,
         })
     }
 
@@ -160,7 +200,10 @@ impl Contexts {
             .iter()
             .find(|slot| slot.gpu.device == device)
             .ok_or_else(|| format!("{device} is not visible to the Transfer Server"))?;
-        slot.lock().holders += 1;
+        let mut state = slot.lock();
+        state.holders += 1;
+        state.generation = state.generation.wrapping_add(1);
+        drop(state);
         Ok(Hold(Arc::new(Guard {
             slot: Arc::clone(slot),
         })))
@@ -178,10 +221,59 @@ impl Contexts {
     }
 }
 
+/// Tears down idle GPU sessions once their [`IDLE_GRACE`] expires without a new hold arriving,
+/// or immediately when [`Contexts`] is shutting down.
+fn reap_idle(reaper: &(Mutex<Reaper>, Condvar)) {
+    let (lock, wake) = reaper;
+    loop {
+        let due = {
+            let mut state = ::service::lock(lock);
+            loop {
+                if state.stopping {
+                    let drained: Vec<_> = state
+                        .pending
+                        .drain(..)
+                        .map(|(_, slot, generation)| (slot, generation))
+                        .collect();
+                    drop(state);
+                    for (slot, generation) in drained {
+                        slot.release_if_idle(generation);
+                    }
+                    return;
+                }
+                let now = Instant::now();
+                if let Some(earliest) = state.pending.iter().map(|(at, _, _)| *at).min() {
+                    if earliest <= now {
+                        let mut due = Vec::new();
+                        let mut later = Vec::new();
+                        for entry in state.pending.drain(..) {
+                            if entry.0 <= now {
+                                due.push((entry.1, entry.2));
+                            } else {
+                                later.push(entry);
+                            }
+                        }
+                        state.pending = later;
+                        break due;
+                    }
+                    let (next, _) = ::service::wait_timeout(wake, state, earliest - now);
+                    state = next;
+                } else {
+                    state = ::service::wait(wake, state);
+                }
+            }
+        };
+        for (slot, generation) in due {
+            slot.release_if_idle(generation);
+        }
+    }
+}
+
 /// One GPU's holds and, while one of them used the GPU, its session.
 pub(super) struct Slot {
     gpu: GpuContext,
     reservations: Arc<Reservations>,
+    reaper: Arc<(Mutex<Reaper>, Condvar)>,
     state: Mutex<State>,
     /// Signalled when a session started or closed.
     changed: Condvar,
@@ -189,6 +281,8 @@ pub(super) struct Slot {
 
 struct State {
     holders: usize,
+    /// Incremented on every new hold so deferred grace-period reaps skip reused sessions.
+    generation: u64,
     session: Option<Arc<Session>>,
     /// Whether a session is starting or closing, outside the lock: its
     /// reservation waits for the server, and its release for the driver.
@@ -310,6 +404,24 @@ impl Slot {
         });
     }
 
+    /// Releases the GPU session if no new hold arrived since `generation`.
+    fn release_if_idle(&self, generation: u64) {
+        let session = {
+            let mut state = self.lock();
+            if state.holders > 0 || state.generation != generation || state.changing {
+                return;
+            }
+            let Some(session) = state.session.take() else {
+                return;
+            };
+            state.changing = true;
+            session
+        };
+        self.release(&session);
+        self.lock().changing = false;
+        self.changed.notify_all();
+    }
+
     fn name(&self) -> String {
         platform::DeviceUuid(self.gpu.uuid).to_string()
     }
@@ -327,21 +439,39 @@ struct Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         let slot = &self.slot;
-        let mut state = slot.lock();
-        state.holders -= 1;
-        if state.holders > 0 {
-            return;
-        }
-        let Some(session) = state.session.take() else {
-            return;
+        let (generation, grace) = {
+            let mut state = slot.lock();
+            state.holders -= 1;
+            let Some(session) = &state.session else {
+                return;
+            };
+            if state.holders > 0 {
+                return;
+            }
+            let grace = if session.has_remote_registrations() {
+                RDMA_IDLE_GRACE
+            } else {
+                IDLE_GRACE
+            };
+            (state.generation, grace)
         };
-        state.changing = true;
-        drop(state);
-
-        // Outside the lock, so that taking a hold never waits for a release.
-        slot.release(&session);
-        slot.lock().changing = false;
-        slot.changed.notify_all();
+        let (lock, wake) = &*slot.reaper;
+        let stopping = {
+            let mut reaper = ::service::lock(lock);
+            if reaper.stopping {
+                true
+            } else {
+                reaper
+                    .pending
+                    .push((Instant::now() + grace, Arc::clone(slot), generation));
+                false
+            }
+        };
+        if stopping {
+            slot.release_if_idle(generation);
+        } else {
+            wake.notify_one();
+        }
     }
 }
 
@@ -560,6 +690,13 @@ impl Session {
         };
         // A tuple drops its fields in order, outside the table's lock.
         drop(taken);
+    }
+
+    /// Whether the session currently holds cross-host NIXL or Mooncake device registrations.
+    fn has_remote_registrations(&self) -> bool {
+        ::service::lock(&self.live)
+            .as_ref()
+            .is_some_and(|live| !live.nixl.is_empty() || !live.mooncake.is_empty())
     }
 
     /// Release everything the session made, then the context.

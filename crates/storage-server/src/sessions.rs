@@ -417,6 +417,7 @@ fn part_shape(region: &str, rank: u32, bytes: u64) -> PageShape {
 }
 
 /// The spans that copy `count` units from the runs of one rank (`from`),
+/// Spans that copy `count` units from the runs of one memory (`from`),
 /// from unit `firsts.0` on, into the runs of another (`to`), from unit
 /// `firsts.1` on: per field the destination holds, one span per stretch of
 /// units one run of each holds. A transfer reads and writes the same units
@@ -425,22 +426,29 @@ fn part_shape(region: &str, rank: u32, bytes: u64) -> PageShape {
 fn spans(
     from: &[UnitRun],
     to: &[UnitRun],
+    firsts: (u32, u32),
+    count: u32,
+) -> Result<Vec<Span>, String> {
+    let from = crate::handoff::RunIndex::new(from);
+    let to = crate::handoff::RunIndex::new(to);
+    spans_indexed(&from, &to, firsts, count)
+}
+
+/// [`spans`] over pre-indexed runs so callers copying many unit pairs across segmented ranks
+/// resolve each stretch in O(log segments) instead of rescanning every run per unit.
+fn spans_indexed(
+    from: &crate::handoff::RunIndex<'_>,
+    to: &crate::handoff::RunIndex<'_>,
     (source_first, first): (u32, u32),
     count: u32,
 ) -> Result<Vec<Span>, String> {
-    let fields: BTreeSet<&str> = to.iter().map(|run| run.field.as_str()).collect();
-    let holding = |runs: &'_ [UnitRun], field: &str, unit: u32| {
-        runs.iter()
-            .find(|run| run.field == field && run.first <= unit && unit < run.first + run.count)
-            .cloned()
-    };
+    let fields = to.fields();
     let mut spans = Vec::new();
     for field in fields {
         let mut done = 0;
         while done < count {
             let (read, unit) = (source_first + done, first + done);
-            let (Some(source), Some(destination)) =
-                (holding(from, field, read), holding(to, field, unit))
+            let (Some(source), Some(destination)) = (from.find(field, read), to.find(field, unit))
             else {
                 return Err(format!(
                     "unit {read}'s {field}, or unit {unit}'s it fills, lies in no run of its rank"
@@ -861,6 +869,7 @@ impl Server {
                 },
                 _descriptor: descriptor,
                 tensors: 0,
+                exclusive_tensors: 0,
                 moved_from: None,
                 moving: false,
                 part: true,

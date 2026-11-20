@@ -107,6 +107,9 @@ struct State {
     backend: Handle,
     /// The peers whose metadata is loaded, forgotten before the agent ends.
     peers: HashSet<String>,
+    /// Cached serialized output of `get_local_md`, invalidated on any registration or
+    /// deregistration so repeated exposures over stable KV pools skip re-serializing all keys.
+    cached_metadata: Option<Vec<u8>>,
 }
 
 // SAFETY: the handles are owned by this structure alone and used only under
@@ -159,6 +162,7 @@ impl Agent {
                     agent,
                     backend,
                     peers: HashSet::new(),
+                    cached_metadata: None,
                 }),
             }),
         })
@@ -244,7 +248,10 @@ impl Agent {
     ///
     /// Fails when NIXL cannot serialize the metadata.
     pub(crate) fn metadata(&self) -> Result<Vec<u8>> {
-        let state = self.shared.lock();
+        let mut state = self.shared.lock();
+        if let Some(cached) = &state.cached_metadata {
+            return Ok(cached.clone());
+        }
         let mut data: *mut c_void = ptr::null_mut();
         let mut len = 0;
         // SAFETY: a live agent; on success the call writes a buffer of
@@ -257,6 +264,7 @@ impl Agent {
         let metadata = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec();
         // SAFETY: the C API allocated the buffer with `malloc`.
         unsafe { capi::free(data) };
+        state.cached_metadata = Some(metadata.clone());
         Ok(metadata)
     }
 
@@ -476,7 +484,8 @@ impl Shared {
             )
         })
         .and_then(|()| {
-            let state = self.lock();
+            let mut state = self.lock();
+            state.cached_metadata = None;
             call(api, state.agent, list)
         });
         // SAFETY: the list created above, used no more.

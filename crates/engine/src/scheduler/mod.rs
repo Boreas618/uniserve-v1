@@ -1798,8 +1798,18 @@ impl Scheduler {
         for request in requests.by_ref() {
             let bytes = self.response_bytes(&request);
             let finish = matches!(request, runtime::Request::Finish { .. });
-            if (waiting && !finish) || owed.saturating_add(bytes) > ring {
-                waiting = true;
+            // `List` is read-only and owes the full completion ring; keeping it held when
+            // long-running requests (such as cross-host `Import`s) occupy ring credit must not
+            // head-of-line block running requests' `Allocate`/`Release`/`Commit`/`Detach` calls.
+            let list = matches!(request, runtime::Request::List);
+            if owed.saturating_add(bytes) > ring {
+                if !list {
+                    waiting = true;
+                }
+                self.held.push(request);
+                continue;
+            }
+            if waiting && !finish && !list {
                 self.held.push(request);
                 continue;
             }

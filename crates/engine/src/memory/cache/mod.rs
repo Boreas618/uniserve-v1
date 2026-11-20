@@ -86,6 +86,7 @@ pub use self::blocks::Blocks;
 use self::host::{HostPage, HostTier};
 pub use self::layout::{CacheLayout, GroupLayout, StateCells};
 use self::planes::Planes;
+pub(crate) use self::planes::{SplitRelease, SplitRestore};
 use self::scratch::ScratchPages;
 pub(crate) use self::segments::PlaneSegment;
 use self::tables::PageTables;
@@ -203,11 +204,6 @@ pub struct KvCacheMemory {
     host: Option<HostTier>,
     /// The scratch pages of shadow forwards, once opened ([`Self::open_scratch`]).
     scratch: Option<ScratchPages>,
-    /// Per unit, whether its values last held a recurrent state's block: bytes of any pattern,
-    /// which an attention kernel must never meet in a page's unwritten slots (it scales the
-    /// values it reads there by zero, and a state's bits read as keys or values may be NaN).
-    /// Such a unit's values are cleared when it is given to a page ([`Self::apply`]).
-    stated: Vec<bool>,
 }
 
 impl KvCacheMemory {
@@ -233,7 +229,6 @@ impl KvCacheMemory {
             regions: None,
             host: None,
             scratch: None,
-            stated: vec![false; config.units as usize],
             config,
         })
     }
@@ -274,7 +269,6 @@ impl KvCacheMemory {
         )?;
         let workspace = Storage::linear(device, config.workspace_bytes as usize)?;
 
-        let stated = vec![false; config.units as usize];
         Ok(Self {
             config,
             planes,
@@ -283,7 +277,6 @@ impl KvCacheMemory {
             regions: None,
             host: None,
             scratch: None,
-            stated,
         })
     }
 
@@ -513,14 +506,8 @@ impl KvCacheMemory {
         let state = self.config.layout.state_group();
         let mut resets = Vec::new();
         for change in changes {
-            // A state block's units, allocated, cloned or imported, hold a state: they are
-            // marked, so a page given them later clears what the state left there. The block
-            // itself is written whole by its first forward or copy before one reads it.
-            if Some(usize::from(change.class)) == state
-                && let Some((_, first, count)) = change.run
-            {
-                let end = (first as usize + count as usize).min(self.stated.len());
-                self.stated[(first as usize).min(end)..end].fill(true);
+            // A state block is written whole by its first forward or copy before one reads it.
+            if Some(usize::from(change.class)) == state {
                 continue;
             }
             let Some((_, first, count)) = change.run.filter(|_| change.reset) else {
@@ -546,14 +533,15 @@ impl KvCacheMemory {
         // The pooled tables check every change before they write a row.
         self.tables.apply(changes, stream)?;
 
-        // A page's units are reset (flags and scales), and their values cleared where a state
-        // block last lay in them.
-        for (first, count) in resets {
-            let units = first as usize..first as usize + count as usize;
-            let stated = self.stated[units.clone()].iter().any(|held| *held);
-            self.stated[units].fill(false);
-            if let Some(stream) = stream {
-                self.planes.reset_units(first, count, stated, stream)?;
+        // A page's units are reset (flags and scales). In a hybrid cache whose state blocks share
+        // the unit pool, values are cleared too so unwritten slots of a partial page never read
+        // raw state bytes (e.g. F32 bit patterns that decode as BF16 NaN), including units left
+        // behind by coalesced detach/import sequences, failed imports, or another epoch sharing
+        // the region. Merging adjacent runs keeps prefill resets to one fill pass per run.
+        if let Some(stream) = stream {
+            let clear_values = state.is_some();
+            for (first, count) in merge_runs(resets) {
+                self.planes.reset_units(first, count, clear_values, stream)?;
             }
         }
         Ok(())
@@ -780,47 +768,46 @@ impl KvCacheMemory {
         Ok(events)
     }
 
-    /// Creates the segments of the device region `region` given back again at their addresses,
-    /// the first `limit` of them or all, through `owner`: the pool's value planes, whose units
-    /// are reset on `stream`, which is synchronized before returning. A wake
-    /// of a region that gave nothing back, whose memory is not split or that is none of the
-    /// cache's, does nothing.
-    ///
-    /// # Errors
-    ///
-    /// When `owner` or the stream fails; the region's memory is then as asleep as it was.
-    pub(crate) fn wake(
-        &mut self,
+    /// Prepares the restoration of the first `limit` given-back segments (or all) of `region`
+    /// so the caller can allocate, publish, and reset them outside the cache lock and worker
+    /// thread, then call [`Self::commit_wake`].
+    pub(crate) fn prepare_wake(
+        &self,
         region: u8,
-        owner: &dyn ExclusiveStorage,
-        stream: &Stream,
         limit: Option<u32>,
-    ) -> Result<()> {
+    ) -> Result<Option<SplitRestore>> {
         if self.is_units(region) && self.planes.segments().is_some() {
-            return self.planes.restore_segments(owner, stream, limit);
+            return self.planes.prepare_restore(limit);
         }
-        Ok(())
+        Ok(None)
     }
 
-    /// Gives back the segments of the device region `region` from `first` on, through `owner`:
-    /// the pool's value planes. The buffer pool withdrew their units and no
-    /// device work addresses them.
-    ///
-    /// # Errors
-    ///
-    /// A region that is none of the cache's or whose memory is not split, or when `owner` fails.
-    pub(crate) fn release_segments(
+    /// Commits a finished [`SplitRestore`] prepared by [`Self::prepare_wake`].
+    pub(crate) fn commit_wake(&mut self, region: u8, held: u32) {
+        if self.is_units(region) {
+            self.planes.commit_restore(held);
+        }
+    }
+
+    /// Marks the segments of `region` from `first` on as withdrawn under the cache lock and
+    /// returns the unmap/Storage-Server work to execute off the worker thread and cache lock.
+    pub(crate) fn detach_release(
         &mut self,
         region: u8,
         first: u32,
-        owner: &dyn ExclusiveStorage,
-    ) -> Result<()> {
+    ) -> Result<Option<SplitRelease>> {
         if self.is_units(region) {
-            return self.planes.release_segments(first, owner);
+            return self.planes.detach_release(first);
         }
         Err(Error::Invalid(format!(
             "region {region} is none of the cache's device regions"
         )))
+    }
+
+    /// Reconciles the held-segment count against actual storage mappings after a failed
+    /// detached [`SplitRelease::run`].
+    pub(crate) fn reconcile_released(&mut self) -> Result<()> {
+        self.planes.reconcile_released()
     }
 
     /// Opens the scratch page set of shadow forwards, `pages` pages, whose table rows are as
@@ -1016,6 +1003,24 @@ impl KvCacheMemory {
             None => Ok(()),
         }
     }
+}
+
+/// Merges adjacent or overlapping `(first, count)` unit runs into sorted disjoint spans.
+fn merge_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    runs.retain(|&(_, count)| count > 0);
+    runs.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
+    for (first, count) in runs {
+        let end = first.saturating_add(count);
+        match merged.last_mut() {
+            Some((last_first, last_count)) if last_first.saturating_add(*last_count) >= first => {
+                let last_end = last_first.saturating_add(*last_count).max(end);
+                *last_count = last_end - *last_first;
+            }
+            _ => merged.push((first, count)),
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -1325,11 +1330,10 @@ mod tests {
     #[test]
     fn a_cache_with_no_device_refuses_device_work() -> Result<()> {
         let mut cache = KvCacheMemory::meta(config())?;
-        let local = crate::memory::exclusive::LocalStorage;
 
         assert_eq!(cache.mapped_bytes(), 0);
         assert!(cache.segments().is_none());
-        assert!(cache.release_segments(UNITS, 0, &local).is_err());
+        assert!(cache.detach_release(UNITS, 0).is_err());
 
         cache.set_regions(regions(3))?;
         assert!(cache.copy(&[], None)?.is_empty());
@@ -1510,20 +1514,32 @@ mod tests {
         };
         cache.apply(&[state_block], Some(&stream))?;
         cache.apply(&allocated(2, 0, &[4]), Some(&stream))?;
+        // Unit 13 received cloned state bytes above without ever entering `cache.apply` as a
+        // state block (the same case as a coalesced import+detach, a failed import, or another
+        // epoch sharing the region): allocating it as an attention page still zeroes its values.
+        cache.apply(&allocated(2, 1, &[13]), Some(&stream))?;
         stream.synchronize()?;
-        let mut page = vec![0xFF_u8; plane];
-        // SAFETY: the key plane of unit 4 in column 0, read behind the reset.
-        unsafe {
-            platform::memcpy_async(
-                page.as_mut_ptr() as u64,
-                cache.planes.plane_address(0, 0, 4)?,
-                plane,
-                &stream,
-            )?
-        };
-        stream.synchronize()?;
-        assert!(page.iter().all(|byte| *byte == 0), "{page:?}");
+        for unit in [4_u32, 13] {
+            let mut page = vec![0xFF_u8; plane];
+            // SAFETY: the key plane of `unit` in column 0, read behind the reset.
+            unsafe {
+                platform::memcpy_async(
+                    page.as_mut_ptr() as u64,
+                    cache.planes.plane_address(0, 0, unit)?,
+                    plane,
+                    &stream,
+                )?
+            };
+            stream.synchronize()?;
+            assert!(page.iter().all(|byte| *byte == 0), "unit {unit}: {page:?}");
+        }
         Ok(())
+    }
+
+    #[test]
+    fn adjacent_reset_runs_merge_into_minimal_spans() {
+        assert_eq!(merge_runs(vec![]), vec![]);
+        assert_eq!(merge_runs(vec![(5, 1), (3, 1), (4, 1), (9, 2), (10, 2)]), vec![(3, 3), (9, 3)]);
     }
 
     #[test]
@@ -1759,13 +1775,23 @@ mod tests {
         assert!(held > 0);
 
         // A sleep gives back every segment.
-        cache.release_segments(UNITS, 0, &local)?;
+        if let Some(release) = cache.detach_release(UNITS, 0)? {
+            release.run(&local)?;
+        }
         assert_eq!(held_of(&cache), 0);
         assert!(cache.mapped_bytes() < mapped);
 
-        cache.wake(UNITS, &local, &stream, Some(1))?;
+        if let Some(restore) = cache.prepare_wake(UNITS, Some(1))? {
+            let count = restore.count();
+            restore.run(&local, &stream)?;
+            cache.commit_wake(UNITS, count);
+        }
         assert_eq!(held_of(&cache), 1);
-        cache.wake(UNITS, &local, &stream, None)?;
+        if let Some(restore) = cache.prepare_wake(UNITS, None)? {
+            let count = restore.count();
+            restore.run(&local, &stream)?;
+            cache.commit_wake(UNITS, count);
+        }
         assert_eq!((held_of(&cache), cache.mapped_bytes()), (held, mapped));
         Ok(())
     }

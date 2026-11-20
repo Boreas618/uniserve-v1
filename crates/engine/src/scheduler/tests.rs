@@ -786,13 +786,15 @@ fn a_finish_is_written_past_requests_that_wait_for_room() {
     bench.complete(id, &copy);
     assert_eq!(bench.responses().len(), 1);
 
-    // A `List` and an `Allocate` are held when the executor returns the copy's `Finish`.
+    // A `Tail` (which owes the full completion ring and preserves order) and an `Allocate` are
+    // held when the executor returns the copy's `Finish`.
     let finish = runtime::Request::Finish {
         copy: id,
         ok: true,
         after: vec![(A, 12)],
     };
-    bench.scheduler.submit(runtime::Request::List);
+    let tail = runtime::Request::Tail { region: 4, units: 0 };
+    bench.scheduler.submit(tail.clone());
     bench.scheduler.submit(allocate(OWNER_A, KV, 1, 1));
     bench.scheduler.stamped(vec![finish.clone()]);
     bench.scheduler.post().unwrap();
@@ -806,11 +808,12 @@ fn a_finish_is_written_past_requests_that_wait_for_room() {
     assert_eq!(bench.responses().len(), 1);
     bench.scheduler.post().unwrap();
     let taken = bench.take();
-    let [(listed, runtime::Request::List)] = taken[..] else {
-        panic!("the `List` alone was written: {taken:?}");
+    let [(tailed, ref written)] = taken[..] else {
+        panic!("the `Tail` alone was written: {taken:?}");
     };
+    assert_eq!(*written, tail);
 
-    bench.complete(listed, &Completion::Listing { keys: Vec::new() });
+    bench.complete(tailed, &Completion::Tail { keys: Vec::new() });
     assert_eq!(bench.responses().len(), 1);
     bench.scheduler.post().unwrap();
     let written: Vec<runtime::Request> = bench
@@ -819,6 +822,51 @@ fn a_finish_is_written_past_requests_that_wait_for_room() {
         .map(|(_, request)| request)
         .collect();
     assert_eq!(written, [allocate(OWNER_A, KV, 1, 1)]);
+}
+
+/// A read-only `List` waiting for the whole completion ring to drain must not head-of-line block
+/// running requests' allocations while long-running requests (such as `Import` or `Load`) are
+/// outstanding.
+#[test]
+fn a_list_waiting_for_room_does_not_block_other_requests() {
+    let mut bench = bench(1024);
+    bench.attach(&[(A, OWNER_A, 3)]);
+
+    // Put a request in `outstanding` so `owed > 0` and a full-ring `List` cannot be posted yet.
+    bench.scheduler.submit(allocate(OWNER_A, KV, 0, 1));
+    bench.scheduler.post().unwrap();
+    let [(first, _)] = bench.take()[..] else {
+        panic!("one allocation was written");
+    };
+
+    bench.scheduler.submit(runtime::Request::List);
+    bench.scheduler.submit(allocate(OWNER_A, KV, 1, 1));
+    bench.scheduler.post().unwrap();
+    let taken = bench.take();
+    let [(second, ref written)] = taken[..] else {
+        panic!("the `Allocate` behind `List` should post while `List` waits: {taken:?}");
+    };
+    assert_eq!(*written, allocate(OWNER_A, KV, 1, 1));
+
+    // Once all outstanding completions return, the held `List` posts cleanly.
+    bench.complete(
+        first,
+        &Completion::Allocated {
+            runs: vec![(4, 0, 1)],
+            evicted: Vec::new(),
+        },
+    );
+    bench.complete(
+        second,
+        &Completion::Allocated {
+            runs: vec![(4, 1, 1)],
+            evicted: Vec::new(),
+        },
+    );
+    assert_eq!(bench.responses().len(), 2);
+    bench.scheduler.post().unwrap();
+    let taken = bench.take();
+    assert!(matches!(taken.as_slice(), [(_, runtime::Request::List)]));
 }
 
 #[test]
