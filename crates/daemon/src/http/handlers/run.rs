@@ -14,7 +14,7 @@ use crate::api::body::{Session, Step};
 
 /// A video job's retained artifact streamed as a response body, one chunk of
 /// bytes per step so that an exec can stop it between two chunks.
-pub struct VideoContentRun<M: AsRef<[u8]> + Send + Sync + 'static> {
+pub(crate) struct VideoContentRun<M: AsRef<[u8]> + Send + Sync + 'static> {
     /// The job whose retained media the body streams.
     job_id: String,
     /// The artifact's content type.
@@ -30,7 +30,7 @@ pub struct VideoContentRun<M: AsRef<[u8]> + Send + Sync + 'static> {
 
 impl<M: AsRef<[u8]> + Send + Sync + 'static> VideoContentRun<M> {
     /// The body streaming `media` for the job `job_id`, from its first byte.
-    pub fn new(job_id: String, content_type: String, media: Arc<M>) -> Self {
+    pub(crate) fn new(job_id: String, content_type: String, media: Arc<M>) -> Self {
         Self {
             job_id,
             content_type,
@@ -42,7 +42,7 @@ impl<M: AsRef<[u8]> + Send + Sync + 'static> VideoContentRun<M> {
 
     /// The same body, going on at the byte `offset` the process that passed
     /// it over reached.
-    pub fn resumed_at(mut self, offset: usize) -> Self {
+    pub(crate) fn resumed_at(mut self, offset: usize) -> Self {
         self.offset = offset.min(self.media.as_ref().as_ref().len());
         self
     }

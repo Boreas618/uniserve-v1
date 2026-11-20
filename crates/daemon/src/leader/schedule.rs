@@ -108,6 +108,11 @@ struct Host {
 }
 
 impl Host {
+    /// Replaces the current routing call's request inputs.
+    fn set_inputs(&self, inputs: Inputs) {
+        *lock(&self.inputs) = inputs;
+    }
+
     /// The window of the series of handle `series` over the last `window_ns`.
     fn window(&self, series: u32, window_ns: u64) -> Option<crate::observation::Window> {
         let recorder = self.recorder.as_ref()?;
@@ -417,7 +422,7 @@ impl Routes {
         };
         let queue = Queue::new(running, waiting, groups, Moment::from_nanos(now()));
         let budget = budget(config);
-        *lock(&self.host.inputs) = inputs;
+        self.host.set_inputs(inputs);
 
         let batches: Vec<Batch> = served
             .registry

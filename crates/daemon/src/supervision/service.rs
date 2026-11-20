@@ -48,8 +48,8 @@ use proto::process::{
 use service::{Connection, Listener, SocketHandoff, Waker};
 
 use crate::supervision::claims::{self, ClaimHolder};
-use crate::supervision::processes::Start;
 use crate::supervision::supervisor::{Asker, Owner, ProcessesHandoff, Supervisor};
+use crate::supervision::{Greeting, Start};
 
 /// What the service thread reads its stop from, and the waker every other thread fires once it
 /// passed the thread work.
@@ -402,6 +402,11 @@ impl Joins {
                 .flat_map(|connection| connection.poll_fds()),
         )
     }
+
+    /// Hands the join listener to the next daemon image across an exec.
+    pub(crate) fn hand_over(self) -> (OwnedFd, ::service::Endpoint) {
+        self.listener.hand_over()
+    }
 }
 
 /// What a connection of the leader's process socket is, which its hello states and which never
@@ -451,12 +456,12 @@ impl Role {
             }
             // A process has one command link. A second one is a deployment fault, and the first
             // keeps the commands it is serving.
-            (Interface::Process, Some(engine)) if links.process.contains_key(&engine) => {
+            (Interface::Process, Some(engine)) if links.has_process(engine) => {
                 return Err(Refusal::because(Reason::Linked(engine)));
             }
             (Interface::Process, Some(engine)) => Self::Process(engine),
             // A process has one request link.
-            (Interface::Requests, Some(engine)) if links.requests.contains_key(&engine) => {
+            (Interface::Requests, Some(engine)) if links.has_requests(engine) => {
                 return Err(Refusal::because(Reason::Linked(engine)));
             }
             (Interface::Requests, Some(engine)) => Self::Requests(engine),
@@ -487,6 +492,18 @@ struct Links {
 }
 
 impl Links {
+    fn has_process(&self, engine: u64) -> bool {
+        self.process.contains_key(&engine)
+    }
+
+    fn has_requests(&self, engine: u64) -> bool {
+        self.requests.contains_key(&engine)
+    }
+
+    fn process_connection(&self, engine: u64) -> Option<u64> {
+        self.process.get(&engine).copied()
+    }
+
     /// Records `role`'s link on connection `connection`.
     fn insert(&mut self, role: Role, connection: u64) {
         match role {
@@ -608,15 +625,6 @@ pub(crate) struct Updater {
     /// connections greet and close: the daemon's next image must speak each to go on with
     /// them.
     pub(crate) spoken: SpokenTable,
-}
-
-/// The process link of an engine that greeted the leader: its engine number, the build its hello
-/// states and the version of the engine interface it agreed on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Greeting {
-    pub(crate) engine: u64,
-    pub(crate) build: String,
-    pub(crate) version: u32,
 }
 
 /// The versions a node's connections agreed on, which the service publishes every round: a hot
@@ -764,7 +772,7 @@ impl LeaderService {
         // a connection that cannot be written closes below.
         let mut closed = Vec::new();
         while let Ok((engine, command)) = self.updater.commands.try_recv() {
-            let Some(connection) = self.links.process.get(&engine).copied() else {
+            let Some(connection) = self.links.process_connection(engine) else {
                 tracing::warn!(engine, "a command names an engine that is not connected");
                 continue;
             };
@@ -1180,7 +1188,7 @@ impl LeaderService {
                 let mut claim = claim.clone();
                 let storage = claim
                     .storage
-                    .get_or_insert_with(|| self.local.claims.settings().into());
+                    .get_or_insert_with(|| self.local.claims.default_storage_settings());
                 self.direct(&claim.host, storage);
                 stated = Request {
                     id: request.id,
@@ -1515,7 +1523,7 @@ impl LeaderService {
         let (listener_descriptor, endpoint) = listener.hand_over();
         let mut descriptors = vec![listener_descriptor];
         let joins = joins.map(|joins| {
-            let (descriptor, endpoint) = joins.listener.hand_over();
+            let (descriptor, endpoint) = joins.hand_over();
             descriptors.push(descriptor);
             endpoint
         });

@@ -42,8 +42,8 @@ use proto::admin::{StepTime, Throttles};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use super::observe::{Observer, Sample};
 use crate::config::UpdateConfig;
-use crate::observe::{Observer, Sample};
 
 /// The power-of-two range of `tokens` query tokens per batch: 0 for one
 /// token, `k` for `(2^(k-1), 2^k]`.
@@ -239,7 +239,7 @@ pub(crate) async fn control(
         if !std::mem::take(&mut first) {
             tokio::select! {
                 () = done.cancelled() => break,
-                () = crate::observe::next_record(&mut records) => {}
+                () = super::observe::next_record(&mut records) => {}
             }
         }
         let decisions: Vec<_> = observed

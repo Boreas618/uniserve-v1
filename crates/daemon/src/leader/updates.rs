@@ -1,0 +1,1475 @@
+//! Configuration change entry and update followers for [`Leader`] and [`Replica`].
+//!
+//! One change of the deployment's configuration is compared option by option
+//! ([`proto::reload::changes`]) and executed as its declared effects:
+//! - the daemon's own options: an exec of the daemon, whose next image applies the rest;
+//! - an epoch (engines of another build, build configuration, checkpoint) or replaced Storage
+//!   Server: an update in its epoch form, target engines started beside the serving ones;
+//! - the root package's module or graph options: an update in its generation form, inside the
+//!   serving engines;
+//! - step options: in place, at the engines' next step.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use proto::admin::{InFlight, Phase};
+use proto::config::EngineConfig;
+use proto::reload::{Effect, Effects, Reload as _};
+use tokio::sync::watch;
+use tracing::{info, warn};
+
+use super::Leader;
+use super::experts;
+use super::prepare::{
+    deployment, epoch_launches, prepare, processor_of, processors, replica_configs, request_counts,
+    same_processing, stats_sink,
+};
+use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
+use crate::api::processing::Processors;
+use crate::config::{Config, Stated};
+use crate::engine::client::{EngineClient, EngineOp, Room};
+use crate::engine::control::{EngineControl, LaunchNumbers};
+use crate::epoch::{Change, Epoch};
+use crate::updates::UpdateError;
+use crate::updates::change::{Convergence, Serving, Sides};
+use crate::updates::interference::{Throttle, Throttling, control as throttle_control};
+use crate::updates::observe::{Observer, next_record, span as observe_span};
+use crate::updates::trial::{Baseline, Trial};
+use crate::updates::update::{EpochSwitch, Node, RoomWanted, Update};
+
+/// The options that take effect at a step which the daemon applies itself, rather than the
+/// schedulers reading them from their next step's snapshot.
+const DAEMON_STEPS: [&str; 6] = [
+    "served_model_name",
+    "paused",
+    "asleep",
+    "flush",
+    "adapters",
+    "profiling_config.span_window",
+];
+
+/// Whether `changes` change an option a generation takes.
+fn takes_generation(changes: &[proto::reload::Change]) -> bool {
+    changes
+        .iter()
+        .any(|change| change.effect == Effect::Generation)
+}
+
+/// Whether `target`'s graphs are captured otherwise than `serving`'s.
+fn graphs_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
+    serving.graph_options() != target.graph_options()
+}
+
+/// Whether `changes` move a step value the schedulers read from their next step's snapshot.
+fn tunes(changes: &[proto::reload::Change]) -> bool {
+    changes.iter().any(|change| {
+        change.effect == Effect::Step && !DAEMON_STEPS.contains(&change.path.as_str())
+    })
+}
+
+/// Each of `replicas` as an epoch change sides it ([`Sides::of`]): the launch its engine serves
+/// with and the nodes of that engine ([`serving_nodes_of`]).
+fn serving_of(replicas: &[Arc<Replica>]) -> Result<Vec<Serving>, UpdateError> {
+    replicas
+        .iter()
+        .map(|replica| {
+            let launch = replica.served();
+            let nodes = serving_nodes_of(std::slice::from_ref(replica))?;
+            Ok(Serving { launch, nodes })
+        })
+        .collect()
+}
+
+/// The serving engines of `replicas`, one node each, each executing the epoch its replica serves.
+fn serving_nodes_of(replicas: &[Arc<Replica>]) -> Result<Vec<Node>, UpdateError> {
+    let mut nodes: Vec<Node> = Vec::new();
+    for replica in replicas {
+        let Some(client) = replica.client() else {
+            continue;
+        };
+        let (config, layout, epoch) = replica
+            .served()
+            .map(|served| {
+                let layout = served.engine_config.layout();
+                (served.engine_config, layout, served.epoch)
+            })
+            .ok_or_else(|| {
+                UpdateError::Refused("a replica with an engine serves no launch".to_owned())
+            })?;
+        let ranks = crate::engine::control::world_hosts(&config)
+            .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
+        let first_of = |host: &str| {
+            ranks
+                .iter()
+                .find(|ranks| ranks.host == host)
+                .map(|ranks| ranks.first)
+                .ok_or_else(|| {
+                    UpdateError::Refused(format!(
+                        "an engine serves on {host}, where its world places no rank"
+                    ))
+                })
+        };
+        let processes = client.processes();
+        let mut placed = Vec::with_capacity(processes.len());
+        for process in processes {
+            placed.push((first_of(&process.host)?, process));
+        }
+        let head = placed
+            .iter()
+            .find(|(first, _)| *first == 0)
+            .map(|(_, process)| process.engine)
+            .ok_or_else(|| {
+                UpdateError::Refused("no engine holds its world's first rank".to_owned())
+            })?;
+        for (rank, process) in placed {
+            let scopes = crate::engine::control::host_scopes(&config, &process.host);
+            nodes.push(Node::new(
+                process.host,
+                rank,
+                process.engine,
+                head,
+                scopes,
+                layout.clone(),
+                epoch,
+            ));
+        }
+    }
+    Ok(nodes)
+}
+
+/// Keeps an existing replica's assigned devices when an update changes its
+/// execution options without requesting a different set of ranks.
+fn retain_devices(served: &EngineConfig, target: &mut EngineConfig) {
+    for group in &mut target.parallel.worker_groups {
+        if let Some(before) = served
+            .parallel
+            .worker_groups
+            .iter()
+            .find(|before| before.id == group.id)
+            && before.ranks.len() == group.ranks.len()
+        {
+            group.ranks.clone_from(&before.ranks);
+        }
+    }
+}
+
+/// The engine the hold of an epoch's replica `index` serves while `clients` serve the deployment.
+fn routed_client(clients: &[Option<Arc<EngineClient>>], index: usize) -> Option<Arc<EngineClient>> {
+    let spread = index.checked_rem(clients.len())?;
+    clients
+        .get(index)
+        .or(clients.get(spread))
+        .cloned()
+        .flatten()
+}
+
+/// The launch generations of `client`'s world, the scheduler node's first.
+fn launches(client: &EngineClient) -> Vec<u64> {
+    client
+        .processes()
+        .into_iter()
+        .map(|process| process.engine)
+        .collect()
+}
+
+impl Leader {
+    /// Changes the deployment to `target`, whose package states `stated`, as operation `number`.
+    pub(crate) async fn apply(
+        &self,
+        target: Config,
+        stated: Stated,
+        force: bool,
+        number: u64,
+        revision: u64,
+    ) -> Result<Convergence, UpdateError> {
+        let _replacing = self
+            .replicas
+            .try_lock_replacing()
+            .map_err(|_| UpdateError::InProgress)?;
+        let replicas = self.replicas();
+        if self.updates.in_flight().is_some() {
+            return Err(UpdateError::InProgress);
+        }
+        let current = replicas[0].config();
+        let named = crate::epoch::change(&deployment(&current)?, &deployment(&target)?);
+        if named == Change::Host {
+            return self.apply_in_place(target, stated, revision).await;
+        }
+        let next = deployment(&target)?;
+        let Some((serving, record)) = self.epochs.serving() else {
+            return self.apply_in_place(target, stated, revision).await;
+        };
+        let form = if named == Change::Epoch || record.config.executable != next.engine.executable {
+            Effect::Epoch
+        } else if takes_generation(&proto::reload::changes(Some(&current), &target))
+            || graphs_move(&record.config, &next.engine)
+        {
+            Effect::Generation
+        } else {
+            return Box::pin(self.apply_in_place(target, stated, revision)).await;
+        };
+        if !force && let Some(mark) = self.updates.unavailable(&next) {
+            return Err(UpdateError::Refused(format!(
+                "the configuration was rolled back from epoch {} ({}); apply it again with force",
+                mark.epoch, mark.reason
+            )));
+        }
+        let options = target.update_config.clone();
+        if form == Effect::Epoch {
+            Box::pin(self.epoch_update(number, &target, next, serving, &options, revision)).await
+        } else {
+            let mut lighter = target.clone();
+            lighter.take(&current, Effect::Generation);
+            Box::pin(self.apply_in_place(lighter, stated, revision)).await?;
+            self.generation_update(number, next, serving, &options)
+                .await
+        }
+    }
+
+    /// Whether the serving epoch's engines run another build than this daemon's image.
+    pub(crate) fn runs_other_build(&self) -> bool {
+        self.epochs
+            .serving()
+            .is_some_and(|(_, record)| record.config.executable != proto::BUILD)
+    }
+
+    /// The per-replica path of a change that starts no update.
+    async fn apply_in_place(
+        &self,
+        target: Config,
+        stated: Stated,
+        revision: u64,
+    ) -> Result<Convergence, UpdateError> {
+        let current = self.replicas()[0].config();
+        let active_processors = self.processors();
+        let mut changed = false;
+        for replica in self.replicas() {
+            match Box::pin(replica.apply(
+                &active_processors,
+                target.clone(),
+                stated.clone(),
+                revision,
+            ))
+            .await?
+            {
+                applied @ (Convergence::Daemon { .. } | Convergence::Update(_)) => {
+                    return Ok(applied);
+                }
+                Convergence::InPlace => changed = true,
+                Convergence::Unchanged => {}
+            }
+        }
+        let target_name = crate::config::served_model_name(&target);
+        if target_name != crate::config::served_model_name(&current) {
+            self.rename(target_name);
+        }
+        if target.adapters != current.adapters {
+            self.hold_adapters(&target.adapters).await?;
+        }
+        Ok(if changed {
+            Convergence::InPlace
+        } else {
+            Convergence::Unchanged
+        })
+    }
+
+    /// Starts an update in its generation form.
+    async fn generation_update(
+        &self,
+        number: u64,
+        next: Epoch,
+        serving: crate::epoch::EpochId,
+        options: &crate::config::UpdateConfig,
+    ) -> Result<Convergence, UpdateError> {
+        let nodes = self.serving_nodes()?;
+        if nodes.is_empty() {
+            return Err(UpdateError::NoEngine);
+        }
+        let update = Update::generation(
+            number,
+            next.clone(),
+            Arc::clone(&self.epochs),
+            serving,
+            crate::engine::control::ENGINE_GROUP.to_owned(),
+            nodes,
+            options.trial,
+        );
+        let processor = self.processor();
+        processor.begin_logprobs_trial(&next.engine);
+        let report = match self.updates.apply(update) {
+            Ok(report) => report,
+            Err(refused) => {
+                processor.rollback_logprobs_trial();
+                return Err(refused);
+            }
+        };
+        let updater = Arc::clone(&self.updates);
+        tokio::spawn(async move {
+            let mut phases = updater.watch();
+            loop {
+                match updater.phase_of(number) {
+                    Some(Phase::Committed) => {
+                        processor.commit_logprobs_trial();
+                        return;
+                    }
+                    Some(Phase::RolledBack | Phase::Abandoned) | None => {
+                        processor.rollback_logprobs_trial();
+                        return;
+                    }
+                    Some(_) => {}
+                }
+                if phases.changed().await.is_err() {
+                    processor.rollback_logprobs_trial();
+                    return;
+                }
+            }
+        });
+        self.replicas.retain_observer_span(observe_span(options));
+        for replica in self.replicas() {
+            let (follower, updater) = (Arc::clone(&replica), Arc::clone(&self.updates));
+            let (config, kept) = (next.config.clone(), options.clone());
+            tokio::spawn(async move {
+                follower
+                    .follow_generation(&updater, number, &kept, config)
+                    .await;
+            });
+        }
+        Ok(Convergence::Update(Box::new(report)))
+    }
+
+    /// The serving engines, one node each.
+    fn serving_nodes(&self) -> Result<Vec<Node>, UpdateError> {
+        serving_nodes_of(&self.replicas())
+    }
+
+    /// Starts an update in its epoch form.
+    #[allow(clippy::too_many_arguments)]
+    async fn epoch_update(
+        &self,
+        number: u64,
+        target: &Config,
+        next: Epoch,
+        serving: crate::epoch::EpochId,
+        options: &crate::config::UpdateConfig,
+        revision: u64,
+    ) -> Result<Convergence, UpdateError> {
+        let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
+        let replicas = self.replicas();
+        let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
+        let nodes = self.serving_nodes()?;
+        if nodes.is_empty() {
+            return Err(UpdateError::Refused(format!(
+                "no engine serving epoch {} has a launch generation: this daemon neither \
+                 started nor adopted one",
+                serving.number()
+            )));
+        }
+        let target_epoch = self
+            .epochs
+            .records()
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(serving.number())
+            + 1;
+
+        let serving_processors = self.processors();
+        let same_module = target.package == replicas[0].config().package;
+        let next_processors = if same_module {
+            Arc::clone(&serving_processors)
+        } else {
+            processors(target).await.map_err(refused)?
+        };
+        let (model, engine) = prepare(&next_processors, target, &Stated::from_paths(Vec::new()))
+            .await
+            .map_err(refused)?;
+        let served = replicas[0].served();
+        let processes_otherwise = match served {
+            Some(served) if served.engine_config.model.model != engine.model.model => {
+                let files = same_processing(
+                    &serving_processors,
+                    &served.engine_config.model.model,
+                    &engine.model.model,
+                )
+                .await;
+                files.is_err() || !served.engine_config.model.processes_as(&engine.model)
+            }
+            _ => false,
+        };
+        if processes_otherwise {
+            info!(
+                model = crate::config::model(target),
+                "the target's model files process requests otherwise: it serves with a processor \
+                 of its own, and the serving epoch runs its requests to their ends"
+            );
+        }
+        let reprocesses =
+            processes_otherwise || next_processors.identity() != serving_processors.identity();
+        if reprocesses && !processes_otherwise {
+            info!(
+                processors = next_processors.identity(),
+                "the target processes requests through other processors from its switch on"
+            );
+        }
+
+        let launches = epoch_launches(&engine, target_epoch, revision).map_err(refused)?;
+        let found = serving_of(&replicas)?;
+        let target_count = launches.len();
+        let Sides {
+            moved,
+            draining: nodes,
+            bystanders,
+            targets: starting,
+        } = Sides::of(found, launches);
+        let predecessors: Vec<u64> = starting
+            .iter()
+            .map(|(index, _)| {
+                replicas
+                    .get(*index)
+                    .and_then(|replica| replica.served().map(|s| s.epoch))
+                    .unwrap_or(serving.number())
+            })
+            .collect();
+        let launches: Vec<_> = starting.into_iter().map(|(_, args)| args).collect();
+        if moved.len() < replicas.len() {
+            info!(
+                moved = ?moved,
+                replicas = replicas.len(),
+                "the epoch change moves the replicas it touches, and the others serve on"
+            );
+        } else if target_count != replicas.len() {
+            info!(
+                serving = replicas.len(),
+                target = target_count,
+                "the target has another number of replicas: the epoch change moves every replica"
+            );
+        }
+        let configs: Vec<_> = launches
+            .iter()
+            .map(|args| args.engine_config.clone())
+            .collect();
+        let mut worlds = Vec::with_capacity(launches.len());
+        for args in launches {
+            let hosts =
+                crate::engine::control::world_hosts(&args.engine_config).map_err(refused)?;
+            let numbers: Vec<u64> = hosts.iter().map(|_| control.launch_number()).collect();
+            worlds.push((args, hosts, numbers));
+        }
+        let target_layouts: Vec<_> = configs.iter().map(EngineConfig::layout).collect();
+        let mut launches = Vec::new();
+        let mut targets = Vec::with_capacity(worlds.len());
+        for ((args, _, numbers), predecessor) in worlds.into_iter().zip(&predecessors) {
+            let mut parked = args.clone();
+            parked.predecessor = Some(proto::request::wire::Predecessor {
+                epoch: *predecessor,
+            });
+            let (placing, numbering) = (Arc::clone(&control), numbers.clone());
+            let world =
+                tokio::task::spawn_blocking(move || placing.target_world(&parked, &numbering))
+                    .await
+                    .map_err(|error| UpdateError::Failed(anyhow::anyhow!("{error}")))?
+                    .map_err(UpdateError::Failed)?;
+            let processes = world
+                .iter()
+                .map(|(launch, _)| (launch.host.clone(), launch.engine))
+                .collect();
+            launches.extend(world);
+            targets.push((args, processes));
+        }
+
+        #[expect(
+            clippy::expect_used,
+            reason = "an `EpochId`'s record exists: no record is ever removed"
+        )]
+        let serving_record = self
+            .epochs
+            .get(serving.number())
+            .expect("a recorded epoch's record is never removed");
+        let mut record = serving_record;
+        record.config = next.engine.clone();
+        record.previous = None;
+        record.generation = None;
+
+        let update = Update::epoch(
+            number,
+            next.clone(),
+            Arc::clone(&self.epochs),
+            serving,
+            crate::engine::control::ENGINE_GROUP.to_owned(),
+            nodes,
+            EpochSwitch {
+                epoch: target_epoch,
+                record,
+                launches,
+                keeps: options.previous_epoch,
+                recompute: options.in_flight == InFlight::Recompute,
+                drain: Duration::from_secs_f64(options.drain_s),
+                complete: processes_otherwise,
+                target_layouts,
+                retire: Vec::new(),
+                bystanders,
+            },
+            options.trial,
+        );
+        let report = self.updates.apply(update)?;
+        let epoch_target = EpochTarget {
+            control: Arc::clone(&control),
+            targets,
+            moved,
+            config: Box::new(target.clone()),
+            epoch: target_epoch,
+            keep: options.in_flight == InFlight::Keep,
+            processing: reprocesses.then(|| (Box::new(model), next_processors)),
+        };
+        let (registry, first, updater, kept) = (
+            Arc::clone(&self.replicas),
+            Arc::clone(&replicas[0]),
+            Arc::clone(&self.updates),
+            options.clone(),
+        );
+        self.replicas.retain_observer_span(observe_span(options));
+        tokio::spawn(async move {
+            Box::pin(registry.follow_epoch(&first, &updater, number, &kept, epoch_target)).await;
+        });
+        Ok(Convergence::Update(Box::new(report)))
+    }
+
+    /// Takes at a start what of `config` the daemon executes itself rather than the engines'
+    /// launch.
+    pub(crate) async fn take_start(&self, config: &Config) -> Result<(), UpdateError> {
+        for replica in self.replicas() {
+            if config.paused {
+                replica.pause();
+            }
+        }
+        if !config.adapters.is_empty() {
+            self.hold_adapters(&config.adapters).await?;
+        }
+        if config.asleep {
+            for replica in self.replicas() {
+                let client = replica.client().ok_or(UpdateError::NoEngine)?;
+                replica.sleep(&client).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Spawns the background task that makes room in serving engines' KV caches whenever an
+    /// epoch update's target requests GPU quota room, until `stop` is cancelled.
+    pub(crate) fn spawn_room_maker(self: &Arc<Self>, stop: &tokio_util::sync::CancellationToken) {
+        let Some(mut asks) = self.updates.room_asks() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                let wanted = tokio::select! {
+                    () = stop.cancelled() => return,
+                    wanted = asks.recv() => match wanted {
+                        Some(wanted) => wanted,
+                        None => return,
+                    },
+                };
+                let Some(leader) = weak.upgrade() else {
+                    return;
+                };
+                let made = leader.make_room(&wanted).await;
+                match &made {
+                    Ok(()) => info!(
+                        update = wanted.update,
+                        host = %wanted.host,
+                        launch = wanted.launch,
+                        "the serving engines made the room the target asked for"
+                    ),
+                    Err(reason) => warn!(
+                        update = wanted.update,
+                        host = %wanted.host,
+                        launch = wanted.launch,
+                        %reason,
+                        "the serving engines could not make the room the target asked for"
+                    ),
+                }
+                leader.updates.room_made(&wanted, made);
+            }
+        });
+    }
+
+    /// Has every serving engine give back the tail of its KV cache until each GPU `wanted` names
+    /// holds the stated bytes beside everything its quota reserves.
+    async fn make_room(&self, wanted: &RoomWanted) -> Result<(), String> {
+        let devices: BTreeMap<storage::manifest::Gpu, u64> =
+            wanted.devices.iter().copied().collect();
+        let mut clients: Vec<Arc<EngineClient>> = Vec::new();
+        for replica in self.replicas() {
+            if let Some(client) = replica.client()
+                && !clients.iter().any(|held| Arc::ptr_eq(held, &client))
+            {
+                clients.push(client);
+            }
+        }
+        if clients.is_empty() {
+            return Err("no serving engine holds a KV cache to give room from".to_owned());
+        }
+        for client in clients {
+            client
+                .operate(EngineOp::ReserveStorage(Room::Devices(devices.clone())))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+impl Replica {
+    /// Applies what of `target` no update moves.
+    pub(crate) async fn apply(
+        self: &Arc<Self>,
+        active_processors: &Arc<Processors>,
+        target: Config,
+        stated: Stated,
+        revision: u64,
+    ) -> Result<Convergence, UpdateError> {
+        let _replacing = self
+            .replacing
+            .try_lock()
+            .map_err(|_| UpdateError::InProgress)?;
+        let current = service::lock(&self.config).clone();
+        let changes = proto::reload::changes(Some(&current), &target);
+        if changes.is_empty() {
+            *service::lock(&self.config) = target;
+            return Ok(Convergence::Unchanged);
+        }
+        if Effects::of(&changes).daemon {
+            let mut next = current;
+            next.take(&target, Effect::Daemon);
+            return Ok(Convergence::Daemon {
+                config: Box::new(next),
+            });
+        }
+        let served = service::lock(&self.served)
+            .clone()
+            .ok_or(UpdateError::NoEngine)?;
+        let (_, engine) = prepare(active_processors, &target, &stated)
+            .await
+            .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
+        let replicas =
+            replica_configs(&engine).map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
+        let mut target_engine = replicas.get(self.ordinal).cloned().ok_or_else(|| {
+            UpdateError::Refused("the target changes the replica group".to_owned())
+        })?;
+        let explicit_devices = target.worker_groups.is_some()
+            || (stated.contains("device_config.device")
+                && target.device_config.device != proto::config::DeviceKind::Cuda)
+            || !target.device_config.devices.is_empty();
+        if !explicit_devices
+            && target.tensor_parallel_size == current.tensor_parallel_size
+            && target.data_parallel_size == current.data_parallel_size
+            && target.device_config.worker_hosts == current.device_config.worker_hosts
+            && target_engine.parallel.engine_host == served.engine_config.parallel.engine_host
+        {
+            retain_devices(&served.engine_config, &mut target_engine);
+        }
+        Box::pin(self.take(
+            &current,
+            target,
+            &changes,
+            target_engine,
+            Some(served),
+            revision,
+        ))
+        .await
+    }
+
+    /// Takes in place the changes `changes` of `current` that `target` makes.
+    pub(crate) async fn take(
+        self: &Arc<Self>,
+        current: &Config,
+        target: Config,
+        changes: &[proto::reload::Change],
+        target_engine: EngineConfig,
+        served: Option<proto::config::EngineArgs>,
+        revision: u64,
+    ) -> Result<Convergence, UpdateError> {
+        let unmoved: Vec<_> = changes
+            .iter()
+            .filter(|change| !matches!(change.effect, Effect::Step | Effect::Order))
+            .map(|change| change.path.as_str())
+            .collect();
+        if !unmoved.is_empty() {
+            return Err(UpdateError::Refused(format!(
+                "no form of update moves the change of {}",
+                unmoved.join(", ")
+            )));
+        }
+        let running = self.hold.client().ok_or(UpdateError::NoEngine)?;
+        if current.asleep && !target.asleep {
+            self.wake(&running).await?;
+        }
+        if current.paused != target.paused {
+            if target.paused {
+                self.pause();
+            } else {
+                self.resume();
+            }
+        }
+        if current.moe_config.expert_order != target.moe_config.expert_order {
+            experts::reorder(
+                self.ordinal,
+                &running,
+                &current.moe_config.expert_order,
+                &target.moe_config.expert_order,
+                || {
+                    if let Some(served) = service::lock(&self.served).as_mut() {
+                        served.engine_config.moe.expert_order =
+                            target.moe_config.expert_order.clone();
+                    }
+                },
+            )
+            .await?;
+        }
+        if current.flush != target.flush {
+            self.flush_cache(&running);
+        }
+        let shares = |config: &EngineConfig| {
+            let groups: BTreeMap<String, f64> = config
+                .parallel
+                .worker_groups
+                .iter()
+                .filter_map(|group| Some((group.id.0.clone(), group.mem_fraction_static?)))
+                .collect();
+            (config.mem_fraction_static, groups)
+        };
+        let lowered = shares(&target_engine);
+        if served
+            .as_ref()
+            .is_some_and(|served| shares(&served.engine_config) != lowered)
+        {
+            let (deployment, groups) = lowered;
+            running
+                .operate(EngineOp::LowerFractions {
+                    deployment,
+                    groups: groups.clone(),
+                })
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("the engine did not take the lower shares of the GPUs: {error}")
+                })?;
+            info!(
+                deployment,
+                ?groups,
+                "the engine took the lower shares of the GPUs"
+            );
+        }
+        if tunes(changes) {
+            let tuning = proto::config::Tuning::of(&target_engine, revision);
+            running
+                .operate(EngineOp::Tune(tuning))
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("the engine did not take the step values: {error}")
+                })?;
+            info!(
+                revision,
+                "the schedulers take the step values at their next step"
+            );
+        }
+        if !current.asleep && target.asleep {
+            self.sleep(&running).await?;
+        }
+        if let Some(mut args) = served {
+            args.engine_config = target_engine;
+            args.revision = revision;
+            *service::lock(&self.served) = Some(args);
+        }
+        *service::lock(&self.config) = target;
+        Ok(Convergence::InPlace)
+    }
+
+    /// Resolves once update `number` ended, or once the updater states another update or none.
+    async fn ended(
+        updater: &crate::updates::Updater,
+        number: u64,
+        phases: &mut watch::Receiver<Option<(u64, Phase)>>,
+    ) {
+        while !updater.phase_of(number).is_none_or(Phase::ended) {
+            if phases.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Waits for the next thing an update's follower acts on.
+    async fn next_phase(
+        updater: &crate::updates::Updater,
+        number: u64,
+        phases: &mut watch::Receiver<Option<(u64, Phase)>>,
+        trial: &mut [watch::Receiver<u64>],
+    ) -> Option<Phase> {
+        let ends = updater.ends(number);
+        let expiry = async {
+            match ends {
+                Some(ends) => tokio::time::sleep_until(ends.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let reading = next_record(trial);
+        tokio::select! {
+            changed = phases.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+            }
+            () = expiry => updater.conclude(number),
+            () = reading => {
+                if let Some(failure) = updater.read_trial(number, request_counts()) {
+                    warn!(
+                        number,
+                        kind = %failure.kind,
+                        reason = %failure.reason,
+                        "the update on trial passed a rollback threshold; it rolls back"
+                    );
+                }
+            }
+        }
+        phases.borrow_and_update();
+        updater.phase_of(number)
+    }
+
+    /// Follows a generation update for this replica.
+    pub(crate) async fn follow_generation(
+        self: &Arc<Self>,
+        updater: &Arc<crate::updates::Updater>,
+        number: u64,
+        options: &crate::config::UpdateConfig,
+        config: Config,
+    ) {
+        let mut phases = updater.watch();
+        let mut trial = Vec::new();
+        let mut phase = updater.phase_of(number);
+        loop {
+            match phase {
+                Some(Phase::Trial) if trial.is_empty() => {
+                    let epoch = self.hold.client().map(|client| client.epoch());
+                    let began = updater.begin_trial(|switch| {
+                        Trial::begin(
+                            options.rollback.clone(),
+                            epoch
+                                .map(|epoch| {
+                                    Baseline::new(
+                                        Arc::clone(&self.observer),
+                                        epoch,
+                                        Some(epoch),
+                                        options.rollback.window,
+                                        switch,
+                                    )
+                                })
+                                .into_iter()
+                                .collect(),
+                            request_counts(),
+                        )
+                        .over(self.recorder.store().stats())
+                    });
+                    if began {
+                        trial.push(self.observer.records());
+                    }
+                }
+                Some(Phase::Committed) => {
+                    let target = crate::config::engine_config(&config);
+                    *service::lock(&self.config) = config;
+                    if let Some(args) = service::lock(&self.served).as_mut()
+                        && let Ok(target) = &target
+                    {
+                        args.engine_config.take_generation(target);
+                    }
+                    self.restart_standby();
+                    return;
+                }
+                Some(Phase::RolledBack | Phase::Abandoned) | None => return,
+                Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
+            }
+            phase = Self::next_phase(updater, number, &mut phases, &mut trial).await;
+        }
+    }
+
+    /// Starts the previous epoch's world of this replica again for a rollback.
+    async fn relaunch_previous(
+        self: &Arc<Self>,
+        control: &Arc<EngineControl>,
+        updater: &Arc<crate::updates::Updater>,
+        args: Option<proto::config::EngineArgs>,
+        stopped: &[u64],
+    ) -> anyhow::Result<Arc<EngineClient>> {
+        let generation = control.launch_number();
+        let started = async {
+            let args = args.context("the replica has no served arguments")?;
+            let sink = stats_sink(
+                Arc::clone(&self.observer),
+                self.recorder.clone(),
+                self.ordinal,
+            );
+            let starting = Arc::clone(control);
+            let client = Arc::new(
+                tokio::task::spawn_blocking(move || {
+                    starting.start(args, LaunchNumbers::StartingAt(generation), sink)
+                })
+                .await??,
+            );
+            self.reload_adapters(&client).await;
+            info!(
+                generation,
+                "the previous epoch started again on the weights it kept"
+            );
+            anyhow::Ok(client)
+        }
+        .await;
+        let launched = started
+            .as_ref()
+            .map(|client| launches(client))
+            .unwrap_or_default();
+        for (index, previous) in stopped.iter().enumerate() {
+            let launch = launched.get(index).copied().unwrap_or(*previous);
+            updater.relaunched(*previous, launch);
+        }
+        started
+    }
+}
+
+impl Replicas {
+    /// Follows an epoch update across the deployment's replicas.
+    async fn follow_epoch(
+        self: &Arc<Self>,
+        first: &Arc<Replica>,
+        updater: &Arc<crate::updates::Updater>,
+        number: u64,
+        options: &crate::config::UpdateConfig,
+        target: EpochTarget,
+    ) {
+        let EpochTarget {
+            control,
+            targets,
+            moved,
+            config,
+            epoch,
+            keep,
+            processing,
+        } = target;
+        let config = *config;
+        let recorder = first.recorder();
+        let deployment: Vec<Arc<Replica>> = self.list();
+        let previous: Vec<Arc<Replica>> = moved
+            .iter()
+            .filter_map(|index| deployment.get(*index).cloned())
+            .collect();
+        let partial = previous.len() < deployment.len();
+        let mut phases = updater.watch();
+
+        let preparing = tokio_util::sync::CancellationToken::new();
+        let preparation = preparing.clone().drop_guard();
+        let throttled: Vec<_> = previous
+            .iter()
+            .filter_map(|replica| {
+                let slowdown = options.transfer_slowdown?;
+                let serving = replica.client()?;
+                let observer = replica.observer();
+                let throttling = Throttling::new(
+                    &observer,
+                    serving.epoch(),
+                    slowdown,
+                    options,
+                    Instant::now(),
+                );
+                Some((observer, throttling))
+            })
+            .collect();
+        let steps = Arc::new(std::sync::Mutex::new(proto::admin::StepTime::default()));
+        updater.watch_transfers(Arc::clone(&steps));
+        tokio::spawn(throttle_control(
+            Arc::new(ControlThrottle(Arc::clone(&control))) as Arc<dyn Throttle>,
+            throttled,
+            preparing,
+            steps,
+        ));
+
+        let (abandon, abandoned) = match service::Cancel::new() {
+            Ok(pair) => pair,
+            Err(error) => {
+                let reason = format!("awaiting the update's targets: {error}");
+                warn!(epoch, "{reason}");
+                updater.rollback(proto::admin::Failure::new(
+                    proto::admin::FailureKind::PrepareFailed,
+                    reason,
+                ));
+                return;
+            }
+        };
+        let observers: Vec<Arc<Observer>> = (0..targets.len())
+            .map(|index| match previous.get(index) {
+                Some(replica) => replica.observer(),
+                None => Arc::new(Observer::new(observe_span(options))),
+            })
+            .collect();
+        let joining =
+            targets
+                .iter()
+                .zip(&observers)
+                .enumerate()
+                .map(|(index, (target, observer))| {
+                    let ordinal = previous
+                        .get(index)
+                        .map_or(index, |replica| replica.ordinal());
+                    let sink = stats_sink(Arc::clone(observer), recorder.clone(), ordinal);
+                    let (control, processes) = (Arc::clone(&control), target.1.clone());
+                    let abandoned = abandoned.clone();
+                    tokio::task::spawn_blocking(move || {
+                        control.join_target(&processes, epoch, sink, &abandoned)
+                    })
+                });
+        let joined = tokio::select! {
+            joined = futures::future::join_all(joining) => joined,
+            () = Replica::ended(updater, number, &mut phases) => {
+                info!(
+                    epoch,
+                    "the update ended before its targets joined; the waits for their dials end \
+                     with it"
+                );
+                abandon.cancel();
+                return;
+            }
+        };
+        drop(abandon);
+        let mut clients = Vec::with_capacity(targets.len());
+        for joined in joined {
+            let reason = match joined {
+                Ok(Ok(client)) => {
+                    clients.push(Arc::new(client));
+                    continue;
+                }
+                Ok(Err(error)) => format!("the update's target did not join: {error:#}"),
+                Err(error) => format!("joining the update's target ended: {error}"),
+            };
+            warn!(epoch, "{reason}");
+            updater.rollback(proto::admin::Failure::new(
+                proto::admin::FailureKind::PrepareFailed,
+                reason,
+            ));
+            return;
+        }
+
+        let mut served = self.epochs().served();
+        let mut phase = updater.phase_of(number);
+        loop {
+            if *served.borrow_and_update() >= epoch {
+                break;
+            }
+            if phase.is_none_or(Phase::ended) {
+                return;
+            }
+            tokio::select! {
+                changed = served.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                next = Replica::next_phase(updater, number, &mut phases, &mut []) => {
+                    phase = next;
+                }
+            }
+        }
+        drop(preparation);
+
+        let target_processing = match processing.map(|(model, next_processors)| {
+            processor_of(&config, *model, &clients[0].capabilities(), &targets[0].0)
+                .map(|processor| (Arc::new(processor), next_processors))
+        }) {
+            None => None,
+            Some(Ok(pair)) => Some(pair),
+            Some(Err(error)) => {
+                let reason = format!("the target's request processor did not bind: {error:#}");
+                warn!(epoch, "{reason}");
+                updater.rollback(proto::admin::Failure::new(
+                    proto::admin::FailureKind::PrepareFailed,
+                    reason,
+                ));
+                return;
+            }
+        };
+
+        let before: Vec<_> = previous
+            .iter()
+            .map(|replica| (replica.client(), replica.served()))
+            .collect();
+        let config_before = first.config();
+        let mut routed = Vec::with_capacity(clients.len());
+        for (index, (client, (args, _))) in clients.iter().zip(&targets).enumerate() {
+            let replica = match previous.get(index) {
+                Some(replica) => Arc::clone(replica),
+                None => {
+                    let replica = self.create_replica(
+                        &config,
+                        Arc::clone(client),
+                        Arc::clone(&observers[index]),
+                        recorder.clone(),
+                        index,
+                    );
+                    replica.set_control(Arc::clone(&control));
+                    replica
+                }
+            };
+            replica.set_served(args.clone());
+            replica.set_config(config.clone());
+            routed.push(replica);
+        }
+
+        let route = |replicas: &[Arc<Replica>],
+                     serving: &[Arc<Replica>],
+                     clients: &[Option<Arc<EngineClient>>],
+                     keeps: bool| {
+            for (index, replica) in replicas.iter().enumerate() {
+                replica.enter_update(routed_client(clients, index), keeps);
+            }
+            if partial {
+                self.replace_serving(deployment.clone());
+            } else {
+                self.replace_serving(serving.to_vec());
+            }
+        };
+        let target_clients: Vec<_> = clients.iter().cloned().map(Some).collect();
+        let mut everyone = routed.clone();
+        everyone.extend(previous.iter().skip(routed.len()).cloned());
+        route(&everyone, &routed, &target_clients, keep);
+        let previous_processing = target_processing
+            .map(|(processor, next_processors)| self.process_with(processor, next_processors));
+        for (replica, client) in routed.iter().zip(&clients) {
+            tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(client)));
+        }
+        info!(
+            epoch,
+            replicas = routed.len(),
+            "the update's target serves the deployment"
+        );
+
+        let previous_epoch = before
+            .iter()
+            .find_map(|(client, _)| client.as_ref())
+            .map(|client| client.epoch());
+        let mut trial = Vec::new();
+        let mut serving_again: Vec<Option<Arc<EngineClient>>> =
+            before.iter().map(|(client, _)| client.clone()).collect();
+        let mut relaunched = vec![false; previous.len()];
+        let mut returned = false;
+        let mut phase = updater.phase_of(number);
+        while phase.is_some_and(|phase| !phase.ended()) {
+            if phase == Some(Phase::Trial) && trial.is_empty() {
+                let judged = || routed.iter().take(previous.len());
+                let began = updater.begin_trial(|switch| {
+                    let baselines = judged()
+                        .map(|replica| {
+                            Baseline::new(
+                                replica.observer(),
+                                epoch,
+                                previous_epoch,
+                                options.rollback.window,
+                                switch,
+                            )
+                        })
+                        .collect();
+                    Trial::begin(options.rollback.clone(), baselines, request_counts())
+                        .over(recorder.store().stats())
+                });
+                if began {
+                    trial = judged()
+                        .map(|replica| replica.observer().records())
+                        .collect();
+                }
+            }
+            let due = updater.relaunch_due();
+            let starting: Vec<usize> = (0..previous.len())
+                .filter(|index| {
+                    !relaunched[*index]
+                        && before[*index].0.as_ref().is_some_and(|client| {
+                            launches(client).iter().any(|launch| due.contains(launch))
+                        })
+                })
+                .collect();
+            if !starting.is_empty() {
+                for index in starting {
+                    relaunched[index] = true;
+                    let replica = &previous[index];
+                    let stopped = before[index].0.as_deref().map(launches).unwrap_or_default();
+                    let started = replica
+                        .relaunch_previous(&control, updater, before[index].1.clone(), &stopped)
+                        .await;
+                    match started {
+                        Ok(started) => {
+                            tokio::spawn(
+                                Arc::clone(replica).watch_engine(Arc::downgrade(&started)),
+                            );
+                            serving_again[index] = Some(started);
+                        }
+                        Err(error) => {
+                            let reason =
+                                format!("the previous epoch did not start again: {error:#}");
+                            tracing::error!(%reason, "no engine serves the replica's requests");
+                            serving_again[index] = None;
+                            replica.close_hold(reason);
+                        }
+                    }
+                }
+                returned = false;
+                phase = updater.phase_of(number);
+                continue;
+            }
+            if !returned && *served.borrow_and_update() < epoch {
+                returned = true;
+                for (replica, (_, args)) in previous.iter().zip(&before) {
+                    replica.replace_served(args.clone());
+                    replica.set_config(config_before.clone());
+                }
+                let mut everyone = previous.clone();
+                everyone.extend(routed.iter().skip(previous.len()).cloned());
+                route(&everyone, &previous, &serving_again, false);
+                if let Some((processor, prev_processors)) = &previous_processing {
+                    self.process_with(Arc::clone(processor), Arc::clone(prev_processors));
+                }
+                warn!(
+                    epoch,
+                    "the update returns the deployment to the previous epoch"
+                );
+            }
+            tokio::select! {
+                changed = served.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                next = Replica::next_phase(updater, number, &mut phases, &mut trial) => phase = next,
+            }
+        }
+
+        if phase != Some(Phase::Committed) && !returned {
+            for (replica, (_, args)) in previous.iter().zip(&before) {
+                replica.replace_served(args.clone());
+                replica.set_config(config_before.clone());
+            }
+            let mut everyone = previous.clone();
+            everyone.extend(routed.iter().skip(previous.len()).cloned());
+            route(&everyone, &previous, &serving_again, false);
+            if let Some((processor, prev_processors)) = &previous_processing {
+                self.process_with(Arc::clone(processor), Arc::clone(prev_processors));
+            }
+        }
+        let active = self.list();
+        for replica in previous.iter().chain(&routed) {
+            if !active.iter().any(|live| Arc::ptr_eq(live, replica)) {
+                replica.leave_update(false);
+            }
+        }
+        for replica in active {
+            replica.leave_update(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_epoch_change_sides_a_serving_replica_without_holding_its_lock() {
+        let leader = crate::test_support::served_engine(crate::test_support::CHAT);
+        let replicas = leader.replicas();
+        assert!(
+            replicas.iter().all(|replica| replica.client().is_some()),
+            "every replica has an engine"
+        );
+        let launch = testkit::args(crate::test_support::SERVED_MODEL);
+        for replica in &replicas {
+            replica.set_served(launch.clone());
+        }
+        let expected: Vec<_> = replicas
+            .iter()
+            .map(|replica| {
+                serving_nodes_of(std::slice::from_ref(replica)).map_err(|error| error.to_string())
+            })
+            .collect();
+
+        let (sided, received) = std::sync::mpsc::channel();
+        let sides = replicas.clone();
+        std::thread::spawn(move || {
+            let _ = sided.send(serving_of(&sides).map_err(|error| error.to_string()));
+        });
+        let found = received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the change sides the replicas instead of blocking on their `served` lock");
+
+        match found {
+            Ok(found) => {
+                assert_eq!(found.len(), replicas.len());
+                for (serving, nodes) in found.iter().zip(&expected) {
+                    assert_eq!(serving.launch.as_ref(), Some(&launch));
+                    let nodes = nodes.as_ref().expect("the nodes alone are found");
+                    assert_eq!(serving.nodes.len(), nodes.len());
+                }
+            }
+            Err(error) => {
+                let alone = expected
+                    .iter()
+                    .find_map(|nodes| nodes.as_ref().err())
+                    .expect("the change fails only as finding the nodes alone fails");
+                assert_eq!(&error, alone);
+            }
+        }
+        leader.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn the_daemons_own_step_options_send_no_step_values() {
+        let served = Config::default();
+        let changed = |change: &dyn Fn(&mut Config)| {
+            let mut target = served.clone();
+            change(&mut target);
+            proto::reload::changes(Some(&served), &target)
+        };
+        for daemon in [
+            changed(&|target| target.paused = true),
+            changed(&|target| target.asleep = true),
+            changed(&|target| target.flush = 1),
+            changed(&|target| target.served_model_name = Some("renamed".to_owned())),
+            changed(&|target| {
+                target
+                    .adapters
+                    .insert("sql".to_owned(), "/adapters/sql".to_owned());
+            }),
+        ] {
+            assert_eq!(
+                Effects::of(&daemon).heaviest(),
+                Some(Effect::Step),
+                "{daemon:?}"
+            );
+            assert!(!tunes(&daemon), "{daemon:?}");
+        }
+        let limits =
+            changed(&|target| target.max_num_batched_tokens = std::num::NonZeroUsize::new(4096));
+        assert!(tunes(&limits));
+        let order = changed(&|target| {
+            target
+                .moe_config
+                .expert_order
+                .insert("model.layers.0.mlp".to_owned(), vec![1, 0]);
+        });
+        assert_eq!(Effects::of(&order).heaviest(), Some(Effect::Order));
+        assert!(!tunes(&order));
+    }
+
+    #[test]
+    fn a_layout_is_the_parallel_configuration_slots_and_kv_layout() {
+        let served =
+            crate::config::engine_config(&Config::default()).expect("the configuration resolves");
+        let same = |change: &dyn Fn(&mut EngineConfig)| {
+            let mut target = served.clone();
+            change(&mut target);
+            served.layout() == target.layout()
+        };
+        assert!(same(&|_| {}));
+        assert!(same(
+            &|target| target.kv_cache.max_tokens = std::num::NonZeroU64::new(4096)
+        ));
+        assert!(same(
+            &|target| target.kv_cache.host_tier = !target.kv_cache.host_tier
+        ));
+        assert!(!same(&|target| target.parallel.worker_groups[0].ranks[0]
+            .device =
+            proto::config::RankDevice::cuda(3)));
+        assert!(!same(
+            &|target| target.max_running_requests = std::num::NonZeroUsize::new(3).unwrap()
+        ));
+        assert!(!same(
+            &|target| target.kv_cache.block_size = std::num::NonZeroU32::new(32)
+        ));
+        assert!(same(&|target| {
+            target.cuda_graph.decode_batch_sizes =
+                Some(vec![std::num::NonZeroU32::new(2).unwrap()]);
+        }));
+    }
+
+    async fn serving(directory: &std::path::Path) -> Leader {
+        let leader = crate::test_support::served_engine(crate::test_support::CHAT);
+        let config = leader.serving_config();
+        let control = EngineControl::new(
+            &directory.join("requests.sock"),
+            service::Endpoint::unix(directory.join("processes.sock")).to_string(),
+            crate::config::leader_host(&config),
+            "deployment".to_owned(),
+        )
+        .unwrap();
+        leader.replicas()[0].set_control(Arc::new(control));
+        leader.epochs().record(
+            1,
+            crate::epoch::EpochRecord {
+                config: crate::config::engine_config(&config).unwrap(),
+                previous: None,
+                status: proto::admin::EpochState::Serving,
+                generation: Some(1),
+            },
+        );
+        leader
+    }
+
+    fn changed(leader: &Leader, change: impl FnOnce(&mut Config)) -> Config {
+        let mut config = leader.serving_config();
+        change(&mut config);
+        config
+    }
+
+    async fn apply(leader: &Leader, target: Config) -> Result<Convergence, UpdateError> {
+        let stated = Stated::from_paths(Vec::new());
+        Box::pin(leader.apply(target, stated, false, 2, 2)).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unchanged_package_converges_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let leader = serving(directory.path()).await;
+        let current = changed(&leader, |_| {});
+
+        assert!(
+            !leader.runs_other_build(),
+            "the serving engines run this image's build"
+        );
+        let applied = apply(&leader, current).await.unwrap();
+        assert_eq!(applied, Convergence::Unchanged);
+        assert!(!leader.update_in_flight(), "no update started");
+
+        let fewer = changed(&leader, |config| {
+            config.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
+        });
+        let moved = apply(&leader, fewer).await;
+        assert!(
+            !matches!(moved, Ok(Convergence::Unchanged | Convergence::InPlace)),
+            "a change of the slot count is an epoch: {moved:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
+        let directory = tempfile::tempdir().unwrap();
+        let leader = serving(directory.path()).await;
+        let epochs = leader.epochs();
+        let (serving, mut record) = epochs.serving().unwrap();
+        record.config.executable = "1.0.0+0123456789abcdef".to_owned();
+        epochs.record(serving.number(), record);
+
+        let current = changed(&leader, |_| {});
+        assert!(
+            leader.runs_other_build(),
+            "the package again moves the engines to this daemon's build"
+        );
+        let applied = apply(&leader, current).await;
+        assert!(
+            !matches!(applied, Ok(Convergence::Unchanged | Convergence::InPlace)),
+            "engines of another build are an epoch: {applied:?}"
+        );
+    }
+}

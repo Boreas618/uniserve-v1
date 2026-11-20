@@ -10,18 +10,8 @@
 //! The daemon's `chat_config.reasoning_parser` setting, which the program's
 //! binding reads, decides whether reasoning sections become reasoning blocks.
 
+pub use crate::api::events::AssistantBlockKind;
 pub use parser::{AssistantEvent, ChatParser};
 
 mod parser;
 pub mod structured;
-
-use serde::{Deserialize, Serialize};
-
-/// Semantic kind of one assistant output block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AssistantBlockKind {
-    /// Visible final-response text.
-    Text,
-    /// Extracted reasoning content.
-    Reasoning,
-}

@@ -33,7 +33,7 @@ impl Leader {
     fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
         // The host a default launch places its engine on.
-        let host = daemon::config::Config::default().leader_host();
+        let host = daemon::config::leader_host(&daemon::config::Config::default());
         let daemon = Daemon::start(
             single_node(
                 &host,
@@ -238,7 +238,15 @@ fn a_start_ends_when_the_daemon_ends_the_process_it_awaits() {
     let control = Arc::clone(&leader.control);
     // The stand-in runs until its daemon ends it, and never dials.
     let args = engine_args(model::FOLLOWS_LIFELINE);
-    let started = spawn(move || control.start(args, Box::new(|_| {})).map(drop));
+    let started = spawn(move || {
+        control
+            .start(
+                args,
+                daemon::engine::control::LaunchNumbers::Auto,
+                Box::new(|_| {}),
+            )
+            .map(drop)
+    });
 
     // The stand-in states its start beside the process socket once the node started it, which
     // the node does as it serves the spawn, before it serves the stop.

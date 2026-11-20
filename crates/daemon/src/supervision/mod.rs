@@ -22,10 +22,90 @@ pub(crate) mod gpus;
 pub(crate) mod processes;
 mod service;
 
-pub(crate) use service::{Greeting, Spoken};
+pub(crate) use service::Spoken;
 mod supervisor;
 
-pub(crate) use service::{ServiceHandoff, readable};
+pub(crate) use service::ServiceHandoff;
+
+/// The process link of an engine that greeted the leader: its engine number, the build its hello
+/// states and the version of the engine interface it agreed on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Greeting {
+    pub(crate) engine: u64,
+    pub(crate) build: String,
+    pub(crate) version: u32,
+}
+
+/// The start of an engine process by the leader's service for another asker than the updater:
+/// the daemon's engine control, which starts a deployment's first epoch, relaunches a lost engine
+/// and starts a standby. The updater records it as it records the launches it starts itself, so
+/// every engine of the deployment is a row of the process table and its states are `process`
+/// events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Start {
+    /// The node it runs on.
+    pub(crate) host: String,
+    /// The worker group and rank it is one process of.
+    pub(crate) group: String,
+    pub(crate) rank: u32,
+    /// Its launch generation.
+    pub(crate) generation: u64,
+    /// Its process id on its node.
+    pub(crate) pid: u32,
+}
+
+/// The leader's request socket, which its engine processes connect back
+/// to: this process's own, in the daemon's instance directory `instance`. An exec's
+/// next serves in the previous image's instance beside it, so each daemon process names
+/// its own.
+pub fn request_socket(instance: &std::path::Path) -> PathBuf {
+    instance.join(format!("requests.{}.sock", std::process::id()))
+}
+
+/// The settings of the Storage Server of every host the deployment serves on: its
+/// `storage_config`, with the Mooncake connector `kv_cache_config.mooncake` states. A
+/// deployment of several nodes has its servers accept other hosts on every interface, on a
+/// port each picks, unless `storage_config.tcp` states an endpoint: the other nodes'
+/// Transfer Servers read their storage.
+pub fn storage_settings(config: &crate::config::Config) -> storage::Settings {
+    let mut server = config.storage_config.clone();
+    if server.tcp.is_none() && config.hosts.len() > 1 {
+        server.tcp = Some(::service::Endpoint::Tcp {
+            host: std::net::Ipv4Addr::UNSPECIFIED.to_string(),
+            port: 0,
+        });
+    }
+    storage::Settings {
+        server,
+        connector: config.kv_cache_config.mooncake.clone(),
+    }
+}
+
+/// The options of this node's daemon of the deployment `deployment`, whose runtime directory
+/// is `runtime`. The leader's process socket lies in the daemon's instance directory
+/// `instance`; the deployment's Storage Server on the node serves with the deployment's
+/// [`storage_settings`].
+pub fn daemon_options(
+    config: &crate::config::Config,
+    identity: &crate::config::Identity,
+    instance: &std::path::Path,
+    runtime: ::service::RuntimeDirectory,
+    deployment: &str,
+) -> DaemonOptions {
+    DaemonOptions {
+        deployment: deployment.to_owned(),
+        runtime,
+        gpus: gpus::node(),
+        nnodes: identity.nodes,
+        node_rank: identity.rank,
+        host: identity.host.clone(),
+        dist_init_addr: identity.join.clone(),
+        socket: instance.join("process.sock"),
+        join_timeout: JOIN_TIMEOUT,
+        storage: storage_settings(config),
+        image: PathBuf::from(RUNNING_IMAGE),
+    }
+}
 
 /// The kernel's name of the executable image this process runs. The engines and the servers a
 /// daemon starts for its deployment (the Storage Server) are commands of the
@@ -552,42 +632,19 @@ impl Daemon {
         ::service::lock(&self.link).take()
     }
 
-    /// The updater of `deployment` over this node's service and new epoch records, with the
-    /// tokens that wake the thread advancing it. `None` on a member daemon, which commands no
-    /// deployment's engines. The records (`Updater::epochs`) report the node's processes from
-    /// the table the service writes as they start and end; the updater's `Processes` adds what
-    /// each launch is, and writes each process's start, report and exit through `recorder`.
-    pub(crate) fn updater(
+    /// Takes the leader's service ends, wake receiver, and shared process table for building the
+    /// deployment's updater; `None` on a member daemon or once already taken.
+    pub(crate) fn take_leader_handles(
         &self,
-        deployment: String,
-        recorder: crate::observation::record::Recorder,
-    ) -> Option<(Arc<crate::updates::Updater>, std::sync::mpsc::Receiver<()>)> {
+    ) -> Option<(
+        processes::ProcessLink,
+        std::sync::mpsc::Receiver<()>,
+        crate::epoch::ProcessTable,
+    )> {
         let link = self.process_link()?;
         let awake = ::service::lock(&self.awake).take()?;
-        let epochs = Arc::new(crate::epoch::Epochs::new(self.table.clone()?));
-        let processes = processes::Processes::new(Arc::clone(&epochs), deployment, link, recorder);
-        Some((
-            Arc::new(crate::updates::Updater::new(epochs, processes)),
-            awake,
-        ))
-    }
-
-    /// Advances the update in flight whenever the service reports something,
-    /// until the service ends: a phase ends on acknowledgements, so the
-    /// thread that advances it is woken by the reports, never by a clock.
-    pub(crate) fn advance_updates(
-        updater: Arc<crate::updates::Updater>,
-        awake: std::sync::mpsc::Receiver<()>,
-    ) -> anyhow::Result<()> {
-        std::thread::Builder::new()
-            .name("updates".into())
-            .spawn(move || {
-                while awake.recv().is_ok() {
-                    updater.advance();
-                }
-            })
-            .context("starting the updater's thread")?;
-        Ok(())
+        let table = self.table.clone()?;
+        Some((link, awake, table))
     }
 
     /// The leader's process socket, which engines connect to; `None` on a

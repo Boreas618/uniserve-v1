@@ -265,10 +265,10 @@ impl Epoch {
     /// # Errors
     ///
     /// Fails when the configuration does not resolve into an engine configuration
-    /// ([`Config::engine_config`]): its deployment file does not read or place.
+    /// ([`crate::config::engine_config`]): its deployment file does not read or place.
     pub fn of(config: Config) -> anyhow::Result<Self> {
         Ok(Self {
-            engine: config.engine_config()?,
+            engine: crate::config::engine_config(&config)?,
             config,
         })
     }
@@ -311,7 +311,7 @@ mod tests {
     fn record() -> EpochRecord {
         let config = Config::default();
         EpochRecord {
-            config: config.engine_config().expect("the configuration resolves"),
+            config: crate::config::engine_config(&config).expect("the configuration resolves"),
             previous: None,
             status: EpochState::Serving,
             generation: None,
@@ -417,7 +417,7 @@ mod tests {
         config.scheduler_config.max_batch = NonZeroUsize::new(16).unwrap();
         config.scheduler_config.max_queued_requests = NonZeroUsize::new(8);
         let tuning = proto::config::Tuning::of(
-            &config.engine_config().expect("the configuration resolves"),
+            &crate::config::engine_config(&config).expect("the configuration resolves"),
             5,
         );
         assert_eq!(tuning.revision, 5);
@@ -640,8 +640,7 @@ mod tests {
             .chain(package.iter())
         {
             assert_eq!(
-                set(*change)
-                    .engine_config()
+                crate::config::engine_config(&set(*change))
                     .expect("the configuration resolves")
                     .build_part()
                     .identity(),
@@ -651,8 +650,7 @@ mod tests {
         }
         for (what, change) in &epoch {
             assert_ne!(
-                set(*change)
-                    .engine_config()
+                crate::config::engine_config(&set(*change))
                     .expect("the configuration resolves")
                     .build_part()
                     .identity(),
@@ -699,7 +697,7 @@ mod tests {
     #[test]
     fn an_engine_config_reads_back_what_it_wrote() {
         let config = Config::default();
-        let build = config.engine_config().expect("the configuration resolves");
+        let build = crate::config::engine_config(&config).expect("the configuration resolves");
         assert!(build.cuda_graph.decode_batch_sizes.is_none());
         let text = serde_json::to_string(&build).expect("an engine config is JSON");
         let read: proto::config::EngineConfig =

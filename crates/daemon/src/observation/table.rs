@@ -24,9 +24,9 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_plan::ExecutionPlan;
 
-use super::events::Event;
-use super::stats::Row;
-use super::{Labels, Store, nanos};
+use super::core::{Core, nanos};
+use super::events::{Event, Kind};
+use super::stats::{Labels, Row};
 
 /// The time zone of the `time` columns.
 const ZONE: &str = "UTC";
@@ -320,15 +320,41 @@ fn exec(
     )?)
 }
 
+/// The `stats` rows of the metrics `names` selects (all when `None`).
+fn stats_batch(core: &Core, names: Option<&[String]>) -> Result<RecordBatch, ArrowError> {
+    let now = nanos(core.now());
+    core.read_stats(now, |table| {
+        let mut rows = Vec::new();
+        table.rows(names, now, |row| rows.push(row));
+        stats(&rows)
+    })
+}
+
+/// The `events` rows of the kinds `kinds` selects (all when `None`): the table's, and the
+/// spans the deployment's processes keep when `span` is among them.
+async fn events_batch(core: &Core, kinds: Option<&[String]>) -> Result<RecordBatch, ArrowError> {
+    let admits =
+        |kind: &str| kinds.is_none_or(|kinds| kinds.iter().any(|admitted| admitted == kind));
+    let spans = if admits(Kind::Span.as_str()) {
+        core.spans().await
+    } else {
+        Vec::new()
+    };
+    core.read_events(|table| {
+        let held = table.after(0).filter(|event| admits(event.kind.as_str()));
+        events(held.chain(&spans))
+    })
+}
+
 /// The `stats` table of a store.
 #[derive(Debug)]
 pub struct Stats {
-    store: Store,
+    core: Arc<Core>,
 }
 
 impl Stats {
-    pub fn new(store: Store) -> Self {
-        Self { store }
+    pub(super) fn new(core: Arc<Core>) -> Self {
+        Self { core }
     }
 }
 
@@ -357,7 +383,7 @@ impl TableProvider for Stats {
         _limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let names = admitted(filters, "name");
-        let batch = self.store.stats_batch(names.as_deref())?;
+        let batch = stats_batch(&self.core, names.as_deref())?;
 
         exec(batch, &STATS, projection)
     }
@@ -372,14 +398,14 @@ pub struct Events {
 
 #[derive(Debug)]
 enum Source {
-    Store(Store),
+    Core(Arc<Core>),
     Batch(RecordBatch),
 }
 
 impl Events {
-    pub fn new(store: Store) -> Self {
+    pub(super) fn new(core: Arc<Core>) -> Self {
         Self {
-            source: Source::Store(store),
+            source: Source::Core(core),
         }
     }
 
@@ -415,11 +441,7 @@ impl TableProvider for Events {
         _limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let batch = match &self.source {
-            Source::Store(store) => {
-                store
-                    .events_batch(admitted(filters, "kind").as_deref())
-                    .await?
-            }
+            Source::Core(core) => events_batch(core, admitted(filters, "kind").as_deref()).await?,
             Source::Batch(batch) => batch.clone(),
         };
 

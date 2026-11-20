@@ -98,6 +98,57 @@ pub struct Checkpoint {
     pub adapter: Option<PathBuf>,
 }
 
+/// The checkpoint the option `name` (a repository) or `<name>_dir` (a directory) states, of
+/// which at most one is stated.
+fn resolve_source(
+    name: &str,
+    repository: Option<&str>,
+    directory: Option<&Path>,
+) -> anyhow::Result<Option<Source>> {
+    match (repository, directory) {
+        (None, None) => Ok(None),
+        (Some(repository), None) => Ok(Some(Source::Hub(HubAsset::parse(repository)?))),
+        (None, Some(directory)) => {
+            anyhow::ensure!(
+                directory.to_str().is_some(),
+                "`{name}_dir` {} is not UTF-8, which the engines' configuration states paths in",
+                directory.display()
+            );
+            Ok(Some(Source::Directory(directory.to_path_buf())))
+        }
+        (Some(_), Some(_)) => {
+            anyhow::bail!("`{name}` and `{name}_dir` both state one checkpoint: state one of them")
+        }
+    }
+}
+
+/// Where the configured model lies ([`Source`]).
+///
+/// # Errors
+///
+/// Fails when neither or both of `model` and `model_dir` are stated, or
+/// `model` names no repository.
+pub fn model_source(config: &crate::config::Config) -> anyhow::Result<Source> {
+    use anyhow::Context as _;
+    resolve_source(
+        "model",
+        config.model.as_deref(),
+        config.model_dir.as_deref(),
+    )?
+    .context("the configuration states no model: name MODEL or set `model_dir`")
+}
+
+/// Where the configured adapter lies ([`Source`]); `None` when the
+/// configuration states none.
+///
+/// # Errors
+///
+/// Fails when both `lora` and `lora_dir` are stated, or `lora` names no
+/// repository.
+pub fn adapter_source(config: &crate::config::Config) -> anyhow::Result<Option<Source>> {
+    resolve_source("lora", config.lora.as_deref(), config.lora_dir.as_deref())
+}
+
 /// The file `name` of the checkpoint in `directory`, which the checkpoint must hold.
 ///
 /// # Errors

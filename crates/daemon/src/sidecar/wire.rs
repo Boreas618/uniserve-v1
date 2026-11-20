@@ -342,21 +342,21 @@ pub(super) struct PrefillResult {
     pub(super) disaggregated_params: Value,
 }
 
-impl Request {
-    /// The room that pairs it with the other half of its disaggregated request: its bootstrap's,
-    /// or the one its prefill's result states.
-    pub(super) fn room(&self) -> Option<u64> {
-        self.bootstrap_info
-            .as_ref()
-            .map(|bootstrap| bootstrap.bootstrap_room)
-            .or_else(|| {
-                self.prefill_result
-                    .as_ref()?
-                    .disaggregated_params
-                    .get("bootstrap_room")?
-                    .as_u64()
-            })
-    }
+/// The room that pairs `request` with the other half of its disaggregated request: its
+/// bootstrap's, or the one its prefill's result states.
+pub(super) fn room(request: &Request) -> Option<u64> {
+    request
+        .bootstrap_info
+        .as_ref()
+        .map(|bootstrap| bootstrap.bootstrap_room)
+        .or_else(|| {
+            request
+                .prefill_result
+                .as_ref()?
+                .disaggregated_params
+                .get("bootstrap_room")?
+                .as_u64()
+        })
 }
 
 /// One frame of a response stream's data: an output of the engine (`Annotated<LLMEngineOutput>`

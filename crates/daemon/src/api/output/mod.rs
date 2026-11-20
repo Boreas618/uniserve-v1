@@ -11,7 +11,6 @@
 
 mod assembly;
 pub mod chat;
-mod events;
 mod processor;
 pub mod text;
 pub mod video;
@@ -23,10 +22,10 @@ use futures::Stream;
 
 use crate::api::events::Events;
 
-pub use assembly::started_instant;
-pub use events::{
+pub use crate::api::events::{
     FinishReason, RequestOutput, RequestUsage, RuntimeTimings, StopReason, finish_reason_name,
 };
+pub use assembly::started_instant;
 pub use processor::OutputProcessor;
 
 /// Why a submitted request's engine events could not be processed into its

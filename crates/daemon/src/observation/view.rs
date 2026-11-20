@@ -7,28 +7,29 @@
 //! only the rows they select.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
+use super::core::{Core, WRITER, nanos};
 use super::events::{Event, Kind};
 use super::stats::{Instrument, Value};
-use super::{Store, WRITER, nanos};
 use proto::histogram::Histogram;
 
 /// The `stats` table, by metric name.
 #[derive(Clone, Debug)]
 pub struct Stats {
-    store: Store,
+    core: Arc<Core>,
 }
 
 impl Stats {
-    pub(crate) fn new(store: Store) -> Self {
-        Self { store }
+    pub(super) fn new(core: Arc<Core>) -> Self {
+        Self { core }
     }
 
     /// Every series of the metric `name`, across label sets and revisions.
     pub fn series(&self, name: &str) -> Series {
         Series {
-            store: self.store.clone(),
+            core: Arc::clone(&self.core),
             name: name.to_owned(),
             labels: Vec::new(),
             revision: None,
@@ -40,7 +41,7 @@ impl Stats {
 /// admit.
 #[derive(Clone, Debug)]
 pub struct Series {
-    store: Store,
+    core: Arc<Core>,
     name: String,
     labels: Vec<(String, String)>,
     revision: Option<u64>,
@@ -96,12 +97,12 @@ impl Series {
         span: Duration,
         key: Option<Group<'_>>,
     ) -> (Option<Instrument>, BTreeMap<String, Window>) {
-        let now = nanos(self.store.now());
+        let now = nanos(self.core.now());
         let start = now.saturating_sub(i64::try_from(span.as_nanos()).unwrap_or(i64::MAX));
 
         let mut instrument = None;
         let mut windows = BTreeMap::new();
-        self.store.read_stats(now, |table| {
+        self.core.read_stats(now, |table| {
             instrument = table.instrument(&self.name);
             let Some(instrument) = instrument else {
                 return;
@@ -188,7 +189,7 @@ impl<'a> Fold<'a> {
         match self.current {
             Some((labels, revision, _))
                 if std::ptr::eq(labels, row.labels) && revision == row.revision => {}
-            Some((_, _, last)) => self.window.latest += last,
+            Some((_, _, last)) => self.window.add_latest(last),
             None => {}
         }
         self.current = Some((row.labels, row.revision, row.bucket.value.number()));
@@ -199,19 +200,13 @@ impl<'a> Fold<'a> {
             Instrument::Gauge => Instrument::Counter,
             instrument => instrument,
         };
-        match self.window.buckets.get_mut(&row.bucket.start) {
-            Some(value) => value.fold(&row.bucket.value, fold),
-            None => {
-                self.window
-                    .buckets
-                    .insert(row.bucket.start, row.bucket.value.clone());
-            }
-        }
+        self.window
+            .merge_bucket(row.bucket.start, &row.bucket.value, fold);
     }
 
     fn finish(mut self) -> Window {
         if let Some((_, _, last)) = self.current {
-            self.window.latest += last;
+            self.window.add_latest(last);
         }
         self.window
     }
@@ -240,6 +235,21 @@ impl Window {
             span,
             buckets: BTreeMap::new(),
             latest: 0.0,
+        }
+    }
+
+    /// Accumulates one series' newest reading into the window's latest gauge total.
+    fn add_latest(&mut self, value: f64) {
+        self.latest += value;
+    }
+
+    /// Combines `value` into the bucket starting at `start` under `fold`.
+    fn merge_bucket(&mut self, start: i64, value: &Value, fold: Instrument) {
+        match self.buckets.get_mut(&start) {
+            Some(existing) => existing.fold(value, fold),
+            None => {
+                self.buckets.insert(start, value.clone());
+            }
         }
     }
 
@@ -455,15 +465,15 @@ impl Window {
 /// The events a selection of kind and writer admits.
 #[derive(Clone, Debug)]
 pub struct Events {
-    store: Store,
+    core: Arc<Core>,
     kind: Option<Kind>,
     writer: Option<String>,
 }
 
 impl Events {
-    pub(crate) fn new(store: Store) -> Self {
+    pub(super) fn new(core: Arc<Core>) -> Self {
         Self {
-            store,
+            core,
             kind: None,
             writer: None,
         }
@@ -492,7 +502,7 @@ impl Events {
 
     /// The newest selected event.
     pub fn last(&self) -> Option<Event> {
-        self.store.read_events(|table| {
+        self.core.read_events(|table| {
             table
                 .after(0)
                 .rev()
@@ -503,9 +513,9 @@ impl Events {
 
     /// The selected events recorded within the last `span`, oldest first.
     pub fn window(&self, span: Duration) -> Vec<Event> {
-        let start = self.store.now().checked_sub(span);
+        let start = self.core.now().checked_sub(span);
 
-        self.store.read_events(|table| {
+        self.core.read_events(|table| {
             table
                 .after(0)
                 .filter(|event| start.is_none_or(|start| event.time >= start))

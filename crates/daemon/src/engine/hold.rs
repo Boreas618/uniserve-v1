@@ -16,11 +16,11 @@ use std::sync::Arc;
 use proto::request::Request;
 use tokio::sync::watch;
 
-use crate::engine::client::{EngineClient, EngineState, EventStream, SubmitError};
+use crate::engine::client::{EngineClient, EngineState, EventStream, StateSeeds, SubmitError};
 
-/// Whom a submission goes to.
+/// Whom a hold directs submissions to.
 #[derive(Clone)]
-enum Serving {
+pub enum HoldTarget {
     /// No engine is ready: submissions wait.
     Holding,
     /// This engine serves submissions while it is ready.
@@ -32,7 +32,7 @@ enum Serving {
 /// The changes of a hold from the moment they were taken ([`RequestHold::changes`]): of the
 /// engine that serves, the hold's holding or closing, and its pause.
 pub(crate) struct HoldChanges {
-    serving: watch::Receiver<Serving>,
+    serving: watch::Receiver<HoldTarget>,
     paused: watch::Receiver<bool>,
 }
 
@@ -50,46 +50,12 @@ impl HoldChanges {
 
 /// The leader's submissions and the engine that serves them.
 pub struct RequestHold {
-    serving: watch::Sender<Serving>,
+    serving: watch::Sender<HoldTarget>,
     /// Whether submissions wait although an engine serves.
     paused: watch::Sender<bool>,
     /// The state the requests migrating out of an epoch continue with
     /// (`Self::keep`).
     kept: std::sync::Mutex<Option<StateSeeds>>,
-}
-
-/// The seeds of the state the requests migrating out of epoch `epoch` continue with,
-/// although the epoch that serves next computes other numerics: an epoch
-/// change's `in_flight = keep`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StateSeeds {
-    pub epoch: u64,
-    /// The prefix seeds of the pages a token request continues with
-    /// (`CachePolicy::state_seeds`), when the epochs' pages differ.
-    pub prefix_seeds: Option<Vec<[u8; 32]>>,
-    /// The latent seed of the trajectories a request continues with
-    /// (`Trajectory::state_seed`: a video request's, or the image a token
-    /// request had begun), when the epochs' trajectories differ.
-    pub latent_seed: Option<u64>,
-}
-
-impl StateSeeds {
-    /// What the requests leaving `previous`'s engine keep when `next`'s
-    /// engine serves them on: the state they reached, keyed by what
-    /// `previous` computes wherever `next` computes otherwise. `None` when the
-    /// two compute the same pages and trajectories, whose state `next` reads
-    /// as its own.
-    pub fn between(previous: &EngineClient, next: &EngineClient) -> Option<Self> {
-        let (before, after) = (previous.info(), next.info());
-        let prefix_seeds =
-            (before.prefix_seeds != after.prefix_seeds).then(|| before.prefix_seeds.clone());
-        let latent_seed = (before.latent_seed != after.latent_seed).then_some(before.latent_seed);
-        (prefix_seeds.is_some() || latent_seed.is_some()).then(|| Self {
-            epoch: previous.epoch(),
-            prefix_seeds,
-            latent_seed,
-        })
-    }
 }
 
 /// What a hold does with a submission now.
@@ -113,7 +79,7 @@ impl RequestHold {
     /// A hold no engine serves yet: submissions wait.
     pub fn new() -> Self {
         Self {
-            serving: watch::Sender::new(Serving::Holding),
+            serving: watch::Sender::new(HoldTarget::Holding),
             paused: watch::Sender::new(false),
             kept: std::sync::Mutex::new(None),
         }
@@ -135,16 +101,10 @@ impl RequestHold {
         *::service::lock(&self.kept) = Some(kept);
     }
 
-    /// Holds later submissions until [`Self::resume`], whatever engine
-    /// serves; the requests the engine serves go on. Returns whether the hold
-    /// was paused already.
-    pub fn pause(&self) -> bool {
-        self.paused.send_replace(true)
-    }
-
-    /// Lets submissions through again.
-    pub fn resume(&self) {
-        self.paused.send_replace(false);
+    /// Pauses (`true`) or resumes (`false`) later submissions without changing the
+    /// serving engine; returns whether the hold was paused before this call.
+    pub fn set_paused(&self, paused: bool) -> bool {
+        self.paused.send_replace(paused)
     }
 
     /// The hold's changes from now on ([`HoldChanges`]).
@@ -163,40 +123,25 @@ impl RequestHold {
     /// What the hold does with a submission now, paused or not.
     pub fn state(&self) -> HoldState {
         match &*self.serving.borrow() {
-            Serving::Engine(client) => HoldState::Engine(client.state()),
-            Serving::Holding => HoldState::Holding,
-            Serving::Closed(reason) => HoldState::Closed(reason.clone()),
+            HoldTarget::Engine(client) => HoldState::Engine(client.state()),
+            HoldTarget::Holding => HoldState::Holding,
+            HoldTarget::Closed(reason) => HoldState::Closed(reason.clone()),
         }
     }
 
-    /// Has `client`'s engine serve every held and later submission.
-    pub fn serve(&self, client: Arc<EngineClient>) {
-        self.serving.send_replace(Serving::Engine(client));
-    }
-
-    /// Holds later submissions until an engine serves again; the engine that
-    /// served them so far stops receiving them.
-    pub fn hold(&self) {
-        self.serving.send_replace(Serving::Holding);
-    }
-
-    /// Fails every held and later submission with `reason`.
-    pub fn close(&self, reason: impl Into<String>) {
-        self.serving.send_replace(Serving::Closed(reason.into()));
+    /// Directs every held and later submission according to `target`: onto an engine,
+    /// back into holding, or closed with a failure reason.
+    pub fn set_target(&self, target: HoldTarget) {
+        self.serving.send_replace(target);
     }
 
     /// The engine that serves submissions, ready or not; `None` while the
     /// hold holds them or after it closed.
     pub fn client(&self) -> Option<Arc<EngineClient>> {
         match &*self.serving.borrow() {
-            Serving::Engine(client) => Some(Arc::clone(client)),
-            Serving::Holding | Serving::Closed(_) => None,
+            HoldTarget::Engine(client) => Some(Arc::clone(client)),
+            HoldTarget::Holding | HoldTarget::Closed(_) => None,
         }
-    }
-
-    /// Whether `client`'s engine is the one that serves submissions.
-    pub fn serves(&self, client: &Arc<EngineClient>) -> bool {
-        matches!(&*self.serving.borrow(), Serving::Engine(serving) if Arc::ptr_eq(serving, client))
     }
 
     /// Whether a submission now goes straight to a ready engine.
@@ -204,7 +149,7 @@ impl RequestHold {
         !self.is_paused()
             && matches!(
                 &*self.serving.borrow(),
-                Serving::Engine(client) if client.state() == EngineState::Serving
+                HoldTarget::Engine(client) if client.state() == EngineState::Serving
             )
     }
 
@@ -246,13 +191,13 @@ impl RequestHold {
             let held = *paused.borrow_and_update();
             let current = serving.borrow_and_update().clone();
             match current {
-                Serving::Engine(client) if !held && client.state() == EngineState::Serving => {
+                HoldTarget::Engine(client) if !held && client.state() == EngineState::Serving => {
                     return Ok((client, previous_epoch.and_then(|epoch| self.kept(epoch))));
                 }
-                Serving::Closed(reason) => return Err(SubmitError::Unavailable(reason)),
+                HoldTarget::Closed(reason) => return Err(SubmitError::Unavailable(reason)),
                 // An engine that is not ready serves nothing until whoever
                 // watches it replaces it or closes the hold.
-                Serving::Engine(_) | Serving::Holding => {}
+                HoldTarget::Engine(_) | HoldTarget::Holding => {}
             }
             let changed = tokio::select! {
                 changed = serving.changed() => changed,
@@ -319,7 +264,7 @@ mod tests {
         );
         assert!(!hold.is_serving());
 
-        hold.serve(client());
+        hold.set_target(HoldTarget::Engine(client()));
         let (mut events, scheduler) = submission.await.expect("the request is served");
         assert_eq!(scheduler, Some(0));
         let mut finished = false;
@@ -337,7 +282,7 @@ mod tests {
         tokio::pin!(submission);
         assert!(futures::poll!(&mut submission).is_pending());
 
-        hold.close("no engine serves");
+        hold.set_target(HoldTarget::Closed("no engine serves".to_owned()));
         let expected = SubmitError::Unavailable("no engine serves".to_owned());
         assert_eq!(submission.await.err(), Some(expected.clone()));
         assert_eq!(hold.submit(request(), None).await.err(), Some(expected));
@@ -348,10 +293,10 @@ mod tests {
     #[tokio::test]
     async fn a_withdrawn_engine_receives_no_request() {
         let hold = RequestHold::new();
-        hold.serve(client());
+        hold.set_target(HoldTarget::Engine(client()));
         assert!(hold.is_serving());
 
-        hold.hold();
+        hold.set_target(HoldTarget::Holding);
         let submission = hold.submit(request(), None);
         tokio::pin!(submission);
         assert!(
@@ -359,7 +304,7 @@ mod tests {
             "a withdrawn engine takes nothing"
         );
 
-        hold.serve(client());
+        hold.set_target(HoldTarget::Engine(client()));
         let (_events, scheduler) = submission.await.expect("the next engine serves");
         assert_eq!(scheduler, Some(0));
     }
@@ -368,9 +313,9 @@ mod tests {
     #[tokio::test]
     async fn a_paused_hold_holds_submissions_until_resumed() {
         let hold = RequestHold::new();
-        hold.serve(client());
-        assert!(!hold.pause(), "the hold was not paused before");
-        assert!(hold.pause(), "a second pause finds it paused");
+        hold.set_target(HoldTarget::Engine(client()));
+        assert!(!hold.set_paused(true), "the hold was not paused before");
+        assert!(hold.set_paused(true), "a second pause finds it paused");
         assert!(!hold.is_serving());
         assert_eq!(hold.state(), HoldState::Engine(EngineState::Serving));
 
@@ -381,7 +326,7 @@ mod tests {
             "a paused hold holds requests"
         );
 
-        hold.resume();
+        hold.set_paused(false);
         let (_events, scheduler) = submission.await.expect("the engine serves");
         assert_eq!(scheduler, Some(0));
         assert!(hold.is_serving());

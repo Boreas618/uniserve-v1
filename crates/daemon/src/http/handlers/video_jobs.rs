@@ -37,7 +37,7 @@ use uniserve::handler::{Failure, Job, JobStatus};
 
 /// The phase a generation is in from its scheduling until the engine reports the first phase
 /// of the model's pipeline.
-pub const SCHEDULED_PHASE: &str = "scheduled";
+pub(crate) const SCHEDULED_PHASE: &str = "scheduled";
 
 /// Server-observed wall time of one generation and of each of its phases.
 ///
@@ -45,11 +45,11 @@ pub const SCHEDULED_PHASE: &str = "scheduled";
 /// at completion. [`SCHEDULED_PHASE`] starts when the engine schedules the request; every later
 /// phase is one the engine reports, named by the model's pipeline.
 #[derive(Clone, Debug, PartialEq)]
-pub struct GenerationTiming {
+pub(crate) struct GenerationTiming {
     /// Seconds from scheduling to completion.
-    pub inference_time_s: f64,
+    pub(crate) inference_time_s: f64,
     /// Seconds per phase, keyed by phase name.
-    pub stage_durations: BTreeMap<String, f64>,
+    pub(crate) stage_durations: BTreeMap<String, f64>,
 }
 
 /// Times one generation's phases from its runtime events.
@@ -58,7 +58,7 @@ pub struct GenerationTiming {
 /// the current one starts that phase. `finish` closes the current phase and yields
 /// [`GenerationTiming`], or `None` when the request was never scheduled.
 #[derive(Default)]
-pub struct StageClock {
+pub(crate) struct StageClock {
     scheduled: Option<Instant>,
     phases: Vec<(String, Instant)>,
 }
@@ -66,7 +66,7 @@ pub struct StageClock {
 impl StageClock {
     /// Records `event` and returns the progress it reports: the phase and completed steps of a
     /// scheduling ([`SCHEDULED_PHASE`], no step) or media-progress event.
-    pub fn observe<'a>(&mut self, event: &'a RequestOutput) -> Option<(&'a str, u32)> {
+    pub(crate) fn observe<'a>(&mut self, event: &'a RequestOutput) -> Option<(&'a str, u32)> {
         let now = Instant::now();
         match event {
             RequestOutput::Scheduled { .. } => {
@@ -95,7 +95,7 @@ impl StageClock {
     }
 
     /// Closes the current phase and returns the generation's timing.
-    pub fn finish(&self) -> Option<GenerationTiming> {
+    pub(crate) fn finish(&self) -> Option<GenerationTiming> {
         let scheduled = self.scheduled?;
         let end = Instant::now();
         let mut stage_durations = BTreeMap::new();
@@ -113,7 +113,7 @@ impl StageClock {
 
 /// The failure of a job a video stream ended with: the stream error's code
 /// (`VideoStreamError::code`) and its text.
-pub fn stream_failure(error: &VideoStreamError) -> Failure {
+pub(crate) fn stream_failure(error: &VideoStreamError) -> Failure {
     Failure {
         status: 500,
         code: error.code().to_owned(),
@@ -137,14 +137,14 @@ struct RetainedJob {
 /// The download route moves an `Arc` of it into the response body, so the
 /// bytes stay counted against the store's byte budget until the download ends, even
 /// if the job is deleted or expires meanwhile.
-pub struct RetainedMedia {
+pub(crate) struct RetainedMedia {
     media: Arc<dyn ArtifactMedia>,
     _bytes: OwnedSemaphorePermit,
 }
 
 impl RetainedMedia {
     /// The shared-memory object holding the bytes, when they have one.
-    pub fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+    pub(crate) fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.media.descriptor()
     }
 }
@@ -164,10 +164,10 @@ impl AsRef<[u8]> for RetainedMedia {
 
 /// Where a daemon an exec replaced sends each change of a job it
 /// still generates: the record, and the artifact once it completed.
-pub type Relay = Box<dyn Fn(&Job, Option<&Arc<RetainedMedia>>) + Send + Sync>;
+pub(crate) type Relay = Box<dyn Fn(&Job, Option<&Arc<RetainedMedia>>) + Send + Sync>;
 
 /// Process-local job table, its byte budget, and its generation tasks.
-pub struct VideoJobs {
+pub(crate) struct VideoJobs {
     /// Jobs keyed by public job ID.
     entries: Mutex<BTreeMap<String, RetainedJob>>,
     /// Set once the store was passed to the next image ([`Self::hand_over`]).
@@ -185,7 +185,7 @@ pub struct VideoJobs {
 impl VideoJobs {
     /// Creates an empty store under `settings` whose jobs stop when
     /// `shutdown` is cancelled.
-    pub fn new(settings: VideoJobConfig, shutdown: CancellationToken) -> Self {
+    pub(crate) fn new(settings: VideoJobConfig, shutdown: CancellationToken) -> Self {
         Self {
             entries: Mutex::default(),
             relay: Mutex::new(None),
@@ -196,9 +196,12 @@ impl VideoJobs {
         }
     }
 
-    /// The retention and byte budget the store was created with.
-    pub fn settings(&self) -> &VideoJobConfig {
-        &self.settings
+    /// The job store's capabilities as `GET /v1/capabilities` advertises them.
+    pub(crate) fn capabilities(&self) -> serde_json::Value {
+        serde_json::json!({
+            "max_retained_bytes": self.settings.max_bytes,
+            "retention_seconds": self.settings.retention.as_secs(),
+        })
     }
 
     /// Locks the job table.
@@ -211,7 +214,7 @@ impl VideoJobs {
     /// The token is cancelled when the job is deleted or the server shuts
     /// down; the task must then end. Record IDs are server-generated UUIDs,
     /// so an insert never replaces another job.
-    pub fn start<F>(&self, record: Job, generation: impl FnOnce(CancellationToken) -> F)
+    pub(crate) fn start<F>(&self, record: Job, generation: impl FnOnce(CancellationToken) -> F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -229,18 +232,18 @@ impl VideoJobs {
 
     /// Waits until every generation task and expiry timer has ended, which
     /// they do promptly once the shutdown token is cancelled.
-    pub async fn wait(&self) {
+    pub(crate) async fn wait(&self) {
         self.tasks.close();
         self.tasks.wait().await;
     }
 
-    pub fn get(&self, id: &str) -> Option<Job> {
+    pub(crate) fn get(&self, id: &str) -> Option<Job> {
         self.entries().get(id).map(|job| job.record.clone())
     }
 
     /// Returns a snapshot of every retained record, newest first, with ties on
     /// `created_at` ordered by descending ID.
-    pub fn list(&self) -> Vec<Job> {
+    pub(crate) fn list(&self) -> Vec<Job> {
         let entries = self.entries();
         let mut records: Vec<_> = entries.values().map(|job| job.record.clone()).collect();
         records.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
@@ -250,7 +253,7 @@ impl VideoJobs {
     /// Marks a job `in_progress` at `phase` with `steps` completed steps.
     ///
     /// An unknown or deleted ID is ignored.
-    pub fn progress(&self, id: &str, phase: &str, steps: u32) {
+    pub(crate) fn progress(&self, id: &str, phase: &str, steps: u32) {
         if let Some(job) = self.entries().get_mut(id) {
             job.record.status = JobStatus::InProgress;
             job.record.phase = Some(phase.to_owned());
@@ -314,7 +317,7 @@ impl VideoJobs {
     /// any budget it took are dropped and no timer starts.
     ///
     /// Must run inside a Tokio runtime, because it spawns the timer task.
-    pub fn finish(
+    pub(crate) fn finish(
         self: &Arc<Self>,
         id: &str,
         result: Result<Arc<dyn ArtifactMedia>, Failure>,
@@ -353,7 +356,7 @@ impl VideoJobs {
     /// Every record and artifact, for the next image of an exec to go
     /// on with ([`Self::adopt`]); each later change of a job, which this
     /// store's generation tasks still make, goes to `relay`.
-    pub fn hand_over(&self, relay: Relay) -> Vec<(Job, Option<Arc<RetainedMedia>>)> {
+    pub(crate) fn hand_over(&self, relay: Relay) -> Vec<(Job, Option<Arc<RetainedMedia>>)> {
         let entries = self.entries();
         *::service::lock(&self.relay) = Some(relay);
         entries
@@ -378,7 +381,7 @@ impl VideoJobs {
     /// forgets it.
     ///
     /// Must run inside a Tokio runtime, because it spawns the timer task.
-    pub fn adopt(self: &Arc<Self>, mut record: Job, media: Option<Arc<dyn ArtifactMedia>>) {
+    pub(crate) fn adopt(self: &Arc<Self>, mut record: Job, media: Option<Arc<dyn ArtifactMedia>>) {
         let media = match media.map(|media| self.retain(media)).transpose() {
             Ok(media) => media,
             Err(failure) => {
@@ -410,7 +413,7 @@ impl VideoJobs {
     }
 
     /// Returns the artifact of a successfully completed job.
-    pub fn content(&self, id: &str) -> Option<Arc<RetainedMedia>> {
+    pub(crate) fn content(&self, id: &str) -> Option<Arc<RetainedMedia>> {
         self.entries().get(id).and_then(|job| job.media.clone())
     }
 
@@ -418,7 +421,7 @@ impl VideoJobs {
     /// generation task (dropping its stream cancels its engine request) and
     /// a pending expiry timer. Removal wins over a racing completion. Returns
     /// `false` for an unknown ID.
-    pub fn delete(&self, id: &str) -> bool {
+    pub(crate) fn delete(&self, id: &str) -> bool {
         if let Some(job) = self.entries().remove(id) {
             job.cancellation.cancel();
             true

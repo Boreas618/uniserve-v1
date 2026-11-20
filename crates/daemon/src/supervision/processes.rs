@@ -25,7 +25,7 @@ use proto::process::{self, Command, Exit, Report, Request, Spawn};
 
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
-use crate::supervision::{ProcessCommands, ToService};
+use crate::supervision::{Greeting, ProcessCommands, Start, ToService};
 
 /// The update's ends of the leader service: requests down, and what the
 /// service sees up.
@@ -34,31 +34,13 @@ pub(crate) struct ProcessLink {
     pub(crate) requests: ToService<(Request, Sender<process::Reply>)>,
     /// Every engine whose process link greeted the leader, by its launch generation, with the
     /// build its hello states and the version of the engine interface it agreed on.
-    pub(crate) greetings: Receiver<crate::supervision::Greeting>,
+    pub(crate) greetings: Receiver<Greeting>,
     /// Every supervised process that exited.
     pub(crate) exits: Receiver<Exit>,
     /// Every engine the service started for another asker than the updater.
     pub(crate) started: Receiver<Start>,
     /// Commands to a connected peer and the reports it sends.
     pub(crate) commands: ProcessCommands,
-}
-
-/// The start of an engine process by the leader's service for another asker than the updater:
-/// the daemon's engine control, which starts a deployment's first epoch, relaunches a lost engine
-/// and starts a standby. The updater records it as it records the launches it starts itself, so
-/// every engine of the deployment is a row of the process table and its states are `process`
-/// events.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Start {
-    /// The node it runs on.
-    pub(crate) host: String,
-    /// The worker group and rank it is one process of.
-    pub(crate) group: String,
-    pub(crate) rank: u32,
-    /// Its launch generation.
-    pub(crate) generation: u64,
-    /// Its process id on its node.
-    pub(crate) pid: u32,
 }
 
 /// What the deployment's engines tell an update.
@@ -364,9 +346,9 @@ impl Processes {
             };
             serde_json::json!({
                 "k": "claim", "host": host, "epoch": epoch,
-                "scopes": crate::updates::trace::scopes(scopes),
+                "scopes": crate::package::trace::scopes(scopes),
                 "retire": epochs(retire),
-                "release": crate::updates::trace::scopes(release),
+                "release": crate::package::trace::scopes(release),
                 "refused": refused,
             })
         });
@@ -534,7 +516,7 @@ impl Processes {
         if launch.host != host {
             return;
         }
-        self.note(|| crate::updates::trace::command_of(generation, &command));
+        self.note(|| crate::package::trace::command_of(generation, &command));
         if let Err(error) = self.link.commands.send(generation, command) {
             tracing::warn!(%host, generation, %error, "a command did not reach the engine");
         }
@@ -687,7 +669,7 @@ mod tests {
     fn launch() -> proto::config::EngineArgs {
         let options = crate::config::Config::default();
         let mut launch = proto::config::EngineArgs::new(
-            options.engine_config().expect("the configuration resolves"),
+            crate::config::engine_config(&options).expect("the configuration resolves"),
         );
         launch.predecessor = Some(proto::request::wire::Predecessor { epoch: 1 });
         launch

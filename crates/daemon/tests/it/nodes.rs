@@ -317,10 +317,18 @@ fn an_epoch_is_published_at_the_nodes_that_claimed_it() {
     let control = hosts.control();
 
     claim(&mut engine, "leader", 1, 0);
-    control.publish_epochs(&[1], &["leader".into()]).unwrap();
+    control
+        .node_op(daemon::engine::control::NodeOp::PublishEpochs {
+            epochs: &[1],
+            hosts: &["leader".into()],
+        })
+        .unwrap();
 
     let refused = control
-        .publish_epochs(&[1], &["member".into()])
+        .node_op(daemon::engine::control::NodeOp::PublishEpochs {
+            epochs: &[1],
+            hosts: &["member".into()],
+        })
         .unwrap_err();
     assert!(
         format!("{refused:#}").contains("publishing epochs at member: this node holds no claim"),
@@ -330,6 +338,9 @@ fn an_epoch_is_published_at_the_nodes_that_claimed_it() {
     claim(&mut engine, "leader", 2, 0);
     claim(&mut engine, "member", 2, 1);
     control
-        .publish_epochs(&[2], &["leader".into(), "member".into()])
+        .node_op(daemon::engine::control::NodeOp::PublishEpochs {
+            epochs: &[2],
+            hosts: &["leader".into(), "member".into()],
+        })
         .unwrap();
 }

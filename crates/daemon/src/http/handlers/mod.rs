@@ -34,7 +34,6 @@ use validator::Validate as _;
 use crate::api::body::{Document, Opening, Session, Step};
 use crate::api::events::{Events, Next as EventStep, Stats};
 use crate::api::input::Processor;
-use crate::api::openai::video_jobs::VideoJobs;
 use crate::api::openai::{ApiError, RequestId, Trace};
 use crate::api::output::chat::AssistantBlockKind;
 use crate::api::output::{OutputProcessor, RequestOutput, finish_reason_name};
@@ -44,7 +43,11 @@ use crate::http::middleware::{ConcurrencyLimit, guard_body};
 use crate::http::state::AppState;
 use crate::leader::Task;
 
+pub(crate) mod run;
 mod video;
+pub(crate) mod video_jobs;
+
+use video_jobs::VideoJobs;
 
 /// Serves a request at the path of the handler that covers it.
 pub(crate) async fn serve(
@@ -73,7 +76,7 @@ pub(crate) async fn serve(
     let arrived = std::time::Instant::now();
 
     let path = uri.path().to_owned();
-    let processors = Arc::clone(app.leader.processor().processors());
+    let processors = app.leader.processors();
     if !processors.handles(&path) {
         return ApiError::not_found(
             "route_not_found",
@@ -102,10 +105,7 @@ pub(crate) async fn serve(
     let capabilities = match jobs.filter(|_| videos) {
         Some(jobs) => serde_json::json!({
             "video": app.leader.processor().video_capabilities(),
-            "video_jobs": {
-                "max_retained_bytes": jobs.settings().max_bytes,
-                "retention_seconds": jobs.settings().retention.as_secs(),
-            },
+            "video_jobs": jobs.capabilities(),
         })
         .to_string()
         .into_bytes(),
@@ -213,10 +213,23 @@ pub(crate) async fn serve(
     };
 
     let event_stream = matches!(opening, Opening::Streamed { keep_alive: true });
-    let mut session = Handled::new(processors, path, request, events, output, event_stream);
-    session.opening = first;
+    let session = Handled::new(
+        processors,
+        path,
+        request,
+        events,
+        output,
+        event_stream,
+        first,
+    );
     let mut response = response;
-    match app.attach(&mut response, Box::new(session), opening, base_id) {
+    match crate::http::state::attach_session(
+        &app,
+        &mut response,
+        Box::new(session),
+        opening,
+        base_id,
+    ) {
         Ok(()) => guard_body(response, permit),
         Err(error) => error.into_response(),
     }
@@ -339,6 +352,7 @@ impl Handled {
         events: Box<dyn Events>,
         output: OutputProcessor,
         event_stream: bool,
+        opening: Option<Bytes>,
     ) -> Self {
         Self {
             processors,
@@ -351,7 +365,7 @@ impl Handled {
             touched: false,
             tool_calls: 0,
             event_stream,
-            opening: None,
+            opening,
             ended: false,
         }
     }
@@ -359,7 +373,7 @@ impl Handled {
     /// Continues the response `state` describes, whose engine events arrive on `events`, taken
     /// over from the process that consumed them: its output processor is rebuilt on this
     /// image's `processor` (its tokenizer, and its binding in the same processing program,
-    /// where the parsers are restored), its handler is the one this image's registry has at the
+    /// where the parsers are restored), its handler is the one `processors` has at the
     /// response's path.
     ///
     /// # Errors
@@ -367,6 +381,7 @@ impl Handled {
     /// Fails when the state leaves a part out, or a part does not decode or restore.
     pub(crate) fn resume(
         state: &handoff::Handled,
+        processors: Arc<Processors>,
         processor: &Processor,
         events: Box<dyn Events>,
         stats: Box<dyn Stats>,
@@ -388,12 +403,14 @@ impl Handled {
             .as_ref()
             .context("an adopted response states no assembly")?;
 
+        let session = processor
+            .resume_session(parsers)
+            .context("resuming the parser session")?;
         let output = OutputProcessor::resume(
             processor.tokenizer(),
-            processor.binding(),
+            session,
             lowering,
             decode,
-            parsers,
             assembly,
             stats,
         )
@@ -404,7 +421,7 @@ impl Handled {
             .map_err(|error| anyhow::anyhow!("reading the adopted response's outputs: {error}"))?;
 
         Ok(Self {
-            processors: Arc::clone(processor.processors()),
+            processors,
             path: state.path.clone(),
             request,
             events,
@@ -550,9 +567,7 @@ impl Handled {
                     body: vec![Bytes::from(response.into_body())],
                 })
             }
-            Err(error) => {
-                Step::Document(Document::error(&ApiError::server_error(error.to_string())))
-            }
+            Err(error) => Step::Document(ApiError::server_error(error.to_string()).to_document()),
         }
     }
 
@@ -748,6 +763,7 @@ mod tests {
             events,
             output,
             streamed,
+            None,
         )
     }
 
@@ -1100,7 +1116,14 @@ mod tests {
             text_token(b'b'),
             finished(proto::request::FinishReason::Eos, 2),
         ]);
-        let mut next = Handled::resume(&state, &processor, events, unrecorded()).unwrap();
+        let mut next = Handled::resume(
+            &state,
+            crate::api::test_support::processors(),
+            &processor,
+            events,
+            unrecorded(),
+        )
+        .unwrap();
         let Err(document) = responded(&mut next).await else {
             panic!("the taken-over response is one document");
         };

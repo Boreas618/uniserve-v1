@@ -19,10 +19,10 @@ use crate::leader::Leader;
 pub(crate) struct AppState {
     /// The served model, which the routes submit requests to.
     pub(crate) leader: Arc<Leader>,
-    handoff: Arc<Handoff>,
+    pub(crate) handoff: Arc<Handoff>,
     /// How long a server-sent-events body may wait for its engine before a
     /// comment keeps its connection alive (`server_config.stream_keep_alive`).
-    keep_alive: Duration,
+    pub(crate) keep_alive: Duration,
 }
 
 impl AppState {
@@ -40,48 +40,48 @@ impl AppState {
             keep_alive,
         })
     }
+}
 
-    /// Makes `session` the body of `response`, opened as `opening`: this
-    /// daemon's connection writes its frames, and an exec can hand it
-    /// to the next image, which names the response `request_id`.
-    ///
-    /// The body's length is the `Content-Length` the route declared on
-    /// `response`, which moves to the body: the connection states it in the
-    /// head and holds the body to it. A response without one is chunked.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the declared length is not a length.
-    pub(crate) fn attach(
-        &self,
-        response: &mut Response,
-        session: Box<dyn Session>,
-        opening: Opening,
-        request_id: String,
-    ) -> Result<(), ApiError> {
-        let length = response
-            .headers_mut()
-            .remove(header::CONTENT_LENGTH)
-            .map(|value| {
-                value
-                    .to_str()
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .ok_or_else(|| {
-                        ApiError::server_error(format!("a response declared the length {value:?}"))
-                    })
-            })
-            .transpose()?;
-        // The response registers before it writes a frame, so an exec
-        // pauses it at its next engine event boundary.
-        let registration = self.handoff.register(request_id);
-        let stream = match opening {
-            Opening::Held => ResponseStream::start_held(session),
-            Opening::Streamed { keep_alive } => {
-                ResponseStream::start(session, keep_alive.then_some(self.keep_alive))
-            }
-        };
-        attach(response, stream, registration, length);
-        Ok(())
-    }
+/// Makes `session` the body of `response`, opened as `opening`: this
+/// daemon's connection writes its frames, and an exec can hand it
+/// to the next image, which names the response `request_id`.
+///
+/// The body's length is the `Content-Length` the route declared on
+/// `response`, which moves to the body: the connection states it in the
+/// head and holds the body to it. A response without one is chunked.
+///
+/// # Errors
+///
+/// Fails when the declared length is not a length.
+pub(crate) fn attach_session(
+    app: &AppState,
+    response: &mut Response,
+    session: Box<dyn Session>,
+    opening: Opening,
+    request_id: String,
+) -> Result<(), ApiError> {
+    let length = response
+        .headers_mut()
+        .remove(header::CONTENT_LENGTH)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    ApiError::server_error(format!("a response declared the length {value:?}"))
+                })
+        })
+        .transpose()?;
+    // The response registers before it writes a frame, so an exec
+    // pauses it at its next engine event boundary.
+    let registration = app.handoff.register(request_id);
+    let stream = match opening {
+        Opening::Held => ResponseStream::start_held(session),
+        Opening::Streamed { keep_alive } => {
+            ResponseStream::start(session, keep_alive.then_some(app.keep_alive))
+        }
+    };
+    attach(response, stream, registration, length);
+    Ok(())
 }

@@ -13,9 +13,11 @@
 use std::mem::take;
 use std::sync::Arc;
 
+use fastokens::Tokenizer as FastokensTokenizer;
 use proto::handoff::IncrementalDecode;
+use thiserror_ext::AsReport as _;
 
-use crate::api::tokenizer::{HuggingFaceTokenizer, Result};
+use crate::api::tokenizer::Result;
 
 /// The replacement character a decode ends in while its last character is incomplete.
 const REPLACEMENT: char = '\u{FFFD}';
@@ -29,7 +31,7 @@ pub struct IncrementalDecoder {
     /// The tokenizer the stream decodes with; owned, so a decoder (and the
     /// stream state it carries) outlives the borrow of whoever started it and
     /// can cross to the next image process.
-    tokenizer: Arc<HuggingFaceTokenizer>,
+    tokenizer: Arc<FastokensTokenizer>,
     skip_special_tokens: bool,
     min_bytes_to_buffer: usize,
     /// The stream's token window. It starts as the prompt, decode context
@@ -59,8 +61,8 @@ impl IncrementalDecoder {
     ///
     /// Construction does not decode. The prompt is seeded as decode context on
     /// the first `push_token`, which reports any decode error from seeding.
-    pub fn new(
-        tokenizer: Arc<HuggingFaceTokenizer>,
+    pub(super) fn new(
+        tokenizer: Arc<FastokensTokenizer>,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
         min_bytes_to_buffer: usize,
@@ -78,6 +80,12 @@ impl IncrementalDecoder {
         }
     }
 
+    fn decode_ids(&self, token_ids: &[u32]) -> Result<String> {
+        self.tokenizer
+            .decode(token_ids, self.skip_special_tokens)
+            .map_err(|error| tokenizer_error!("decoding failed: {}", error.as_report()))
+    }
+
     /// Seeds the stream with the prompt: its whole decode is the prefix generated text extends.
     ///
     /// A prompt whose decode ends inside a multi-byte character keeps every token in the window
@@ -85,7 +93,7 @@ impl IncrementalDecoder {
     /// character completes with the generated tokens. `fastokens`' own seeding leaves such a
     /// prefix empty, which would emit the whole prompt as the first generated text.
     fn seed(&mut self) -> Result<()> {
-        let decoded = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+        let decoded = self.decode_ids(&self.ids)?;
         if decoded.ends_with(REPLACEMENT) {
             self.prefix = decoded.trim_end_matches(REPLACEMENT).to_owned();
             self.prefix_index = 0;
@@ -115,7 +123,7 @@ impl IncrementalDecoder {
         }
 
         let emitted = fastokens::decode_stream_step(
-            self.tokenizer.inner(),
+            &self.tokenizer,
             vec![token_id],
             self.skip_special_tokens,
             &mut self.ids,
@@ -168,7 +176,7 @@ impl IncrementalDecoder {
         if !self.prompt_seeded {
             self.ids.clear();
         } else if !self.ids.is_empty() {
-            let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            let string = self.decode_ids(&self.ids)?;
             let prefix_len = self.prefix.len();
             self.ids.clear();
             self.prefix.clear();
@@ -215,7 +223,7 @@ impl IncrementalDecoder {
 
     /// Continues the stream `state` stopped, on `tokenizer`, which is the one
     /// the state was taken on.
-    pub fn resume(state: &IncrementalDecode, tokenizer: Arc<HuggingFaceTokenizer>) -> Self {
+    pub(super) fn resume(state: &IncrementalDecode, tokenizer: Arc<FastokensTokenizer>) -> Self {
         Self {
             tokenizer,
             skip_special_tokens: state.skip_special_tokens,
@@ -260,8 +268,7 @@ mod tests {
         for token in ids("he") {
             decoder.push_token(token).unwrap();
         }
-        let mut resumed =
-            super::IncrementalDecoder::resume(&decoder.state(), std::sync::Arc::clone(&tokenizer));
+        let mut resumed = tokenizer.resume_decode_stream(&decoder.state());
         for token in ids("llo") {
             resumed.push_token(token).unwrap();
         }

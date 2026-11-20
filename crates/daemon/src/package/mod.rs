@@ -20,6 +20,7 @@
 
 pub mod copy;
 pub mod revision;
+pub(crate) mod trace;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -197,92 +198,92 @@ impl Package {
         package.config.package = config.package;
         Ok(package)
     }
+}
 
-    /// This package with `config`'s options in place of its own: the same source, its manifest
-    /// stating `config`'s non-default options. What a controller's returned options submit.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the manifest does not parse, or the configuration has no TOML form.
-    pub fn with_config(&self, config: Config) -> anyhow::Result<Self> {
-        let text = self
-            .files
-            .get(Path::new(MANIFEST))
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-            .unwrap_or_default();
-        let mut manifest = text
-            .parse::<toml::Table>()
-            .with_context(|| format!("parsing the package's {MANIFEST}"))?;
-        let options = options_table(&config)?;
-        let package = manifest
-            .entry("package")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        let package = package
-            .as_table_mut()
-            .context("the manifest's `package` is not a table")?;
-        let metadata = package
-            .entry("metadata")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .context("the manifest's `package.metadata` is not a table")?;
-        metadata.insert(METADATA.to_owned(), toml::Value::Table(options));
-        let mut files = self.files.clone();
-        files.insert(
-            PathBuf::from(MANIFEST),
-            toml::to_string_pretty(&manifest)
-                .context("printing the manifest")?
-                .into_bytes(),
-        );
-        let mut package = Self::from_files(files, self.source.clone())?;
-        package.config.package.clone_from(&self.config.package);
-        Ok(package)
-    }
+/// `package` with `config`'s options in place of its own: the same source, its manifest
+/// stating `config`'s non-default options. What a controller's returned options submit.
+///
+/// # Errors
+///
+/// Fails when the manifest does not parse, or the configuration has no TOML form.
+pub fn with_config(package: &Package, config: Config) -> anyhow::Result<Package> {
+    let text = package
+        .files
+        .get(Path::new(MANIFEST))
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default();
+    let mut manifest = text
+        .parse::<toml::Table>()
+        .with_context(|| format!("parsing the package's {MANIFEST}"))?;
+    let options = options_table(&config)?;
+    let entry = manifest
+        .entry("package")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let entry = entry
+        .as_table_mut()
+        .context("the manifest's `package` is not a table")?;
+    let metadata = entry
+        .entry("metadata")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .context("the manifest's `package.metadata` is not a table")?;
+    metadata.insert(METADATA.to_owned(), toml::Value::Table(options));
+    let mut files = package.files.clone();
+    files.insert(
+        PathBuf::from(MANIFEST),
+        toml::to_string_pretty(&manifest)
+            .context("printing the manifest")?
+            .into_bytes(),
+    );
+    let mut updated = Package::from_files(files, package.source.clone())?;
+    updated.config.package.clone_from(&package.config.package);
+    Ok(updated)
+}
 
-    /// Whether `other` is this package as a deployment serves it: the same name, options,
-    /// files, address and digest of its module's source. The commit of the repository a local
-    /// directory lies in is a record and no part of it: another commit of that repository that
-    /// leaves the package's files alone is the same package.
-    pub fn same(&self, other: &Self) -> bool {
-        let Self {
-            name,
-            source,
-            config,
-            stated,
-            files,
-        } = self;
-        *name == other.name
-            && source.address == other.source.address
-            && source.directory == other.source.directory
-            && source.digest == other.source.digest
-            && *config == other.config
-            && *stated == other.stated
-            && *files == other.files
-    }
+/// Whether `left` and `right` are the same package as a deployment serves it: the same name,
+/// options, files, address and digest of its module's source. The commit of the repository a
+/// local directory lies in is a record and no part of it: another commit of that repository
+/// that leaves the package's files alone is the same package.
+pub fn same(left: &Package, right: &Package) -> bool {
+    let Package {
+        name,
+        source,
+        config,
+        stated,
+        files,
+    } = left;
+    *name == right.name
+        && source.address == right.source.address
+        && source.directory == right.source.directory
+        && source.digest == right.source.digest
+        && *config == right.config
+        && *stated == right.stated
+        && *files == right.files
+}
 
-    /// The package's options as TOML: its configuration's non-default options, the table its
-    /// manifest's `[package.metadata.uniserve]` holds.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the configuration has no TOML form.
-    pub fn text(&self) -> anyhow::Result<String> {
-        let mut config = self.config.clone();
-        config.package = None;
-        crate::config::printed(&config)
-    }
+/// `package`'s options as TOML: its configuration's non-default options, the table its
+/// manifest's `[package.metadata.uniserve]` holds.
+///
+/// # Errors
+///
+/// Fails when the configuration has no TOML form.
+pub fn text(package: &Package) -> anyhow::Result<String> {
+    let mut config = package.config.clone();
+    config.package = None;
+    crate::config::printed(&config)
+}
 
-    /// Writes the package's files into the empty or missing directory `directory`, every file
-    /// synced to its storage before this returns.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a file or directory cannot be written or synced.
-    pub fn write(&self, directory: &Path) -> anyhow::Result<()> {
-        for (path, contents) in &self.files {
-            revision::write_synced(&directory.join(path), contents)?;
-        }
-        Ok(())
+/// Writes `package`'s files into the empty or missing directory `directory`, every file
+/// synced to its storage before this returns.
+///
+/// # Errors
+///
+/// Fails when a file or directory cannot be written or synced.
+pub fn write(package: &Package, directory: &Path) -> anyhow::Result<()> {
+    for (path, contents) in &package.files {
+        revision::write_synced(&directory.join(path), contents)?;
     }
+    Ok(())
 }
 
 /// The manifest of a package named `name` that states `config`'s options and nothing else.
@@ -796,7 +797,7 @@ mod tests {
         // A record of another commit of the enclosing repository is the same package.
         let mut recorded = first.clone();
         recorded.source.commit = Some("0123abc".to_owned());
-        assert!(recorded.same(&first));
+        assert!(same(&recorded, &first));
 
         std::fs::write(directory.path().join("target/x"), "2").unwrap();
         assert_eq!(
@@ -862,7 +863,7 @@ mod tests {
         write(1024, "");
         let switched = Package::read(&address).unwrap();
         assert_eq!(switched.source.digest, served.source.digest);
-        assert!(!switched.same(&served));
+        assert!(!same(&switched, &served));
         let changes = proto::reload::changes(Some(&served.config), &switched.config);
         assert_eq!(
             changes
@@ -892,7 +893,7 @@ mod tests {
 
         let mut config = package.config.clone();
         config.max_running_requests = std::num::NonZeroUsize::new(7).unwrap();
-        let changed = package.with_config(config).unwrap();
+        let changed = with_config(&package, config).unwrap();
         assert_eq!(changed.config.max_running_requests.get(), 7);
         assert_eq!(changed.source, package.source);
         assert_eq!(
@@ -949,7 +950,7 @@ mod tests {
                 let directory = deployment.unwrap().path();
                 let package = Package::read(&directory.to_string_lossy())
                     .unwrap_or_else(|error| panic!("{}: {error:#}", directory.display()));
-                if let Err(error) = package.config.validate(&package.stated) {
+                if let Err(error) = crate::config::validate(&package.config, &package.stated) {
                     panic!("{}: {error:#}", directory.display());
                 }
                 read += 1;

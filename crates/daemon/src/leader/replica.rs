@@ -1,0 +1,1677 @@
+//! Serving replicas, standby lifecycle, failure recovery, and replica-set registry.
+//!
+//! Each independent replica owns its request hold, migrator, served arguments, standby
+//! failure-domain state, and recovery loop. [`Replicas`] owns the shared serving set,
+//! active request processor/processors, adapter table, routing schedule, and deployment
+//! replacement lock.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use anyhow::Context as _;
+use futures::StreamExt as _;
+use proto::admin::ServingState;
+use proto::request::{Request, wire};
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
+
+use super::migration::{Migrator, Next, RequestEvents};
+use super::prepare::stats_sink;
+use super::schedule::{Routes, Slot};
+use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
+use crate::api::input::{AdapterSelection, ModelFiles, Processor};
+use crate::api::processing::Processors;
+use crate::config::Config;
+use crate::engine::client::{EngineClient, EngineOp, EngineState, StateSeeds, SubmitError};
+use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
+use crate::engine::hold::{HoldChanges, HoldState, HoldTarget, RequestHold};
+use crate::epoch::Epochs;
+use crate::observation::record::Recorder;
+use crate::updates::UpdateError;
+use crate::updates::interference::Throttle;
+use crate::updates::observe::Observer;
+
+/// Adapts [`EngineControl`] to the transfer throttling trait used during epoch preparation.
+pub(super) struct ControlThrottle(pub(super) Arc<EngineControl>);
+
+impl Throttle for ControlThrottle {
+    fn throttle(&self, halve: bool) -> Result<Vec<String>, String> {
+        match self
+            .0
+            .node_op(NodeOp::ThrottleTransfers { halve })
+            .map_err(|error| format!("{error:#}"))?
+        {
+            NodeReply::ThrottledHosts(hosts) => Ok(hosts),
+            _ => Err("unexpected reply throttling transfers".to_owned()),
+        }
+    }
+}
+
+/// A LoRA adapter the workers hold.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Adapter {
+    /// The slot of the workers' adapter pool it lies in.
+    pub(crate) slot: u32,
+    /// What keeps its cache entries apart from every other adapter's, one
+    /// loaded into the same slot before included: its name and a load's
+    /// random identity.
+    pub(crate) identity: String,
+    /// The adapter's directory (`lora_path`), from which a new engine's workers load it again.
+    pub(crate) path: String,
+}
+
+/// The standby started beside a replica's serving engine: a parked engine of the serving
+/// epoch on every host its worker group spans, promoted in place together when the serving
+/// engine is lost.
+pub(crate) struct Standby {
+    /// The standby world's scheduler node client, which holds its peers'.
+    client: Arc<EngineClient>,
+    /// Each host's standby engine and the launch generation it was started under, from the
+    /// deployment's one allocator, in the world's order.
+    generations: Vec<(String, u64)>,
+}
+
+/// A replica's engine as an exec hands it over (`Leader::engine_handoff`).
+pub(crate) struct EngineHandoff {
+    pub(crate) client: Arc<EngineClient>,
+    pub(crate) engine: u64,
+    pub(crate) next_engine: u64,
+    pub(crate) served: proto::config::EngineArgs,
+    pub(crate) config: Config,
+    /// New requests wait (`Replica::pause`).
+    pub(crate) paused: bool,
+    /// The engine sleeps, and whether its sleep paused new requests.
+    pub(crate) asleep: bool,
+    pub(crate) sleep_paused: bool,
+    /// The configurations a rollback marked unavailable.
+    pub(crate) unavailable: Vec<proto::admin::Unavailable>,
+}
+
+/// What one replica serves, of which the deployment's status is made.
+pub(crate) struct ReplicaStatus {
+    /// The lifecycle state of the engine the replica's requests go to.
+    pub(crate) engine: ServingState,
+    /// Why the engine failed or no engine will serve.
+    pub(crate) reason: Option<String>,
+    /// The epoch the replica executes, or last executed while no engine serves it.
+    pub(crate) epoch: u64,
+    /// The requests the serving engine has in flight.
+    pub(crate) in_flight: usize,
+    /// The launch generation of the engine that serves (the scheduler node's, for a world
+    /// over several hosts); `None` while none serves, or for an engine this daemon did not
+    /// start.
+    pub(crate) generation: Option<u64>,
+    /// The launch generation of each member of the parked standby beside the serving engine, in
+    /// the world's order: the serving generation a promotion leaves is its first.
+    pub(crate) standby: Vec<u64>,
+}
+
+/// The target of an epoch update, which its follower joins and routes the deployment to.
+pub(crate) struct EpochTarget {
+    /// What starts and joins the replicas' engines.
+    pub(crate) control: Arc<EngineControl>,
+    /// Each target replica: the arguments it serves with, once it is no
+    /// longer an engine that succeeds another, and its world's engines
+    /// by host and launch generation, the scheduler node's first.
+    pub(crate) targets: Vec<(proto::config::EngineArgs, Vec<(String, u64)>)>,
+    /// The deployment's replicas the update moves, by index (`updates::Sides`):
+    /// every replica when the target has another number of replicas, which `targets` then all
+    /// replace; and otherwise the replicas the change touches, in the order of `targets`, each
+    /// replaced by the target of its index, the others serving on in their epochs.
+    pub(crate) moved: Vec<usize>,
+    /// The configuration the target serves.
+    pub(crate) config: Box<Config>,
+    /// The epoch the target serves.
+    pub(crate) epoch: u64,
+    /// Whether the requests in flight at the switch continue with the state they reached
+    /// where the target computes otherwise (`in_flight = keep`).
+    pub(crate) keep: bool,
+    /// The target's model files and processors when they process requests otherwise than
+    /// the served ones: the deployment's request processor is the target's from its switch
+    /// on, and the previous one's again on a rollback.
+    pub(crate) processing: Option<(Box<ModelFiles>, Arc<Processors>)>,
+}
+
+/// Keeps deployment updates and replica recovery out of a daemon handoff.
+pub(crate) struct Quiescence<'a> {
+    _deployment: tokio::sync::MutexGuard<'a, ()>,
+    _replicas: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Counts one new request in [`Replicas::held`] while it waits for a
+/// replica, whichever way the wait ends: served, failed, or dropped with its
+/// client.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(held: &'a AtomicUsize) -> Self {
+        held.fetch_add(1, Ordering::Relaxed);
+        Self(held)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The changes of a deployment's serving state: its set of replicas, and each replica's hold
+/// and engine lifecycle state.
+pub(crate) struct StatusChanges {
+    replicas: watch::Receiver<Vec<Arc<Replica>>>,
+    holds: Vec<HoldChanges>,
+    engines: Vec<watch::Receiver<EngineState>>,
+}
+
+impl StatusChanges {
+    /// The changes of `replicas` from now on.
+    fn of(replicas: &Replicas) -> Self {
+        let mut changes = Self {
+            replicas: replicas.subscribe_serving(),
+            holds: Vec::new(),
+            engines: Vec::new(),
+        };
+        changes.follow();
+        changes
+    }
+
+    /// Follows the replicas that serve now: their holds and the engines those serve with.
+    fn follow(&mut self) {
+        let current = self.replicas.borrow_and_update().clone();
+        self.holds = current
+            .iter()
+            .map(|replica| replica.hold_changes())
+            .collect();
+        self.engines = current
+            .iter()
+            .filter_map(|replica| replica.client())
+            .map(|client| client.states())
+            .collect();
+    }
+
+    /// Resolves at the deployment's next change of serving state, and follows the replicas and
+    /// engines that serve after it.
+    pub(crate) async fn changed(&mut self) {
+        {
+            let Self {
+                replicas,
+                holds,
+                engines,
+            } = self;
+            let mut waits: Vec<
+                std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>,
+            > = vec![Box::pin(async move {
+                // A deployment whose replica set is gone changes no more.
+                if replicas.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            })];
+            for hold in holds.iter_mut() {
+                waits.push(Box::pin(hold.changed()));
+            }
+            for engine in engines.iter_mut() {
+                waits.push(Box::pin(async move {
+                    if engine.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }));
+            }
+            futures::future::select_all(waits).await;
+        }
+        self.follow();
+    }
+}
+
+/// The serving replica set and its sequential rollout. Replicas keep a
+/// weak reference so an automatic rollback can end the rollout and restore
+/// the deployment's request routing.
+pub(crate) struct Replicas {
+    serving: watch::Sender<Vec<Arc<Replica>>>,
+    replacing: tokio::sync::Mutex<()>,
+    adapters: Arc<std::sync::Mutex<BTreeMap<String, Adapter>>>,
+    /// The updater, so a replica that loses its engine asks whether an
+    /// update in flight owns that decision.
+    updates: std::sync::Weak<crate::updates::Updater>,
+    /// Shared epoch table, read by replicas checking whether their epoch still serves.
+    epochs: Arc<Epochs>,
+    /// The new requests that wait for a replica to accept them.
+    held: AtomicUsize,
+    /// The request processor and active processor registry of the serving epoch.
+    processing: std::sync::Mutex<(Arc<Processor>, Arc<Processors>)>,
+    /// The deployment's schedule on the request path, and its record of the prompts it routed.
+    routes: Arc<Routes>,
+}
+
+impl Replicas {
+    /// Builds the shared replica registry and monitors each initial replica.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the initial clients, active processor/processors, configuration, observer, recorder, updater and epoch table"
+    )]
+    pub(super) fn new(
+        clients: Vec<Arc<EngineClient>>,
+        processor: Processor,
+        processors: Arc<Processors>,
+        options: &Config,
+        observer: Arc<Observer>,
+        recorder: Recorder,
+        updates: &Arc<crate::updates::Updater>,
+        epochs: Arc<Epochs>,
+    ) -> Arc<Self> {
+        let adapters = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let updates = Arc::downgrade(updates);
+        let initial: Vec<Arc<Replica>> = clients
+            .into_iter()
+            .enumerate()
+            .map(|(index, client)| {
+                Replica::new(
+                    options,
+                    client,
+                    Arc::clone(&observer),
+                    recorder.clone(),
+                    index,
+                    Arc::clone(&epochs),
+                    std::sync::Weak::clone(&updates),
+                    Arc::clone(&adapters),
+                )
+            })
+            .collect();
+        for replica in &initial {
+            replica.monitor();
+        }
+        Arc::new(Self {
+            serving: watch::Sender::new(initial),
+            replacing: tokio::sync::Mutex::new(()),
+            adapters,
+            updates,
+            epochs,
+            held: AtomicUsize::new(0),
+            processing: std::sync::Mutex::new((Arc::new(processor), processors)),
+            routes: Arc::new(Routes::new(recorder)),
+        })
+    }
+
+    /// Subscribes to changes in the serving replica list.
+    fn subscribe_serving(&self) -> watch::Receiver<Vec<Arc<Replica>>> {
+        self.serving.subscribe()
+    }
+
+    /// All replicas currently in the deployment.
+    pub(crate) fn list(&self) -> Vec<Arc<Replica>> {
+        self.serving.borrow().clone()
+    }
+
+    /// Retains at least `span` of scheduler reports on every serving replica's observer.
+    pub(super) fn retain_observer_span(&self, span: Duration) {
+        for replica in self.list() {
+            replica.retain_observer_span(span);
+        }
+    }
+
+    /// Adds a replica to the serving set (used during startup and exec adoption).
+    pub(super) fn push(&self, replica: Arc<Replica>) {
+        self.serving.send_modify(|replicas| replicas.push(replica));
+    }
+
+    /// Replaces the serving replica list during an epoch switch or rollback.
+    pub(super) fn replace_serving(&self, replicas: Vec<Arc<Replica>>) {
+        self.serving.send_replace(replicas);
+    }
+
+    /// Creates a new replica wired into this registry's shared epoch table, updater and adapters.
+    pub(super) fn create_replica(
+        &self,
+        options: &Config,
+        client: Arc<EngineClient>,
+        observer: Arc<Observer>,
+        recorder: Recorder,
+        ordinal: usize,
+    ) -> Arc<Replica> {
+        Replica::new(
+            options,
+            client,
+            observer,
+            recorder,
+            ordinal,
+            Arc::clone(&self.epochs),
+            std::sync::Weak::clone(&self.updates),
+            Arc::clone(&self.adapters),
+        )
+    }
+
+    /// The shared epoch records.
+    pub(super) fn epochs(&self) -> &Arc<Epochs> {
+        &self.epochs
+    }
+
+    /// The request processor new requests are processed with.
+    pub(crate) fn processor(&self) -> Arc<Processor> {
+        Arc::clone(&service::lock(&self.processing).0)
+    }
+
+    /// The processor registry covering the serving epoch's handlers and families.
+    pub(crate) fn processors(&self) -> Arc<Processors> {
+        Arc::clone(&service::lock(&self.processing).1)
+    }
+
+    /// Processes new requests with `processor` and `processors` from now on, returning the pair
+    /// it replaces: requests processed with the previous pair keep it to their ends.
+    pub(crate) fn process_with(
+        &self,
+        processor: Arc<Processor>,
+        processors: Arc<Processors>,
+    ) -> (Arc<Processor>, Arc<Processors>) {
+        std::mem::replace(
+            &mut *service::lock(&self.processing),
+            (processor, processors),
+        )
+    }
+
+    /// The replicas that serve requests now.
+    pub(super) fn serving_now(&self) -> Vec<Arc<Replica>> {
+        self.serving
+            .borrow()
+            .iter()
+            .filter(|replica| replica.is_serving())
+            .cloned()
+            .collect()
+    }
+
+    /// Whether any replica is currently serving.
+    pub(super) fn any_serving(&self) -> bool {
+        self.serving
+            .borrow()
+            .iter()
+            .any(|replica| replica.is_serving())
+    }
+
+    /// Number of new requests currently held waiting for a ready replica.
+    pub(super) fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// Changes of the deployment's serving state from now on.
+    pub(super) fn status_changes(&self) -> StatusChanges {
+        StatusChanges::of(self)
+    }
+
+    /// Attempts to lock deployment-wide replacement without waiting.
+    pub(super) fn try_lock_replacing(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
+        self.replacing.try_lock()
+    }
+
+    /// Quiesces the deployment and every replica so an exec handoff can proceed safely.
+    pub(super) async fn quiesce(&self) -> Quiescence<'_> {
+        let deployment = self.replacing.lock().await;
+        let mut replicas = Vec::new();
+        for replica in self.list() {
+            replicas.push(replica.lock_replacing().await);
+        }
+        Quiescence {
+            _deployment: deployment,
+            _replicas: replicas,
+        }
+    }
+
+    /// Assigns a new request to the least loaded ready replica, waiting if none serves yet.
+    pub(super) async fn wait_ready(&self) -> Result<Arc<Replica>, SubmitError> {
+        let mut observed = self.serving.subscribe();
+        'changed: loop {
+            let replicas = observed.borrow_and_update().clone();
+            if let Some(replica) = replicas
+                .iter()
+                .filter(|replica| replica.is_serving())
+                .min_by_key(|replica| replica.in_flight())
+            {
+                return Ok(Arc::clone(replica));
+            }
+            // The request waits on every replica at once, and counts once.
+            let _waiting = Waiting::new(&self.held);
+            let mut ready: futures::stream::FuturesUnordered<_> = replicas
+                .into_iter()
+                .map(|replica| async move { replica.wait_engine().await.map(|()| replica) })
+                .collect();
+            let mut failure = None;
+            loop {
+                tokio::select! {
+                    changed = observed.changed() => {
+                        if changed.is_err() {
+                            return Err(SubmitError::Unavailable(
+                                "the daemon stopped serving requests".into(),
+                            ));
+                        }
+                        continue 'changed;
+                    }
+                    result = ready.next() => match result {
+                        Some(Ok(replica)) => return Ok(replica),
+                        Some(Err(error)) => failure = Some(error),
+                        None => {
+                            return Err(failure.unwrap_or_else(|| {
+                                SubmitError::Unavailable("no replica serves requests".into())
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Routes `request` over `slots` through the deployment's schedule module, loading it
+    /// off the runtime's threads when needed.
+    pub(super) async fn route_scheduled(
+        &self,
+        config: &Config,
+        package: Option<&proto::config::Package>,
+        slots: &[Slot],
+        request: &proto::request::GenerationRequest,
+    ) -> Option<(usize, usize)> {
+        if !self.routes.loaded(package) {
+            let loading = Arc::clone(&self.routes);
+            let package = package.cloned();
+            let loaded = tokio::task::spawn_blocking(move || loading.load(package.as_ref())).await;
+            if let Ok(Err(error)) = loaded {
+                warn!("the deployment's schedule does not load on the request path: {error}");
+            }
+        }
+        self.routes.route(config, request, slots)
+    }
+
+    /// Looks up a loaded LoRA adapter by name.
+    pub(super) fn adapter(&self, name: &str) -> Option<AdapterSelection> {
+        service::lock(&self.adapters)
+            .get(name)
+            .map(|adapter| AdapterSelection {
+                slot: adapter.slot,
+                identity: adapter.identity.clone(),
+            })
+    }
+
+    /// Lists all loaded LoRA adapter names.
+    pub(super) fn adapter_names(&self) -> Vec<String> {
+        service::lock(&self.adapters).keys().cloned().collect()
+    }
+
+    /// Clones the adapter map for exec handoff.
+    pub(super) fn adapters_snapshot(&self) -> BTreeMap<String, Adapter> {
+        service::lock(&self.adapters).clone()
+    }
+
+    /// Restores the adapter map adopted from a previous image.
+    pub(super) fn restore_adapters(&self, adapters: BTreeMap<String, Adapter>) {
+        *service::lock(&self.adapters) = adapters;
+    }
+
+    /// Synchronizes loaded LoRA adapters across all serving replicas to match `target`.
+    pub(super) async fn hold_adapters(
+        &self,
+        target: &BTreeMap<String, String>,
+    ) -> Result<(), UpdateError> {
+        let replicas = self.list();
+        let mut owners = Vec::with_capacity(replicas.len());
+        let mut clients = Vec::with_capacity(replicas.len());
+        for replica in &replicas {
+            owners.push(replica.lock_replacing().await);
+            clients.push(replica.client().ok_or(UpdateError::NoEngine)?);
+        }
+        let held: Vec<(String, Adapter)> = service::lock(&self.adapters)
+            .iter()
+            .map(|(name, adapter)| (name.clone(), adapter.clone()))
+            .collect();
+        for (name, adapter) in held {
+            if target.get(&name) == Some(&adapter.path) {
+                continue;
+            }
+            // Requests stop naming it before its slot is released.
+            service::lock(&self.adapters).remove(&name);
+            let mut failures = Vec::new();
+            for client in &clients {
+                if let Err(error) = client
+                    .operate(EngineOp::UnloadAdapter { slot: adapter.slot })
+                    .await
+                {
+                    failures.push(error);
+                }
+            }
+            if !failures.is_empty() {
+                return Err(UpdateError::Failed(anyhow::anyhow!(
+                    "unloading the adapter {name}: {}",
+                    failures.join("; ")
+                )));
+            }
+            info!(adapter = name, slot = adapter.slot, "unloaded the adapter");
+        }
+        for (name, path) in target {
+            if service::lock(&self.adapters).contains_key(name) {
+                continue;
+            }
+            let slot = {
+                let adapters = service::lock(&self.adapters);
+                // Slot 0 is the base model's; a request names its adapter's slot.
+                (1..=u32::MAX)
+                    .find(|slot| adapters.values().all(|adapter| adapter.slot != *slot))
+                    .ok_or_else(|| {
+                        UpdateError::Refused(
+                            "every adapter slot of the workers is taken".to_owned(),
+                        )
+                    })?
+            };
+            for client in &clients {
+                if let Err(error) = client
+                    .operate(EngineOp::LoadAdapter {
+                        slot,
+                        path: path.clone(),
+                    })
+                    .await
+                {
+                    // The name becomes public only after every replica loads: the partial loads
+                    // are released before the failure returns.
+                    for client in &clients {
+                        if let Err(cleanup) = client.operate(EngineOp::UnloadAdapter { slot }).await
+                        {
+                            warn!(
+                                %cleanup,
+                                adapter = name,
+                                "could not release a partial adapter load"
+                            );
+                        }
+                    }
+                    return Err(UpdateError::Failed(anyhow::anyhow!(
+                        "loading the adapter {name}: {error}"
+                    )));
+                }
+            }
+            let identity = format!("{name}#{}", uuid::Uuid::new_v4().simple());
+            service::lock(&self.adapters).insert(
+                name.clone(),
+                Adapter {
+                    slot,
+                    identity,
+                    path: path.clone(),
+                },
+            );
+            info!(adapter = name, slot, "loaded the adapter");
+        }
+        drop(owners);
+        Ok(())
+    }
+}
+
+/// One independent replica: the engine its requests go to, the arguments
+/// that engine serves with, and its standby.
+pub(crate) struct Replica {
+    epochs: Arc<Epochs>,
+    updates: std::sync::Weak<crate::updates::Updater>,
+    pub(super) ordinal: usize,
+    migrator: Migrator,
+    /// The hold every request passes.
+    pub(super) hold: Arc<RequestHold>,
+    /// What starts the leader's engine processes; unset for an engine run elsewhere.
+    pub(super) control: std::sync::OnceLock<Arc<EngineControl>>,
+    /// The arguments the serving engine serves with.
+    pub(super) served: std::sync::Mutex<Option<proto::config::EngineArgs>>,
+    /// The options the serving engine's configuration was resolved from.
+    pub(super) config: std::sync::Mutex<Config>,
+    /// The model their statistics are labelled with.
+    model_name: String,
+    /// Held while an engine is replaced, by an epoch change, a commit, a
+    /// rollback or a relaunch, so that replacements do not overlap.
+    pub(super) replacing: Arc<tokio::sync::Mutex<()>>,
+    /// The engine gave back its KV cache and graph storage.
+    asleep: AtomicBool,
+    /// The sleep paused new requests, which the wake lets through.
+    sleep_paused: AtomicBool,
+    /// The LoRA adapters the workers hold, by name.
+    adapters: Arc<std::sync::Mutex<BTreeMap<String, Adapter>>>,
+    /// Every engine's scheduler statistics.
+    pub(super) observer: Arc<Observer>,
+    /// The deployment's writer of the observation store.
+    pub(super) recorder: Recorder,
+    /// The parked standby standing beside the serving engine, if one is live.
+    standby: std::sync::Mutex<Option<Standby>>,
+    /// The failure-domain rules over the serving engine's processes.
+    domain: std::sync::Mutex<Option<Standbys>>,
+    /// Serializes starting a standby.
+    standby_starting: tokio::sync::Mutex<()>,
+    /// Whether an epoch update owns this replica's engines.
+    following: AtomicBool,
+}
+
+impl Replica {
+    /// Creates a new replica serving `client`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the replica's options, engine client, observer, recorder, ordinal, epoch table, updater and adapters"
+    )]
+    pub(crate) fn new(
+        options: &Config,
+        client: Arc<EngineClient>,
+        observer: Arc<Observer>,
+        recorder: Recorder,
+        ordinal: usize,
+        epochs: Arc<Epochs>,
+        updates: std::sync::Weak<crate::updates::Updater>,
+        adapters: Arc<std::sync::Mutex<BTreeMap<String, Adapter>>>,
+    ) -> Arc<Self> {
+        let hold = Arc::new(RequestHold::new());
+        let replica = Arc::new(Self {
+            epochs,
+            updates,
+            ordinal,
+            migrator: Migrator::new(Arc::clone(&hold), options.migration_config.max_migrations),
+            hold: Arc::clone(&hold),
+            control: std::sync::OnceLock::new(),
+            served: std::sync::Mutex::new(None),
+            config: std::sync::Mutex::new(options.clone()),
+            model_name: crate::config::model(options).to_owned(),
+            replacing: Arc::new(tokio::sync::Mutex::new(())),
+            asleep: AtomicBool::new(false),
+            sleep_paused: AtomicBool::new(false),
+            adapters,
+            observer,
+            recorder,
+            standby: std::sync::Mutex::new(None),
+            domain: std::sync::Mutex::new(None),
+            standby_starting: tokio::sync::Mutex::new(()),
+            following: AtomicBool::new(false),
+        });
+        hold.set_target(HoldTarget::Engine(client));
+        replica
+    }
+
+    /// Subscribes to changes in this replica's request hold.
+    fn hold_changes(&self) -> HoldChanges {
+        self.hold.changes()
+    }
+
+    /// Retains at least `span` of scheduler reports on this replica's observer.
+    pub(super) fn retain_observer_span(&self, span: Duration) {
+        self.observer.retain(span);
+    }
+
+    /// Clones this replica's scheduler observer handle.
+    pub(super) fn observer(&self) -> Arc<Observer> {
+        Arc::clone(&self.observer)
+    }
+
+    /// Clones this replica's observation store recorder.
+    pub(super) fn recorder(&self) -> Recorder {
+        self.recorder.clone()
+    }
+
+    /// Number of in-flight requests currently assigned to this replica's serving engine.
+    pub(super) fn in_flight(&self) -> usize {
+        self.hold.client().map_or(0, |client| client.in_flight())
+    }
+
+    /// Waits until this replica's hold has a serving engine ready.
+    pub(super) async fn wait_engine(&self) -> Result<(), SubmitError> {
+        self.hold.ready(None).await.map(|_| ())
+    }
+
+    /// Serializes deployment-wide changes against this replica's own replacement lifecycle.
+    pub(super) async fn lock_replacing(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.replacing).lock_owned().await
+    }
+
+    /// Places this replica under an active epoch update, optionally routing its hold onto
+    /// `client` and recording state seeds to keep across the transition.
+    pub(super) fn enter_update(&self, client: Option<Arc<EngineClient>>, keep_seeds: bool) {
+        self.following.store(true, Ordering::SeqCst);
+        if let Some(client) = client {
+            if keep_seeds
+                && let Some(previous) = self.hold.client()
+                && let Some(kept) = StateSeeds::between(&previous, &client)
+            {
+                self.hold.keep(kept);
+            }
+            self.hold.set_target(HoldTarget::Engine(client));
+        }
+    }
+
+    /// Releases this replica from an epoch update and restarts standby monitoring if requested.
+    pub(super) fn leave_update(self: &Arc<Self>, resume_standby: bool) {
+        self.following.store(false, Ordering::SeqCst);
+        if resume_standby {
+            self.start_standby();
+        }
+    }
+
+    /// Closes this replica's hold with `reason`.
+    pub(super) fn close_hold(&self, reason: String) {
+        self.hold.set_target(HoldTarget::Closed(reason));
+    }
+
+    /// Replaces this replica's served launch arguments (clearing them on `None`).
+    pub(super) fn replace_served(&self, args: Option<proto::config::EngineArgs>) {
+        *service::lock(&self.served) = args;
+    }
+
+    /// Zero-based index of this replica in the deployment.
+    pub(crate) fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// Current configuration snapshot of this replica.
+    pub(crate) fn config(&self) -> Config {
+        service::lock(&self.config).clone()
+    }
+
+    /// Replaces the replica's configuration snapshot.
+    pub(crate) fn set_config(&self, config: Config) {
+        *service::lock(&self.config) = config;
+    }
+
+    /// Current served engine arguments, if this daemon launched or adopted the engine.
+    pub(crate) fn served(&self) -> Option<proto::config::EngineArgs> {
+        service::lock(&self.served).clone()
+    }
+
+    /// Records the served engine arguments.
+    pub(crate) fn set_served(&self, args: proto::config::EngineArgs) {
+        *service::lock(&self.served) = Some(args);
+    }
+
+    /// Binds this replica to the deployment's engine control.
+    pub(crate) fn set_control(&self, control: Arc<EngineControl>) {
+        let _ = self.control.set(control);
+    }
+
+    /// Returns the deployment's engine control, if bound.
+    pub(crate) fn control(&self) -> Option<Arc<EngineControl>> {
+        self.control.get().cloned()
+    }
+
+    /// Current engine client serving requests on this replica, if any.
+    pub(crate) fn client(&self) -> Option<Arc<EngineClient>> {
+        self.hold.client()
+    }
+
+    /// Whether this replica's hold currently accepts requests immediately.
+    pub(crate) fn is_serving(&self) -> bool {
+        self.hold.is_serving()
+    }
+
+    /// Whether new admissions on this replica are paused.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.hold.is_paused()
+    }
+
+    /// Maximum KV cache segment unit count reported by the serving engine, if any.
+    pub(crate) fn max_segment_units(&self) -> Option<u32> {
+        self.hold.client()?.capabilities().max_segment_units
+    }
+
+    /// Span window configured on this replica.
+    pub(super) fn span_window(&self) -> Duration {
+        service::lock(&self.config).profiling_config.span_window
+    }
+
+    /// Closes the replica's request socket to prevent orphaned dials.
+    pub(super) fn close_requests(&self) {
+        if let Some(control) = self.control.get() {
+            control.close();
+        }
+    }
+
+    /// Resolves once the replica's current engine has no requests in flight.
+    pub(super) async fn drained(&self) {
+        if let Some(client) = self.hold.client() {
+            client.drained().await;
+        }
+    }
+
+    /// Builds a routing target pointing to this replica (and optional scheduler).
+    pub(super) fn next_target(&self, scheduler: Option<u32>) -> Next {
+        Next {
+            hold: Arc::clone(&self.hold),
+            scheduler,
+        }
+    }
+
+    /// Submits a request through this replica's migrator.
+    pub(super) async fn submit(
+        &self,
+        request: Request,
+        scheduler: Option<u32>,
+        handoff: Option<Next>,
+    ) -> Result<(RequestEvents, Option<u32>), SubmitError> {
+        self.migrator.submit(request, scheduler, handoff).await
+    }
+
+    /// Takes over an in-flight engine stream adopted across an exec.
+    pub(super) fn take_over(
+        &self,
+        id: proto::request::RequestId,
+        consumed: u64,
+        acknowledgement: Option<&proto::handoff::Acknowledgement>,
+        record: Option<Request>,
+    ) -> anyhow::Result<RequestEvents> {
+        let client = self
+            .hold
+            .client()
+            .context("the replica of the response's handoff has no engine connection")?;
+        let stream = client.take_over(id, consumed, acknowledgement)?;
+        Ok(self.migrator.take_over(stream, consumed, record))
+    }
+
+    /// Collects scheduler routing slots `(scheduler_index, slot)` from this replica.
+    pub(super) fn scheduler_slots(&self) -> Vec<(u32, Slot)> {
+        let Some(client) = self.hold.client() else {
+            return Vec::new();
+        };
+        let page = u64::from(service::lock(&self.config).kv_cache_config.block_tokens());
+        let running = client.in_flight_by_scheduler();
+        let mut out = Vec::with_capacity(running.len());
+        for (scheduler, running) in running.into_iter().enumerate() {
+            let scheduler = u32::try_from(scheduler).unwrap_or(u32::MAX);
+            let free = self
+                .observer
+                .free_pages(scheduler)
+                .map(|pages| pages.saturating_mul(page));
+            out.push((
+                scheduler,
+                Slot {
+                    key: (self.ordinal, scheduler),
+                    running,
+                    free,
+                },
+            ));
+        }
+        out
+    }
+
+    /// The configuration its engine serves with: its arguments', or the one its options resolve
+    /// to for an engine the daemon started with none.
+    pub(crate) fn engine_config(&self) -> Option<proto::config::EngineConfig> {
+        let served = service::lock(&self.served)
+            .as_ref()
+            .map(|args| args.engine_config.clone());
+        served.or_else(|| crate::config::engine_config(&service::lock(&self.config)).ok())
+    }
+
+    /// Begins failure handling after the owner has its serving or trial
+    /// state. Standby owners are not recovered as committed replicas.
+    #[expect(
+        clippy::expect_used,
+        reason = "the caller has constructed and assigned this replica before monitoring it"
+    )]
+    pub(crate) fn monitor(self: &Arc<Self>) {
+        let client = self
+            .hold
+            .client()
+            .expect("a constructed replica has its engine");
+        tokio::spawn(Arc::clone(self).watch_engine(Arc::downgrade(&client)));
+        self.start_standby();
+    }
+
+    /// Restarts the committed epoch while the caller owns its replacement
+    /// lock: the engine starts from the arguments this replica keeps, whose
+    /// launch file states the epoch's module set.
+    pub(crate) async fn recover(self: &Arc<Self>) -> anyhow::Result<Arc<EngineClient>> {
+        let control = Arc::clone(
+            self.control
+                .get()
+                .context("the replica has no engine control")?,
+        );
+        let args = service::lock(&self.served)
+            .clone()
+            .context("the replica has no served arguments")?;
+        self.hold.set_target(HoldTarget::Holding);
+        let sink = stats_sink(
+            Arc::clone(&self.observer),
+            self.recorder.clone(),
+            self.ordinal,
+        );
+        let client = Arc::new(
+            tokio::task::spawn_blocking(move || control.start(args, LaunchNumbers::Auto, sink))
+                .await??,
+        );
+        self.reload_adapters(&client).await;
+        self.hold
+            .set_target(HoldTarget::Engine(Arc::clone(&client)));
+        info!("the relaunched engine serves");
+        self.start_standby();
+        Ok(client)
+    }
+
+    /// Starts the standby in the background, if this replica serves and has none.
+    pub(crate) fn start_standby(self: &Arc<Self>) {
+        let replica = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(error) = replica.keep_standby().await {
+                warn!(
+                    model = %replica.model_name,
+                    "the standby could not be started: {error:#}"
+                );
+            }
+        });
+    }
+
+    /// Whether the epoch this replica's launch states is an epoch the deployment serves.
+    fn serves_serving_epoch(&self) -> bool {
+        if self.updates.upgrade().is_none() {
+            return false;
+        }
+        let Some(served) = service::lock(&self.served).as_ref().map(|args| args.epoch) else {
+            return false;
+        };
+        if self.epochs.serving().is_none() {
+            return true;
+        }
+        self.epochs.get(served).is_some_and(|record| {
+            matches!(
+                record.status,
+                proto::admin::EpochState::Serving | proto::admin::EpochState::Trial
+            )
+        })
+    }
+
+    /// The failure-domain rules over `serving`'s engines.
+    fn domain_of(&self, serving: &EngineClient) -> std::sync::MutexGuard<'_, Option<Standbys>> {
+        let config = crate::config::engine_config(&service::lock(&self.config)).ok();
+        let mut domain = service::lock(&self.domain);
+        let current = domain.as_ref().is_some_and(|standbys| {
+            let members: Vec<u64> = standbys
+                .domains()
+                .iter()
+                .flatten()
+                .map(|process| process.generation)
+                .collect();
+            let serving: Vec<u64> = serving
+                .processes()
+                .iter()
+                .map(|process| process.engine)
+                .collect();
+            members == serving
+        });
+        if !current && let Some(config) = config {
+            match domain_processes(serving, &config) {
+                Ok(processes) => *domain = Some(Standbys::new(processes)),
+                Err(error) => {
+                    warn!("the serving engine forms no failure domain: {error:#}");
+                    *domain = None;
+                }
+            }
+        }
+        domain
+    }
+
+    /// Applies the rules' `actions` that end standby processes.
+    fn end_standby_world(&self, actions: &[Action]) {
+        let ends = actions
+            .iter()
+            .any(|action| matches!(action, Action::Terminate { .. } | Action::Stop { .. }));
+        if ends && let Some(standby) = service::lock(&self.standby).take() {
+            info!(
+                generations = ?standby.generations,
+                "the failure domain's standby epoch is ended"
+            );
+        }
+    }
+
+    /// Ends the parked standby, if one is live.
+    pub(crate) fn drop_standby(&self) {
+        let retired: Vec<Action> = {
+            let mut domain = service::lock(&self.domain);
+            let hosts: Vec<String> = domain
+                .as_ref()
+                .map(|standbys| {
+                    standbys
+                        .domains()
+                        .iter()
+                        .flatten()
+                        .map(|process| process.host.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            domain
+                .as_mut()
+                .map(|standbys| {
+                    hosts
+                        .iter()
+                        .flat_map(|host| standbys.retired(host))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.end_standby_world(&retired);
+        let dropped = { service::lock(&self.standby).take() };
+        if let Some(standby) = dropped {
+            info!(
+                generations = ?standby.generations,
+                "the standby is dropped: its epoch no longer serves"
+            );
+        }
+    }
+
+    /// Replaces the parked standby with one prepared from what the deployment runs now.
+    pub(crate) fn restart_standby(self: &Arc<Self>) {
+        let lost: Vec<Action> = {
+            let mut domain = service::lock(&self.domain);
+            let host = domain.as_ref().and_then(|standbys| {
+                standbys
+                    .domains()
+                    .first()
+                    .and_then(|members| members.first().map(|process| process.host.clone()))
+            });
+            match (domain.as_mut(), host) {
+                (Some(standbys), Some(host)) => standbys.standby_lost(&host),
+                _ => Vec::new(),
+            }
+        };
+        self.end_standby_world(&lost);
+        let replaced = { service::lock(&self.standby).take() };
+        drop(replaced);
+        self.start_standby();
+    }
+
+    /// What each host of the serving engine can keep of a parked standby (`StandbyRoom`).
+    async fn standby_rooms(&self, control: &Arc<EngineControl>) -> BTreeMap<String, StandbyRoom> {
+        let reading = Arc::clone(control);
+        let reports =
+            tokio::task::spawn_blocking(move || reading.node_op(NodeOp::StorageReports)).await;
+        let deployment = control.deployment().to_owned();
+        match reports {
+            Ok(Ok(NodeReply::StorageReports(reports))) => rooms(&reports, &deployment),
+            Ok(Ok(_)) => {
+                warn!("the nodes' quotas returned an unexpected reply");
+                BTreeMap::new()
+            }
+            Ok(Err(error)) => {
+                warn!("the nodes' quotas could not be read: {error:#}");
+                BTreeMap::new()
+            }
+            Err(error) => {
+                warn!("reading the nodes' quotas did not complete: {error}");
+                BTreeMap::new()
+            }
+        }
+    }
+
+    /// Starts the standby that stands beside this replica's serving engine, if one is wanted
+    /// and none is live.
+    pub(crate) async fn keep_standby(self: &Arc<Self>) -> anyhow::Result<()> {
+        let (wanted, storage) = {
+            let config = service::lock(&self.config);
+            (
+                config.worker_config.standby,
+                config.worker_config.standby_storage,
+            )
+        };
+        if !wanted {
+            return Ok(());
+        }
+        debug!(model = %self.model_name, "keeping the replica's standby");
+        let Some(control) = self.control.get().cloned() else {
+            debug!("no standby: the replica has no engine control");
+            return Ok(());
+        };
+        let _starting = self.standby_starting.lock().await;
+        let Some(serving) = self.hold.client() else {
+            debug!("no standby: no engine serves the replica");
+            return Ok(());
+        };
+        let serves_epoch = self.serves_serving_epoch();
+        if !keeps_standby(wanted, serving.state(), serves_epoch) {
+            debug!(
+                state = ?serving.state(),
+                serves_epoch,
+                "no standby: the serving engine keeps none"
+            );
+            return Ok(());
+        }
+        let served_epoch = service::lock(&self.served).as_ref().map(|args| args.epoch);
+        let stale = service::lock(&self.standby)
+            .as_ref()
+            .is_some_and(|standby| Some(standby.client.epoch()) != served_epoch);
+        if stale {
+            self.drop_standby();
+        }
+        {
+            let mut slot = service::lock(&self.standby);
+            match slot.as_ref().map(|standby| standby.client.state()) {
+                Some(EngineState::Parked) => {
+                    debug!("no new standby: a parked one stands beside the replica");
+                    return Ok(());
+                }
+                Some(_) => *slot = None,
+                None => {}
+            }
+        }
+        let Some(mut args) = service::lock(&self.served).clone() else {
+            debug!("no standby: the replica has no served arguments");
+            return Ok(());
+        };
+        if self.updates.upgrade().is_none() {
+            debug!("no standby: the deployment's updater is gone");
+            return Ok(());
+        }
+        let rooms = self.standby_rooms(&control).await;
+        let options = StandbyOptions {
+            enabled: wanted,
+            storage,
+        };
+
+        let (spawns, members) = {
+            let mut domain = self.domain_of(&serving);
+            let Some(standbys) = domain.as_mut() else {
+                return Ok(());
+            };
+            let members = standbys
+                .domains()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut actions = standbys.serve(proto::admin::EpochState::Serving, options, &rooms);
+            if actions
+                .iter()
+                .any(|action| matches!(action, Action::Allocate { .. }))
+            {
+                for action in &actions {
+                    if let Action::Allocate { host, .. } = action {
+                        standbys.allocated(host, control.launch_number());
+                    }
+                }
+                actions = standbys.serve(proto::admin::EpochState::Serving, options, &rooms);
+            }
+            let spawns: Vec<(String, u64, Storage)> = actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    Action::Spawn {
+                        host,
+                        generation,
+                        storage,
+                        ..
+                    } => Some((host, generation, storage)),
+                    _ => None,
+                })
+                .collect();
+            (spawns, members)
+        };
+        if spawns.is_empty() {
+            info!(
+                model = %self.model_name,
+                hosts = ?rooms.keys().collect::<Vec<_>>(),
+                "the failure domain keeps no standby: a member's devices cannot keep one"
+            );
+            return Ok(());
+        }
+        let generations: Vec<(String, u64)> = members
+            .iter()
+            .filter_map(|member| {
+                spawns
+                    .iter()
+                    .find(|(host, _, _)| *host == member.host)
+                    .map(|(host, generation, _)| (host.clone(), *generation))
+            })
+            .collect();
+        let storage = spawns[0].2;
+
+        args.predecessor = Some(wire::Predecessor {
+            epoch: serving.epoch(),
+        });
+        args.standby_storage = match storage {
+            Storage::Resident => crate::config::StandbyStorage::Resident,
+            Storage::Suspended => crate::config::StandbyStorage::Suspended,
+        };
+        let sink = stats_sink(
+            Arc::clone(&self.observer),
+            self.recorder.clone(),
+            self.ordinal,
+        );
+        let numbers: Vec<u64> = generations
+            .iter()
+            .map(|(_, generation)| *generation)
+            .collect();
+        let started = tokio::task::spawn_blocking(move || {
+            control.start(args, LaunchNumbers::Exact(&numbers), sink)
+        })
+        .await?;
+        let client = match started {
+            Ok(client) => Arc::new(client),
+            Err(error) => {
+                self.lose_standby(&generations);
+                return Err(error);
+            }
+        };
+        if let Some(standbys) = service::lock(&self.domain).as_mut() {
+            for (host, generation) in &generations {
+                standbys.parked(host, *generation);
+            }
+        }
+        info!(
+            generations = ?generations,
+            storage = ?storage,
+            "the standby epoch of the failure domain is parked"
+        );
+        *service::lock(&self.standby) = Some(Standby {
+            client,
+            generations,
+        });
+        Ok(())
+    }
+
+    /// Marks the standby of `generations` lost.
+    fn lose_standby(&self, generations: &[(String, u64)]) {
+        let actions: Vec<Action> = match service::lock(&self.domain).as_mut() {
+            Some(standbys) => generations
+                .iter()
+                .flat_map(|(host, _)| standbys.standby_lost(host))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.end_standby_world(&actions);
+    }
+
+    /// Promotes the parked standby in place if this replica has one, returning the client
+    /// that now serves.
+    pub(crate) async fn promote_standby(self: &Arc<Self>) -> Option<Arc<EngineClient>> {
+        let starting = self.standby_starting.lock().await;
+        let failure = proto::admin::Failure::new(
+            proto::admin::FailureKind::ProcessExit,
+            "the serving engine ended".to_owned(),
+        );
+        let promotions: Vec<(String, u64)> = {
+            let mut domain = service::lock(&self.domain);
+            let standbys = domain.as_mut()?;
+            let host = standbys
+                .domains()
+                .first()
+                .and_then(|members| members.first().map(|process| process.host.clone()))?;
+            standbys
+                .failed(&host, &failure)
+                .into_iter()
+                .filter_map(|action| match action {
+                    Action::Promote { host, generation } => Some((host, generation)),
+                    _ => None,
+                })
+                .collect()
+        };
+        if promotions.is_empty() {
+            let dropped = service::lock(&self.standby).take();
+            drop(dropped);
+            *service::lock(&self.domain) = None;
+            return None;
+        }
+        let standby = service::lock(&self.standby).take()?;
+        self.hold.set_target(HoldTarget::Holding);
+        drop(starting);
+        let updater = self.updates.upgrade()?;
+        let placed = crate::config::engine_config(&service::lock(&self.config))
+            .and_then(|config| first_ranks(&config))
+            .and_then(|ranks| {
+                promotions
+                    .iter()
+                    .map(|(host, generation)| Ok((host, *generation, first_rank(&ranks, host)?)))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            });
+        let placed = match placed {
+            Ok(placed) => placed,
+            Err(error) => {
+                warn!(
+                    generations = ?standby.generations,
+                    "the standby cannot be promoted, its world placing no rank: {error:#}; the \
+                     engine is relaunched"
+                );
+                *service::lock(&self.domain) = None;
+                return None;
+            }
+        };
+        for (host, generation, rank) in placed {
+            updater.promote(host, crate::engine::control::ENGINE_GROUP, rank, generation);
+        }
+        match standby.client.await_serving().await {
+            Ok(()) => {
+                if let Some(standbys) = service::lock(&self.domain).as_mut() {
+                    for (host, generation) in &promotions {
+                        standbys.promoted(host, *generation);
+                    }
+                }
+                let served = service::lock(&self.served).clone();
+                if let Some(served) = served {
+                    let tuning = proto::config::Tuning::of(&served.engine_config, served.revision);
+                    if let Err(error) = standby.client.operate(EngineOp::Tune(tuning)).await {
+                        warn!(%error, "the promoted standby keeps its launch's step values");
+                    }
+                }
+                *service::lock(&self.domain) = None;
+                self.hold
+                    .set_target(HoldTarget::Engine(Arc::clone(&standby.client)));
+                info!(
+                    generations = ?standby.generations,
+                    "the failure domain's standby epoch was promoted"
+                );
+                self.start_standby();
+                Some(standby.client)
+            }
+            Err(error) => {
+                if let Some(standbys) = service::lock(&self.domain).as_mut() {
+                    for (host, _) in &promotions {
+                        standbys.promote_failed(host);
+                    }
+                }
+                *service::lock(&self.domain) = None;
+                warn!(
+                    generations = ?standby.generations,
+                    "the standby could not be promoted: {error}; the engine is relaunched"
+                );
+                None
+            }
+        }
+    }
+
+    /// Ends the parked standby this replica keeps, if it has one.
+    pub(crate) async fn end_standby(&self) {
+        *service::lock(&self.domain) = None;
+        let standby = { service::lock(&self.standby).take() };
+        if let Some(standby) = standby
+            && let Err(error) = tokio::task::spawn_blocking(move || standby.client.shutdown()).await
+        {
+            warn!("the standby's shutdown did not complete: {error}");
+        }
+    }
+
+    /// Shuts the replica's standby and serving engine down.
+    pub(crate) async fn shutdown(&self) -> anyhow::Result<()> {
+        self.end_standby().await;
+        let client = self.hold.client();
+        self.hold
+            .set_target(HoldTarget::Closed("the daemon is shutting down".to_owned()));
+        let Some(client) = client else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || client.shutdown())
+            .await
+            .context("engine shutdown did not complete")
+    }
+
+    /// What an exec hands the next image of this replica's engine.
+    pub(crate) fn engine_handoff(&self) -> anyhow::Result<EngineHandoff> {
+        let client = self
+            .hold
+            .client()
+            .context("no engine serves the deployment")?;
+        let engine = client
+            .engine()
+            .context("the serving engine is not one this daemon started")?;
+        let control = self
+            .control
+            .get()
+            .context("this leader starts no engine of its own")?;
+        let served = service::lock(&self.served)
+            .clone()
+            .context("this leader starts no engine of its own")?;
+        Ok(EngineHandoff {
+            next_engine: control.next_engine(),
+            client,
+            engine,
+            served,
+            config: service::lock(&self.config).clone(),
+            paused: self.hold.is_paused(),
+            asleep: self.asleep.load(Ordering::Acquire),
+            sleep_paused: self.sleep_paused.load(Ordering::Acquire),
+            unavailable: self
+                .updates
+                .upgrade()
+                .map(|updater| updater.unavailable_marks())
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Takes over the pause and sleep state of the previous image's replica.
+    pub(crate) fn adopt_pause(&self, paused: bool, asleep: bool, sleep_paused: bool) {
+        if paused {
+            self.hold.set_paused(true);
+        }
+        self.asleep.store(asleep, Ordering::Release);
+        self.sleep_paused.store(sleep_paused, Ordering::Release);
+    }
+
+    /// What this replica serves now.
+    pub(crate) fn status(&self) -> ReplicaStatus {
+        let (engine, reason) = match self.hold.state() {
+            HoldState::Engine(state) => match state {
+                EngineState::Starting => (ServingState::Starting, None),
+                EngineState::Parked => (ServingState::Parked, None),
+                EngineState::Serving => (ServingState::Serving, None),
+                EngineState::Draining => (ServingState::Draining, None),
+                EngineState::Stopped => (ServingState::Stopped, None),
+                EngineState::Failed(reason) => (ServingState::Failed, Some(reason)),
+            },
+            HoldState::Holding => (ServingState::Holding, None),
+            HoldState::Closed(reason) => (ServingState::Closed, Some(reason)),
+        };
+        let epoch = self.hold.client().map_or_else(
+            || {
+                service::lock(&self.served)
+                    .as_ref()
+                    .map_or(0, |args| args.epoch)
+            },
+            |client| client.epoch(),
+        );
+        ReplicaStatus {
+            engine,
+            reason,
+            epoch,
+            in_flight: self.hold.client().map_or(0, |client| client.in_flight()),
+            generation: self.hold.client().and_then(|client| client.engine()),
+            standby: service::lock(&self.standby)
+                .as_ref()
+                .map(|standby| {
+                    standby
+                        .generations
+                        .iter()
+                        .map(|(_, generation)| *generation)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Holds new requests until [`Self::resume`]; returns whether requests were held already.
+    pub(crate) fn pause(&self) -> bool {
+        let paused = self.hold.set_paused(true);
+        if !paused {
+            info!("new requests wait: generation paused");
+        }
+        paused
+    }
+
+    /// Lets new requests reach the engine again.
+    pub(crate) fn resume(&self) {
+        self.hold.set_paused(false);
+        info!("generation continues");
+    }
+
+    /// Has the serving engine `client` give back its KV cache and CUDA graph storage.
+    pub(crate) async fn sleep(&self, client: &EngineClient) -> Result<(), UpdateError> {
+        if self.asleep.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if !self.hold.set_paused(true) {
+            self.sleep_paused.store(true, Ordering::Release);
+        }
+        client
+            .operate(EngineOp::ResizeCache(wire::CacheChange::Sleep))
+            .await
+            .map_err(|error| {
+                UpdateError::Failed(anyhow::anyhow!(
+                    "the engine did not sleep, and requests wait until it wakes: {error}"
+                ))
+            })?;
+        info!("the engine sleeps: its KV cache and graph storage are given back");
+        Ok(())
+    }
+
+    /// Has the serving engine `client` restore what [`Self::sleep`] gave back.
+    pub(crate) async fn wake(&self, client: &EngineClient) -> Result<(), UpdateError> {
+        client
+            .operate(EngineOp::ResizeCache(wire::CacheChange::Wake))
+            .await
+            .map_err(|error| {
+                UpdateError::Failed(anyhow::anyhow!("the engine did not wake: {error}"))
+            })?;
+        self.asleep.store(false, Ordering::Release);
+        if self.sleep_paused.swap(false, Ordering::AcqRel) {
+            self.hold.set_paused(false);
+        }
+        info!("the engine woke");
+        Ok(())
+    }
+
+    /// Has the serving engine `client` revoke every cached prefix page.
+    pub(crate) fn flush_cache(&self, client: &EngineClient) {
+        client.flush_cache();
+        info!("flushed the prefix cache");
+    }
+
+    /// Loads every adapter of this replica into `client`'s workers, as an engine that replaces
+    /// another starts without them.
+    pub(super) async fn reload_adapters(&self, client: &EngineClient) {
+        let adapters: Vec<(String, Adapter)> = service::lock(&self.adapters)
+            .iter()
+            .map(|(name, adapter)| (name.clone(), adapter.clone()))
+            .collect();
+        for (name, adapter) in adapters {
+            match client
+                .operate(EngineOp::LoadAdapter {
+                    slot: adapter.slot,
+                    path: adapter.path.clone(),
+                })
+                .await
+            {
+                Ok(_) => info!(
+                    adapter = name,
+                    slot = adapter.slot,
+                    "loaded the adapter again"
+                ),
+                Err(error) => {
+                    service::lock(&self.adapters).remove(&name);
+                    warn!(
+                        adapter = name,
+                        "the adapter did not load into the new engine, and requests naming it are \
+                         refused: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Watches the engine `client` names while the hold serves it, and promotes a standby or
+    /// launches another in its place when it is lost.
+    pub(super) async fn watch_engine(self: Arc<Self>, mut client: std::sync::Weak<EngineClient>) {
+        loop {
+            let Some(states) = client.upgrade().map(|client| client.states()) else {
+                return;
+            };
+            let reason = self.await_loss(states).await;
+            let _replacing = self.replacing.lock().await;
+            let Some(lost_client) = client.upgrade() else {
+                return;
+            };
+            if !self
+                .hold
+                .client()
+                .is_some_and(|current| Arc::ptr_eq(&current, &lost_client))
+            {
+                return;
+            }
+            drop(lost_client);
+            if self.following.load(Ordering::SeqCst) {
+                tracing::info!(%reason, "the engine ended under an epoch update, which owns it");
+                return;
+            }
+            if self.serves_serving_epoch()
+                && let Some(promoted) = self.promote_standby().await
+            {
+                tracing::info!(%reason, "the standby promoted in place; it serves");
+                client = Arc::downgrade(&promoted);
+                continue;
+            }
+            tracing::error!(%reason, "the engine was lost; starting another");
+            match self.recover().await {
+                Ok(relaunched) => {
+                    client = Arc::downgrade(&relaunched);
+                }
+                Err(error) => {
+                    let reason = format!(
+                        "the engine was lost ({reason}) and did not start again: {error:#}"
+                    );
+                    tracing::error!(%reason, "no engine serves requests");
+                    self.hold.set_target(HoldTarget::Closed(reason));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Waits until the engine whose states `states` observes is lost, and returns why.
+    async fn await_loss(&self, mut states: watch::Receiver<EngineState>) -> String {
+        loop {
+            match states.borrow_and_update().clone() {
+                EngineState::Parked | EngineState::Draining => {
+                    if !self.serves_serving_epoch() {
+                        self.drop_standby();
+                    }
+                }
+                EngineState::Starting | EngineState::Serving => {}
+                EngineState::Failed(error) => return format!("the engine failed: {error}"),
+                EngineState::Stopped => return "the engine process ended".to_owned(),
+            }
+            if states.changed().await.is_err() {
+                return "the engine process ended".to_owned();
+            }
+        }
+    }
+}
+
+/// Whether a replica keeps a standby: the deployment reserved room for one,
+/// the replica's engine serves, and its epoch is the one the deployment serves.
+pub(super) fn keeps_standby(wanted: bool, serving: EngineState, epoch_serves: bool) -> bool {
+    wanted && epoch_serves && serving == EngineState::Serving
+}
+
+/// The first rank each host of `config`'s world holds, by host.
+fn first_ranks(config: &proto::config::EngineConfig) -> anyhow::Result<BTreeMap<String, u32>> {
+    Ok(crate::engine::control::world_hosts(config)?
+        .into_iter()
+        .map(|placed| (placed.host, placed.first))
+        .collect())
+}
+
+/// The first rank `host` holds of the world `ranks` places.
+fn first_rank(ranks: &BTreeMap<String, u32>, host: &str) -> anyhow::Result<u32> {
+    ranks
+        .get(host)
+        .copied()
+        .with_context(|| format!("the world places no rank on host {host}"))
+}
+
+/// The failure-domain rules' view of the serving engine.
+fn domain_processes(
+    serving: &EngineClient,
+    config: &proto::config::EngineConfig,
+) -> anyhow::Result<Vec<MainProcess>> {
+    let processes = serving.processes();
+    let ranks = first_ranks(config)?;
+    let spans = processes.len() > 1;
+    processes
+        .into_iter()
+        .map(|process| {
+            Ok(MainProcess {
+                rank: first_rank(&ranks, &process.host)?,
+                host: process.host,
+                group: crate::engine::control::ENGINE_GROUP.to_owned(),
+                generation: process.engine,
+                standby_generation: None,
+                epoch: spans.then(|| serving.epoch()),
+            })
+        })
+        .collect()
+}

@@ -92,9 +92,8 @@ mod tests {
     /// with the expert order its configuration states.
     fn launch() -> EngineArgs {
         use proto::request::wire::Predecessor;
-        let mut engine_config = Config::default()
-            .engine_config()
-            .expect("the configuration resolves");
+        let mut engine_config =
+            crate::config::engine_config(&Config::default()).expect("the configuration resolves");
         engine_config
             .moe
             .expert_order

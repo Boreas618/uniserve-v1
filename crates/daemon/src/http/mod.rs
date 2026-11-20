@@ -1,27 +1,21 @@
-//! The HTTP server: router assembly, the listeners, and the node that serves them.
+//! The HTTP server: router assembly, listeners, connection framing, and OpenAI-compatible
+//! request handlers.
 //!
-//! [`serve`] creates this daemon's instance directory, binds every listener
-//! the node has (the leader's client API, admin socket and join listener),
-//! reports them in its readiness record, and serves as the node (`node`): the
-//! deployment of the package it was started with, changed by each
-//! `PUT /admin/policy`. Each API module builds its own routes over the engine
-//! (`crate::api::openai`); this module registers them by task, as vLLM registers
-//! its routers by `supported_tasks`, and wraps them in the middleware of
-//! `middleware`.
+//! Each API path is served by the handler that covers it (`handlers`: the built-in package
+//! `openai` and the deployment's module), wrapped in the middleware of `middleware`.
 
 pub(crate) mod admin;
 pub mod command;
 pub(crate) mod conn;
+pub(crate) mod handlers;
 pub(crate) mod handoff;
 pub(crate) mod listener;
 pub(crate) mod middleware;
-pub(crate) mod node;
 pub(crate) mod state;
 pub(crate) mod stream;
 
 use std::sync::Arc;
 
-use crate::supervision::{Daemon, Starting};
 use anyhow::{Context as _, Result};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
@@ -30,15 +24,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
-use crate::api::openai::video_jobs::VideoJobs;
-use crate::config::{Config, MediaConfig, ServerConfig};
-use crate::http::listener::Listener;
+use crate::config::{MediaConfig, ServerConfig};
+use crate::http::handlers::video_jobs::VideoJobs;
 use crate::http::middleware::ConcurrencyLimit;
 use crate::leader::{Leader, Task};
+use crate::observation::record::Recorder;
 
 /// The HTTP body limit of the video submission routes, in bytes.
 ///
@@ -56,12 +49,11 @@ pub(crate) fn video_body_limit(media: &MediaConfig, server: &ServerConfig) -> us
 /// The log targets of the HTTP stack this module serves and fetches with, whose level
 /// `--log-level-http` sets: the server (`axum` over `hyper`, `tower_http`'s trace layer) and the
 /// client the API fetches media with (`reqwest` over `hyper` and, for HTTP/2, `h2`). Each is a
-/// target prefix, so a library's submodules follow it. The list belongs with the dependencies
-/// this module declares: a library the module adds is added here.
+/// target prefix, so a library's submodules follow it.
 pub const LOG_TARGETS: &[&str] = &["axum", "hyper", "hyper_util", "h2", "tower_http", "reqwest"];
 
 /// What a daemon reports of itself ([`service::Readiness`]): to the descriptor its caller passed
-/// (`--ready-fd`), once its listeners are bound and once it serves, and on its status route.
+/// (`--ready-fd`), once its listeners are bound and once it serves.
 pub(crate) struct Ready {
     /// The caller's descriptor, until the daemon serves.
     fd: Option<service::ReadyFd>,
@@ -80,9 +72,21 @@ impl Ready {
         }
     }
 
-    /// The endpoints the daemon reports from now on.
-    pub(crate) fn endpoints(&mut self) -> &mut service::Endpoints {
-        &mut self.endpoints
+    /// Sets the client, admin, and optional join endpoints reported by the daemon.
+    pub(crate) fn set_endpoints(
+        &mut self,
+        client: Option<service::Endpoint>,
+        admin: Option<service::Endpoint>,
+        join: Option<service::Endpoint>,
+    ) {
+        self.endpoints.client = client;
+        self.endpoints.admin = admin;
+        self.endpoints.join = join;
+    }
+
+    /// Sets the join listener endpoint reported by the leader daemon.
+    pub(crate) fn set_join_endpoint(&mut self, join: service::Endpoint) {
+        self.endpoints.join = Some(join);
     }
 
     /// The record of `state`.
@@ -95,8 +99,7 @@ impl Ready {
         )
     }
 
-    /// Reports `state`; the descriptor closes once the daemon serves. A caller that is gone
-    /// loses nothing the daemon needs.
+    /// Reports `state`; the descriptor closes once the daemon serves.
     pub(crate) fn report(&mut self, state: service::State) {
         let record = self.record(state);
         info!(state = ?state, endpoints = ?record.endpoints, instance = %self.instance.display(), "readiness");
@@ -139,149 +142,12 @@ pub(crate) fn create_instance() -> Result<service::Instance> {
         .context("creating the daemon's instance directory")
 }
 
-/// Runs this node of the deployment `deployment`, whose package `package` is, until `shutdown`
-/// is cancelled, or with its deployment.
-///
-/// The node finds its place in the package's `hosts` by its host name. The leader first creates
-/// its instance directory and binds every listener it has: the client API, the admin socket
-/// and, for a deployment of several nodes, the join listener (`admin_config.join`). It
-/// reports them in its readiness record (`ready`, [`service::State::Listening`]), so a caller
-/// learns the endpoints before the slow start, and then serves as its node ([`node::run`]): it
-/// applies the package as the deployment's start, from nothing or from the deployment's current
-/// revision (`crate::package::revision`), and serves the deployment. The record that states
-/// [`service::State::Serving`] follows the deployment's start.
-///
-/// Another node runs only its daemon, which joins the leader's and supervises the node's
-/// processes, until `shutdown` or until the leader's connection closes.
-///
-/// # Errors
-///
-/// Fails when the package is invalid or does not name this host, the instance directory, the
-/// state directory or a listener cannot be made, the daemon cannot start or fails, the
-/// deployment cannot start or fails to come down, or the server fails.
-pub async fn serve(
-    package: crate::package::Package,
-    deployment: String,
-    ready: Option<service::ReadyFd>,
-    shutdown: CancellationToken,
-) -> Result<()> {
-    package
-        .config
-        .validate(&package.stated)
-        .context("invalid serving configuration")?;
-    let identity = package.config.identity()?;
-    if !identity.leads() {
-        return member(package.config, deployment, identity, ready, shutdown).await;
-    }
-
-    let revisions = crate::package::revision::Revisions::open(
-        crate::package::revision::directory(&deployment)?,
-    )?;
-    revisions.abandon()?;
-    let revisions = Arc::new(revisions);
-    let instance = create_instance()?;
-    let mut ready = Ready::new(ready, instance.path());
-    // Every listener is bound before the slow start, and reported.
-    let listener = Listener::bind(&package.config.admin_config)
-        .await
-        .context("failed to bind the daemon's listener")?;
-    let admin = admin::Listener::bind(instance.path())?;
-    // The deployment's next packages arrive on the command's socket of its name.
-    let command = command::Listener::bind(&deployment)?;
-    let join = identity.join.as_ref().map(Daemon::bind_join).transpose()?;
-    {
-        let endpoints = ready.endpoints();
-        endpoints.client = Some(listener.endpoint()?);
-        endpoints.admin = Some(admin.endpoint());
-        endpoints.join = join.as_ref().map(|(_, endpoint)| endpoint.clone());
-    }
-    ready.report(service::State::Listening);
-    // The other nodes build the deployment's module from the leader's copy of its source, which
-    // the leader keeps once its listeners are bound: a node that joins meanwhile waits in the
-    // join listener's backlog.
-    crate::package::copy::keep(&package).context("keeping the source of the package's module")?;
-
-    let start = node::Start {
-        options: package.config.clone(),
-        deployment,
-        recorder: crate::observation::record::Recorder::new(
-            crate::observation::Store::new(
-                Arc::new(crate::observation::System),
-                crate::observation::Retention::default(),
-            )
-            .context("creating the observation store")?,
-            revisions.current()?.unwrap_or(0),
-        ),
-        revisions,
-        instance,
-        ready,
-        shutdown,
-    };
-    let first = node::First::Package {
-        package: Box::new(package),
-        join,
-    };
-    node::run(start, listener, admin, command, first).await
-}
-
-/// Runs a node other than the leader: its daemon joins the leader's and supervises this node's
-/// processes until `shutdown`, or until the leader's connection closes and the service ends.
-async fn member(
-    config: Config,
-    deployment: String,
-    identity: crate::config::Identity,
-    ready: Option<service::ReadyFd>,
-    shutdown: CancellationToken,
-) -> Result<()> {
-    let instance = create_instance()?;
-    let mut ready = Ready::new(ready, instance.path());
-    ready.report(service::State::Listening);
-    let runtime =
-        service::RuntimeDirectory::of_user().context("finding the user's runtime directory")?;
-    let options = config.daemon_options(&identity, instance.path(), runtime, &deployment);
-    // A command run on this node while it serves reaches this daemon, which names the leader
-    // that takes the deployment's next package.
-    let command = command::Listener::bind(&deployment)?;
-    command::serve_member(command, config.leader_host(), &shutdown);
-    let start = Starting::new(options, None).context("failed to start this node's daemon")?;
-    let Some(daemon) = node::start_daemon(start, &shutdown)
-        .await
-        .context("failed to start this node's daemon")?
-    else {
-        return Ok(());
-    };
-    ready.report(service::State::Serving);
-    info!(node_rank = identity.rank, host = %identity.host, "serving this node's processes for the leader");
-    let stopper = daemon.stopper();
-    let mut ended = tokio::task::spawn_blocking(move || daemon.wait());
-    tokio::select! {
-        ended = &mut ended => return ended.context("the daemon's service did not complete")?,
-        () = shutdown.cancelled() => stopper.stop(),
-    }
-    ended
-        .await
-        .context("the daemon's service did not complete")?
-}
-
 /// Assembles the router of the tasks `engine` serves, whose handoffable responses register with
-/// `handoff`, the node's registry of the responses an exec hands over.
-///
-/// Every engine serves the operational route `/health`, which takes no API key
-/// and is not recorded, and `/version` and `/metrics`, which take the key but are not
-/// recorded. Every other path is the API's: it is served by the handler that covers it
-/// (`api::handlers`, the built-in package `openai` and the deployment's), behind the same key,
-/// and is counted; a request that computes while its connection waits is admitted under the
-/// in-flight limit; a path no handler covers, or an action the served model does not perform
-/// (`Leader::supported_tasks`), gets the API's error document, a 404 whose code is
-/// `route_not_found`.
-///
-/// Layers apply from the outside in: request ID (which also sets the
-/// `X-Request-Id` response header when enabled), tracing, body limit, API
-/// key, the HTTP record (`middleware::record_http_metrics`) and the request timeout, so a shed
-/// or timed-out request is recorded and carries its request ID.
+/// `handoff`, recording HTTP and exposition metrics into `recorder`.
 pub(crate) fn router(
     engine: Arc<Leader>,
     jobs: Arc<VideoJobs>,
+    recorder: Recorder,
     server: &ServerConfig,
     video_body_limit: usize,
     handoff: Arc<handoff::Handoff>,
@@ -295,14 +161,8 @@ pub(crate) fn router(
         Arc::clone(&handoff),
         server.stream_keep_alive,
     );
-    // Every API path is served by the handler that covers it (`api::handlers`): the built-in
-    // endpoints and the deployment's. A handled request that computes while its connection
-    // waits is admitted under the in-flight limit, which the handler path reads with the job
-    // store; every handled request is recorded under the path of the handler that serves it. A
-    // video model's requests may carry condition media inline, so their body limit is the media
-    // total.
     let mut handled = Router::new()
-        .fallback(crate::api::handlers::serve)
+        .fallback(handlers::serve)
         .with_state(Arc::clone(&app))
         .layer(axum::Extension(Arc::clone(&jobs)));
     if let Some(limit) = &limit {
@@ -316,16 +176,14 @@ pub(crate) fn router(
             middleware::enforce_timeout(timeout, request, next)
         }));
     }
-    // Every handled request is recorded into the deployment's own observation store.
     let handlers = Arc::clone(&engine);
-    let recorder = engine.recorder().clone();
+    let metrics_recorder = recorder.clone();
     handled = handled.layer(from_fn(move |request: Request, next: Next| {
         let path = handlers
-            .processor()
             .processors()
             .covering(request.uri().path())
             .unwrap_or_else(|| "unmatched".to_owned());
-        middleware::record_http_metrics(recorder.clone(), path, request, next)
+        middleware::record_http_metrics(metrics_recorder.clone(), path, request, next)
     }));
     if let Some(key) = &server.api_key {
         let key: Arc<str> = Arc::from(key.as_str());
@@ -333,10 +191,9 @@ pub(crate) fn router(
             middleware::require_api_key(Arc::clone(&key), request, next)
         }));
     }
-    let mut authenticated = Router::new().route("/version", get(version)).route(
-        "/metrics",
-        get(metrics).with_state(engine.recorder().clone()),
-    );
+    let mut authenticated = Router::new()
+        .route("/version", get(version))
+        .route("/metrics", get(metrics).with_state(recorder));
     if let Some(key) = &server.api_key {
         let key: Arc<str> = Arc::from(key.as_str());
         authenticated = authenticated.layer(from_fn(move |request: Request, next: Next| {
@@ -351,8 +208,6 @@ pub(crate) fn router(
         .with_state(engine)
         .merge(authenticated)
         .fallback_service(handled)
-        // Sets the limit that axum's body extractors (`Json`, `Multipart`,
-        // `Bytes`) apply; the video submission routes set their own.
         .layer(DefaultBodyLimit::max(server.max_request_body))
         .layer(TraceLayer::new_for_http())
         .layer(from_fn(move |request: Request, next: Next| {
@@ -370,9 +225,8 @@ async fn health(State(engine): State<Arc<Leader>>) -> StatusCode {
     }
 }
 
-/// The deployment's time series in Prometheus' text exposition format: every metric of its
-/// observation store, the base's and the probes' (`observation::prometheus`).
-async fn metrics(State(recorder): State<crate::observation::record::Recorder>) -> Response {
+/// The deployment's time series in Prometheus' text exposition format.
+async fn metrics(State(recorder): State<Recorder>) -> Response {
     (
         [(
             axum::http::header::CONTENT_TYPE,
@@ -383,8 +237,7 @@ async fn metrics(State(recorder): State<crate::observation::record::Recorder>) -
         .into_response()
 }
 
-/// Returns the UniServe distribution version, the Cargo workspace version
-/// fixed at compile time.
+/// Returns the UniServe distribution version, the Cargo workspace version fixed at compile time.
 async fn version() -> Json<serde_json::Value> {
     Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
@@ -397,21 +250,18 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use serde_json::{Value, json};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpStream;
     use tower::ServiceExt as _;
 
     use super::*;
+    use crate::config::Config;
     use crate::test_support::{
         SERVED_MODEL, engine_of, post_json, router, router_with, send, served_engine, text_fake,
     };
 
-    /// A `GET` request to `path`.
     fn get_request(path: &str) -> Request<Body> {
         Request::builder().uri(path).body(Body::empty()).unwrap()
     }
 
-    /// A chat completion of `tokens` tokens, streamed when `stream` is set.
     fn chat_body(tokens: u32, stream: bool) -> Value {
         json!({
             "model": SERVED_MODEL,
@@ -423,29 +273,22 @@ mod tests {
         })
     }
 
-    /// Takes in place on `leader`'s first replica the change `change` makes to its
-    /// configuration, as an apply of a package that states it does once it found no update
-    /// moves it ([`crate::leader::Replica::take`]). The test engine serves no launch of its own,
-    /// so the change commits to none.
     async fn take(
         leader: &Leader,
         change: impl FnOnce(&mut Config),
-    ) -> Result<(), crate::leader::UpdateError> {
+    ) -> Result<(), crate::updates::UpdateError> {
         let replica = Arc::clone(&leader.replicas()[0]);
-        let current = service::lock(&replica.config).clone();
+        let current = replica.config();
         let mut target = current.clone();
         change(&mut target);
         let changes = proto::reload::changes(Some(&current), &target);
-        let engine = Config::default()
-            .engine_config()
-            .expect("the configuration resolves");
+        let engine =
+            crate::config::engine_config(&Config::default()).expect("the configuration resolves");
         Box::pin(replica.take(&current, target, &changes, engine, None, 2))
             .await
             .map(drop)
     }
 
-    /// `paused` holds the new requests in the daemon from the change on, and the requests it
-    /// holds are served once a change clears it.
     #[tokio::test]
     async fn paused_holds_new_requests_until_a_change_clears_it() {
         let leader = Arc::new(served_engine(crate::test_support::CHAT));
@@ -475,10 +318,6 @@ mod tests {
         assert_eq!(leader.held(), 0);
     }
 
-    /// `asleep` holds new requests from the change on; an engine that does not take the sleep
-    /// fails the change by name, and one that does not wake fails it the same way while the
-    /// requests keep waiting. The test engine takes neither: it holds no session with a Storage
-    /// Server whose KV cache segments a sleep gives back and a wake creates again.
     #[tokio::test]
     async fn asleep_holds_requests_and_an_engine_that_does_not_sleep_fails_by_name() {
         let leader = Arc::new(served_engine(crate::test_support::CHAT));
@@ -508,13 +347,10 @@ mod tests {
             "a deployment put to sleep holds requests"
         );
 
-        // The failed change left the replica's configuration awake: a change that sleeps and a
-        // change that wakes again are both changes of it.
         let replica = Arc::clone(&leader.replicas()[0]);
-        let current = service::lock(&replica.config).clone();
-        let mut asleep = current.clone();
+        let mut asleep = replica.config();
         asleep.asleep = true;
-        *service::lock(&replica.config) = asleep;
+        replica.set_config(asleep);
         let error = take(&leader, |config| config.asleep = false)
             .await
             .unwrap_err();
@@ -530,9 +366,6 @@ mod tests {
         waiting.abort();
     }
 
-    /// A change of `served_model_name` renames the API from the next request on: a request
-    /// naming the former name is refused as naming no model, and the models listed are the new
-    /// name's.
     #[tokio::test]
     async fn the_api_is_renamed_from_the_next_request_on() {
         let leader = Arc::new(served_engine(crate::test_support::CHAT));
@@ -553,10 +386,6 @@ mod tests {
         assert_eq!(body["data"][0]["id"], json!("renamed"), "{body}");
     }
 
-    /// A LoRA adapter's checkpoint: one tensor in a safetensors file of a
-    /// directory of its own, under the PEFT file name the engine reads
-    /// (`adapter_model.safetensors`), its header padded to a multiple of eight
-    /// bytes as the format states.
     fn adapter_checkpoint() -> tempfile::TempDir {
         let directory = tempfile::tempdir().expect("an adapter directory");
         let mut header =
@@ -571,10 +400,6 @@ mod tests {
         directory
     }
 
-    /// An adapter of `adapters` is listed under its name until a change removes it. A request
-    /// that names a held adapter is refused rather than served by the base model, since no
-    /// kernel package computes with an adapter (`docs/admin.md`, "LoRA adapters"), and one that
-    /// names a removed adapter names no model. The test engine holds no rank, which loads it.
     #[tokio::test]
     async fn held_adapters_are_served_under_their_names_until_removed() {
         let leader = Arc::new(served_engine(crate::test_support::CHAT));
@@ -583,7 +408,6 @@ mod tests {
         let path = checkpoint.path().to_str().unwrap().to_owned();
         let adapters = std::collections::BTreeMap::from([("tuned".to_owned(), path)]);
         leader.hold_adapters(&adapters).await.unwrap();
-        // The same set again changes nothing.
         leader.hold_adapters(&adapters).await.unwrap();
 
         let (_, _, body) = send(&app, get_request("/v1/models")).await;
@@ -612,10 +436,6 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
-    /// A new request is processed by the processor that serves when it arrives: once an epoch of
-    /// model files that process requests otherwise replaced it, the same request renders with
-    /// the replacement's chat template (here one that repeats the message), and a rollback's
-    /// return to the former processor renders it as before.
     #[tokio::test]
     async fn a_request_is_processed_by_the_processor_that_serves_when_it_arrives() {
         let leader = Arc::new(served_engine(crate::test_support::CHAT));
@@ -632,12 +452,10 @@ mod tests {
         let before = prompt_tokens().await;
 
         let limits = leader.replicas()[0]
-            .hold()
             .client()
             .expect("the replica serves")
-            .info()
-            .limits
-            .clone();
+            .capabilities()
+            .limits;
         let doubled = scheduling::processing::Bind {
             family: crate::test_support::CHAT.to_owned(),
             files: crate::api::test_support::chat_files(
@@ -646,7 +464,8 @@ mod tests {
             ),
             ..scheduling::processing::Bind::default()
         };
-        let binding = crate::api::test_support::processors()
+        let processors = crate::api::test_support::processors();
+        let binding = processors
             .bind(
                 doubled,
                 crate::api::test_support::configured_tokenizer(),
@@ -661,15 +480,13 @@ mod tests {
             limits,
         )
         .unwrap();
-        let former = leader.replicas.process_with(Arc::new(repeating));
+        let (former, former_processors) = leader.process_with(Arc::new(repeating), processors);
         assert_eq!(prompt_tokens().await, 2 * before);
 
-        leader.replicas.process_with(former);
+        leader.process_with(former, former_processors);
         assert_eq!(prompt_tokens().await, before);
     }
 
-    /// A configuration whose adapter takes the served model's name is refused as a start
-    /// refuses it.
     #[test]
     fn a_faulty_adapter_is_refused() {
         let mut named = Config {
@@ -679,18 +496,13 @@ mod tests {
         named
             .adapters
             .insert("org/model".to_owned(), "/adapters/tuned".to_owned());
-        let error = named
-            .validate(&crate::config::Stated::default())
-            .unwrap_err();
+        let error = crate::config::validate(&named, &crate::config::Stated::default()).unwrap_err();
         assert!(
             format!("{error:#}").contains("adapters.org/model"),
             "{error:#}"
         );
     }
 
-    /// A token model serves chat completions and no video route; a video
-    /// model serves the video routes and no chat completions. A route the
-    /// model does not serve gets the API's 404, `route_not_found`.
     #[tokio::test]
     async fn routes_follow_the_served_tasks() {
         let not_found = |body: &serde_json::Value| body["error"]["code"] == "route_not_found";
@@ -724,8 +536,6 @@ mod tests {
         assert!(not_found(&body), "{body}");
     }
 
-    /// With an API key, every route but `/health` requires it, and a refusal
-    /// still names its request.
     #[tokio::test]
     async fn the_api_key_guards_every_route_but_health() {
         let router = router_with(
@@ -759,14 +569,6 @@ mod tests {
         assert_eq!(body["data"][0]["id"], SERVED_MODEL);
     }
 
-    /// A request whose response is not ready within the request timeout gets
-    /// 504 `request_timeout` once the timeout has passed. A chat completion
-    /// responded as one document returns from its handler with its head held
-    /// and generates afterwards, so the timeout bounds that generation too.
-    ///
-    /// The engine holds every batch it launches, so no response exists until
-    /// the test releases it; the clock stands still from the handler's return
-    /// on and moves only when nothing else can run.
     #[tokio::test]
     async fn a_request_past_the_timeout_gets_504() {
         let (executors, made) = std::sync::mpsc::channel();
@@ -780,7 +582,6 @@ mod tests {
                 fake
             }),
         );
-        // The timeout is the first wait the paused clock reaches.
         let timeout = Duration::from_secs(10);
         let router = router_with(
             engine,
@@ -797,7 +598,6 @@ mod tests {
             post_json("/v1/chat/completions", &chat_body(2, false)),
         )
         .await;
-
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
         assert_eq!(body["error"]["code"], "request_timeout");
         assert!(tokio::time::Instant::now() >= sent + timeout);
@@ -806,8 +606,6 @@ mod tests {
         }
     }
 
-    /// At the in-flight limit, a generation request is shed with a retryable
-    /// 503 until the streamed response that holds the permit is dropped.
     #[tokio::test]
     async fn a_full_server_sheds_requests_until_a_stream_ends() {
         let router = router_with(
@@ -832,7 +630,6 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(headers["retry-after"], "1");
         assert_eq!(body["error"]["code"], "server_overloaded");
-        // The limit sheds generation only.
         let (status, _, _) = send(&router, get_request("/v1/models")).await;
         assert_eq!(status, StatusCode::OK);
 
@@ -845,8 +642,6 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
-    /// The HTTP record labels a request by its route template and method, and
-    /// counts an extension method under `other`.
     #[tokio::test]
     async fn the_http_record_bounds_the_method_label() {
         let engine = Arc::new(served_engine(crate::test_support::CHAT));
@@ -874,235 +669,10 @@ mod tests {
         assert!(rows[0]["n"].as_f64().unwrap() >= 1.0, "{rows}");
     }
 
-    /// Binds a loopback listener on an ephemeral port and returns it with
-    /// its address.
-    async fn loopback() -> (Listener, String) {
-        loopback_at("127.0.0.1").await
-    }
-
-    /// Binds a listener on an ephemeral port of the loopback address `host` and returns it with
-    /// its address.
-    async fn loopback_at(host: &str) -> (Listener, String) {
-        let listener = Listener::bind(&crate::config::AdminConfig {
-            host: host.to_owned(),
-            port: 0,
-            ..crate::config::AdminConfig::default()
-        })
-        .await
-        .unwrap();
-        let address = listener.endpoint().unwrap().to_string();
-        (listener, address)
-    }
-
-    /// Serves `engine`, already started, on `listener` under `config` as a node started for its
-    /// deployment, whose instance directory lies in the runtime directory `runtime`, until
-    /// `shutdown` is cancelled; the engine comes down with the node.
-    fn spawn_server(
-        engine: &Arc<Leader>,
-        listener: Listener,
-        config: Config,
-        runtime: &std::path::Path,
-        shutdown: &CancellationToken,
-    ) -> tokio::task::JoinHandle<Result<()>> {
-        let engine = Arc::clone(engine);
-        let shutdown = shutdown.clone();
-        let runtime = service::RuntimeDirectory::within(runtime).unwrap();
-        tokio::spawn(async move {
-            let instance = service::Instance::create(&runtime, "daemon")?;
-            let admin = admin::Listener::bind(instance.path())?;
-            let ready = Ready::new(None, instance.path());
-            let token = shutdown.clone();
-            let jobs = Arc::new(VideoJobs::new(
-                config.video_job_config.clone(),
-                token.child_token(),
-            ));
-            let recorder = engine.recorder().clone();
-            let brought = node::Deployment {
-                config: config.clone(),
-                stated: crate::config::Stated::default(),
-                leader: engine,
-                jobs,
-                adopted: Vec::new(),
-                idle: Vec::new(),
-                daemon: None,
-                token,
-                change: None,
-                refused: None,
-                commanded: None,
-                previous: None,
-            };
-            let state = tempfile::tempdir()?;
-            let revisions = Arc::new(crate::package::revision::Revisions::open(
-                state.path().join("sim"),
-            )?);
-            let start = node::Start {
-                options: config,
-                deployment: "sim".to_owned(),
-                revisions,
-                recorder,
-                instance,
-                ready,
-                shutdown,
-            };
-            let command = command::Listener::bind(&crate::test_support::unique_deployment())?;
-            node::run(
-                start,
-                listener,
-                admin,
-                command,
-                node::First::Serving(Box::new(brought)),
-            )
-            .await
-        })
-    }
-
-    /// Shutdown lets a stream already in flight finish, stops accepting
-    /// connections, and returns once drained: by then no descriptor of the client listener is
-    /// open, so a connection is refused whatever else still holds the node.
-    ///
-    /// The server listens on a loopback address of its own, which no other test binds.
-    #[tokio::test]
-    async fn shutdown_drains_requests_in_flight_and_refuses_new_connections() {
-        let engine = Arc::new(served_engine(crate::test_support::CHAT));
-        let (listener, address) = loopback_at("127.84.0.1").await;
-        let runtime = tempfile::tempdir().unwrap();
-        let shutdown = CancellationToken::new();
-        let server = spawn_server(
-            &engine,
-            listener,
-            Config::default(),
-            runtime.path(),
-            &shutdown,
-        );
-
-        let response = reqwest::Client::new()
-            .post(format!("http://{address}/v1/chat/completions"))
-            .header("content-type", "application/json")
-            .body(chat_body(16, true).to_string())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        shutdown.cancel();
-
-        let body = response.text().await.unwrap();
-        assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
-        tokio::time::timeout(Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(TcpStream::connect(&address).await.is_err());
-    }
-
-    /// A deployment the previous image passed on responds to the requests that waited in the
-    /// listener's backlog across the exec: each request sent before the node runs is served by
-    /// the deployment's routes, and none is responded to that no deployment serves.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_adopted_deployment_responds_to_the_requests_its_listener_held() {
-        let engine = Arc::new(served_engine(crate::test_support::CHAT));
-        let (listener, address) = loopback().await;
-
-        // The connections and their requests arrive before the node serves: the kernel
-        // completes each connection into the listener's backlog, as it does while an exec
-        // runs.
-        let mut waiting = Vec::new();
-        for _ in 0..8 {
-            let body = chat_body(1, false).to_string();
-            let mut connection = TcpStream::connect(&address).await.unwrap();
-            connection
-                .write_all(
-                    format!(
-                        "POST /v1/chat/completions HTTP/1.1\r\nhost: test\r\n\
-                         content-type: application/json\r\ncontent-length: {}\r\n\
-                         connection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            waiting.push(connection);
-        }
-
-        let runtime = tempfile::tempdir().unwrap();
-        let shutdown = CancellationToken::new();
-        let server = spawn_server(
-            &engine,
-            listener,
-            Config::default(),
-            runtime.path(),
-            &shutdown,
-        );
-        for mut connection in waiting {
-            let mut response = Vec::new();
-            connection.read_to_end(&mut response).await.unwrap();
-            let response = String::from_utf8_lossy(&response);
-            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        }
-
-        shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-
-    /// A request that never completes holds the drain only until the
-    /// shutdown budget runs out: the server waits for it for the whole
-    /// budget, measured from the cancellation, and returns once the budget
-    /// has passed.
-    ///
-    /// The client withholds the request's body, so the request stays in
-    /// flight; the clock is paused and moves only when nothing else can run.
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_stops_waiting_when_its_budget_runs_out() {
-        let engine = Arc::new(served_engine(crate::test_support::CHAT));
-        let (listener, address) = loopback().await;
-        let runtime = tempfile::tempdir().unwrap();
-        let budget = Duration::from_secs(30);
-        let mut config = Config::default();
-        config.server_config.shutdown_timeout = budget;
-        let shutdown = CancellationToken::new();
-        let server = spawn_server(&engine, listener, config, runtime.path(), &shutdown);
-
-        // The server responds `100 Continue` once the handler waits for the
-        // body, which this client never sends, so the request is in flight.
-        let mut connection = TcpStream::connect(&address).await.unwrap();
-        connection
-            .write_all(
-                b"POST /v1/chat/completions HTTP/1.1\r\nhost: test\r\n\
-                  content-type: application/json\r\ncontent-length: 64\r\n\
-                  expect: 100-continue\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let mut head = [0_u8; 25];
-        connection.read_exact(&mut head).await.unwrap();
-        assert!(head.starts_with(b"HTTP/1.1 100 Continue"));
-
-        shutdown.cancel();
-        let cancelled = tokio::time::Instant::now();
-        tokio::time::sleep(budget - Duration::from_millis(1)).await;
-        assert!(
-            !server.is_finished(),
-            "the server stopped waiting before its budget ran out"
-        );
-        tokio::time::timeout(budget, server)
-            .await
-            .expect("the server stops waiting once its budget ran out")
-            .unwrap()
-            .unwrap();
-        assert!(tokio::time::Instant::now() >= cancelled + budget);
-    }
-
-    /// The video routes' fixture: a router over the test video family.
     fn video_router() -> Router {
         router(served_engine(crate::test_support::VIDEO))
     }
 
-    /// A five-second video request of the served model.
     fn video_request() -> serde_json::Value {
         serde_json::json!({
             "model": crate::test_support::SERVED_MODEL,
@@ -1112,14 +682,10 @@ mod tests {
         })
     }
 
-    /// An engine rejection reaches an asynchronous job with the error code the
-    /// synchronous route reports the same rejection with.
     #[tokio::test]
     async fn a_rejected_job_reports_the_synchronous_error_code() {
         let router = video_router();
 
-        // The simulator has no video media stages, so the engine rejects
-        // the request as invalid on both routes.
         let (sync_status, _, sync_body) =
             send(&router, post_json("/v1/videos/sync", &video_request())).await;
         assert_eq!(sync_status, StatusCode::BAD_REQUEST);
@@ -1146,7 +712,6 @@ mod tests {
         assert_eq!(failed["error"]["code"], sync_body["error"]["code"]);
     }
 
-    /// Both submission routes refuse a model the server does not serve.
     #[tokio::test]
     async fn the_video_routes_refuse_another_model() {
         let router = video_router();
@@ -1159,8 +724,6 @@ mod tests {
         }
     }
 
-    /// The capabilities state the model's own part beside the request fields every video model
-    /// takes.
     #[tokio::test]
     async fn capabilities_state_the_models_part() {
         let router = video_router();

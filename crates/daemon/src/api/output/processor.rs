@@ -15,8 +15,6 @@
 //! adopted response's state and resumes every stage where the previous image stopped
 //! ([`OutputProcessor::resume`]).
 
-use std::sync::Arc;
-
 use proto::handoff;
 use proto::request::Event;
 use service::span::{self, Stage};
@@ -28,7 +26,7 @@ use crate::api::output::chat::ChatParser;
 use crate::api::output::chat::structured::StructuredEventState;
 use crate::api::output::text::{DecodeStream, DecodedTextEvent};
 use crate::api::output::{OutputError, RequestOutput, RequestUsage};
-use crate::api::processing::{Binding, Session};
+use crate::api::processing::Session;
 use crate::api::tokenizer::DynTokenizer;
 
 /// The output processing of one token request.
@@ -112,21 +110,18 @@ impl OutputProcessor {
     }
 
     /// Continues the output processing an adopted response states: the processor is
-    /// rebuilt from `lowering` on this process's `tokenizer`, its parser is restored in an
-    /// instance of `binding` (the family this process binds the request's checkpoint to in the
-    /// same processing program), and its decoder, parser and block assembly resume from
-    /// `decode`, `parsers` and `assembly`.
+    /// rebuilt from `lowering` on this process's `tokenizer`, using the already-restored
+    /// parser `session`, and its decoder and block assembly resume from `decode` and `assembly`.
     ///
     /// # Errors
     ///
     /// Fails as [`Self::new`] does, and when a state does not fit the processor the lowering
-    /// builds or the program `binding` is of.
+    /// builds.
     pub fn resume(
         tokenizer: DynTokenizer,
-        binding: &Arc<Binding>,
+        session: Session,
         lowering: &handoff::Lowering,
         decode: &handoff::Decode,
-        parsers: &handoff::Processor,
         assembly: &handoff::Assembly,
         stats: Box<dyn Stats>,
     ) -> Result<Self, OutputError> {
@@ -137,7 +132,7 @@ impl OutputProcessor {
         };
         let options = decode_options(lowering).map_err(failed)?;
 
-        let chat = ChatParser::resume(binding, parsers).map_err(failed)?;
+        let chat = ChatParser::new(session);
         let decode = DecodeStream::resume(
             request_id.clone(),
             tokenizer,

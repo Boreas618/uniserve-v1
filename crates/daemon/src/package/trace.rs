@@ -6,16 +6,9 @@
 //! A trace is one file of JSON lines per daemon process, `<directory>/<deployment>-<pid>.jsonl`,
 //! when `update_config.trace` names the directory. Each line is one record:
 //!
-//! - `{"input": I, "out": [O...], "daemon": D}`: the updater acted on input `I` (an apply, the
-//!   events of one wake, a commit, a rollback, a threshold that rolled the trial back, the trial's
-//!   beginning, a relaunch, a response to a target's ask for room, a standby's promotion), sent the
-//!   outputs `O` in order (commands to engines, requests to nodes with whether the node refused
-//!   them, the epoch requests are routed to, the asks for room passed to the leader) and left the
-//!   state `D` (the update in flight, the updates that ended, the marks, the epochs waiting to be
-//!   retired and the epoch records);
-//! - `{"input": I, "revisions": R}`: the deployment's revisions moved by `I` (a revision begun,
-//!   locked, converged or ended, the revisions abandoned when a leader starts again, a start of
-//!   the stored current revision) and are `R` (`current` and each revision's result and lock).
+//! - `{"input": I, "out": [O...], "daemon": D}`: the updater acted on input `I`, sent the outputs
+//!   `O` in order, and left the state `D`;
+//! - `{"input": I, "revisions": R}`: the deployment's revisions moved by `I` and are `R`.
 //!
 //! The first record of each kind is an `open`, which states where the trace starts. A failure to
 //! write stops the trace and not the daemon.
@@ -26,9 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use proto::process::{self, command, report};
-
-use crate::supervision::processes::Event;
+use proto::process::{self, command};
 
 /// Where a trace's records go.
 #[derive(Debug)]
@@ -104,18 +95,32 @@ impl Trace {
     }
 }
 
-/// A short name of `value`: the first 12 hexadecimal digits of its digest
-/// ([`super::digest_of`]), which names a module set or a layout in a trace.
+/// The lowercase hexadecimal SHA-256 digest of `value`'s JSON encoding: what names a
+/// configuration in the status, or a target in a rollback's mark.
+#[expect(
+    clippy::expect_used,
+    reason = "the values digested are plain data with string keys, which JSON always encodes"
+)]
+pub(crate) fn digest_of(value: &impl serde::Serialize) -> String {
+    use sha2::Digest as _;
+    let bytes = serde_json::to_vec(value).expect("plain data encodes as JSON");
+    sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A short name of `value`: the first 12 hexadecimal digits of its digest ([`digest_of`]),
+/// which names a module set or a layout in a trace.
 pub(crate) fn name_of(value: &impl serde::Serialize) -> String {
-    let mut digest = super::digest_of(value);
+    let mut digest = digest_of(value);
     digest.truncate(12);
     digest
 }
 
 /// The short name of an epoch's build configuration as the model names it (`mods`, `tmods` and
 /// `prev` of `Updater.tla`): the name of what built the epoch apart from the build its engines
-/// run. The trace states that build apart (`build`), and the first target engine's hello writes
-/// it into the epoch's record (`Update::hello`), which leaves what built the epoch as it was.
+/// run.
 pub(crate) fn config_name(config: &proto::config::EngineConfig) -> String {
     let mut built = config.clone();
     built.executable = String::new();
@@ -131,55 +136,6 @@ pub(crate) fn scopes(scopes: &[process::Scope]) -> Value {
     names.sort();
     names.dedup();
     json!(names)
-}
-
-/// One event of a wake as the model's `advance` input states it.
-pub(crate) fn event(event: &Event) -> Value {
-    match event {
-        Event::Hello {
-            host,
-            generation,
-            build,
-        } => json!({"k": "hello", "host": host, "launch": generation, "build": build}),
-        Event::Report {
-            host,
-            generation,
-            report,
-        } => json!({"k": "report", "host": host, "launch": generation, "r": report_of(report)}),
-        Event::Exit {
-            host, generation, ..
-        } => json!({"k": "exit", "host": host, "launch": generation}),
-    }
-}
-
-/// A report as the model states it: what the update reads of it. Every report a failure is made
-/// of (`Failure::of_report`) is a `fault`.
-fn report_of(report: &process::Report) -> Value {
-    match &report.kind {
-        Some(report::Kind::Prepared(prepared)) => {
-            json!({"k": "prepared", "g": prepared.generation})
-        }
-        Some(report::Kind::PrepareFailed(_)) => json!({"k": "prepare_failed"}),
-        Some(report::Kind::Switched(switched)) => {
-            json!({"k": "switched", "g": switched.generation})
-        }
-        Some(report::Kind::RolledBack(_)) => json!({"k": "rolled_back"}),
-        Some(report::Kind::Parked(parked)) => json!({
-            "k": "parked",
-            "g": parked.generation,
-            "shares": match parked.shares_regions {
-                None => "none",
-                Some(true) => "yes",
-                Some(false) => "no",
-            },
-        }),
-        Some(report::Kind::Serving(serving)) => json!({"k": "serving", "g": serving.generation}),
-        Some(report::Kind::Drained(drained)) => json!({"k": "drained", "epoch": drained.epoch}),
-        Some(report::Kind::Shrunk(shrunk)) => json!({"k": "shrunk", "host": shrunk.host}),
-        Some(report::Kind::RoomWanted(wanted)) => json!({"k": "room_wanted", "id": wanted.id}),
-        _ if proto::admin::Failure::of_report(report).is_some() => json!({"k": "fault"}),
-        _ => json!({"k": "other"}),
-    }
 }
 
 /// A command to the engine of launch generation `launch` as the model states it.

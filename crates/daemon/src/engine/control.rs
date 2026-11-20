@@ -37,6 +37,45 @@ use service::{Cancel, Cancellation, Connection, Listener, Wake, Waker};
 
 use crate::engine::client::{EngineClient, EngineInfo, EngineState, StatsSink};
 
+/// How [`EngineControl::start`] numbers the engine processes of a world.
+#[derive(Debug, Clone, Copy)]
+pub enum LaunchNumbers<'a> {
+    /// Allocate fresh launch numbers for every host of the world.
+    Auto,
+    /// Use `first` for the scheduler node and allocate fresh numbers for peers.
+    StartingAt(u64),
+    /// Use these exact launch numbers in [`world_hosts`] order.
+    Exact(&'a [u64]),
+}
+
+/// A cluster-wide daemon control operation dispatched over the process socket
+/// ([`EngineControl::node_op`]).
+#[derive(Debug, Clone)]
+pub enum NodeOp<'a> {
+    /// Reads Storage Server quotas from every joined node.
+    StorageReports,
+    /// Publishes committed `epochs` on every host in `hosts`.
+    PublishEpochs {
+        epochs: &'a [u64],
+        hosts: &'a [String],
+    },
+    /// Halves (`true`) or restores (`false`) transfer link byte budgets on every node.
+    ThrottleTransfers { halve: bool },
+    /// Updates Storage Server settings on every joined node.
+    ConfigureStorage(&'a storage::Settings),
+    /// Reads daemon and Storage Server ring spans ending at or after `since` (ns).
+    NodeSpans { since: u64 },
+}
+
+/// The payload returned by [`EngineControl::node_op`].
+#[derive(Debug)]
+pub enum NodeReply {
+    Empty,
+    StorageReports(Vec<NodeUsage>),
+    ThrottledHosts(Vec<String>),
+    NodeSpans(Vec<(String, Vec<service::span::Span>)>),
+}
+
 /// The worker group a daemon supervises an engine process under.
 pub(crate) const ENGINE_GROUP: &str = "engine";
 
@@ -184,21 +223,47 @@ impl EngineControl {
         self.closing.cancel();
     }
 
-    /// Starts an engine process with `args` and returns its client once it reports that it
-    /// serves, or, for arguments that name the process it succeeds ([`EngineArgs::standby`]), once
-    /// it reports that it stands by; `stats` receives its schedulers' statistics. The process runs
-    /// as the `engine` command of the image of the daemon of the node that starts it. This control
-    /// states the process's place and interfaces in the launch
-    /// ([`place_world`]). Blocks for the engine's whole start, its workers' loading included.
+    /// Starts the deployment of `args` as one engine per host of its worker group, numbered
+    /// according to `numbers` ([`LaunchNumbers`]), and returns the scheduler node's client,
+    /// which holds the peers'. Each process reports that it serves, or that it stands by when
+    /// `args` names the previous image.
     ///
     /// # Errors
     ///
-    /// Fails when the daemon cannot start the process, the process exits or
-    /// does not connect back, its build speaks a major version this daemon
-    /// does not, or it reports that its start failed.
-    pub fn start(&self, args: EngineArgs, stats: StatsSink) -> anyhow::Result<EngineClient> {
-        let engine = self.launch_number();
-        self.start_at(args, engine, stats)
+    /// Fails when the daemon cannot start a process, a process exits or does not connect back,
+    /// its build speaks an unsupported interface version, or it reports that its start failed.
+    pub fn start(
+        &self,
+        args: EngineArgs,
+        numbers: LaunchNumbers<'_>,
+        stats: StatsSink,
+    ) -> anyhow::Result<EngineClient> {
+        let allocated: Vec<u64>;
+        let slice: &[u64] = match numbers {
+            LaunchNumbers::Auto => {
+                let first = self.launch_number();
+                allocated = self.allocate_world_numbers(&args.engine_config, first)?;
+                &allocated
+            }
+            LaunchNumbers::StartingAt(first) => {
+                allocated = self.allocate_world_numbers(&args.engine_config, first)?;
+                &allocated
+            }
+            LaunchNumbers::Exact(exact) => exact,
+        };
+        self.start_world(args, slice, stats)
+    }
+
+    /// Allocates peer launch numbers following `first` for each host of `config`'s world.
+    fn allocate_world_numbers(
+        &self,
+        config: &proto::config::EngineConfig,
+        first: u64,
+    ) -> anyhow::Result<Vec<u64>> {
+        let hosts = world_hosts(config)?;
+        Ok(std::iter::once(first)
+            .chain((1..hosts.len()).map(|_| self.launch_number()))
+            .collect())
     }
 
     /// The next launch number of the deployment: the identity of one engine process, which its
@@ -212,37 +277,10 @@ impl EngineControl {
         self.next_engine.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// [`EngineControl::start`] under a number the caller took from [`Self::launch_number`]
-    /// (a standby's, which the standby rules record before it starts).
-    ///
-    /// # Errors
-    ///
-    /// As [`EngineControl::start`].
-    pub fn start_at(
-        &self,
-        args: EngineArgs,
-        engine: u64,
-        stats: StatsSink,
-    ) -> anyhow::Result<EngineClient> {
-        let hosts = world_hosts(&args.engine_config)?;
-        // The peers' numbers follow the scheduler node's from the same counter, so one number names
-        // one process of the deployment.
-        let numbers: Vec<u64> = std::iter::once(engine)
-            .chain((1..hosts.len()).map(|_| self.launch_number()))
-            .collect();
-        self.start_world(args, &numbers, stats)
-    }
-
     /// Starts the deployment of `args` as one engine per host of its worker group, numbered
     /// `numbers` in [`world_hosts`]'s order (the scheduler node's first), and returns the scheduler
-    /// node's client, which holds the peers'. Each process reports that it serves, or that it
-    /// stands by when `args` names the previous image.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`EngineControl::start`] does, for any of the processes; a process that started is
-    /// ended with its control connection.
-    pub fn start_world(
+    /// node's client, which holds the peers'.
+    fn start_world(
         &self,
         args: EngineArgs,
         numbers: &[u64],
@@ -558,9 +596,33 @@ impl EngineControl {
         Ok((control, welcome.nodes))
     }
 
+    /// Executes a cluster-wide node control operation over the daemon's process socket.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a node's daemon cannot be reached, closes the connection, or refuses the
+    /// operation.
+    pub fn node_op(&self, op: NodeOp<'_>) -> anyhow::Result<NodeReply> {
+        match op {
+            NodeOp::StorageReports => self.storage_reports().map(NodeReply::StorageReports),
+            NodeOp::PublishEpochs { epochs, hosts } => {
+                self.publish_epochs(epochs, hosts)?;
+                Ok(NodeReply::Empty)
+            }
+            NodeOp::ThrottleTransfers { halve } => self
+                .throttle_transfers(halve)
+                .map(NodeReply::ThrottledHosts),
+            NodeOp::ConfigureStorage(settings) => {
+                self.configure_storage(settings)?;
+                Ok(NodeReply::Empty)
+            }
+            NodeOp::NodeSpans { since } => self.node_spans(since).map(NodeReply::NodeSpans),
+        }
+    }
+
     /// The quotas every node's Storage Server keeps for the deployment, one report per node.
     /// Each node's daemon reads them over its claim, so no engine is asked.
-    pub(crate) fn storage_reports(&self) -> anyhow::Result<Vec<NodeUsage>> {
+    fn storage_reports(&self) -> anyhow::Result<Vec<NodeUsage>> {
         let (mut connection, nodes) = self.connect()?;
         let mut reports = Vec::with_capacity(nodes.len());
         for (index, node) in nodes.iter().enumerate() {
@@ -611,7 +673,7 @@ impl EngineControl {
     ///
     /// Fails when the daemon cannot be reached, and at the first node that refuses or does not
     /// reply in time.
-    pub fn publish_epochs(&self, epochs: &[u64], hosts: &[String]) -> anyhow::Result<()> {
+    fn publish_epochs(&self, epochs: &[u64], hosts: &[String]) -> anyhow::Result<()> {
         let (mut connection, _) = self.connect()?;
         for host in hosts {
             connection.deliver(&process::Upstream {
@@ -651,7 +713,7 @@ impl EngineControl {
     /// # Errors
     ///
     /// Fails when a node's daemon cannot be reached or refuses.
-    pub(crate) fn throttle_transfers(&self, halve: bool) -> anyhow::Result<Vec<String>> {
+    fn throttle_transfers(&self, halve: bool) -> anyhow::Result<Vec<String>> {
         let (mut connection, nodes) = self.connect()?;
         let mut hosts = Vec::with_capacity(nodes.len());
         for node in nodes {
@@ -693,7 +755,7 @@ impl EngineControl {
     ///
     /// Fails when a node's daemon cannot be reached, and at the first node whose server cannot
     /// take the settings, naming it.
-    pub(crate) fn configure_storage(&self, settings: &storage::Settings) -> anyhow::Result<()> {
+    fn configure_storage(&self, settings: &storage::Settings) -> anyhow::Result<()> {
         let (mut connection, nodes) = self.connect()?;
         for (index, node) in nodes.iter().enumerate() {
             connection.deliver(&process::Upstream {
@@ -730,10 +792,7 @@ impl EngineControl {
     /// # Errors
     ///
     /// Fails when a node's daemon cannot be reached or cannot read them.
-    pub(crate) fn node_spans(
-        &self,
-        since: u64,
-    ) -> anyhow::Result<Vec<(String, Vec<service::span::Span>)>> {
+    fn node_spans(&self, since: u64) -> anyhow::Result<Vec<(String, Vec<service::span::Span>)>> {
         let (mut connection, nodes) = self.connect()?;
         let mut spans = Vec::new();
         let mut id = 0;
@@ -935,7 +994,7 @@ impl EngineControl {
             }
             // A dial, a wake, an exit's report, the abandonment or the close ends the wait.
             let mut descriptors = vec![
-                crate::supervision::readable(self.requests.as_raw_fd()),
+                readable(self.requests.as_raw_fd()),
                 woken.poll_fd(),
                 self.closed.poll_fd(),
             ];
@@ -1237,21 +1296,12 @@ fn exited(control: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One engine process on a node, by the engine number its process link is
-/// registered under, which a command names and a report carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EpochProcess {
-    /// The node the engine runs on.
-    pub host: String,
-    /// The engine number its process connection is registered under, which a
-    /// command names and a report carries.
-    pub engine: u64,
-}
-
-impl crate::interference::Throttle for EngineControl {
-    fn throttle(&self, halve: bool) -> Result<Vec<String>, String> {
-        self.throttle_transfers(halve)
-            .map_err(|error| format!("{error:#}"))
+/// A `pollfd` waiting for `fd` to become readable.
+fn readable(fd: std::os::fd::RawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
     }
 }
 
@@ -1492,7 +1542,9 @@ mod tests {
             ..Default::default()
         };
         options.device_config.devices = vec![6, 7];
-        let args = EngineArgs::new(options.engine_config().expect("the configuration resolves"));
+        let args = EngineArgs::new(
+            crate::config::engine_config(&options).expect("the configuration resolves"),
+        );
         let interfaces = Interfaces {
             deployment: "",
             requests: "",
@@ -1525,7 +1577,7 @@ mod tests {
             ..Default::default()
         };
         options.device_config.worker_hosts = vec!["rank-1".to_owned()];
-        let config = options.engine_config().expect("the configuration resolves");
+        let config = crate::config::engine_config(&options).expect("the configuration resolves");
         let hosts = world_hosts(&config).expect("the hosts of the group");
         assert_eq!(
             hosts,
@@ -1579,7 +1631,8 @@ mod tests {
             hosts: vec!["rank-0".to_owned()],
             ..Default::default()
         };
-        let mut config = options.engine_config().expect("the configuration resolves");
+        let mut config =
+            crate::config::engine_config(&options).expect("the configuration resolves");
         config.parallel.worker_groups = groups;
         let args = EngineArgs::new(config);
         let interfaces = Interfaces {
@@ -1663,8 +1716,9 @@ mod tests {
             ..Default::default()
         };
         options.device_config.devices = vec![0];
-        let mut args =
-            EngineArgs::new(options.engine_config().expect("the configuration resolves"));
+        let mut args = EngineArgs::new(
+            crate::config::engine_config(&options).expect("the configuration resolves"),
+        );
         args.epoch = 3;
 
         let world = control.target_world(&args, &[9]).unwrap();
@@ -1712,11 +1766,25 @@ mod tests {
             ..Default::default()
         };
         options.device_config.devices = vec![0, 1];
-        let config = options.engine_config().expect("the configuration resolves");
+        let config = crate::config::engine_config(&options).expect("the configuration resolves");
 
         // The deployment's first epoch is numbered as its first engine is.
         let epoch = control.next_engine();
-        let launches = crate::leader::epoch_launches(&config, epoch, 0).unwrap();
+        let launches: Vec<EngineArgs> = config
+            .parallel
+            .worker_groups
+            .iter()
+            .enumerate()
+            .map(|(ordinal, group)| {
+                let mut replica = config.clone();
+                replica.parallel.data_parallel_size = std::num::NonZeroUsize::MIN;
+                replica.parallel.worker_groups = vec![group.clone()];
+                let mut args = EngineArgs::new(replica);
+                args.epoch = epoch;
+                args.replica = ordinal as u32;
+                args
+            })
+            .collect();
         assert_eq!(launches.len(), 2, "two independent replicas");
         let placed: Vec<EngineArgs> = launches
             .iter()

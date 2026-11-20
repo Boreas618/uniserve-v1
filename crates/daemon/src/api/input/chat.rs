@@ -45,7 +45,7 @@ pub fn render(request: &ChatCompletionRequest, images: &[ImageInput]) -> Render 
 /// The tools the model may call, which its template is given and its tool calls are parsed
 /// against; `None` when it may call none.
 pub fn callable_tools(request: &ChatCompletionRequest) -> Option<Vec<interface::Tool>> {
-    request.callable_tools().map(tools)
+    crate::api::protocol::callable_tools(request).map(tools)
 }
 
 /// One message in the interface's shape.

@@ -20,7 +20,6 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::supervision::DaemonOptions;
 use anyhow::Context as _;
 use proto::reload::Reload;
 use proto::request::ModelDtype;
@@ -40,36 +39,9 @@ pub use proto::config::{
 };
 use proto::config::{positive, values};
 
-use crate::api::model::assets::{HubAsset, Source};
-
-/// The source text of a checkpoint stated as a repository or a directory, whichever is stated; a
-/// directory that is not UTF-8 is refused by [`source`].
+/// The source text of a checkpoint stated as a repository or a directory, whichever is stated.
 fn stated<'a>(repository: Option<&'a str>, directory: Option<&'a Path>) -> Option<&'a str> {
     repository.or_else(|| directory.and_then(Path::to_str))
-}
-
-/// The checkpoint the option `name` (a repository) or `<name>_dir` (a directory) states, of
-/// which at most one is stated.
-fn source(
-    name: &str,
-    repository: Option<&str>,
-    directory: Option<&Path>,
-) -> anyhow::Result<Option<Source>> {
-    match (repository, directory) {
-        (None, None) => Ok(None),
-        (Some(repository), None) => Ok(Some(Source::Hub(HubAsset::parse(repository)?))),
-        (None, Some(directory)) => {
-            anyhow::ensure!(
-                directory.to_str().is_some(),
-                "`{name}_dir` {} is not UTF-8, which the engines' configuration states paths in",
-                directory.display()
-            );
-            Ok(Some(Source::Directory(directory.to_path_buf())))
-        }
-        (Some(_), Some(_)) => {
-            anyhow::bail!("`{name}` and `{name}_dir` both state one checkpoint: state one of them")
-        }
-    }
 }
 
 /// What an option is bound to beside every deployment.
@@ -104,92 +76,90 @@ macro_rules! classified {
     }};
 }
 
-impl Config {
-    /// The scope of every option that is not every deployment's, by configuration path: the
-    /// classification of every field of the configuration, and of the tables classified field
-    /// by field.
-    fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
-        use Scope::{Every, Kind as Of, Shorthand};
-        let top = classified!(Config, "", {
-            model: Every,
-            model_dir: Every,
-            served_model_name: Every,
-            max_model_len: Every,
-            lora: Of(Kind::Video),
-            lora_dir: Of(Kind::Video),
-            dtype: Every,
-            quantization: Every,
-            mm_processor_kwargs: Every,
-            package: Every,
-            max_running_requests: Every,
-            max_num_batched_tokens: Of(Kind::Chat),
-            max_logprobs: Every,
-            mem_fraction_static: Every,
-            tensor_parallel_size: Shorthand,
-            data_parallel_size: Every,
-            worker_groups: Every,
-            hosts: Every,
-            engine_host: Every,
-            server_config: Every,
-            admin_config: Every,
-            storage_config: Every,
-            load_config: Every,
-            kv_cache_config: Every,
-            // Classified field by field below.
-            scheduler_config: Every,
-            speculative_config: Of(Kind::Chat),
-            migration_config: Every,
-            update_config: Every,
-            // Classified field by field below.
-            device_config: Every,
-            moe_config: Of(Kind::Chat),
-            cuda_graph_config: Every,
-            compile_config: Every,
-            worker_config: Every,
-            profiling_config: Every,
-            kv_events_config: Of(Kind::Chat),
-            logging_config: Every,
-            export_config: Every,
-            dynamo_config: Of(Kind::Chat),
-            chat_config: Of(Kind::Chat),
-            image_fetch_config: Of(Kind::Chat),
-            video_config: Of(Kind::Video),
-            media_config: Of(Kind::Video),
-            video_job_config: Of(Kind::Video),
-            paused: Every,
-            asleep: Every,
-            flush: Every,
-            adapters: Of(Kind::Chat),
-        });
-        let scheduler = classified!(SchedulerConfig, "scheduler_config.", {
-            max_queued_requests: Every,
-            chunked_prefill_size: Of(Kind::Chat),
-            max_batch: Every,
-            schedule_fuel: Every,
-            starvation_timeout: Every,
-            prefetch_min_tokens: Every,
-            // Values the configuration resolves, which no statement names.
-            max_num_batched_tokens: Every,
-            max_running_requests: Every,
-            draft_tokens: Every,
-            block_tokens: Every,
-            prefetch_timeout_base: Every,
-            prefetch_timeout_per_ki_token: Every,
-            report_period: Every,
-            lease: Every,
-            storage: Every,
-        });
-        let devices = classified!(DeviceConfig, "device_config.", {
-            device: Shorthand,
-            devices: Shorthand,
-            worker_hosts: Shorthand,
-            queue_depth: Shorthand,
-        });
-        top.into_iter()
-            .chain(scheduler)
-            .chain(devices)
-            .filter(|(_, scope)| *scope != Every)
-    }
+/// The scope of every option that is not every deployment's, by configuration path: the
+/// classification of every field of the configuration, and of the tables classified field
+/// by field.
+fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
+    use Scope::{Every, Kind as Of, Shorthand};
+    let top = classified!(Config, "", {
+        model: Every,
+        model_dir: Every,
+        served_model_name: Every,
+        max_model_len: Every,
+        lora: Of(Kind::Video),
+        lora_dir: Of(Kind::Video),
+        dtype: Every,
+        quantization: Every,
+        mm_processor_kwargs: Every,
+        package: Every,
+        max_running_requests: Every,
+        max_num_batched_tokens: Of(Kind::Chat),
+        max_logprobs: Every,
+        mem_fraction_static: Every,
+        tensor_parallel_size: Shorthand,
+        data_parallel_size: Every,
+        worker_groups: Every,
+        hosts: Every,
+        engine_host: Every,
+        server_config: Every,
+        admin_config: Every,
+        storage_config: Every,
+        load_config: Every,
+        kv_cache_config: Every,
+        // Classified field by field below.
+        scheduler_config: Every,
+        speculative_config: Of(Kind::Chat),
+        migration_config: Every,
+        update_config: Every,
+        // Classified field by field below.
+        device_config: Every,
+        moe_config: Of(Kind::Chat),
+        cuda_graph_config: Every,
+        compile_config: Every,
+        worker_config: Every,
+        profiling_config: Every,
+        kv_events_config: Of(Kind::Chat),
+        logging_config: Every,
+        export_config: Every,
+        dynamo_config: Of(Kind::Chat),
+        chat_config: Of(Kind::Chat),
+        image_fetch_config: Of(Kind::Chat),
+        video_config: Of(Kind::Video),
+        media_config: Of(Kind::Video),
+        video_job_config: Of(Kind::Video),
+        paused: Every,
+        asleep: Every,
+        flush: Every,
+        adapters: Of(Kind::Chat),
+    });
+    let scheduler = classified!(SchedulerConfig, "scheduler_config.", {
+        max_queued_requests: Every,
+        chunked_prefill_size: Of(Kind::Chat),
+        max_batch: Every,
+        schedule_fuel: Every,
+        starvation_timeout: Every,
+        prefetch_min_tokens: Every,
+        // Values the configuration resolves, which no statement names.
+        max_num_batched_tokens: Every,
+        max_running_requests: Every,
+        draft_tokens: Every,
+        block_tokens: Every,
+        prefetch_timeout_base: Every,
+        prefetch_timeout_per_ki_token: Every,
+        report_period: Every,
+        lease: Every,
+        storage: Every,
+    });
+    let devices = classified!(DeviceConfig, "device_config.", {
+        device: Shorthand,
+        devices: Shorthand,
+        worker_hosts: Shorthand,
+        queue_depth: Shorthand,
+    });
+    top.into_iter()
+        .chain(scheduler)
+        .chain(devices)
+        .filter(|(_, scope)| *scope != Every)
 }
 
 /// A kind of model some options belong to.
@@ -217,30 +187,28 @@ impl Kind {
     }
 }
 
-impl Stated {
-    /// Refuses a stated option that configures a kind of model other than
-    /// the served model's, rather than ignoring it.
-    ///
-    /// # Errors
-    ///
-    /// Fails, naming the first such option and the served family, when a
-    /// video pipeline states a chat option, or a chat model states a video
-    /// table.
-    pub fn refuse_foreign_options(&self, family: &Family) -> anyhow::Result<()> {
-        for (path, scope) in Config::scoped_options() {
-            if let Scope::Kind(kind) = scope
-                && !kind.serves(family)
-                && self.contains(path)
-            {
-                anyhow::bail!(
-                    "`{path}` configures {}, but the served checkpoint is a {} model; remove it",
-                    kind.name(),
-                    family.id
-                );
-            }
+/// Refuses a stated option in `stated` that configures a kind of model other than
+/// the served model's, rather than ignoring it.
+///
+/// # Errors
+///
+/// Fails, naming the first such option and the served family, when a
+/// video pipeline states a chat option, or a chat model states a video
+/// table.
+pub fn refuse_foreign_options(stated: &Stated, family: &Family) -> anyhow::Result<()> {
+    for (path, scope) in scoped_options() {
+        if let Scope::Kind(kind) = scope
+            && !kind.serves(family)
+            && stated.contains(path)
+        {
+            anyhow::bail!(
+                "`{path}` configures {}, but the served checkpoint is a {} model; remove it",
+                kind.name(),
+                family.id
+            );
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Every serving option.
@@ -695,429 +663,348 @@ impl Default for UpdateConfig {
     }
 }
 
-impl Config {
-    /// The configuration this deployment's epoch engines are built from.
-    ///
-    /// The engines' build is this daemon's own, [`proto::BUILD`]: a daemon starts every engine
-    /// from its own image. An epoch a daemon of another image started states the build its
-    /// engines reported, so a configuration of this build differs from it (`epoch::change`).
-    pub fn engine_config(&self) -> anyhow::Result<proto::config::EngineConfig> {
-        let engine_host = self
-            .engine_host
-            .clone()
-            .unwrap_or_else(|| self.leader_host());
-        let worker_groups = match &self.worker_groups {
-            Some(stated) => proto::config::WorkerGroupConfig::place(stated.clone(), &engine_host)
-                .context("placing `worker_groups`")?,
-            None => proto::config::WorkerGroupConfig::shorthand(
-                &engine_host,
-                &self.device_config,
-                self.tensor_parallel_size.get(),
-                self.data_parallel_size.get(),
-            )?,
-        };
-        Ok(proto::config::EngineConfig {
-            executable: proto::BUILD.to_owned(),
-            model: proto::config::ModelConfig {
-                // The stated sources; the leader resolves each to the directory its engines
-                // open when it reads the checkpoint (`Leader::prepare`).
-                model: self.model().to_owned(),
-                base: None,
-                lora_path: stated(self.lora.as_deref(), self.lora_dir.as_deref())
-                    .map(str::to_owned),
-                max_model_len: self.max_model_len.map_or(0, NonZeroU32::get),
-                dtype: self.dtype,
-                quantization: self.quantization.clone(),
-                generation_limits: Default::default(),
-                bos: 0,
-                eos: Vec::new(),
-            },
-            parallel: proto::config::ParallelConfig {
-                tensor_parallel_size: self.tensor_parallel_size,
-                data_parallel_size: self.data_parallel_size,
-                engine_host,
-                worker_groups,
-            },
-            max_running_requests: self.max_running_requests,
-            max_num_batched_tokens: self.max_num_batched_tokens,
-            max_logprobs: self.max_logprobs,
-            device: self.device_config.clone(),
-            scheduler: self.scheduler_config.clone(),
-            media: self.media_config.clone(),
-            mem_fraction_static: self.mem_fraction_static,
-            load: self.load_config.clone(),
-            kv_cache: self.kv_cache_config.clone(),
-            moe: self.moe_config.clone(),
-            cuda_graph: self.cuda_graph_config.clone(),
-            compile: self.compile_config.clone(),
-            worker: self.worker_config.clone(),
-            speculative: self.speculative_config.clone(),
-            video: self.video_config.clone(),
-            profiling: self.profiling_config.clone(),
-            kv_events: self.kv_events_config.clone(),
-            package: self.package.clone(),
-        })
-    }
+/// The configuration this deployment's epoch engines are built from.
+///
+/// The engines' build is this daemon's own, [`proto::BUILD`]: a daemon starts every engine
+/// from its own image. An epoch a daemon of another image started states the build its
+/// engines reported, so a configuration of this build differs from it (`epoch::change`).
+pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineConfig> {
+    let engine_host = config
+        .engine_host
+        .clone()
+        .unwrap_or_else(|| leader_host(config));
+    let worker_groups = match &config.worker_groups {
+        Some(stated) => proto::config::WorkerGroupConfig::place(stated.clone(), &engine_host)
+            .context("placing `worker_groups`")?,
+        None => proto::config::WorkerGroupConfig::shorthand(
+            &engine_host,
+            &config.device_config,
+            config.tensor_parallel_size.get(),
+            config.data_parallel_size.get(),
+        )?,
+    };
+    Ok(proto::config::EngineConfig {
+        executable: proto::BUILD.to_owned(),
+        model: proto::config::ModelConfig {
+            // The stated sources; the leader resolves each to the directory its engines
+            // open when it reads the checkpoint (`Leader::prepare`).
+            model: model(config).to_owned(),
+            base: None,
+            lora_path: stated(config.lora.as_deref(), config.lora_dir.as_deref())
+                .map(str::to_owned),
+            max_model_len: config.max_model_len.map_or(0, NonZeroU32::get),
+            dtype: config.dtype,
+            quantization: config.quantization.clone(),
+            generation_limits: Default::default(),
+            bos: 0,
+            eos: Vec::new(),
+        },
+        parallel: proto::config::ParallelConfig {
+            tensor_parallel_size: config.tensor_parallel_size,
+            data_parallel_size: config.data_parallel_size,
+            engine_host,
+            worker_groups,
+        },
+        max_running_requests: config.max_running_requests,
+        max_num_batched_tokens: config.max_num_batched_tokens,
+        max_logprobs: config.max_logprobs,
+        device: config.device_config.clone(),
+        scheduler: config.scheduler_config.clone(),
+        media: config.media_config.clone(),
+        mem_fraction_static: config.mem_fraction_static,
+        load: config.load_config.clone(),
+        kv_cache: config.kv_cache_config.clone(),
+        moe: config.moe_config.clone(),
+        cuda_graph: config.cuda_graph_config.clone(),
+        compile: config.compile_config.clone(),
+        worker: config.worker_config.clone(),
+        speculative: config.speculative_config.clone(),
+        video: config.video_config.clone(),
+        profiling: config.profiling_config.clone(),
+        kv_events: config.kv_events_config.clone(),
+        package: config.package.clone(),
+    })
+}
 
-    /// The configured model as it is stated: the repository (`model`) or the
-    /// directory (`model_dir`).
-    ///
-    /// Empty while unstated; [`Config::validate`] refuses that.
-    pub fn model(&self) -> &str {
-        stated(self.model.as_deref(), self.model_dir.as_deref()).unwrap_or_default()
-    }
+/// The configured model as it is stated: the repository (`model`) or the
+/// directory (`model_dir`).
+///
+/// Empty while unstated; [`validate`] refuses that.
+pub fn model(config: &Config) -> &str {
+    stated(config.model.as_deref(), config.model_dir.as_deref()).unwrap_or_default()
+}
 
-    /// Whether the configuration states a model, as a repository or a directory.
-    pub fn states_model(&self) -> bool {
-        self.model.is_some() || self.model_dir.is_some()
-    }
+/// Whether the configuration states a model, as a repository or a directory.
+fn states_model(config: &Config) -> bool {
+    config.model.is_some() || config.model_dir.is_some()
+}
 
-    /// Where the configured model lies ([`Source`]).
-    ///
-    /// # Errors
-    ///
-    /// Fails when neither or both of `model` and `model_dir` are stated, or
-    /// `model` names no repository.
-    pub fn model_source(&self) -> anyhow::Result<Source> {
-        source("model", self.model.as_deref(), self.model_dir.as_deref())?
-            .context("the configuration states no model: name MODEL or set `model_dir`")
-    }
+/// The single model name the API serves: `served_model_name`, else the model.
+pub fn served_model_name(config: &Config) -> &str {
+    config
+        .served_model_name
+        .as_deref()
+        .unwrap_or_else(|| model(config))
+}
 
-    /// Where the configured adapter lies ([`Source`]); `None` when the
-    /// configuration states none.
-    ///
-    /// # Errors
-    ///
-    /// Fails when both `lora` and `lora_dir` are stated, or `lora` names no
-    /// repository.
-    pub fn adapter_source(&self) -> anyhow::Result<Option<Source>> {
-        source("lora", self.lora.as_deref(), self.lora_dir.as_deref())
+/// Checks the rules the option types cannot express on their own.
+///
+/// `stated` records the paths the operator set, so the rank layout
+/// shorthand is refused beside `worker_groups`. Rules that need the
+/// served model's family run at startup instead
+/// ([`refuse_foreign_options`]).
+///
+/// # Errors
+///
+/// Fails when `model` is unset, `mem_fraction_static` lies outside
+/// (0, 1], a rank layout-shorthand option is stated with `worker_groups`, the
+/// server host or Unix socket path is blank, or
+/// `video_config.max_seconds` lies outside the durations the video API
+/// admits.
+pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        states_model(config),
+        "the package names no model: set `model` or `model_dir` in its `[package.metadata.uniserve]`"
+    );
+    // Every scheduler binds the KV events' endpoints offset by its number from the first's.
+    let events = &config.kv_events_config;
+    for (name, endpoint) in [
+        ("endpoint", &events.endpoint),
+        ("replay_endpoint", &events.replay_endpoint),
+    ] {
+        if let Some(endpoint) = endpoint {
+            anyhow::ensure!(
+                proto::config::KvEventsConfig::offset(endpoint, 0).is_some(),
+                "`kv_events_config.{name}` {endpoint} is no `tcp://<host>:<port>` endpoint"
+            );
+        }
     }
-
-    /// The single model name the API serves: `served_model_name`, else the
-    /// model.
-    pub fn served_model_name(&self) -> &str {
-        self.served_model_name
-            .as_deref()
-            .unwrap_or_else(|| self.model())
+    let mut hosts = std::collections::BTreeSet::new();
+    for host in &config.hosts {
+        anyhow::ensure!(!host.trim().is_empty(), "`hosts` names an empty host");
+        anyhow::ensure!(hosts.insert(host), "`hosts` names {host} twice");
     }
-
-    /// Checks the rules the option types cannot express on their own.
-    ///
-    /// `stated` records the paths the operator set, so the rank layout
-    /// shorthand is refused beside `worker_groups`. Rules that need the
-    /// served model's family run at startup instead
-    /// ([`Stated::refuse_foreign_options`]).
-    ///
-    /// # Errors
-    ///
-    /// Fails when `model` is unset, `mem_fraction_static` lies outside
-    /// (0, 1], a rank layout-shorthand option is stated with `worker_groups`, the
-    /// server host or Unix socket path is blank, or
-    /// `video_config.max_seconds` lies outside the durations the video API
-    /// admits.
-    pub fn validate(&self, stated: &Stated) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.hosts.len() < 2 || config.admin_config.join != 0,
+        "`admin_config.join` is the port the other nodes reach the leader at: a deployment of \
+         several nodes states a fixed one"
+    );
+    // An adapter is named as a request's model, which the served model's name already is.
+    for (name, path) in &config.adapters {
         anyhow::ensure!(
-            self.states_model(),
-            "the package names no model: set `model` or `model_dir` in its `[package.metadata.uniserve]`"
+            !name.is_empty(),
+            "`adapters` names an adapter by an empty name"
         );
-        // Every scheduler binds the KV events' endpoints offset by its number from the first's.
-        let events = &self.kv_events_config;
-        for (name, endpoint) in [
-            ("endpoint", &events.endpoint),
-            ("replay_endpoint", &events.replay_endpoint),
-        ] {
-            if let Some(endpoint) = endpoint {
-                anyhow::ensure!(
-                    proto::config::KvEventsConfig::offset(endpoint, 0).is_some(),
-                    "`kv_events_config.{name}` {endpoint} is no `tcp://<host>:<port>` endpoint"
-                );
-            }
-        }
-        let mut hosts = std::collections::BTreeSet::new();
-        for host in &self.hosts {
-            anyhow::ensure!(!host.trim().is_empty(), "`hosts` names an empty host");
-            anyhow::ensure!(hosts.insert(host), "`hosts` names {host} twice");
-        }
         anyhow::ensure!(
-            self.hosts.len() < 2 || self.admin_config.join != 0,
-            "`admin_config.join` is the port the other nodes reach the leader at: a deployment of \
-             several nodes states a fixed one"
+            name != served_model_name(config),
+            "`adapters.{name}` is the served model's name: name the adapter otherwise"
         );
-        // An adapter is named as a request's model, which the served model's name already is.
-        for (name, path) in &self.adapters {
-            anyhow::ensure!(
-                !name.is_empty(),
-                "`adapters` names an adapter by an empty name"
-            );
-            anyhow::ensure!(
-                name != self.served_model_name(),
-                "`adapters.{name}` is the served model's name: name the adapter otherwise"
-            );
-            anyhow::ensure!(
-                !path.is_empty(),
-                "`adapters.{name}` states no directory of the adapter"
-            );
-        }
-        // A zero watchdog bound would report every job as it starts, and a zero report period
-        // would report at every turn of a control loop, whether a start or a change states it.
-        for (name, value) in [
-            ("watchdog_timeout", self.worker_config.watchdog_timeout),
-            ("report_period", self.worker_config.report_period),
-        ] {
-            anyhow::ensure!(
-                !value.is_zero(),
-                "invalid `worker_config.{name}`: it must be positive"
-            );
-        }
-        // A token bound the deployment states above its own graph buckets is
-        // refused here, by the option, before any weight loads: the engine
-        // admits no batch larger than its largest captured bucket, so a step
-        // could never use what the bound states. A stated value is never
-        // clamped — the deployment either means it or is wrong.
-        // A checkpoint is stated once; the resolver checks a repository's name when it resolves
-        // the checkpoint (`Config::model_source`).
-        for (name, repository, directory) in [
-            ("model", self.model.is_some(), self.model_dir.is_some()),
-            ("lora", self.lora.is_some(), self.lora_dir.is_some()),
-        ] {
-            anyhow::ensure!(
-                !(repository && directory),
-                "`{name}` and `{name}_dir` both state one checkpoint: state one of them"
-            );
-        }
-        let graphs = &self.cuda_graph_config;
-        increasing(
-            "cuda_graph_config.decode_batch_sizes",
-            &graphs.decode_batch_sizes,
-        )?;
-        increasing(
-            "cuda_graph_config.prefill_token_sizes",
-            &graphs.prefill_token_sizes,
-        )?;
-        increasing(
-            "video_config.text_capacities",
-            &self.video_config.text_capacities,
-        )?;
-        let tiers = self.cuda_graph_config.tiers();
-        let mut token_bounds = Vec::new();
-        if let Some(budget) = self.max_num_batched_tokens {
-            token_bounds.push((
-                "max_num_batched_tokens",
-                u32::try_from(budget.get()).unwrap_or(u32::MAX),
-            ));
-        }
-        if let Some(chunk) = self.scheduler_config.chunked_prefill_size {
-            token_bounds.push((
-                "scheduler_config.chunked_prefill_size",
-                u32::try_from(chunk.get()).unwrap_or(u32::MAX),
-            ));
-        }
-        if let Some(ceiling) = tiers.tokens {
-            for (option, value) in token_bounds {
-                anyhow::ensure!(
-                    value <= ceiling,
-                    "`{option}` is {value}, above the {ceiling} tokens the deployment's captured \
-                     graphs bound a batch to: the engine admits no batch larger than its largest \
-                     bucket. State a bound at or below {ceiling}, or capture a larger bucket in \
-                     `cuda_graph_config`"
-                );
-            }
-        }
-        // A batch of requests is bounded by the largest *decode* graph, which is
-        // a row count: a prefill graph's token count says nothing about how many
-        // requests a decode step may hold.
-        if let Some(ceiling) = tiers.rows {
-            let batch = u32::try_from(self.scheduler_config.max_batch.get()).unwrap_or(u32::MAX);
-            // A batch the deployment leaves unstated follows the buckets (a step's budget takes
-            // the smaller of the two), so only a stated batch can be outside it.
-            anyhow::ensure!(
-                batch <= ceiling || !stated.contains("scheduler_config.max_batch"),
-                "`scheduler_config.max_batch` is {batch}, above the {ceiling} requests the \
-                 deployment's captured decode graphs bound a batch to: the engine admits no batch \
-                 wider than its largest decode bucket. State a batch at or below {ceiling}, or capture a \
-                 larger decode bucket in `cuda_graph_config`"
-            );
-        }
-        if let Some(slowdown) = self.update_config.transfer_slowdown {
-            anyhow::ensure!(
-                slowdown.is_finite() && slowdown > 0.0,
-                "invalid `update_config.transfer_slowdown`: {slowdown} must be positive"
-            );
-        }
         anyhow::ensure!(
-            !self.update_config.baseline.is_zero(),
-            "invalid `update_config.baseline`: a baseline spans some time"
+            !path.is_empty(),
+            "`adapters.{name}` states no directory of the adapter"
         );
-        let drain = self.update_config.drain_s;
+    }
+    // A zero watchdog bound would report every job as it starts, and a zero report period
+    // would report at every turn of a control loop, whether a start or a change states it.
+    for (name, value) in [
+        ("watchdog_timeout", config.worker_config.watchdog_timeout),
+        ("report_period", config.worker_config.report_period),
+    ] {
         anyhow::ensure!(
-            drain.is_finite() && drain >= 0.0,
-            "invalid `update_config.drain_s`: {drain} must be a number of seconds, zero or more"
+            !value.is_zero(),
+            "invalid `worker_config.{name}`: it must be positive"
         );
-        let rollback = &self.update_config.rollback;
-        if let Some(rate) = rollback.failure_rate {
-            anyhow::ensure!(
-                rate.is_finite() && rate > 0.0 && rate <= 1.0,
-                "invalid `update_config.rollback.failure_rate`: {rate} must be in (0, 1]"
-            );
-        }
-        for (name, ratio) in [
-            ("step_time_regression", rollback.step_time_regression),
-            ("throughput_regression", rollback.throughput_regression),
-        ] {
-            if let Some(ratio) = ratio {
-                anyhow::ensure!(
-                    ratio.is_finite() && ratio > 0.0,
-                    "invalid `update_config.rollback.{name}`: {ratio} must be positive"
-                );
-                anyhow::ensure!(
-                    rollback.window.is_some_and(|window| !window.is_zero()),
-                    "`update_config.rollback.{name}` is measured over \
-                     `update_config.rollback.window`: set it"
-                );
-            }
-        }
-        for (name, bound) in &rollback.metrics {
-            anyhow::ensure!(
-                bound.is_finite() && *bound >= 0.0,
-                "invalid `update_config.rollback.metrics.{name}`: {bound} must be a number, zero \
-                 or more"
-            );
-        }
-        // The shorthand puts its ranks, in rank order, on the CUDA devices
-        // the order names (the engine refuses two ranks of a host on one).
-        let devices = &self.device_config.devices;
-        if !devices.is_empty() {
-            let ranks = self.tensor_parallel_size.get() * self.data_parallel_size.get();
-            anyhow::ensure!(
-                self.device_config.device == proto::config::DeviceKind::Cuda,
-                "`device_config.devices` orders CUDA devices: `device_config.device` is `{}`",
-                self.device_config.device
-            );
-            anyhow::ensure!(
-                devices.len() == ranks,
-                "`device_config.devices` names {} devices for the {ranks} ranks of \
-                 `tensor_parallel_size` × `data_parallel_size`",
-                devices.len()
-            );
-        }
-        // Each rank grants itself this share of every device's total
-        // storage, so any finite value in (0, 1] is meaningful.
+    }
+    // A checkpoint is stated once; the resolver checks a repository's name when it resolves
+    // the checkpoint (`api::model::assets::model_source`).
+    for (name, repository, directory) in [
+        ("model", config.model.is_some(), config.model_dir.is_some()),
+        ("lora", config.lora.is_some(), config.lora_dir.is_some()),
+    ] {
         anyhow::ensure!(
-            self.mem_fraction_static.is_finite()
-                && self.mem_fraction_static > 0.0
-                && self.mem_fraction_static <= 1.0,
-            "invalid `mem_fraction_static`: {} must be finite and in (0, 1]",
-            self.mem_fraction_static
+            !(repository && directory),
+            "`{name}` and `{name}_dir` both state one checkpoint: state one of them"
         );
-        if self.worker_groups.is_some()
-            && let Some((option, _)) = Self::scoped_options()
-                .find(|(path, scope)| *scope == Scope::Shorthand && stated.contains(path))
-        {
-            anyhow::bail!(
-                "`{option}` places ranks without a deployment layout; the stated `worker_groups` \
-                 place their own ranks"
-            );
-        }
-        // A stated key is the token itself: an empty one would admit an empty bearer token.
-        anyhow::ensure!(
-            self.server_config
-                .api_key
-                .as_ref()
-                .is_none_or(|key| !key.is_empty()),
-            "`server_config.api_key` must not be empty"
-        );
-        // The daemon binds `admin_config`'s address, so an empty one fails
-        // here rather than at the bind.
-        let admin = &self.admin_config;
-        match &admin.uds {
-            Some(path) => anyhow::ensure!(
-                !path.trim().is_empty(),
-                "`admin_config.uds` must not be empty"
-            ),
-            None => anyhow::ensure!(
-                !admin.host.trim().is_empty(),
-                "`admin_config.host` must not be empty"
-            ),
-        }
-        // The model holds the capacity to its own bounds when its processor
-        // is bound; a duration that is no positive number admits nothing.
-        if let Some(seconds) = self.video_config.max_seconds {
+    }
+    let graphs = &config.cuda_graph_config;
+    increasing(
+        "cuda_graph_config.decode_batch_sizes",
+        &graphs.decode_batch_sizes,
+    )?;
+    increasing(
+        "cuda_graph_config.prefill_token_sizes",
+        &graphs.prefill_token_sizes,
+    )?;
+    increasing(
+        "video_config.text_capacities",
+        &config.video_config.text_capacities,
+    )?;
+    let tiers = config.cuda_graph_config.tiers();
+    let mut token_bounds = Vec::new();
+    if let Some(budget) = config.max_num_batched_tokens {
+        token_bounds.push((
+            "max_num_batched_tokens",
+            u32::try_from(budget.get()).unwrap_or(u32::MAX),
+        ));
+    }
+    if let Some(chunk) = config.scheduler_config.chunked_prefill_size {
+        token_bounds.push((
+            "scheduler_config.chunked_prefill_size",
+            u32::try_from(chunk.get()).unwrap_or(u32::MAX),
+        ));
+    }
+    if let Some(ceiling) = tiers.tokens {
+        for (option, value) in token_bounds {
             anyhow::ensure!(
-                seconds.is_finite() && seconds > 0.0,
-                "`video_config.max_seconds` must be a positive number of seconds, got {seconds}"
+                value <= ceiling,
+                "`{option}` is {value}, above the {ceiling} tokens the deployment's captured \
+                 graphs bound a batch to: the engine admits no batch larger than its largest \
+                 bucket. State a bound at or below {ceiling}, or capture a larger bucket in \
+                 `cuda_graph_config`"
             );
         }
-        Ok(())
     }
-
-    /// This node's place in the deployment: its own host name found in `hosts`, or, for a
-    /// deployment that lists no hosts, the one node on this host.
-    ///
-    /// # Errors
-    ///
-    /// Fails when `hosts` lists hosts and this host's name is not one of them.
-    pub fn identity(&self) -> anyhow::Result<Identity> {
-        Identity::of(&self.hosts, &this_host(), self.admin_config.join)
+    // A batch of requests is bounded by the largest *decode* graph, which is
+    // a row count: a prefill graph's token count says nothing about how many
+    // requests a decode step may hold.
+    if let Some(ceiling) = tiers.rows {
+        let batch = u32::try_from(config.scheduler_config.max_batch.get()).unwrap_or(u32::MAX);
+        // A batch the deployment leaves unstated follows the buckets (a step's budget takes
+        // the smaller of the two), so only a stated batch can be outside it.
+        anyhow::ensure!(
+            batch <= ceiling || !stated.contains("scheduler_config.max_batch"),
+            "`scheduler_config.max_batch` is {batch}, above the {ceiling} requests the \
+             deployment's captured decode graphs bound a batch to: the engine admits no batch \
+             wider than its largest decode bucket. State a batch at or below {ceiling}, or capture a \
+             larger decode bucket in `cuda_graph_config`"
+        );
     }
-
-    /// The leader's host: the first of `hosts`, or this host for a deployment that lists none.
-    pub fn leader_host(&self) -> String {
-        self.hosts.first().cloned().unwrap_or_else(this_host)
+    if let Some(slowdown) = config.update_config.transfer_slowdown {
+        anyhow::ensure!(
+            slowdown.is_finite() && slowdown > 0.0,
+            "invalid `update_config.transfer_slowdown`: {slowdown} must be positive"
+        );
     }
-
-    /// The leader's request socket, which its engine processes connect back
-    /// to: this process's own, in the daemon's instance directory `instance`. An exec's
-    /// next serves in the previous image's instance beside it, so each daemon process names
-    /// its own.
-    pub fn request_socket(&self, instance: &Path) -> PathBuf {
-        instance.join(format!("requests.{}.sock", std::process::id()))
+    anyhow::ensure!(
+        !config.update_config.baseline.is_zero(),
+        "invalid `update_config.baseline`: a baseline spans some time"
+    );
+    let drain = config.update_config.drain_s;
+    anyhow::ensure!(
+        drain.is_finite() && drain >= 0.0,
+        "invalid `update_config.drain_s`: {drain} must be a number of seconds, zero or more"
+    );
+    let rollback = &config.update_config.rollback;
+    if let Some(rate) = rollback.failure_rate {
+        anyhow::ensure!(
+            rate.is_finite() && rate > 0.0 && rate <= 1.0,
+            "invalid `update_config.rollback.failure_rate`: {rate} must be in (0, 1]"
+        );
     }
-
-    /// The options of this node's daemon of the deployment `deployment`, whose runtime directory
-    /// is `runtime`. The leader's process socket lies in the daemon's instance directory
-    /// `instance`; the deployment's Storage Server on the node serves with the deployment's
-    /// [`Config::storage_settings`].
-    pub fn daemon_options(
-        &self,
-        identity: &Identity,
-        instance: &Path,
-        runtime: service::RuntimeDirectory,
-        deployment: &str,
-    ) -> DaemonOptions {
-        DaemonOptions {
-            deployment: deployment.to_owned(),
-            runtime,
-            gpus: crate::supervision::gpus::node(),
-            nnodes: identity.nodes,
-            node_rank: identity.rank,
-            host: identity.host.clone(),
-            dist_init_addr: identity.join.clone(),
-            socket: instance.join("process.sock"),
-            join_timeout: crate::supervision::JOIN_TIMEOUT,
-            storage: self.storage_settings(),
-            image: PathBuf::from(crate::supervision::RUNNING_IMAGE),
+    for (name, ratio) in [
+        ("step_time_regression", rollback.step_time_regression),
+        ("throughput_regression", rollback.throughput_regression),
+    ] {
+        if let Some(ratio) = ratio {
+            anyhow::ensure!(
+                ratio.is_finite() && ratio > 0.0,
+                "invalid `update_config.rollback.{name}`: {ratio} must be positive"
+            );
+            anyhow::ensure!(
+                rollback.window.is_some_and(|window| !window.is_zero()),
+                "`update_config.rollback.{name}` is measured over \
+                 `update_config.rollback.window`: set it"
+            );
         }
     }
-
-    /// The settings of the Storage Server of every host the deployment serves on: its
-    /// `storage_config`, with the Mooncake connector `kv_cache_config.mooncake` states. A
-    /// deployment of several nodes has its servers accept other hosts on every interface, on a
-    /// port each picks, unless `storage_config.tcp` states an endpoint: the other nodes'
-    /// Transfer Servers read their storage.
-    pub fn storage_settings(&self) -> storage::Settings {
-        let mut server = self.storage_config.clone();
-        if server.tcp.is_none() && self.hosts.len() > 1 {
-            server.tcp = Some(service::Endpoint::Tcp {
-                host: std::net::Ipv4Addr::UNSPECIFIED.to_string(),
-                port: 0,
-            });
-        }
-        storage::Settings {
-            server,
-            connector: self.kv_cache_config.mooncake.clone(),
-        }
+    for (name, bound) in &rollback.metrics {
+        anyhow::ensure!(
+            bound.is_finite() && *bound >= 0.0,
+            "invalid `update_config.rollback.metrics.{name}`: {bound} must be a number, zero \
+             or more"
+        );
     }
+    // The shorthand puts its ranks, in rank order, on the CUDA devices
+    // the order names (the engine refuses two ranks of a host on one).
+    let devices = &config.device_config.devices;
+    if !devices.is_empty() {
+        let ranks = config.tensor_parallel_size.get() * config.data_parallel_size.get();
+        anyhow::ensure!(
+            config.device_config.device == proto::config::DeviceKind::Cuda,
+            "`device_config.devices` orders CUDA devices: `device_config.device` is `{}`",
+            config.device_config.device
+        );
+        anyhow::ensure!(
+            devices.len() == ranks,
+            "`device_config.devices` names {} devices for the {ranks} ranks of \
+             `tensor_parallel_size` × `data_parallel_size`",
+            devices.len()
+        );
+    }
+    // Each rank grants itself this share of every device's total
+    // storage, so any finite value in (0, 1] is meaningful.
+    anyhow::ensure!(
+        config.mem_fraction_static.is_finite()
+            && config.mem_fraction_static > 0.0
+            && config.mem_fraction_static <= 1.0,
+        "invalid `mem_fraction_static`: {} must be finite and in (0, 1]",
+        config.mem_fraction_static
+    );
+    if config.worker_groups.is_some()
+        && let Some((option, _)) = scoped_options()
+            .find(|(path, scope)| *scope == Scope::Shorthand && stated.contains(path))
+    {
+        anyhow::bail!(
+            "`{option}` places ranks without a deployment layout; the stated `worker_groups` \
+             place their own ranks"
+        );
+    }
+    // A stated key is the token itself: an empty one would admit an empty bearer token.
+    anyhow::ensure!(
+        config
+            .server_config
+            .api_key
+            .as_ref()
+            .is_none_or(|key| !key.is_empty()),
+        "`server_config.api_key` must not be empty"
+    );
+    // The daemon binds `admin_config`'s address, so an empty one fails
+    // here rather than at the bind.
+    let admin = &config.admin_config;
+    match &admin.uds {
+        Some(path) => anyhow::ensure!(
+            !path.trim().is_empty(),
+            "`admin_config.uds` must not be empty"
+        ),
+        None => anyhow::ensure!(
+            !admin.host.trim().is_empty(),
+            "`admin_config.host` must not be empty"
+        ),
+    }
+    // The model holds the capacity to its own bounds when its processor
+    // is bound; a duration that is no positive number admits nothing.
+    if let Some(seconds) = config.video_config.max_seconds {
+        anyhow::ensure!(
+            seconds.is_finite() && seconds > 0.0,
+            "`video_config.max_seconds` must be a positive number of seconds, got {seconds}"
+        );
+    }
+    Ok(())
+}
+
+/// This node's place in the deployment: its own host name found in `hosts`, or, for a
+/// deployment that lists no hosts, the one node on this host.
+///
+/// # Errors
+///
+/// Fails when `hosts` lists hosts and this host's name is not one of them.
+pub fn identity(config: &Config) -> anyhow::Result<Identity> {
+    Identity::of(&config.hosts, &this_host(), config.admin_config.join)
+}
+
+/// The leader's host: the first of `hosts`, or this host for a deployment that lists none.
+pub fn leader_host(config: &Config) -> String {
+    config.hosts.first().cloned().unwrap_or_else(this_host)
 }
 
 /// How a change of `storage_config` from `previous` to `next` takes effect: at the next step when

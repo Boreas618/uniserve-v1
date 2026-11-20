@@ -34,10 +34,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::input::Processor;
 use crate::api::model::{ChatFeatures, ModelConfig, SamplingDefaults};
-use crate::api::openai::video_jobs::VideoJobs;
 use crate::api::tokenizer::DynTokenizer;
 use crate::config::{Config, LoggingConfig, ServerConfig, VideoJobConfig};
 use crate::engine::client::{EngineClient, EngineInfo, EngineState};
+use crate::http::handlers::video_jobs::VideoJobs;
 use crate::leader::Leader;
 
 /// Served model name the test engines serve under.
@@ -55,10 +55,13 @@ pub(crate) fn router(engine: impl Into<Arc<Leader>>) -> Router {
 /// The daemon's router over `engine` under `server`, with the HTTP body limit
 /// for the video submission routes and default video job options.
 pub(crate) fn router_with(engine: impl Into<Arc<Leader>>, server: &ServerConfig) -> Router {
+    let engine = engine.into();
+    let recorder = engine.recorder().clone();
     let jobs = VideoJobs::new(VideoJobConfig::default(), CancellationToken::new());
     crate::http::router(
-        engine.into(),
+        engine,
         Arc::new(jobs),
+        recorder,
         server,
         server.max_request_body,
         Arc::new(crate::http::handoff::Handoff::new()),
@@ -147,9 +150,9 @@ pub(crate) fn fake_engine(
         info,
         state,
         crate::leader::stats_sink(
-            std::sync::Arc::new(crate::observe::Observer::new(crate::observe::span(
-                &crate::config::UpdateConfig::default(),
-            ))),
+            std::sync::Arc::new(crate::updates::observe::Observer::new(
+                crate::updates::observe::span(&crate::config::UpdateConfig::default()),
+            )),
             recorder(),
             0,
         ),
@@ -361,10 +364,7 @@ pub(crate) fn scripted_client_with(
 /// context and `<|im_end|>` (2) its end of sequence.
 pub(crate) fn test_model(family: &str) -> ModelConfig {
     let declared = crate::api::test_support::processors()
-        .families()
-        .iter()
-        .find(|declared| declared.id == family)
-        .cloned()
+        .family(family)
         .expect("the tests' program serves the family");
     let chat = matches!(
         declared.serving,
@@ -433,7 +433,7 @@ pub(crate) fn leader_with(
         tokenizer,
         binding,
         video,
-        clients[0].info().limits.clone(),
+        clients[0].capabilities().limits,
     )
     .unwrap();
     let options = Config {
@@ -445,16 +445,19 @@ pub(crate) fn leader_with(
         },
         ..options
     };
-    let observer = std::sync::Arc::new(crate::observe::Observer::new(crate::observe::span(
-        &options.update_config,
-    )));
+    let observer = std::sync::Arc::new(crate::updates::observe::Observer::new(
+        crate::updates::observe::span(&options.update_config),
+    ));
+    let (updater, epochs) = test_updater_with_epochs();
     Leader::new(
         clients,
         processor,
+        crate::api::test_support::processors(),
         &options,
         observer,
         recorder(),
-        test_updater(),
+        updater,
+        epochs,
     )
     .unwrap()
 }
@@ -628,7 +631,7 @@ pub(crate) struct Engines {
     exits: std::sync::mpsc::Sender<proto::process::Exit>,
     greetings: std::sync::mpsc::Sender<crate::supervision::Greeting>,
     /// The engines the leader's service started for the daemon's engine control.
-    controlled: std::sync::mpsc::Sender<crate::supervision::processes::Start>,
+    controlled: std::sync::mpsc::Sender<crate::supervision::Start>,
     /// What the fake nodes refuse, from the next request on ([`Self::refuse`]).
     refusals: Arc<std::sync::Mutex<testkit::process::Refusals>>,
     /// What each engine the leader spawns is armed with before its start ends
@@ -726,7 +729,7 @@ impl Engines {
     /// service starts one for the daemon's engine control: the service tells of its start, and
     /// the engine greets with `build` and reports that it serves.
     pub(crate) fn start_controlled(&mut self, host: &str, generation: u64, build: &str) {
-        let _ = self.controlled.send(crate::supervision::processes::Start {
+        let _ = self.controlled.send(crate::supervision::Start {
             host: host.to_owned(),
             group: "engine".to_owned(),
             rank: 0,
@@ -834,7 +837,7 @@ impl Engines {
     /// The leader's service tells of the start of the engine of launch generation `generation`
     /// on `host`, which the daemon's engine control started, as a relaunch's owner starts one.
     pub(crate) fn started(&self, host: &str, generation: u64) {
-        let _ = self.controlled.send(crate::supervision::processes::Start {
+        let _ = self.controlled.send(crate::supervision::Start {
             host: host.to_owned(),
             group: "engine".to_owned(),
             rank: 0,
@@ -939,7 +942,8 @@ impl Engines {
 /// An updater over fresh epoch records whose engines and nodes are fakes
 /// nobody plays: the leaders the crate's tests build start no update, and
 /// `updates::tests` drives one.
-pub(crate) fn test_updater() -> Arc<crate::updates::Updater> {
+pub(crate) fn test_updater_with_epochs() -> (Arc<crate::updates::Updater>, Arc<crate::epoch::Epochs>)
+{
     let epochs = Arc::new(crate::epoch::Epochs::default());
     let (_engines, link) = Engines::link(testkit::process::Refusals::default());
     let processes = crate::supervision::processes::Processes::new(
@@ -948,7 +952,10 @@ pub(crate) fn test_updater() -> Arc<crate::updates::Updater> {
         link,
         recorder(),
     );
-    Arc::new(crate::updates::Updater::new(epochs, processes))
+    (
+        Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes)),
+        epochs,
+    )
 }
 
 /// A deployment name no other test of this process uses, for the command's socket a test's node

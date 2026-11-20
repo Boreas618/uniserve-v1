@@ -54,7 +54,7 @@ pub(crate) use crate::api::body::{Session, Step};
 pub(crate) use proto::handoff::stream::Application;
 
 use crate::api::body::Document;
-use crate::api::openai::error::ApiError;
+use crate::api::openai::ApiError;
 use crate::http::handoff::Registration;
 
 /// The comment a streamed response writes while it waits for its engine.
@@ -207,9 +207,10 @@ impl ResponseStream {
             None => self.frames.recv().await,
         };
         produced.unwrap_or_else(|| {
-            Err(Document::error(&ApiError::server_error(
+            Err(ApiError::server_error(
                 "the response ended before it wrote its document".to_owned(),
-            )))
+            )
+            .to_document())
         })
     }
 
@@ -219,7 +220,7 @@ impl ResponseStream {
     async fn expired(&mut self, error: ApiError) -> Result<Bytes, Document> {
         // A driver that already ended has no request left to cancel.
         let _ = self.control.send(Control::Abort).await;
-        Err(Document::error(&error))
+        Err(error.to_document())
     }
 
     /// The next body frame; `None` once the body ended.

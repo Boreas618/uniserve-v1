@@ -94,10 +94,10 @@ impl ClaimHolder {
         }
     }
 
-    /// The settings of the deployment's storage server, which the leader gives every claim that
-    /// states none, so that the storage server each node starts for it serves with them.
-    pub(crate) fn settings(&self) -> &storage::Settings {
-        &self.settings
+    /// The deployment's default Storage Server settings in wire form, which the leader fills into
+    /// any claim that states none so that every node's server starts with them.
+    pub(crate) fn default_storage_settings(&self) -> proto::process::StorageSettings {
+        (&self.settings).into()
     }
 
     /// The socket of the deployment's storage server on this node.

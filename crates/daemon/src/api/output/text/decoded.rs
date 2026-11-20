@@ -20,9 +20,9 @@ use tracing::{Level, debug, trace};
 
 use super::logprobs::{decode_logprobs, decode_prompt_logprobs};
 use crate::api::error::Error;
-use crate::api::output::events::{FinishReason, StopReason};
 use crate::api::tokenizer::{DynTokenizer, IncrementalDecoder};
 use proto::handoff::{DecodedLogprobs, DecodedPromptLogprobs};
+use proto::request::{FinishReason, StopReason};
 
 /// Decoded output of one generation request.
 ///
@@ -523,7 +523,7 @@ impl DecodeStream {
             return Err(Error::EmptyPrompt { request_id });
         }
         let decoder = match &state.decoder {
-            Some(decoder) => IncrementalDecoder::resume(decoder, Arc::clone(&tokenizer)),
+            Some(decoder) => tokenizer.resume_decode_stream(decoder),
             None => tokenizer.create_decode_stream(
                 &prompt_token_ids,
                 options.skip_special_tokens,

@@ -166,9 +166,18 @@ impl Processors {
         self.digest.as_deref().unwrap_or(BUILTIN)
     }
 
-    /// The families the built-in processor serves.
-    pub fn families(&self) -> &[Family] {
-        &self.declared
+    /// The number of families the built-in processor serves.
+    pub fn family_count(&self) -> usize {
+        self.declared.len()
+    }
+
+    /// Finds a declared family by id (used by crate tests).
+    #[cfg(test)]
+    pub(crate) fn family(&self, id: &str) -> Option<Family> {
+        self.declared
+            .iter()
+            .find(|declared| declared.id == id)
+            .cloned()
     }
 
     /// The root files the families declare their classes in, each once.
@@ -368,11 +377,6 @@ impl std::fmt::Debug for Binding {
 }
 
 impl Binding {
-    /// The processors it is bound among.
-    pub fn processors(&self) -> &Arc<Processors> {
-        &self.processors
-    }
-
     /// The bound family's declaration.
     pub fn family(&self) -> Option<&Family> {
         self.processors
@@ -381,9 +385,20 @@ impl Binding {
             .find(|family| family.id == self.bind.family)
     }
 
-    /// The facts the binding states.
-    pub fn facts(&self) -> &Bound {
-        &self.facts
+    /// The bound chat family's facts; `None` for a video binding.
+    pub fn chat_facts(&self) -> Option<&scheduling::processing::ChatFacts> {
+        match &self.facts {
+            Bound::Chat(facts) => Some(facts),
+            Bound::Video(_) => None,
+        }
+    }
+
+    /// The bound video family's facts; `None` for a chat binding.
+    pub fn video_facts(&self) -> Option<scheduling::processing::video::Facts> {
+        match &self.facts {
+            Bound::Video(facts) => Some(facts.clone()),
+            Bound::Chat(_) => None,
+        }
     }
 
     /// What tells the processor of this binding's sessions apart: a parser's state saved by one
@@ -393,6 +408,29 @@ impl Binding {
             Some(_) => self.processors.identity(),
             None => BUILTIN,
         }
+    }
+
+    /// Checks out a session and restores the saved parser `state` into it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `state` names another processor identity than this binding's, checkout fails,
+    /// or restoring the parser bytes fails.
+    pub fn resume_session(
+        self: &Arc<Self>,
+        state: &proto::handoff::Processor,
+    ) -> anyhow::Result<Session> {
+        anyhow::ensure!(
+            state.processor == self.identity(),
+            "adopted parser state belongs to another processor (`{}`, serving `{}`)",
+            state.processor,
+            self.identity()
+        );
+        let mut session = self.checkout()?;
+        session
+            .restore(&state.state)?
+            .map_err(|message| anyhow::anyhow!("restoring parser state: {message}"))?;
+        Ok(session)
     }
 
     /// A processor for one request: the module's, or an idle built-in one, or one bound now.
@@ -565,9 +603,9 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
-    /// The binding the session's processor is of.
-    pub fn binding(&self) -> &Arc<Binding> {
-        &self.binding
+    /// What tells this session's processor apart across a handoff.
+    pub fn identity(&self) -> &str {
+        self.binding.identity()
     }
 
     /// The session's processor.

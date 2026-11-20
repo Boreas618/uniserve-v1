@@ -13,15 +13,13 @@
 //! next interval's line.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info};
 
 use proto::report::SchedulerStats;
-
-use super::record::{Recorder, Scheduler};
 
 /// The sums of one interval of the statistics log.
 #[derive(Debug, Default)]
@@ -40,9 +38,9 @@ struct Interval {
 }
 
 /// What the statistics sources feed the statistics log.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct StatsLog {
-    interval: Mutex<Interval>,
+    interval: Arc<Mutex<Interval>>,
 }
 
 impl StatsLog {
@@ -54,12 +52,12 @@ impl StatsLog {
     }
 
     /// Adds one scheduler's interval report.
-    pub(crate) fn scheduler(&self, at: Scheduler, stats: &SchedulerStats) {
+    pub(crate) fn scheduler(&self, replica: u32, scheduler: u32, stats: &SchedulerStats) {
         let mut interval = service::lock(&self.interval);
         interval.prefix_cache_queries += stats.prefix_cache_stats.base.queries;
         interval.prefix_cache_hits += stats.prefix_cache_stats.base.hits;
         interval.occupancy.insert(
-            (at.replica, at.scheduler),
+            (replica, scheduler),
             (
                 stats.num_running_reqs,
                 stats.num_waiting_reqs,
@@ -84,18 +82,17 @@ pub(crate) struct StatsLogger {
 }
 
 impl StatsLogger {
-    /// Starts the background task that logs `recorder`'s statistics log every `period`.
+    /// Starts the background task that logs `log` every `period`.
     ///
     /// Must be called within a Tokio runtime, since it spawns onto the current one.
-    pub(crate) fn start(recorder: Recorder, period: Duration) -> Self {
-        let task = AbortOnDropHandle::new(tokio::spawn(run(recorder, period)));
+    pub(crate) fn start(log: StatsLog, period: Duration) -> Self {
+        let task = AbortOnDropHandle::new(tokio::spawn(run(log, period)));
         Self { _task: task }
     }
 }
 
-/// Logs `recorder`'s statistics log every `period` until its task is aborted.
-async fn run(recorder: Recorder, period: Duration) {
-    let log = recorder.log();
+/// Logs `log` every `period` until its task is aborted.
+async fn run(log: StatsLog, period: Duration) {
     let mut ticks = tokio::time::interval(period);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick fires at once and starts the first interval.

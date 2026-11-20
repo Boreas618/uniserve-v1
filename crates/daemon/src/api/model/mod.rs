@@ -237,7 +237,7 @@ mod tests {
         max_model_len: Option<u32>,
     ) -> Result<ModelConfig, ModelResolutionError> {
         let cache = tempdir().unwrap();
-        ModelConfig::load(
+        crate::api::input::ModelFiles::load(
             &offline_hub(cache.path()),
             &Source::Directory(directory.to_path_buf()),
             None,
@@ -306,14 +306,7 @@ mod tests {
     #[test]
     fn a_pipeline_admits_the_prompt_length_its_deployment_states() {
         let program = crate::api::test_support::processors();
-        let family = |id: &str| {
-            program
-                .families()
-                .iter()
-                .find(|family| family.id == id)
-                .cloned()
-                .unwrap()
-        };
+        let family = |id: &str| program.family(id).unwrap();
         let profile = ModelConfig::from_pipeline(family("video"), Some(2048)).unwrap();
         assert_eq!(profile.id(), "video");
         assert_eq!(profile.max_model_len, 2048);

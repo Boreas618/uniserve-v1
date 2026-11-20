@@ -26,16 +26,25 @@ use proto::handoff;
 use proto::request::{
     CachePolicy, GenerationFeatures, GenerationLimits, GenerationRequest, RequestId,
 };
-use scheduling::processing::{Bind, Bound, ChatOptions, ContentFormat, Open, Segment, Serving};
+use scheduling::processing::{Bind, ChatOptions, ContentFormat, Open, Segment, Serving};
 use service::span::{self, Stage};
 use thiserror::Error;
 
 use crate::api::input::sampling::resolve_max_tokens;
-use crate::api::input::video::VideoService;
+use crate::api::input::video::{ProcessedVideo, VideoService};
 use crate::api::input::{Result, ServeError, TokenizeError};
 use crate::api::protocol::{
-    ChatCompletionRequest, ChatMessage, ChatModality, ChatToolChoice, ContentPart, MessageContent,
+    self, ChatCompletionRequest, ChatMessage, ChatModality, ChatToolChoice, ContentPart,
+    MessageContent, VideoGenerationRequest,
 };
+
+/// Active `max_logprobs` bound across a generation trial: during a trial requests are capped at
+/// `min(serving, target)`, moving to `target` on commit and back to `serving` on rollback.
+struct LogprobsLimit {
+    serving: u32,
+    active: u32,
+    trial_target: Option<u32>,
+}
 
 /// The deployment's input processing: the tokenizer and the family's binding that turn a parsed
 /// request into the engine's request. Runtime capabilities are fixed at construction, before
@@ -52,10 +61,8 @@ pub struct Processor {
     video: Option<VideoService>,
     // Worker-advertised generation features and resource limits.
     pub(super) limits: GenerationLimits,
-    /// The candidates a request may ask for at a position: the workers' `max_logprobs`, which
-    /// a kernel generation of other candidates moves while the processor serves
-    /// ([`Processor::set_max_logprobs`]).
-    max_logprobs: std::sync::atomic::AtomicU32,
+    /// The candidates a request may ask for at a position, narrowed during generation trials.
+    logprobs: std::sync::Mutex<LogprobsLimit>,
 }
 
 /// The LoRA adapter a request computes with.
@@ -199,7 +206,7 @@ fn chat_options(
     })
 }
 
-impl ModelConfig {
+impl ModelFiles {
     /// Loads the checkpoint `model` states, with the adapter `adapter` states: its facts, the
     /// tokenizer, its family bound among `processors`, and the local directories its engines
     /// open.
@@ -227,7 +234,7 @@ impl ModelConfig {
         chat: &proto::config::ChatConfig,
         processor_options: &serde_json::Map<String, serde_json::Value>,
         processors: &Arc<Processors>,
-    ) -> std::result::Result<ModelFiles, ModelResolutionError> {
+    ) -> std::result::Result<Self, ModelResolutionError> {
         let max_model_len = max_model_len.map(std::num::NonZeroU32::get);
         let snapshot = model.locate(hub).await?;
         snapshot.fetch(assets::root_file).await?;
@@ -268,8 +275,8 @@ impl ModelConfig {
                     max_model_len,
                     ..Bind::default()
                 };
-                return Ok(ModelFiles {
-                    config: Self::from_pipeline(family, max_model_len)?,
+                return Ok(Self {
+                    config: ModelConfig::from_pipeline(family, max_model_len)?,
                     tokenizer,
                     binding: FamilyBinding::Video {
                         processors: Arc::clone(processors),
@@ -298,11 +305,11 @@ impl ModelConfig {
         };
         let architecture = assets::architecture(directory)?;
         let binding = processors.bind(bind, Arc::clone(&tokenizer), architecture.as_deref())?;
-        let Bound::Chat(facts) = binding.facts() else {
+        let Some(facts) = binding.chat_facts() else {
             return Err(ModelResolutionError::Facts { family: family.id });
         };
-        let config = Self::of_chat(family, facts);
-        Ok(ModelFiles {
+        let config = ModelConfig::of_chat(family, facts);
+        Ok(Self {
             config,
             tokenizer,
             binding: FamilyBinding::Chat(binding),
@@ -322,14 +329,9 @@ impl Processor {
         Arc::clone(&self.tokenizer)
     }
 
-    /// The family's binding, whose processors its requests check out.
-    pub fn binding(&self) -> &Arc<Binding> {
-        &self.binding
-    }
-
-    /// The processors the deployment's requests are processed with.
-    pub fn processors(&self) -> &Arc<Processors> {
-        self.binding.processors()
+    /// Checks out a session and restores a handoff's parser state under this processor's binding.
+    pub fn resume_session(&self, state: &proto::handoff::Processor) -> anyhow::Result<Session> {
+        self.binding.resume_session(state)
     }
 
     /// Binds model resources to the generation limits the started workers
@@ -354,26 +356,49 @@ impl Processor {
             None => GenerationFeatures::empty(),
         };
         validate_runtime_features(&config, &limits, needs)?;
+        let max_logprobs = limits.max_logprobs;
         Ok(Self {
             config,
             tokenizer,
             binding,
             video,
-            max_logprobs: std::sync::atomic::AtomicU32::new(limits.max_logprobs),
             limits,
+            logprobs: std::sync::Mutex::new(LogprobsLimit {
+                serving: max_logprobs,
+                active: max_logprobs,
+                trial_target: None,
+            }),
         })
     }
 
-    /// The candidates a request may ask for at a position from now on: the serving engines'
-    /// graphs compute this many, of a kernel generation that captured them for another count.
-    pub fn set_max_logprobs(&self, max_logprobs: u32) {
-        self.max_logprobs
-            .store(max_logprobs, std::sync::atomic::Ordering::Release);
+    /// Narrows the admitted `max_logprobs` to the intersection of the serving and `target`
+    /// generations until the generation trial commits or rolls back.
+    pub fn begin_logprobs_trial(&self, target: &proto::config::EngineConfig) {
+        let mut state = service::lock(&self.logprobs);
+        state.trial_target = Some(target.max_logprobs);
+        state.active = state.serving.min(target.max_logprobs);
     }
 
-    /// The candidates a request may ask for at a position now ([`Processor::set_max_logprobs`]).
+    /// Moves the serving `max_logprobs` bound to the active trial target.
+    pub fn commit_logprobs_trial(&self) {
+        let mut state = service::lock(&self.logprobs);
+        if let Some(target) = state.trial_target.take() {
+            state.serving = target;
+            state.active = target;
+        }
+    }
+
+    /// Restores the admitted `max_logprobs` bound to the serving generation after a trial
+    /// fails, rolls back, or is abandoned.
+    pub fn rollback_logprobs_trial(&self) {
+        let mut state = service::lock(&self.logprobs);
+        state.trial_target = None;
+        state.active = state.serving;
+    }
+
+    /// The candidates a request may ask for at a position now.
     pub fn max_logprobs(&self) -> u32 {
-        self.max_logprobs.load(std::sync::atomic::Ordering::Acquire)
+        service::lock(&self.logprobs).active
     }
 
     /// Immutable facts of the loaded model.
@@ -381,16 +406,36 @@ impl Processor {
         &self.config
     }
 
-    /// The video service of a video deployment; `None` for other models.
-    pub fn video_service(&self) -> Option<&VideoService> {
-        self.video.as_ref()
+    /// The denoiser step count for a video deployment, or 0 for non-video models.
+    pub fn video_denoise_steps(&self) -> u32 {
+        self.video.as_ref().map_or(0, VideoService::denoise_steps)
+    }
+
+    /// Validates, fetches, probes, and lowers one video request for the engine.
+    pub async fn process_video(
+        &self,
+        request_id: &str,
+        request: &VideoGenerationRequest,
+        trace: u64,
+    ) -> Result<(proto::request::DiffusionRequest, ProcessedVideo)> {
+        let video = self
+            .video
+            .as_ref()
+            .ok_or_else(|| ServeError::UnsupportedFeature {
+                request_id: request_id.to_owned(),
+                feature: "video_generation",
+            })?;
+        video
+            .process(request_id, request, self.config.max_model_len, trace)
+            .await
     }
 
     /// What the deployment serves of video, as `GET /v1/capabilities` reports it;
     /// `Value::Null` for a model that serves no video. See
     /// `VideoService::capabilities`.
     pub fn video_capabilities(&self) -> serde_json::Value {
-        self.video_service()
+        self.video
+            .as_ref()
             .map_or(serde_json::Value::Null, |video| {
                 video.capabilities(self.config.max_model_len)
             })
@@ -440,7 +485,7 @@ impl Processor {
         if request.modalities.contains(&ChatModality::Image) {
             return Err(reject("image_output"));
         }
-        if request.uses_tools() && !self.supports_tool_calling() {
+        if protocol::uses_tools(request) && !self.supports_tool_calling() {
             return Err(reject("tool_calling"));
         }
         if request.reasoning_effort.is_some() && !self.supports_reasoning() {
@@ -480,7 +525,7 @@ impl Processor {
         images: Vec<crate::api::input::ImageInput>,
         trace: u64,
     ) -> Result<(GenerationRequest, handoff::Lowering, Session)> {
-        let has_input_image = !images.is_empty() || !request.image_urls().is_empty();
+        let has_input_image = !images.is_empty() || !protocol::image_urls(request).is_empty();
         self.validate_generation_features(request_id, request, has_input_image)?;
         let tokenize = |source| ServeError::Tokenize {
             request_id: request_id.to_owned(),
@@ -774,7 +819,7 @@ impl Processor {
             .sum();
         let prompt_len = prompt_token_ids.len() as u32 + image_tokens;
         let max_tokens = self
-            .resolve_length(generation, request.max_output_tokens(), prompt_len)
+            .resolve_length(generation, protocol::max_output_tokens(request), prompt_len)
             .map_err(tokenize)?;
 
         generation.prompt_token_ids = prompt_token_ids;
@@ -886,7 +931,7 @@ mod tests {
             offline: true,
         })
         .unwrap();
-        let loaded = ModelConfig::load(
+        let loaded = ModelFiles::load(
             &hub,
             &Source::Directory(directory.path().to_path_buf()),
             None,

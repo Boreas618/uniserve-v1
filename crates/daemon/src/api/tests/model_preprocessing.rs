@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use crate::api::input::media::ImageInput;
 use crate::api::input::{FamilyBinding, ModelResolutionError, Processor};
-use crate::api::model::ModelConfig;
 use crate::api::model::assets::{Hub, HubSettings, Source};
 use crate::api::openai::ApiError;
 use crate::api::processing::Session;
@@ -142,7 +141,7 @@ fn bound(
     let loaded = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-        .block_on(ModelConfig::load(
+        .block_on(crate::api::input::ModelFiles::load(
             &hub,
             &Source::Directory(directory.to_path_buf()),
             None,
