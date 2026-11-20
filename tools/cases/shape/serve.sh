@@ -18,8 +18,8 @@
 set -uo pipefail
 
 REPO=/workspace/dev/uniserve-v1
-TREE=${UNISERVE_TREE:-$REPO/target/agents/cases-shape/tree}
-BIN=$TREE/.venv/bin/uniserve
+TREE=${UNISERVE_TREE:?the export of the tree under test}
+BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
 WORK=$REPO/target/agents/cases/shape
 PEER=rank-0
 NAME=shape
@@ -44,7 +44,7 @@ environment() {
 
 # Whether a daemon of the deployment serves on host $1.
 serving() {
-  ssh -n "$1" "pgrep -f '^$BIN serve .*/tools/cases/shape/packages' > /dev/null"
+  ssh -n "$1" "pgrep -f 'uniserve serve .*/tools/cases/shape/packages' > /dev/null"
 }
 
 # Whether the package lists host $1.
@@ -85,8 +85,8 @@ for argument in "$@"; do
 done
 if [ $start = 1 ]; then
   for h in "$host" "$PEER"; do
-    ssh -n "$h" "pkill -TERM -f '^$BIN serve .*/tools/cases/shape/packages'; sleep 5; \
-      pkill -KILL -f '/cases-shape/[^ ]*/.venv/bin/uniserve'; true"
+    ssh -n "$h" "pkill -TERM -f 'uniserve serve .*/tools/cases/shape/packages'; sleep 5; \
+      for p in \$(pgrep -f 'uniserve|/proc/self/exe'); do grep -qaF $WORK/state /proc/\$p/environ 2>/dev/null && kill -9 \$p; done; true"
   done
 fi
 

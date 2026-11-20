@@ -36,20 +36,19 @@ LAYERS = [
     ("option", "01-option", "update"),
     ("probe-attached", "02-probe", "update"),
     ("probe-detached", "03-probe-detached", "commit"),
+    ("kernel", "04-kernel", "update"),
     ("schedule", "05-schedule", "update"),
     ("model", "06-model", "update"),
     ("context", "07-context", "update"),
     ("weights", "08-weights", "update"),
-    # Change 8 (the weights to NVFP4) and change 3 (the chunked gated delta
-    # kernel) wait for the tree to serve them: Qwen3.6's package reads no NVFP4
-    # checkpoint and GatedDeltaRule has no prefill key (common.md, cases 13:15).
+    ("nvfp4", "09-nvfp4", "update"),
     ("mesh", "10-mesh", "update"),
     ("gpu-added", "11-gpu-added", "update"),
     ("gpu-removed", "12-gpu-removed", "commit"),
     ("host-added", "13-host-added", "update"),
     ("host-removed", "14-host-removed", "commit"),
     ("executable", "14-host-removed", "executable"),
-    ("exec", "16-exec", "update"),
+    ("exec", "16-exec", "raised"),
     ("killed", None, "kill"),
 ]
 
@@ -91,8 +90,6 @@ def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
 
     configuration = None
     for name, package, kind in layers:
-        if name == "nvfp4":
-            configuration = "nvfp4"
         if kind == "kill":
             entry(
                 name,
@@ -100,7 +97,7 @@ def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
                 configuration,
             )
             continue
-        if kind == "executable":
+        if kind in ("executable", "raised"):
             rollback = [
                 "env",
                 "ROLLBACK_AFTER_S=30",
@@ -125,8 +122,13 @@ def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
                 f"{packages}/{package}",
             ]
             commit = [serve, "serve", f"{packages}/{package}"]
-        if kind in ("update", "executable"):
+        if kind in ("update", "executable", "raised"):
+            # A rollback leaves the serving configuration unchanged; only the
+            # committed nvfp4 change moves subsequent requests to the NVFP4
+            # control.
             entry(f"{name}-rollback", rollback, configuration)
+        if name == "nvfp4":
+            configuration = "nvfp4"
         entry(name, commit, configuration)
     return out
 
@@ -149,9 +151,10 @@ def benchmark(
         "warmup_requests = 1",
         "seed = 42",
         # The load issues until the last change ended and 120 s after it.
+        # NVFP4 weight preparation takes ~35-50 min, so allow 3 h per change.
         "duration_s = 120.0",
         "settle_s = 120.0",
-        "request_timeout_s = 3600.0",
+        "request_timeout_s = 10800.0",
         "",
         f"[benchmarks.{point}.sampling]",
         "temperature = 0.0",

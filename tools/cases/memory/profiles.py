@@ -31,6 +31,7 @@ WRONG = ["wrong-schedule", "wrong-reclaim", "wrong-route", "wrong-all"]
 FAULTS = {
     "cancel-decode": ("cancel", (8, "oldest")),
     "cancel-transfer": ("cancel", (8, "newest")),
+    "cancel-host-load": ("cancel", (8, "newest")),
     "peer-killed": ("signal", ("rank-4", "daemon", "KILL")),
     "connector-killed": ("signal", ("rank-0", "connector", "KILL")),
     "task-stopped": ("signal", ("rank-0", "transfer", "STOP", "70", "CONT")),

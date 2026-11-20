@@ -10,6 +10,10 @@ export LD_LIBRARY_PATH=/workspace/dev/uniserve-v1/target/agents/cases/ffmpeg-lib
 export TMPDIR=/workspace/dev/uniserve-v1/target/agents/cases/tmp/bench-$(hostname)
 mkdir -p "$TMPDIR" "$root"
 launch=(--launch-timeout-s 3600)
-for arg in "$@"; do [ "$arg" = --launch-timeout-s ] && launch=(); done
+request=(--request-timeout-s 3600)
+for arg in "$@"; do
+  [ "$arg" = --launch-timeout-s ] && launch=()
+  [ "$arg" = --request-timeout-s ] && request=()
+done
 exec /workspace/dev/uniserve-v1/target/agents/cases/cargo/release/uniserve-eval run --config "$profile" "$point" \
-  --output-root "$root" --request-timeout-s 3600 "${launch[@]}" "$@"
+  --output-root "$root" "${request[@]}" "${launch[@]}" "$@"
