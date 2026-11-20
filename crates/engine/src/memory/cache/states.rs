@@ -318,7 +318,8 @@ impl StateUnits {
 
 #[cfg(test)]
 mod tests {
-    use nn::family::{StateField, StateShape};
+    use crate::memory::context::Extent;
+    use crate::memory::context::StateField;
     use proto::request::PrefixCacheDtype;
 
     use super::*;
@@ -326,17 +327,17 @@ mod tests {
     /// Two attention layers of 4-token pages of one 4-wide BF16 head (32-byte planes) beside two
     /// recurrent layers of a 40-byte state: two planes a layer, four a checkpoint.
     fn layout() -> CacheLayout {
-        let state = StateShape {
-            layers: 2,
-            fields: vec![StateField {
+        let state = vec![
+            vec![StateField {
                 name: "state",
                 dtype: DType::U8,
                 dims: vec![40],
                 stepwise: false,
-                rows: nn::family::StateRows::Whole,
-            }],
-        };
-        CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::BFloat16, &[state])
+                extent: Extent::Whole,
+            }];
+            2
+        ];
+        CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::BFloat16, &state)
             .expect("a hybrid layout")
     }
 

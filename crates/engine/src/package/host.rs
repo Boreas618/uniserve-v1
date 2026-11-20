@@ -15,17 +15,21 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use nn::family::{ExpertOrder, ExpertShape, StateField, StateRows};
+use nn::family::{ExpertOrder, ExpertShape};
 use nn::functional::{self as f, Activation, StateAxes, WeightOrder};
 use nn::modules::{Precision, RotaryConfig, Spectrum};
 use nn::quantization::{Nvfp4Share, Nvfp4Stack, Scheme};
 use nn::weights::{PartBlock, WeightLayout, WeightSource};
-use nn::{ExpertExchange, KvCache, RecurrentState, TokenBatch, WeightLoader};
+use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use ops::moe::ExpertExchange as ExchangeOp;
 use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT, packed_width};
 use registry::{Argument, Handles, Host};
 use tensor::{DType, Device, Shape, Tensor};
 use uniserve::abi;
+
+use crate::memory::cache::Blocks;
+use crate::memory::context::{Extent, StateField};
+use crate::runner::model::{Buffers, StateBuffers};
 use uniserve::mesh::{DeviceMesh, Split};
 
 /// The batch's count of live tokens as a routed block of a rank at `mesh` reads it: a member of
@@ -128,17 +132,18 @@ pub(crate) struct TensorHost {
     /// The base's kernels the call in progress launched: whether a forward that trapped left
     /// work on the stream.
     pub(crate) launched: u64,
-    /// The batch's index columns, the cache its layers write and the runner's selection, lent
-    /// for one forward alone ([`TensorHost::lend_step`]).
+    /// The batch's index columns, the appended context of keys and values its layers write and
+    /// the runner's selection, lent for one forward alone ([`TensorHost::lend_step`]). The
+    /// context is the one whose present half the package passes as the handle beside it.
     batch: Option<*const TokenBatch>,
-    cache: Option<*const [KvCache]>,
+    pages: Option<(u32, *const Blocks)>,
     select: Option<*mut Select<'static>>,
     /// The records of the requests of the call in progress, by their place in its batch
     /// ([`TensorHost::lend_requests`]).
     requests: Vec<Record>,
-    /// The recurrent state of the overwritten contexts, lent for one forward alone, and how
-    /// each context lies in it ([`TensorHost::lend_step`]).
-    state: Option<*const RecurrentState>,
+    /// The buffers of the overwritten contexts, lent for one forward alone, and how each
+    /// context lies in them ([`TensorHost::lend_step`]).
+    state: Option<LentBuffers>,
     overwritten: Vec<Overwritten>,
     /// The modules the package's kernels asked for (`Host::module`), by the handle each was
     /// responded with: a launch names one of them.
@@ -276,14 +281,66 @@ fn fused_key(up_gate: &str, table: &str) -> String {
     format!("{up_gate}.{table}")
 }
 
+/// The buffer of the field `index`, named `name`, of layer `layer` of `buffers`, one kind of
+/// buffer of every layer of the overwritten contexts.
+fn field_buffer<'b>(
+    buffers: &'b StateBuffers,
+    layer: usize,
+    (index, name): (usize, &str),
+) -> Result<&'b Tensor, String> {
+    buffers
+        .get(layer)
+        .and_then(|fields| fields.get(index))
+        .ok_or_else(|| {
+            format!(
+                "field {name} of layer {layer} was asked for, and the buffers hold {} layers",
+                buffers.len()
+            )
+        })
+}
+
+/// Writes `key` and `value`, the batch's `[tokens, kv_heads, head_dim]` keys and values, into
+/// layer `layer` of the appended context `pages` at the batch's positions (its slot mapping).
+fn write_keys(
+    batch: &TokenBatch,
+    pages: &Blocks,
+    layer: usize,
+    (key, value): (&Tensor, &Tensor),
+) -> nn::Result<()> {
+    let planes = pages.planes(layer)?;
+    let flags = pages.flags(layer)?;
+    let scales = pages.scales(layer)?;
+
+    f::kv_write_(
+        batch,
+        (&planes.0, &planes.1),
+        (&flags.0, &flags.1),
+        (scales.0.as_ref(), scales.1.as_ref()),
+        key,
+        value,
+    )
+}
+
 /// A tensor over extents alone: its extents and element type.
 pub(crate) type Shaped = (Vec<usize>, DType);
 
 pub(crate) type Keys = BTreeMap<String, BTreeMap<usize, (Vec<usize>, DType)>>;
 
-/// Where one overwritten context lies in the recurrent state a forward is lent: the handle of
-/// the half the package writes it through, the first of the state's layers that are its own,
-/// and the names of each layer's fields in their order.
+/// The buffers of the overwritten contexts lent to the forward in progress, as [`Buffers`]
+/// holds them, with their lifetime erased for the call ([`TensorHost::lend_step`]).
+type LentBuffers = (
+    *const StateBuffers,
+    *const StateBuffers,
+    Option<*const StateBuffers>,
+);
+
+/// One field of one layer of an overwritten context as a kernel is lent it: its live buffer,
+/// the buffer its checkpoints go to and the trail of a batch that keeps one.
+type FieldBuffers<'a> = (&'a Tensor, &'a Tensor, Option<&'a Tensor>);
+
+/// Where one overwritten context lies in the buffers a forward is lent: the handle of the half
+/// the package writes it through, the first of the buffers' layers that are its own, and the
+/// names of each layer's fields in their order.
 #[derive(Clone, Debug)]
 pub(crate) struct Overwritten {
     pub(crate) present: u32,
@@ -382,7 +439,7 @@ impl TensorHost {
             made: 0,
             launched: 0,
             batch: None,
-            cache: None,
+            pages: None,
             select: None,
             requests: Vec::new(),
             state: None,
@@ -858,8 +915,9 @@ impl TensorHost {
         Ok(())
     }
 
-    /// Lends `batch`, `cache`, the expert group's `exchange` of a model whose experts it
-    /// exchanges, the recurrent state `state` of the overwritten contexts that lie in it as
+    /// Lends `batch`, the appended context `pages` of keys and values, whose present half the
+    /// package passes as the handle `present`, the expert group's `exchange` of a model whose
+    /// experts it exchanges, the buffers `state` of the overwritten contexts that lie in them as
     /// `overwritten` states, and `select` to the forward the caller makes next, until
     /// [`TensorHost::end_lending`].
     ///
@@ -870,15 +928,21 @@ impl TensorHost {
     pub(crate) unsafe fn lend_step(
         &mut self,
         batch: &TokenBatch,
-        (cache, exchange): (&[KvCache], Option<&ExpertExchange>),
-        (state, overwritten): (Option<&RecurrentState>, Vec<Overwritten>),
+        ((present, pages), exchange): ((u32, &Blocks), Option<&ExpertExchange>),
+        (state, overwritten): (Option<Buffers<'_>>, Vec<Overwritten>),
         select: &mut Select<'_>,
     ) {
         self.launched = 0;
         self.batch = Some(std::ptr::from_ref(batch));
-        self.cache = Some(std::ptr::from_ref(cache));
+        self.pages = Some((present, std::ptr::from_ref(pages)));
         self.exchange = exchange.map(std::ptr::from_ref);
-        self.state = state.map(std::ptr::from_ref);
+        self.state = state.map(|(live, checkpoint, trail)| {
+            (
+                std::ptr::from_ref(live),
+                std::ptr::from_ref(checkpoint),
+                trail.map(std::ptr::from_ref),
+            )
+        });
         self.overwritten = overwritten;
         // SAFETY: the lifetime is erased for the duration the caller guarantees.
         self.select = Some(unsafe {
@@ -900,7 +964,7 @@ impl TensorHost {
         self.read.clear();
         self.made = 0;
         self.batch = None;
-        self.cache = None;
+        self.pages = None;
         self.exchange = None;
         self.select = None;
         self.requests.clear();
@@ -932,12 +996,26 @@ impl TensorHost {
             .ok_or_else(|| "a checkpoint's tensors are read while the model opens".to_owned())
     }
 
-    /// The batch and the cache lent to the forward in progress.
-    fn step(&self) -> Result<(&TokenBatch, &[KvCache]), String> {
-        match (self.batch, self.cache) {
+    /// The batch lent to the forward in progress.
+    fn step(&self) -> Result<&TokenBatch, String> {
+        match self.batch {
             // SAFETY: set by `lend_step` for the duration of the forward in progress.
-            (Some(batch), Some(cache)) => Ok(unsafe { (&*batch, &*cache) }),
-            _ => Err("no batch is lent outside a forward".to_owned()),
+            Some(batch) => Ok(unsafe { &*batch }),
+            None => Err("no batch is lent outside a forward".to_owned()),
+        }
+    }
+
+    /// The batch and the appended context whose present half the package passed as `present`,
+    /// lent to the forward in progress.
+    fn pages(&self, present: u32) -> Result<(&TokenBatch, &Blocks), String> {
+        let batch = self.step()?;
+        match self.pages {
+            // SAFETY: set by `lend_step` for the duration of the forward in progress.
+            Some((lent, pages)) if lent == present => Ok((batch, unsafe { &*pages })),
+            Some(_) => Err(format!(
+                "tensor {present} is the present half of no appended context the forward is lent"
+            )),
+            None => Err("a forward lent no appended context of keys and values".to_owned()),
         }
     }
 
@@ -1100,21 +1178,23 @@ impl TensorHost {
         self.rows.and_then(|(_, kept)| kept)
     }
 
-    /// The recurrent state lent to the forward in progress, and the layer `layer` and field
-    /// `field` of the overwritten context the package writes through `present`, as indices of
-    /// that state.
+    /// The batch lent to the forward in progress and the buffers of field `field` of layer
+    /// `layer` of the overwritten context the package writes through `present`: its live
+    /// buffer, the buffer its checkpoints go to and the trail of a batch that keeps one.
     fn recurrent(
         &self,
         present: u32,
         layer: u64,
         field: &str,
-    ) -> Result<(&TokenBatch, &RecurrentState, usize, usize), String> {
-        let (batch, _) = self.step()?;
+    ) -> Result<(&TokenBatch, FieldBuffers<'_>), String> {
+        let batch = self.step()?;
         // SAFETY: set by `lend_step` for the duration of the forward in progress.
-        let state = self
+        let (live, checkpoint, trail) = self
             .state
-            .map(|state| unsafe { &*state })
-            .ok_or_else(|| "a forward lent no recurrent state".to_owned())?;
+            .map(|(live, checkpoint, trail)| unsafe {
+                (&*live, &*checkpoint, trail.map(|trail| &*trail))
+            })
+            .ok_or_else(|| "a forward lent no overwritten context".to_owned())?;
         let context = self
             .overwritten
             .iter()
@@ -1126,7 +1206,16 @@ impl TensorHost {
             .position(|name| *name == field)
             .ok_or_else(|| format!("the overwritten context keeps no field `{field}`"))?;
 
-        Ok((batch, state, context.first + layer as usize, index))
+        let layer = context.first + layer as usize;
+        let buffer = |buffers| field_buffer(buffers, layer, (index, field));
+        Ok((
+            batch,
+            (
+                buffer(live)?,
+                buffer(checkpoint)?,
+                trail.map(buffer).transpose()?,
+            ),
+        ))
     }
 
     /// The runner's selection lent to the forward in progress.
@@ -1461,7 +1550,7 @@ impl TensorHost {
                     Argument::Read(key),
                     Argument::Read(value),
                     Argument::Read(_past),
-                    Argument::Write(_present),
+                    Argument::Write(present),
                     Argument::Integer(layer),
                     Argument::Float(scale),
                     Argument::Integer(max_kv_len),
@@ -1474,25 +1563,25 @@ impl TensorHost {
                     self.tensor(*value)?.clone(),
                 );
                 let layer = *layer as usize;
-                let (batch, cache) = self.step()?;
-                let cache = cache
-                    .first()
-                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
+                let (batch, pages) = self.pages(*present)?;
 
-                // The decode kernel's arrival counters live in the cache's workspace, which every
-                // forward reuses: they are cleared once, before the context's first layer, for
-                // the batch's rows of the query heads.
+                // The decode kernel's arrival counters live in the context's workspace, which
+                // every forward reuses: they are cleared once, before the context's first layer,
+                // for the batch's rows of the query heads.
                 if layer == 0 {
                     let heads = query.dims().get(1).copied().unwrap_or(0) as u32;
-                    f::zero_arrival_counters_(&cache.workspace, batch.rows(), heads)
+                    f::zero_arrival_counters_(&pages.workspace, batch.rows(), heads)
                         .map_err(fail)?;
                 }
-                f::kv_write_(cache, layer, batch, &key, &value).map_err(fail)?;
+                let planes = pages.planes(layer).map_err(fail)?;
+                let scales = pages.scales(layer).map_err(fail)?;
+                write_keys(batch, pages, layer, (&key, &value)).map_err(fail)?;
                 let attended = f::paged_attention(
                     &query,
                     batch,
-                    cache,
-                    layer,
+                    (&planes.0, &planes.1),
+                    (scales.0.as_ref(), scales.1.as_ref()),
+                    (&pages.tables, &pages.workspace),
                     *scale,
                     None,
                     *max_kv_len as u32,
@@ -1635,7 +1724,7 @@ impl TensorHost {
                     .get(&ordered_slots(block))
                     .or_else(|| self.opened.get(&expert_slots(experts)))
                     .ok_or_else(|| format!("{key}: no expert slots of {experts} experts"))?;
-                let (batch, _) = self.step()?;
+                let batch = self.step()?;
 
                 // The routes of the batch's live tokens count into the block's expert load, when
                 // the serving context lends one under its name.
@@ -1671,7 +1760,7 @@ impl TensorHost {
                     Argument::Write(out),
                 ],
             ) => {
-                let (batch, _) = self.step()?;
+                let batch = self.step()?;
                 let routes = (
                     self.tensor(*hidden)?,
                     self.tensor(*ids)?,
@@ -1717,7 +1806,7 @@ impl TensorHost {
                     Argument::Output,
                 ],
             ) => {
-                let (batch, _) = self.step()?;
+                let batch = self.step()?;
                 let maps = f::moe_sort(
                     self.tensor(*ids)?,
                     self.tensor(*weights)?,
@@ -1848,16 +1937,13 @@ impl TensorHost {
                     Argument::Write(out),
                 ],
             ) => {
-                let (batch, state, layer, field) = self.recurrent(*present, *layer, WINDOW)?;
+                let (batch, buffers) = self.recurrent(*present, *layer, WINDOW)?;
                 let mixed = f::causal_conv1d(
                     self.tensor(*x)?,
                     self.tensor(*weight)?,
-                    *dilation as u32,
-                    *silu != 0,
+                    (*dilation as u32, *silu != 0),
                     batch,
-                    state,
-                    layer,
-                    field,
+                    buffers,
                 )
                 .map_err(fail)?;
                 self.bind(*out, mixed)?;
@@ -1882,7 +1968,7 @@ impl TensorHost {
                 ],
             ) => {
                 let axes = state_axes(*order)?;
-                let (batch, state, layer, field) = self.recurrent(*present, *layer, MATRICES)?;
+                let (batch, buffers) = self.recurrent(*present, *layer, MATRICES)?;
                 let core = f::gated_delta_rule(
                     self.tensor(*query)?,
                     self.tensor(*key_heads)?,
@@ -1893,9 +1979,7 @@ impl TensorHost {
                     self.tensor(*dt_bias)?,
                     axes,
                     batch,
-                    state,
-                    layer,
-                    field,
+                    buffers,
                 )
                 .map_err(fail)?;
                 self.bind(*out, core)?;
@@ -1954,20 +2038,16 @@ impl TensorHost {
                     Argument::Read(key_heads),
                     Argument::Read(value),
                     Argument::Read(_past),
-                    Argument::Write(_present),
+                    Argument::Write(present),
                     Argument::Integer(layer),
                 ],
             ) => {
-                let (batch, cache) = self.step()?;
-                let cache = cache
-                    .first()
-                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
-                f::kv_write_(
-                    cache,
-                    *layer as usize,
+                let (batch, pages) = self.pages(*present)?;
+                write_keys(
                     batch,
-                    self.tensor(*key_heads)?,
-                    self.tensor(*value)?,
+                    pages,
+                    *layer as usize,
+                    (self.tensor(*key_heads)?, self.tensor(*value)?),
                 )
                 .map_err(fail)?;
                 Ok(Vec::new())
@@ -1977,7 +2057,7 @@ impl TensorHost {
                 "index_keys",
                 [
                     Argument::Read(_past),
-                    Argument::Write(_present),
+                    Argument::Write(present),
                     Argument::Integer(layer),
                     Argument::Integer(_width),
                     Argument::Integer(_ratio),
@@ -1986,16 +2066,12 @@ impl TensorHost {
                     Argument::Output,
                 ],
             ) => {
-                let (batch, cache) = self.step()?;
-                let cache = cache
-                    .first()
-                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
-                let keys = cache
-                    .layers
-                    .get(*layer as usize)
-                    .and_then(|planes| planes.index_keys.clone())
-                    .ok_or_else(|| format!("{key}: cache layer {layer} holds no index keys"))?;
-                let (tables, slots) = (cache.block_tables.clone(), batch.slot_mapping.clone());
+                let (batch, pages) = self.pages(*present)?;
+                let keys = pages
+                    .index_keys(*layer as usize)
+                    .map_err(fail)?
+                    .ok_or_else(|| format!("{key}: context layer {layer} holds no index keys"))?;
+                let (tables, slots) = (pages.tables.clone(), batch.slot_mapping.clone());
 
                 Ok(vec![
                     self.tensors.adopt(Slot::Bound(keys)),
@@ -2009,21 +2085,22 @@ impl TensorHost {
                 [
                     Argument::Read(query),
                     Argument::Read(_past),
-                    Argument::Write(_present),
+                    Argument::Write(present),
                     Argument::Integer(layer),
                     Argument::Read(entry),
                     Argument::Read(visible),
                     Argument::Output,
                 ],
             ) => {
-                let (_, cache) = self.step()?;
-                let cache = cache
-                    .first()
-                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
+                let (_, pages) = self.pages(*present)?;
+                let keys = pages
+                    .index_keys(*layer as usize)
+                    .map_err(fail)?
+                    .ok_or_else(|| format!("{key}: context layer {layer} holds no index keys"))?;
                 let scores = f::index_scores(
                     self.tensor(*query)?,
-                    cache,
-                    *layer as usize,
+                    &keys,
+                    &pages.tables,
                     self.tensor(*entry)?,
                     self.tensor(*visible)?,
                 )
@@ -2036,7 +2113,7 @@ impl TensorHost {
                 [
                     Argument::Read(query),
                     Argument::Read(_past),
-                    Argument::Write(_present),
+                    Argument::Write(present),
                     Argument::Integer(layer),
                     Argument::Read(entry),
                     Argument::Read(selection),
@@ -2044,14 +2121,12 @@ impl TensorHost {
                     Argument::Output,
                 ],
             ) => {
-                let (_, cache) = self.step()?;
-                let cache = cache
-                    .first()
-                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
+                let (_, pages) = self.pages(*present)?;
+                let planes = pages.planes(*layer as usize).map_err(fail)?;
                 let attended = f::indexed_attention(
                     self.tensor(*query)?,
-                    cache,
-                    *layer as usize,
+                    (&planes.0, &planes.1),
+                    &pages.tables,
                     self.tensor(*entry)?,
                     self.tensor(*selection)?,
                     *scale,
@@ -2071,16 +2146,11 @@ impl TensorHost {
                     Argument::Output,
                 ],
             ) => {
-                let (_, state, layer, field) = self.recurrent(*present, *layer, RING_KEYS)?;
-                let fields = state
-                    .live
-                    .get(layer)
-                    .ok_or_else(|| format!("{key}: no recurrent layer {layer} is lent"))?;
-                let (Some(keys), Some(positions)) = (fields.get(field), fields.get(field + 1))
-                else {
-                    return Err(format!("{key}: recurrent layer {layer} holds no ring"));
-                };
-                let (keys, positions) = (keys.clone(), positions.clone());
+                // The ring's live keys and their coordinates, which the forward reads and writes.
+                let (_, (keys, _, _)) = self.recurrent(*present, *layer, RING_KEYS)?;
+                let keys = keys.clone();
+                let (_, (positions, _, _)) = self.recurrent(*present, *layer, RING_POSITIONS)?;
+                let positions = positions.clone();
 
                 Ok(vec![
                     self.tensors.adopt(Slot::Bound(keys)),
@@ -2089,7 +2159,7 @@ impl TensorHost {
             }
 
             ("token_history", [Argument::Integer(_), Argument::Integer(_), Argument::Output]) => {
-                let (batch, _) = self.step()?;
+                let batch = self.step()?;
                 let history = batch
                     .token_history
                     .clone()
@@ -2733,7 +2803,7 @@ fn selected(
 }
 
 /// The blocks of stored tensors one read gathers, each by its tensor's name, in row-major order.
-type Blocks = Vec<(String, PartBlock)>;
+type StoredBlocks = Vec<(String, PartBlock)>;
 
 /// The extents of the parts `parts` names of the checkpoint's tensors, concatenated along their
 /// first axis, and the blocks of the stored tensors that hold them in row-major order
@@ -2746,7 +2816,7 @@ type Blocks = Vec<(String, PartBlock)>;
 fn concatenated(
     parts: &[uniserve::base::Part],
     dims: impl Fn(&str) -> Option<Vec<usize>>,
-) -> Result<(Vec<usize>, Blocks), String> {
+) -> Result<(Vec<usize>, StoredBlocks), String> {
     let mut extents: Option<Vec<usize>> = None;
     let mut blocks = Vec::new();
     for (name, selection) in parts {
@@ -3400,7 +3470,7 @@ impl Host for ShapeHost {
             ) => {
                 let (capacity, group) = (*capacity as usize, *group as usize);
                 let element = dtype(*code as u32)?;
-                let rows = StateRows::Ring { group };
+                let rows = Extent::Ring { group };
                 for (name, dims, element) in [
                     (RING_KEYS, vec![capacity, *width as usize], element),
                     (RING_POSITIONS, vec![capacity, *axes as usize], DType::I32),
@@ -3410,7 +3480,7 @@ impl Host for ShapeHost {
                         dtype: element,
                         dims,
                         stepwise: false,
-                        rows,
+                        extent: rows,
                     };
                     self.write_state(*present, *layer, field)?;
                 }
@@ -3601,7 +3671,7 @@ impl Host for ShapeHost {
                     dtype: element,
                     dims: vec![history, channels],
                     stepwise: false,
-                    rows: StateRows::Window { history },
+                    extent: Extent::Window { history },
                 };
                 self.write_state(*present, *layer, field)?;
                 Ok(Vec::new())
@@ -3644,7 +3714,7 @@ impl Host for ShapeHost {
                     dtype: DType::F32,
                     dims,
                     stepwise: false,
-                    rows: StateRows::Whole,
+                    extent: Extent::Whole,
                 };
                 self.write_state(*present, *layer, field)?;
                 Ok(Vec::new())

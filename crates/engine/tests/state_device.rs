@@ -15,13 +15,13 @@
 
 mod device;
 
+use engine::memory::context::{Extent, StateField};
 use std::sync::Arc;
 
 use engine::batch::StateDirection;
 use engine::memory::cache::{CacheLayout, KvCacheConfig, KvCacheMemory};
 use engine::memory::exclusive::LocalStorage;
 use engine::memory::state::{Standing, StateConfig, StateMemory};
-use nn::family::{StateField, StateRows, StateShape};
 use ops::Generation;
 use platform::{Budget, DeviceId, PoolKind, Stream};
 use proto::request::PrefixCacheDtype;
@@ -42,32 +42,32 @@ impl Budget for Unbounded {
 }
 
 /// A recurrent state of two layers: a 12-byte window and 40 bytes of state.
-fn shape() -> StateShape {
-    StateShape {
-        layers: 2,
-        fields: vec![
+fn shape() -> Vec<Vec<StateField>> {
+    vec![
+        vec![
             StateField {
                 name: "conv",
                 dtype: DType::BF16,
                 dims: vec![2, 3],
                 stepwise: false,
-                rows: nn::family::StateRows::Whole,
+                extent: Extent::Whole,
             },
             StateField {
                 name: "recurrent",
                 dtype: DType::F32,
                 dims: vec![10],
                 stepwise: false,
-                rows: nn::family::StateRows::Whole,
+                extent: Extent::Whole,
             },
-        ],
-    }
+        ];
+        2
+    ]
 }
 
 /// The cache of two attention layers of 4-token pages of one 8-wide BF16 head beside that
 /// state, with a state region of eight checkpoints of four 64-byte planes each.
 fn cache() -> TestResult<KvCacheConfig> {
-    let layout = CacheLayout::hybrid(4, 2, 1, 8, PrefixCacheDtype::BFloat16, &[shape()])?;
+    let layout = CacheLayout::hybrid(4, 2, 1, 8, PrefixCacheDtype::BFloat16, &shape())?;
 
     Ok(KvCacheConfig {
         layout: Arc::new(layout),
@@ -82,7 +82,7 @@ fn cache() -> TestResult<KvCacheConfig> {
 
 fn config(trail: u32) -> StateConfig {
     StateConfig {
-        shapes: vec![shape()],
+        shapes: shape(),
         slots: 3,
         rows: 2,
         trail,
@@ -204,40 +204,40 @@ fn a_settle_takes_the_trails_entry_as_the_slots_live_state() -> TestResult {
 /// of two inputs of three FP32 channels with a row per draft, a state of four FP32 elements
 /// that keeps a slot per verified token when the deployment drafts, and a ring of groups of two
 /// positions of two FP32 channels.
-fn drafting(drafts: usize) -> StateShape {
-    StateShape {
-        layers: 1,
-        fields: vec![
+fn drafting(drafts: usize) -> Vec<Vec<StateField>> {
+    vec![
+        vec![
             StateField {
                 name: "conv",
                 dtype: DType::F32,
                 dims: vec![2 + drafts, 3],
                 stepwise: false,
-                rows: StateRows::Window { history: 2 },
+                extent: Extent::Window { history: 2 },
             },
             StateField {
                 name: "recurrent",
                 dtype: DType::F32,
                 dims: vec![4],
                 stepwise: drafts > 0,
-                rows: StateRows::Whole,
+                extent: Extent::Whole,
             },
             StateField {
                 name: "ring",
                 dtype: DType::F32,
                 dims: vec![(2 + drafts).next_multiple_of(2), 2],
                 stepwise: false,
-                rows: StateRows::Ring { group: 2 },
+                extent: Extent::Ring { group: 2 },
             },
-        ],
-    }
+        ];
+        1
+    ]
 }
 
 /// The cache of two attention layers of 4-token pages of one 8-wide BF16 head beside the
 /// drafting state: a checkpoint keeps the window's two inputs, the state and the ring's first
 /// group, one 64-byte plane each, whatever the drafts.
 fn drafting_cache() -> TestResult<KvCacheConfig> {
-    let layout = CacheLayout::hybrid(4, 2, 1, 8, PrefixCacheDtype::BFloat16, &[drafting(0)])?;
+    let layout = CacheLayout::hybrid(4, 2, 1, 8, PrefixCacheDtype::BFloat16, &drafting(0))?;
 
     Ok(KvCacheConfig {
         layout: Arc::new(layout),
@@ -253,7 +253,7 @@ fn drafting_cache() -> TestResult<KvCacheConfig> {
 /// The state of three slots of a deployment that drafts `drafts` tokens a step.
 fn drafting_config(drafts: usize) -> StateConfig {
     StateConfig {
-        shapes: vec![drafting(drafts)],
+        shapes: drafting(drafts),
         slots: 3,
         rows: 2,
         trail: 0,

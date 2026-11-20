@@ -537,10 +537,12 @@ mod tests {
     #[test]
     fn a_host_page_holds_the_index_keys_of_every_layer() -> Result<()> {
         let plain = layout(PrefixCacheDtype::BFloat16);
-        let keyed = plain.clone().with_index_keys(nn::family::IndexKeys {
-            width: 128,
-            ratio: 4,
-        })?;
+        let keyed = plain
+            .clone()
+            .with_index_keys(crate::memory::context::IndexKeys {
+                width: 128,
+                ratio: 4,
+            })?;
 
         let (plain, keyed) = (page_shape(&plain, 0)?, page_shape(&keyed, 0)?);
         assert_eq!(keyed.page_bytes, plain.page_bytes + 4 * (16 * 128 * 2));

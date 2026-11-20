@@ -1,10 +1,10 @@
-//! What a causal language model's forward is lent.
+//! The index columns a causal language model's forward is lent.
 //!
-//! The cache and the state buffers a forward is lent are built from the model's own shapes by
-//! `nn::KvCache::allocate` and `nn::RecurrentState::buffers`; the values here are the batch and
-//! the state of one forward, assembled from the columns a test states.
+//! The blocks of the contexts a forward is lent are the base's, laid out from the contexts the
+//! model declares; the values here are the batch of one forward, assembled from the columns a
+//! test states.
 
-use nn::{Phase, RecurrentState, Tensor, TokenBatch, VerifySlots};
+use nn::{Phase, Tensor, TokenBatch};
 
 /// Tokens of one cache page: the page a deployment's cache holds when its
 /// `kv_cache_config.block_size` states none, the largest the attention packages read. It holds
@@ -15,7 +15,7 @@ pub const PAGE_TOKENS: u32 = 64;
 /// 64 query heads.
 const ATTENDED_PAIRS: u64 = 4096 * 64;
 
-/// Bytes of the attention workspace a test lends a cache group (`nn::KvCache::workspace`).
+/// Bytes of the attention workspace a test lends a forward (`nn::functional::paged_attention`).
 ///
 /// Execution reserves the workspace the loaded kernel needs; what a forward itself touches is
 /// the decode's arrival counters at its head, which it clears once per forward. A workspace of
@@ -61,31 +61,34 @@ pub fn batch(
         live_tokens: None,
         token_ids,
         token_history,
+        state_offsets: None,
+        state_lens: None,
+        state_slots: None,
+        checkpoints: None,
+        state_indices: None,
+        num_accepted: None,
     }
 }
 
-/// The recurrent state of one forward over the buffers `live` and `checkpoint`: `columns` holds
-/// the state rows' `query_offsets`, `seq_lens`, `slots` and `checkpoints`, in that order, and
-/// `verify` the rows' slots and standing tokens when a request owns several.
-pub fn state(
+/// `batch` with the state rows of a model that declares an overwritten context: `columns` holds
+/// the state rows' `state_offsets`, `state_lens`, `state_slots` and `checkpoints`, in that
+/// order, and `verify` the rows' `state_indices` and `num_accepted` when a request owns several
+/// slots.
+pub fn with_state(
+    batch: TokenBatch,
     columns: [Tensor; 4],
-    live: &[Vec<Tensor>],
-    checkpoint: &[Vec<Tensor>],
     verify: Option<(Tensor, Tensor)>,
-) -> RecurrentState {
-    let [query_offsets, seq_lens, slots, checkpoints] = columns;
+) -> TokenBatch {
+    let [state_offsets, state_lens, state_slots, checkpoints] = columns;
+    let (state_indices, num_accepted) = verify.unzip();
 
-    RecurrentState {
-        query_offsets,
-        seq_lens,
-        slots,
-        checkpoints,
-        live: live.to_vec(),
-        checkpoint: checkpoint.to_vec(),
-        trail: None,
-        verify: verify.map(|(state_indices, num_accepted)| VerifySlots {
-            state_indices,
-            num_accepted,
-        }),
+    TokenBatch {
+        state_offsets: Some(state_offsets),
+        state_lens: Some(state_lens),
+        state_slots: Some(state_slots),
+        checkpoints: Some(checkpoints),
+        state_indices,
+        num_accepted,
+        ..batch
     }
 }

@@ -8,9 +8,9 @@ use crate::batch::capacity::variants;
 use crate::memory::cache::CacheLayout;
 use crate::memory::division::call_window;
 use crate::runner::causal_lm::CausalLmConfig;
+use crate::runner::model::TextModel;
 use crate::runner::vision::VisionRunner;
 use anyhow::{Context as _, Result};
-use nn::family::TextModel;
 
 use super::ModelRunner;
 

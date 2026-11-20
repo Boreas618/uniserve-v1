@@ -56,7 +56,7 @@
 //! one of two ways. A model whose every field keeps one slot per request keeps them in the
 //! **trail**, `[tokens, …]`, and the graph copies the trail's entry of `last` into the slot's
 //! live buffer. A model with a field that keeps a slot per verified token
-//! (`nn::family::StateField::stepwise`) is lent **verify slots** instead (`nn::VerifySlots`):
+//! (`crate::memory::context::StateField::stepwise`) is lent **verify slots** instead (`nn::TokenBatch::state_indices`):
 //! the token at offset `t` leaves its state in the request's slot `t`, and the graph writes
 //! `agreed + 1`, the tokens of the step that stand, into the slot's accepted count, which the
 //! next forward reads to choose the slot it continues from. No state is copied, and such a
@@ -75,8 +75,8 @@
 //!
 //! ## The drafter's state and its proposals
 //!
-//! A drafter whose layers keep a state (`nn::Drafter::state_layers`) is lent it by its
-//! forward (`nn::Drafter::forward`). Its state is
+//! A drafter whose layers keep a state (`crate::runner::model::Drafter::state_layers`) is lent it by its
+//! forward (`crate::runner::model::Drafter::forward`). Its state is
 //! a live home row per request slot of each field (`StateMemory::drafter`), and its state rows
 //! are its batch's rows: a drafter row's entries, then each chained step's one token, on the
 //! row's request slot. A row with no entry names no slot, and so leaves its slot's state as it
@@ -85,7 +85,7 @@
 //! those positions before it reads them. No checkpoint keeps the drafter's state.
 //!
 //! The drafter's output is the rows its next chained step reads; the model's head projects the
-//! drafter's own read of them (`nn::Drafter::logits_rows`), whose argmax is the proposal.
+//! drafter's own read of them (`crate::runner::model::Drafter::logits_rows`), whose argmax is the proposal.
 //!
 //! ## What is refused
 //!
@@ -94,11 +94,13 @@
 //! refuses a draft cache refill of a model whose layers or drafter keep a recurrent state,
 //! which would need a scratch state per refill row.
 
+use crate::memory::cache::Blocks;
+use crate::runner::model::Buffers;
 use std::sync::Arc;
 
 use crate::batch::philox::DrawAddress;
 use crate::batch::{Batch, CallOutput, CallStatus, Columns, DraftWork, Phase, Row, Rows};
-use nn::{KvCache, NO_SLOT, RecurrentState, TokenBatch, functional};
+use nn::{NO_SLOT, TokenBatch, functional};
 use platform::Stream;
 use proto::module::commit::{COMMIT_FIELDS, column, mode};
 use proto::module::sampler::PARAMETER_COLUMNS;
@@ -470,7 +472,7 @@ pub(crate) struct Speculation {
     pub(crate) verifier: Sampler,
     /// The draft cache as it is lent: the drafter's planes and the workspace. Its page table
     /// is a column of each forward.
-    pub(crate) draft: Option<KvCache>,
+    pub(crate) draft: Option<Blocks>,
     /// The trail buffers of the recurrent state, for a model that keeps one.
     pub(crate) trail: Option<StateBuffers>,
     /// The live buffers of the drafter's state, for a drafter that keeps one (module
@@ -1202,7 +1204,7 @@ impl CausalLmRunner {
         // ---- The model: each token an attention row, each verification a state row ----
 
         let slots = self.column(Column::Slots, tokens)?;
-        let cache = self.gathered_cache(&self.column(Column::TableRows, tokens)?)?;
+        let pages = self.gathered_pages(&self.column(Column::TableRows, tokens)?)?;
         let ids = self.column(Column::InputIds, tokens)?;
 
         // A model that reads token ids reads the two ids before each token: its request's
@@ -1216,6 +1218,27 @@ impl CausalLmRunner {
             }
             None => None,
         };
+
+        // A verification's state rows are its calls, whose rows of the slot state the call
+        // slots name.
+        let state_slots = self.column(Column::StateSlots, rows)?;
+        let (state_indices, num_accepted) = match &self.state {
+            Some(_) => {
+                let verify = self.verify_slots(&self.column(Column::CallSlots, rows)?, rows)?;
+
+                // The state after each token is kept in the trail or in the request's verify
+                // slots, whichever the runner was lent.
+                if speculation.trail.is_some() == verify.0.is_some() {
+                    return Err(Error::State(
+                        "a verification of a model that keeps a recurrent state keeps the state \
+                         after each token in a trail or in verify slots, one of the two",
+                    ));
+                }
+                verify
+            }
+            None => (None, None),
+        };
+        let stateful = self.state.is_some();
 
         let batch = TokenBatch {
             token_ids: contexts.as_ref().map(|_| ids.clone()),
@@ -1233,37 +1256,28 @@ impl CausalLmRunner {
             rope_positions: None,
             image_rows: None,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
+            state_offsets: match stateful {
+                true => Some(self.column(Column::StateOffsets, rows + 1)?),
+                false => None,
+            },
+            state_lens: match stateful {
+                true => Some(self.column(Column::StateLens, rows)?),
+                false => None,
+            },
+            state_slots: stateful.then(|| state_slots.clone()),
+            checkpoints: match stateful {
+                true => Some(self.column(Column::Checkpoints, rows)?),
+                false => None,
+            },
+            state_indices,
+            num_accepted,
         };
         batch.check()?;
 
-        // A verification's state rows are its calls, whose rows of the slot state the call
-        // slots name.
-        let state_slots = self.column(Column::StateSlots, rows)?;
-        let verify = self.verify_slots(&self.column(Column::CallSlots, rows)?, rows)?;
-        let state = match &self.state {
-            Some((live, checkpoint)) => {
-                // The state after each token is kept in the trail or in the request's verify
-                // slots, whichever the runner was lent.
-                if speculation.trail.is_some() == verify.is_some() {
-                    return Err(Error::State(
-                        "a verification of a model that keeps a recurrent state keeps the state \
-                         after each token in a trail or in verify slots, one of the two",
-                    ));
-                }
-
-                Some(RecurrentState {
-                    verify,
-                    query_offsets: self.column(Column::StateOffsets, rows + 1)?,
-                    seq_lens: self.column(Column::StateLens, rows)?,
-                    slots: state_slots.clone(),
-                    checkpoints: self.column(Column::Checkpoints, rows)?,
-                    live: live.clone(),
-                    checkpoint: checkpoint.clone(),
-                    trail: speculation.trail.clone(),
-                })
-            }
-            None => None,
-        };
+        let state: Option<Buffers<'_>> = self
+            .state
+            .as_ref()
+            .map(|(live, checkpoint)| (live, checkpoint, speculation.trail.as_ref()));
 
         // ---- The selection of the token after every token ----
 
@@ -1328,16 +1342,14 @@ impl CausalLmRunner {
         let stepped = self.model.step(
             &batch,
             (&ids, &batch.logits_rows, &parameters),
-            (&cache, state.as_ref(), None),
+            (&pages, state, None),
             &mut select,
         );
         let hidden = match stepped {
             Some(stepped) => stepped.map(|(hidden, _)| hidden),
             None => {
                 let embedded = self.model.embed_input_ids(&ids)?;
-                let hidden = self
-                    .model
-                    .forward(&batch, &cache, state.as_ref(), None, &embedded)?;
+                let hidden = self.model.forward(&batch, &pages, state, None, &embedded)?;
                 let logits = self.model.compute_logits(&hidden)?;
                 select(&logits).map(|_| hidden)
             }
@@ -1479,8 +1491,8 @@ impl CausalLmRunner {
         let kept = &speculation.kept;
         let cap = self.column(Column::TokenCap, tokens)?;
 
-        let cache = KvCache {
-            block_tables: self.column(Column::DraftTables, (rows, self.layout.pages()))?,
+        let pages = Blocks {
+            tables: self.column(Column::DraftTables, (rows, self.layout.pages()))?,
             ..lent.clone()
         };
 
@@ -1523,6 +1535,12 @@ impl CausalLmRunner {
             rope_positions: None,
             image_rows: None,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
+            state_offsets: None,
+            state_lens: None,
+            state_slots: None,
+            checkpoints: None,
+            state_indices: None,
+            num_accepted: None,
         };
         batch.check()?;
 
@@ -1537,21 +1555,25 @@ impl CausalLmRunner {
             }
             None => None,
         };
+        let none = StateBuffers::new();
         let run = |batch: &TokenBatch, embedded: &Tensor, hidden: &Tensor| -> Result<Tensor> {
-            let state = lent
-                .as_ref()
-                .map(|(live, slots, keeps_none)| RecurrentState {
-                    query_offsets: batch.query_offsets.clone(),
-                    seq_lens: batch.seq_lens.clone(),
-                    slots: slots.clone(),
-                    checkpoints: keeps_none.clone(),
-                    live: (*live).clone(),
-                    checkpoint: Vec::new(),
-                    trail: None,
-                    verify: None,
-                });
+            // The drafter's state rows are the batch's rows, on the rows' slots.
+            let (batch, state) = match &lent {
+                Some((live, slots, keeps_none)) => {
+                    let stated = TokenBatch {
+                        state_offsets: Some(batch.query_offsets.clone()),
+                        state_lens: Some(batch.seq_lens.clone()),
+                        state_slots: Some(slots.clone()),
+                        checkpoints: Some(keeps_none.clone()),
+                        ..batch.clone()
+                    };
+                    let buffers: Buffers<'_> = (*live, &none, None);
+                    (stated, Some(buffers))
+                }
+                None => (batch.clone(), None),
+            };
 
-            Ok(drafter.forward(batch, &cache, state.as_ref(), embedded, hidden)?)
+            Ok(drafter.forward(&batch, &pages, state, embedded, hidden)?)
         };
 
         // One draft step over `batch`: each entry's id after it in `ids`, the rows it continues
@@ -1570,7 +1592,7 @@ impl CausalLmRunner {
                 None => token_rows.narrow(0, 0, batch.rows())?,
             };
             let mut argmax = |logits: &Tensor| functional::argmax(logits);
-            let stepped = drafter.step(batch, (ids, hidden, &proposing), &cache, &mut argmax);
+            let stepped = drafter.step(batch, (ids, hidden, &proposing), &pages, &mut argmax);
             if let Some(stepped) = stepped {
                 let (out, proposals) = stepped?;
                 return Ok((out.index_select(&proposing, 0)?, proposals));
@@ -1638,6 +1660,12 @@ impl CausalLmRunner {
                 rope_positions: None,
                 image_rows: None,
                 live_tokens: Some(self.column(Column::LiveRows, 1)?),
+                state_offsets: None,
+                state_lens: None,
+                state_slots: None,
+                checkpoints: None,
+                state_indices: None,
+                num_accepted: None,
             };
 
             // A row whose step before proposed no token embeds one all the same: its

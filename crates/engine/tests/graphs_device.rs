@@ -15,6 +15,8 @@
 
 mod device;
 
+use engine::memory::cache::Blocks;
+use engine::runner::model::{Buffers, CausalLm};
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -26,7 +28,7 @@ use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
 use nn::functional::{WeightOrder, embedding, rms_norm};
 use nn::modules::Linear;
-use nn::{CausalLm, ExpertExchange, KvCache, RecurrentState, TokenBatch};
+use nn::{ExpertExchange, TokenBatch};
 use ops::Generation;
 use platform::{DeviceAllocation, DeviceRange, Stream};
 use storage::runtime::GroupId;
@@ -125,6 +127,26 @@ impl Tiny {
     }
 }
 
+/// An appended context the test model attends over none of: one meta block of one layer.
+fn unread() -> Blocks {
+    let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).expect("a meta tensor");
+    Blocks {
+        tables: meta(&[1, 1], DType::U32),
+        block_size: 1,
+        planes: [
+            meta(&[1, 1, 1, 1, 1], DType::F32),
+            meta(&[1, 1, 1, 1, 1], DType::F32),
+        ],
+        flags: [
+            meta(&[1, 1, 1, 1, 1], DType::U8),
+            meta(&[1, 1, 1, 1, 1], DType::U8),
+        ],
+        scales: None,
+        index_keys: None,
+        workspace: meta(&[1], DType::U8),
+    }
+}
+
 impl CausalLm for Tiny {
     fn embed_input_ids(&self, ids: &Tensor) -> nn::Result<Tensor> {
         embedding(ids, &self.table, 0)
@@ -133,8 +155,8 @@ impl CausalLm for Tiny {
     fn forward(
         &self,
         batch: &TokenBatch,
-        _cache: &[KvCache],
-        _state: Option<&RecurrentState>,
+        _pages: &Blocks,
+        _state: Option<Buffers<'_>>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -172,6 +194,12 @@ fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
         rope_positions: None,
         image_rows: None,
         live_tokens: None,
+        state_offsets: None,
+        state_lens: None,
+        state_slots: None,
+        checkpoints: None,
+        state_indices: None,
+        num_accepted: None,
     }
 }
 
@@ -197,7 +225,7 @@ fn host_logits(ids: &[u32], bound: u32) -> TestResult<Vec<Vec<f32>>> {
     );
 
     let hidden = model.embed_input_ids(&ids)?;
-    let hidden = model.forward(&batch, &[], None, None, &hidden)?;
+    let hidden = model.forward(&batch, &unread(), None, None, &hidden)?;
     Ok(model.compute_logits(&hidden)?.to_vec2::<f32>()?)
 }
 
@@ -249,7 +277,7 @@ impl Forward for TinyRunner {
         batch.check()?;
 
         let hidden = self.model.embed_input_ids(&ids)?;
-        let hidden = self.model.forward(&batch, &[], None, None, &hidden)?;
+        let hidden = self.model.forward(&batch, &unread(), None, None, &hidden)?;
         Ok(vec![self.model.compute_logits(&hidden)?])
     }
 

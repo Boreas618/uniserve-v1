@@ -247,6 +247,7 @@ impl PageTables {
 
 #[cfg(test)]
 mod tests {
+    use crate::memory::context::{Extent, StateField};
     use proto::request::PrefixCacheDtype;
 
     use super::*;
@@ -258,17 +259,17 @@ mod tests {
     /// attention layers of 4-token pages (class 0) and a recurrent state of two layers, whose
     /// checkpoints are units of the state region (class 1).
     fn tables() -> PageTables {
-        let state = nn::family::StateShape {
-            layers: 2,
-            fields: vec![nn::family::StateField {
+        let state = vec![
+            vec![StateField {
                 name: "state",
                 dtype: DType::U8,
                 dims: vec![40],
                 stepwise: false,
-                rows: nn::family::StateRows::Whole,
-            }],
-        };
-        let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::BFloat16, &[state])
+                extent: Extent::Whole,
+            }];
+            2
+        ];
+        let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::BFloat16, &state)
             .expect("a hybrid layout");
         assert!(layout.groups[1].state() && layout.groups[1].units_per_page == 1);
 

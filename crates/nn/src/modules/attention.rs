@@ -12,9 +12,10 @@
 //! ```text
 //! forward          dense attention over the rows as one sequence
 //! forward_varlen   dense attention over the sequences two offset tables name
-//! forward_paged    the rows' keys and values written into the layer's cache pages, then
-//!                  causal attention over the pages the batch's rows address
 //! ```
+//!
+//! Attention over a request's context is a model package's (`uniserve::nn`), whose base kernels
+//! read the context the base lends (`functional::paged_attention`).
 //!
 //! ## The q/k normalization
 //!
@@ -31,9 +32,9 @@
 //!
 //! An attention loaded with a Ulysses sequence split ([`AttentionConfig::sequence`]) runs in
 //! a forward whose group is the split's members, each holding its share of the sequence's rows
-//! ([`crate::modules::ulysses::share`]). The paged forward reaches the member's heads of every
-//! row of the sequence, attends them over the batch's own cache slots and page tables, and
-//! returns each member its rows of every head before the output projection:
+//! ([`crate::modules::ulysses::share`]). The forward reaches the member's heads of every row of
+//! the sequence, attends them, and returns each member its rows of every head before the output
+//! projection:
 //!
 //! ```text
 //! gather     rows = all_gather(own rows);  q, k, v = this member's heads' projections(rows)
@@ -58,7 +59,6 @@
 
 use tensor::Tensor;
 
-use crate::capability::{KvCache, TokenBatch};
 use crate::collective;
 use crate::error::{Error, Result};
 use crate::family::{Projection, SequenceSplit};
@@ -368,63 +368,6 @@ impl Attention {
                 self.scale,
                 self.causal,
                 self.window,
-            )
-        })
-    }
-
-    /// `hidden`, `[tokens, hidden]`, the rows of `batch`, attended over the key/value cache
-    /// and projected out: the tokens' keys and values are written into layer `layer` of
-    /// `cache`, in place, and each token attends the keys its row holds there up to its own.
-    ///
-    /// Under a sequence split `hidden` is this member's share of the batch's rows,
-    /// `[⌈tokens / members⌉, hidden]` ([`crate::modules::ulysses::share`]), and so is the
-    /// result; the member writes and attends its heads of every row of the batch.
-    ///
-    /// # Errors
-    ///
-    /// An attention loaded without the causal mask, a cache page longer than the module's key
-    /// bound, a fused normalization without a rotation, or a batch, a cache or tensors a
-    /// function refuses.
-    pub fn forward_paged(
-        &self,
-        hidden: &Tensor,
-        rope: Option<(&Tensor, &Tensor)>,
-        batch: &TokenBatch,
-        cache: &KvCache,
-        layer: usize,
-    ) -> Result<Tensor> {
-        const OWNER: &str = "Attention";
-
-        if !self.causal {
-            return Err(Error::shape(
-                OWNER,
-                "attention over the cache is causal, and this attention was loaded without the \
-                 mask"
-                    .to_owned(),
-            ));
-        }
-
-        // Refused before the write, so a cache laid out in longer pages is never addressed.
-        if self.max_kv_len < cache.page_size {
-            return Err(Error::shape(
-                OWNER,
-                format!(
-                    "a {}-key bound is shorter than a {}-token page",
-                    self.max_kv_len, cache.page_size
-                ),
-            ));
-        }
-
-        self.attend(hidden, rope, batch.tokens(), |query, key, value| {
-            functional::kv_write_(cache, layer, batch, key, value)?;
-            functional::paged_attention(
-                query,
-                batch,
-                cache,
-                layer,
-                self.scale,
-                self.window,
-                self.max_kv_len,
             )
         })
     }

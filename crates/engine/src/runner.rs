@@ -78,7 +78,7 @@
 //!
 //! | Runner | Capability | Phases |
 //! | --- | --- | --- |
-//! | [`CausalLmRunner`] | `nn::family::TextModel` | prefill, decode, verification |
+//! | [`CausalLmRunner`] | `crate::runner::model::TextModel` | prefill, decode, verification |
 //! | [`EncoderRunner`](encoder::EncoderRunner) | `nn::capability::Encoder` | a video request's text encoding |
 //! | [`VisionRunner`](vision::VisionRunner) | `nn::capability::Vision` of a `TextModel` | a token request's image encoding |
 //! | [`MediaHost`](media::MediaHost) | none | a video request's host work: reading its condition media, encoding its video and audio, muxing its artifact |
@@ -101,6 +101,7 @@ pub(crate) mod denoiser;
 pub(crate) mod encoder;
 pub mod graphs;
 pub(crate) mod media;
+pub mod model;
 // The deployment's runner: which prepared shapes are captured and how each step executes.
 pub(crate) mod policy;
 pub(crate) mod sampler;
@@ -295,7 +296,7 @@ pub trait Runner: Forward {
     fn measure(
         &self,
         options: &GraphOptions,
-        model: Option<&std::sync::Arc<dyn nn::family::TextModel>>,
+        model: Option<&std::sync::Arc<dyn crate::runner::model::TextModel>>,
     ) -> Result<Option<Measure>> {
         let _ = (options, model);
         Ok(None)
@@ -320,7 +321,7 @@ pub trait Runner: Forward {
         number: u64,
         options: (
             &GraphOptions,
-            Option<&std::sync::Arc<dyn nn::family::TextModel>>,
+            Option<&std::sync::Arc<dyn crate::runner::model::TextModel>>,
         ),
         kernels: std::sync::Arc<ops::Generation>,
         region: (Option<platform::DeviceRange>, u64),

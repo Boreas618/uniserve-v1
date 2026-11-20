@@ -47,8 +47,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, MediaRow, Phase, TimingCounters, Variant};
+use crate::runner::model::TextModel;
 use nn::capability::{PatchFormat, Vision};
-use nn::family::TextModel;
 use platform::Stream;
 use tensor::{DType, Tensor};
 
@@ -650,19 +650,22 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use crate::batch::{MediaRow, Variant};
-    use nn::capability::{CausalLm, PatchFormat, PixelNorm, Vision};
-    use nn::family::{CacheShape, ExpertShape, StateShape, TextModel, TokenHistory};
-    use nn::{Drafter, ExpertExchange, KvCache, RecurrentState, TokenBatch};
+    use nn::capability::{PatchFormat, PixelNorm, Vision};
+    use nn::family::{ExpertShape, TokenHistory};
+    use nn::{ExpertExchange, TokenBatch};
     use proto::request::RequestId as CallRequest;
     use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Run};
     use tensor::{DType, Device, Tensor};
 
     use super::VisionRunner;
     use crate::memory::buffers::BufferMemory;
+    use crate::memory::cache::Blocks;
+    use crate::memory::context::Backing;
     use crate::memory::tables::BlockTables;
     use crate::runner::Forward;
     use crate::runner::buckets::Bucket;
     use crate::runner::graphs::Graphs;
+    use crate::runner::model::{Buffers, CausalLm, Drafter, TextModel};
 
     /// The width of a hidden row, the rows of the largest image and the patch rows' side.
     pub(crate) const HIDDEN: usize = 8;
@@ -689,8 +692,8 @@ pub(crate) mod tests {
         fn forward(
             &self,
             _: &TokenBatch,
-            _: &[KvCache],
-            _: Option<&RecurrentState>,
+            _: &Blocks,
+            _: Option<Buffers<'_>>,
             _: Option<&ExpertExchange>,
             _: &Tensor,
         ) -> nn::Result<Tensor> {
@@ -715,17 +718,16 @@ pub(crate) mod tests {
             DType::BF16
         }
 
-        fn cache(&self) -> CacheShape {
-            CacheShape {
-                layers: 1,
-                kv_heads: 1,
-                head_dim: 8,
-                index_keys: None,
-            }
-        }
-
-        fn state_layers(&self) -> Vec<StateShape> {
-            Vec::new()
+        fn contexts(&self) -> Vec<(String, Backing)> {
+            vec![(
+                "kv".to_owned(),
+                Backing::Pages {
+                    layers: 1,
+                    kv_heads: 1,
+                    head_dim: 8,
+                    index_keys: None,
+                },
+            )]
         }
 
         fn experts(&self) -> Option<ExpertShape> {

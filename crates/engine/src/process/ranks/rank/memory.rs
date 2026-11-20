@@ -39,14 +39,15 @@ use crate::memory::allocation::Storage;
 use crate::memory::cache::segments::{self, PlaneSegment};
 use crate::memory::cache::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig};
 use crate::memory::client::{StorageClient, quota_limit};
+use crate::memory::context;
 use crate::memory::division;
 use crate::memory::room::{self, RoomAsk};
 use crate::memory::state::StateConfig;
 use crate::parallel::HostGroup;
 use crate::runner::buckets::Buckets;
 use crate::runner::causal_lm::{CausalLmConfig, CausalLmRunner};
+use crate::runner::model::TextModel;
 use anyhow::{Context as _, Result, bail};
-use nn::family::TextModel;
 use platform::DeviceId;
 use proto::config::WorkerGroupConfig;
 use storage::runtime::Segments;
@@ -114,61 +115,51 @@ impl ModelRunner {
     /// A cache the model's shape cannot lay out, or a cache element type the model's activations
     /// have none of.
     pub(crate) fn cache_layout(&self, model: &dyn TextModel) -> Result<CacheLayout> {
-        let shape = model.cache();
+        let contexts = model.contexts();
+        let (layers, kv_heads, head_dim, index_keys) = context::pages(&contexts)
+            .context("the model declares no context of its attention layers' keys and values")?;
         let kv = &self.engine_config().kv_cache;
         let dtype = cache_dtype(model.dtype(), kv.dtype)?;
 
-        // A model that keeps a recurrent state per request slot adds the state group its
-        // checkpoints fill, laid out over every run of its recurrent layers.
-        let runs = model.state_layers();
-        let layout = if runs.is_empty() {
-            CacheLayout::dense(
-                self.page_tokens(),
-                shape.layers,
-                shape.kv_heads,
-                shape.head_dim,
-                dtype,
-            )
+        // A model that declares an overwritten context adds the state group its checkpoints
+        // fill, laid out over every layer of its overwritten contexts.
+        let state = context::state_layers(&contexts);
+        let layout = if state.is_empty() {
+            CacheLayout::dense(self.page_tokens(), layers, kv_heads, head_dim, dtype)
         } else {
             CacheLayout::hybrid(
                 self.page_tokens(),
-                shape.layers,
-                shape.kv_heads,
-                shape.head_dim,
+                layers,
+                kv_heads,
+                head_dim,
                 dtype,
-                &runs,
+                &state,
             )
             .context("describing the model's KV cache and recurrent state")?
         };
 
         // A model whose attention reads the tokens an indexer selects keeps their index keys
         // beside its keys and values.
-        let layout = match shape.index_keys {
+        let layout = match index_keys {
             Some(keys) => layout
                 .with_index_keys(keys)
                 .context("describing the model's index keys")?,
             None => layout,
         };
 
-        // The drafter's draft cache lies in the same pool. It is laid out for every drafter the
+        // The drafter's context lies in the same pool. It is laid out for every drafter the
         // deployment may speculate with, whether or not it speculates now: the session's classes
         // are fixed when it opens, and a kernel generation of other drafts verifies over it in
         // place, its blocks taken only while the deployment speculates.
-        // A drafter the deployment does not load now whose cache the pool cannot hold is one no
-        // generation speculates with: the pool lays out none for it.
-        let layout = match model.drafter() {
-            Some(drafter) => {
-                let shape = drafter.cache();
-                layout
-                    .with_draft(shape.layers, shape.kv_heads, shape.head_dim)
-                    .context("describing the drafter's draft cache")?
-            }
+        // A drafter the deployment does not load now whose context the pool cannot hold is one
+        // no generation speculates with: the pool lays out none for it.
+        let layout = match context::draft_pages(&contexts) {
+            Some((layers, kv_heads, head_dim, _)) => layout
+                .with_draft(layers, kv_heads, head_dim)
+                .context("describing the drafter's draft cache")?,
             None => match self.drafter_cache()? {
-                Some(shape) => {
-                    match layout
-                        .clone()
-                        .with_draft(shape.layers, shape.kv_heads, shape.head_dim)
-                    {
+                Some((layers, kv_heads, head_dim, _)) => {
+                    match layout.clone().with_draft(layers, kv_heads, head_dim) {
                         Ok(drafting) => drafting,
                         Err(why) => {
                             tracing::info!(%why, "the KV cache lays out no draft cache");
@@ -881,7 +872,8 @@ pub(super) fn cache_dtype(
 
 #[cfg(test)]
 mod tests {
-    use nn::family::{StateField, StateShape};
+    use crate::memory::context::Extent;
+    use crate::memory::context::StateField;
     use proto::request::PrefixCacheDtype;
     use storage::Segment;
 
@@ -929,18 +921,18 @@ mod tests {
     fn a_hybrid_cache_keeps_its_checkpoints_in_segments_of_their_own() {
         // Four attention layers and four recurrent ones, each of whose checkpoints fills one
         // 32 KiB plane: a checkpoint of four planes, 128 KiB, sixteen to one allocation granularity.
-        let state = StateShape {
-            layers: 4,
-            fields: vec![StateField {
+        let state = vec![
+            vec![StateField {
                 name: "state",
                 dtype: DType::BF16,
                 dims: vec![16 << 10],
                 stepwise: false,
-                rows: nn::family::StateRows::Whole,
-            }],
-        };
+                extent: Extent::Whole,
+            }];
+            4
+        ];
         let layout =
-            CacheLayout::hybrid(64, 4, 2, 128, PrefixCacheDtype::BFloat16, &[state]).unwrap();
+            CacheLayout::hybrid(64, 4, 2, 128, PrefixCacheDtype::BFloat16, &state).unwrap();
         let state_bytes = layout.state_bytes();
         assert_eq!(state_bytes, 4 * layout.plane_bytes);
         assert_eq!(layout.split_bytes(), values(&layout));

@@ -26,15 +26,16 @@ use std::sync::{Arc, Mutex};
 use crate::batch::Stage;
 use crate::memory::buffers::BufferMemory;
 use crate::memory::cache::{CacheLayout, KvCacheMemory};
+use crate::memory::context::state_layers;
 use crate::memory::state::StateMemory;
 use crate::runner::causal_lm::experts::Member;
 use crate::runner::causal_lm::speculation::DraftPool;
 use crate::runner::causal_lm::wiring::page_work;
 use crate::runner::causal_lm::{CausalLmConfig, CausalLmRunner};
 use crate::runner::graphs::Graphs;
+use crate::runner::model::TextModel;
 use crate::runner::vision::VisionRunner;
 use anyhow::{Context as _, Result};
-use nn::family::TextModel;
 use ops::Generation;
 use platform::Stream;
 use proto::config::WorkerGroupRole;
@@ -69,7 +70,7 @@ impl ModelRunner {
         units: u32,
     ) -> Result<CausalLmConfig> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
-        let scratch_pages = if model.state_layers().is_empty() {
+        let scratch_pages = if state_layers(&model.contexts()).is_empty() {
             CausalLmRunner::scratch_pages(&self.buckets, self.page_tokens())
         } else {
             0

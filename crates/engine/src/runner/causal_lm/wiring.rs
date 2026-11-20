@@ -18,8 +18,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::batch::{Batch, StateDirection};
-use nn::family::TextModel;
-use nn::{KvCache, NO_SLOT};
+use crate::runner::model::TextModel;
+use nn::NO_SLOT;
 use platform::{Event, Stream};
 use storage::runtime::Run;
 
@@ -136,10 +136,7 @@ impl CausalLmRunner {
 
         let mut groups = Vec::new();
         for group in attention_groups(cache) {
-            groups.push(KvCache {
-                layers: cache.scratch_planes(group)?,
-                ..cache.lend(group, table.clone())?
-            });
+            groups.push(cache.lend_scratch(group, table.clone())?);
         }
         self.set_scratch(groups)
     }

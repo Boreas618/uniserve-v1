@@ -34,10 +34,10 @@
 
 use std::sync::Arc;
 
-use nn::KvPlanes;
 use platform::{CopyBatch, DeviceId, SourceOrder, Stream, memset_2d_d8, memset_2d_d32};
 use tensor::{DType, Tensor};
 
+use super::Blocks;
 use super::layout::{CacheLayout, GroupLayout};
 use super::segments::{self, PlaneSegment};
 use crate::memory::allocation::Storage;
@@ -511,84 +511,60 @@ impl Planes {
         Ok(Some(scales))
     }
 
-    /// The index keys of `group`'s layers from cell `cell` on, as `pages` pages of `tokens`
-    /// tokens: `[pages, tokens / ratio, width]` in the group's compute type; `None` for a
-    /// group whose layers keep none.
-    fn index_keys(
+    /// The attention group `group` as a forward is lent it ([`Blocks`]): each layer's column of
+    /// every unit, `[layers, units, block_size, kv_heads, head_dim]` keys and values, the flags
+    /// and scales of the same cells as `[layers, units, 1, 1, 1]`, and the index keys of a
+    /// group that keeps them as `[layers, units, block_size / ratio, width]`, with `tables` and
+    /// `workspace` as the caller lends them. A block of the group is a unit.
+    pub(crate) fn blocks(
         &self,
         group: &GroupLayout,
-        cell: u64,
-        pages: usize,
-        tokens: u32,
-    ) -> Result<Option<Tensor>> {
-        let Some(shape) = self.layout.index_shape(group, pages, tokens)? else {
-            return Ok(None);
-        };
-        let dtype = group.compute_dtype;
-
-        let keys = match &self.device {
-            Some(device) => {
-                let storage = device.index_keys.as_ref().ok_or_else(|| {
-                    Error::Invariant(
-                        "a cache that keeps index keys holds no storage of them".into(),
-                    )
-                })?;
-                let offset = cell * self.layout.index_bytes();
-
-                // SAFETY: as in `Self::tensor`: the planes own the storage, and a page's keys
-                // fill one index-key plane, so the window is the storage's cells from `cell`.
-                unsafe { storage.external(offset as usize, &shape, dtype) }?
-            }
-            // SAFETY: a meta tensor has no data and its address is never read.
-            None => unsafe { lend(0, &shape, dtype, None) }?,
-        };
-        Ok(Some(keys))
-    }
-
-    /// Layer `layer` of the attention group `group`: its column's keys and values as
-    /// `[units, block_size, kv_heads, head_dim]`, the flags and scales of the same cells as
-    /// `[units, 1, 1, 1]`, and the index keys of a group that keeps them as
-    /// `[units, block_size / ratio, width]`. A page id of the group is a unit id.
-    pub(crate) fn layer(&self, group: &GroupLayout, layer: usize) -> Result<KvPlanes> {
-        if layer >= group.layers.len() {
+        tables: Tensor,
+        workspace: Tensor,
+    ) -> Result<Blocks> {
+        if group.layers.len() > self.layout.columns as usize {
             return Err(Error::Invalid(format!(
-                "a cache group of {} layers holds no layer {layer}",
-                group.layers.len()
+                "a cache group of {} layers over units of {} columns",
+                group.layers.len(),
+                self.layout.columns
             )));
         }
 
-        // The group's page is one unit, so its layers are the cache's columns.
-        self.column_planes(group, layer as u32, 1, group.block_size)
+        // The group's page is one unit, so its layers are the cache's first columns.
+        self.column_blocks(group, 1, group.block_size, (tables, workspace))
     }
 
-    /// Layer `layer` of the draft group `group`, lying over `span` columns: pages of
-    /// `block_size / span` tokens, `[span · units, block_size / span, kv_heads, head_dim]`,
-    /// page `c · units + u` holding the `c`-th run of the draft page in unit `u`, with the
-    /// flags, scales and index keys of the same cells.
-    pub(crate) fn draft_layer(
+    /// The draft group `group`, each layer lying over `span` columns, as a drafter's forward is
+    /// lent it: blocks of `block_size / span` positions, `[layers, span · units, block_size /
+    /// span, kv_heads, head_dim]`, block `c · units + u` of a layer holding the `c`-th run of the
+    /// draft page in unit `u`, with the flags, scales and index keys of the same cells.
+    pub(crate) fn draft_blocks(
         &self,
         group: &GroupLayout,
-        layer: usize,
         span: u32,
-    ) -> Result<KvPlanes> {
-        if layer >= group.layers.len() {
+        tables: Tensor,
+        workspace: Tensor,
+    ) -> Result<Blocks> {
+        if group.layers.len() as u32 * span > self.layout.columns {
             return Err(Error::Invalid(format!(
-                "the draft group holds {} layers, not {layer}",
-                group.layers.len()
+                "a draft group of {} layers over {span} columns each in units of {} columns",
+                group.layers.len(),
+                self.layout.columns
             )));
         }
-        self.column_planes(group, layer as u32 * span, span, group.block_size / span)
+        self.column_blocks(group, span, group.block_size / span, (tables, workspace))
     }
 
-    /// The planes of `columns` columns from `first`, as pages of `tokens` tokens of `group`'s
-    /// rows: the columns' cells lie contiguously in each storage.
-    fn column_planes(
+    /// `group`'s layers, each over `span` consecutive columns from the first, as blocks of
+    /// `tokens` positions: the columns' cells lie contiguously in each storage, layer after
+    /// layer.
+    fn column_blocks(
         &self,
         group: &GroupLayout,
-        first: u32,
-        columns: u32,
+        span: u32,
         tokens: u32,
-    ) -> Result<KvPlanes> {
+        (tables, workspace): (Tensor, Tensor),
+    ) -> Result<Blocks> {
         if u64::from(tokens) * group.row_bytes() != self.layout.plane_bytes {
             return Err(Error::Invariant(format!(
                 "a page of {tokens} tokens of {} bytes does not fill a plane of {} bytes",
@@ -597,39 +573,62 @@ impl Planes {
             )));
         }
 
-        let cell = self.cell(first, 0);
-        let pages = columns as usize * self.units as usize;
+        let layers = group.layers.len();
+        let blocks = span as usize * self.units as usize;
         let values = [
-            pages,
+            layers,
+            blocks,
             tokens as usize,
             group.num_kv_heads as usize,
             group.head_dim as usize,
         ];
-        let cells = [pages, 1, 1, 1];
-        let plane_bytes = self.layout.plane_bytes;
+        let cells = [layers, blocks, 1, 1, 1];
 
-        let value = |field: usize| {
-            self.tensor(
-                |device| &device.values[field],
-                cell * plane_bytes,
-                &values,
-                group.dtype,
-            )
+        let value =
+            |field: usize| self.tensor(|device| &device.values[field], 0, &values, group.dtype);
+        let flags =
+            |field: usize| self.tensor(|device| &device.initialized[field], 0, &cells, DType::U8);
+        let scales = match (self.scales(0, 0, &cells)?, self.scales(1, 0, &cells)?) {
+            (Some(key), Some(value)) => Some([key, value]),
+            _ => None,
         };
-        let flags = |field: usize| {
-            self.tensor(|device| &device.initialized[field], cell, &cells, DType::U8)
-        };
-        let scale = |field: usize| self.scales(field, cell, &cells);
+        let index_keys = self
+            .layout
+            .index_shape(group, blocks, tokens)?
+            .map(|[blocks, groups, width]| {
+                self.index_keys_of(group, &[layers, blocks, groups, width])
+            })
+            .transpose()?;
 
-        Ok(KvPlanes {
-            key: value(0)?,
-            value: value(1)?,
-            key_initialized: flags(0)?,
-            value_initialized: flags(1)?,
-            key_scale: scale(0)?,
-            value_scale: scale(1)?,
-            index_keys: self.index_keys(group, cell, pages, tokens)?,
+        Ok(Blocks {
+            tables,
+            block_size: tokens,
+            planes: [value(0)?, value(1)?],
+            flags: [flags(0)?, flags(1)?],
+            scales,
+            index_keys,
+            workspace,
         })
+    }
+
+    /// The index-key storage from its first cell on, as `dims` in `group`'s compute type.
+    fn index_keys_of(&self, group: &GroupLayout, dims: &[usize]) -> Result<Tensor> {
+        let dtype = group.compute_dtype;
+        match &self.device {
+            Some(device) => {
+                let storage = device.index_keys.as_ref().ok_or_else(|| {
+                    Error::Invariant(
+                        "a cache that keeps index keys holds no storage of them".into(),
+                    )
+                })?;
+
+                // SAFETY: as in `Self::tensor`: the planes own the storage, and the layers' keys
+                // are its cells from the first.
+                unsafe { storage.external(0, dims, dtype) }
+            }
+            // SAFETY: a meta tensor has no data and its address is never read.
+            None => unsafe { lend(0, dims, dtype, None) },
+        }
     }
 
     /// The address of the plane of `field` in `column` of `unit`.
@@ -1249,7 +1248,7 @@ unsafe fn fill(
 
 #[cfg(test)]
 mod tests {
-    use nn::family::IndexKeys;
+    use crate::memory::context::IndexKeys;
     use proto::request::PrefixCacheDtype;
 
     use super::*;
@@ -1269,25 +1268,32 @@ mod tests {
         assert!(unit_runs(&[]).is_empty());
     }
 
-    /// A layer's planes are its column's units, and a dense cache states no scale.
+    /// A context's planes are every layer's column of every unit, a layer's planes its column,
+    /// and a dense cache states no scale.
     #[test]
-    fn a_layer_is_one_column_of_every_unit() -> Result<()> {
+    fn an_attention_group_lends_every_layers_column_of_every_unit() -> Result<()> {
         let dense = planes(PrefixCacheDtype::BFloat16);
         let group = dense.layout.groups[0].clone();
+        let none = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
+        let lent = |planes: &Planes, group: &GroupLayout| {
+            planes.blocks(group, none(&[1, 1], DType::U32), none(&[64], DType::U8))
+        };
 
-        let layer = dense.layer(&group, 1)?;
-        assert_eq!(layer.key.dims(), [8, 16, 1, 8]);
-        assert_eq!(layer.value.dtype(), DType::BF16);
-        assert_eq!(layer.key_initialized.dims(), [8, 1, 1, 1]);
-        assert_eq!(layer.value_initialized.dtype(), DType::U8);
-        assert!(layer.key_scale.is_none() && layer.value_scale.is_none());
-        assert!(layer.index_keys.is_none());
-        assert!(dense.layer(&group, 2).is_err());
+        let blocks = lent(&dense, &group)?;
+        assert_eq!(blocks.planes[0].dims(), [2, 8, 16, 1, 8]);
+        assert_eq!(blocks.planes[1].dtype(), DType::BF16);
+        assert_eq!(blocks.flags[0].dims(), [2, 8, 1, 1, 1]);
+        assert_eq!(blocks.flags[1].dtype(), DType::U8);
+        assert!(blocks.scales.is_none() && blocks.index_keys.is_none());
+        let (key, _) = blocks.planes(1)?;
+        assert_eq!(key.dims(), [8, 16, 1, 8]);
+        assert!(blocks.planes(2).is_err());
 
         let fp8 = planes(PrefixCacheDtype::Float8E4m3Fn);
-        let layer = fp8.layer(&fp8.layout.groups[0].clone(), 0)?;
-        assert_eq!(layer.key.dtype(), DType::F8E4M3);
-        let scale = layer.key_scale.expect("an FP8 cache states its scales");
+        let blocks = lent(&fp8, &fp8.layout.groups[0].clone())?;
+        assert_eq!(blocks.planes[0].dtype(), DType::F8E4M3);
+        let (scale, _) = blocks.scales(0)?;
+        let scale = scale.expect("an FP8 cache states its scales");
         assert_eq!(
             (scale.dims(), scale.dtype()),
             (&[8, 1, 1, 1][..], DType::F32)
@@ -1295,33 +1301,29 @@ mod tests {
         Ok(())
     }
 
-    /// A layer of a cache that keeps index keys lends them on its pages: one key of the stated
-    /// width per `ratio` tokens of each unit of its column, in the layers' compute type
-    /// whatever the keys and values are stored in.
+    /// A context that keeps index keys lends them on its blocks: one key of the stated width per
+    /// `ratio` positions of each unit of a layer's column, in the layers' compute type whatever
+    /// the keys and values are stored in; a draft layer's lie over the columns its blocks do.
     #[test]
-    fn a_layer_lends_the_index_keys_of_its_pages() -> Result<()> {
+    fn a_context_lends_the_index_keys_of_its_blocks() -> Result<()> {
         let keys = IndexKeys { width: 6, ratio: 4 };
+        let none = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
 
         for dtype in [PrefixCacheDtype::BFloat16, PrefixCacheDtype::Float8E4m3Fn] {
             let layout = CacheLayout::dense(16, 2, 1, 8, dtype).with_index_keys(keys)?;
             let group = layout.groups[0].clone();
             let planes = Planes::meta(Arc::new(layout), 8)?;
 
-            let layer = planes.layer(&group, 1)?;
-            let index_keys = layer.index_keys.expect("the layer keeps index keys");
+            let blocks =
+                planes.blocks(&group, none(&[1, 1], DType::U32), none(&[64], DType::U8))?;
+            let index_keys = blocks.index_keys(1)?.expect("the layer keeps index keys");
             assert_eq!(
                 (index_keys.dims(), index_keys.dtype()),
                 (&[8, 4, 6][..], DType::BF16)
             );
-            assert_eq!(layer.key.dims(), [8, 16, 1, 8]);
+            assert_eq!(blocks.planes(1)?.0.dims(), [8, 16, 1, 8]);
         }
-        Ok(())
-    }
 
-    /// A draft layer's index keys lie over the columns its pages do: one page per cell.
-    #[test]
-    fn a_draft_layer_lends_the_index_keys_of_its_span() -> Result<()> {
-        let keys = IndexKeys { width: 6, ratio: 4 };
         let layout = CacheLayout::dense(16, 4, 1, 8, PrefixCacheDtype::BFloat16)
             .with_index_keys(keys)?
             .with_draft(1, 1, 8)?;
@@ -1330,11 +1332,16 @@ mod tests {
         assert_eq!(span, 4);
         let planes = Planes::meta(Arc::new(layout), 8)?;
 
-        let layer = planes.draft_layer(&draft, 0, span)?;
-        assert_eq!(layer.key.dims(), [32, 16, 1, 8]);
+        let blocks = planes.draft_blocks(
+            &draft,
+            span,
+            none(&[1, 1], DType::U32),
+            none(&[64], DType::U8),
+        )?;
+        assert_eq!(blocks.planes(0)?.0.dims(), [32, 16, 1, 8]);
         assert_eq!(
-            layer
-                .index_keys
+            blocks
+                .index_keys(0)?
                 .expect("the drafter keeps index keys")
                 .dims(),
             [32, 4, 6]

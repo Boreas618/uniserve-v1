@@ -2267,8 +2267,10 @@ fn a_pipeline_and_a_sequence_group_start_as_one_group_of_the_session() {
         let shapes: Vec<(u32, u32)> = ranks
             .iter()
             .map(|rank| {
-                let shape = rank.text().unwrap().model.cache();
-                (shape.layers, shape.kv_heads)
+                let contexts = rank.text().unwrap().model.contexts();
+                let (layers, kv_heads, ..) =
+                    crate::memory::context::pages(&contexts).expect("the model's keys and values");
+                (layers, kv_heads)
             })
             .collect();
         assert_eq!(shapes, [held, held], "{axis}");

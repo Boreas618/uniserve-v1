@@ -30,8 +30,8 @@
 use std::sync::Arc;
 
 use crate::batch::{Batch, Rows, VisionRows};
+use crate::runner::model::TextModel;
 use nn::ImageRows;
-use nn::family::TextModel;
 use platform::Stream;
 use tensor::{DType, Tensor};
 

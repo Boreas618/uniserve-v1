@@ -11,11 +11,11 @@
 //! layer's slots follow the order the deployment states for it, the checkpoint's own where it
 //! states none.
 
+use crate::ExpertExchange;
 use crate::error::Result;
 use crate::family::{ExpertOrder, TextPlacement};
 use crate::functional::Activation;
 use crate::modules::{ExpertLayout, MoE, MoEConfig};
-use crate::ExpertExchange;
 
 /// The path an [`ExpertOrder`] names the routed experts of decoder layer `layer` by.
 pub fn expert_module(layer: u32) -> String {
@@ -104,7 +104,7 @@ pub const FUSED_EXPERTS: ExpertLayout = ExpertLayout::Stacked {
 };
 
 /// Runs every routed block of `blocks` for one expert step the rank holds no tokens of: what
-/// [`crate::CausalLm::join_expert_step`] does for a model whose layers route.
+/// a model whose layers route computes of a step of its expert group with no tokens of its own.
 ///
 /// # Errors
 ///

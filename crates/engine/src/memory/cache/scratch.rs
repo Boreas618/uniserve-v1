@@ -16,10 +16,10 @@
 
 use std::sync::Arc;
 
-use nn::KvPlanes;
 use platform::{Buffer, CopyBatch, DeviceId, PoolKind, SourceOrder, Stream, memset_d8, memset_d32};
 use tensor::{DType, Tensor};
 
+use super::Blocks;
 use super::layout::{CacheLayout, GroupLayout};
 use super::planes::{Planes, UNIT_SCALE};
 use crate::memory::lend;
@@ -229,13 +229,20 @@ impl ScratchPages {
         }
     }
 
-    /// Layer `layer` of the attention group `group` over the scratch pages: the shape the
-    /// cache's own planes have, with this set's pages.
-    pub(crate) fn layer(&self, group: &GroupLayout, layer: usize) -> Result<KvPlanes> {
-        if layer >= group.layers.len() || layer as u32 >= self.layout.columns {
+    /// The attention group `group` over the scratch pages, in the shape the cache's own blocks
+    /// have ([`Blocks`]) with this set's pages, and `tables` and `workspace` as the caller lends
+    /// them: each layer's column of the set.
+    pub(crate) fn blocks(
+        &self,
+        group: &GroupLayout,
+        tables: Tensor,
+        workspace: Tensor,
+    ) -> Result<Blocks> {
+        let layers = group.layers.len();
+        if layers > self.layout.columns as usize {
             return Err(Error::Invalid(format!(
-                "a cache group of {} layers holds no layer {layer}",
-                group.layers.len()
+                "a cache group of {layers} layers over a set of {} columns",
+                self.layout.columns
             )));
         }
         if u64::from(group.block_size) * group.row_bytes() != self.layout.plane_bytes {
@@ -247,100 +254,88 @@ impl ScratchPages {
             )));
         }
 
-        // The layer's column: its cells are the set's pages in order.
-        let cell = layer as u64 * u64::from(self.pages);
+        // Layer `l`'s column holds the set's pages in order, from cell `l · pages`.
         let pages = self.pages as usize;
         let values = [
+            layers,
             pages,
             group.block_size as usize,
             group.num_kv_heads as usize,
             group.head_dim as usize,
         ];
-        let cells = [pages, 1, 1, 1];
-        let plane_bytes = self.layout.plane_bytes;
+        let cells = [layers, pages, 1, 1, 1];
 
-        let value = |field: usize| {
-            self.tensor(
-                |buffers| &buffers.values[field],
-                cell * plane_bytes,
-                &values,
-                group.dtype,
-            )
-        };
-        let flags = |field: usize| {
-            self.tensor(
-                |buffers| &buffers.initialized[field],
-                cell,
-                &cells,
-                DType::U8,
-            )
-        };
-        let scale = |field: usize| -> Result<Option<Tensor>> {
-            if !self.layout.quantized {
-                return Ok(None);
+        let value =
+            |field: usize| self.tensor(|buffers| &buffers.values[field], 0, &values, group.dtype);
+        let flags =
+            |field: usize| self.tensor(|buffers| &buffers.initialized[field], 0, &cells, DType::U8);
+        let scales = match self.layout.quantized {
+            false => None,
+            true => {
+                let scale = |field: usize| -> Result<Tensor> {
+                    match &self.device {
+                        Some(buffers) => {
+                            let scales = buffers.scales.as_ref().ok_or_else(|| {
+                                Error::Invariant("an FP8 scratch set holds no scale buffer".into())
+                            })?;
+                            // SAFETY: as in `Self::tensor`.
+                            unsafe {
+                                lend(
+                                    scales[field].address(),
+                                    &cells,
+                                    DType::F32,
+                                    Some(buffers.device),
+                                )
+                            }
+                        }
+                        // SAFETY: a meta tensor has no data and its address is never read.
+                        None => unsafe { lend(0, &cells, DType::F32, None) },
+                    }
+                };
+                Some([scale(0)?, scale(1)?])
             }
-            let scales = match &self.device {
-                Some(buffers) => {
-                    let scales = buffers.scales.as_ref().ok_or_else(|| {
-                        Error::Invariant("an FP8 scratch set holds no scale buffer".into())
-                    })?;
-
-                    // SAFETY: as in `Self::tensor`.
-                    unsafe {
-                        lend(
-                            scales[field].address() + cell * 4,
-                            &cells,
-                            DType::F32,
-                            Some(buffers.device),
-                        )
-                    }?
-                }
-                // SAFETY: a meta tensor has no data and its address is never read.
-                None => unsafe { lend(0, &cells, DType::F32, None) }?,
-            };
-            Ok(Some(scales))
         };
 
-        // The layer's index keys are the same cells of the index-key buffer.
-        let index_keys = || -> Result<Option<Tensor>> {
-            let Some(shape) = self.layout.index_shape(group, pages, group.block_size)? else {
-                return Ok(None);
-            };
-            let keys = match &self.device {
-                Some(buffers) => {
-                    let index_keys = buffers.index_keys.as_ref().ok_or_else(|| {
-                        Error::Invariant(
-                            "a scratch set of a cache that keeps index keys holds no buffer of \
-                             them"
-                                .into(),
-                        )
-                    })?;
-
-                    // SAFETY: as in `Self::tensor`; a page's keys fill one index-key plane, so
-                    // the window is the buffer's cells from `cell`.
-                    unsafe {
-                        lend(
-                            index_keys.address() + cell * self.layout.index_bytes(),
-                            &shape,
-                            group.compute_dtype,
-                            Some(buffers.device),
-                        )
-                    }?
-                }
-                // SAFETY: a meta tensor has no data and its address is never read.
-                None => unsafe { lend(0, &shape, group.compute_dtype, None) }?,
-            };
-            Ok(Some(keys))
+        // The layers' index keys are the same cells of the index-key buffer.
+        let index_keys = match self.layout.index_shape(group, pages, group.block_size)? {
+            None => None,
+            Some([pages, groups, width]) => {
+                let shape = [layers, pages, groups, width];
+                let keys = match &self.device {
+                    Some(buffers) => {
+                        let index_keys = buffers.index_keys.as_ref().ok_or_else(|| {
+                            Error::Invariant(
+                                "a scratch set of a cache that keeps index keys holds no buffer \
+                                 of them"
+                                    .into(),
+                            )
+                        })?;
+                        // SAFETY: as in `Self::tensor`; the layers' keys are the buffer's cells
+                        // from the first.
+                        unsafe {
+                            lend(
+                                index_keys.address(),
+                                &shape,
+                                group.compute_dtype,
+                                Some(buffers.device),
+                            )
+                        }?
+                    }
+                    // SAFETY: a meta tensor has no data and its address is never read.
+                    None => unsafe { lend(0, &shape, group.compute_dtype, None) }?,
+                };
+                Some(keys)
+            }
         };
 
-        Ok(KvPlanes {
-            key: value(0)?,
-            value: value(1)?,
-            key_initialized: flags(0)?,
-            value_initialized: flags(1)?,
-            key_scale: scale(0)?,
-            value_scale: scale(1)?,
-            index_keys: index_keys()?,
+        Ok(Blocks {
+            tables,
+            block_size: group.block_size,
+            planes: [value(0)?, value(1)?],
+            flags: [flags(0)?, flags(1)?],
+            scales,
+            index_keys,
+            workspace,
         })
     }
 
@@ -452,7 +447,7 @@ impl ScratchPages {
 
 #[cfg(test)]
 mod tests {
-    use nn::family::IndexKeys;
+    use crate::memory::context::IndexKeys;
     use proto::request::PrefixCacheDtype;
 
     use super::*;
@@ -500,14 +495,23 @@ mod tests {
     /// width the set's pages cover.
     #[test]
     fn a_sets_tensors_are_its_pages_in_the_caches_shape() -> Result<()> {
+        let lent = |set: &ScratchPages, group: &GroupLayout| {
+            set.blocks(
+                group,
+                ops::meta_tensor(&[1, 1], DType::U32).unwrap(),
+                ops::meta_tensor(&[64], DType::U8).unwrap(),
+            )
+        };
         let float16 = Arc::new(CacheLayout::dense(16, 2, 1, 8, PrefixCacheDtype::Float16));
-        let layer =
-            ScratchPages::meta(Arc::clone(&float16), 12, 4)?.layer(&float16.groups[0], 0)?;
+        let blocks = lent(
+            &ScratchPages::meta(Arc::clone(&float16), 12, 4)?,
+            &float16.groups[0],
+        )?;
         assert_eq!(
-            (layer.key.dtype(), layer.value.dtype()),
+            (blocks.planes[0].dtype(), blocks.planes[1].dtype()),
             (DType::F16, DType::F16)
         );
-        assert!(layer.key_scale.is_none() && layer.value_scale.is_none());
+        assert!(blocks.scales.is_none());
 
         let layout = Arc::new(CacheLayout::dense(
             16,
@@ -519,13 +523,14 @@ mod tests {
         let set = ScratchPages::meta(Arc::clone(&layout), 12, 4)?;
         assert_eq!(set.pages(), 12);
 
-        let layer = set.layer(&layout.groups[0], 1)?;
-        assert_eq!(layer.key.dims(), [12, 16, 1, 8]);
-        assert_eq!(layer.key.dtype(), DType::F8E4M3);
-        assert_eq!(layer.value_initialized.dims(), [12, 1, 1, 1]);
-        assert!(layer.key_scale.is_some());
-        assert!(layer.index_keys.is_none());
-        assert!(set.layer(&layout.groups[0], 2).is_err());
+        let blocks = lent(&set, &layout.groups[0])?;
+        let (key, _) = blocks.planes(1)?;
+        assert_eq!(key.dims(), [12, 16, 1, 8]);
+        assert_eq!(key.dtype(), DType::F8E4M3);
+        assert_eq!(blocks.flags(1)?.1.dims(), [12, 1, 1, 1]);
+        assert!(blocks.scales(1)?.0.is_some());
+        assert!(blocks.index_keys(1)?.is_none());
+        assert!(blocks.planes(2).is_err());
 
         // A row for every page, as wide as the pooled tables, which are narrower than the set.
         let table = set.table()?;
@@ -585,8 +590,12 @@ mod tests {
         );
         let set = ScratchPages::meta(Arc::clone(&layout), 12, 4)?;
 
-        let layer = set.layer(&layout.groups[0], 1)?;
-        let index_keys = layer.index_keys.expect("the layer keeps index keys");
+        let blocks = set.blocks(
+            &layout.groups[0],
+            ops::meta_tensor(&[1, 1], DType::U32).unwrap(),
+            ops::meta_tensor(&[64], DType::U8).unwrap(),
+        )?;
+        let index_keys = blocks.index_keys(1)?.expect("the layer keeps index keys");
         assert_eq!(
             (index_keys.dims(), index_keys.dtype()),
             (&[12, 4, 6][..], DType::BF16)

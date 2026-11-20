@@ -23,12 +23,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use nn::family::{TextModel, TextPlacement};
-use nn::{
-    DType, ExpertExchange, ImageRows, KvCache, MetaWeights, Phase, RecurrentState, Split, Tensor,
-};
+use nn::family::TextPlacement;
+use nn::{DType, ExpertExchange, ImageRows, MetaWeights, Phase, Split, Tensor};
 use nn_testing::text::{self, WORKSPACE_BYTES};
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
+
+use crate::memory::cache::Blocks;
+use crate::memory::context::{self, state_layers};
+use crate::runner::model::{Buffers, StateBuffers, TextModel};
 
 /// Qwen3.6-35B-A3B in BF16, at the commit the end-to-end cases serve.
 const QWEN3_6_35B_A3B: Release = Release {
@@ -97,14 +99,47 @@ fn batch_reading(
     )
 }
 
+/// The meta blocks of an appended context of `layers` layers of `kv_heads` heads of `head_dim`
+/// in `dtype`, with the index keys `index_keys` states, over `blocks` blocks of [`PAGE_TOKENS`]
+/// positions, and the tables of `rows` rows of `row_pages` blocks: what the base lends a step of
+/// a model that declares it.
+fn meta_blocks(
+    (layers, kv_heads, head_dim, index_keys): context::KeyValues,
+    dtype: DType,
+    blocks: usize,
+    (rows, row_pages): (usize, usize),
+) -> Blocks {
+    let (layers, kv_heads, head_dim) = (layers as usize, kv_heads as usize, head_dim as usize);
+    let plane = || {
+        meta(
+            (layers, blocks, PAGE_TOKENS as usize, kv_heads, head_dim),
+            dtype,
+        )
+    };
+    let flags = |dtype| meta((layers, blocks, 1, 1, 1), dtype);
+
+    Blocks {
+        tables: meta((rows, row_pages), DType::U32),
+        block_size: PAGE_TOKENS,
+        planes: [plane(), plane()],
+        flags: [flags(DType::U8), flags(DType::U8)],
+        scales: (dtype == DType::F8E4M3).then(|| [flags(DType::F32), flags(DType::F32)]),
+        index_keys: index_keys.map(|keys| {
+            let groups = (PAGE_TOKENS / keys.ratio) as usize;
+            meta((layers, blocks, groups, keys.width as usize), dtype)
+        }),
+        workspace: meta(WORKSPACE_BYTES, DType::U8),
+    }
+}
+
 /// One step of `model` over `batch`, recorded at the rank's place `axes` in its group: its
-/// cache and its recurrent state are meta buffers laid out as the model states them, and
-/// `forward` computes the step.
+/// contexts are meta blocks and buffers laid out as the base derives them from the model's
+/// declaration, and `forward` computes the step.
 fn step(
     model: &dyn TextModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&Tensor, &[KvCache], &RecurrentState) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<Buffers<'_>>) -> nn::Result<()>,
 ) -> Vec<Launch> {
     recorded_step(model, batch, axes, forward).launches
 }
@@ -115,40 +150,51 @@ fn recorded_step(
     model: &dyn TextModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&Tensor, &[KvCache], &RecurrentState) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<Buffers<'_>>) -> nn::Result<()>,
 ) -> nn_testing::Recording {
     let (rows, tokens) = (batch.rows(), batch.tokens());
     let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
+    let contexts = model.contexts();
 
     let (stepped, recording) = record(axes, || {
-        let cache = KvCache::allocate(
-            model.cache(),
-            model.dtype(),
-            rows * row_pages,
-            PAGE_TOKENS,
-            meta((rows, row_pages), DType::U32),
-            meta(WORKSPACE_BYTES, DType::U8),
-            |shape, dtype| Ok(meta(shape, dtype)),
-        )?;
-        let buffers = || {
-            RecurrentState::buffers(
-                &model.state_layers(),
-                |_| SLOTS,
-                |shape, dtype| Ok(meta(shape, dtype)),
-            )
+        let pages = context::pages(&contexts).ok_or_else(|| {
+            nn::Error::Unsupported("the model declares no context of keys and values".into())
+        })?;
+        let blocks = meta_blocks(pages, model.dtype(), rows * row_pages, (rows, row_pages));
+
+        // The overwritten contexts' buffers, a slot of every field of every layer for each of
+        // [`SLOTS`] request slots, and the batch's state rows, which are its rows.
+        let layers = state_layers(&contexts);
+        let buffers = || -> StateBuffers {
+            layers
+                .iter()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .map(|field| {
+                            let dims = [&[SLOTS][..], field.dims.as_slice()].concat();
+                            meta(dims, field.dtype)
+                        })
+                        .collect()
+                })
+                .collect()
         };
-        let state = text::state(
-            [
-                meta(rows + 1, DType::U32),
-                meta(rows, DType::U32),
-                meta(rows, DType::U32),
-                meta(rows, DType::U32),
-            ],
-            &buffers()?,
-            &buffers()?,
-            None,
-        );
-        forward(&meta(tokens, DType::U32), &[cache], &state)
+        let (live, checkpoint) = (buffers(), buffers());
+        let stated = match layers.is_empty() {
+            true => batch.clone(),
+            false => text::with_state(
+                batch.clone(),
+                [
+                    meta(rows + 1, DType::U32),
+                    meta(rows, DType::U32),
+                    meta(rows, DType::U32),
+                    meta(rows, DType::U32),
+                ],
+                None,
+            ),
+        };
+        let state = (!layers.is_empty()).then_some((&live, &checkpoint, None));
+        forward(&stated, &meta(tokens, DType::U32), &blocks, state)
     });
     stepped.unwrap_or_else(|error| panic!("a {:?} step: {error}", batch.phase));
     recording
@@ -297,14 +343,14 @@ fn assert_rank_profiles(what: &str, model: &dyn TextModel, axes: &[Split], excha
         profiled(
             &format!("{what}: a {phase:?} step of {rows} rows of {tokens} tokens"),
             || {
-                let launches = step(model, &batch, axes, |ids, cache, state| {
+                let launches = step(model, &batch, axes, |stated, ids, pages, state| {
                     let sampling = meta((rows, 4), DType::F32);
                     let mut select = choose;
                     model
                         .step(
-                            &batch,
-                            (ids, &batch.logits_rows, &sampling),
-                            (cache, Some(state), lent.as_ref()),
+                            stated,
+                            (ids, &stated.logits_rows, &sampling),
+                            (pages, state, lent.as_ref()),
                             &mut select,
                         )
                         .expect("a package computes its step whole")
@@ -663,8 +709,11 @@ fn the_qwen36_package_profiles_its_buckets() {
         Some("qwen36"),
         &TextPlacement::WHOLE,
     );
-    assert_eq!(model.cache().layers, 10);
-    assert!(!model.state_layers().is_empty());
+    assert_eq!(
+        context::pages(&model.contexts()).map(|(layers, ..)| layers),
+        Some(10)
+    );
+    assert!(!state_layers(&model.contexts()).is_empty());
     assert_rank_profiles("Qwen3.6-35B-A3B", &*model, &[], None);
 }
 
@@ -682,7 +731,7 @@ fn the_qwen4_exp_package_profiles_its_buckets() {
         Some("qwen4-exp"),
         &TextPlacement::WHOLE,
     );
-    assert!(model.cache().index_keys.is_some());
+    assert!(context::pages(&model.contexts()).is_some_and(|(.., keys)| keys.is_some()));
     assert!(model.token_history().is_some());
     assert_rank_profiles("Qwen3.8 Flash Next", &*model, &[], None);
 }
@@ -754,14 +803,14 @@ fn the_qwen36_package_prefills_image_rows() {
     profiled(
         "a prefill of 2 rows of 256 tokens holding image rows",
         || {
-            let launches = step(&*package, &batch, &[], |ids, cache, state| {
+            let launches = step(&*package, &batch, &[], |stated, ids, pages, state| {
                 let sampling = meta((rows, 4), DType::F32);
                 let mut select = choose;
                 package
                     .step(
-                        &batch,
-                        (ids, &batch.logits_rows, &sampling),
-                        (cache, Some(state), None),
+                        stated,
+                        (ids, &stated.logits_rows, &sampling),
+                        (pages, state, None),
                         &mut select,
                     )
                     .expect("a package computes its step whole")
@@ -775,27 +824,20 @@ fn the_qwen36_package_prefills_image_rows() {
 /// The drafts a speculating deployment of the drafter test verifies a step.
 const DRAFTS: u32 = 3;
 
-/// One draft step over `batch`, recorded: its cache is a meta draft cache of `shape` in
-/// `dtype`, and `draft` computes the step over the batch's ids and the rows it continues from.
+/// One draft step over `batch`, recorded: its context is meta blocks of the drafter's appended
+/// context `pages` in `dtype`, and `draft` computes the step over the batch's ids and the rows it
+/// continues from.
 fn draft_step(
-    (shape, dtype): (nn::family::CacheShape, DType),
+    (pages, dtype): (context::KeyValues, DType),
     hidden: usize,
     batch: &nn::TokenBatch,
-    draft: impl FnOnce(&Tensor, &Tensor, &KvCache) -> nn::Result<()>,
+    draft: impl FnOnce(&Tensor, &Tensor, &Blocks) -> nn::Result<()>,
 ) -> Vec<Launch> {
     let (rows, tokens) = (batch.rows(), batch.tokens());
     let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
 
     let (drafted, recording) = record(&[], || {
-        let cache = KvCache::allocate(
-            shape,
-            dtype,
-            rows * row_pages,
-            PAGE_TOKENS,
-            meta((rows, row_pages), DType::U32),
-            meta(WORKSPACE_BYTES, DType::U8),
-            |shape, dtype| Ok(meta(shape, dtype)),
-        )?;
+        let cache = meta_blocks(pages, dtype, rows * row_pages, (rows, row_pages));
         draft(
             &meta(tokens, DType::U32),
             &meta((tokens, hidden), dtype),
@@ -827,7 +869,8 @@ fn the_qwen36_mtp_package_drafts() {
     assert!(drafter.state_layers().is_empty());
 
     let hidden = package.hidden() as usize;
-    let shape = (drafter.cache(), package.dtype());
+    let pages = context::draft_pages(&package.contexts()).expect("the drafter's context");
+    let shape = (pages, package.dtype());
     for (rows, tokens) in [(8_usize, 8_usize), (2, 512)] {
         let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
         let batch = batch(Phase::Prefill, rows, tokens, row_pages);
@@ -870,14 +913,14 @@ fn a_kernel_package_s_calls_name_the_modules_they_reach() {
     let decode = batch(Phase::Decode, rows, tokens, 1);
     let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
 
-    let recording = recorded_step(&*package, &decode, &[], |ids, cache, state| {
+    let recording = recorded_step(&*package, &decode, &[], |stated, ids, pages, state| {
         let sampling = meta((rows, 4), DType::F32);
         let mut select = choose;
         package
             .step(
-                &decode,
-                (ids, &decode.logits_rows, &sampling),
-                (cache, Some(state), None),
+                stated,
+                (ids, &stated.logits_rows, &sampling),
+                (pages, state, None),
                 &mut select,
             )
             .expect("a package computes its step whole")

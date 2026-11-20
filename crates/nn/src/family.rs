@@ -9,7 +9,7 @@
 //!
 //! - a causal language model ([`Model::Text`]) is the `Model` a package registers for the
 //!   checkpoint's architecture (a built-in package of the base or the deployment's own), which
-//!   execution serves as a [`TextModel`] with prefill and decode forwards over its contexts;
+//!   execution serves with prefill and decode forwards over the contexts it declares;
 //! - a [`VideoFamily`] loads a video generation pipeline ([`VideoModel`]): a text encoder, a
 //!   denoiser, decoders and the media format of its conditions, which execution serves as the
 //!   calls of one diffusion request.
@@ -41,9 +41,7 @@ use std::sync::Arc;
 use proto::config::Quantization;
 use tensor::DType;
 
-use crate::capability::{
-    CausalLm, ConditionShape, Decoder, Denoiser, Drafter, Encoder, MediaFormat, Splicer, Vision,
-};
+use crate::capability::{ConditionShape, Decoder, Denoiser, Encoder, MediaFormat, Splicer};
 use crate::collective::Split;
 use crate::vae::Tiling;
 use crate::{Checkpoint, ConditionRole, Result, Sources, WeightLoader};
@@ -157,17 +155,16 @@ pub struct TextPlacement {
     /// is then whole. A tensor split of one rank holds every expert whole either way.
     pub tensor_experts: bool,
     /// Whether the deployment speculates with the checkpoint's own drafter, so its layers load
-    /// beside the model's ([`TextModel::drafter`]); a deployment that does not leaves them unread.
+    /// beside the model's; a deployment that does not leaves them unread.
     pub drafter: bool,
     /// Whether the deployment serves the vision tower the checkpoint's configuration declares,
-    /// so the tower's weights load beside the model's and its processor files are read
-    /// ([`TextModel::vision`]); a deployment that does not, or a checkpoint that declares no
-    /// tower, leaves them unread. No deployment option states it: execution serves every
+    /// so the tower's weights load beside the model's and its processor files are read; a
+    /// deployment that does not, or a checkpoint that declares no tower, leaves them unread. No deployment option states it: execution serves every
     /// tower a checkpoint declares.
     pub vision: bool,
     /// The tokens a step of the deployment drafts beyond the one it commits, zero for a
     /// deployment that does not speculate: a model whose state fields hold a window per request
-    /// ([`crate::capability::VerifySlots`]) sizes them by it.
+    /// ([`crate::capability::TokenBatch::state_indices`]) sizes them by it.
     pub draft_tokens: u32,
 }
 
@@ -185,66 +182,8 @@ impl TextPlacement {
     };
 }
 
-/// A loaded causal language model, as execution sizes and serves it. It is `Any`, so the part of
-/// execution that made a model of its own kind (a deployment module's model) finds it again in a
-/// `dyn TextModel`.
-pub trait TextModel: CausalLm + Send + Sync + std::any::Any {
-    /// The width of a hidden row.
-    fn hidden(&self) -> u32;
-
-    /// The vocabulary a logit row spans.
-    fn vocabulary(&self) -> u32;
-
-    /// The element type of its activations.
-    fn dtype(&self) -> DType;
-
-    /// The key/value cache its layers read, as this rank holds it.
-    fn cache(&self) -> CacheShape;
-
-    /// The recurrent state its layers keep per request slot, as this rank holds it: one entry
-    /// per run of consecutive recurrent layers that keep the same fields, in the order
-    /// [`crate::capability::RecurrentState::live`] holds their buffers (every layer of the first
-    /// entry, then of the second). Empty for a model whose every layer attends over the
-    /// key/value cache.
-    fn state_layers(&self) -> Vec<StateShape>;
-
-    /// The width of the rows [`CausalLm::forward`] returns, which [`CausalLm::compute_logits`]
-    /// and the drafter read: [`Self::hidden`], or the residual streams' joint width for a model
-    /// that carries several and reads them out at its head.
-    fn stream_width(&self) -> u32 {
-        self.hidden()
-    }
-
-    /// Its routed experts, when it has any.
-    fn experts(&self) -> Option<ExpertShape>;
-
-    /// Its routed expert layers by module path (`layers.<i>.mlp.experts`), each with its expert
-    /// count: what an expert redistribution orders ([`ExpertOrder`]). Empty for a dense model.
-    fn expert_layers(&self) -> BTreeMap<String, u32> {
-        BTreeMap::new()
-    }
-
-    /// The drafter its checkpoint carries for speculative decoding (multi-token prediction
-    /// layers), when the model loaded one; `None` for a model that drafts nothing.
-    fn drafter(&self) -> Option<&dyn Drafter>;
-
-    /// Its vision tower, when the checkpoint declares one and the placement serves it
-    /// ([`TextPlacement::vision`]): the model then takes image rows in a prefill
-    /// ([`crate::capability::TokenBatch::rope_positions`]).
-    fn vision(&self) -> Option<&dyn Vision> {
-        None
-    }
-
-    /// The token ids its layers read beside the embeddings, such as an n-gram hash embedding
-    /// that hashes each token with the ones before it: execution then lends
-    /// [`crate::capability::TokenBatch::token_ids`] and the history before each row
-    /// ([`crate::capability::TokenBatch::token_history`]) to every forward, and lends neither
-    /// for a model that states `None`.
-    fn token_history(&self) -> Option<TokenHistory>;
-}
-
-/// The token ids before each token a model's layers read, as the model states them
-/// ([`TextModel::token_history`]).
+/// The token ids before each token a model's layers read beside the embeddings, as the model
+/// states them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenHistory {
     /// The ids before a token its layers read, at least one: an n-gram embedding of order `n`
@@ -253,160 +192,6 @@ pub struct TokenHistory {
     /// The id that stands for a position before the request's first token, as the checkpoint
     /// states it for the layers that read the history.
     pub fill: u32,
-}
-
-/// The recurrent state a causal language model keeps per request slot, as one rank holds it:
-/// every recurrent layer keeps the same fields, each a `[slots, …]` buffer execution allocates
-/// ([`crate::capability::RecurrentState`]).
-///
-/// A layer's state after token `t` summarizes every token up to `t`, so a request that resumes
-/// from a cached prefix resumes from the state its prefix's last token left; the prefix cache
-/// keeps such checkpoints of every field
-/// ([`crate::capability::RecurrentState::checkpoints`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateShape {
-    /// Layers that keep a recurrent state.
-    pub layers: u32,
-    /// The fields one layer keeps, in the order its buffers are lent to it.
-    pub fields: Vec<StateField>,
-}
-
-/// One field of a recurrent layer's state: its element type and its extents after the slot axis.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateField {
-    /// What the field holds, for diagnostics and the cache's field names.
-    pub name: &'static str,
-    /// The element type of its buffer.
-    pub dtype: DType,
-    /// Its extents after the slot axis.
-    pub dims: Vec<usize>,
-    /// Whether the field keeps the state after each token of a decode-phase row in a slot of
-    /// its own, so a verification's acceptance chooses the slot that stands rather than copying
-    /// state ([`crate::capability::VerifySlots`]): a request of a speculating deployment then
-    /// owns `draft_tokens + 1` slots of the field. A field that keeps one slot per request, such
-    /// as a convolution window that holds its draft rows inside its own slot, is not stepwise.
-    pub stepwise: bool,
-    /// How the rows of its first extent hold the slot's state ([`StateRows`]).
-    pub rows: StateRows,
-}
-
-/// How the rows of a state field's first extent hold a slot's state, which a deployment of
-/// other drafts lays out otherwise: what a checkpoint keeps of the field, the rows a forward
-/// that starts at a block boundary reads, which no count of drafts changes, and where a slot's
-/// state lies among them.
-///
-/// A block is a whole number of groups of every [`StateRows::Ring`], so the state a forward from
-/// a block boundary reads is what the field holds at zero drafts, its first
-/// [`StateField::kept_rows`] rows: a checkpoint keeps those, whatever the deployment drafts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StateRows {
-    /// Extents no count of drafts changes: the whole field is the slot's state.
-    Whole,
-    /// A causal convolution's window: `history` inputs, then a row per token a step may draft.
-    /// A decode-phase row of a deployment whose forwards lend verify slots reads the history
-    /// from row `num_accepted − 1` ([`crate::capability::VerifySlots`]), and every other row
-    /// from row zero.
-    Window {
-        /// The inputs before a token the convolution reads.
-        history: usize,
-    },
-    /// A ring of a request's most recent rows, position `p` at row `p mod rows`, its rows a
-    /// whole number of groups of `group` positions. A forward reads only the rows of the group
-    /// open at its first position, and rows past the last committed position are overwritten
-    /// when their positions are computed again.
-    Ring {
-        /// The positions of one group, which divides the ring and every block.
-        group: usize,
-    },
-}
-
-impl StateField {
-    /// The rows of the field's first extent a checkpoint keeps: every row of a
-    /// [`StateRows::Whole`] field, a window's history, and a ring's first group, the rows each
-    /// holds at zero drafts (one for a field of no extent).
-    pub fn kept_rows(&self) -> usize {
-        match self.rows {
-            StateRows::Whole => self.dims.first().copied().unwrap_or(1),
-            StateRows::Window { history } => history,
-            StateRows::Ring { group } => group,
-        }
-    }
-
-    /// The bytes one row of the field's first extent occupies: the bytes of a slot for a field
-    /// of no extent.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::bytes`].
-    pub fn row_bytes(&self) -> Result<u64> {
-        let rows = self.dims.first().copied().unwrap_or(1).max(1);
-
-        Ok(self.bytes()? / rows as u64)
-    }
-
-    /// The bytes a checkpoint keeps of one slot of the field, its first
-    /// [`Self::kept_rows`] rows: the same for every count of drafts.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::bytes`].
-    pub fn kept_bytes(&self) -> Result<u64> {
-        Ok(self.kept_rows() as u64 * self.row_bytes()?)
-    }
-
-    /// The bytes one slot of the field occupies.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::Error::Unsupported`] for an element type the operator ABI gives no whole-byte
-    /// width, whose slot has no byte count to state.
-    pub fn bytes(&self) -> Result<u64> {
-        let elements: usize = self.dims.iter().product();
-        let element = ops::abi::bytes(self.dtype).ok_or_else(|| {
-            crate::Error::Unsupported(format!(
-                "the recurrent state's field {} holds {} elements, which have no whole-byte width",
-                self.name,
-                ops::abi::name(self.dtype)
-            ))
-        })?;
-
-        Ok(elements as u64 * element)
-    }
-}
-
-impl StateShape {
-    /// The bytes one slot of one layer's fields occupies.
-    ///
-    /// # Errors
-    ///
-    /// As [`StateField::bytes`], for the first field without a whole-byte element width.
-    pub fn layer_bytes(&self) -> Result<u64> {
-        self.fields.iter().map(StateField::bytes).sum()
-    }
-}
-
-/// The paged key/value cache a causal language model reads, as one rank holds it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheShape {
-    /// Layers that store keys and values.
-    pub layers: u32,
-    /// Key/value heads each layer stores on this rank.
-    pub kv_heads: u32,
-    /// Width of one head.
-    pub head_dim: u32,
-    /// The index keys each layer stores beside its keys and values
-    /// ([`crate::capability::KvPlanes::index_keys`]), for a model whose attention reads the
-    /// tokens an indexer selects; `None` otherwise.
-    pub index_keys: Option<IndexKeys>,
-}
-
-/// The index-key plane of an attention layer: one key per `ratio` consecutive tokens of a page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexKeys {
-    /// Elements of one index key.
-    pub width: u32,
-    /// Tokens one key stands for; it divides the page size.
-    pub ratio: u32,
 }
 
 /// The routed experts of a causal language model, as an expert exchange carries them.

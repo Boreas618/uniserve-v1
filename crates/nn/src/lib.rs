@@ -36,7 +36,7 @@
 //! - A function of [`functional`] takes and returns tensors and holds no state: a fused
 //!   operator with its CPU formula, or a stateless function.
 //! - Nothing takes a context, a stream, an arena or a kernel argument. A destination argument
-//!   exists only for memory execution owns and lends: key/value pages, recurrent state,
+//!   exists only for memory execution owns and lends: the blocks of a request's contexts,
 //!   latents and product buffers ([`capability`]).
 //! - A module states its forward as a profiler range ([`profiler::range`]) where a deployment
 //!   times it, with its class and the path its builder loaded it under
@@ -86,10 +86,9 @@ pub mod weights;
 
 pub use adapter::{Adapter, Fusion};
 pub use capability::{
-    AudioFormat, CausalLm, Clip, ConditionPiece, ConditionShape, Conditioning, Decoder, Denoiser,
-    Drafter, Encoder, EncoderLayout, ExpertExchange, ImageRows, KvCache, KvPlanes, MediaFormat,
-    MediaInput, NO_SLOT, PatchFormat, PixelNorm, RecurrentState, Splice, Splicer, Step, TokenBatch,
-    VerifySlots, VideoRequest, Vision,
+    AudioFormat, Clip, ConditionPiece, ConditionShape, Conditioning, Decoder, Denoiser, Encoder,
+    EncoderLayout, ExpertExchange, ImageRows, MediaFormat, MediaInput, NO_SLOT, PatchFormat,
+    PixelNorm, Splice, Splicer, Step, TokenBatch, VideoRequest, Vision,
 };
 pub use checkpoint::{
     Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,

@@ -10,7 +10,7 @@
 
 mod support;
 
-use nn::{DType, Device, KvCache, KvPlanes, Phase, Tensor, TokenBatch, functional};
+use nn::{DType, Device, Phase, Tensor, TokenBatch, functional};
 
 /// Uniform values in `[-scale, scale)` from a fixed seed: a linear congruential sequence, so a
 /// check's inputs are the same on every run.
@@ -76,11 +76,39 @@ fn assert_close(case: &str, device: &Tensor, expected: &Tensor) {
 
 // ---- paged_attention --------------------------------------------------------------------------
 
+/// One layer of an appended context over its blocks, as the base lends it, with the block tables
+/// of the batch's rows and the attention's workspace.
+struct Layer {
+    block_tables: Tensor,
+    key: Tensor,
+    value: Tensor,
+    key_scale: Option<Tensor>,
+    value_scale: Option<Tensor>,
+    index_keys: Option<Tensor>,
+    workspace: Tensor,
+}
+
+impl Layer {
+    /// The same layer with every tensor on the bench's device.
+    fn upload(&self, bench: &mut support::Bench) -> Self {
+        let mut up = |tensor: &Tensor| bench.upload(tensor);
+        Self {
+            block_tables: up(&self.block_tables),
+            key: up(&self.key),
+            value: up(&self.value),
+            key_scale: self.key_scale.as_ref().map(&mut up),
+            value_scale: self.value_scale.as_ref().map(&mut up),
+            index_keys: self.index_keys.as_ref().map(&mut up),
+            workspace: up(&self.workspace),
+        }
+    }
+}
+
 /// A paged batch and its cache: rows of `seq_lens` keys over pages of `page` tokens of `kv_heads`
 /// heads of `head_dim`, each row's pages its own, with `queries[row]` queries at its end.
 struct Paged {
     batch: TokenBatch,
-    cache: KvCache,
+    cache: Layer,
     query: Tensor,
 }
 
@@ -131,8 +159,6 @@ impl Paged {
         };
         let (key, key_scale) = plane(11);
         let (value, value_scale) = plane(12);
-        let flags = || Tensor::ones((pages, 1, 1, 1), DType::U8, &Device::Cpu).unwrap();
-
         let tokens: u32 = match phase {
             Phase::Decode => rows as u32,
             _ => queries.iter().sum(),
@@ -158,19 +184,20 @@ impl Paged {
             live_tokens: None,
             token_ids: None,
             token_history: None,
+            state_offsets: None,
+            state_lens: None,
+            state_slots: None,
+            checkpoints: None,
+            state_indices: None,
+            num_accepted: None,
         };
-        let cache = KvCache {
+        let cache = Layer {
             block_tables,
-            page_size: page,
-            layers: vec![KvPlanes {
-                key,
-                value,
-                key_initialized: flags(),
-                value_initialized: flags(),
-                key_scale,
-                value_scale,
-                index_keys: None,
-            }],
+            key,
+            value,
+            key_scale,
+            value_scale,
+            index_keys: None,
             // trtllm-gen's arena: the decode's counters, zero, then its split-key scratch.
             workspace: Tensor::zeros(512 << 20, DType::U8, &Device::Cpu).unwrap(),
         };
@@ -193,36 +220,24 @@ impl Paged {
             logits_rows: up(&self.batch.logits_rows),
             ..self.batch.clone()
         };
-        let planes = &self.cache.layers[0];
-        let cache = KvCache {
-            block_tables: up(&self.cache.block_tables),
-            page_size: self.cache.page_size,
-            layers: vec![KvPlanes {
-                key: up(&planes.key),
-                value: up(&planes.value),
-                key_initialized: up(&planes.key_initialized),
-                value_initialized: up(&planes.value_initialized),
-                key_scale: planes.key_scale.as_ref().map(&mut up),
-                value_scale: planes.value_scale.as_ref().map(&mut up),
-                index_keys: planes.index_keys.as_ref().map(&mut up),
-            }],
-            workspace: up(&self.cache.workspace),
-        };
+        let query = up(&self.query);
         Self {
             batch,
-            cache,
-            query: up(&self.query),
+            cache: self.cache.upload(bench),
+            query,
         }
     }
 
     /// The attention of the case's queries, at the scale of one over the root of the head.
     fn attend(&self) -> nn::Result<Tensor> {
         let scale = (self.query.dims()[2] as f32).sqrt().recip();
+        let cache = &self.cache;
         functional::paged_attention(
             &self.query,
             &self.batch,
-            &self.cache,
-            0,
+            (&cache.key, &cache.value),
+            (cache.key_scale.as_ref(), cache.value_scale.as_ref()),
+            (&cache.block_tables, &cache.workspace),
             scale,
             None,
             self.batch.max_kv_len,
@@ -641,7 +656,7 @@ fn sparse_attention_writes_the_natural_log_normalizer() {
 /// A cache of index keys and planes for `rows` requests of `pages` pages each, and their tokens'
 /// table rows.
 struct Indexed {
-    cache: KvCache,
+    cache: Layer,
     rows: Tensor,
 }
 
@@ -659,29 +674,23 @@ impl Indexed {
     ) -> Self {
         let total = requests * pages;
         let table: Vec<u32> = (0..total as u32).rev().collect();
-        let flags = || Tensor::ones((total, 1, 1, 1), DType::U8, &Device::Cpu).unwrap();
-        let cache = KvCache {
+        let cache = Layer {
             block_tables: column(&table).reshape((requests, pages)).unwrap(),
-            page_size: page,
-            layers: vec![KvPlanes {
-                key: random(
-                    &[total, page as usize, kv_heads, head_dim],
-                    41,
-                    1.0,
-                    DType::BF16,
-                ),
-                value: random(
-                    &[total, page as usize, kv_heads, head_dim],
-                    42,
-                    1.0,
-                    DType::BF16,
-                ),
-                key_initialized: flags(),
-                value_initialized: flags(),
-                key_scale: None,
-                value_scale: None,
-                index_keys: Some(random(&[total, groups, width], 43, 1.0, DType::BF16)),
-            }],
+            key: random(
+                &[total, page as usize, kv_heads, head_dim],
+                41,
+                1.0,
+                DType::BF16,
+            ),
+            value: random(
+                &[total, page as usize, kv_heads, head_dim],
+                42,
+                1.0,
+                DType::BF16,
+            ),
+            key_scale: None,
+            value_scale: None,
+            index_keys: Some(random(&[total, groups, width], 43, 1.0, DType::BF16)),
             workspace: Tensor::zeros(64, DType::U8, &Device::Cpu).unwrap(),
         };
         let rows: Vec<u32> = (0..tokens).map(|token| (token % requests) as u32).collect();
@@ -692,24 +701,29 @@ impl Indexed {
     }
 
     fn upload(&self, bench: &mut support::Bench) -> Self {
-        let planes = &self.cache.layers[0];
         Self {
-            cache: KvCache {
-                block_tables: bench.upload(&self.cache.block_tables),
-                page_size: self.cache.page_size,
-                layers: vec![KvPlanes {
-                    key: bench.upload(&planes.key),
-                    value: bench.upload(&planes.value),
-                    key_initialized: bench.upload(&planes.key_initialized),
-                    value_initialized: bench.upload(&planes.value_initialized),
-                    key_scale: None,
-                    value_scale: None,
-                    index_keys: planes.index_keys.as_ref().map(|keys| bench.upload(keys)),
-                }],
-                workspace: bench.upload(&self.cache.workspace),
-            },
+            cache: self.cache.upload(bench),
             rows: bench.upload(&self.rows),
         }
+    }
+
+    /// The scores of `query` over the case's index keys, `visible` leading groups each.
+    fn scores(&self, query: &Tensor, visible: &Tensor) -> nn::Result<Tensor> {
+        let keys = self.cache.index_keys.as_ref().unwrap();
+        functional::index_scores(query, keys, &self.cache.block_tables, &self.rows, visible)
+    }
+
+    /// The attention of `query` over the tokens `selection` names.
+    fn attend(&self, query: &Tensor, selection: &Tensor, scale: f32) -> nn::Result<Tensor> {
+        let planes = (&self.cache.key, &self.cache.value);
+        functional::indexed_attention(
+            query,
+            planes,
+            &self.cache.block_tables,
+            &self.rows,
+            selection,
+            scale,
+        )
     }
 }
 
@@ -725,12 +739,10 @@ fn index_scores_matches_the_cpu() {
     let query = random(&[tokens, 4, 128], 44, 1.0, DType::BF16);
     let visible = column(&[0, 1, 17, 64, 100, 127, 128]);
 
-    let expected =
-        functional::index_scores(&query, &indexed.cache, 0, &indexed.rows, &visible).unwrap();
+    let expected = indexed.scores(&query, &visible).unwrap();
     let device = indexed.upload(&mut bench);
     let (query, visible) = (bench.upload(&query), bench.upload(&visible));
-    let scores =
-        bench.run(|| functional::index_scores(&query, &device.cache, 0, &device.rows, &visible));
+    let scores = bench.run(|| device.scores(&query, &visible));
     let scores = bench.download(&scores);
 
     // The hidden columns are `-inf` on both sides; the others are FP32 sums of 4 · 128 products.
@@ -778,13 +790,9 @@ fn indexed_attention_matches_the_cpu() {
     let selection = Tensor::from_vec(selection, (tokens, columns), &Device::Cpu).unwrap();
     let scale = 128_f32.sqrt().recip();
 
-    let expected =
-        functional::indexed_attention(&query, &indexed.cache, 0, &indexed.rows, &selection, scale)
-            .unwrap();
+    let expected = indexed.attend(&query, &selection, scale).unwrap();
     let device = indexed.upload(&mut bench);
     let (query, selection) = (bench.upload(&query), bench.upload(&selection));
-    let attended = bench.run(|| {
-        functional::indexed_attention(&query, &device.cache, 0, &device.rows, &selection, scale)
-    });
+    let attended = bench.run(|| device.attend(&query, &selection, scale));
     assert_close("indexed attention", &bench.download(&attended), &expected);
 }

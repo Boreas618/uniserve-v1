@@ -13,12 +13,12 @@
 //! | `logical`, `sampling`, `verified` | I32 `[slots + 1]` | the slot's logical and sampling positions and its verified cache length |
 //! | `bans` | U32 `[rows, ceil(vocabulary / 32)]` | the ban masks of the step being issued |
 //! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`nn::family::TokenHistory`) |
-//! | `accepted` | U32 `[slots + 1]` | how many tokens of the slot's last step stand (`nn::VerifySlots::num_accepted`) |
+//! | `accepted` | U32 `[slots + 1]` | how many tokens of the slot's last step stand (`nn::TokenBatch::num_accepted`) |
 //!
 //! The last two are held only where a forward reads them: `context` for a model whose layers
-//! read token ids (`nn::family::TextModel::token_history`), `accepted` for a runner that
+//! read token ids (`crate::runner::model::TextModel::token_history`), `accepted` for a runner that
 //! speculates over a model whose state keeps a slot per verified token
-//! (`nn::family::StateField::stepwise`).
+//! (`crate::memory::context::StateField::stepwise`).
 //!
 //! The tables a forward gathers by a row's slot hold one row more than the request slots: the
 //! **padding row**, which a row without a slot gathers. It stays as the state starts it (zero,

@@ -9,7 +9,7 @@
 mod support;
 
 use nn::functional::StateAxes;
-use nn::{DType, Device, NO_SLOT, Phase, RecurrentState, Tensor, TokenBatch};
+use nn::{DType, Device, NO_SLOT, Phase, Tensor, TokenBatch};
 
 /// The widths of the checks: a convolution of four taps over 64 channels, and a rule of two key
 /// heads serving four value heads, every head 128 wide (two programs' value blocks), in slots of
@@ -38,10 +38,42 @@ fn column(values: &[u32]) -> Tensor {
 /// A batch's state columns: each row's packed offsets, lengths, slots and checkpoints.
 type Columns<'a> = [&'a [u32]; 4];
 
+/// One layer of an overwritten context as the base lends it, with the state rows' columns:
+/// each field's live, checkpoint and trail buffers.
+struct State {
+    rows: [Tensor; 4],
+    live: Vec<Tensor>,
+    checkpoint: Vec<Tensor>,
+    trail: Option<Vec<Tensor>>,
+}
+
+impl State {
+    /// `batch` with the state rows' columns.
+    fn lent(&self, batch: &TokenBatch) -> TokenBatch {
+        let [state_offsets, state_lens, state_slots, checkpoints] = self.rows.clone();
+        TokenBatch {
+            state_offsets: Some(state_offsets),
+            state_lens: Some(state_lens),
+            state_slots: Some(state_slots),
+            checkpoints: Some(checkpoints),
+            ..batch.clone()
+        }
+    }
+
+    /// The buffers of field `field`.
+    fn field(&self, field: usize) -> (&Tensor, &Tensor, Option<&Tensor>) {
+        (
+            &self.live[field],
+            &self.checkpoint[field],
+            self.trail.as_ref().map(|trail| &trail[field]),
+        )
+    }
+}
+
 /// The CPU state of one layer over [`SLOTS`] slots: the rows' offsets, lengths, slots and
 /// checkpoints, the window of `history` rows and the matrix fields with the slots' prior contents,
 /// and a trail of `trail` tokens when the batch keeps one.
-fn state(rows: Columns<'_>, history: usize, trail: Option<usize>) -> RecurrentState {
+fn state(rows: Columns<'_>, history: usize, trail: Option<usize>) -> State {
     let fields = |leading: usize, phase: f32| {
         vec![
             values(
@@ -57,50 +89,33 @@ fn state(rows: Columns<'_>, history: usize, trail: Option<usize>) -> RecurrentSt
         ]
     };
 
-    RecurrentState {
-        query_offsets: column(rows[0]),
-        seq_lens: column(rows[1]),
-        slots: column(rows[2]),
-        checkpoints: column(rows[3]),
-        live: vec![fields(SLOTS, 0.5)],
-        checkpoint: vec![
-            fields(SLOTS, 0.0)
-                .iter()
-                .map(|field| field.zeros_like().unwrap())
-                .collect(),
-        ],
-        trail: trail.map(|tokens| {
-            vec![
-                fields(tokens, 0.0)
-                    .iter()
-                    .map(|field| field.zeros_like().unwrap())
-                    .collect(),
-            ]
-        }),
-        verify: None,
+    let zeros = |leading: usize| -> Vec<Tensor> {
+        fields(leading, 0.0)
+            .iter()
+            .map(|field| field.zeros_like().unwrap())
+            .collect()
+    };
+    State {
+        rows: rows.map(column),
+        live: fields(SLOTS, 0.5),
+        checkpoint: zeros(SLOTS),
+        trail: trail.map(zeros),
     }
 }
 
 /// `state` with every tensor copied to the bench's device.
-fn upload(bench: &mut support::Bench, state: &RecurrentState) -> RecurrentState {
-    let mut layers = |buffers: &[Vec<Tensor>]| -> Vec<Vec<Tensor>> {
-        buffers
-            .iter()
-            .map(|fields| fields.iter().map(|field| bench.upload(field)).collect())
-            .collect()
+fn upload(bench: &mut support::Bench, state: &State) -> State {
+    let mut fields = |buffers: &[Tensor]| -> Vec<Tensor> {
+        buffers.iter().map(|field| bench.upload(field)).collect()
     };
-    let (live, checkpoint) = (layers(&state.live), layers(&state.checkpoint));
-    let trail = state.trail.as_deref().map(&mut layers);
+    let (live, checkpoint) = (fields(&state.live), fields(&state.checkpoint));
+    let trail = state.trail.as_deref().map(&mut fields);
 
-    RecurrentState {
-        query_offsets: bench.upload(&state.query_offsets),
-        seq_lens: bench.upload(&state.seq_lens),
-        slots: bench.upload(&state.slots),
-        checkpoints: bench.upload(&state.checkpoints),
+    State {
+        rows: state.rows.each_ref().map(|column| bench.upload(column)),
         live,
         checkpoint,
         trail,
-        verify: None,
     }
 }
 
@@ -124,16 +139,17 @@ fn batch(phase: Phase) -> TokenBatch {
         live_tokens: None,
         token_ids: None,
         token_history: None,
+        state_offsets: None,
+        state_lens: None,
+        state_slots: None,
+        checkpoints: None,
+        state_indices: None,
+        num_accepted: None,
     }
 }
 
 /// Asserts that every buffer of `got`, a device state, is within `tolerance` of `expected`'s.
-fn assert_state(
-    bench: &support::Bench,
-    got: &RecurrentState,
-    expected: &RecurrentState,
-    tolerance: f32,
-) {
+fn assert_state(bench: &support::Bench, got: &State, expected: &State, tolerance: f32) {
     let mut pairs = vec![
         ("live", &got.live, &expected.live),
         ("checkpoint", &got.checkpoint, &expected.checkpoint),
@@ -142,7 +158,7 @@ fn assert_state(
         pairs.push(("trail", got, expected));
     }
     for (name, got, expected) in pairs {
-        for (field, (got, expected)) in got[0].iter().zip(&expected[0]).enumerate() {
+        for (field, (got, expected)) in got.iter().zip(expected).enumerate() {
             let difference = support::max_difference(&bench.download(got), expected);
             assert!(
                 difference <= tolerance,
@@ -172,8 +188,14 @@ fn the_convolution_continues_each_row_as_the_cpu_does() {
 
     for (dilation, activation) in [(1, true), (3, false)] {
         let history = (WIDTH - 1) * dilation as usize;
-        let convolve = |x: &Tensor, weight: &Tensor, batch: &TokenBatch, state: &RecurrentState| {
-            nn::functional::causal_conv1d(x, weight, dilation, activation, batch, state, 0, 0)
+        let convolve = |x: &Tensor, weight: &Tensor, batch: &TokenBatch, state: &State| {
+            nn::functional::causal_conv1d(
+                x,
+                weight,
+                (dilation, activation),
+                &state.lent(batch),
+                state.field(0),
+            )
         };
 
         let expected = state(rows, history, Some(tokens));
@@ -213,7 +235,7 @@ fn rule(
     inputs: &[Tensor; 5],
     axes: StateAxes,
     batch: &TokenBatch,
-    state: &RecurrentState,
+    state: &State,
 ) -> nn::Result<Tensor> {
     let [heads, a, b, a_log, dt_bias] = inputs;
     nn::functional::gated_delta_rule(
@@ -225,10 +247,8 @@ fn rule(
         a_log,
         dt_bias,
         axes,
-        batch,
-        state,
-        0,
-        1,
+        &state.lent(batch),
+        state.field(1),
     )
 }
 

@@ -219,7 +219,7 @@ pub(crate) struct Reshape {
     /// The causal model the generation loaded for its shapes: the serving checkpoint with its
     /// drafter loaded or released, for options of other drafts that do so; `None` for shapes
     /// of the serving model.
-    pub(crate) model: Option<Arc<dyn nn::family::TextModel>>,
+    pub(crate) model: Option<Arc<dyn crate::runner::model::TextModel>>,
     pub(crate) regions: Vec<(Option<platform::DeviceRange>, u64)>,
     /// Whether every bucket of the runners the options shape nothing of is captured again as
     /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
@@ -824,7 +824,7 @@ impl Worker {
     pub(crate) fn measure(
         &self,
         options: &GraphOptions,
-        model: Option<Arc<dyn nn::family::TextModel>>,
+        model: Option<Arc<dyn crate::runner::model::TextModel>>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
         let measures = self.call("measuring the runners' shapes", move |runners| {

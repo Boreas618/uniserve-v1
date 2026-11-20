@@ -11,7 +11,7 @@
 //! | Submodule | Configuration | Present for |
 //! | --- | --- | --- |
 //! | decoder stack | [`TextConfig`] | every model |
-//! | gated delta networks | [`TextConfig::gated_delta_net`] | Qwen3.5's linear layers |
+//! | gated delta networks | [`TextConfig::linear_layers`] | Qwen3.5's linear layers |
 //! | routed experts | [`MoeConfig`] | Qwen3-MoE, Qwen3.5-MoE |
 //! | vision tower and placeholders | [`VisionConfig`] | Qwen3-VL, Qwen3.5 |
 //! | multi-token-prediction layers | [`Config::mtp_num_hidden_layers`] | Qwen3.5 |
@@ -28,7 +28,7 @@ use nn::causal_lm::{FUSED_EXPERTS, MoeConfig};
 use nn::config::Fields;
 use nn::family::TextPlacement;
 use nn::functional::Activation;
-use nn::modules::{ExpertLayout, GatedDeltaNetConfig, Precision, RotaryConfig, Spectrum};
+use nn::modules::{ExpertLayout, Precision, RotaryConfig, Spectrum};
 use nn::quantization::Declaration;
 use nn::{PixelNorm, Result, Split};
 use processing::qwen_vl::ProcessorConfig;
@@ -82,9 +82,6 @@ pub struct TextConfig {
     /// Whether each layer mixes its tokens with a gated delta network (`linear_attention` in
     /// `layer_types`) in place of softmax attention (`full_attention`), in stack order.
     pub linear_layers: Vec<bool>,
-    /// The gated delta network of the linear layers, before any split; `None` for a stack
-    /// whose every layer attends.
-    pub gated_delta_net: Option<GatedDeltaNetConfig>,
 }
 
 /// The Qwen3-VL vision tower and the placeholder tokens its rows replace.
@@ -302,34 +299,23 @@ impl Config {
             )));
         }
 
-        let linear = GatedDeltaNetConfig {
-            hidden: text.hidden_size,
-            key_heads: values.count("linear_num_key_heads")?,
-            value_heads: values.count("linear_num_value_heads")?,
-            key_dim: values.count("linear_key_head_dim")?,
-            value_dim: values.count("linear_value_head_dim")?,
-            conv_width: values.count("linear_conv_kernel_dim")?,
-            eps: text.rms_norm_eps,
-            // Qwen3.5 gates the output norm with the SiLU and keeps one slot per request,
-            // whose state rows are the keys'.
-            sigmoid_gate: false,
-            axes: nn::functional::StateAxes::KeyValue,
-            draft_tokens: 0,
-            split: Split::WHOLE,
-        };
-        if !linear.value_heads.is_multiple_of(linear.key_heads) {
+        // The linear layers' widths: what the model package's gated delta network computes
+        // with, checked here as the checkpoint states them.
+        let (key_heads, value_heads) = (
+            values.count("linear_num_key_heads")?,
+            values.count("linear_num_value_heads")?,
+        );
+        if !value_heads.is_multiple_of(key_heads) {
             return Err(ID.config(format!(
-                "{} linear value heads do not group over {} key heads",
-                linear.value_heads, linear.key_heads
+                "{value_heads} linear value heads do not group over {key_heads} key heads"
             )));
         }
-        if linear.conv_width < 2 {
+        if values.count("linear_conv_kernel_dim")? < 2 {
             return Err(
                 ID.config("a short convolution of fewer than two taps keeps no state".to_owned())
             );
         }
         text.linear_layers = values.linear_attention(text.num_hidden_layers)?;
-        text.gated_delta_net = Some(linear);
 
         if values
             .optional_flag("mtp_use_dedicated_embeddings")?
@@ -666,7 +652,6 @@ impl TextConfig {
                 .optional_flag("tie_word_embeddings")?
                 .unwrap_or(false),
             linear_layers: vec![false; num_hidden_layers as usize],
-            gated_delta_net: None,
         })
     }
 
@@ -1061,8 +1046,6 @@ mod tests {
         let config = parse(&hybrid()).expect("parsed");
 
         assert_eq!(config.text.linear_layers, [true, true, true, false]);
-        let linear = config.text.gated_delta_net.expect("a gated delta network");
-        assert_eq!(linear.value_heads, 32);
         assert_eq!((config.attention_layers(), config.linear_layers()), (1, 3));
         assert_eq!((config.ordinal(2), config.ordinal(3)), (2, 0));
         assert!(config.text.rms_norm_centred);

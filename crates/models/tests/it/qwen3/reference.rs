@@ -26,8 +26,7 @@ use std::ops::Range;
 use models::qwen3::config::VisionConfig;
 use models::qwen3::{Config, Qwen3VlModel};
 use nn::{
-    CpuWeights, DType, Device, Encoder, Phase, Shape, Split, Tensor,
-    TokenBatch, WeightLoader,
+    CpuWeights, DType, Device, Encoder, Phase, Shape, Split, Tensor, TokenBatch, WeightLoader,
 };
 use nn_testing::text::{self};
 use nn_testing::{Fixture, PAGE_TOKENS};
@@ -46,37 +45,20 @@ fn tolerance(terms: u32) -> f32 {
 }
 
 /// The terms the reductions of one decoder layer of `config` sum for a token that reads
-/// `keys` keys or earlier tokens.
-fn layer_terms(config: &Config, linear: bool, keys: u32) -> u32 {
+/// `keys` keys.
+fn layer_terms(config: &Config, keys: u32) -> u32 {
     let text = &config.text;
     let hidden = text.hidden_size;
 
-    let mixer = match (linear, text.gated_delta_net) {
-        // The projections of the row, the convolution's taps, the normalization of each
-        // query and key, the state's decay and update by every earlier token, its read, the
-        // output norm and the output projection.
-        (true, Some(network)) => {
-            hidden
-                + network.conv_width
-                + 2 * network.key_dim
-                + keys * 2 * network.key_dim
-                + network.key_dim
-                + network.value_dim
-                + network.value_heads * network.value_dim
-        }
-        // The projections of the row, the norm of each head, its rotation, the scores'
-        // products, the softmax and the weighted sum over the keys, the gate and the output
-        // projection.
-        _ => {
-            hidden
-                + text.head_dim
-                + 2
-                + text.head_dim
-                + 2 * keys
-                + 1
-                + text.num_attention_heads * text.head_dim
-        }
-    };
+    // The projections of the row, the norm of each head, its rotation, the scores' products,
+    // the softmax and the weighted sum over the keys, the gate and the output projection.
+    let mixer = hidden
+        + text.head_dim
+        + 2
+        + text.head_dim
+        + 2 * keys
+        + 1
+        + text.num_attention_heads * text.head_dim;
 
     let feed_forward = match &config.moe {
         // The router, its softmax over the experts and the renormalization of the chosen
@@ -106,10 +88,7 @@ fn layer_terms(config: &Config, linear: bool, keys: u32) -> u32 {
 /// The terms of the first `layers` decoder layers of `config` over rows of `keys` tokens, and
 /// of the final norm.
 fn stack_terms(config: &Config, layers: usize, keys: u32) -> u32 {
-    let stack: u32 = config.text.linear_layers[..layers]
-        .iter()
-        .map(|linear| layer_terms(config, *linear, keys))
-        .sum();
+    let stack = layers as u32 * layer_terms(config, keys);
 
     stack + config.text.hidden_size
 }

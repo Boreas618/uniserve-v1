@@ -10,12 +10,12 @@
 use std::path::Path;
 
 use nn::collective::Split;
-use nn::family::{CacheShape, SequenceSplit};
+use nn::family::SequenceSplit;
 use nn::functional::{self, WeightOrder};
 use nn::modules::{Attention, AttentionConfig, QkNorm, QkvBias, QkvLinearConfig, QkvNames};
 use nn::{
-    Checkpoint, CpuWeights, DType, Device, KvCache, MetaWeights, NO_SLOT, Phase, Tensor,
-    TokenBatch, WeightLoader,
+    Checkpoint, CpuWeights, DType, Device, MetaWeights, NO_SLOT, Phase, Shape, Tensor, TokenBatch,
+    WeightLoader,
 };
 use nn_testing::{
     PAGE_TOKENS, Recording, assert_close, checkpoint, meta, operators, record, sequence, tensor,
@@ -283,27 +283,94 @@ const DIM: usize = 8;
 const PAGE: u32 = 4;
 const PAGES: usize = 3;
 
-/// One layer of [`KV_HEADS`] key heads of [`DIM`] elements.
-const ONE_LAYER: CacheShape = CacheShape {
-    layers: 1,
-    kv_heads: KV_HEADS as u32,
-    head_dim: DIM as u32,
-    index_keys: None,
-};
+/// One layer of an appended context over its blocks, as the base lends it to a forward, with
+/// the block tables of the batch's rows and the kernel's workspace.
+struct Layer {
+    key: Tensor,
+    value: Tensor,
+    key_initialized: Tensor,
+    value_initialized: Tensor,
+    key_scale: Option<Tensor>,
+    value_scale: Option<Tensor>,
+    block_tables: Tensor,
+    workspace: Tensor,
+}
 
-/// A CPU cache of [`PAGES`] zeroed pages of `dtype` in one layer, with the page table `table`
-/// of `rows` rows; E4M3 planes have their page scales.
-fn cache(dtype: DType, table: &[u32], rows: usize) -> KvCache {
-    KvCache::allocate(
-        ONE_LAYER,
+impl Layer {
+    /// `blocks` blocks of `page` positions of `kv_heads` heads of `head_dim` in `dtype`, each
+    /// tensor made by `tensor`, with the block tables `block_tables`: E4M3 planes have their
+    /// block scales.
+    fn new(
+        (blocks, page, kv_heads, head_dim): (usize, usize, usize, usize),
+        dtype: DType,
+        block_tables: Tensor,
+        workspace: Tensor,
+        tensor: impl Fn(Shape, DType) -> Tensor,
+    ) -> Self {
+        let plane = Shape::from((blocks, page, kv_heads, head_dim));
+        let flags = Shape::from((blocks, 1, 1, 1));
+        let scale = || (dtype == DType::F8E4M3).then(|| tensor(flags.clone(), DType::F32));
+
+        Self {
+            key: tensor(plane.clone(), dtype),
+            value: tensor(plane, dtype),
+            key_initialized: tensor(flags.clone(), DType::U8),
+            value_initialized: tensor(flags.clone(), DType::U8),
+            key_scale: scale(),
+            value_scale: scale(),
+            block_tables,
+            workspace,
+        }
+    }
+
+    fn scales(&self) -> (Option<&Tensor>, Option<&Tensor>) {
+        (self.key_scale.as_ref(), self.value_scale.as_ref())
+    }
+
+    /// The batch's keys and values written into the layer.
+    fn write(&self, batch: &TokenBatch, key: &Tensor, value: &Tensor) -> nn::Result<()> {
+        functional::kv_write_(
+            batch,
+            (&self.key, &self.value),
+            (&self.key_initialized, &self.value_initialized),
+            self.scales(),
+            key,
+            value,
+        )
+    }
+
+    /// The batch's queries attended over the layer.
+    fn attend(
+        &self,
+        query: &Tensor,
+        batch: &TokenBatch,
+        scale: f32,
+        window: Option<u32>,
+        max_kv_len: u32,
+    ) -> nn::Result<Tensor> {
+        functional::paged_attention(
+            query,
+            batch,
+            (&self.key, &self.value),
+            self.scales(),
+            (&self.block_tables, &self.workspace),
+            scale,
+            window,
+            max_kv_len,
+        )
+    }
+}
+
+/// A CPU layer of [`PAGES`] zeroed blocks of `dtype` of [`KV_HEADS`] key heads of [`DIM`]
+/// elements, with the block tables `table` of `rows` rows; E4M3 planes have their block scales.
+fn cache(dtype: DType, table: &[u32], rows: usize) -> Layer {
+    Layer::new(
+        (PAGES, PAGE as usize, KV_HEADS, DIM),
         dtype,
-        PAGES,
-        PAGE,
         column(table).reshape((rows, table.len() / rows)).unwrap(),
         Tensor::zeros(64, DType::U8, &Device::Cpu).unwrap(),
-        |shape, dtype| Ok(Tensor::zeros(shape, dtype, &Device::Cpu)?),
+        |shape, dtype| Tensor::zeros(shape, dtype, &Device::Cpu).unwrap(),
     )
-    .unwrap()
 }
 
 /// A CPU batch of `phase` whose tokens take `slots`, in rows of `seq_lens` keys packed at
@@ -325,6 +392,12 @@ fn batch(phase: Phase, slots: &[u32], seq_lens: &[u32], offsets: &[u32]) -> Toke
         live_tokens: None,
         token_ids: None,
         token_history: None,
+        state_offsets: None,
+        state_lens: None,
+        state_slots: None,
+        checkpoints: None,
+        state_indices: None,
+        num_accepted: None,
     }
 }
 
@@ -359,17 +432,18 @@ fn paged_attention_reads_the_rows_kv_write_stored() {
     );
     let stored = |x: &[f32]| tensor(x, (10, KV_HEADS, DIM), DType::F32);
 
-    functional::kv_write_(&cache, 0, &prefill, &stored(&key), &stored(&value)).unwrap();
-    let attended = functional::paged_attention(
-        &tensor(&query, (10, HEADS, DIM), DType::F32),
-        &prefill,
-        &cache,
-        0,
-        0.5,
-        None,
-        64,
-    )
-    .unwrap();
+    cache
+        .write(&prefill, &stored(&key), &stored(&value))
+        .unwrap();
+    let attended = cache
+        .attend(
+            &tensor(&query, (10, HEADS, DIM), DType::F32),
+            &prefill,
+            0.5,
+            None,
+            64,
+        )
+        .unwrap();
     assert_eq!(attended.dims(), [10, HEADS, DIM]);
 
     // Each row is a causal attention over its own tokens' keys.
@@ -393,7 +467,7 @@ fn paged_attention_reads_the_rows_kv_write_stored() {
 
     // Every page that received a row is flagged, in both planes, and the padding token wrote
     // nothing: the last slot of page 1 is as the cache's owner left it.
-    let planes = &cache.layers[0];
+    let planes = &cache;
     assert_eq!(values(&planes.key_initialized), [1.0, 1.0, 1.0]);
     assert_eq!(values(&planes.value_initialized), [1.0, 1.0, 1.0]);
     let last_slot = values(&planes.key)[7 * KV_HEADS * DIM..][..KV_HEADS * DIM].to_vec();
@@ -408,26 +482,20 @@ fn paged_attention_reads_the_rows_kv_write_stored() {
         heads(2, KV_HEADS, 6),
     );
     let appended = |x: &[f32]| tensor(x, (2, KV_HEADS, DIM), DType::F32);
-    functional::kv_write_(
-        &cache,
-        0,
-        &decode,
-        &appended(&next_key),
-        &appended(&next_value),
-    )
-    .unwrap();
+    cache
+        .write(&decode, &appended(&next_key), &appended(&next_value))
+        .unwrap();
 
     let step = |window| {
-        functional::paged_attention(
-            &tensor(&next_query, (2, HEADS, DIM), DType::F32),
-            &decode,
-            &cache,
-            0,
-            0.5,
-            window,
-            64,
-        )
-        .unwrap()
+        cache
+            .attend(
+                &tensor(&next_query, (2, HEADS, DIM), DType::F32),
+                &decode,
+                0.5,
+                window,
+                64,
+            )
+            .unwrap()
     };
     let row = |index: usize, tokens: std::ops::Range<usize>, window: usize| {
         let with = |old: &[f32], new: &[f32]| {
@@ -463,7 +531,7 @@ fn paged_attention_reads_the_rows_kv_write_stored() {
 #[test]
 fn an_fp8_cache_scales_each_page_by_the_rows_it_holds() {
     let cache = cache(DType::F8E4M3, &[1, 0], 1);
-    let planes = &cache.layers[0];
+    let planes = &cache;
     let row = KV_HEADS * DIM;
 
     // The largest magnitude a page's rows may be off by after one E4M3 rounding at `scale`:
@@ -483,7 +551,7 @@ fn an_fp8_cache_scales_each_page_by_the_rows_it_holds() {
     first[2 * row] = 1.0e4;
     let stored = tensor(&first, (3, KV_HEADS, DIM), DType::F32);
     let prefill = batch(Phase::Prefill, &[4, 5, NO_SLOT], &[2], &[0, 2]);
-    functional::kv_write_(&cache, 0, &prefill, &stored, &stored).unwrap();
+    cache.write(&prefill, &stored, &stored).unwrap();
 
     let largest = |x: &[f32]| x.iter().fold(0.0_f32, |largest, x| largest.max(x.abs()));
     let first_scale = largest(&first[..2 * row]) / 448.0;
@@ -503,7 +571,7 @@ fn an_fp8_cache_scales_each_page_by_the_rows_it_holds() {
     let second: Vec<f32> = heads(1, KV_HEADS, 2).iter().map(|x| x * 8.0).collect();
     let appended = tensor(&second, (1, KV_HEADS, DIM), DType::F32);
     let decode = batch(Phase::Decode, &[6], &[3], &[0, 1]);
-    functional::kv_write_(&cache, 0, &decode, &appended, &appended).unwrap();
+    cache.write(&decode, &appended, &appended).unwrap();
 
     let grown = largest(&second) / 448.0;
     assert!(grown > first_scale);
@@ -522,16 +590,15 @@ fn an_fp8_cache_scales_each_page_by_the_rows_it_holds() {
 
     // The attention reads the page through its scale: the formula over the decoded rows.
     let query = heads(1, HEADS, 3);
-    let attended = functional::paged_attention(
-        &tensor(&query, (1, HEADS, DIM), DType::F32),
-        &decode,
-        &cache,
-        0,
-        0.5,
-        None,
-        64,
-    )
-    .unwrap();
+    let attended = cache
+        .attend(
+            &tensor(&query, (1, HEADS, DIM), DType::F32),
+            &decode,
+            0.5,
+            None,
+            64,
+        )
+        .unwrap();
     let keys = held[4 * row..7 * row].to_vec();
     let expected = attention(
         (&query, &keys, &keys),
@@ -581,7 +648,7 @@ fn a_dense_cache_of_another_type_holds_each_element_at_its_nearest_value() {
         (DType::F32, DType::BF16, &f32_into_bf16[..]),
     ] {
         let cache = cache(plane, &[0, 1], 1);
-        let planes = &cache.layers[0];
+        let planes = &cache;
 
         // Two tokens, into page 1 then page 0; the values are the keys negated.
         let keys: Vec<f32> = pairs
@@ -598,14 +665,13 @@ fn a_dense_cache_of_another_type_holds_each_element_at_its_nearest_value() {
             .collect();
         let negated = |x: &[f32]| x.iter().map(|x| -x).collect::<Vec<f32>>();
         let prefill = batch(Phase::Prefill, &[5, 2], &[2], &[0, 2]);
-        functional::kv_write_(
-            &cache,
-            0,
-            &prefill,
-            &tensor(&keys, (2, KV_HEADS, DIM), source),
-            &tensor(&negated(&keys), (2, KV_HEADS, DIM), source),
-        )
-        .unwrap();
+        cache
+            .write(
+                &prefill,
+                &tensor(&keys, (2, KV_HEADS, DIM), source),
+                &tensor(&negated(&keys), (2, KV_HEADS, DIM), source),
+            )
+            .unwrap();
 
         // The planes keep their type, each token's row is at its slot, and every other slot is
         // as the cache's owner left it.
@@ -625,8 +691,9 @@ fn the_cache_functions_refuse_what_no_kernel_reads() {
     let prefill = batch(Phase::Prefill, &[0, 1], &[2], &[0, 2]);
     let query = tensor(&heads(2, HEADS, 1), (2, HEADS, DIM), DType::F32);
     let key = tensor(&heads(2, KV_HEADS, 2), (2, KV_HEADS, DIM), DType::F32);
-    let attend = |cache: &KvCache, batch: &TokenBatch| {
-        functional::paged_attention(&query, batch, cache, 0, 0.5, None, 64)
+    let attend = |cache: &Layer, batch: &TokenBatch| {
+        cache
+            .attend(&query, batch, 0.5, None, 64)
             .unwrap_err()
             .to_string()
     };
@@ -638,7 +705,7 @@ fn the_cache_functions_refuse_what_no_kernel_reads() {
     let scale = |pages: usize, dtype| Tensor::zeros((pages, 1, 1, 1), dtype, &Device::Cpu).unwrap();
 
     let mut unscaled = fp8();
-    unscaled.layers[0].key_scale = None;
+    unscaled.key_scale = None;
     assert!(attend(&unscaled, &prefill).contains("per-page scale"));
 
     for wrong in [
@@ -647,47 +714,45 @@ fn the_cache_functions_refuse_what_no_kernel_reads() {
         scale(PAGES, DType::BF16),
     ] {
         let mut cache = fp8();
-        cache.layers[0].value_scale = Some(wrong);
+        cache.value_scale = Some(wrong);
         assert!(attend(&cache, &prefill).contains("f32 page scales"));
     }
 
     let mut scaled = cache(DType::F32, &[0], 1);
-    scaled.layers[0].key_scale = Some(scale(PAGES, DType::F32));
+    scaled.key_scale = Some(scale(PAGES, DType::F32));
     assert!(attend(&scaled, &prefill).contains("has no scale"));
 
-    // The page table is one u32 row per row of the batch.
+    // The block table is one u32 row per row of the batch.
     let mut flat = cache(DType::F32, &[0], 1);
     flat.block_tables = column(&[0]);
     assert!(attend(&flat, &prefill).contains("one row per row"));
 
     let mut signed = cache(DType::F32, &[0], 1);
     signed.block_tables = Tensor::zeros((1, 1), DType::I32, &Device::Cpu).unwrap();
-    assert!(attend(&signed, &prefill).contains("u32 [1, pages]"));
+    assert!(attend(&signed, &prefill).contains("u32 [1, blocks]"));
 
-    // The batch and the cache state one page size, and the key bound covers a page.
+    // The batch and the planes state one page size, and the key bound covers a page.
     let plain = cache(DType::F32, &[0], 1);
     let mut other = batch(Phase::Prefill, &[0, 1], &[2], &[0, 2]);
     other.page_size = 8;
-    assert!(attend(&plain, &other).contains("tokens per page"));
+    assert!(attend(&plain, &other).contains("[blocks, 8, kv_heads"));
 
-    let short = functional::paged_attention(&query, &prefill, &plain, 0, 0.5, None, 2);
+    let short = plain.attend(&query, &prefill, 0.5, None, 2);
     assert!(short.unwrap_err().to_string().contains("shorter than"));
 
-    // A layer the group does not hold, a strided projection, keys and values of two types, and
-    // planes of two types or of a type no write fills have no write.
-    assert!(functional::kv_write_(&plain, 1, &prefill, &key, &key).is_err());
-
+    // A strided projection, keys and values of two types, and planes of two types or of a type
+    // no write fills have no write.
     let wide = tensor(
         &heads(2, 2 * KV_HEADS, 3),
         (2, 2 * KV_HEADS, DIM),
         DType::F32,
     );
     let strided = wide.narrow(1, 0, KV_HEADS).unwrap();
-    let refused = functional::kv_write_(&plain, 0, &prefill, &strided, &key);
+    let refused = plain.write(&prefill, &strided, &key);
     assert!(refused.unwrap_err().to_string().contains("strided view"));
 
     let half = key.to_dtype(DType::BF16).unwrap();
-    let refused = functional::kv_write_(&plain, 0, &prefill, &key, &half);
+    let refused = plain.write(&prefill, &key, &half);
     assert!(
         refused
             .unwrap_err()
@@ -696,22 +761,22 @@ fn the_cache_functions_refuse_what_no_kernel_reads() {
     );
 
     let mut mixed = cache(DType::BF16, &[0], 1);
-    mixed.layers[0].value = Tensor::zeros(
+    mixed.value = Tensor::zeros(
         (PAGES, PAGE as usize, KV_HEADS, DIM),
         DType::F16,
         &Device::Cpu,
     )
     .unwrap();
     let mut integer = cache(DType::F32, &[0], 1);
-    integer.layers[0].key = Tensor::zeros(
+    integer.key = Tensor::zeros(
         (PAGES, PAGE as usize, KV_HEADS, DIM),
         DType::I32,
         &Device::Cpu,
     )
     .unwrap();
-    integer.layers[0].value = integer.layers[0].key.zeros_like().unwrap();
+    integer.value = integer.key.zeros_like().unwrap();
     for cache in [mixed, integer] {
-        let refused = functional::kv_write_(&cache, 0, &prefill, &key, &key);
+        let refused = cache.write(&prefill, &key, &key);
         assert!(refused.unwrap_err().to_string().contains("in both planes"));
     }
 }
@@ -735,29 +800,24 @@ fn meta_batch(phase: Phase, tokens: usize) -> TokenBatch {
         live_tokens: None,
         token_ids: None,
         token_history: None,
+        state_offsets: None,
+        state_lens: None,
+        state_slots: None,
+        checkpoints: None,
+        state_indices: None,
+        num_accepted: None,
     }
 }
 
-/// A meta cache of one page of `kv_heads` heads of `head_dim` elements of `dtype`, in one
-/// layer.
-fn meta_cache(dtype: DType, kv_heads: usize, head_dim: usize) -> KvCache {
-    let shape = CacheShape {
-        layers: 1,
-        kv_heads: kv_heads as u32,
-        head_dim: head_dim as u32,
-        index_keys: None,
-    };
-
-    KvCache::allocate(
-        shape,
+/// A meta layer of one block of `kv_heads` heads of `head_dim` elements of `dtype`.
+fn meta_cache(dtype: DType, kv_heads: usize, head_dim: usize) -> Layer {
+    Layer::new(
+        (1, PAGE_TOKENS as usize, kv_heads, head_dim),
         dtype,
-        1,
-        PAGE_TOKENS,
         meta((1, 1), DType::U32),
         meta(1 << 21, DType::U8),
-        |shape, dtype| Ok(meta(shape, dtype)),
+        meta,
     )
-    .unwrap()
 }
 
 /// The kernels a write and the attention after it state for `tokens` tokens of 32 query heads
@@ -768,8 +828,8 @@ fn paged_launches(phase: Phase, tokens: usize, dtype: DType) -> Vec<(&'static st
     let key = meta((tokens, 4, 128), DType::BF16);
 
     let (attended, Recording { launches, .. }) = record(&[], || {
-        functional::kv_write_(&cache, 0, &batch, &key, &key)?;
-        functional::paged_attention(&query, &batch, &cache, 0, 0.088, None, 40_960)
+        cache.write(&batch, &key, &key)?;
+        cache.attend(&query, &batch, 0.088, None, 40_960)
     });
     assert_eq!(attended.unwrap().dims(), [tokens, 32, 128]);
     launches
@@ -829,7 +889,7 @@ fn a_windowed_paged_call_is_refused_by_its_kernel() {
     );
     let query = meta((1, 32, 128), DType::BF16);
     let (refused, _) = record(&[], || {
-        functional::paged_attention(&query, &batch, &cache, 0, 0.088, Some(128), 40_960)
+        cache.attend(&query, &batch, 0.088, Some(128), 40_960)
     });
     let message = refused.unwrap_err().to_string();
     assert!(message.contains("window"), "{message}");
@@ -1016,78 +1076,6 @@ fn an_attention_projects_turns_attends_and_projects_out() {
     assert!(refused.contains("5-key bound"), "{refused}");
 }
 
-/// A row attended over the cache is the row attended as one causal sequence: the paged forward
-/// writes the turned keys and the values into the layer's pages and reads them back.
-#[test]
-fn a_paged_forward_attends_what_it_wrote_into_the_cache() {
-    let directory = tempfile::tempdir().unwrap();
-    let weights = attention_weights(false);
-    let checkpoint = checkpoint(directory.path(), DType::F32, &weights);
-    let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-
-    // Six tokens of one row, in pages 1 then 0.
-    let tokens = 6;
-    let hidden = tensor(&sequence(tokens * HIDDEN, 10), (tokens, HIDDEN), DType::F32);
-    let (cos, sin) = tables(tokens);
-    let prefill = batch(Phase::Prefill, &[4, 5, 6, 7, 0, 1], &[6], &[0, 6]);
-
-    let separate = QkNorm::Separate {
-        modules: ["q_norm", "k_norm"],
-        eps: EPS,
-    };
-    for (qk_norm, rope) in [
-        (FUSED, Some((&cos, &sin))),
-        (separate, Some((&cos, &sin))),
-        (separate, None),
-        (QkNorm::None, Some((&cos, &sin))),
-        (QkNorm::None, None),
-    ] {
-        let attention = Attention::load(
-            &attention_config(qk_norm, true, false),
-            loader.root().pp("attn"),
-        )
-        .unwrap();
-        let cache = cache(DType::F32, &[1, 0], 1);
-
-        let paged = attention
-            .forward_paged(&hidden, rope, &prefill, &cache, 0)
-            .unwrap();
-        let dense = attention.forward(&hidden, rope).unwrap();
-        assert_close(&values(&paged), &values(&dense), F32_TOLERANCE);
-
-        // The values are stored as projected, token by token at their slots.
-        let stored = values(&cache.layers[0].value);
-        let projected = values(&project(&hidden, &weights, "attn.v_proj.weight"));
-        let row = KV_HEADS * DIM;
-        assert_eq!(stored[4 * row..8 * row], projected[..4 * row]);
-        assert_eq!(stored[..2 * row], projected[4 * row..]);
-    }
-
-    // Attention over the cache is causal, and a page fits under the module's key bound.
-    let cache = cache(DType::F32, &[1, 0], 1);
-    let dense = Attention::load(
-        &attention_config(FUSED, false, false),
-        loader.root().pp("attn"),
-    )
-    .unwrap();
-    let refused = dense.forward_paged(&hidden, Some((&cos, &sin)), &prefill, &cache, 0);
-    assert!(refused.unwrap_err().to_string().contains("causal"));
-
-    let bounded = AttentionConfig {
-        max_kv_len: 2,
-        ..attention_config(FUSED, true, false)
-    };
-    let short = Attention::load(&bounded, loader.root().pp("attn")).unwrap();
-    let refused = short.forward_paged(&hidden, Some((&cos, &sin)), &prefill, &cache, 0);
-    assert!(refused.unwrap_err().to_string().contains("shorter than"));
-    assert!(
-        values(&cache.layers[0].key_initialized)
-            .iter()
-            .all(|flag| *flag == 0.0)
-    );
-}
-
 /// A gated attention projects each query head with a gate beside it, and scales the attended
 /// head by the sigmoid of its gate.
 #[test]
@@ -1237,140 +1225,4 @@ fn each_qk_norm_form_launches_its_own_kernels() {
 /// A BF16 checkpoint of the gated module.
 fn checkpoint_of_gated(directory: &Path) -> Checkpoint {
     checkpoint(directory, DType::BF16, &attention_weights(true))
-}
-
-/// A paged forward writes its keys and values into its layer's planes before it reads them,
-/// and a rank of a tensor-parallel group attends its share of the heads and reduces in its
-/// output projection.
-#[test]
-fn a_paged_forward_writes_its_layers_planes_then_reads_them() {
-    let directory = tempfile::tempdir().unwrap();
-    let checkpoint = checkpoint(directory.path(), DType::BF16, &attention_weights(false));
-    let store = MetaWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-
-    let tokens = 4;
-    let hidden = meta((tokens, HIDDEN), DType::BF16);
-    let (cos, sin) = (
-        meta((tokens, DIM / 2), DType::F32),
-        meta((tokens, DIM / 2), DType::F32),
-    );
-    let batch = meta_batch(Phase::Prefill, tokens);
-
-    let attention = Attention::load(
-        &attention_config(FUSED, true, false),
-        loader.root().pp("attn"),
-    )
-    .unwrap();
-    let cache = meta_cache(DType::BF16, KV_HEADS, DIM);
-    let (out, Recording { launches, .. }) = record(&[], || {
-        attention.forward_paged(&hidden, Some((&cos, &sin)), &batch, &cache, 0)
-    });
-    assert_eq!(out.unwrap().dims(), [tokens, HIDDEN]);
-    assert_eq!(
-        operators(&launches),
-        [
-            "gemm",
-            "gemm",
-            "gemm",
-            "qk_norm_rope",
-            "kv_write",
-            "paged_attention",
-            "gemm"
-        ]
-    );
-    // A head of eight is no head width of trtllm-gen's library: the Triton programs'.
-    assert_eq!(launches[5].1, "paged_attention");
-
-    // Rank 1 of 2 holds two query heads over one key head, and its output projection is a
-    // partial sum the group reduces.
-    let mut split = attention_config(FUSED, true, false);
-    split.qkv.split = Split::new(2, 1).unwrap();
-    let attention = Attention::load(&split, loader.root().pp("attn")).unwrap();
-    let cache = meta_cache(DType::BF16, 1, DIM);
-
-    let forward = || attention.forward_paged(&hidden, Some((&cos, &sin)), &batch, &cache, 0);
-    let (out, Recording { launches, .. }) = record(&[Split::new(2, 1).unwrap()], forward);
-    assert_eq!(out.unwrap().dims(), [tokens, HIDDEN]);
-    assert_eq!(
-        launches[5],
-        ("paged_attention", "paged_attention".to_owned())
-    );
-
-    let (alone, _) = record(&[], forward);
-    assert!(alone.unwrap_err().to_string().contains("no group"));
-}
-
-/// A member of a two-member sequence split, under either projection form, attends its share of
-/// the heads over every row of the batch: given its share of a five-token batch, three rows
-/// whose last pads the sequence, it writes and attends its two query heads over one key head of
-/// all five rows and returns its three rows of every head projected whole. Under the gather form
-/// it holds its heads' rows of the input projections; under the exchange form it holds them
-/// whole. A split attention runs in a forward whose group is its split, and over the paged
-/// forward alone; it is refused beside a tensor split.
-#[test]
-fn a_sequence_split_member_attends_its_heads_of_every_row_and_returns_its_own_rows() {
-    let directory = tempfile::tempdir().unwrap();
-    let checkpoint = checkpoint(directory.path(), DType::BF16, &attention_weights(false));
-    let store = MetaWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-
-    let (tokens, share) = (5, 3);
-    let hidden = meta((share, HIDDEN), DType::BF16);
-    let (cos, sin) = (
-        meta((tokens, DIM / 2), DType::F32),
-        meta((tokens, DIM / 2), DType::F32),
-    );
-    let batch = meta_batch(Phase::Prefill, tokens);
-    let cache = meta_cache(DType::BF16, KV_HEADS / 2, DIM);
-
-    for (projection, held) in [
-        (nn::family::Projection::Gather, HEADS / 2),
-        (nn::family::Projection::Exchange, HEADS),
-    ] {
-        let config = AttentionConfig {
-            sequence: SequenceSplit {
-                split: Split::new(2, 1).unwrap(),
-                projection,
-            },
-            ..attention_config(FUSED, true, false)
-        };
-        let attention = Attention::load(&config, loader.root().pp("attn")).unwrap();
-        assert_eq!(attention.query().n(), (held * DIM) as u32, "{projection:?}");
-
-        let forward = || attention.forward_paged(&hidden, Some((&cos, &sin)), &batch, &cache, 0);
-        let (out, Recording { launches, .. }) = record(&[Split::new(2, 1).unwrap()], forward);
-        assert_eq!(out.unwrap().dims(), [share, HIDDEN], "{projection:?}");
-
-        // The write's kernel takes the member's one key head into a cache page of one: a write
-        // of the whole head count would be refused by the cache's shape.
-        assert!(
-            launches.iter().any(|(operator, _)| *operator == "kv_write"),
-            "{launches:?}"
-        );
-        assert!(
-            launches
-                .iter()
-                .any(|(operator, _)| *operator == "paged_attention"),
-            "{launches:?}"
-        );
-
-        // The member's rows are its share of the batch's, and its group is its split.
-        let (alone, _) = record(&[], forward);
-        assert!(alone.is_err(), "{projection:?}");
-        let whole = meta((tokens, HIDDEN), DType::BF16);
-        let (unshared, _) = record(&[Split::new(2, 1).unwrap()], || {
-            attention.forward_paged(&whole, Some((&cos, &sin)), &batch, &cache, 0)
-        });
-        assert!(unshared.is_err(), "{projection:?}");
-        let (dense, _) = record(&[Split::new(2, 1).unwrap()], || {
-            attention.forward(&hidden, Some((&cos, &sin)))
-        });
-        assert!(dense.is_err(), "{projection:?}");
-    }
-
-    let mut both = attention_config(FUSED, true, false);
-    both.qkv.split = Split::new(2, 0).unwrap();
-    both.sequence.split = Split::new(2, 0).unwrap();
-    assert!(Attention::load(&both, loader.root().pp("attn")).is_err());
 }
