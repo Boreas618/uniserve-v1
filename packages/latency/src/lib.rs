@@ -78,8 +78,10 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use registry::{Budget, Closed, Kind, Runtime, Sample, Unread};
-    use uniserve::probe::Function;
+    use registry::{Closed, Kind, Sample, close_probe};
+    use uniserve::probe::{Function, Probe};
+
+    use super::{KernelTime, Latency, QueueLength};
 
     #[test]
     fn each_kernel_s_device_time_is_a_histogram_labelled_by_the_kernel() {
@@ -88,31 +90,22 @@ mod tests {
             Function::new("Schedule::pick", false),
             registry::kernel_function("gemm"),
         ];
-        let mut probes = Runtime::new(
-            &[super::register],
-            None,
-            &functions,
-            || Box::new(Unread),
-            Budget::MODEL,
-        )
-        .expect("the probes attach");
+        assert!(Latency.enabled(&functions[0]));
+        assert!(QueueLength.enabled(&functions[1]));
+        assert!(KernelTime.enabled(&functions[2]));
+        assert!(!KernelTime.enabled(&functions[0]));
 
-        // Every function the three probes name is attached.
-        assert_eq!(
-            probes.probes().functions().collect::<Vec<_>>(),
-            ["Handler::respond", "Schedule::pick", "kernel::gemm"]
-        );
-
-        probes
-            .close(Closed::new(
+        let samples = close_probe(
+            &mut KernelTime,
+            Closed::new(
                 registry::kernel_function("gemm"),
                 1_000,
                 1_000 + 250_000,
                 9,
-            ))
-            .expect("closes");
+            ),
+        );
         assert_eq!(
-            probes.take(),
+            samples,
             [Sample {
                 kind: Kind::Histogram,
                 name: "kernel_seconds".to_owned(),

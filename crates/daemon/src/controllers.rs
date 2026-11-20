@@ -22,14 +22,18 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use registry::{Budget, Registry};
+use registry::{
+    Access, Budget, Handle, Handles, InterfaceBackend, ObjectEntry, Objects, Registry, ok_reply,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use uniserve::interface::Interface;
+use uniserve::objects::{SeriesObject, StatsObject};
 use uniserve::options::Options;
 
 use crate::config::Config;
-use crate::observation::{Stats, Store, Window};
+use crate::observation::{Stats, Store};
 use crate::package::Package;
 
 /// The interface a controller is registered under.
@@ -51,49 +55,100 @@ pub(crate) struct Output {
     pub(crate) done: oneshot::Sender<Result<u64, String>>,
 }
 
-/// The base's response to a controller's calls: the deployment's time series, read from the
-/// observation store.
-pub(crate) struct Host {
-    stats: Stats,
-    /// The series a controller named, by their handle less one: the handle `0` names none.
-    names: Vec<String>,
-}
+/// Native `Stats` backend for controller instances: adopts read-only `Series` handles.
+struct ControllerStats;
 
-impl Host {
-    /// The window of the series of handle `series` over the last `window_ns`.
-    fn window(&self, series: u32, window_ns: u64) -> Option<Window> {
-        let name = self.names.get(series.checked_sub(1)? as usize)?;
-        Some(
-            self.stats
-                .series(name)
-                .window(Duration::from_nanos(window_ns)),
-        )
+impl InterfaceBackend for ControllerStats {
+    fn interface(&self) -> &'static str {
+        <dyn StatsObject as Interface>::NAME
     }
-}
 
-impl uniserve::host::Host for Host {
-    fn series(&mut self, name: &str) -> u32 {
-        let index = match self.names.iter().position(|named| named == name) {
-            Some(index) => index,
-            None => {
-                self.names.push(name.to_owned());
-                self.names.len() - 1
+    fn access(&self, method: u32) -> Access {
+        <dyn StatsObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Write)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            // series(&mut self, name: &str) -> u32
+            0 => {
+                let (name,): (String,) = uniserve::abi::decode(input)?;
+                let handle = handles.adopt(
+                    <dyn SeriesObject as Interface>::NAME,
+                    ObjectEntry::Payload(Box::new(name)),
+                    Access::Read,
+                );
+                ok_reply(&handle)
             }
-        };
-        u32::try_from(index + 1).unwrap_or(0)
+            // metric(&mut self, ...)
+            1 => ok_reply(&()),
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+/// Native `Series` backend for controller instances: reads quantiles and rates from `Stats`.
+struct ControllerSeries(Stats);
+
+impl InterfaceBackend for ControllerSeries {
+    fn interface(&self) -> &'static str {
+        <dyn SeriesObject as Interface>::NAME
     }
 
-    fn series_quantile(&mut self, series: u32, window_ns: u64, quantile: f64) -> f64 {
-        // A window of no observation has no quantile: not a number, over no bound.
-        self.window(series, window_ns)
-            .and_then(|window| window.quantile(quantile))
-            .unwrap_or(f64::NAN)
+    fn access(&self, method: u32) -> Access {
+        <dyn SeriesObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Read)
     }
 
-    fn series_rate(&mut self, series: u32, window_ns: u64) -> f64 {
-        self.window(series, window_ns)
-            .and_then(|window| window.rate())
-            .unwrap_or(f64::NAN)
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        let name = handles
+            .check(handle, self.interface(), Access::Read)
+            .ok()
+            .and_then(ObjectEntry::downcast_ref::<String>)
+            .cloned();
+        match method {
+            0 => {
+                let (window_ns, quantile): (u64, f64) = uniserve::abi::decode(input)?;
+                let value = name
+                    .and_then(|name| {
+                        self.0
+                            .series(&name)
+                            .window(Duration::from_nanos(window_ns))
+                            .quantile(quantile)
+                    })
+                    .unwrap_or(f64::NAN);
+                ok_reply(&value)
+            }
+            1 => {
+                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let value = name
+                    .and_then(|name| {
+                        self.0
+                            .series(&name)
+                            .window(Duration::from_nanos(window_ns))
+                            .rate()
+                    })
+                    .unwrap_or(f64::NAN);
+                ok_reply(&value)
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
     }
 }
 
@@ -167,7 +222,7 @@ fn take(config: &Config, input: &Options, output: &Options) -> Result<Config, St
 struct Instance {
     /// What the module is built from; `None` for a deployment without a module.
     package: Option<proto::config::Package>,
-    registry: Option<Registry<Host>>,
+    registry: Option<Registry>,
 }
 
 /// The controllers the leader runs.
@@ -298,47 +353,43 @@ impl Task {
 fn load(
     package: Option<&proto::config::Package>,
     store: &Store,
-) -> Result<Option<Registry<Host>>, String> {
+) -> Result<Option<Registry>, String> {
     let Some(package) = package else {
         return Ok(None);
     };
     let module = crate::package::copy::module(package)?;
-    let host = || Host {
-        stats: store.stats(),
-        names: Vec::new(),
-    };
+    let mut objects = Objects::new();
+    objects.register_backend_service(ControllerStats, Access::Write);
+    objects.register_backend(ControllerSeries(store.stats()));
 
-    Registry::new(&[], Some(&module), host, Budget::DAEMON)
+    Registry::new(None, Some(&module), objects, Budget::DAEMON)
         .map(Some)
         .map_err(|error| error.to_string())
 }
 
-/// Calls method `method` of controller `name` on `arguments` in the shared instance, loading the
-/// module again first when a trap ended the instance. Runs on a blocking thread.
+/// Calls method `method` of controller `name` on `arguments` in the shared instance, using
+/// `Registry::reinstantiate_deployment` when a trap ended the deployment instance.
 fn call<A: serde::Serialize, R: serde::de::DeserializeOwned>(
     instance: &Mutex<Instance>,
-    store: &Store,
+    _store: &Store,
     name: &str,
     method: u32,
     arguments: &A,
 ) -> Result<R, String> {
     let mut instance = service::lock(instance);
-    let ended = instance
-        .registry
-        .as_mut()
-        .and_then(Registry::module)
-        .is_some_and(|module| module.ended().is_some());
-    if ended {
-        info!(
-            controller = name,
-            "the deployment's module trapped: it is loaded again"
-        );
-        instance.registry = load(instance.package.as_ref(), store)?;
-    }
     let registry = instance
         .registry
         .as_mut()
         .ok_or("the deployment's module is not loaded")?;
+    if registry.deployment_ended().is_some() {
+        info!(
+            controller = name,
+            "the deployment's module trapped: re-instantiating via registry"
+        );
+        registry
+            .reinstantiate_deployment()
+            .map_err(|error| error.to_string())?;
+    }
 
     registry
         .call(CONTROLLER, name, method, arguments)

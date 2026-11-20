@@ -3,25 +3,87 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream};
 use syn::{
-    Data, DeriveInput, Fields, FnArg, ItemTrait, ReturnType, TraitItem, Type, parse_macro_input,
+    Data, DeriveInput, Fields, FnArg, GenericArgument, ItemTrait, LitStr, PathArguments,
+    ReturnType, Token, TraitItem, Type, parse_macro_input,
 };
 
-/// Marks a trait as an interface: packages register implementations of it under keys, and every
-/// call to a registered implementation goes through the base.
+/// Optional arguments to `#[interface]`, such as `#[interface(name = "Tensor")]`.
+struct InterfaceArgs {
+    name: Option<LitStr>,
+}
+
+impl Parse for InterfaceArgs {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        if input.is_empty() {
+            return Ok(Self { name: None });
+        }
+        let key: syn::Ident = input.parse()?;
+        if key != "name" {
+            return Err(syn::Error::new_spanned(
+                key,
+                "expected `name = \"...\"`",
+            ));
+        }
+        let _eq: Token![=] = input.parse()?;
+        let value: LitStr = input.parse()?;
+        Ok(Self { name: Some(value) })
+    }
+}
+
+/// Whether `ty` is `Result<T>` (single type argument, i.e. `uniserve::Result<T>`).
+fn is_uniserve_result(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    let Some(last) = path.path.segments.last() else {
+        return false;
+    };
+    if last.ident != "Result" {
+        return false;
+    }
+    match &last.arguments {
+        PathArguments::AngleBracketed(args) => {
+            args.args
+                .iter()
+                .filter(|arg| matches!(arg, GenericArgument::Type(_)))
+                .count()
+                == 1
+        }
+        _ => false,
+    }
+}
+
+/// Whether `ty` is the primitive `str` type.
+fn is_str_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(path) if path.path.is_ident("str"))
+}
+
+/// Marks a trait as an interface: both packages and base objects implement and register under it,
+/// and every call across the module boundary goes through the generated two-sided dispatch.
 ///
-/// The trait keeps its definition. The macro names the interface and its methods after it
-/// and writes its dispatch: the base calls a method by its index in the trait's declaration order, with the
-/// method's arguments as one message (`uniserve::abi`). Every argument is a message type, taken
-/// by value or by reference, and so is the result.
+/// The trait keeps its definition. The macro generates:
+/// 1. `impl ::uniserve::interface::Interface for dyn Trait` (callee side: `NAME`, `METHODS`,
+///    per-method `ACCESS` derived from `&self` / `&mut self`, and `dispatch`);
+/// 2. `impl Trait for ::uniserve::interface::Proxy<dyn Trait>` (caller side: encodes each call's
+///    arguments, crosses the unified object boundary with the receiver handle, and decodes the
+///    result).
 #[proc_macro_attribute]
-pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
+pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(arguments as InterfaceArgs);
     let item = parse_macro_input!(item as ItemTrait);
     let name = &item.ident;
-    let text = name.to_string();
+    let text = args
+        .name
+        .map(|lit| lit.value())
+        .unwrap_or_else(|| name.to_string());
 
     let mut arms = Vec::new();
     let mut methods = Vec::new();
+    let mut accesses = Vec::new();
+    let mut proxy_methods = Vec::new();
+
     for (index, method) in item
         .items
         .iter()
@@ -35,43 +97,78 @@ pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
         let ident = &method.sig.ident;
         methods.push(ident.to_string());
 
+        let receiver_access = match method.sig.inputs.first() {
+            Some(FnArg::Receiver(receiver)) if receiver.mutability.is_some() => {
+                quote!(::uniserve::interface::Access::Write)
+            }
+            _ => quote!(::uniserve::interface::Access::Read),
+        };
+        accesses.push(receiver_access);
+
         let mut owned = Vec::new();
         let mut names = Vec::new();
         let mut passed = Vec::new();
+        let mut proxy_params = Vec::new();
+        let mut proxy_args = Vec::new();
+
         for (position, argument) in method.sig.inputs.iter().enumerate() {
-            let FnArg::Typed(argument) = argument else {
-                continue;
-            };
-            let local = format_ident!("argument_{position}");
-            match &*argument.ty {
-                Type::Reference(reference) => {
-                    // A borrowed slice arrives as the vector it is a view of.
-                    let inner = &reference.elem;
-                    match &**inner {
-                        Type::Slice(slice) => {
-                            let element = &slice.elem;
-                            owned.push(quote!(::std::vec::Vec<#element>));
-                        }
-                        _ => owned.push(quote!(#inner)),
-                    }
-                    passed.push(match reference.mutability {
-                        Some(_) => quote!(&mut #local),
-                        None => quote!(&#local),
-                    });
+            match argument {
+                FnArg::Receiver(receiver) => {
+                    proxy_params.push(quote!(#receiver));
                 }
-                other => {
-                    owned.push(quote!(#other));
-                    passed.push(quote!(#local));
+                FnArg::Typed(argument) => {
+                    let local = format_ident!("argument_{position}");
+                    let ty = &argument.ty;
+                    proxy_params.push(quote!(#local: #ty));
+                    proxy_args.push(quote!(#local));
+
+                    match &**ty {
+                        Type::Reference(reference) => {
+                            let inner = &reference.elem;
+                            match &**inner {
+                                Type::Slice(slice) => {
+                                    let element = &slice.elem;
+                                    owned.push(quote!(::std::vec::Vec<#element>));
+                                }
+                                other if is_str_type(other) => {
+                                    owned.push(quote!(::std::string::String));
+                                }
+                                _ => owned.push(quote!(#inner)),
+                            }
+                            passed.push(match reference.mutability {
+                                Some(_) => quote!(&mut #local),
+                                None => quote!(&#local),
+                            });
+                        }
+                        other => {
+                            owned.push(quote!(#other));
+                            passed.push(quote!(#local));
+                        }
+                    }
+                    names.push(local);
                 }
             }
-            names.push(local);
         }
 
-        let call = quote! {
-            #[allow(unused_mut)]
-            let (#(mut #names,)*): (#(#owned,)*) = ::uniserve::abi::decode(input)?;
-            let result = implementation.#ident(#(#passed),*);
+        let returns_result = match &method.sig.output {
+            ReturnType::Type(_, ty) => is_uniserve_result(ty),
+            ReturnType::Default => false,
         };
+
+        let call = if returns_result {
+            quote! {
+                #[allow(unused_mut)]
+                let (#(mut #names,)*): (#(#owned,)*) = ::uniserve::abi::decode(input)?;
+                let result = implementation.#ident(#(#passed),*)?;
+            }
+        } else {
+            quote! {
+                #[allow(unused_mut)]
+                let (#(mut #names,)*): (#(#owned,)*) = ::uniserve::abi::decode(input)?;
+                let result = implementation.#ident(#(#passed),*);
+            }
+        };
+
         let output = match &method.sig.output {
             ReturnType::Default => quote!(::uniserve::interface::output(&())),
             ReturnType::Type(..) => quote!(::uniserve::interface::output(&result)),
@@ -83,6 +180,37 @@ pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
                 #output
             }
         });
+
+        let ret = &method.sig.output;
+        let proxy_body = match &method.sig.output {
+            ReturnType::Default => quote! {
+                ::uniserve::interface::proxy_unit::<dyn #name, _>(
+                    self.handle(),
+                    #index,
+                    &(#(#proxy_args,)*),
+                )
+            },
+            ReturnType::Type(..) if returns_result => quote! {
+                ::uniserve::interface::proxy_result::<dyn #name, _, _>(
+                    self.handle(),
+                    #index,
+                    &(#(#proxy_args,)*),
+                )
+            },
+            ReturnType::Type(..) => quote! {
+                ::uniserve::interface::proxy_value::<dyn #name, _, _>(
+                    self.handle(),
+                    #index,
+                    &(#(#proxy_args,)*),
+                )
+            },
+        };
+
+        proxy_methods.push(quote! {
+            fn #ident(#(#proxy_params),*) #ret {
+                #proxy_body
+            }
+        });
     }
 
     quote! {
@@ -91,6 +219,7 @@ pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
         impl ::uniserve::interface::Interface for dyn #name {
             const NAME: &'static str = #text;
             const METHODS: &'static [&'static str] = &[#(#methods),*];
+            const ACCESS: &'static [::uniserve::interface::Access] = &[#(#accesses),*];
 
             fn dispatch(
                 implementation: &mut Self,
@@ -102,6 +231,10 @@ pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
                     other => Err(::uniserve::interface::unknown(#text, other)),
                 }
             }
+        }
+
+        impl #name for ::uniserve::interface::Proxy<dyn #name> {
+            #(#proxy_methods)*
         }
     }
     .into()

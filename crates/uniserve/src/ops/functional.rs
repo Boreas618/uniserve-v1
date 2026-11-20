@@ -390,34 +390,130 @@ impl super::core::Op for StitchTiles {
     }
 }
 
-operator! {
-    /// A one-dimensional convolution of `x` (`[batch, channels, length]`) by `weight` (`[out,
-    /// in / groups, taps]`), with `bias` when it is bound, computed exactly in FP32.
-    Conv1d, Conv1dArgs = "conv1d" {
-        x: read,
-        weight: read,
-        /// The bias, or an unbound tensor for none.
-        bias: read,
-        stride: integer,
-        padding: integer,
-        dilation: integer,
-        groups: integer,
-        out: output,
+/// A one-dimensional convolution of `x` (`[batch, channels, length]`) by `weight` (`[out,
+/// in / groups, taps]`), with `bias` when it is bound, computed exactly in FP32.
+pub struct Conv1d;
+
+/// The arguments of [`Conv1d`].
+pub struct Conv1dArgs<'a> {
+    pub x: &'a crate::tensor::Tensor,
+    pub weight: &'a crate::tensor::Tensor,
+    /// The bias, or an unbound tensor for none.
+    pub bias: &'a crate::tensor::Tensor,
+    pub stride: usize,
+    pub padding: usize,
+    pub dilation: usize,
+    pub groups: usize,
+    pub out: &'a mut crate::tensor::Tensor,
+}
+
+impl super::core::Op for Conv1d {
+    const NAME: &'static str = "conv1d";
+    type Args<'a> = Conv1dArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut Conv1dArgs<'_>) -> Vec<crate::ops::device::Arg<'a>> {
+        use crate::ops::device::Arg;
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            if arguments.bias.handle() == 0 {
+                Arg::Integer(0)
+            } else {
+                Arg::Read(arguments.bias)
+            },
+            Arg::Integer(arguments.stride),
+            Arg::Integer(arguments.padding),
+            Arg::Integer(arguments.dilation),
+            Arg::Integer(arguments.groups),
+            Arg::Output(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::ops::device::Arg<'a>>,
+    ) -> crate::Result<Conv1dArgs<'a>> {
+        let [x, weight, bias, stride, padding, dilation, groups, out] =
+            super::core::listed(Self::NAME, arguments)?;
+        static UNBOUND: std::sync::LazyLock<crate::tensor::Tensor> =
+            std::sync::LazyLock::new(crate::tensor::Tensor::unbound);
+        let bias = match bias {
+            crate::ops::device::Arg::Integer(0) => &*UNBOUND,
+            other => other.read()?,
+        };
+        Ok(Conv1dArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            bias,
+            stride: stride.integer()?,
+            padding: padding.integer()?,
+            dilation: dilation.integer()?,
+            groups: groups.integer()?,
+            out: out.output()?,
+        })
     }
 }
 
-operator! {
-    /// The transposed one-dimensional convolution of `x` by `weight` (`[in, out / groups,
-    /// taps]`): an upsampling by `stride`.
-    ConvTranspose1d, ConvTranspose1dArgs = "conv_transpose1d" {
-        x: read,
-        weight: read,
-        bias: read,
-        stride: integer,
-        padding: integer,
-        dilation: integer,
-        groups: integer,
-        out: output,
+/// The transposed one-dimensional convolution of `x` by `weight` (`[in, out / groups,
+/// taps]`): an upsampling by `stride`.
+pub struct ConvTranspose1d;
+
+/// The arguments of [`ConvTranspose1d`].
+pub struct ConvTranspose1dArgs<'a> {
+    pub x: &'a crate::tensor::Tensor,
+    pub weight: &'a crate::tensor::Tensor,
+    pub bias: &'a crate::tensor::Tensor,
+    pub stride: usize,
+    pub padding: usize,
+    pub dilation: usize,
+    pub groups: usize,
+    pub out: &'a mut crate::tensor::Tensor,
+}
+
+impl super::core::Op for ConvTranspose1d {
+    const NAME: &'static str = "conv_transpose1d";
+    type Args<'a> = ConvTranspose1dArgs<'a>;
+
+    fn arguments<'a>(
+        arguments: &'a mut ConvTranspose1dArgs<'_>,
+    ) -> Vec<crate::ops::device::Arg<'a>> {
+        use crate::ops::device::Arg;
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            if arguments.bias.handle() == 0 {
+                Arg::Integer(0)
+            } else {
+                Arg::Read(arguments.bias)
+            },
+            Arg::Integer(arguments.stride),
+            Arg::Integer(arguments.padding),
+            Arg::Integer(arguments.dilation),
+            Arg::Integer(arguments.groups),
+            Arg::Output(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::ops::device::Arg<'a>>,
+    ) -> crate::Result<ConvTranspose1dArgs<'a>> {
+        let [x, weight, bias, stride, padding, dilation, groups, out] =
+            super::core::listed(Self::NAME, arguments)?;
+        static UNBOUND: std::sync::LazyLock<crate::tensor::Tensor> =
+            std::sync::LazyLock::new(crate::tensor::Tensor::unbound);
+        let bias = match bias {
+            crate::ops::device::Arg::Integer(0) => &*UNBOUND,
+            other => other.read()?,
+        };
+        Ok(ConvTranspose1dArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            bias,
+            stride: stride.integer()?,
+            padding: padding.integer()?,
+            dilation: dilation.integer()?,
+            groups: groups.integer()?,
+            out: out.output()?,
+        })
     }
 }
 
@@ -508,7 +604,11 @@ impl super::core::Op for Conv3d {
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
-            Arg::Read(arguments.bias),
+            if arguments.bias.handle() == 0 {
+                Arg::Integer(0)
+            } else {
+                Arg::Read(arguments.bias)
+            },
             Arg::Text(arguments.config),
             Arg::Integer(arguments.groups),
             Arg::Integer(arguments.precision),
@@ -521,10 +621,16 @@ impl super::core::Op for Conv3d {
     ) -> crate::Result<Conv3dArgs<'a>> {
         let [x, weight, bias, config, groups, precision, out] =
             super::core::listed(Self::NAME, arguments)?;
+        static UNBOUND: std::sync::LazyLock<crate::tensor::Tensor> =
+            std::sync::LazyLock::new(crate::tensor::Tensor::unbound);
+        let bias = match bias {
+            crate::ops::device::Arg::Integer(0) => &*UNBOUND,
+            other => other.read()?,
+        };
         Ok(Conv3dArgs {
             x: x.read()?,
             weight: weight.read()?,
-            bias: bias.read()?,
+            bias,
             config: config.text()?,
             groups: groups.integer()?,
             precision: precision.integer()?,

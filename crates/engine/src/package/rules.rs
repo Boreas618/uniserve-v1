@@ -14,10 +14,15 @@ use nn::{
     MediaFormat, PatchFormat, PixelNorm, Splice, Step, VideoRequest,
 };
 use proto::video::Layout;
-use registry::{Budget, Instance, Module};
+use registry::{
+    Access, Budget, Handle, Handles, Instance, InterfaceBackend, Module, ObjectEntry, Objects,
+    reply,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use service::lock;
+use uniserve::interface::Interface;
+use uniserve::objects::CheckpointObject;
 use uniserve::video::{Phase, Pipeline, method};
 
 use super::refused;
@@ -25,16 +30,10 @@ use super::refused;
 /// The interface a video model's rules are registered under (`uniserve::video::Video`).
 pub(super) const VIDEO: &str = "Video";
 
-/// The checkpoint ids the package reads the deployment's sources by: the checkpoint, the base
-/// release it continues and the adapter directory.
-pub(super) const CHECKPOINT: u32 = 1;
-pub(super) const BASE: u32 = 2;
-pub(super) const ADAPTER: u32 = 3;
-
 /// The package's rules in an instance of the module of their own, over the files of the composed
-/// checkpoint (`checkpoint`, the host's first source).
+/// checkpoint.
 pub(super) struct Rules {
-    instance: Mutex<Instance<FileHost>>,
+    instance: Mutex<Instance>,
     architecture: String,
     checkpoint: Root,
 }
@@ -62,11 +61,9 @@ impl Rules {
             adapter: adapter.map(Path::to_path_buf),
             hidden: BTreeSet::new(),
         };
-        let host = FileHost {
-            sources: vec![checkpoint.clone()],
-        };
+        let (objects, _) = file_objects(vec![checkpoint.clone()]);
         Ok(Self {
-            instance: Mutex::new(Instance::new(module, host, Budget::MODEL).map_err(refused)?),
+            instance: Mutex::new(Instance::new(module, objects, Budget::MODEL).map_err(refused)?),
             architecture: architecture.to_owned(),
             checkpoint,
         })
@@ -85,9 +82,11 @@ impl Rules {
             hidden,
             ..self.checkpoint.clone()
         };
-        let host = instance.host_mut();
-        host.sources.push(presented);
-        let checkpoint = u32::try_from(host.sources.len()).map_err(refused)?;
+        let checkpoint = instance.objects_mut().adopt_payload(
+            <dyn CheckpointObject as Interface>::NAME,
+            presented,
+            Access::Read,
+        );
 
         let stages: Option<Vec<String>> = stages.map(|stages| stages.iter().cloned().collect());
         instance
@@ -441,27 +440,62 @@ impl Root {
     }
 }
 
-/// The base's side of an instance that reads a video checkpoint's rules: the files of the
-/// deployment's sources, by the checkpoint id the package names each by (the first source is
-/// the checkpoint, [`CHECKPOINT`]). It holds no tensor and launches nothing.
-#[derive(Default)]
-pub(crate) struct FileHost {
-    sources: Vec<Root>,
-}
+/// Native `Checkpoint` backend reading only files of adopted [`Root`] handles.
+pub(crate) struct FileBackend;
 
-impl FileHost {
-    /// A file host over `sources`.
-    pub(super) fn new(sources: Vec<Root>) -> Self {
-        Self { sources }
+impl InterfaceBackend for FileBackend {
+    fn interface(&self) -> &'static str {
+        <dyn CheckpointObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn CheckpointObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Read)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            // file(&self, name: &str) -> Result<Vec<u8>>
+            0 => {
+                let (name,): (String,) = uniserve::abi::decode(input)?;
+                let root = handles
+                    .check(handle, self.interface(), Access::Read)
+                    .ok()
+                    .and_then(ObjectEntry::downcast_ref::<Root>)
+                    .ok_or_else(|| {
+                        uniserve::Error::new(format!(
+                            "no source of the deployment is checkpoint {handle}"
+                        ))
+                    })?;
+                reply(root.file(&name))
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
     }
 }
 
-impl uniserve::host::Host for FileHost {
-    fn checkpoint_file(&mut self, checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
-        let source = (checkpoint as usize)
-            .checked_sub(1)
-            .and_then(|index| self.sources.get(index))
-            .ok_or_else(|| format!("no source of the deployment is checkpoint {checkpoint}"))?;
-        source.file(name)
-    }
+/// Builds an [`Objects`] table with [`FileBackend`] and adopts each source root in order,
+/// returning their read-only `"Checkpoint"` handles.
+pub(super) fn file_objects(sources: Vec<Root>) -> (Objects, Vec<Handle>) {
+    let mut objects = Objects::new();
+    objects.register_backend(FileBackend);
+    let handles = sources
+        .into_iter()
+        .map(|root| {
+            objects.adopt_payload(
+                <dyn CheckpointObject as Interface>::NAME,
+                root,
+                Access::Read,
+            )
+        })
+        .collect();
+    (objects, handles)
 }

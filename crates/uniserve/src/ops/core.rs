@@ -5,8 +5,8 @@
 //! launches it. Any crate declares an operator, and any package registers a kernel for it; the
 //! base holds a kernel of its own for each operator this module declares.
 
-use crate::host::Argument;
-use crate::interface::{Interface, output, unknown};
+use crate::abi::Argument;
+use crate::interface::{Access, Interface, output, unknown};
 use crate::ops::device::Arg;
 use crate::tensor::Tensor;
 use crate::{Result, abi, base};
@@ -75,6 +75,7 @@ pub trait Kernel<O: Op>: 'static {
 impl<O: Op> Interface for dyn Kernel<O> {
     const NAME: &'static str = "Kernel";
     const METHODS: &'static [&'static str] = &["launch", "launch_arguments"];
+    const ACCESS: &'static [Access] = &[Access::Read, Access::Read];
 
     /// `launch` (method 0): the input is the address of the call's typed arguments in the
     /// module's memory, which [`call`] made and the base passed on.

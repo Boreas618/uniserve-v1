@@ -34,9 +34,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use registry::{Budget, Module, Registry};
+use registry::{
+    Access, Budget, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Objects, Registry,
+    reply,
+};
 use service::lock;
+use uniserve::interface::Interface;
 use uniserve::model::Call;
+use uniserve::objects::{GraphObject, RunnerHostObject};
 use uniserve::request::{Request, RequestId};
 use uniserve::schedule::Bucket as Shape;
 
@@ -154,60 +159,116 @@ impl State {
     }
 }
 
-/// The base's side of the runner's calls: it records them, and the rank acts on them once the
-/// call returned.
+/// Native `RunnerHost` backend: captures prepared shapes into `"Graph"` handles in `Handles` and
+/// records eager `execute` decisions.
 #[derive(Clone)]
-struct Host(Arc<Mutex<State>>);
+struct RunnerBackend(Arc<Mutex<State>>);
 
-impl uniserve::host::Host for Host {
-    fn capture(&mut self, bucket: &[u8]) -> std::result::Result<u32, String> {
-        let bucket: Shape = uniserve::abi::decode(bucket).map_err(|error| error.to_string())?;
-        let mut state = lock(&self.0);
-        if !state
-            .prepared
-            .iter()
-            .any(|prepared| same(prepared, &bucket))
-        {
-            return Err(format!(
-                "the runner captures `{}` at {} tokens and {} requests, a shape the base did not \
-                 prepare",
-                bucket.function, bucket.tokens, bucket.requests
-            ));
-        }
-
-        if !state
-            .captured
-            .iter()
-            .any(|captured| same(captured, &bucket))
-        {
-            state.captured.push(bucket.clone());
-        }
-        let graph = state
-            .captured
-            .iter()
-            .position(|captured| same(captured, &bucket))
-            .map_or(0, |index| index + 1);
-        Ok(graph as u32)
+impl InterfaceBackend for RunnerBackend {
+    fn interface(&self) -> &'static str {
+        <dyn RunnerHostObject as Interface>::NAME
     }
 
-    fn replay(&mut self, graph: u32, batch: u32) -> std::result::Result<(), String> {
-        let mut state = lock(&self.0);
-        let shape = (graph as usize)
-            .checked_sub(1)
-            .and_then(|index| state.captured.get(index))
-            .cloned()
-            .ok_or_else(|| format!("the runner replays graph {graph}, which it did not capture"))?;
-
-        // A graph computes the function it was captured for.
-        let function = shape.function.to_string();
-        state.decide(batch, &function, Decision::Replay(shape))
+    fn access(&self, method: u32) -> Access {
+        <dyn RunnerHostObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Write)
     }
 
-    fn execute(&mut self, call: &[u8], batch: u32) -> std::result::Result<(), String> {
-        let call: Call = uniserve::abi::decode(call).map_err(|error| error.to_string())?;
-        let mut state = lock(&self.0);
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            // capture(&mut self, bucket: &[u8]) -> Result<u32>
+            0 => {
+                let (bucket,): (Vec<u8>,) = uniserve::abi::decode(input)?;
+                let bucket: Shape = uniserve::abi::decode(&bucket)?;
+                let mut state = lock(&self.0);
+                if !state
+                    .prepared
+                    .iter()
+                    .any(|prepared| same(prepared, &bucket))
+                {
+                    return reply::<u32>(Err(format!(
+                        "the runner captures `{}` at {} tokens and {} requests, a shape the base \
+                         did not prepare",
+                        bucket.function, bucket.tokens, bucket.requests
+                    )));
+                }
+                if !state
+                    .captured
+                    .iter()
+                    .any(|captured| same(captured, &bucket))
+                {
+                    state.captured.push(bucket.clone());
+                }
+                let graph = handles.adopt(
+                    <dyn GraphObject as Interface>::NAME,
+                    ObjectEntry::Payload(Box::new(bucket)),
+                    Access::Read,
+                );
+                reply(Ok(graph))
+            }
+            // execute(&mut self, call: &[u8], batch: u32) -> Result<()>
+            1 => {
+                let (call_bytes, batch): (Vec<u8>, u32) = uniserve::abi::decode(input)?;
+                let call: Call = uniserve::abi::decode(&call_bytes)?;
+                let mut state = lock(&self.0);
+                reply(state.decide(batch, call.name(), Decision::Execute))
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
 
-        state.decide(batch, call.name(), Decision::Execute)
+/// Native `Graph` backend: replays captured `"Graph"` handles stored in `Handles`.
+#[derive(Clone)]
+struct GraphBackend(Arc<Mutex<State>>);
+
+impl InterfaceBackend for GraphBackend {
+    fn interface(&self) -> &'static str {
+        <dyn GraphObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn GraphObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Read)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            // replay(&self, batch: u32) -> Result<()>
+            0 => {
+                let (batch,): (u32,) = uniserve::abi::decode(input)?;
+                let shape = handles
+                    .check(handle, self.interface(), Access::Read)
+                    .ok()
+                    .and_then(ObjectEntry::downcast_ref::<Shape>)
+                    .cloned()
+                    .ok_or_else(|| {
+                        uniserve::Error::new(format!(
+                            "the runner replays graph {handle}, which it did not capture"
+                        ))
+                    })?;
+                let function = shape.function.to_string();
+                let mut state = lock(&self.0);
+                reply(state.decide(batch, &function, Decision::Replay(shape)))
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
     }
 }
 
@@ -236,10 +297,10 @@ impl Decisions {
     }
 }
 
-/// A rank's runner: the built-in package `graph-runner` and the deployment's module, as one
-/// registry whose key `runner` the rank's causal steps execute by.
+/// A rank's runner: `uniserve-builtins` (`graph-runner`) and the deployment's module, as one
+/// wasm registry whose key `runner` the rank's causal steps execute by.
 pub(crate) struct Policy {
-    registry: Registry<Host>,
+    registry: Registry,
     state: Arc<Mutex<State>>,
 }
 
@@ -276,14 +337,11 @@ impl Policy {
             prepared: prepared.clone(),
             ..State::default()
         }));
-        let host = Host(Arc::clone(&state));
-        let mut registry = Registry::new(
-            &[graph_runner::register],
-            module,
-            || host.clone(),
-            Budget::MODEL,
-        )
-        .map_err(refused)?;
+        let mut objects = Objects::new();
+        objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
+        objects.register_backend(GraphBackend(Arc::clone(&state)));
+        let mut registry =
+            Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
 
         // The shapes the runner serves are shapes the base prepared, each with the step time
         // the base measures for it; what the runner states of a step time is not read.

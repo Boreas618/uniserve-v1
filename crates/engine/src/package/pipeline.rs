@@ -32,7 +32,7 @@ use service::lock;
 use uniserve::video::{Component, Encoding, Pipeline, Precision, method};
 
 use super::rules::{
-    ADAPTER, BASE, CHECKPOINT, FileHost, RankRules, Root, Rules, VIDEO, unplaced_networks,
+    RankRules, Root, Rules, VIDEO, file_objects, unplaced_networks,
 };
 use super::{refused, video};
 
@@ -80,7 +80,7 @@ pub(crate) fn family(
 
     let module = super::module(package)?;
     let architecture = super::architecture(checkpoint)?;
-    let instance = Instance::new(&module, FileHost::default(), Budget::MODEL).map_err(refused)?;
+    let instance = Instance::new(&module, registry::Objects::empty(), Budget::MODEL).map_err(refused)?;
     if instance.table().resolve(VIDEO, &architecture).is_none() {
         return Ok(None);
     }
@@ -138,19 +138,20 @@ impl VideoFamily for PackageFamily {
                 .iter()
                 .map(|adapter| adapter.directory().to_path_buf()),
         );
-        let host = FileHost::new(roots.into_iter().map(Root::directory).collect());
-        let mut instance = Instance::new(&self.module, host, Budget::MODEL).map_err(refused)?;
-        let base = sources.base.as_ref().map(|_| BASE);
+        let (objects, handles) = file_objects(roots.into_iter().map(Root::directory).collect());
+        let mut instance = Instance::new(&self.module, objects, Budget::MODEL).map_err(refused)?;
+        let checkpoint_handle = handles[0];
+        let base = sources.base.as_ref().map(|_| handles[1]);
         let adapter = sources
             .adapter
             .as_ref()
-            .map(|_| if base.is_some() { ADAPTER } else { BASE });
+            .map(|_| if base.is_some() { handles[2] } else { handles[1] });
         let components: Vec<Component> = instance
             .call(
                 VIDEO,
                 &self.architecture,
                 method("compose"),
-                &(CHECKPOINT, base, adapter, quantization),
+                &(checkpoint_handle, base, adapter, quantization),
             )
             .map_err(refused)?;
 
@@ -349,8 +350,6 @@ impl VideoCheckpoint for PackageCheckpoint {
 mod tests {
     use std::fs;
 
-    use uniserve::host::Host as _;
-
     use super::*;
 
     /// A component of the package's composition.
@@ -439,7 +438,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut host = FileHost::new(vec![Root {
+        let (mut objects, handles) = file_objects(vec![Root {
             directory: composed.root().to_path_buf(),
             components: composed
                 .components()
@@ -448,13 +447,23 @@ mod tests {
             adapter: Some(adapter.path().to_path_buf()),
             hidden: BTreeSet::new(),
         }]);
-        let vae = host.checkpoint_file(CHECKPOINT, "vae/config.json").unwrap();
+        let read_file = |objects: &mut registry::Objects, handle: u32, name: &str| {
+            let input = uniserve::abi::encode(&(name,)).unwrap();
+            let reply = objects.dispatch_object(handle, "Checkpoint", 0, &input).ok()?.ok()?;
+            let (_, payload) = reply.split_first()?;
+            uniserve::abi::decode::<Vec<u8>>(payload).ok()
+        };
+        let vae = read_file(&mut objects, handles[0], "vae/config.json").unwrap();
         assert_eq!(vae, br#"{"held": "vae"}"#);
-        assert!(host.checkpoint_file(CHECKPOINT, "../escape").is_err());
-        assert!(host.checkpoint_file(BASE, "vae/config.json").is_err());
+        assert!(read_file(&mut objects, handles[0], "../escape").is_none());
+        assert!(
+            objects
+                .dispatch_object(99, "Checkpoint", 0, &uniserve::abi::encode(&("vae/config.json",)).unwrap())
+                .is_err()
+        );
 
         // The adapter's own files stand for the checkpoint's.
-        let student = host.checkpoint_file(CHECKPOINT, "student.json").unwrap();
+        let student = read_file(&mut objects, handles[0], "student.json").unwrap();
         assert_eq!(student, br#"{"from": "adapter"}"#);
     }
 

@@ -8,11 +8,10 @@
 use serde::Serialize;
 
 use crate::Result;
-use crate::abi;
+use crate::abi::{self, Argument};
 use crate::base;
 use crate::model::{Batch, Call};
 pub use crate::ops::device::Arg;
-use crate::ops::device::entries;
 pub use crate::runtime::collective;
 use crate::schedule::Bucket;
 use crate::tensor::{DType, Tensor};
@@ -124,9 +123,19 @@ pub fn module(source: Source, constants: &[Constant]) -> Result<Module> {
 
 /// Launches a compiled kernel over `grid`.
 pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<()> {
-    let (list, count) = entries(arguments);
+    let args: Vec<Argument> = arguments
+        .iter()
+        .map(|arg| match arg {
+            Arg::Read(tensor) => Argument::Read(tensor.id),
+            Arg::Write(tensor) => Argument::Write(tensor.id),
+            Arg::Float(value) => Argument::Float(*value),
+            Arg::Integer(value) => Argument::Integer(*value as u64),
+            Arg::Output(_) => Argument::Output,
+            Arg::Text(text) => Argument::Text((*text).to_owned()),
+        })
+        .collect();
     let grid = grid.blocks.map(|blocks| blocks as u64);
-    base::launch(module.id, grid, &list, count)
+    base::launch(module.id, grid, &args)
 }
 
 /// Copies between a host page and a device page.

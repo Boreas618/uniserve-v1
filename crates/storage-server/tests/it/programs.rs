@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use ::storage::protocol::{ErrorKind, KvProgram, ProgramEvent, ProgramRecord, ProgramStart};
 use ::storage::{Client, Error};
-use uniserve::host::Level;
+use uniserve::kv::Level;
 use uniserve::kv::{Found, Handoff, Path, Tier, Transport};
 
 use crate::PATIENCE;
@@ -303,13 +303,14 @@ fn the_leader_s_kv_program_steps_its_tiering_hook_over_the_node_s_pool_every_per
 /// survives save/restore across instances, and non-module / non-`KvPolicy` bytes are refused.
 #[test]
 fn a_kv_policy_module_runs_both_hooks_and_persists_state_through_registry() {
-    use registry::{Budget, Error as RegistryError, Instance, Module};
+    use registry::{Budget, Error as RegistryError, Instance, Module, Objects};
     use uniserve::kv::{Directory, Holding, Key, Location, Move, Node, Tiering};
     use uniserve::time::Instant;
 
     const BUDGET: Budget = Budget {
         fuel: 50_000_000,
         memory: 64 << 20,
+        deadline_ms: 0,
     };
 
     assert!(matches!(
@@ -318,12 +319,12 @@ fn a_kv_policy_module_runs_both_hooks_and_persists_state_through_registry() {
     ));
     let empty = Module::new(b"\0asm\x01\0\0\0").unwrap();
     assert!(matches!(
-        Instance::new(&empty, (), BUDGET),
+        Instance::new(&empty, Objects::new(), BUDGET),
         Err(RegistryError::Load(_))
     ));
 
     let module = Module::new(&wasm("program-kv")).unwrap();
-    let mut kv = Instance::new(&module, (), BUDGET).unwrap();
+    let mut kv = Instance::new(&module, Objects::new(), BUDGET).unwrap();
     assert!(kv.table().resolve("KvPolicy", "kv").is_some());
 
     let args = serde_json::to_vec(&serde_json::json!({ "watermark": 0.5 })).unwrap();
@@ -392,7 +393,7 @@ fn a_kv_policy_module_runs_both_hooks_and_persists_state_through_registry() {
 
     let saved: Result<Vec<u8>, String> = kv.call("KvPolicy", "kv", 3, &()).unwrap();
     let saved = saved.unwrap();
-    let mut restored = Instance::new(&module, (), BUDGET).unwrap();
+    let mut restored = Instance::new(&module, Objects::new(), BUDGET).unwrap();
     let ok: Result<(), String> = restored.call("KvPolicy", "kv", 4, &(&saved[..],)).unwrap();
     assert_eq!(ok, Ok(()));
     let resaved: Result<Vec<u8>, String> = restored.call("KvPolicy", "kv", 3, &()).unwrap();

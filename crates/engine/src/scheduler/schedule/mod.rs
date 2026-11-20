@@ -184,7 +184,9 @@ impl Scheduler {
             return Vec::new();
         }
         let started = Instant::now();
-        self.fail_starved(started);
+        if self.watch_stall(started) {
+            return Vec::new();
+        }
         if self.stopped {
             return Vec::new();
         }
@@ -765,13 +767,13 @@ impl Scheduler {
         }
     }
 
-    /// Ends the first running request, by id, that made no progress within the policy's timeout
-    /// (SD §3.6, §7.2 "Starvation bound"): with `FinishReason::Error` when another request runs
-    /// or waits, which could have been served instead; otherwise nothing was formed for anything
-    /// running, and the scheduler fails. A request waiting for its transfer is exempt.
-    fn fail_starved(&mut self, now: Instant) {
+    /// Stall watchdog (`specs/core.md` §4.2): when any group has room and a ready running or
+    /// waiting request has gone past `starvation_timeout` without progress, fires
+    /// `Fault::Stalled` so the schedule rolls back (on trial) or is unregistered to let
+    /// `uniserve-builtins` `arrival` take over without failing any request.
+    fn watch_stall(&mut self, now: Instant) -> bool {
         let timeout = self.config.starvation_timeout;
-        let starved = self
+        let starved_running = self
             .running
             .iter()
             .filter_map(|id| self.requests.get(id))
@@ -779,21 +781,33 @@ impl Scheduler {
             .filter(|request| now.saturating_duration_since(request.last_progress) > timeout)
             .map(|request| request.id)
             .min();
-        let Some(id) = starved else {
-            return;
+        let starved_waiting = if starved_running.is_none()
+            && self.running.len().saturating_add(self.admitting()) < self.config.max_running_requests
+        {
+            self.waiting
+                .iter()
+                .filter_map(|id| self.requests.get(id))
+                .filter(|request| request.status == RequestStatus::Waiting)
+                .filter(|request| now.saturating_duration_since(request.last_progress) > timeout)
+                .map(|request| request.id)
+                .min()
+        } else {
+            None
+        };
+        let Some(id) = starved_running.or(starved_waiting) else {
+            return false;
         };
 
         self.trace_starved(id, now);
-        if self.running.len() > 1 || !self.waiting.is_empty() {
-            let terminal = self.finished(id, FinishReason::Error, None);
-            self.finish(id, terminal);
-        } else {
-            self.fail(Error::Executor(format!(
-                "no batch formed for {} running request(s) at step {}",
-                self.running.len(),
-                self.step
-            )));
+        // Reset progress clocks for the fallback schedule so `arrival` gets a clean window to
+        // schedule the stalled requests without immediately re-triggering the watchdog.
+        for request in self.requests.values_mut() {
+            if now.saturating_duration_since(request.last_progress) > timeout {
+                request.last_progress = now;
+            }
         }
+        self.schedule_failed(super::types::Fault::Stalled(id));
+        true
     }
 
     /// States why the starvation bound ends running request `id` at `now`, or fails the scheduler

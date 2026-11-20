@@ -7,7 +7,7 @@ use proto::request::{GenerationFeatures, GenerationLimits, GenerationRequest, Re
 use storage::runtime::{self, Completion, OwnerId, Tier};
 
 use super::super::tests::{A, Bench, KV, OWNER_A, bench, key};
-use super::super::{Blocks, Error, Output, Request, RequestStatus};
+use super::super::{Blocks, Output, Request, RequestStatus};
 
 /// The event window a test's consumer states in its welcome.
 const WINDOW: std::num::NonZeroU32 = std::num::NonZeroU32::new(64).unwrap();
@@ -456,10 +456,12 @@ fn copying() -> (Bench, runtime::RequestId) {
     (bench, load)
 }
 
-/// A running request that made no progress within the starvation timeout fails the scheduler
-/// when nothing else runs or waits: nothing was formed for anything running.
+/// A running request that made no progress within the starvation timeout fires the stall
+/// watchdog (`Fault::Stalled`): on the first stall the schedule rolls back / unregisters with
+/// zero failed requests; if even the recovered built-in schedule cannot form a batch (no room)
+/// and stalls again without progress, the scheduler fails with `Error::Schedule(Fault::Stalled)`.
 #[test]
-fn a_starved_request_alone_fails_the_scheduler() {
+fn a_starved_request_alone_triggers_stall_watchdog_without_failing_requests() {
     let mut bench = bench(1024);
     let (output, outputs) = crossbeam_channel::unbounded();
     bench.scheduler.output = output;
@@ -469,13 +471,17 @@ fn a_starved_request_alone_fails_the_scheduler() {
     scheduler.requests.get_mut(&id).unwrap().last_progress = long_ago;
 
     assert!(scheduler.schedule().is_empty());
-    let failed = outputs.try_iter().find_map(|output| match output {
-        Output::Failed(Error::Executor(message)) => Some(message),
+    let rolled_back = outputs.try_iter().find_map(|output| match output {
+        Output::ScheduleRolledBack(message) => Some(message),
         _ => None,
     });
-    assert_eq!(
-        failed.as_deref(),
-        Some("no batch formed for 1 running request(s) at step 0")
+    assert!(
+        rolled_back.is_some(),
+        "expected stall watchdog rollback event on first stall"
+    );
+    assert!(
+        scheduler.requests.contains_key(&id),
+        "stall watchdog must not fail in-flight requests"
     );
 }
 

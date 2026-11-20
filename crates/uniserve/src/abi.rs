@@ -1,37 +1,23 @@
 //! The byte layout at the module boundary: how the base and a package's module call each other.
 //!
-//! A deployment builds into one WebAssembly module (wasm32). The base instantiates it, runs its
-//! `main` (the export [`MAIN`]), and from then on the two sides call each other through the
+//! A deployment builds into one WebAssembly module (wasm32), layered over the precompiled
+//! `uniserve-builtins` module. The base instantiates each module, runs its `main` ([`MAIN`]),
+//! seals the registry, and from then on the two sides call each other through the boundary
 //! functions below and nothing else.
 //!
 //! # Values
 //!
-//! - **Handles.** An object the base holds and a package names (a tensor, a checkpoint, a
-//!   request, a compiled module, a graph, a time series, a span) crosses as a `u32` handle of
-//!   the instance's table; `0` names nothing. A handle the base lends for one call is valid until
-//!   the call returns; a handle the package made ([`crate::tensor::Tensor::temporary`], a weight)
-//!   is valid until the package releases it.
-//! - **Bytes.** A string or a byte buffer crosses as a pointer and a length in the instance's
-//!   linear memory. A buffer one side hands the other is allocated in the module's memory by
-//!   [`ALLOC`] and its ownership moves with it; the receiver frees it ([`FREE`]). A function that
-//!   returns bytes returns them packed as `(pointer << 32) | length` ([`pack`]).
-//! - **Messages.** The arguments and the result of a call of an interface that the base makes
-//!   ([`INVOKE`]) are one buffer each: the [`postcard`] encoding of the arguments as a tuple, and
-//!   of the result as `Result<T, String>`.
-//! - **Status.** A base function that may fail returns an `i32` status ([`OK`] or [`FAILED`]) or a
-//!   negative `i64`; the text of the failure is then read with the import `error`.
-//!
-//! # Calls
-//!
-//! - **The package registers** an implementation of an interface with the import `register`:
-//!   the interface's name, the key, a pointer to the implementation (`entry`) and the function
-//!   that dispatches calls to it (`dispatch`, a [`Dispatch`] as an index of the module's
-//!   function table).
-//! - **The base calls** an implementation through the export [`INVOKE`]: `dispatch`, `entry`,
-//!   the method's index in the interface's declaration order and the message of its arguments.
-//! - **An operator call** ([`crate::ops::call`]) is the import `call`: the call's key, a pointer
-//!   to the typed arguments in the module's memory (which a kernel registered in the module
-//!   reads), and the arguments as a list of [`ArgEntry`] (which a kernel of the base reads).
+//! - **Handles.** Every base object a package names (a tensor, a checkpoint, a compiled module, a
+//!   graph, a queue, a time series, a span) crosses as a `u32` handle of the instance's handle
+//!   table (`uniserve_core::Handles`); `0` names an ambient capability of the interface (or
+//!   nothing if the instance holds none). A lent handle ends when the call returns; an owned
+//!   handle ends when the package releases it.
+//! - **Bytes.** Buffers cross linear memory allocated by [`ALLOC`] and freed by [`FREE`], packed
+//!   as `(pointer << 32) | length` ([`pack`]).
+//! - **Messages.** Arguments and results of interface calls ([`INVOKE`] and [`OBJECT`]) are
+//!   [`postcard`] messages of `(args...)` and `Result<T, String>`.
+//! - **Status.** A boundary function that may fail returns an `i32` status ([`OK`] or [`FAILED`])
+//!   or a negative `i64`; the failure text is then read via `error`.
 
 use crate::{Error, Result};
 use serde::de::DeserializeOwned;
@@ -46,10 +32,14 @@ pub const ALLOC: &str = "uniserve_alloc";
 /// The export that frees what [`ALLOC`] allocated: `(pointer: i32, len: i32)`.
 pub const FREE: &str = "uniserve_free";
 
-/// The export that calls a method of a registered implementation:
+/// The export that calls a method of a registered package implementation:
 /// `(dispatch: i32, entry: i32, method: i32, pointer: i32, len: i32) -> i64`, the result's
 /// message packed ([`pack`]).
 pub const INVOKE: &str = "uniserve_invoke";
+
+/// The import that calls a method of a registered native base object by handle:
+/// `(handle: u32, interface: u32, interface_len: u32, method: u32, input: u32, len: u32) -> i64`.
+pub const OBJECT: &str = "object";
 
 /// The deployment's `main`, which the base runs once in each instance: `(argc: i32, argv: i32)
 /// -> i32`.
@@ -61,18 +51,54 @@ pub const OK: i32 = 0;
 /// A base function failed; the import `error` returns why.
 pub const FAILED: i32 = -1;
 
-/// The function a registration names to dispatch the base's calls to its implementation:
+/// Severity of a log record emitted by a package through [`crate::base::log`].
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Trace = 5,
+}
+
+impl Level {
+    /// Decodes a wire severity code passed across the module boundary.
+    pub const fn from_wire(level: u32) -> Option<Self> {
+        match level {
+            1 => Some(Self::Error),
+            2 => Some(Self::Warn),
+            3 => Some(Self::Info),
+            4 => Some(Self::Debug),
+            5 => Some(Self::Trace),
+            _ => None,
+        }
+    }
+}
+
+/// One argument of an operator call or kernel launch: decoded from [`ArgEntry`] or serialized
+/// across a cross-instance `Kernel::launch_arguments` / `Module::launch` call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Argument {
+    /// A tensor the kernel reads (`Access::Read`).
+    Read(u32),
+    /// A tensor the kernel writes (`Access::Write`).
+    Write(u32),
+    Float(f32),
+    Integer(u64),
+    /// A tensor the kernel makes: the kernel returns its handle, in output order.
+    Output,
+    Text(String),
+}
+
+/// The function a registration names to dispatch the base's calls to its implementation in wasm32:
 /// `entry` is the implementation, `method` the method's index in the interface's declaration
-/// order, and `input` the message of its arguments, which the function frees. It returns the
-/// message of the result, packed ([`pack`]).
+/// order, and `input` the message of its arguments, which the function frees. Returns the
+/// packed reply message ([`pack`]).
 #[cfg(target_arch = "wasm32")]
 pub type Dispatch = extern "C" fn(entry: usize, method: u32, input: usize, len: usize) -> u64;
-
-/// The function a built-in package's registration names to dispatch the base's calls to its
-/// implementation, natively: `entry` is the implementation, `method` the method's index and
-/// `input` the message of its arguments; it returns the message of the result.
-#[cfg(not(target_arch = "wasm32"))]
-pub type Dispatch = fn(entry: usize, method: u32, input: &[u8]) -> Vec<u8>;
 
 /// `pointer` and `len` as one `u64`, the pointer in the high half.
 pub fn pack(pointer: u32, len: u32) -> u64 {

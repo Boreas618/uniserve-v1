@@ -65,14 +65,18 @@ pub trait Executor: Send {
     fn stamp(&self, group: GroupId, requests: Vec<storage::runtime::Request>);
 }
 
-/// A fault of the schedule: what ends the instance that serves.
+/// A fault of the schedule: what ends or unregisters the implementation that serves.
 #[derive(Debug)]
 pub enum Fault {
-    /// The call failed through the registry: the module did not load, the instance trapped or
-    /// ran past its fuel, the implementation returned an error, or its result did not decode.
+    /// The call failed through the registry: the module did not load, the instance trapped,
+    /// violated a handle check, ran past fuel or epoch deadline, returned an error, or failed
+    /// to decode.
     Package(registry::Error),
     /// The schedule returned a value the interface does not allow (`specs/design.md` §4.4).
     Illegal(String),
+    /// A ready request made no progress past the stall watchdog bound while a group had room
+    /// (`specs/core.md` §4.2).
+    Stalled(RequestId),
     /// The model of the module did not open on the scheduler's thread, or its `next` failed or
     /// trapped.
     Model(String),
@@ -83,6 +87,13 @@ impl fmt::Display for Fault {
         match self {
             Self::Package(error) => error.fmt(formatter),
             Self::Illegal(reason) => write!(formatter, "the schedule returned {reason}"),
+            Self::Stalled(request) => {
+                write!(
+                    formatter,
+                    "the schedule stalled ready request {} past starvation_timeout",
+                    request.0
+                )
+            }
             Self::Model(error) => write!(formatter, "the model's `next`: {error}"),
         }
     }

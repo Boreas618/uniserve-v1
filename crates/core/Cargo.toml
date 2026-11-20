@@ -1,0 +1,31 @@
+# The core of UniServe: the state the base holds and the checks that guard it (`specs/core.md`).
+#
+# Depends on nothing by default (`cargo tree -p uniserve-core` prints one line), forbids `unsafe`,
+# starts no thread, reads no clock, opens no file or socket, and compiles for Linux, macOS and
+# wasm32.
+[package]
+name = "uniserve-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Trace serialization for recording and replaying machine inputs; disabled in verification builds.
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "deny"
+
+[lints.clippy]
+clone_on_ref_ptr = "warn"
+large_futures = "warn"
+mem_forget = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"

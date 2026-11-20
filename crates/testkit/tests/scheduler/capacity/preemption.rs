@@ -554,11 +554,11 @@ fn withhold_allocations(harness: &mut Harness, id: RequestId) {
     );
 }
 
-/// A running request that makes no progress within the starvation timeout ends with `Error` while
-/// another request is served, which runs on to its end (SD §3.6 `fail_starved`, §7.2 "Starvation
-/// bound").
+/// A running request whose allocations are withheld past the starvation timeout triggers the
+/// stall watchdog instead of failing the request: neither request fails, and once allocations
+/// resume both run to completion (specs/core.md §4.2).
 #[test]
-fn a_starved_request_fails_alone_while_another_is_served() {
+fn a_starved_request_triggers_watchdog_without_failing_requests() {
     let mut harness = Deployment::tokens()
         .starving_after(Duration::from_millis(300))
         .build();
@@ -566,47 +566,49 @@ fn a_starved_request_fails_alone_while_another_is_served() {
     let served = harness.submit(token(2, 5, 50));
     withhold_allocations(&mut harness, starved);
 
-    // Steps 20 ms apart: the served request decodes past the bound.
+    // Steps 20 ms apart: the served request decodes past the starvation timeout while the
+    // stalled request stays alive without failing.
     harness.run_until(40, |harness| {
         std::thread::sleep(Duration::from_millis(20));
-        harness.terminal(starved).is_some()
+        harness.tokens(served).len() >= 25
     });
-    assert!(harness.finished_with(starved, FinishReason::Error));
+    assert!(
+        !harness.finished_with(starved, FinishReason::Error),
+        "stall watchdog must not fail the starved request"
+    );
     assert!(harness.terminal(served).is_none(), "the other is served on");
     assert_eq!(harness.failure(), None);
 
     harness.pool.release();
     harness.settle(400);
+    assert_eq!(harness.tokens(starved).len(), 40);
     assert_eq!(harness.tokens(served).len(), 50);
 }
 
-/// A running request that makes no progress within the starvation timeout, with no other request
-/// to serve, means the scheduler forms nothing for anything it runs: it fails, and the request
-/// leaves as `Migratable { Loss }` (SD §3.6 `fail_starved`, §7.2 "Starvation bound").
+/// A single running request whose allocations are withheld past the starvation timeout triggers
+/// the stall watchdog without terminating the scheduler or failing the request; once allocations
+/// resume, the request runs to completion (specs/core.md §4.2).
 #[test]
-fn a_starved_request_with_nothing_else_to_serve_fails_the_scheduler() {
+fn a_single_starved_request_stays_alive_under_stall_watchdog() {
     let mut harness = Deployment::tokens()
         .starving_after(Duration::from_millis(300))
         .build();
     let starved = harness.submit(token(1, 5, 40));
     withhold_allocations(&mut harness, starved);
 
-    harness.run_until(200, |harness| {
+    for _ in 0..50 {
+        harness.step();
         std::thread::sleep(Duration::from_millis(10));
-        harness.failure().is_some()
-    });
-    let failure = harness.failure().unwrap();
+    }
+    assert_eq!(harness.failure(), None);
     assert!(
-        failure.contains("no batch formed for 1 running request(s) at step "),
-        "{failure}"
+        !harness.finished_with(starved, FinishReason::Error),
+        "stall watchdog must not fail a starved request"
     );
-    assert!(matches!(
-        harness.terminal(starved),
-        Some(Event::Migratable {
-            cause: MigrationCause::Loss,
-            ..
-        })
-    ));
+
+    harness.pool.release();
+    harness.settle(400);
+    assert_eq!(harness.tokens(starved).len(), 40);
 }
 
 /// The daemon's part for request `id` between two steps: its consumer takes every event it was

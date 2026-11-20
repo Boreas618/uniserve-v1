@@ -62,14 +62,8 @@ mod tests {
             Function::new("Schedule::pick", false),
             Function::new("Runner::run", false),
         ];
-        Runtime::new(
-            &[super::register],
-            None,
-            &functions,
-            || Box::new(Unread),
-            Budget::MODEL,
-        )
-        .expect("the probes attach")
+        Runtime::new(None, &functions, Box::new(Unread), Budget::MODEL)
+            .expect("the probes attach")
     }
 
     fn sample(kind: Kind, name: &str, value: f64) -> Sample {

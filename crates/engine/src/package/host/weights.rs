@@ -11,12 +11,13 @@ use nn::weights::{PartBlock, WeightLayout, WeightSource};
 use nn::{ExpertExchange, WeightLoader};
 use ops::moe::ExpertExchange as ExchangeOp;
 use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT, packed_width};
+use registry::{Access, Handles, ObjectEntry};
 use tensor::{DType, Device, Shape, Tensor};
 
 use super::files::{holds, pin, read_select, read_shard, read_tensor};
 use super::{
     ExchangedLayer, ExpertStacks, Projection, Share, Slot, StoredRead, TensorHost, activation,
-    expert_slots, ordered_slots, stack_key,
+    adopt_slot, expert_slots, ordered_slots, slot_ref, stack_key,
 };
 
 /// The two stacks of a routed block's experts a product reads: dense, or weight-only.
@@ -133,6 +134,7 @@ impl TensorHost {
     /// model opened again.
     pub(super) fn stored(
         &mut self,
+        handles: &mut Handles<ObjectEntry>,
         read: StoredRead,
         extents: impl FnOnce(&WeightLoader<'static>) -> Result<(Vec<usize>, DType), String>,
     ) -> Result<u32, String> {
@@ -149,14 +151,23 @@ impl TensorHost {
                 known
             }
         };
-        Ok(self.tensors.adopt(Slot::Stored { shape, dtype, read }))
+        Ok(adopt_slot(
+            handles,
+            Slot::Stored { shape, dtype, read },
+            Access::Read,
+        ))
     }
 
     /// The tensor the read `handle` names brought onto the device as the checkpoint stores it,
     /// or converted to `pinned` as it is read; any other tensor as it is.
-    pub(super) fn brought(&mut self, handle: u32, pinned: Option<DType>) -> Result<Tensor, String> {
-        let Some(Slot::Stored { read, shape, .. }) = self.tensors.get(handle).cloned() else {
-            return self.tensor(handle).cloned();
+    pub(super) fn brought(
+        &mut self,
+        handles: &Handles<ObjectEntry>,
+        handle: u32,
+        pinned: Option<DType>,
+    ) -> Result<Tensor, String> {
+        let Some(Slot::Stored { read, shape, .. }) = slot_ref(handles, handle).cloned() else {
+            return self.tensor(handles, handle).cloned();
         };
         let tensor = self.opened(read.key(pinned), |loader| match &read {
             StoredRead::Whole(name) => read_tensor(loader, name, pinned),
@@ -638,30 +649,39 @@ impl TensorHost {
     }
 
     /// The projection the handle `weight` names, when the base loaded it as one.
-    pub(super) fn projection_of(&self, weight: u32) -> Option<&Arc<nn::modules::Linear>> {
-        self.projection_slot(weight)
+    pub(super) fn projection_of<'a>(
+        &self,
+        handles: &'a Handles<ObjectEntry>,
+        weight: u32,
+    ) -> Option<&'a Arc<nn::modules::Linear>> {
+        self.projection_slot(handles, weight)
             .map(|projection| &projection.linear)
     }
 
     /// The projection slot the handle `weight` names, when the base loaded it as one.
-    pub(super) fn projection_slot(&self, weight: u32) -> Option<&Projection> {
-        match self.tensors.get(weight) {
+    pub(super) fn projection_slot<'a>(
+        &self,
+        handles: &'a Handles<ObjectEntry>,
+        weight: u32,
+    ) -> Option<&'a Projection> {
+        match slot_ref(handles, weight) {
             Some(Slot::Projection(projection)) => Some(projection),
             _ => None,
         }
     }
 
     /// `projection` read again with its weight's dense values in `dtype`, adopted as a new
-    /// handle.
+    /// read-only handle.
     pub(super) fn projection_cast(
         &mut self,
+        handles: &mut Handles<ObjectEntry>,
         projection: &Projection,
         dtype: DType,
     ) -> Result<u32, String> {
         let cast = self
             .projection_as(&projection.name, projection.share, Some(dtype))?
             .ok_or_else(|| format!("`{}` is no longer read as a projection", projection.name))?;
-        Ok(self.tensors.adopt(Slot::Projection(cast)))
+        Ok(adopt_slot(handles, Slot::Projection(cast), Access::Read))
     }
 
     /// Lends `loader` to the `open` the caller makes next, until [`TensorHost::end_lending`].

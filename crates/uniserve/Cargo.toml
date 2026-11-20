@@ -13,6 +13,7 @@ postcard.workspace = true
 serde.workspace = true
 # A checkpoint's `config.json`, which a model reads as its own configuration type.
 serde_json.workspace = true
+uniserve-core.workspace = true
 uniserve-macros.workspace = true
 
 [lints]

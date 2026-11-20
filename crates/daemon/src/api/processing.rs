@@ -98,34 +98,35 @@ pub struct Processors {
     families: &'static [processing::Family],
     /// Their declarations, which a checkpoint resolves by.
     declared: Vec<Family>,
-    /// The built-in handlers (the package `openai`, natively) and the deployment's module when
-    /// it registers a processor or a handler, as one registry called one call at a time.
-    registry: Mutex<Registry<Host>>,
+    /// The built-in handlers (`uniserve-builtins`) and the deployment's module when it registers
+    /// a processor or handler, as one wasm registry called one call at a time.
+    registry: Mutex<Registry>,
+    /// Shared native `HandlerHost` object backing `models()` and `capabilities()`.
+    host: HandlerHost,
     /// The digest of what the module is built from, when the registry holds it.
     digest: Option<String>,
 }
 
 /// What the base answers the calls a handler or a processor makes to it: the names the served
-/// model goes by and what it serves a video model with, which the daemon states before each
-/// `accept`.
+/// model goes by and what it serves a video model with, registered as `HandlerHostObject`.
+#[derive(Clone, Default)]
+struct HandlerHost(Arc<Mutex<HandlerHostState>>);
+
 #[derive(Default)]
-struct Host {
+struct HandlerHostState {
     models: Vec<String>,
     capabilities: Vec<u8>,
 }
 
-impl uniserve::host::Host for Host {
-    fn models(&mut self) -> Vec<String> {
-        self.models.clone()
+impl uniserve::objects::HandlerHostObject for HandlerHost {
+    fn models(&self) -> Vec<String> {
+        service::lock(&self.0).models.clone()
     }
 
-    fn capabilities(&mut self) -> Vec<u8> {
-        self.capabilities.clone()
+    fn capabilities(&self) -> Vec<u8> {
+        service::lock(&self.0).capabilities.clone()
     }
 }
-
-/// The built-in packages of the request side: the API's endpoints.
-const BUILTINS: &[registry::Builtin] = &[openai::register];
 
 impl std::fmt::Debug for Processors {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -148,7 +149,7 @@ impl Processors {
         families: &'static [processing::Family],
         package: Option<&proto::config::Package>,
     ) -> Result<Arc<Self>, Error> {
-        let (registry, digest) = load(package)?;
+        let (registry, host, digest) = load(package)?;
         Ok(Arc::new(Self {
             families,
             declared: families
@@ -156,6 +157,7 @@ impl Processors {
                 .map(processing::processor::declare)
                 .collect(),
             registry: Mutex::new(registry),
+            host,
             digest,
         }))
     }
@@ -298,16 +300,25 @@ impl Processors {
         capabilities: Vec<u8>,
     ) -> Result<Result<uniserve::request::Request, uniserve::handler::http::Response>, Error> {
         let mut registry = service::lock(&self.registry);
-        if let Some(module) = registry.module() {
-            module.host_mut().models.clone_from(&models);
-            module.host_mut().capabilities.clone_from(&capabilities);
+        {
+            let mut host = service::lock(&self.host.0);
+            host.models = models;
+            host.capabilities = capabilities;
         }
-        registry.host_mut().models = models;
-        registry.host_mut().capabilities = capabilities;
 
-        registry
-            .call(HANDLER, path, ACCEPT, &(http,))
-            .map_err(|error| Error::Module(error.to_string()))
+        match registry.call(HANDLER, path, ACCEPT, &(http,)) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                // On a post-commit fault, unregister the faulted handler so `uniserve-builtins`
+                // resumes serving the endpoint if it was covered.
+                if matches!(error, registry::Error::Fault(_) | registry::Error::Ended(_))
+                    && registry.unregister(HANDLER, path)
+                {
+                    tracing::warn!(%path, %error, "unregistered faulted handler; built-in handler takes over");
+                }
+                Err(Error::Module(error.to_string()))
+            }
+        }
     }
 
     /// What the handler covering `path` responds for `request` with `outputs`.
@@ -325,30 +336,36 @@ impl Processors {
     }
 }
 
-/// The registry of the built-in handlers and of the module `package` builds, and the digest the
-/// module is built from when it registers a processor or a handler (a module that registers
-/// neither is not kept).
+/// The registry of `uniserve-builtins` and of the module `package` builds, and the digest the
+/// module is built from when it registers a processor or a handler.
 fn load(
     package: Option<&proto::config::Package>,
-) -> Result<(Registry<Host>, Option<String>), Error> {
-    let registry = |module| {
-        Registry::new(BUILTINS, module, Host::default, Budget::DAEMON)
-            .map_err(|error| Error::Module(error.to_string()))
+) -> Result<(Registry, HandlerHost, Option<String>), Error> {
+    let build_registry = |module: Option<&registry::Module>| -> Result<(Registry, HandlerHost), Error> {
+        let host = HandlerHost::default();
+        let mut objects = registry::Objects::new();
+        objects.register_service::<dyn uniserve::objects::HandlerHostObject>(
+            Box::new(host.clone()),
+            registry::Access::Read,
+        );
+        let registry = Registry::with_builtins(module, objects, Budget::DAEMON)
+            .map_err(|error| Error::Module(error.to_string()))?;
+        Ok((registry, host))
     };
     let Some(package) = package else {
-        return Ok((registry(None)?, None));
+        let (registry, host) = build_registry(None)?;
+        return Ok((registry, host, None));
     };
 
     let module = crate::package::copy::module(package).map_err(Error::Module)?;
-    let mut loaded = registry(Some(&module))?;
-    let registers = loaded.module().is_some_and(|instance| {
-        let table = instance.table();
-        table.all(PROCESSOR).next().is_some() || table.all(HANDLER).next().is_some()
-    });
+    let (loaded, host) = build_registry(Some(&module))?;
+    let registers =
+        loaded.deployment_registers(PROCESSOR) || loaded.deployment_registers(HANDLER);
     if !registers {
-        return Ok((registry(None)?, None));
+        let (registry, host) = build_registry(None)?;
+        return Ok((registry, host, None));
     }
-    Ok((loaded, Some(package.digest.clone())))
+    Ok((loaded, host, Some(package.digest.clone())))
 }
 
 /// One family bound to one checkpoint, and the pool of its built-in processors.

@@ -20,7 +20,7 @@ rmp-serde.workspace = true
 # The host's monotonic clock, which every instant of the runtime interface is stated in
 # (`runtime::monotonic_nanos`).
 rustix = { workspace = true, features = ["time"] }
-# The KV policy's handoff, path and log level the protocol carries (`uniserve::kv`, `uniserve::host`).
+# The KV policy's handoff, path and log level the protocol carries (`uniserve::kv`, `uniserve::objects`).
 uniserve.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true

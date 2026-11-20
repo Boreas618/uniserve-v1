@@ -570,6 +570,7 @@ pub(crate) trait Rules {
 impl Interface for dyn Rules {
     const NAME: &'static str = "Video";
     const METHODS: &'static [&'static str] = METHODS;
+    const ACCESS: &'static [crate::interface::Access] = &[crate::interface::Access::Read; 25];
 
     fn dispatch(rules: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         rules.call(method, input)

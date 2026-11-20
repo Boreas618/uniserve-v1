@@ -4,27 +4,31 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The core's one mechanism: a deployment's module in wasmtime instances, its registry of implementations resolved by longest prefix, the handles a call lends, the switch of registries at a step boundary, and the spans of every call."
+description = "The wasmtime backend of the core's registry: compiles and instantiates uniserve-builtins and the deployment's module, checks every handle call through uniserve_core::Handles, seals registrations after main, meters fuel and epoch deadlines, and unregisters faulted implementations."
 
 [dependencies]
 postcard.workspace = true
 serde.workspace = true
 # cargo's messages, which name the binary a build of a deployment's root crate made.
 serde_json.workspace = true
-# The interface crate: the byte layout at the module boundary (`uniserve::abi`) and the types
-# whose messages cross it.
+# The interface crate: the byte layout at the module boundary (`uniserve::abi`) and the
+# base-object `#[interface]` traits (`uniserve::objects`).
 uniserve.workspace = true
+# The verified core state machines: Handles (with Access), Registry (with seal/unregister),
+# Binding, and Fault.
+uniserve-core.workspace = true
 # A probed copy of the module (`rewrite`): its functions read by wasmparser, re-encoded with
 # a probe at the entry and exit of the chosen ones, their names demangled.
 rustc-demangle.workspace = true
 wasm-encoder.workspace = true
 wasmparser.workspace = true
-# The runtime of the deployment's module: compiles it, meters each call's fuel, bounds its
-# memory, links the base's functions. No WASI: a package reaches nothing but the base.
+# The runtime of package modules: compiles them, meters fuel and epoch deadlines, bounds
+# memory, links only the `uniserve` imports (no WASI).
 wasmtime.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wat.workspace = true
 
 [lints]
 workspace = true

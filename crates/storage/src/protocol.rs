@@ -714,7 +714,7 @@ pub struct ProgramRecord {
 pub enum ProgramEvent {
     /// A record the program wrote with the `log` crate.
     Log {
-        level: uniserve::host::Level,
+        level: uniserve::kv::Level,
         text: String,
     },
     /// The instance ended: it panicked, ran past its fuel or memory,

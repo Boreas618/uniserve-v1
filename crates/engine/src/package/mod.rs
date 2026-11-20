@@ -1,11 +1,9 @@
 //! A model package served on a rank: the `Model` registered for the checkpoint's architecture,
-//! opened in an instance of the deployment's module or among the base's built-in packages, as
-//! the causal runner's model (`specs/design.md` §3.4, §4.2).
+//! opened in a unified wasm [`registry::Registry`] layering the deployment's module over
+//! `uniserve-builtins`, as the causal runner's model (`specs/design.md` §3.4, §4.2;
+//! `specs/core.md` §3.5).
 //!
-//! The base resolves the architecture the checkpoint states (`architectures[0]`) in the
-//! registry of its built-in model packages ([`MODELS`], linked natively) and the deployment's
-//! module, registered after them: the module's model covers a built-in one of the same
-//! architecture ([`Implementation`]). A registered model is opened twice:
+//! A registered model is opened twice:
 //!
 //! - over extents alone ([`host::ShapeHost`]), whose forward of one token states what the base
 //!   allocates before it computes anything: each attention layer's keys and values, the
@@ -39,7 +37,7 @@ use std::sync::{Arc, Mutex};
 
 use nn::family::{ExpertOrder, ExpertShape, TextPlacement, TokenHistory};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
-use registry::{Argument, Budget, Builtin, Handles, Host, Instance, Module, Registry};
+use registry::{Access, Argument, Budget, Handle, Handles, Module, ObjectEntry, Objects, Registry};
 use service::lock;
 use tensor::{DType, Tensor};
 use uniserve::context::Context;
@@ -51,7 +49,7 @@ use crate::memory::cache::Blocks;
 use crate::memory::context::{self, Backing, IndexKeys, StateField};
 use crate::runner::model::{CausalLm, Drafter, Images, StateViews, TextModel};
 use host::{
-    ExchangedLayer, Files, Keys, Overwritten, Replaced, Select, ShapeHost, Slot, TensorHost,
+    ExchangedLayer, Files, Keys, Overwritten, Replaced, Select, ShapeHost, TensorHost,
 };
 
 /// The interface a model is registered under.
@@ -73,48 +71,63 @@ const ENCODE: &str = "encode";
 /// A rank that holds every part of every tensor.
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
-/// A model's instance and the opened model's handle in it, whose calls run one at a time.
-pub(crate) struct Loaded(Mutex<(Implementation<TensorHost>, u64)>);
+/// The live state inside [`Loaded`]: one unified [`Registry`] (`uniserve-builtins` + optional
+/// deployment module), its shared [`TensorHost`], and the opened model handle.
+struct LoadedState {
+    registry: Registry,
+    host: Arc<Mutex<TensorHost>>,
+    model: u64,
+}
+
+/// A model's registry and the opened model's handle in it, whose calls run one at a time.
+pub(crate) struct Loaded(Mutex<LoadedState>);
 
 impl Loaded {
-    fn new(instance: Implementation<TensorHost>, handle: u64) -> Self {
-        Self(Mutex::new((instance, handle)))
+    fn new(registry: Registry, host: Arc<Mutex<TensorHost>>, model: u64) -> Self {
+        Self(Mutex::new(LoadedState {
+            registry,
+            host,
+            model,
+        }))
     }
 }
 
 impl Replaced for Loaded {
     fn has_reference(&self, key: &str) -> bool {
         let loaded = lock(&self.0);
-        match &loaded.0 {
-            Implementation::Module(instance) => instance.table().resolve("Kernel", key).is_some(),
-            Implementation::Builtin(_) => false,
-        }
+        loaded.registry.resolves_in_deployment("Kernel", key)
     }
 
     fn launch_reference(
         &self,
         key: &str,
         arguments: &[Argument],
-        tensors: &mut Handles<Slot>,
+        tensors: &mut Handles<ObjectEntry>,
         launched: &mut u64,
     ) -> Result<bool, String> {
         let mut loaded = lock(&self.0);
-        // A built-in package's model registers no kernel of a deployment's module.
-        let Implementation::Module(instance) = &mut loaded.0 else {
-            return Ok(false);
-        };
-        if instance.table().resolve("Kernel", key).is_none() {
+        if !loaded.registry.resolves_in_deployment("Kernel", key) {
             return Ok(false);
         }
 
-        let (listed, lent) = instance.host_mut().bridge_arguments(arguments, tensors)?;
+        let host = Arc::clone(&loaded.host);
+        let (listed, lent) = lock(&host).bridge_arguments(
+            arguments,
+            tensors,
+            loaded.registry.objects_mut().handles_mut(),
+        )?;
         *launched += 1;
-        let made = instance
+        let made = loaded
+            .registry
             .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &listed)
             .map_err(|error| error.to_string());
-        instance
-            .host_mut()
-            .return_bridged(lent, made, key, tensors)?;
+        lock(&host).return_bridged(
+            lent,
+            made,
+            key,
+            tensors,
+            loaded.registry.objects_mut().handles_mut(),
+        )?;
         Ok(true)
     }
 }
@@ -125,91 +138,15 @@ fn package(model: &dyn TextModel) -> Option<&PackageModel> {
     model.downcast_ref::<PackageModel>()
 }
 
-/// The model packages the base links natively and registers before a deployment's module: the
-/// models of every architecture the base serves of itself (`specs/design.md` §3.4).
-const MODELS: &[Builtin] = &[qwen3::register, qwen36_mtp::register, qwen4_exp::register];
-
-/// Where a model's implementation runs: in an instance of the deployment's module, under its
-/// fuel and isolated from the base by its traps, or natively, a built-in package's, with the
-/// registry's host answering its calls to the base.
-pub(crate) enum Implementation<H: Host> {
-    Module(Instance<H>),
-    Builtin(Registry<H>),
-}
-
-impl<H: Host> Implementation<H> {
-    /// The implementation of `architecture`'s model: the module's when it registers one, the
-    /// built-in packages' otherwise, each over a host `host` makes; `None` when neither
-    /// registers a model for it.
-    ///
-    /// # Errors
-    ///
-    /// A module whose instance fails or whose `main` fails.
-    fn of(
-        module: Option<&Module>,
-        architecture: &str,
-        mut host: impl FnMut() -> H,
-    ) -> nn::Result<Option<Self>> {
-        if let Some(module) = module {
-            let instance = Instance::new(module, host(), Budget::MODEL).map_err(refused)?;
-            if instance.table().resolve(MODEL, architecture).is_some() {
-                return Ok(Some(Self::Module(instance)));
-            }
-        }
-
-        let builtin = Registry::new(MODELS, None, host, Budget::MODEL).map_err(refused)?;
-        Ok(builtin
-            .resolves(MODEL, architecture)
-            .then_some(Self::Builtin(builtin)))
-    }
-
-    /// Method `method` of the model registered at `architecture` on `arguments`.
-    fn call<A: serde::Serialize, R: serde::de::DeserializeOwned>(
-        &mut self,
-        architecture: &str,
-        method: u32,
-        arguments: &A,
-    ) -> registry::Result<R> {
-        match self {
-            Self::Module(instance) => instance.call(MODEL, architecture, method, arguments),
-            Self::Builtin(registry) => registry.call(MODEL, architecture, method, arguments),
-        }
-    }
-
-    /// The host that answers the model's calls to the base.
-    fn host(&self) -> &H {
-        match self {
-            Self::Module(instance) => instance.host(),
-            Self::Builtin(registry) => registry.host(),
-        }
-    }
-
-    /// The host that answers the model's calls to the base.
-    fn host_mut(&mut self) -> &mut H {
-        match self {
-            Self::Module(instance) => instance.host_mut(),
-            Self::Builtin(registry) => registry.host_mut(),
-        }
-    }
-
-    /// The trap that ended the module's instance; never for a built-in package, which runs in
-    /// the base.
-    fn ended(&self) -> Option<&str> {
-        match self {
-            Self::Module(instance) => instance.ended(),
-            Self::Builtin(_) => None,
-        }
-    }
-}
-
 /// A model as the scheduler's thread asks it what each request computes next (`Model::next`,
-/// `specs/design.md` §4.3 step 2): the model registered for the checkpoint's architecture, the
-/// module's or a built-in package's, opened over the checkpoint's extents alone, so the thread
-/// holds no weight.
+/// `specs/design.md` §4.3 step 2): the model registered for the checkpoint's architecture in
+/// `uniserve-builtins` or the deployment's module, opened over the checkpoint's extents alone, so
+/// the thread holds no weight.
 pub(crate) struct Next {
-    instance: Implementation<ShapeHost>,
+    registry: Registry,
+    host: Arc<Mutex<ShapeHost>>,
     architecture: String,
-    /// The opened model's handle in the instance.
+    /// The opened model's handle in the registry.
     model: u64,
 }
 
@@ -234,30 +171,26 @@ pub(crate) struct Waiting {
 }
 
 impl Next {
-    /// The model `module` registers for the architecture of `checkpoint`, or the built-in
-    /// package's for it, opened over the checkpoint's extents; `None` when neither registers a
-    /// model for it. `checkpoint` is the checkpoint as the deployment's family reads it: a causal
-    /// model's shards, or a pipeline composed from its sources.
-    ///
-    /// # Errors
-    ///
-    /// A checkpoint that states no architecture, a module whose instance fails, or an `open`
-    /// that fails.
+    /// The model `module` or `uniserve-builtins` registers for the architecture of `checkpoint`,
+    /// opened over the checkpoint's extents; `None` when neither registers a model for it.
     pub(crate) fn open(
         module: Option<&Module>,
         checkpoint: Arc<nn::Checkpoint>,
     ) -> nn::Result<Option<Self>> {
         let architecture = architecture(checkpoint.root())?;
-        let host = || ShapeHost::new(Arc::clone(&checkpoint));
-        let Some(mut instance) = Implementation::of(module, &architecture, host)? else {
+        let (objects, host, checkpoint_handle) = ShapeHost::new(Arc::clone(&checkpoint)).into_objects();
+        let mut registry = Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
+        if !registry.resolves(MODEL, &architecture) {
             return Ok(None);
-        };
+        }
 
-        let model = instance
-            .call::<_, u64>(&architecture, OPEN, &(1u32, WHOLE))
+        let model = registry
+            .call::<_, u64>(MODEL, &architecture, OPEN, &(checkpoint_handle, WHOLE))
             .map_err(refused)?;
+        registry.downgrade_owned(Objects::TENSOR_INTERFACE);
         Ok(Some(Self {
-            instance,
+            registry,
+            host,
             architecture,
             model,
         }))
@@ -265,21 +198,17 @@ impl Next {
 
     /// What the request `waiting` states computes next: the function and the tokens that wait
     /// for it; `None` when the model ends the request.
-    ///
-    /// # Errors
-    ///
-    /// A `next` that traps or fails.
     pub(crate) fn next(&mut self, waiting: Waiting) -> nn::Result<Option<uniserve::model::Call>> {
-        let view = self.instance.host_mut().begin_next(
+        let view = lock(&self.host).begin_next(
             waiting.prompt,
             waiting.generated,
             waiting.uncomputed,
             waiting.extra,
         );
         let call = self
-            .instance
-            .call(&self.architecture, NEXT, &(self.model, view));
-        self.instance.host_mut().end_next();
+            .registry
+            .call(MODEL, &self.architecture, NEXT, &(self.model, view));
+        lock(&self.host).end_next(self.registry.objects_mut().handles_mut());
 
         call.map_err(refused)
     }
@@ -359,36 +288,14 @@ pub(crate) fn architecture(checkpoint: &Path) -> nn::Result<String> {
 /// A module whose `main` fails.
 pub(crate) fn serves(
     module: Option<&Module>,
-    checkpoint: &nn::Checkpoint,
+    _checkpoint: &nn::Checkpoint,
     architecture: &str,
 ) -> nn::Result<bool> {
-    // Registration reads no weight, so the instance's host opens nothing: a pipeline's root,
-    // whose components hold the shards, is asked the same way as a transformers checkpoint.
-    let files = Files::of(checkpoint);
-    let host = || TensorHost::new(files.clone());
-    Ok(Implementation::of(module, architecture, host)?.is_some())
+    let registry =
+        Registry::with_builtins(module, Objects::new(), Budget::MODEL).map_err(refused)?;
+    Ok(registry.resolves(MODEL, architecture))
 }
 
-/// The model `module` registers for `architecture`, opened on this rank over `loader`'s
-/// weights; `family` is the checkpoint's family as request processing serves it, whose image
-/// processor sizes the images of a model that declares a context keyed by content.
-///
-/// The model is first opened over extents alone, whose forward of one token states what the
-/// base lays out before it computes: each attention layer's keys and values, the hidden width,
-/// the element type and the vocabulary ([`ShapeHost`]). The base lays out one appended context
-/// of every layer's keys and values.
-///
-/// The model serves in an instance of a probed copy of the module when the deployment's probes
-/// attach to some of its functions, `bracketed`, in the order the copy numbers them: each call of
-/// one inside a captured forward then carries the base's probe points
-/// (`crate::probes::module_functions`).
-///
-/// # Errors
-///
-/// A module that registers no model for the architecture, an instance that fails, a split of
-/// the model (a package's model is served whole on one rank), a forward that states another
-/// cache than that context, or a context keyed by content of a checkpoint whose family binds no
-/// image processor to it.
 pub(crate) fn load(
     module: Option<&Module>,
     (architecture, family): (&str, &processing::Family),
@@ -398,11 +305,22 @@ pub(crate) fn load(
 ) -> nn::Result<Arc<dyn TextModel>> {
     // The host over extents reads the checkpoint's headers.
     let opened = Arc::new(nn::Checkpoint::open(checkpoint.root())?);
-    let shape_host = || ShapeHost::new(Arc::clone(&opened)).ordered(order.clone());
-    let mut shapes = Implementation::of(module, architecture, shape_host)?
-        .ok_or_else(|| refused(format!("no model is registered for {architecture}")))?;
-    let contexts = forward_one_token(&mut shapes, architecture, mesh)?;
-    let summary = shapes.host().summary();
+    let (shape_objects, shape_host, shape_checkpoint) = ShapeHost::new(Arc::clone(&opened))
+        .ordered(order.clone())
+        .into_objects();
+    let mut shapes =
+        Registry::with_builtins(module, shape_objects, Budget::MODEL).map_err(refused)?;
+    if !shapes.resolves(MODEL, architecture) {
+        return Err(refused(format!("no model is registered for {architecture}")));
+    }
+    let contexts = forward_one_token(
+        &mut shapes,
+        &shape_host,
+        shape_checkpoint,
+        architecture,
+        mesh,
+    )?;
+    let summary = lock(&shape_host).summary();
 
     let (table, dtype) = summary
         .embedding
@@ -443,34 +361,38 @@ pub(crate) fn load(
         false => None,
     };
 
-    // A model of the module serves in its probed copy when probes attach to its functions; a
-    // built-in package's functions carry no probe points of the deployment's.
-    let served = match (&shapes, module) {
-        (Implementation::Module(_), Some(module)) if !bracketed.is_empty() => {
+    // A model of the deployment module serves in its probed copy when probes attach to its
+    // functions; a deployment module that only overrides kernels still loads so cross-instance
+    // `Kernel` calls reach it.
+    let served = match (shapes.resolves_in_deployment(MODEL, architecture), module) {
+        (true, Some(module)) if !bracketed.is_empty() => {
             Some(module.probed(bracketed).map_err(refused)?)
         }
-        (Implementation::Module(_), module) => module.cloned(),
-        (Implementation::Builtin(_), _) => None,
+        (_, module) => module.cloned(),
     };
     let bracketed = match served {
         Some(_) => bracketed.to_vec(),
         None => Vec::new(),
     };
-    let tensor_host = || {
-        TensorHost::new(Files::of(checkpoint))
-            .bracketing(bracketed.clone())
-            .placed(mesh, order.clone())
-    };
-    let mut instance = Implementation::of(served.as_ref(), architecture, tensor_host)?
-        .ok_or_else(|| refused(format!("no model is registered for {architecture}")))?;
+    let (tensor_objects, tensor_host, tensor_checkpoint) = TensorHost::new(Files::of(checkpoint))
+        .bracketing(bracketed.clone())
+        .placed(mesh, order.clone())
+        .into_objects();
+    let mut registry =
+        Registry::with_builtins(served.as_ref(), tensor_objects, Budget::MODEL).map_err(refused)?;
+    if !registry.resolves(MODEL, architecture) {
+        return Err(refused(format!("no model is registered for {architecture}")));
+    }
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
-    unsafe { instance.host_mut().lend_loader(loader) };
-    let model = instance.call::<_, u64>(architecture, OPEN, &(1u32, mesh));
+    unsafe { lock(&tensor_host).lend_loader(loader) };
+    let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(tensor_checkpoint, mesh));
     // Each routed block's experts are held in the slots its order states, the checkpoint's order
     // when the deployment states none.
-    let held = instance.host_mut().hold_experts(&experts);
-    instance.host_mut().end_lending();
+    let held = lock(&tensor_host).hold_experts(&experts);
+    lock(&tensor_host).end_lending(registry.objects_mut().handles_mut());
+    // Every tensor created during `open` is published read-only from here on (`specs/core.md` §3.1).
+    registry.downgrade_owned(Objects::TENSOR_INTERFACE);
     held.map_err(refused)?;
 
     let model = model.map_err(refused)?;
@@ -478,7 +400,7 @@ pub(crate) fn load(
         %architecture,
         ?mesh,
         contexts = ?backings,
-        "the deployment's model package serves the checkpoint's architecture"
+        "the model package serves the checkpoint's architecture"
     );
 
     if context::pages(&backings).is_none() {
@@ -489,8 +411,7 @@ pub(crate) fn load(
     let drafts = context::draft_pages(&backings).is_some();
 
     Ok(Arc::new(PackageModel {
-        instance: Arc::new(Loaded::new(instance, model)),
-        retired: Mutex::new(Vec::new()),
+        instance: Arc::new(Loaded::new(registry, tensor_host, model)),
         module: served,
         deployment: module.cloned(),
         bracketed,
@@ -603,34 +524,40 @@ fn images(
 /// of one token and its draft of one token: the contexts it declares, as the rank holds them. A model whose forward is every function it computes
 /// writes its own cache in the draft as well, and keeps no drafter's.
 fn forward_one_token(
-    instance: &mut Implementation<ShapeHost>,
+    registry: &mut Registry,
+    host: &Arc<Mutex<ShapeHost>>,
+    checkpoint: Handle,
     architecture: &str,
     mesh: DeviceMesh,
 ) -> nn::Result<Vec<(String, Context)>> {
-    let model: u64 = instance
-        .call(architecture, OPEN, &(1u32, mesh))
+    let model: u64 = registry
+        .call(MODEL, architecture, OPEN, &(checkpoint, mesh))
         .map_err(refused)?;
-    let contexts: Vec<(String, Context)> = instance
-        .call(architecture, STATE, &model)
+    registry.downgrade_owned(Objects::TENSOR_INTERFACE);
+    let contexts: Vec<(String, Context)> = registry
+        .call(MODEL, architecture, STATE, &model)
         .map_err(refused)?;
 
     for function in ["forward", "draft"] {
-        let (inputs, lent) = instance
-            .host_mut()
-            .prepare_pass(function == "draft", &contexts);
-        let computed: Result<Outputs, _> = instance.call(
+        let (inputs, lent) = lock(host).prepare_pass(
+            registry.objects_mut().handles_mut(),
+            function == "draft",
+            &contexts,
+        );
+        let computed: Result<Outputs, _> = registry.call(
+            MODEL,
             architecture,
             FORWARD,
             &(model, function, 0u32, inputs, lent, NO_REQUESTS),
         );
         match (function, computed) {
-            (_, Ok(_)) => instance.host_mut().finish_pass(false),
+            (_, Ok(_)) => lock(host).finish_pass(registry.objects_mut().handles_mut(), false),
             ("forward", Err(error)) => {
-                instance.host_mut().finish_pass(false);
+                lock(host).finish_pass(registry.objects_mut().handles_mut(), false);
                 return Err(refused(error));
             }
             // A model that computes no draft function keeps no drafter.
-            (_, Err(_)) => instance.host_mut().finish_pass(true),
+            (_, Err(_)) => lock(host).finish_pass(registry.objects_mut().handles_mut(), true),
         }
     }
 
@@ -869,16 +796,12 @@ fn field_elements(layers: &[Vec<StateField>]) -> Vec<usize> {
 /// the first `open` read, which the host keeps, so nothing is read again and the requests'
 /// contexts, which the base holds, stay as they are (§8.4).
 struct PackageModel {
-    /// The model's instance, whose calls run one at a time, and the opened model's handle in it.
+    /// The model's registry, whose calls run one at a time, and the opened model's handle in it.
     /// The model that replaces it in an update computes its compared calls' references in it
     /// ([`replaces`]).
     instance: Arc<Loaded>,
-    /// The instances traps ended, kept for the device tensors their `open` made: the graphs
-    /// captured before a trap address them.
-    retired: Mutex<Vec<Implementation<TensorHost>>>,
-    /// The deployment's module of a model the module registers (its probed copy when probes
-    /// attach to its functions, which `bracketed` names), `None` for a built-in package's, and
-    /// the checkpoint's files, to load the model again from.
+    /// The deployment's module (its probed copy when probes attach to its functions, which
+    /// `bracketed` names), `None` when running `uniserve-builtins` alone.
     module: Option<Module>,
     /// The deployment's module, whether or not it registers the model: the module the rank's
     /// other packages (its runner) resolve in.
@@ -927,13 +850,6 @@ type Over<'a> = (
 );
 
 impl PackageModel {
-    /// One call of the model's function `function` over `over`: the last hidden states and each
-    /// logits row's token.
-    ///
-    /// When the package traps, its instance is loaded again ([`PackageModel::reload`]) and the
-    /// call runs once more in the new one if the trapped call launched no kernel, so that it
-    /// left nothing on the stream; otherwise the step fails with the trap, and the next call
-    /// runs in the new instance.
     fn call(
         &self,
         function: &str,
@@ -943,25 +859,26 @@ impl PackageModel {
         self.guarded(|model, loaded| model.attempt(loaded, function, over, select))
     }
 
-    /// `attempt` in the serving instance, run once more in a new one when it trapped having
-    /// launched no kernel ([`PackageModel::call`]).
+    /// `attempt` in the serving registry; when a deployment model traps, unregisters it so a
+    /// covered `uniserve-builtins` model takes over (or reloads a fresh deployment registry over
+    /// the cached device tensors when nothing was covered beneath), and retries when no kernel
+    /// had launched yet.
     fn guarded<T>(
         &self,
-        mut attempt: impl FnMut(&Self, &mut (Implementation<TensorHost>, u64)) -> nn::Result<T>,
+        mut attempt: impl FnMut(&Self, &mut LoadedState) -> nn::Result<T>,
     ) -> nn::Result<T> {
         let mut loaded = lock(&self.instance.0);
         let first = attempt(self, &mut loaded);
-        let (instance, _) = &*loaded;
-        let Some(trap) = instance.ended().map(str::to_owned) else {
+        let Some(trap) = loaded.registry.deployment_ended() else {
             return first;
         };
-        let launched = instance.host().launched_count();
+        let launched = lock(&loaded.host).launched_count();
         self.reload(&mut loaded)?;
         tracing::warn!(
             architecture = %self.architecture,
             %trap,
             launched,
-            "the model package trapped and was loaded again"
+            "the model package trapped and was recovered"
         );
         if launched > 0 {
             return first;
@@ -969,189 +886,201 @@ impl PackageModel {
         attempt(self, &mut loaded)
     }
 
-    /// The model's `encode` of one image of `grid`: its patch rows `pixels` in, its rows written
-    /// into `out`, the encoder output the rank keeps for the image. The context keyed by content
-    /// is lent as those two halves, every other context as neither, and the grid in the record
-    /// of the call's one request ([`GRID`]).
     fn encode(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
         self.guarded(|model, loaded| {
-            let (instance, handle) = (&mut loaded.0, loaded.1);
-            let (contexts, requests) =
-                instance
-                    .host_mut()
-                    .prepare_encode(&model.backings, grid, pixels, out);
+            let handle = loaded.model;
+            let (contexts, requests) = lock(&loaded.host).prepare_encode(
+                loaded.registry.objects_mut().handles_mut(),
+                &model.backings,
+                grid,
+                pixels,
+                out,
+            );
 
-            let computed: Result<Outputs, _> = instance.call(
+            let computed: Result<Outputs, _> = loaded.registry.call(
+                MODEL,
                 &model.architecture,
                 FORWARD,
                 &(handle, ENCODE, 0u32, [0u32; 5], contexts, &requests[..]),
             );
-            let host = instance.host_mut();
-            // The base holds whatever the function returned, and releases it.
             let ended = computed.map_err(refused).and_then(|outputs| {
+                let mut host = lock(&loaded.host);
+                let handles = loaded.registry.objects_mut().handles_mut();
                 let returned = outputs.chosen().into_iter().chain(outputs.last_hidden());
                 for tensor in returned.chain(outputs.outputs().map(|(_, tensor)| tensor)) {
-                    host.take(tensor.handle()).map_err(refused)?;
+                    host.take(handles, tensor.handle()).map_err(refused)?;
                 }
                 Ok(())
             });
-            host.end_lending();
+            lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
             ended
         })
     }
 
-    /// Loads the model's package again in a new instance after a trap ended the serving one,
-    /// and opens the model there over what the earlier host read.
-    fn reload(&self, loaded: &mut (Implementation<TensorHost>, u64)) -> nn::Result<()> {
-        let module = self
-            .module
-            .as_ref()
-            .ok_or_else(|| refused("a built-in package's model is not loaded again"))?;
-        let host = loaded.0.host_mut().reopened_from(
-            self.files.clone(),
-            self.bracketed.clone(),
-            self.mesh,
-            self.order.clone(),
-        );
-        let mut instance =
-            Implementation::Module(Instance::new(module, host, Budget::MODEL).map_err(refused)?);
-        let model = instance
-            .call::<_, u64>(&self.architecture, OPEN, &(1u32, self.mesh))
+    /// Recovers after a deployment model trap: unregisters the faulted model so `uniserve-builtins`
+    /// takes over if covered, otherwise reloads a fresh deployment registry over the cached
+    /// device weights from `open` without rereading any checkpoint files.
+    fn reload(&self, loaded: &mut LoadedState) -> nn::Result<()> {
+        let fell_back_to_builtin = loaded.registry.resolves_in_deployment(MODEL, &self.architecture)
+            && loaded.registry.unregister(MODEL, &self.architecture);
+        let module = if fell_back_to_builtin {
+            None
+        } else {
+            self.module.as_ref()
+        };
+        let (objects, host, checkpoint) = lock(&loaded.host)
+            .reopened_from(
+                self.files.clone(),
+                self.bracketed.clone(),
+                self.mesh,
+                self.order.clone(),
+            )
+            .into_objects();
+        let mut registry =
+            Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
+        let model = registry
+            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
             .map_err(refused);
-        instance.host_mut().end_lending();
-        let (ended, _) = std::mem::replace(loaded, (instance, model?));
-        lock(&self.retired).push(ended);
+        lock(&host).end_lending(registry.objects_mut().handles_mut());
+        registry.downgrade_owned(Objects::TENSOR_INTERFACE);
+        let model = model?;
+        *loaded = LoadedState {
+            registry,
+            host,
+            model,
+        };
         Ok(())
     }
 
-    /// One call of `function` in the instance `loaded`.
+    /// One call of `function` in the registry `loaded`.
     fn attempt(
         &self,
-        loaded: &mut (Implementation<TensorHost>, u64),
+        loaded: &mut LoadedState,
         function: &str,
         (batch, (ids, logits, sampling), (pages, exchange), state, rows): Over<'_>,
         select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
-        let (instance, model) = (&mut loaded.0, loaded.1);
-        let host = instance.host_mut();
-        // A prefill with image rows states each token's rotary coordinates as its positions.
-        let positions = batch.rope_positions.as_ref().unwrap_or(&batch.positions);
-        let inputs = [
-            host.lend(ids.clone()),
-            host.lend(positions.clone()),
-            host.lend(batch.query_offsets.clone()),
-            host.lend(logits.clone()),
-            host.lend(sampling.clone()),
-        ];
+        let model = loaded.model;
+        let (inputs, contexts) = {
+            let mut host = lock(&loaded.host);
+            let handles = loaded.registry.objects_mut().handles_mut();
+            let positions = batch.rope_positions.as_ref().unwrap_or(&batch.positions);
+            let inputs = [
+                host.lend(handles, ids.clone(), Access::Read),
+                host.lend(handles, positions.clone(), Access::Read),
+                host.lend(handles, batch.query_offsets.clone(), Access::Read),
+                host.lend(handles, logits.clone(), Access::Read),
+                host.lend(handles, sampling.clone(), Access::Read),
+            ];
 
-        // Each declared context's two halves. The appended context of keys and values the call
-        // writes (the forward's, or the draft's in a draft) is each row's length, the positions
-        // written before and this step's, and the batch's slot mapping, the positions this step
-        // writes; the base's kernels read and write it over the context's blocks lent to the
-        // call, which they find by that present half; an
-        // overwritten context is its state rows' blocks and the views of the pool they index,
-        // written in place, whose checkpoints the base restores before the step; a context of
-        // rows is the rows a draft continues from, and what a forward keeps in it is the step's
-        // last hidden states, which the runner keeps; a context keyed by content is a prefill's
-        // image rows and their marks, and neither half for a step without them.
-        let written = match function {
-            "draft" => |backing: &Backing| matches!(backing, Backing::DraftPages { .. }),
-            _ => |backing: &Backing| matches!(backing, Backing::Pages { .. }),
-        };
-        let mut first = 0;
-        let mut overwritten = Vec::new();
-        let mut kept = None;
-        let mut appended = None;
-        let mut contexts: Vec<(String, u32, u32)> = Vec::with_capacity(self.backings.len());
-        for (name, backing) in &self.backings {
-            let inert = || (batch.seq_lens.clone(), batch.slot_mapping.clone());
-            let (past, present) = match backing {
-                Backing::Content => {
-                    let lent = match &batch.image_rows {
-                        Some(rows) => (
-                            host.lend(rows.features.clone()),
-                            host.lend(rows.marks.clone()),
-                        ),
-                        None => (0, 0),
-                    };
-                    contexts.push((name.clone(), lent.0, lent.1));
-                    continue;
-                }
-                backing @ (Backing::Pages { .. } | Backing::DraftPages { .. }) => {
-                    if !written(backing) {
-                        inert()
-                    } else {
-                        let past = host.lend(batch.seq_lens.clone());
-                        let present = host.lend(batch.slot_mapping.clone());
-                        appended = Some(present);
-                        contexts.push((name.clone(), past, present));
+            let written = match function {
+                "draft" => |backing: &Backing| matches!(backing, Backing::DraftPages { .. }),
+                _ => |backing: &Backing| matches!(backing, Backing::Pages { .. }),
+            };
+            let mut first = 0;
+            let mut overwritten = Vec::new();
+            let mut kept = None;
+            let mut appended = None;
+            let mut contexts: Vec<(String, u32, u32)> = Vec::with_capacity(self.backings.len());
+            for (name, backing) in &self.backings {
+                let inert = || (batch.seq_lens.clone(), batch.slot_mapping.clone());
+                let (past, present) = match backing {
+                    Backing::Content => {
+                        let lent = match &batch.image_rows {
+                            Some(rows) => (
+                                host.lend(handles, rows.features.clone(), Access::Read),
+                                host.lend(handles, rows.marks.clone(), Access::Write),
+                            ),
+                            None => (0, 0),
+                        };
+                        contexts.push((name.clone(), lent.0, lent.1));
                         continue;
                     }
-                }
-                Backing::Rows => match rows {
-                    Some(rows) => (rows.clone(), rows.clone()),
-                    None => inert(),
-                },
-                Backing::State(layers) => {
-                    let layer = first;
-                    first += layers.len();
-                    // The context is lent as its first field's view of the pool, in which the
-                    // rows' blocks, its past, lie.
-                    match (state, &batch.state_blocks) {
-                        (Some(views), Some(slots)) => {
-                            let live = views
-                                .get(layer)
-                                .and_then(|fields| fields.first())
-                                .cloned()
-                                .ok_or_else(|| {
-                                    refused(format!("no state is lent for its context `{name}`"))
-                                })?;
-                            let present = host.lend(live);
-                            overwritten.push(Overwritten {
-                                present,
-                                first: layer,
-                                fields: field_names(layers),
-                                elements: field_elements(layers),
-                            });
-                            contexts.push((name.clone(), host.lend(slots.clone()), present));
+                    backing @ (Backing::Pages { .. } | Backing::DraftPages { .. }) => {
+                        if !written(backing) {
+                            inert()
+                        } else {
+                            let past = host.lend(handles, batch.seq_lens.clone(), Access::Read);
+                            let present =
+                                host.lend(handles, batch.slot_mapping.clone(), Access::Write);
+                            appended = Some(present);
+                            contexts.push((name.clone(), past, present));
                             continue;
                         }
-                        _ => inert(),
                     }
+                    Backing::Rows => match rows {
+                        Some(rows) => (rows.clone(), rows.clone()),
+                        None => inert(),
+                    },
+                    Backing::State(layers) => {
+                        let layer = first;
+                        first += layers.len();
+                        match (state, &batch.state_blocks) {
+                            (Some(views), Some(slots)) => {
+                                let live = views
+                                    .get(layer)
+                                    .and_then(|fields| fields.first())
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        refused(format!("no state is lent for its context `{name}`"))
+                                    })?;
+                                let present = host.lend(handles, live, Access::Write);
+                                overwritten.push(Overwritten {
+                                    present,
+                                    first: layer,
+                                    fields: field_names(layers),
+                                    elements: field_elements(layers),
+                                });
+                                contexts.push((
+                                    name.clone(),
+                                    host.lend(handles, slots.clone(), Access::Read),
+                                    present,
+                                ));
+                                continue;
+                            }
+                            _ => inert(),
+                        }
+                    }
+                };
+                let present = host.lend(handles, present, Access::Write);
+                if *backing == Backing::Rows {
+                    kept = Some(present);
                 }
-            };
-            let present = host.lend(present);
-            if *backing == Backing::Rows {
-                kept = Some(present);
+                contexts.push((
+                    name.clone(),
+                    host.lend(handles, past, Access::Read),
+                    present,
+                ));
             }
-            contexts.push((name.clone(), host.lend(past), present));
-        }
 
-        let present = appended.ok_or_else(|| {
-            refused(format!(
-                "it declares no context of the keys and values its {function} writes"
-            ))
-        })?;
-        // SAFETY: the batch, the context, the buffers and the selection outlive the call below,
-        // after which the lending ends.
-        unsafe {
-            host.lend_step(
-                batch,
-                ((present, pages), exchange),
-                (state, overwritten),
-                select,
-            );
-        }
-        host.lend_rows(kept);
-        let computed: Result<Outputs, _> = instance.call(
+            let present = appended.ok_or_else(|| {
+                refused(format!(
+                    "it declares no context of the keys and values its {function} writes"
+                ))
+            })?;
+            // SAFETY: the batch, the context, the buffers and the selection outlive the call below,
+            // after which the lending ends.
+            unsafe {
+                host.lend_step(
+                    batch,
+                    ((present, pages), exchange),
+                    (state, overwritten),
+                    select,
+                );
+            }
+            host.lend_rows(kept);
+            (inputs, contexts)
+        };
+
+        let computed: Result<Outputs, _> = loaded.registry.call(
+            MODEL,
             &self.architecture,
             FORWARD,
             &(model, function, 0u32, inputs, contexts, NO_REQUESTS),
         );
-        let host = instance.host_mut();
         let outputs = computed.map_err(refused).and_then(|outputs| {
-            // A forward keeps in its context of rows the hidden states it returns, and nothing
-            // else: those are what the runner keeps of the step.
+            let mut host = lock(&loaded.host);
+            let handles = loaded.registry.objects_mut().handles_mut();
             let returned = outputs.last_hidden().map(uniserve::tensor::Tensor::handle);
             if let Some(copied) = host.kept_rows()
                 && Some(copied) != returned
@@ -1161,21 +1090,22 @@ impl PackageModel {
                 )));
             }
 
-            // The base holds every output from here on: the ones it reads, and the ones it
-            // releases.
-            let take = |host: &mut TensorHost, tensor: Option<&uniserve::tensor::Tensor>, what| {
+            let take = |host: &mut TensorHost,
+                        handles: &mut Handles<ObjectEntry>,
+                        tensor: Option<&uniserve::tensor::Tensor>,
+                        what| {
                 tensor
                     .ok_or_else(|| refused(format!("its {function} stated no {what}")))
-                    .and_then(|tensor| host.take(tensor.handle()).map_err(refused))
+                    .and_then(|tensor| host.take(handles, tensor.handle()).map_err(refused))
             };
-            let chosen = take(host, outputs.chosen(), "tokens")?;
-            let hidden = take(host, outputs.last_hidden(), "hidden states")?;
+            let chosen = take(&mut host, handles, outputs.chosen(), "tokens")?;
+            let hidden = take(&mut host, handles, outputs.last_hidden(), "hidden states")?;
             for (_, tensor) in outputs.outputs() {
-                host.take(tensor.handle()).map_err(refused)?;
+                host.take(handles, tensor.handle()).map_err(refused)?;
             }
             Ok((hidden, chosen))
         });
-        host.end_lending();
+        lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
 
         outputs
     }
@@ -1205,21 +1135,24 @@ impl CausalLm for PackageModel {
         Err(self.whole())
     }
 
-    /// The package's `compute_logits` of `hidden`, rows of the hidden states its forward
-    /// returned: what a prefill that scores its prompt projects, a few rows at a time.
     fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
         self.guarded(|model, loaded| {
-            let (instance, handle) = (&mut loaded.0, loaded.1);
-            let lent = instance.host_mut().prepare_logits(hidden);
+            let handle = loaded.model;
+            let lent = lock(&loaded.host)
+                .prepare_logits(loaded.registry.objects_mut().handles_mut(), hidden);
 
-            // The logits come back as their handle, which the base holds from here on.
-            let computed: Result<u32, _> =
-                instance.call(&model.architecture, COMPUTE_LOGITS, &(handle, lent));
-            let host = instance.host_mut();
-            let logits = computed
-                .map_err(refused)
-                .and_then(|logits| host.take(logits).map_err(refused));
-            host.end_lending();
+            let computed: Result<u32, _> = loaded.registry.call(
+                MODEL,
+                &model.architecture,
+                COMPUTE_LOGITS,
+                &(handle, lent),
+            );
+            let logits = computed.map_err(refused).and_then(|logits| {
+                lock(&loaded.host)
+                    .take(loaded.registry.objects_mut().handles_mut(), logits)
+                    .map_err(refused)
+            });
+            lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
             logits
         })
     }
@@ -1238,8 +1171,6 @@ impl CausalLm for PackageModel {
         ))
     }
 
-    /// The routed layers the model's forward exchanges, each with no tokens of this rank's own,
-    /// in the forward's order: what the forward's `expert_exchange` calls compute of them.
     fn accept(
         &self,
         chosen: &Tensor,
@@ -1259,13 +1190,11 @@ impl CausalLm for PackageModel {
             )));
         }
         let loaded = lock(&self.instance.0);
-        loaded.0.host().join(&self.exchanged, exchange)
+        let result = lock(&loaded.host).join(&self.exchanged, exchange);
+        result
     }
 }
 
-/// The model's draft function as the speculating runner's drafter: one draft step over the
-/// drafter's context and the rows it continues from, its proposals chosen by the runner's
-/// selection.
 impl Drafter for PackageModel {
     fn forward(
         &self,
@@ -1284,49 +1213,43 @@ impl Drafter for PackageModel {
         pages: &Blocks,
         select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
     ) -> Option<nn::Result<(Tensor, Tensor)>> {
-        // A draft chooses by the selection alone: the ids stand for its sampling parameters,
-        // which it reads none of.
         let over = (batch, (ids, logits, ids), (pages, None), None, Some(hidden));
         Some(self.call("draft", over, select))
     }
 }
 
 impl PackageModel {
-    /// The verification's acceptance as the deployment's module resolves it
-    /// ([`CausalLm::accept`]): the module's kernel at [`ACCEPT`] when it registers one, the
-    /// base's otherwise. In an update's paired forward that compares `accept`, the candidate side
-    /// (this model's) writes shadow outputs and the reference side (the replaced model's module,
-    /// or the base's kernel) the outputs themselves, which the comparison holds within the
-    /// update's tolerance (`specs/design.md` §5.4), as a call the module makes itself is
-    /// compared. Outside a forward's capture or replay this launches on the context installed.
     fn accept_in_module(
         &self,
         (chosen, drafts, windows, firsts): (&Tensor, &Tensor, &Tensor, &Tensor),
     ) -> nn::Result<(Tensor, Tensor)> {
         self.guarded(|_, loaded| {
-            let instance = &mut loaded.0;
-            let registered = match &*instance {
-                Implementation::Module(module) => module
-                    .table()
-                    .resolve("Kernel", ACCEPT)
-                    .map(|(path, _)| path.to_owned()),
-                Implementation::Builtin(_) => None,
-            };
-            let compares = Host::compares(instance.host_mut(), ACCEPT);
+            let registered = loaded
+                .registry
+                .resolves_in_deployment("Kernel", ACCEPT)
+                .then(|| loaded.registry.covering("Kernel", ACCEPT))
+                .flatten();
+            let compares = lock(&loaded.host).compares(ACCEPT);
             if registered.is_none() && !compares {
                 return crate::runner::causal_lm::speculation::accept(
                     chosen, drafts, windows, firsts,
                 );
             }
 
-            // The outputs are written in place by a module's kernel, and bound anew by the
-            // base's: they are read back at their handles once the call ended.
             let rows = firsts.dims1()?;
             let agreed = Tensor::zeros(rows, DType::U32, chosen.device())?;
             let last = Tensor::zeros(rows, DType::U32, chosen.device())?;
-            let host = instance.host_mut();
-            let read = [chosen, drafts, windows, firsts].map(|tensor| host.lend(tensor.clone()));
-            let written = [host.lend(agreed), host.lend(last)];
+            let (read, written) = {
+                let mut host = lock(&loaded.host);
+                let handles = loaded.registry.objects_mut().handles_mut();
+                let read = [chosen, drafts, windows, firsts]
+                    .map(|tensor| host.lend(handles, tensor.clone(), Access::Read));
+                let written = [
+                    host.lend(handles, agreed, Access::Write),
+                    host.lend(handles, last, Access::Write),
+                ];
+                (read, written)
+            };
             let arguments: Vec<registry::Argument> = read
                 .iter()
                 .map(|handle| registry::Argument::Read(*handle))
@@ -1338,15 +1261,18 @@ impl PackageModel {
                 .collect();
 
             let computed = kernel_call(
-                instance,
+                loaded,
                 registered.as_deref(),
                 compares,
                 &arguments,
                 &written,
             );
-            let host = instance.host_mut();
-            let outputs = written.map(|handle| host.tensor(handle).cloned());
-            host.end_lending();
+            let outputs = {
+                let host = lock(&loaded.host);
+                let handles = loaded.registry.objects().handles();
+                written.map(|handle| host.tensor(handles, handle).cloned())
+            };
+            lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
             computed.map_err(refused)?;
             let [agreed, last] = outputs;
             Ok((agreed.map_err(refused)?, last.map_err(refused)?))
@@ -1357,13 +1283,8 @@ impl PackageModel {
 /// The operator a verification's acceptance is (`uniserve::speculative::Accept`).
 const ACCEPT: &str = "accept";
 
-/// A call from the base of the operator at `key` on `arguments` (handles lent into `instance`'s
-/// host, `written` those it writes) as the module would make it: its kernel registered at
-/// `registered` when the module registers one, the base's otherwise; computed by both sides of an
-/// update and compared when the paired forward in progress `compares` it. The call is recorded
-/// and observed as a module's own calls are (`Host::begin_call`).
 fn kernel_call(
-    instance: &mut Implementation<TensorHost>,
+    loaded: &mut LoadedState,
     registered: Option<&str>,
     compares: bool,
     arguments: &[registry::Argument],
@@ -1371,38 +1292,37 @@ fn kernel_call(
 ) -> Result<(), String> {
     let key = ACCEPT;
     let Some(path) = registered else {
-        // The base's kernel is the candidate side's: it binds shadow outputs, then the reference
-        // writes the outputs themselves.
-        let host = instance.host_mut();
-        Host::lend(host, written)?;
-        let candidate = Host::call(host, key, arguments).map(drop);
-        let restored = Host::restore(host, written);
+        let mut host = lock(&loaded.host);
+        let handles = loaded.registry.objects_mut().handles_mut();
+        host.lend_compare(handles, written)?;
+        let candidate = host.launch(handles, key, arguments).map(drop);
+        let restored = host.restore_compare(handles, written);
         candidate.and(restored)?;
-        return Host::compare(host, key, arguments, written);
-    };
-    let Implementation::Module(module) = instance else {
-        return Err(format!(
-            "a built-in package registers no kernel at `{path}`"
-        ));
+        return host.compare_call(handles, key, arguments, written);
     };
 
-    Host::begin_call(module.host_mut(), key, path)?;
+    ops::begin_call(key).map_err(|error| error.to_string())?;
     let launched = (|| {
         if compares {
-            Host::lend(module.host_mut(), written)?;
+            let mut host = lock(&loaded.host);
+            let handles = loaded.registry.objects_mut().handles_mut();
+            host.lend_compare(handles, written)?;
         }
-        let candidate = module
+        let candidate = loaded
+            .registry
             .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
             .map(drop)
             .map_err(|error| error.to_string());
         if !compares {
             return candidate;
         }
-        let restored = Host::restore(module.host_mut(), written);
+        let mut host = lock(&loaded.host);
+        let handles = loaded.registry.objects_mut().handles_mut();
+        let restored = host.restore_compare(handles, written);
         candidate.and(restored)?;
-        Host::compare(module.host_mut(), key, arguments, written)
+        host.compare_call(handles, key, arguments, written)
     })();
-    let ended = Host::end_call(module.host_mut(), key, path);
+    let ended = ops::end_call(path, ops::PACKAGE).map_err(|error| error.to_string());
     launched.and(ended)
 }
 
@@ -1443,8 +1363,6 @@ impl TextModel for PackageModel {
         self.images.as_ref()
     }
 
-    /// The model's `encode` of the image ([`PackageModel::encode`]), into `out` of the image's
-    /// rows of the model's width.
     fn encode_image(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
         let images = self
             .images
@@ -1467,10 +1385,8 @@ impl TextModel for PackageModel {
     fn replaces(&self, serving: &Arc<dyn TextModel>) {
         let replaced =
             package(&**serving).map(|serving| Arc::clone(&serving.instance) as Arc<dyn Replaced>);
-        lock(&self.instance.0)
-            .0
-            .host_mut()
-            .replace(replaced.as_ref());
+        let loaded = lock(&self.instance.0);
+        lock(&loaded.host).replace(replaced.as_ref());
     }
 }
 
