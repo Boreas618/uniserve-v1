@@ -44,7 +44,7 @@ impl Mtp {
         let mtp = checkpoint.weights().at("mtp");
         let eps = text.rms_norm_eps;
         let element = DType::Bf16.size();
-        let kv_heads = text.num_key_value_heads / mesh.tensor.parts as usize;
+        let kv_heads = text.kv_heads(mesh);
 
         Ok(Self {
             pre_fc_norm_embedding: RmsNorm::centred(mtp.at("pre_fc_norm_embedding"), eps)?,

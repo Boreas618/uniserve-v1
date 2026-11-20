@@ -606,21 +606,14 @@ fn the_qwen3_package_profiles_every_rank_of_every_split() {
     );
 }
 
-/// Every rank of every split of Qwen3.6-35B-A3B profiles through the Qwen3.6 package, which
-/// refuses the splits that do not divide its two key/value heads or its 40 layers evenly by kind,
-/// and every sequence split.
+/// Every rank of every split of Qwen3.6-35B-A3B profiles through the Qwen3.6 package: the tensor
+/// splits of 2 and 4 (its two key/value heads replicated at 4), with whole experts or split ones;
+/// it refuses the pipeline that does not divide its 40 layers evenly by kind, and every sequence
+/// split.
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_profiles_every_rank_of_every_split() {
-    let refused = [
-        &[
-            "tensor split of 4",
-            "tensor split of 4 holding whole experts",
-            "pipeline of 4",
-        ][..],
-        &SEQUENCE_SPLITS[..],
-    ]
-    .concat();
+    let refused = [&["pipeline of 4"][..], &SEQUENCE_SPLITS[..]].concat();
     assert_splits_profile(
         QWEN3_6_35B_A3B,
         models::qwen3::family::HYBRID_FAMILY,

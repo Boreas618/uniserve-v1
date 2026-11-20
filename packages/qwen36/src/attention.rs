@@ -29,19 +29,46 @@ pub struct GatedAttention {
 }
 
 impl GatedAttention {
-    /// The attention at `weights` (`<layer>.self_attn`), its heads split along the tensor axis
-    /// of `mesh`: each rank projects its query heads with their gates, its key and value heads,
-    /// and the output projection sums the ranks' heads.
+    /// The attention at `weights` (`<layer>.self_attn`) of the model's `heads`, split along the
+    /// tensor axis of `mesh`: each rank projects its block of the query heads with their gates
+    /// and the key and value heads they read, and the output projection sums the ranks' heads.
+    /// A rank's key and value heads are its block of them, or, when the split exceeds them, the
+    /// one head its consecutive ranks share ([`Split::over`]), as vLLM's and SGLang's attention
+    /// replicates them.
+    ///
+    /// # Errors
+    ///
+    /// A split that does not divide the query heads, or neither divides nor replicates the key
+    /// and value heads evenly; weights the checkpoint lacks.
     pub fn new(weights: Weights<'_>, mesh: &DeviceMesh, heads: Heads, eps: f32) -> Result<Self> {
-        let (split, reduce) = match mesh.tensor.parts {
-            1 => (Parallel::None, Parallel::None),
-            _ => (Parallel::Column(mesh.tensor), Parallel::Row(mesh.tensor)),
+        let tensor = mesh.tensor;
+        let parts = tensor.parts.max(1) as usize;
+        if !heads.heads.is_multiple_of(parts) {
+            return Err(Error::new(format!(
+                "a tensor split of {parts} does not divide {} query heads",
+                heads.heads
+            )));
+        }
+        let kv = tensor.over(heads.kv_heads)?;
+
+        let column = |split: Split| match split.parts {
+            1 => Parallel::None,
+            _ => Parallel::Column(split),
+        };
+        let reduce = match parts {
+            1 => Parallel::None,
+            _ => Parallel::Row(tensor),
+        };
+        let heads = Heads {
+            heads: heads.heads / parts,
+            kv_heads: heads.kv_heads / kv.parts as usize,
+            ..heads
         };
 
         Ok(Self {
-            query: Linear::new(weights.at("q_proj"), split)?,
-            key: Linear::new(weights.at("k_proj"), split)?,
-            value: Linear::new(weights.at("v_proj"), split)?,
+            query: Linear::new(weights.at("q_proj"), column(tensor))?,
+            key: Linear::new(weights.at("k_proj"), column(kv))?,
+            value: Linear::new(weights.at("v_proj"), column(kv))?,
             output: Linear::new(weights.at("o_proj"), reduce)?,
             query_norm: RmsNorm::centred(weights.at("q_norm"), eps)?,
             key_norm: RmsNorm::centred(weights.at("k_norm"), eps)?,
