@@ -1690,7 +1690,7 @@ impl Graphs {
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
         cuda.done.record(&cuda.stream)?;
         outputs?;
-        let compared = ops::comparison::lock(&comparison).compared();
+        let compared = ops::comparison::lock(&comparison).finish()?;
         Ok(Some(compared))
     }
 

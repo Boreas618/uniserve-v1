@@ -32,6 +32,119 @@ use crate::allocator::ALIGNMENT;
 use crate::operand::Operand;
 use crate::{Error, Result, context};
 
+/// Per-forward comparison state shared across every compared call in one paired forward.
+///
+/// Refusals are deferred until [`Tally::finish`] so every rank in a tensor-parallel group
+/// finishes all collectives on the reference tensors before rejecting an update.
+#[derive(Default)]
+struct Tally {
+    /// The paths of the functions the update changed: a call at a path or below one is compared.
+    changed: Vec<String>,
+    /// The largest difference a call may show (`worker_config.compare_tolerance`).
+    tolerance: f32,
+    /// Whether a call is being compared: between its [`Comparison::lend`] and its
+    /// [`Comparison::compare`].
+    comparing: bool,
+    /// The calls the paired forward in progress compared, and the largest difference among them.
+    calls: usize,
+    largest: f32,
+    /// First comparison refusal observed during the paired forward in progress.
+    refusal: Option<Error>,
+}
+
+impl Tally {
+    fn begin(&mut self, changed: Vec<String>, tolerance: f32) {
+        self.changed = changed;
+        self.tolerance = tolerance;
+        self.comparing = false;
+        self.calls = 0;
+        self.largest = 0.0;
+        self.refusal = None;
+    }
+
+    fn compares(&self, key: &str) -> bool {
+        !self.comparing
+            && self.changed.iter().any(|path| {
+                key == path
+                    || key
+                        .strip_prefix(path.as_str())
+                        .is_some_and(|below| below.starts_with('/'))
+            })
+    }
+
+    fn record_refusal(&mut self, error: Error) {
+        if self.refusal.is_none() {
+            self.refusal = Some(error);
+        }
+    }
+
+    fn record_result(
+        &mut self,
+        key: &str,
+        reference: &str,
+        tensors: usize,
+        elements: u64,
+        difference: f32,
+    ) {
+        tracing::info!(
+            function = key,
+            reference,
+            tensors,
+            elements,
+            difference,
+            tolerance = self.tolerance,
+            "a changed function was computed by both sides on the same inputs"
+        );
+        self.calls += 1;
+        self.largest = if difference.is_nan() {
+            f32::NAN
+        } else {
+            self.largest.max(difference)
+        };
+
+        if difference.is_nan() || difference > self.tolerance {
+            tracing::warn!(
+                function = key,
+                reference,
+                difference,
+                tolerance = self.tolerance,
+                "a changed function exceeded comparison tolerance; deferring refusal until end of forward"
+            );
+            self.record_refusal(refused(format!(
+                "`{key}` differs from the function it replaces by {difference} relative to the \
+                 reference's largest magnitude, beyond the update's tolerance {}",
+                self.tolerance
+            )));
+        }
+    }
+
+    fn compared(&self) -> (usize, f32) {
+        (self.calls, self.largest)
+    }
+
+    fn enter_call(&mut self) {
+        self.comparing = true;
+    }
+
+    fn exit_call(&mut self) {
+        self.comparing = false;
+    }
+
+    fn write_debug_fields(&self, debug: &mut std::fmt::DebugStruct<'_, '_>) {
+        debug
+            .field("changed", &self.changed)
+            .field("tolerance", &self.tolerance)
+            .field("calls", &self.calls);
+    }
+
+    fn finish(&mut self) -> Result<(usize, f32)> {
+        if let Some(error) = self.refusal.take() {
+            return Err(error);
+        }
+        Ok((self.calls, self.largest))
+    }
+}
+
 /// The comparison of a runner's paired forwards: the region a compared call's shadow outputs are
 /// carved from, and the functions, the tolerance and the results of the paired forward in
 /// progress.
@@ -49,16 +162,8 @@ pub struct Comparison {
     /// Superseded page-locked buffers retained until the comparison drops so paired forwards
     /// never invoke `cuMemFreeHost` while TP ranks execute NCCL collectives.
     retired: Vec<PinnedBuffer>,
-    /// The paths of the functions the update changed: a call at a path or below one is compared.
-    changed: Vec<String>,
-    /// The largest difference a call may show (`worker_config.compare_tolerance`).
-    tolerance: f32,
-    /// Whether a call is being compared: between its [`Comparison::lend`] and its
-    /// [`Comparison::compare`].
-    comparing: bool,
-    /// The calls the paired forward in progress compared, and the largest difference among them.
-    calls: usize,
-    largest: f32,
+    /// Per-forward comparison state and deferred refusal.
+    tally: Tally,
 }
 
 impl Comparison {
@@ -72,11 +177,7 @@ impl Comparison {
             outputs: Vec::new(),
             host: None,
             retired: Vec::new(),
-            changed: Vec::new(),
-            tolerance: 0.0,
-            comparing: false,
-            calls: 0,
-            largest: 0.0,
+            tally: Tally::default(),
         }
     }
 
@@ -88,29 +189,30 @@ impl Comparison {
     /// Begins a paired forward that compares every call at the paths `changed` or below them,
     /// within `tolerance`.
     pub fn begin(&mut self, changed: Vec<String>, tolerance: f32) {
-        self.changed = changed;
-        self.tolerance = tolerance;
-        self.comparing = false;
-        self.calls = 0;
-        self.largest = 0.0;
+        self.tally.begin(changed, tolerance);
     }
 
     /// The calls the paired forward compared since it began, and the largest difference among
     /// them.
     pub fn compared(&self) -> (usize, f32) {
-        (self.calls, self.largest)
+        self.tally.compared()
+    }
+
+    /// Completes the paired forward and returns its count and largest difference, or the first
+    /// comparison refusal recorded on this rank during the forward.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal recorded by [`Comparison::candidate`] or [`Comparison::compare`] during
+    /// this paired forward.
+    pub fn finish(&mut self) -> Result<(usize, f32)> {
+        self.tally.finish()
     }
 
     /// Whether the call at `key` is computed by both sides: a call of a changed function, and not
     /// one made inside a call being compared, which its own side computes alone.
     pub fn compares(&self, key: &str) -> bool {
-        !self.comparing
-            && self.changed.iter().any(|path| {
-                key == path
-                    || key
-                        .strip_prefix(path.as_str())
-                        .is_some_and(|below| below.starts_with('/'))
-            })
+        self.tally.compares(key)
     }
 
     /// The shadow outputs of `written`, the tensors one call of a compared function writes, each
@@ -136,7 +238,7 @@ impl Comparison {
             copy(stream, output, real, bytes)?;
         }
 
-        self.comparing = true;
+        self.tally.enter_call();
         Ok(self
             .outputs
             .iter()
@@ -152,15 +254,18 @@ impl Comparison {
     ///
     /// # Errors
     ///
-    /// Tensors other than the outputs in number, size or element type, or a copy the driver
-    /// refuses.
+    /// A copy the driver refuses. Mismatched tensor count, layout, size, or dtype are recorded as
+    /// a deferred refusal surfaced by [`Comparison::finish`].
     pub fn candidate(&mut self, written: &[Operand], stream: &Stream) -> Result<()> {
         if written.len() != self.outputs.len() {
-            return Err(refused(format!(
+            let reason = format!(
                 "the candidate left {} tensors where it was lent {}",
                 written.len(),
                 self.outputs.len()
-            )));
+            );
+            tracing::warn!(%reason, "a paired forward's candidate output count mismatched; deferring refusal");
+            self.tally.record_refusal(refused(reason));
+            return Ok(());
         }
         for (left, (_, output)) in written.iter().zip(&self.outputs) {
             if left.ptr == output.ptr {
@@ -168,11 +273,12 @@ impl Comparison {
             }
             let bytes = output.byte_len()?;
             if !left.is_row_major() || left.byte_len()? != bytes || left.dtype != output.dtype {
-                return Err(refused(
-                    "the candidate's output is not row-major, or differs from its shadow output in \
-                     size or element type"
-                        .to_owned(),
-                ));
+                let reason = "the candidate's output is not row-major, or differs from its shadow \
+                     output in size or element type"
+                    .to_owned();
+                tracing::warn!(%reason, "a paired forward's candidate output mismatched; deferring refusal");
+                self.tally.record_refusal(refused(reason));
+                return Ok(());
             }
             copy(stream, output.ptr, left.ptr, bytes)?;
         }
@@ -188,10 +294,14 @@ impl Comparison {
     /// Each call is logged with its tensors, their elements and its difference: the largest
     /// `max |candidate − reference| / max |reference|` among its written tensors.
     ///
+    /// Comparison refusals (tolerance exceeded, `NaN`, mismatched tensor count/shape/dtype, or
+    /// unsupported element type) are recorded on this [`Comparison`] and surfaced by
+    /// [`Comparison::finish`] after the paired forward finishes so no rank aborts mid-forward
+    /// ahead of a tensor-parallel collective.
+    ///
     /// # Errors
     ///
-    /// A difference beyond the tolerance or not a number, tensors other than the outputs in
-    /// number, size or element type, or a copy or wait the driver refuses.
+    /// A copy or device wait the driver refuses.
     pub fn compare(
         &mut self,
         key: &str,
@@ -199,13 +309,16 @@ impl Comparison {
         written: &[Operand],
         stream: &Stream,
     ) -> Result<()> {
-        self.comparing = false;
+        self.tally.exit_call();
         if written.len() != self.outputs.len() {
-            return Err(refused(format!(
+            let reason = format!(
                 "`{key}` wrote {} tensors where its candidate was lent {}",
                 written.len(),
                 self.outputs.len()
-            )));
+            );
+            tracing::warn!(function = key, %reason, "a paired call wrote a mismatched tensor count; deferring refusal");
+            self.tally.record_refusal(refused(reason));
+            return Ok(());
         }
         let pairs: Vec<(Operand, Operand)> = written
             .iter()
@@ -213,31 +326,18 @@ impl Comparison {
             .map(|(real, (_, output))| (real.clone(), output.clone()))
             .collect();
         let elements = pairs.iter().map(|(real, _)| real.numel()).sum::<u64>();
-        let difference = self.difference(&pairs, stream)?;
-
-        tracing::info!(
-            function = key,
-            reference,
-            tensors = pairs.len(),
-            elements,
-            difference,
-            tolerance = self.tolerance,
-            "a changed function was computed by both sides on the same inputs"
-        );
-        self.calls += 1;
-        self.largest = if difference.is_nan() {
-            f32::NAN
-        } else {
-            self.largest.max(difference)
+        let difference = match self.difference(&pairs, stream) {
+            Ok(difference) => difference,
+            Err(error @ Error::Unsupported { .. }) => {
+                tracing::warn!(function = key, %error, "a paired call could not be compared; deferring refusal");
+                self.tally.record_refusal(error);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         };
 
-        if difference.is_nan() || difference > self.tolerance {
-            return Err(refused(format!(
-                "`{key}` differs from the function it replaces by {difference} relative to the \
-                 reference's largest magnitude, beyond the update's tolerance {}",
-                self.tolerance
-            )));
-        }
+        self.tally
+            .record_result(key, reference, pairs.len(), elements, difference);
         Ok(())
     }
 
@@ -349,13 +449,10 @@ impl Comparison {
 
 impl std::fmt::Debug for Comparison {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Comparison")
-            .field("capacity", &self.capacity())
-            .field("changed", &self.changed)
-            .field("tolerance", &self.tolerance)
-            .field("calls", &self.calls)
-            .finish()
+        let mut debug = formatter.debug_struct("Comparison");
+        debug.field("capacity", &self.capacity());
+        self.tally.write_debug_fields(&mut debug);
+        debug.finish()
     }
 }
 
@@ -437,8 +534,11 @@ fn values(dtype: DType, bytes: &[u8]) -> Result<Vec<f32>> {
         .map(|element| {
             Ok(match dtype {
                 DType::F32 => f32::from_ne_bytes(array(element)),
+                DType::F64 => f64::from_ne_bytes(array(element)) as f32,
                 DType::BF16 => bf16::from_ne_bytes(array(element)).to_f32(),
                 DType::F16 => f16::from_ne_bytes(array(element)).to_f32(),
+                DType::F8E4M3 => f8e4m3_to_f32(element[0]),
+                DType::I16 => i16::from_ne_bytes(array(element)) as f32,
                 DType::I32 => i32::from_ne_bytes(array(element)) as f32,
                 DType::U32 => u32::from_ne_bytes(array(element)) as f32,
                 DType::I64 => i64::from_ne_bytes(array(element)) as f32,
@@ -447,6 +547,24 @@ fn values(dtype: DType, bytes: &[u8]) -> Result<Vec<f32>> {
             })
         })
         .collect()
+}
+
+/// Decodes one OCP FP8 E4M3FN byte (`s=1, e=4 bias 7, m=3`, `0x7f`/`0xff` = NaN, no infinities)
+/// to its exact `f32` value.
+fn f8e4m3_to_f32(bits: u8) -> f32 {
+    let sign = (bits & 0x80) != 0;
+    let exp = (bits >> 3) & 0x0f;
+    let mant = bits & 0x07;
+    if exp == 0x0f && mant == 0x07 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        let mag = f32::from(mant) * (1.0_f32 / 512.0_f32);
+        return if sign { -mag } else { mag };
+    }
+    let f32_bits =
+        (u32::from(bits & 0x80) << 24) | ((u32::from(exp) + 120) << 23) | (u32::from(mant) << 20);
+    f32::from_bits(f32_bits)
 }
 
 /// The `N` bytes of one element; `element` is a chunk of exactly the element type's width.
@@ -461,7 +579,7 @@ mod tests {
     use platform::DevicePtr;
     use tensor::DType;
 
-    use super::{ALIGNMENT, bytes};
+    use super::{ALIGNMENT, bytes, values};
     use crate::Operand;
 
     /// A call's shadow outputs take each written tensor's bytes from an alignment boundary.
@@ -472,5 +590,60 @@ mod tests {
 
         assert_eq!(bytes([&output]), 300);
         assert_eq!(bytes([&output, &state]), ALIGNMENT * 2 + 129 * 4);
+    }
+
+    /// OCP FP8 E4M3FN bytes decode to exact `f32` values (normals, subnormals, signed zero, NaN).
+    #[test]
+    fn decodes_f8e4m3_values_for_shadow_comparison() {
+        let encoded = [
+            0x00_u8, // +0.0
+            0x80,    // -0.0
+            0x01,    // +2^-9 (min subnormal)
+            0x87,    // -7 * 2^-9 (max negative subnormal)
+            0x08,    // +2^-6 (min normal)
+            0x38,    // +1.0
+            0x3c,    // +1.5
+            0x7e,    // +448.0 (max finite)
+            0xfe,    // -448.0
+            0x7f,    // +NaN
+            0xff,    // -NaN
+        ];
+        let decoded = values(DType::F8E4M3, &encoded).expect("F8E4M3 values should decode");
+        assert_eq!(decoded[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(decoded[1].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(decoded[2], 1.0_f32 / 512.0);
+        assert_eq!(decoded[3], -7.0_f32 / 512.0);
+        assert_eq!(decoded[4], 1.0_f32 / 64.0);
+        assert_eq!(decoded[5], 1.0_f32);
+        assert_eq!(decoded[6], 1.5_f32);
+        assert_eq!(decoded[7], 448.0_f32);
+        assert_eq!(decoded[8], -448.0_f32);
+        assert!(decoded[9].is_nan());
+        assert!(decoded[10].is_nan());
+    }
+
+    /// A mismatch during a paired forward is deferred until `finish()` so peer TP ranks finish
+    /// all collectives before the update is rejected, and `begin()` resets any prior refusal.
+    #[test]
+    fn defers_comparison_refusal_until_finish_and_resets_on_begin() {
+        let mut tally = super::Tally::default();
+        tally.begin(vec!["op_a".into(), "op_b".into()], 0.016);
+        tally.record_result("op_a", "module", 1, 1024, 0.33);
+        // Continues counting subsequent calls without aborting mid-forward.
+        tally.record_result("op_b", "module", 1, 1024, 0.001);
+        assert_eq!(tally.compared(), (2, 0.33));
+
+        let err = tally
+            .finish()
+            .expect_err("finish must return the deferred refusal");
+        assert!(
+            err.to_string().contains("op_a") && err.to_string().contains("0.33"),
+            "unexpected refusal: {err}"
+        );
+
+        // Next paired forward resets refusal and succeeds when within tolerance.
+        tally.begin(vec!["op_a".into()], 0.016);
+        tally.record_result("op_a", "module", 1, 1024, 0.002);
+        assert_eq!(tally.finish().expect("should pass"), (1, 0.002));
     }
 }

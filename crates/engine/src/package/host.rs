@@ -176,6 +176,16 @@ pub(crate) type Select<'a> = dyn FnMut(&Tensor) -> nn::Result<Tensor> + 'a;
 /// (`uniserve::ops::Op::from_arguments`).
 pub(crate) const LAUNCH_ARGUMENTS: u32 = 1;
 
+/// Active-row snapshot of an `index_keys` plane kept for one compared call.
+struct PlaneSnapshot {
+    handle: u32,
+    plane: Tensor,
+    slots: Vec<usize>,
+    row_elems: usize,
+    pre: Tensor,
+    candidate: Option<Tensor>,
+}
+
 /// The base's side of a model's instance on a rank.
 pub(crate) struct TensorHost {
     pub(crate) tensors: Handles<Slot>,
@@ -253,6 +263,13 @@ pub(crate) struct TensorHost {
     /// were before it ran ([`Host::context_field`]): each field's view, its blocks and their
     /// snapshot, written back before the reference runs, so both sides advance the same states.
     saved: Vec<(Tensor, Vec<i64>, Tensor)>,
+    /// The index-key planes lent through `index_keys` for the forward in progress: each handle
+    /// maps to `(slot_mapping, ratio)` so a compared call that writes one of these planes in
+    /// place snapshots and compares only the batch's written slots rather than copying the full
+    /// KV pool plane into the shadow region.
+    index_planes: HashMap<u32, (Tensor, usize)>,
+    /// Active index-key plane snapshots kept for the compared call in progress.
+    saved_planes: Vec<PlaneSnapshot>,
     /// The instance of the model this host's model is prepared to replace, while an update
     /// prepares it ([`super::replaces`]): a compared call's reference is that instance's kernel
     /// where its module registers one covering the call (`Host::compare`).
@@ -573,6 +590,132 @@ fn block_operands(
     Ok((field, indices))
 }
 
+/// Unique in-bounds row indices written by a step's `slot_mapping` into an `index_keys` plane
+/// with `ratio` positions per key and `total_rows` rows.
+fn active_plane_slots(
+    slots: &Tensor,
+    ratio: usize,
+    total_rows: usize,
+    stream: &platform::Stream,
+) -> Result<Vec<usize>, String> {
+    let count = slots.elem_count();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<u32> = if !matches!(slots.device(), Device::Cpu) {
+        let operand = ops::operand(slots).map_err(|error| error.to_string())?;
+        let mut host = vec![0_u32; count];
+        // SAFETY: `host` holds `count` u32 elements and the event synchronize below finishes the
+        // copy before `host` is read.
+        unsafe {
+            platform::memcpy_async(
+                host.as_mut_ptr() as u64,
+                operand.ptr.address(),
+                count * std::mem::size_of::<u32>(),
+                stream,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let copied = platform::Event::new(platform::EventFlags::default());
+        copied.record(stream).map_err(|error| error.to_string())?;
+        copied.synchronize().map_err(|error| error.to_string())?;
+        host
+    } else {
+        slots
+            .to_vec1::<u32>()
+            .map_err(|error| format!("reading index_keys slots: {error}"))?
+    };
+
+    let step = ratio.max(1);
+    let mut unique: Vec<usize> = raw
+        .into_iter()
+        .filter(|&slot| slot != nn::NO_SLOT && (slot as i32) >= 0)
+        .map(|slot| (slot as usize) / step)
+        .filter(|&row| row < total_rows)
+        .collect();
+    unique.sort_unstable();
+    unique.dedup();
+    Ok(unique)
+}
+
+/// Copies `slots` rows (each `row_elems` contiguous elements) out of `plane` on `stream`.
+fn gather_plane_rows(
+    plane: &Tensor,
+    slots: &[usize],
+    row_elems: usize,
+    stream: &platform::Stream,
+) -> Result<Tensor, String> {
+    let snapshot = ops::empty(Shape::from(vec![slots.len(), row_elems]), plane.dtype())
+        .map_err(|error| error.to_string())?;
+    if slots.is_empty() || row_elems == 0 {
+        return Ok(snapshot);
+    }
+    let width = ops::abi::bytes(plane.dtype())
+        .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?
+        as usize;
+    let row_bytes = row_elems * width;
+    let src = ops::operand(plane)
+        .map_err(|error| error.to_string())?
+        .ptr
+        .address();
+    let dst = ops::operand(&snapshot)
+        .map_err(|error| error.to_string())?
+        .ptr
+        .address();
+    for (i, &slot) in slots.iter().enumerate() {
+        // SAFETY: `slot < total_rows` was checked by `active_plane_slots`, `plane` is contiguous,
+        // and `snapshot` holds `slots.len()` contiguous rows of `row_bytes`.
+        unsafe {
+            platform::memcpy_async(
+                dst + (i * row_bytes) as u64,
+                src + (slot * row_bytes) as u64,
+                row_bytes,
+                stream,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(snapshot)
+}
+
+/// Writes `snapshot` (from [`gather_plane_rows`]) back into `plane` at `slots` on `stream`.
+fn scatter_plane_rows(
+    plane: &Tensor,
+    slots: &[usize],
+    snapshot: &Tensor,
+    row_elems: usize,
+    stream: &platform::Stream,
+) -> Result<(), String> {
+    if slots.is_empty() || row_elems == 0 {
+        return Ok(());
+    }
+    let width = ops::abi::bytes(plane.dtype())
+        .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?
+        as usize;
+    let row_bytes = row_elems * width;
+    let dst = ops::operand(plane)
+        .map_err(|error| error.to_string())?
+        .ptr
+        .address();
+    let src = ops::operand(snapshot)
+        .map_err(|error| error.to_string())?
+        .ptr
+        .address();
+    for (i, &slot) in slots.iter().enumerate() {
+        // SAFETY: `slot < total_rows` and `snapshot` holds `slots.len()` rows of `row_bytes`.
+        unsafe {
+            platform::memcpy_async(
+                dst + (slot * row_bytes) as u64,
+                src + (i * row_bytes) as u64,
+                row_bytes,
+                stream,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// The field a convolution's window is kept in, and the field a delta rule's matrices are.
 pub(crate) const WINDOW: &str = "conv";
 pub(crate) const MATRICES: &str = "recurrent";
@@ -682,6 +825,8 @@ impl TensorHost {
             modules: Vec::new(),
             lent: Vec::new(),
             saved: Vec::new(),
+            index_planes: HashMap::new(),
+            saved_planes: Vec::new(),
             replaced: Weak::new(),
             rows: None,
             bracketed: Vec::new(),
@@ -1451,6 +1596,8 @@ impl TensorHost {
         self.requests.clear();
         self.state = None;
         self.overwritten.clear();
+        self.index_planes.clear();
+        self.saved_planes.clear();
         self.rows = None;
         self.tensors.end_call();
     }
@@ -2629,7 +2776,7 @@ impl TensorHost {
                     Argument::Write(present),
                     Argument::Integer(layer),
                     Argument::Integer(_width),
-                    Argument::Integer(_ratio),
+                    Argument::Integer(ratio),
                     Argument::Output,
                     Argument::Output,
                     Argument::Output,
@@ -2642,8 +2789,11 @@ impl TensorHost {
                     .ok_or_else(|| format!("{key}: context layer {layer} holds no index keys"))?;
                 let (tables, slots) = (pages.tables.clone(), batch.slot_mapping.clone());
 
+                let keys_handle = self.tensors.adopt(Slot::Bound(keys));
+                self.index_planes
+                    .insert(keys_handle, (slots.clone(), (*ratio).max(1) as usize));
                 Ok(vec![
-                    self.tensors.adopt(Slot::Bound(keys)),
+                    keys_handle,
                     self.tensors.adopt(Slot::Bound(tables)),
                     self.tensors.adopt(Slot::Bound(slots)),
                 ])
@@ -3153,6 +3303,9 @@ impl Host for TensorHost {
         if let Some(name) = self.read.get(&tensor).cloned() {
             self.read.insert(handle, name);
         }
+        if let Some(plane) = self.index_planes.get(&tensor).cloned() {
+            self.index_planes.insert(handle, plane);
+        }
         Ok(handle)
     }
 
@@ -3196,21 +3349,42 @@ impl Host for TensorHost {
     fn lend(&mut self, written: &[u32]) -> Result<(), String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+        self.saved_planes.clear();
         let written = &self.outputs(written);
-        let tensors = written
-            .iter()
-            .map(|&handle| self.storage(handle))
-            .collect::<Result<Vec<Tensor>, String>>()?;
-        let operands = tensors
-            .iter()
-            .map(ops::operand)
-            .collect::<ops::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
+        let mut operands = Vec::with_capacity(written.len());
+        let mut to_bind: Vec<(usize, u32, Tensor)> = Vec::new();
+
+        for (index, &handle) in written.iter().enumerate() {
+            let tensor = self.storage(handle)?;
+            if let Some((slots_tensor, ratio)) = self.index_planes.get(&handle).cloned()
+                && tensor.is_contiguous()
+                && let Some(&row_elems) = tensor.dims().last()
+                && row_elems > 0
+            {
+                let total_rows = tensor.elem_count() / row_elems;
+                let slots = active_plane_slots(&slots_tensor, ratio, total_rows, &stream)?;
+                let pre = gather_plane_rows(&tensor, &slots, row_elems, &stream)?;
+                operands.push(ops::operand(&pre).map_err(|error| error.to_string())?);
+                self.saved_planes.push(PlaneSnapshot {
+                    handle,
+                    plane: tensor,
+                    slots,
+                    row_elems,
+                    pre,
+                    candidate: None,
+                });
+                continue;
+            }
+            operands.push(ops::operand(&tensor).map_err(|error| error.to_string())?);
+            to_bind.push((index, handle, tensor));
+        }
+
         let outputs = ops::comparison::lock(&comparison)
             .lend(&operands, &stream)
             .map_err(|error| error.to_string())?;
 
-        for ((&handle, tensor), output) in written.iter().zip(tensors).zip(outputs) {
+        for (index, handle, tensor) in to_bind {
+            let output = &outputs[index];
             let lent = ops::retained(
                 output.ptr.address(),
                 tensor.dims(),
@@ -3235,9 +3409,22 @@ impl Host for TensorHost {
             block_scatter(&view, &blocks, &snapshot).map_err(|error| error.to_string())?;
         }
         if let Some((comparison, stream)) = ops::comparison::current() {
+            for snap in &mut self.saved_planes {
+                let cand = gather_plane_rows(&snap.plane, &snap.slots, snap.row_elems, &stream)?;
+                scatter_plane_rows(&snap.plane, &snap.slots, &snap.pre, snap.row_elems, &stream)?;
+                snap.candidate = Some(cand);
+            }
             let left = written
                 .iter()
                 .map(|&handle| {
+                    if let Some(cand) = self
+                        .saved_planes
+                        .iter()
+                        .find(|entry| entry.handle == handle)
+                        .and_then(|entry| entry.candidate.as_ref())
+                    {
+                        return ops::operand(cand).map_err(|error| error.to_string());
+                    }
                     self.tensor(handle)
                         .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
                 })
@@ -3272,16 +3459,25 @@ impl Host for TensorHost {
             "base"
         };
 
-        let references = written
-            .iter()
-            .map(|&handle| {
-                self.tensor(handle)
-                    .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        ops::comparison::lock(&comparison)
+        let saved_planes = std::mem::take(&mut self.saved_planes);
+        let mut ref_snapshots: Vec<Tensor> = Vec::new();
+        let mut references = Vec::with_capacity(written.len());
+        for &handle in written {
+            if let Some(saved) = saved_planes.iter().find(|entry| entry.handle == handle) {
+                let snap = gather_plane_rows(&saved.plane, &saved.slots, saved.row_elems, &stream)?;
+                references.push(ops::operand(&snap).map_err(|error| error.to_string())?);
+                ref_snapshots.push(snap);
+            } else {
+                let tensor = self.tensor(handle)?;
+                references.push(ops::operand(tensor).map_err(|error| error.to_string())?);
+            }
+        }
+        let result = ops::comparison::lock(&comparison)
             .compare(key, reference, &references, &stream)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+        drop(ref_snapshots);
+        drop(saved_planes);
+        result
     }
 
     fn module(&mut self, message: &[u8]) -> Result<u32, String> {
