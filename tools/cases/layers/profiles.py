@@ -36,7 +36,9 @@ LAYERS = [
     ("model", "06-model", "update"),
     ("context", "07-context", "update"),
     ("weights", "08-weights", "update"),
-    ("nvfp4", "09-nvfp4", "update"),
+    # Change 8 (the weights to NVFP4) and change 3 (the chunked gated delta
+    # kernel) wait for the tree to serve them: Qwen3.6's package reads no NVFP4
+    # checkpoint and GatedDeltaRule has no prefill key (common.md, cases 13:15).
     ("mesh", "10-mesh", "update"),
     ("gpu-added", "11-gpu-added", "update"),
     ("gpu-removed", "12-gpu-removed", "commit"),

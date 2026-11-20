@@ -1,21 +1,23 @@
 """Writes the packages of case 5's points under packages/.
 
-The protocol is artifacts/cases/memory/protocol.md. Every point serves one
-deployment over two nodes, rank-0 (the leader) and rank-4, Qwen3.6-35B-A3B BF16
-as four TP1 groups (rank-0 GPUs 0 and 1, rank-4 GPUs 0 and 1), with the host
-tier on, each node's peer the other node's storage server through the cluster
-directory, and Mooncake as the remote store (its master on rank-4). The points
-differ in their schedule:
+The protocol is artifacts/cases/memory/protocol.md. Qwen3.6-35B-A3B BF16 as TP1
+groups with the host tier on and Mooncake as the remote store (its master on
+rank-4). Two layouts:
 
-- `reference`: the reference schedule `pd-schedule` with one prefill group,
-  rank-0's GPU 0, and the other three decoding, so that every request is handed
-  off; the fault points' deployment;
-- `wrong-schedule`, `wrong-reclaim`: the reference reclamation order
-  `packages/reclaim` (the four groups each computing both phases) wrapped by
-  `../wrong`, which returns an illegal batch or victim with probability 0.05 per
-  call, its generator seeded 5;
-- `wrong-route`, `wrong-all`: `reference`'s schedule so wrapped, corrupting its
-  groups (the handoff choice), and every kind.
+- over two nodes, rank-0 (the leader) and rank-4, four groups (each node's GPUs
+  0 and 1), each node's peer the other node's storage server through the
+  cluster directory, every group computing both phases under the reference
+  reclamation order `packages/reclaim`: `reference` (the fault points but the
+  transfer's), and `wrong-schedule` and `wrong-reclaim`, that schedule wrapped
+  by `../wrong`, which returns an illegal batch or victim with probability 0.05
+  per call, its generator seeded 5;
+- the handoff points on rank-0 alone, its GPU 0 the prefill group and its GPU 1
+  the decode group under `pd-schedule` pinned to one prefill group: `handoff`
+  (the transfer's fault points), and `wrong-route` and `wrong-all`, that
+  schedule wrapped, corrupting its groups (the handoff choice), and every kind.
+
+`restart-1` and `restart-2` are `reference` with a daemon's own option changed,
+the state-holding process restarted in place by its exec.
 
 Run from anywhere: `python3 packages.py`.
 """
@@ -44,7 +46,8 @@ RECLAIM = "reclaim::Reclaim"
 # Each point's inner schedule and the kinds of `wrong::Kind` the wrapper
 # corrupts (none: the schedule unwrapped).
 POINTS = {
-    "reference": (DISAGGREGATED, []),
+    "reference": (RECLAIM, []),
+    "handoff": (DISAGGREGATED, []),
     "wrong-schedule": (RECLAIM, ["Schedule"]),
     "wrong-reclaim": (RECLAIM, ["Reclaim"]),
     "wrong-route": (DISAGGREGATED, ["Route"]),
@@ -54,7 +57,10 @@ POINTS = {
 # option changed (update_config.baseline 60 -> 61 -> 62), the daemon's exec.
 RESTARTS = {"restart-1": 61, "restart-2": 62}
 
+# The groups of the two nodes, and of the handoff points on rank-0 alone: its
+# GPU 0 the prefill group, its GPU 1 the decode group.
 GROUPS = ["rank-0/cuda:0", "rank-0/cuda:1", "rank-4/cuda:0", "rank-4/cuda:1"]
+HANDOFF = ["rank-0/cuda:0", "rank-0/cuda:1"]
 MOONCAKE = (
     '{ master = "10.244.19.78:50281", metadata = "P2PHANDSHAKE", '
     "segment_gib = 64 }"
@@ -64,6 +70,7 @@ MOONCAKE = (
 def cargo_toml(
     name: str, inner: str, kinds: list[str], baseline: int | None = None
 ) -> str:
+    groups = GROUPS if inner == RECLAIM else HANDOFF
     lines = [
         "# Case 5 of specs/design.md §13.5 "
         "(artifacts/cases/memory/protocol.md),",
@@ -92,8 +99,10 @@ def cargo_toml(
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
         "mem_fraction_static = 0.85",
-        'hosts = ["rank-0", "rank-4"]',
-        f"data_parallel_size = {len(GROUPS)}",
+        'hosts = ["rank-0", "rank-4"]'
+        if inner == RECLAIM
+        else 'hosts = ["rank-0"]',
+        f"data_parallel_size = {len(groups)}",
         "",
         "[package.metadata.uniserve.admin_config]",
         'host = "127.0.0.1"',
@@ -121,7 +130,7 @@ def cargo_toml(
         "# on the host's own disk.",
         'buffer_pool_trace = "/var/tmp/cases-memory/trace"',
     ]
-    for i, ranks in enumerate(GROUPS):
+    for i, ranks in enumerate(groups):
         lines += [
             "",
             "[[package.metadata.uniserve.worker_groups]]",

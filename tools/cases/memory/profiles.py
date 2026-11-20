@@ -11,7 +11,8 @@ sampling, on a fresh deployment:
   schedules wrapped by `../wrong`, no change;
 - `fault-<name>` (point 3), on the `reference` deployment, each fault at
   t = 120 s and again at t = 360 s;
-- `slice`: `wrong-all` for 180 s, a short point that probes the setup.
+- `slice`: `wrong-schedule` for 180 s, a short point that probes the two
+  nodes' setup.
 """
 
 from __future__ import annotations
@@ -32,13 +33,17 @@ FAULTS = {
     "cancel-transfer": ("cancel", (8, "newest")),
     "peer-killed": ("signal", ("rank-4", "daemon", "KILL")),
     "connector-killed": ("signal", ("rank-0", "connector", "KILL")),
-    "task-stopped": ("signal", ("rank-4", "transfer", "STOP", "70", "CONT")),
+    "task-stopped": ("signal", ("rank-0", "transfer", "STOP", "70", "CONT")),
     "daemon-stopped": ("signal", ("rank-0", "daemon", "STOP", "1", "CONT")),
     "daemon-restarted": ("update", ("restart-1", "restart-2")),
     "daemon-killed": ("signal", ("rank-0", "daemon", "KILL")),
     "engine-stopped": ("signal", ("rank-0", "engine", "STOP", "1", "CONT")),
     "engine-killed": ("signal", ("rank-0", "engine", "KILL")),
 }
+
+
+# The fault points served by the handoff layout: the transfer's.
+HANDOFF_FAULTS = {"cancel-transfer", "task-stopped"}
 
 
 def benchmark(
@@ -140,15 +145,17 @@ def main() -> None:
         'root = "."',
         "",
     ]
-    for name in ["reference", *WRONG]:
+    for name in ["reference", "handoff", *WRONG]:
         lines += server(name, tree)
     for name in WRONG:
         lines += benchmark(name, tree, name)
     # A short point of the setup: the deployment of every kind of illegal value.
-    lines += benchmark("slice", tree, "wrong-all", 180.0)
+    lines += benchmark("slice", tree, "wrong-schedule", 180.0)
     for name, (kind, arguments) in FAULTS.items():
         point = f"fault-{name}"
-        lines += benchmark(point, tree, "reference")
+        # The transfer's faults are the handoff points' (rank-0's two groups).
+        on = "handoff" if name in HANDOFF_FAULTS else "reference"
+        lines += benchmark(point, tree, on)
         lines += faults(point, kind, arguments, tree)
     (HERE / "profiles.toml").write_text("\n".join(lines))
 
