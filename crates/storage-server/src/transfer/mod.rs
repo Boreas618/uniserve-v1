@@ -92,9 +92,9 @@ use rustix::event::{PollFd, PollFlags, poll};
 pub use calibration::Calibration;
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
-use network::{Direction, Inbound, Lease, Network, Sources};
+use network::{Direction, Inbound, Lease, Network};
 use storage::{Fabric, Mapping};
-use threads::{CopyThreads, End, Piece, Policy, Runner, ThreadKey};
+use threads::{CopyThreads, End, Piece, Policy, Runner, Sources, ThreadKey};
 
 /// How the Transfer Server copies: what its server tells it when it starts it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -494,7 +494,7 @@ impl TransferServer {
                     writable,
                     descriptor,
                     &self.gpus,
-                    Arc::clone(&self.contexts),
+                    self.contexts.forget_hook(),
                 );
                 self.allocations.insert(allocation, Arc::new(mapped));
             }
@@ -614,11 +614,10 @@ impl TransferServer {
                     region,
                     transport,
                 } => self.given(&copy.destination).and_then(|destination| {
-                    let hold = match destination.end {
-                        LinkEnd::Device { .. } => {
-                            Some(self.hold(&mut holds, destination.device()?)?)
-                        }
-                        _ => None,
+                    let hold = if destination.is_device() {
+                        Some(self.hold(&mut holds, destination.device()?)?)
+                    } else {
+                        None
                     };
                     inbound.push(Inbound {
                         endpoint: endpoint.clone(),
@@ -649,11 +648,10 @@ impl TransferServer {
                         unreachable!("matched as another host's region");
                     };
                     self.given(&copy.source).and_then(|source| {
-                        let hold = match source.end {
-                            LinkEnd::Device { .. } => {
-                                Some(self.hold(&mut holds, source.device()?)?)
-                            }
-                            _ => None,
+                        let hold = if source.is_device() {
+                            Some(self.hold(&mut holds, source.device()?)?)
+                        } else {
+                            None
                         };
                         inbound.push(Inbound {
                             endpoint: endpoint.clone(),
@@ -693,7 +691,7 @@ impl TransferServer {
         self.exposing.insert(task, Arc::clone(&cancelled));
         let network = Arc::clone(&self.network);
         self.helpers.spawn(move || {
-            let pieces = network.pieces(task, inbound, &cancelled).map(|mut sources| {
+            let pieces = threads::pieces(&network, task, inbound, &cancelled).map(|mut sources| {
                 pieces.append(&mut sources.pieces);
                 Sources {
                     pieces,
@@ -734,9 +732,10 @@ impl TransferServer {
             .iter()
             .map(|allocation| {
                 let mapped = self.given(allocation)?;
-                let hold = match mapped.end {
-                    LinkEnd::Device { .. } => Some(self.hold(&mut holds, mapped.device()?)?),
-                    _ => None,
+                let hold = if mapped.is_device() {
+                    Some(self.hold(&mut holds, mapped.device()?)?)
+                } else {
+                    None
                 };
                 Ok((mapped, hold))
             })
@@ -925,7 +924,7 @@ impl TransferServer {
     ) -> Result<End, String> {
         match (side, runner) {
             (Side::Given(mapped), _) => {
-                let gpu = match (&mapped.end, runner) {
+                let gpu = match (mapped.link_end(), runner) {
                     (LinkEnd::Device { .. }, _) => Some(mapped.device()?),
                     (LinkEnd::Host, Runner::Device(device)) => Some(device),
                     _ => None,
@@ -986,9 +985,7 @@ impl TransferServer {
     /// The runner's copy engines must address both.
     fn runner(&self, source: &Side, destination: &Side) -> Result<Runner, String> {
         let local = |side: &Side| match side {
-            Side::Given(mapped) if matches!(mapped.end, LinkEnd::Device { .. }) => {
-                mapped.device().map(Some)
-            }
+            Side::Given(mapped) if mapped.is_device() => mapped.device().map(Some),
             _ => Ok(None),
         };
         let runner = match (local(destination)?, local(source)?) {
@@ -999,7 +996,7 @@ impl TransferServer {
         if let Runner::Device(device) = runner {
             for side in [source, destination] {
                 if let Side::Given(mapped) = side
-                    && matches!(mapped.end, LinkEnd::Device { .. })
+                    && mapped.is_device()
                     && !mapped.readable_by(device)
                 {
                     let reader = self.gpus.by_device(device).map_or_else(
@@ -1008,7 +1005,7 @@ impl TransferServer {
                     );
                     return Err(format!(
                         "{reader} cannot address the storage of {}",
-                        storage_name(&mapped.end)
+                        storage_name(&mapped.link_end())
                     ));
                 }
             }
@@ -1087,7 +1084,7 @@ enum Side {
 impl Side {
     fn end(&self) -> LinkEnd {
         match self {
-            Side::Given(mapped) => mapped.end.clone(),
+            Side::Given(mapped) => mapped.link_end(),
             Side::Fabric { gpu, .. } => LinkEnd::Device { gpu: *gpu },
         }
     }

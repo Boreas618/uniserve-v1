@@ -23,9 +23,9 @@ use std::path::Path;
 use storage::protocol::Key;
 use storage::runtime::{GroupId, Lender, OwnerId, Request, RequestId, Stamps, Tier};
 
-use super::replay::{SessionNames, apply, classes, copies_asked, layout, stated, stated_input};
+use super::replay::{SessionNames, apply, copies_asked, stated_input};
 use super::trace::Input;
-use super::{BufferPool, Class, Copy, Group, Memories, Target};
+use super::{BufferPool, Class, ClientId, Copy, Group, Memories, Target};
 
 const KV: u8 = 0;
 const TRAJECTORY: u8 = 1;
@@ -563,7 +563,7 @@ impl Driver {
         // The key may be evicted for an allocation, as the model evicts a
         // shared block without a pin when its region has no free unit.
         let mut names = SessionNames::default();
-        names.update(&pool);
+        names.update(&pool.open_sessions());
         let mut driver = Self {
             shape,
             pool,
@@ -687,7 +687,7 @@ impl Driver {
         );
 
         let mut names = SessionNames::default();
-        names.update(&pool);
+        names.update(&pool.open_sessions());
         let mut driver = Self {
             shape,
             pool,
@@ -707,7 +707,97 @@ impl Driver {
         }
         Ok(driver)
     }
+}
 
+impl BufferPool {
+    /// Whether `client` currently has an open session.
+    fn has_session(&self, client: ClientId) -> bool {
+        self.sessions.contains_key(&client)
+    }
+
+    /// The `completed` word last read for `group` of `client`, if open.
+    fn group_completed(&self, client: ClientId, group: GroupId) -> Option<u64> {
+        self.groups
+            .get(&(client, group))
+            .map(|found| found.completed)
+    }
+
+    /// Forces `completed` for `group` of `client` (used to forge an illegal transition).
+    fn set_group_completed(
+        &mut self,
+        client: ClientId,
+        group: GroupId,
+        value: u64,
+    ) -> Result<(), String> {
+        match self.groups.get_mut(&(client, group)) {
+            Some(found) => {
+                found.completed = value;
+                Ok(())
+            }
+            None => Err("the forged transition's group is not open".to_owned()),
+        }
+    }
+
+    /// Current units in `region`.
+    fn region_units(&self, region: u8) -> u32 {
+        self.regions[usize::from(region)].units()
+    }
+
+    /// Whether `epoch` is currently on trial (`Some(true)`), committed (`Some(false)`), or absent.
+    fn trial_state(&self, epoch: u64) -> Option<bool> {
+        self.trial.get(&epoch).copied()
+    }
+
+    /// Whether `task` is an active import task.
+    fn has_import(&self, task: &((u32, u16), RequestId)) -> bool {
+        self.imports.contains_key(task)
+    }
+
+    /// The copies in flight by the request that started each: those a worker runs, or the tasks
+    /// (including an import of no page).
+    fn in_flight(&self, tasks: bool) -> Vec<((u32, u16), RequestId)> {
+        let of_kind = |id: &((u32, u16), RequestId), copies: &Vec<Copy>| {
+            let import = self.imports.contains_key(id);
+            if tasks {
+                import || copies.first().is_some_and(|copy| copy.deadline.is_some())
+            } else {
+                !import && copies.first().is_some_and(|copy| copy.deadline.is_none())
+            }
+        };
+        let mut found: Vec<_> = self
+            .copies
+            .iter()
+            .filter(|(id, copies)| of_kind(id, copies))
+            .map(|(id, _)| *id)
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// Whether a prefetch or a put is in flight.
+    fn has_tier_task(&self) -> bool {
+        let tier = |copies: &Vec<Copy>| {
+            matches!(
+                copies.first(),
+                Some(Copy {
+                    to: Target::Entry { .. },
+                    deadline: Some(_),
+                    ..
+                })
+            )
+        };
+        self.copies.values().any(tier)
+    }
+
+    /// Appends each region's returned-row order to `identity`.
+    fn append_returned_rows(&self, identity: &mut String) {
+        for (id, region) in self.regions.iter().enumerate() {
+            let _ = write!(identity, "\n# rows {id} {:?}", region.returned());
+        }
+    }
+}
+
+impl Driver {
     /// Whether the shape has a second session: an update's target, or a
     /// session beside the serving one.
     fn two_sessions(&self) -> bool {
@@ -716,7 +806,7 @@ impl Driver {
 
     /// Whether the target's session, or the session beside, is open.
     fn target_open(&self) -> bool {
-        self.two_sessions() && self.pool.sessions.contains_key(&TARGET)
+        self.two_sessions() && self.pool.has_session(TARGET)
     }
 
     /// The queue pair an owner of the shape's numbering takes requests on,
@@ -756,50 +846,24 @@ impl Driver {
     /// copies its completions ask for.
     fn act(&mut self, input: &Input) -> Result<(), String> {
         apply(&mut self.pool, input)?;
-        self.names.update(&self.pool);
-        for (_, _, completion) in self.pool.completions() {
+        self.names.update(&self.pool.open_sessions());
+        while let Some((_, _, completion)) = self.pool.next_completion() {
             self.copies += copies_asked(&completion);
         }
-        self.pool.started();
-        self.pool.stopped();
+        while self.pool.next_started().is_some() {}
+        while self.pool.next_stopped().is_some() {}
         Ok(())
     }
 
     /// The copies in flight by the request that started each: those an
     /// worker runs, or the tasks, an import of no page among them.
     fn in_flight(&self, tasks: bool) -> Vec<((u32, u16), RequestId)> {
-        let of_kind = |id: &((u32, u16), RequestId), copies: &Vec<Copy>| {
-            let import = self.pool.imports.contains_key(id);
-            if tasks {
-                import || copies.first().is_some_and(|copy| copy.deadline.is_some())
-            } else {
-                !import && copies.first().is_some_and(|copy| copy.deadline.is_none())
-            }
-        };
-        let mut found: Vec<_> = self
-            .pool
-            .copies
-            .iter()
-            .filter(|(id, copies)| of_kind(id, copies))
-            .map(|(id, _)| *id)
-            .collect();
-        found.sort_unstable();
-        found
+        self.pool.in_flight(tasks)
     }
 
     /// Whether a prefetch or a put is in flight.
     fn tier_task(&self) -> bool {
-        let tier = |copies: &Vec<Copy>| {
-            matches!(
-                copies.first(),
-                Some(Copy {
-                    to: Target::Entry { .. },
-                    deadline: Some(_),
-                    ..
-                })
-            )
-        };
-        self.pool.copies.values().any(tier)
+        self.pool.has_tier_task()
     }
 
     /// The steps the model's environment can take in this state.
@@ -813,7 +877,7 @@ impl Driver {
             if self.two_sessions() && owner == 2 && !self.target_open() {
                 continue;
             }
-            if owner == 1 && !self.pool.sessions.contains_key(&SESSION) {
+            if owner == 1 && !self.pool.has_session(SESSION) {
                 continue;
             }
             steps.extend((0..shape.groups).map(|group| Step::Attach(owner, group)));
@@ -862,8 +926,11 @@ impl Driver {
                 steps.push(Step::Store(group));
             }
             for client in [SESSION, TARGET] {
-                let found = self.pool.groups.get(&(client, GroupId(group)));
-                if found.is_some_and(|found| found.completed < MAX_COMPLETED) {
+                if self
+                    .pool
+                    .group_completed(client, GroupId(group))
+                    .is_some_and(|completed| completed < MAX_COMPLETED)
+                {
                     steps.push(Step::Advance(client, group));
                 }
             }
@@ -879,7 +946,7 @@ impl Driver {
                 if region != UNITS && !self.target_open() {
                     continue;
                 }
-                let now = self.pool.regions[usize::from(region)].units();
+                let now = self.pool.region_units(region);
                 if now > 0 {
                     steps.push(Step::Resize(region, now - 1));
                 }
@@ -887,7 +954,7 @@ impl Driver {
                     steps.push(Step::Resize(region, now + 1));
                 }
             }
-            match self.pool.trial.get(&2) {
+            match self.pool.trial_state(2) {
                 Some(true) if self.target_open() => steps.push(Step::Publish),
                 Some(true) => steps.push(Step::RollBack),
                 _ => {}
@@ -902,7 +969,7 @@ impl Driver {
                 &[SESSION, TARGET]
             };
             for client in losable {
-                if self.pool.sessions.contains_key(client) {
+                if self.pool.has_session(*client) {
                     steps.push(Step::Close(*client));
                 }
             }
@@ -923,7 +990,7 @@ impl Driver {
         }
         for (index, task) in self.in_flight(true).into_iter().enumerate() {
             // An import's task copies no keys: it ends.
-            if !self.pool.imports.contains_key(&task) {
+            if !self.pool.has_import(&task) {
                 steps.push(Step::Done(index));
             }
             steps.extend([Step::Ended(index, true), Step::Ended(index, false)]);
@@ -1083,7 +1150,10 @@ impl Driver {
                 tier: Tier::Remote,
             },
             Step::Advance(client, group) => {
-                let completed = self.pool.groups[&(client, GroupId(group))].completed;
+                let completed = self
+                    .pool
+                    .group_completed(client, GroupId(group))
+                    .unwrap_or(0);
                 return self.acted(Input::Completed(client, GroupId(group), completed + 1));
             }
             Step::Resize(region, units) => Request::Resize { region, units },
@@ -1110,11 +1180,9 @@ impl Driver {
         let owners: Vec<_> = (1..=self.shape.owners)
             .map(|number| self.queue_of(number))
             .collect();
-        stated(&self.pool, &self.names, &owners, self.copies)
+        self.pool.replay_stated(&self.names, &owners, self.copies)
     }
-}
 
-impl Driver {
     /// What tells two states of the enumeration apart: the state in the
     /// model's terms, and what the model does not state and a later step
     /// depends on, in lines that start with `#`, which the states for the
@@ -1122,45 +1190,115 @@ impl Driver {
     /// any row; the buffer pool keeps a key's class and the order in which
     /// rows were given back.
     fn identity(&self) -> String {
-        let mut identity = format!("{}\n{}", self.state(), classes(&self.pool, &self.names));
-        for (id, region) in self.pool.regions.iter().enumerate() {
-            let _ = write!(identity, "\n# rows {id} {:?}", region.returned());
-        }
+        let mut identity = format!(
+            "{}\n{}",
+            self.state(),
+            self.pool.replay_classes(&self.names)
+        );
+        self.pool.append_returned_rows(&mut identity);
         identity
     }
-}
 
-/// A transition the model does not allow, made by hand: a commit takes
-/// effect while the stamp it waits for is not reached (R3). The step check
-/// of `tools/verification/buffer-pool/scripts/agreement_steps.sh` is to report it.
-fn forged() -> Result<String, String> {
-    let mut driver = Driver::new(SHAPES[0])?;
-    driver.apply(Step::Attach(1, 0))?;
-    driver.apply(Step::Allocate(1))?;
-    let before = driver.state();
+    /// A transition the model does not allow, made by hand: a commit takes
+    /// effect while the stamp it waits for is not reached (R3). The step check
+    /// of `tools/verification/buffer-pool/scripts/agreement_steps.sh` is to report it.
+    fn forged() -> Result<String, String> {
+        let mut driver = Self::new(SHAPES[0])?;
+        driver.apply(Step::Attach(1, 0))?;
+        driver.apply(Step::Allocate(1))?;
+        let before = driver.state();
 
-    // The commit waits for the stamp 1 of the group; it is made due with
-    // `completed` at 1 and left with `completed` at 0.
-    let commit = driver.apply(Step::Commit(1, 1))?;
-    let group = (SESSION, GroupId(0));
-    let completed = |driver: &mut Driver, value| match driver.pool.groups.get_mut(&group) {
-        Some(found) => {
-            found.completed = value;
-            Ok(())
+        // The commit waits for the stamp 1 of the group; it is made due with
+        // `completed` at 1 and left with `completed` at 0.
+        let commit = driver.apply(Step::Commit(1, 1))?;
+        driver
+            .pool
+            .set_group_completed(SESSION, GroupId(0), MAX_COMPLETED)?;
+        driver.pool.settle();
+        driver.pool.set_group_completed(SESSION, GroupId(0), 0)?;
+        driver.pool.settle_counts();
+        while driver.pool.next_completion().is_some() {}
+        Ok(format!(
+            "{}state 0\n{before}\n\nstate 1\n{}\n\nstep 0 1 {}\n",
+            driver.pool.replay_layout(&SessionNames::default()),
+            driver.state(),
+            stated_input(&driver.pool, &SessionNames::default(), &commit)
+        ))
+    }
+
+    /// Every request sequence of one configuration ([`enumerate`]): the distinct states reached
+    /// and the distinct transitions between two of them.
+    fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<(usize, usize), String> {
+        let start = Self::new(shape)?;
+        let layout = start.pool.replay_layout(&SessionNames::default());
+        let mut index = BTreeMap::from([(start.identity(), 0usize)]);
+        let mut frontier = VecDeque::from([(0usize, start)]);
+        let mut transitions = BTreeSet::new();
+        let mut steps = BTreeSet::new();
+        let mut most_copies = 0;
+
+        while let Some((source, from)) = frontier.pop_front() {
+            for step in from.steps() {
+                let mut driver = from.duplicate()?;
+                let input = driver.apply(step)?;
+                if let Err(inconsistency) = driver.pool.check() {
+                    return Err(format!(
+                        "{}: {inconsistency} after {step:?} from\n{}",
+                        shape.name,
+                        from.state()
+                    ));
+                }
+                most_copies = most_copies.max(driver.copies);
+
+                let known = index.len();
+                let target = *index.entry(driver.identity()).or_insert(known);
+                if target == known {
+                    frontier.push_back((target, driver));
+                }
+                if target != source {
+                    transitions.insert((source, target));
+                    steps.insert((
+                        source,
+                        target,
+                        stated_input(&from.pool, &from.names, &input),
+                    ));
+                }
+            }
         }
-        None => Err("the forged transition's group is not open".to_owned()),
-    };
-    completed(&mut driver, MAX_COMPLETED)?;
-    driver.pool.settle();
-    completed(&mut driver, 0)?;
-    driver.pool.settle_counts();
-    driver.pool.completions();
-    Ok(format!(
-        "{}state 0\n{before}\n\nstate 1\n{}\n\nstep 0 1 {}\n",
-        layout(&driver.pool, &SessionNames::default()),
-        driver.state(),
-        stated_input(&driver.pool, &SessionNames::default(), &commit)
-    ))
+        if most_copies < shape.copies {
+            return Err(format!(
+                "{}: the sequences made at most {most_copies} copies, short of the bound {}",
+                shape.name, shape.copies
+            ));
+        }
+
+        if let Some(directory) = directory {
+            let mut states: Vec<(&String, &usize)> = index.iter().collect();
+            states.sort_unstable_by_key(|(_, number)| **number);
+            let (mut text, mut with_inputs) = (String::new(), layout);
+            for (state, number) in states {
+                let stated: Vec<&str> = state
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .collect();
+                let _ = writeln!(text, "state {number}\n{}\n", stated.join("\n"));
+                let lines: Vec<&str> = state.lines().filter(|line| !line.is_empty()).collect();
+                let _ = writeln!(with_inputs, "state {number}\n{}\n", lines.join("\n"));
+            }
+            for (source, target) in &transitions {
+                let _ = writeln!(text, "step {source} {target}");
+            }
+            for (source, target, input) in &steps {
+                let _ = writeln!(with_inputs, "step {source} {target} {input}");
+            }
+            for (extension, contents) in [("txt", text), ("steps", with_inputs)] {
+                let path = directory.join(format!("{}.{extension}", shape.name));
+                std::fs::write(&path, contents)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+            }
+        }
+        Ok((index.len(), transitions.len()))
+    }
 }
 
 /// The names of the configurations, in the order [`enumerate`] takes them.
@@ -1203,87 +1341,14 @@ pub fn enumerate(
         .filter(|shape| names.is_empty() || names.iter().any(|name| name == shape.name));
     let mut reached = Vec::new();
     for shape in chosen {
-        reached.push((shape.name, enumerate_shape(*shape, states)?));
+        reached.push((shape.name, Driver::enumerate_shape(*shape, states)?));
     }
     if let Some(directory) = states {
         let path = directory.join("forged.steps");
-        std::fs::write(&path, forged()?).map_err(|error| format!("{}: {error}", path.display()))?;
+        std::fs::write(&path, Driver::forged()?)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
     }
     Ok(reached)
-}
-
-/// Every request sequence of one configuration ([`enumerate`]): the distinct states reached and
-/// the distinct transitions between two of them.
-fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<(usize, usize), String> {
-    let start = Driver::new(shape)?;
-    let layout = layout(&start.pool, &SessionNames::default());
-    let mut index = BTreeMap::from([(start.identity(), 0usize)]);
-    let mut frontier = VecDeque::from([(0usize, start)]);
-    let mut transitions = BTreeSet::new();
-    let mut steps = BTreeSet::new();
-    let mut most_copies = 0;
-
-    while let Some((source, from)) = frontier.pop_front() {
-        for step in from.steps() {
-            let mut driver = from.duplicate()?;
-            let input = driver.apply(step)?;
-            if let Err(inconsistency) = driver.pool.check() {
-                return Err(format!(
-                    "{}: {inconsistency} after {step:?} from\n{}",
-                    shape.name,
-                    from.state()
-                ));
-            }
-            most_copies = most_copies.max(driver.copies);
-
-            let known = index.len();
-            let target = *index.entry(driver.identity()).or_insert(known);
-            if target == known {
-                frontier.push_back((target, driver));
-            }
-            if target != source {
-                transitions.insert((source, target));
-                steps.insert((
-                    source,
-                    target,
-                    stated_input(&from.pool, &from.names, &input),
-                ));
-            }
-        }
-    }
-    if most_copies < shape.copies {
-        return Err(format!(
-            "{}: the sequences made at most {most_copies} copies, short of the bound {}",
-            shape.name, shape.copies
-        ));
-    }
-
-    if let Some(directory) = directory {
-        let mut states: Vec<(&String, &usize)> = index.iter().collect();
-        states.sort_unstable_by_key(|(_, number)| **number);
-        let (mut text, mut with_inputs) = (String::new(), layout);
-        for (state, number) in states {
-            let stated: Vec<&str> = state
-                .lines()
-                .filter(|line| !line.starts_with('#'))
-                .collect();
-            let _ = writeln!(text, "state {number}\n{}\n", stated.join("\n"));
-            let lines: Vec<&str> = state.lines().filter(|line| !line.is_empty()).collect();
-            let _ = writeln!(with_inputs, "state {number}\n{}\n", lines.join("\n"));
-        }
-        for (source, target) in &transitions {
-            let _ = writeln!(text, "step {source} {target}");
-        }
-        for (source, target, input) in &steps {
-            let _ = writeln!(with_inputs, "step {source} {target} {input}");
-        }
-        for (extension, contents) in [("txt", text), ("steps", with_inputs)] {
-            let path = directory.join(format!("{}.{extension}", shape.name));
-            std::fs::write(&path, contents)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-        }
-    }
-    Ok((index.len(), transitions.len()))
 }
 
 #[cfg(test)]

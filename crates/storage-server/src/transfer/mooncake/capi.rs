@@ -30,56 +30,13 @@ pub(crate) const INVALID_BATCH: BatchId = u64::MAX;
 pub(crate) const OPCODE_READ: c_int = 0;
 pub(crate) const OPCODE_WRITE: c_int = 1;
 
-/// `transfer_status::status`: a transfer still under way, and the states it ends in.
+/// `transfer_status::status`: a transfer still under way, or completed.
 pub(crate) const STATUS_WAITING: c_int = 0;
 pub(crate) const STATUS_PENDING: c_int = 1;
-pub(crate) const STATUS_INVALID: c_int = 2;
-pub(crate) const STATUS_CANCELED: c_int = 3;
 pub(crate) const STATUS_COMPLETED: c_int = 4;
-pub(crate) const STATUS_TIMEOUT: c_int = 5;
-pub(crate) const STATUS_FAILED: c_int = 6;
 
 /// `ERR_BATCH_BUSY`: a batch whose transfers have not all ended cannot be freed.
 pub(crate) const ERR_BATCH_BUSY: c_int = -4;
-
-/// The name of a transfer status, as `transfer_engine_c.h` names it.
-pub(crate) fn status_name(status: c_int) -> &'static str {
-    match status {
-        STATUS_WAITING => "WAITING",
-        STATUS_PENDING => "PENDING",
-        STATUS_INVALID => "INVALID",
-        STATUS_CANCELED => "CANCELED",
-        STATUS_COMPLETED => "COMPLETED",
-        STATUS_TIMEOUT => "TIMEOUT",
-        STATUS_FAILED => "FAILED",
-        _ => "unknown status",
-    }
-}
-
-/// The name of a return code, as `include/error.h` names it.
-pub(crate) fn code_name(code: c_int) -> &'static str {
-    match code {
-        0 => "OK",
-        -1 => "ERR_INVALID_ARGUMENT",
-        -2 => "ERR_TOO_MANY_REQUESTS",
-        -3 => "ERR_ADDRESS_NOT_REGISTERED",
-        ERR_BATCH_BUSY => "ERR_BATCH_BUSY",
-        -6 => "ERR_DEVICE_NOT_FOUND",
-        -7 => "ERR_ADDRESS_OVERLAPPED",
-        -101 => "ERR_DNS",
-        -102 => "ERR_SOCKET",
-        -103 => "ERR_MALFORMED_JSON",
-        -104 => "ERR_REJECT_HANDSHAKE",
-        -200 => "ERR_METADATA",
-        -201 => "ERR_ENDPOINT",
-        -202 => "ERR_CONTEXT",
-        -300 => "ERR_NUMA",
-        -301 => "ERR_CLOCK",
-        -302 => "ERR_MEMORY",
-        -303 => "ERR_NOT_IMPLEMENTED",
-        _ => "unknown code",
-    }
-}
 
 /// `struct transfer_request`: one contiguous transfer between `source`, an address of this
 /// engine's registered storage, and `target_offset`, an address of the segment `target_id`'s

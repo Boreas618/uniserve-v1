@@ -65,17 +65,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ::storage::Client;
-use ::storage::protocol::{FabricExport, Link, LinkEnd, Region, Registration, TaskFailure};
+use ::storage::protocol::{FabricExport, LinkEnd, Region, Registration, TaskFailure};
 use ::storage::settings::Transports;
-use platform::DeviceId;
 use scheduling::kv::Transport;
 
-use super::calibration::RemotePath;
 use super::contexts::Hold;
 use super::mooncake;
 use super::nixl;
-use super::storage::{Fabric, Mapping};
-use super::threads::{End, Piece, Runner, ThreadKey};
+use super::storage::Mapping;
 
 /// The process's NIXL agent and its connections to other hosts' Storage
 /// Servers.
@@ -146,7 +143,10 @@ impl Drop for HostGuard<'_> {
 impl HostSlot {
     /// Acquires exclusive ownership of this peer's connection, returning immediately with an
     /// error if `cancelled` becomes set while waiting.
-    fn acquire(&self, cancelled: Option<&AtomicBool>) -> Result<HostGuard<'_>, (TaskFailure, String)> {
+    fn acquire(
+        &self,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<HostGuard<'_>, (TaskFailure, String)> {
         let mut state = ::service::lock(&self.state);
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -250,12 +250,8 @@ pub(super) struct Lease {
     exposure: u64,
 }
 
-/// A task's pieces from other hosts, each on its copy thread, and the exposures
-/// it ends when it ends.
-pub(super) struct Sources {
-    pub(super) pieces: Vec<(ThreadKey, Piece)>,
-    pub(super) leases: Vec<Lease>,
-}
+/// Exposed remote regions indexed by `(endpoint, deployment, transport, region)`.
+pub(super) type ExposedSources = HashMap<(String, String, Transport, Region), Arc<Source>>;
 
 /// A failure of this host's part of a READ: a registration, a GPU context, the
 /// agent, a span that does not fit. A failure of a task's sources on other
@@ -326,7 +322,8 @@ impl Network {
     pub(super) fn agent(&self) -> Result<&nixl::Agent, String> {
         self.agent
             .get_or_init(|| {
-                let name = agent_name().map_err(|error| format!("naming a NIXL agent: {error}"))?;
+                let name =
+                    nixl::agent_name().map_err(|error| format!("naming a NIXL agent: {error}"))?;
                 let backend = nixl::Backend::of_host(self.transports)
                     .map_err(|error| format!("starting a NIXL agent: {error}"))?;
                 let agent = nixl::Agent::new(&name, &backend)
@@ -338,24 +335,18 @@ impl Network {
             .map_err(Clone::clone)
     }
 
-    /// The pieces of task `task`'s moves from other hosts, each on the copy thread
-    /// of its link from the source host's storage, and the exposures the task
-    /// ends when it ends: every host exposes the task's regions there in one
-    /// request per deployment, and every destination is registered with this
-    /// agent, so a task whose sources or destinations cannot be read or
-    /// written fails before its first READ, ending the exposures it got.
-    /// Blocks on the other hosts' responses and on the destinations' GPU
-    /// contexts.
-    pub(super) fn pieces(
+    /// Asks each peer host referenced by `moves` to expose its regions (deduplicated per
+    /// endpoint, deployment, and transport), returning the resolved remote sources and the
+    /// exposure leases to release when the task ends. On error, releases any exposures already
+    /// acquired.
+    pub(super) fn expose_sources(
         &self,
-        task: u64,
-        moves: Vec<Inbound>,
+        moves: &[Inbound],
         cancelled: &AtomicBool,
-    ) -> Result<Sources, (TaskFailure, String)> {
+    ) -> Result<(ExposedSources, Vec<Lease>), (TaskFailure, String)> {
         let mut leases = Vec::new();
-        let pieces = self.expose_moves(task, moves, cancelled, &mut leases);
-        match pieces {
-            Ok(pieces) => Ok(Sources { pieces, leases }),
+        match self.expose_wanted(moves, cancelled, &mut leases) {
+            Ok(sources) => Ok((sources, leases)),
             Err(failed) => {
                 self.unexpose(leases);
                 Err(failed)
@@ -363,14 +354,12 @@ impl Network {
         }
     }
 
-    /// [`Network::pieces`], adding each exposure it gets to `leases`.
-    fn expose_moves(
+    fn expose_wanted(
         &self,
-        task: u64,
-        moves: Vec<Inbound>,
+        moves: &[Inbound],
         cancelled: &AtomicBool,
         leases: &mut Vec<Lease>,
-    ) -> Result<Vec<(ThreadKey, Piece)>, (TaskFailure, String)> {
+    ) -> Result<ExposedSources, (TaskFailure, String)> {
         if cancelled.load(Ordering::Acquire) {
             return Err(copy("the task was cancelled while exposing regions".into()));
         }
@@ -379,7 +368,7 @@ impl Network {
         type ExposureKey = (String, String, Transport);
         type RegionSet = (Vec<Region>, HashSet<Region>);
         let mut wanted: HashMap<ExposureKey, RegionSet> = HashMap::new();
-        for copy in &moves {
+        for copy in moves {
             let (regions, seen) = wanted
                 .entry((
                     copy.endpoint.clone(),
@@ -392,13 +381,18 @@ impl Network {
             }
         }
 
-        let mut sources: HashMap<(String, String, Transport, Region), Arc<Source>> = HashMap::new();
+        let mut sources: ExposedSources = HashMap::new();
         for ((endpoint, deployment, transport), (regions, _)) in wanted {
             if cancelled.load(Ordering::Acquire) {
                 return Err(copy("the task was cancelled while exposing regions".into()));
             }
-            let (peer, exposure, ranges) =
-                self.expose(&endpoint, &deployment, regions.clone(), transport, cancelled)?;
+            let (peer, exposure, ranges) = self.expose(
+                &endpoint,
+                &deployment,
+                regions.clone(),
+                transport,
+                cancelled,
+            )?;
             leases.push(Lease {
                 endpoint: endpoint.clone(),
                 exposure,
@@ -440,130 +434,7 @@ impl Network {
                 );
             }
         }
-
-        let mut pieces = Vec::with_capacity(moves.len());
-        // Each fabric handle is imported once per task and GPU.
-        let mut imports: HashMap<([u8; 64], DeviceId), Arc<Fabric>> = HashMap::new();
-        for copy in moves {
-            if cancelled.load(Ordering::Acquire) {
-                return Err(self::copy(
-                    "the task was cancelled while registering local regions".into(),
-                ));
-            }
-            let transport = copy.transport;
-            let Some(source) =
-                sources.get(&(copy.endpoint, copy.deployment, transport, copy.region))
-            else {
-                return Err(self::copy("a region was not exposed".into()));
-            };
-            // Another host checked the region; the span is checked here,
-            // against the range it registered from the region's first byte:
-            // from its first row's start to its last row's end.
-            let within = (copy.rows - 1)
-                .checked_mul(copy.remote_pitch)
-                .and_then(|start| start.checked_add(copy.remote_offset))
-                .and_then(|start| start.checked_add(copy.bytes))
-                .is_some_and(|end| end <= source.len);
-            if !within {
-                return Err(self::copy(format!(
-                    "a span's end of {} rows of {} bytes at offset {} and pitch {} reaches \
-                     past the {} bytes of its region at {}",
-                    copy.rows,
-                    copy.bytes,
-                    copy.remote_offset,
-                    copy.remote_pitch,
-                    source.len,
-                    source.endpoint
-                )));
-            }
-            let local = End::Given {
-                mapped: Arc::clone(&copy.local),
-                hold: copy.hold.clone(),
-            };
-            if copy.direction == Direction::Write {
-                // A WRITE posts from this host's allocation into the other host's region.
-                self.register_local(transport, &copy.local, copy.hold.as_ref())
-                    .map_err(self::copy)?;
-                let link = Link {
-                    source: copy.local.end.clone(),
-                    destination: source.end.clone(),
-                };
-                pieces.push((
-                    ThreadKey {
-                        link,
-                        runner: Runner::Network,
-                        path: Some(remote_path(transport)),
-                    },
-                    Piece {
-                        task,
-                        source: local,
-                        source_offset: copy.local_offset,
-                        destination: End::Remote(Arc::clone(source)),
-                        destination_offset: copy.remote_offset,
-                        bytes: copy.bytes,
-                        rows: copy.rows,
-                        source_pitch: copy.local_pitch,
-                        destination_pitch: copy.remote_pitch,
-                    },
-                ));
-                continue;
-            }
-            let read = Piece {
-                task,
-                source: End::Remote(Arc::clone(source)),
-                source_offset: copy.remote_offset,
-                destination: local,
-                destination_offset: copy.local_offset,
-                bytes: copy.bytes,
-                rows: copy.rows,
-                source_pitch: copy.remote_pitch,
-                destination_pitch: copy.local_pitch,
-            };
-            let End::Given { mapped, hold } = &read.destination else {
-                unreachable!("a READ's destination is this host's allocation");
-            };
-            // A span over the Transfer Engine is the engine's to carry.
-            let fabric = source.fabric.filter(|_| transport == Transport::Nixl);
-            if let (Some(fabric), Some(hold)) = (fabric, hold) {
-                match over_fabric(source, fabric, mapped, hold, &mut imports) {
-                    Ok((thread, import)) => {
-                        let source_offset = fabric
-                            .offset
-                            .checked_add(read.source_offset)
-                            .ok_or_else(|| self::copy("a span's source offset overflows".into()))?;
-                        pieces.push((
-                            thread,
-                            Piece {
-                                source: import,
-                                source_offset,
-                                ..read
-                            },
-                        ));
-                        continue;
-                    }
-                    Err(message) => tracing::debug!(
-                        message,
-                        endpoint = source.endpoint,
-                        "a source's fabric handle did not import: READ it"
-                    ),
-                }
-            }
-            self.register_local(transport, mapped, hold.as_ref())
-                .map_err(self::copy)?;
-            let link = Link {
-                source: source.end.clone(),
-                destination: mapped.end.clone(),
-            };
-            pieces.push((
-                ThreadKey {
-                    link,
-                    runner: Runner::Network,
-                    path: Some(remote_path(transport)),
-                },
-                read,
-            ));
-        }
-        Ok(pieces)
+        Ok(sources)
     }
 
     /// End `leases`, the exposures of other hosts a task READ from. A host
@@ -620,7 +491,9 @@ impl Network {
         cancelled: &AtomicBool,
     ) -> Result<(Peer, u64, Vec<Registration>), (TaskFailure, String)> {
         if cancelled.load(Ordering::Acquire) {
-            return Err(copy("the task was cancelled before exposing regions".into()));
+            return Err(copy(
+                "the task was cancelled before exposing regions".into(),
+            ));
         }
         let slot = self.host(endpoint);
         let mut host = slot.acquire(Some(cancelled))?;
@@ -736,49 +609,6 @@ impl Host {
     }
 }
 
-/// The copy thread and the source end of a move from `source`, which its host
-/// exposed with the fabric handle `fabric`, into `destination`, copied over
-/// the NVLink fabric by the copy engines of the destination's GPU, which
-/// `hold` holds; the move's source offset counts from the exposed range's
-/// first byte, `fabric.offset` bytes into the imported allocation. The
-/// handle is imported there now (once per task and GPU, through
-/// `imports`), so that a handle that does not import fails here and leaves
-/// the move to its READ.
-fn over_fabric(
-    source: &Source,
-    fabric: FabricExport,
-    destination: &Mapping,
-    hold: &Hold,
-    imports: &mut HashMap<([u8; 64], DeviceId), Arc<Fabric>>,
-) -> Result<(ThreadKey, End), String> {
-    let LinkEnd::Remote { gpu: Some(gpu), .. } = &source.end else {
-        return Err("a fabric handle names device storage".into());
-    };
-    let device = destination.device()?;
-    // The destination's GPU context, which the import lives in.
-    hold.session()?;
-    let import = Arc::clone(
-        imports
-            .entry((fabric.handle.0, device))
-            .or_insert_with(|| Arc::new(Fabric::new(fabric.handle.0, fabric.bytes, device))),
-    );
-    import.address()?;
-    Ok((
-        ThreadKey {
-            link: Link {
-                source: LinkEnd::Device { gpu: *gpu },
-                destination: destination.end.clone(),
-            },
-            runner: Runner::Device(device),
-            path: Some(RemotePath::Fabric),
-        },
-        End::Fabric {
-            import,
-            _hold: hold.clone(),
-        },
-    ))
-}
-
 /// Register `allocations`, each exposed to other hosts with the hold on its GPU for device
 /// storage, with `network`'s agent of `transport` for other hosts' READs and WRITEs: each one's
 /// range, in order, and the
@@ -799,11 +629,11 @@ pub(super) fn register(
                     None => mapped.mooncake_host_address(engine)?,
                 };
                 Ok(Registration {
-                    end: mapped.end.clone(),
+                    end: mapped.link_end(),
                     // The engine names a registration by its address alone.
                     key: 0,
                     address,
-                    bytes: mapped.bytes,
+                    bytes: mapped.bytes(),
                     fabric: None,
                 })
             })
@@ -819,7 +649,7 @@ pub(super) fn register(
                 None => mapped.nixl_host_region(agent)?,
             };
             Ok(Registration {
-                end: mapped.end.clone(),
+                end: mapped.link_end(),
                 key: region.key,
                 address: region.address,
                 bytes: region.len as u64,
@@ -832,14 +662,6 @@ pub(super) fn register(
         .metadata()
         .map_err(|error| format!("exporting the NIXL agent's metadata: {error}"))?;
     Ok((metadata, ranges))
-}
-
-/// The calibrated path of copies with another host over `transport`.
-fn remote_path(transport: Transport) -> RemotePath {
-    match transport {
-        Transport::Nixl => RemotePath::Read,
-        Transport::Mooncake => RemotePath::Mooncake,
-    }
 }
 
 /// A range another host's agent registered, as this agent's READs name it.
@@ -858,20 +680,6 @@ fn source_region(range: &Registration) -> Result<nixl::Region, String> {
         len: usize::try_from(range.bytes)
             .map_err(|_| "an exposed region exceeds the address space".to_owned())?,
     })
-}
-
-/// A name no other agent takes, on any host or across restarts: 128 bits from the kernel's
-/// random source.
-pub(super) fn agent_name() -> std::io::Result<String> {
-    let mut identity = [0_u8; 16];
-    let filled = rustix::rand::getrandom(&mut identity, rustix::rand::GetRandomFlags::empty())?;
-    if filled != identity.len() {
-        return Err(std::io::Error::other(
-            "the kernel gave fewer random bytes than asked",
-        ));
-    }
-    let hex: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("uniserve-transfer-{hex}"))
 }
 
 #[cfg(test)]

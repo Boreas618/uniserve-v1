@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ::storage::protocol::{Access, Key, Location, Region, Role, Scope};
 use serde_json::{Value, json};
 
-use crate::{ClientId, Holder, Server};
+use super::{Handling, Holder, Server};
+use crate::ClientId;
 
 /// The servers this process started, which name their files apart.
 static SERVERS: AtomicU64 = AtomicU64::new(0);
@@ -99,6 +100,27 @@ impl Trace {
         id.map(client)
             .or_else(|| self.names.get(&(Arc::as_ptr(pidfd) as usize)).cloned())
             .unwrap_or_else(|| format!("p{pid}"))
+    }
+
+    /// What a request came to, as its record states it: served, waiting for the processes it
+    /// shoots down, or refused with the kind of its error.
+    pub(super) fn status(
+        &self,
+        result: &Result<Handling, (::storage::protocol::ErrorKind, String)>,
+    ) -> Value {
+        match result {
+            Ok(Handling::Wait(victims)) => json!({
+                "status": "wait",
+                "victims": victims.iter().map(|victim| self.holder(victim)).collect::<BTreeSet<_>>(),
+            }),
+            Ok(Handling::Response(::storage::protocol::Response::Submitted { task }, _)) => {
+                json!({ "status": "ok", "task": task })
+            }
+            Ok(_) => json!({ "status": "ok" }),
+            Err((kind, message)) => {
+                json!({ "status": "refused", "error": format!("{kind:?}"), "message": message })
+            }
+        }
     }
 
     fn write(&mut self, event: &Value, state: Value) {
@@ -267,18 +289,9 @@ impl Server {
         // The processes a shoot-down runs for, and those whose shoot-down failed. One that
         // finished is out: the server forgets it once nothing names it, and the model's
         // `done` changes nothing a request decides about a process nothing names.
-        let killing: BTreeSet<String> = self
+        let (killing, failed) = self
             .shootdowns
-            .running_pidfds()
-            .iter()
-            .map(|pidfd| self.trace.process(pidfd, None, 0))
-            .collect();
-        let failed: BTreeSet<String> = self
-            .shootdowns
-            .failed_pidfds()
-            .iter()
-            .map(|pidfd| self.trace.process(pidfd, None, 0))
-            .collect();
+            .trace_state(|pidfd| self.trace.process(pidfd, None, 0));
         let shot = json!({ "killing": killing, "failed": failed });
         let mut tensors: Vec<Value> = self
             .tensors
@@ -339,27 +352,6 @@ impl Server {
             // An exec is agreed on as soon as it is asked (`exec::begin_exec`).
             "restart": if self.exec.is_some() { "agreed" } else { "none" },
         })
-    }
-}
-
-/// What a request came to, as its record states it: served, waiting for the processes it shoots
-/// down, or refused with the kind of its error.
-pub(crate) fn status(
-    server: &Server,
-    result: &Result<crate::Handling, (::storage::protocol::ErrorKind, String)>,
-) -> Value {
-    match result {
-        Ok(crate::Handling::Wait(victims)) => json!({
-            "status": "wait",
-            "victims": victims.iter().map(|victim| server.trace.holder(victim)).collect::<BTreeSet<_>>(),
-        }),
-        Ok(crate::Handling::Response(::storage::protocol::Response::Submitted { task }, _)) => {
-            json!({ "status": "ok", "task": task })
-        }
-        Ok(_) => json!({ "status": "ok" }),
-        Err((kind, message)) => {
-            json!({ "status": "refused", "error": format!("{kind:?}"), "message": message })
-        }
     }
 }
 
@@ -506,20 +498,9 @@ impl Server {
         if !self.trace.on() {
             return;
         }
-        let running = self.shootdowns.running_pidfds();
-        let failed_now = self.shootdowns.failed_pidfds();
-        let out: BTreeSet<String> = before
-            .iter()
-            .filter(|pidfd| !running.iter().any(|still| Arc::ptr_eq(still, pidfd)))
-            .filter(|pidfd| !failed_now.iter().any(|failed| Arc::ptr_eq(failed, pidfd)))
-            .map(|pidfd| self.trace.process(pidfd, None, 0))
-            .collect();
-        let failed: BTreeSet<String> = self
+        let (out, failed) = self
             .shootdowns
-            .failed_pidfds()
-            .iter()
-            .map(|pidfd| self.trace.process(pidfd, None, 0))
-            .collect();
+            .trace_ended(before, |pidfd| self.trace.process(pidfd, None, 0));
         if out.is_empty() && failed.is_empty() {
             return;
         }

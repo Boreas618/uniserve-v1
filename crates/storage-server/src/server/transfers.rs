@@ -63,8 +63,9 @@ use ::storage::protocol::{
     TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
+use super::{Attachment, Handling, Server, StorageId, invalid, stale_claim};
+use crate::ClientId;
 use crate::child::Process;
-use crate::{Attachment, ClientId, Handling, Server, StorageId, invalid};
 
 /// A task the Transfer Server runs, as the server keeps it.
 pub(super) struct Task {
@@ -264,7 +265,7 @@ impl Server {
             && !self.claimed_by(&scope.deployment, *claim)
         {
             let pid = self.clients.get(&id).map_or(0, |client| client.pid);
-            return Err(crate::stale_claim(pid, scope));
+            return Err(stale_claim(pid, scope));
         }
         match request {
             Request::Submit {
@@ -920,13 +921,13 @@ impl Server {
                 Ok((mapping, tensor.offset))
             }
             Region::Part { region, rank } => {
-                let (storage, bytes) = self.part_storage(deployment, region, *rank).ok_or_else(
-                    || {
+                let (storage, bytes) = self
+                    .resolve_part_storage(deployment, region, *rank)
+                    .ok_or_else(|| {
                         invalid(&format!(
                             "rank {rank} holds no part of a host region {region} of {deployment}"
                         ))
-                    },
-                )?;
+                    })?;
                 let mapping = Mapping {
                     allocation: Allocation::Storage { storage },
                     end: LinkEnd::Host,
@@ -1045,34 +1046,7 @@ impl Server {
         if end.is_some() {
             self.transfers.tasks.remove(&task);
         }
-        let finished = end.is_some();
-        match (owner, end) {
-            (Owner::Client(client), Some(status)) => {
-                let ended = Event::TaskEnded {
-                    task,
-                    bytes,
-                    status,
-                };
-                self.events.push((client, ended, Vec::new()));
-            }
-            (Owner::Client(client), None) => {
-                self.events
-                    .push((client, Event::TaskProgress { task, bytes }, Vec::new()));
-            }
-            (Owner::Move { number, index }, Some(end)) => self.moved(number, index, &end),
-            (Owner::Pool { number }, Some(end)) => {
-                // A buffer pool's task responds to its request complete or failed alone: the reason
-                // of a failure is the server's record.
-                if let TaskStatus::Failed { failure, message } = &end {
-                    tracing::warn!(task, ?failure, %message, "a buffer pool's transfer task failed");
-                }
-                self.end_pool_task(number, end == TaskStatus::Complete);
-            }
-            (Owner::Move { .. } | Owner::Pool { .. }, None) => {}
-        }
-        if finished {
-            self.traced(|_| serde_json::json!({ "kind": "task_end", "task": task }));
-        }
+        self.on_transfer_progress(task, owner, bytes, end);
     }
 
     fn close_transfer(&mut self, session: u64) {
@@ -1145,8 +1119,6 @@ impl Server {
         for entry in self.transfers.tasks.values_mut() {
             entry.lost = Some(pid);
         }
-        // The device storage it was creating for a move is never reported.
-        self.moves_lost_allocations();
         // Its agent ended with it: the exposures it held end, the regions it
         // was registering are refused, and the next one registers them when
         // a peer asks again.
@@ -1160,7 +1132,7 @@ impl Server {
         }
     }
 
-    /// The tasks as the server's trace states them ([`crate::trace`]): each one's owner (a
+    /// The tasks as the server's trace states them ([`super::trace`]): each one's owner (a
     /// client, or the server's own buffer pool task or weight move), its priority as the model
     /// orders them (a larger one first), whether it is cancelled, and whether its Transfer
     /// Server lost its connection.
@@ -1171,7 +1143,7 @@ impl Server {
             .iter()
             .map(|(id, task)| {
                 let owner = match task.owner {
-                    Owner::Client(client) => crate::trace::client(client),
+                    Owner::Client(client) => format!("c{client}"),
                     Owner::Move { .. } => "move".to_owned(),
                     Owner::Pool { .. } => "pool".to_owned(),
                 };
@@ -1208,21 +1180,7 @@ impl Server {
             let Some(entry) = self.transfers.tasks.remove(&task) else {
                 continue;
             };
-            match entry.owner {
-                Owner::Client(client) => {
-                    self.events.push((
-                        client,
-                        Event::TaskEnded {
-                            task,
-                            bytes: entry.copied,
-                            status: failed.clone(),
-                        },
-                        Vec::new(),
-                    ));
-                }
-                Owner::Move { number, index } => self.moved(number, index, &failed),
-                Owner::Pool { number } => self.end_pool_task(number, false),
-            }
+            self.on_transfer_lost_ended(task, entry.owner, entry.copied, failed.clone());
         }
     }
 

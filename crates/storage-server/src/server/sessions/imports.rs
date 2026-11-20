@@ -25,12 +25,13 @@ use storage::protocol::{Lent, LentRank, Region, Span};
 use storage::runtime::OwnerId;
 use storage::{Client, Result};
 
+use super::handoff::{self, Page, Rank};
 use super::hosts::Here;
-use super::polling::Notifier;
-use super::{PoolTask, Running, Session};
-use crate::Server;
+use super::polling::{Notice, Notifier};
+use super::{Dispatch, PoolTask, Running, Session, Sessions};
+use crate::ClientId;
 use crate::buffer_pool::{ImportWork, NamedRun};
-use crate::handoff::{self, Page, Rank};
+use crate::server::{Handling, invalid, resource};
 
 /// The spans of an import, by the host whose Transfer Server runs them (`None` for this one).
 type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
@@ -41,28 +42,42 @@ type Sources = BTreeMap<String, BTreeMap<u32, Rank>>;
 /// One page of an import: its class, the lender's runs and the importing owner's.
 type ImportPage = (u8, Vec<NamedRun>, Vec<NamedRun>);
 
-impl Server {
+impl Sessions {
     /// An import of the pool task `task` of `session` starts ([`ImportWork`]).
-    pub(crate) fn start_import(&mut self, session: Session, task: PoolTask, work: ImportWork) {
-        let number = self.sessions.next;
-        self.sessions.next += 1;
+    pub(super) fn start_import(
+        &mut self,
+        session: Session,
+        task: PoolTask,
+        work: ImportWork,
+    ) -> Option<Dispatch> {
+        let number = self.next;
+        self.next += 1;
         let mut running = Running::new(session.clone(), task, Vec::new());
         let lender = work.lender.clone();
         if lender.endpoint.is_none() {
             running.lend = Some((lender.session, lender.owner));
         }
-        self.sessions.running.insert(number, running);
+        self.running.insert(number, running);
 
-        let started = match &lender.endpoint {
-            None => self.import_local(&session, number, &work),
-            Some(endpoint) => self.borrow_remote(&session, number, endpoint, work),
-        };
-        match started {
-            Ok(true) => {}
-            Ok(false) => self.end_pool_task(number, true),
-            Err(reason) => {
-                tracing::warn!(deployment = session.0, %reason, "a handoff's import cannot run");
-                self.end_pool_task(number, false);
+        match &lender.endpoint {
+            None => match self.import_local(&session, number, &work) {
+                Ok(Some(dispatch)) => Some(dispatch),
+                Ok(None) => {
+                    self.end_pool_task(number, true);
+                    None
+                }
+                Err(reason) => {
+                    tracing::warn!(deployment = session.0, %reason, "a handoff's import cannot run");
+                    self.end_pool_task(number, false);
+                    None
+                }
+            },
+            Some(endpoint) => {
+                if let Err(reason) = self.borrow_remote(&session, number, endpoint, work) {
+                    tracing::warn!(deployment = session.0, %reason, "a handoff's import cannot run");
+                    self.end_pool_task(number, false);
+                }
+                None
             }
         }
     }
@@ -73,9 +88,9 @@ impl Server {
         session: &Session,
         number: u64,
         work: &ImportWork,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<Option<Dispatch>, String> {
         if work.pages.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let memory = work
             .lender_memory
@@ -97,7 +112,7 @@ impl Server {
             .map(|(class, _, destination, source)| (*class, source.clone(), destination.clone()))
             .collect();
         let tasks = self.import_tasks(session, work, &source, &pages, None)?;
-        self.run_import(session, number, tasks)
+        Ok(self.prepare_transfer(session, number, tasks))
     }
 
     /// The import from a lender of another host: a helper borrows the lend there
@@ -108,42 +123,35 @@ impl Server {
         number: u64,
         endpoint: &str,
         work: ImportWork,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<(), String> {
         let (release, released) = mpsc::channel();
         borrow_at(
-            self.sessions.thread.notifier(),
+            self.thread.notifier(),
             number,
             (endpoint.to_owned(), session.0.clone()),
             work,
             released,
         )
         .map_err(|error| format!("the borrow of a handoff's lend cannot start: {error}"))?;
-        if let Some(running) = self.sessions.running.get_mut(&number) {
+        if let Some(running) = self.running.get_mut(&number) {
             running.release = Some(release);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// The helper of the import `number` borrowed its lend at the Storage Server at
     /// `endpoint` (`lent`), or could not: the import's spans run, or the task ends as failed.
-    pub(crate) fn borrowed(
+    pub(super) fn borrowed(
         &mut self,
         number: u64,
         endpoint: &str,
         work: &ImportWork,
         lent: std::result::Result<Lent, String>,
-    ) {
-        let Some(session) = self
-            .sessions
-            .running
-            .get(&number)
-            .map(|running| running.session.clone())
-        else {
-            return;
-        };
+    ) -> Option<Dispatch> {
+        let session = self.running.get(&number)?.session.clone();
         let started = lent.and_then(|lent| {
             if work.pages.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             let wanted = |class: u8, position: u32| {
                 lent.blocks
@@ -178,14 +186,18 @@ impl Server {
                 );
             }
             let tasks = self.import_tasks(&session, work, &source, &pages, Some(endpoint))?;
-            self.run_import(&session, number, tasks)
+            Ok(self.prepare_transfer(&session, number, tasks))
         });
         match started {
-            Ok(true) => {}
-            Ok(false) => self.end_pool_task(number, true),
+            Ok(Some(dispatch)) => Some(dispatch),
+            Ok(None) => {
+                self.end_pool_task(number, true);
+                None
+            }
             Err(reason) => {
                 tracing::warn!(deployment = session.0, %reason, "a handoff's import cannot run");
                 self.end_pool_task(number, false);
+                None
             }
         }
     }
@@ -308,35 +320,20 @@ impl Server {
         Ok(tasks)
     }
 
-    /// Runs an import's spans on the Transfer Servers of their hosts. Returns whether any run.
-    fn run_import(
-        &mut self,
-        session: &Session,
-        number: u64,
-        tasks: Tasks,
-    ) -> std::result::Result<bool, String> {
-        if tasks.is_empty() {
-            return Ok(false);
-        }
-        self.spread(session, number, tasks)?;
-        Ok(true)
-    }
-
     /// See [`storage::protocol::Request::Borrow`], from the peer `id`.
     pub(crate) fn borrow_lend(
         &mut self,
-        id: crate::ClientId,
+        id: ClientId,
         deployment: &str,
         (session, owner): (u32, u64),
-    ) -> std::result::Result<crate::Handling, (storage::protocol::ErrorKind, String)> {
+    ) -> std::result::Result<Handling, (storage::protocol::ErrorKind, String)> {
         let named = deployment.to_owned();
         let borrowed = self
-            .sessions
             .thread
             .call(move |pools| pools.borrow(&named, id, session, OwnerId(owner)))
-            .map_err(crate::resource)?;
+            .map_err(resource)?;
         let Some((memory, blocks)) = borrowed else {
-            return Err(crate::invalid(&format!(
+            return Err(invalid(&format!(
                 "no lend of owner {owner} of session {session} stands"
             )));
         };
@@ -359,7 +356,7 @@ impl Server {
                     .collect::<Vec<_>>()
             })
             .collect();
-        Ok(crate::Handling::Response(
+        Ok(Handling::Response(
             storage::protocol::Response::Borrowed {
                 lent: Lent { blocks, ranks },
             },
@@ -370,16 +367,16 @@ impl Server {
     /// See [`storage::protocol::Request::Return`], from the peer `id`.
     pub(crate) fn return_lend(
         &mut self,
-        id: crate::ClientId,
+        id: ClientId,
         deployment: &str,
         (session, owner): (u32, u64),
-    ) -> std::result::Result<crate::Handling, (storage::protocol::ErrorKind, String)> {
+    ) -> std::result::Result<Handling, (storage::protocol::ErrorKind, String)> {
         let named = deployment.to_owned();
-        self.sessions.thread.send(move |pools| {
+        self.thread.send(move |pools| {
             pools.release_borrows(&named, id, Some((session, OwnerId(owner))));
             pools.give_back(&named, session, OwnerId(owner));
         });
-        Ok(crate::Handling::Response(
+        Ok(Handling::Response(
             storage::protocol::Response::Returned,
             Vec::new(),
         ))
@@ -508,10 +505,12 @@ fn borrow_at(
                     Err(format!("borrowing the lend at {endpoint}: {error}")),
                 ),
             };
-            let notified = endpoint.clone();
-            notifier.send(Box::new(move |server: &mut Server| {
-                server.borrowed(number, &notified, &work, lent);
-            }));
+            notifier.send(Notice::Borrowed {
+                number,
+                endpoint: endpoint.clone(),
+                work,
+                lent,
+            });
 
             // The task's end drops the sender; the lend ends then.
             let _ = release.recv();

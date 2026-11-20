@@ -9,85 +9,23 @@
 //! process's own executable image ([`crate::child`]): with connector settings the Mooncake
 //! connector, and always its Transfer Server, each started again when it ends.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use ::storage::protocol::{BlockState, BufferPoolListing, Waiting};
+use ::storage::protocol::{
+    BlockState, BufferPoolListing, DeploymentListing, Listing, Location, Retainer, ScopeBytes,
+    TensorListing, Waiting,
+};
 use ::storage::{Client, Role};
 use anyhow::Context;
 use service::host::{Bound, SocketLock};
-use service::{Endpoint, Endpoints, State};
 
-use crate::Server;
+use super::exec::Handoff;
+use super::{Control, Server, StorageId, bind_tcp};
 use crate::child::{Children, Program};
-use crate::exec::Handoff;
 use crate::transfer::storage_name;
-
-/// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
-/// read the ask: to stop, or to pass the server on across an exec.
-pub struct Control {
-    /// An eventfd: written when the owner asks, drained by the loop.
-    wake: OwnedFd,
-    stop: AtomicBool,
-    /// The exec asked for, with the settings the server serves with after it; taken by the loop.
-    exec: Mutex<Option<Option<::storage::Settings>>>,
-}
-
-impl Control {
-    /// A control that asks nothing yet.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the eventfd cannot be created.
-    pub fn new() -> std::io::Result<Self> {
-        let wake = rustix::event::eventfd(
-            0,
-            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
-        )?;
-        Ok(Self {
-            wake,
-            stop: AtomicBool::new(false),
-            exec: Mutex::new(None),
-        })
-    }
-
-    /// The descriptor the loop waits on beside its clients.
-    pub(crate) fn wake(&self) -> BorrowedFd<'_> {
-        self.wake.as_fd()
-    }
-
-    /// Whether the owner asked the server to stop.
-    pub(crate) fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
-
-    /// The exec the owner asked for since the last call, with the settings it names.
-    pub(crate) fn exec(&self) -> Option<Option<::storage::Settings>> {
-        service::lock(&self.exec).take()
-    }
-
-    /// Asks the server to stop.
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.notify();
-    }
-
-    /// Asks the server to pass itself on across an exec, serving with `settings` after it, or
-    /// with its own when unset.
-    pub fn ask_exec(&self, settings: Option<::storage::Settings>) {
-        *service::lock(&self.exec) = Some(settings);
-        self.notify();
-    }
-
-    fn notify(&self) {
-        if let Err(error) = rustix::io::write(&self.wake, &1_u64.to_ne_bytes()) {
-            tracing::warn!(%error, "waking the storage server's thread failed");
-        }
-    }
-}
 
 /// The storage server of a deployment on this node, serving on a thread of this process.
 pub struct Storage {
@@ -121,21 +59,16 @@ impl Storage {
         };
         let children = Children::of(program, &settings)?;
         let mut server = Server::new(listener, settings.clone(), Some(children))?;
-        let peer = match &settings.server.tcp {
-            Some(endpoint) => {
-                let bound = bind_tcp(endpoint)
-                    .and_then(|listener| server.listen_tcp(listener))
-                    .with_context(|| format!("binding {endpoint} for other hosts"))?;
-                tracing::info!(endpoint = %bound, "accepting other hosts' connections");
-                Some(bound)
-            }
-            None => None,
-        };
-        let record = readiness(socket, peer, &settings);
+        if let Some(endpoint) = &settings.server.tcp {
+            let bound = bind_tcp(endpoint)
+                .and_then(|listener| server.listen_tcp(listener))
+                .with_context(|| format!("binding {endpoint} for other hosts"))?;
+            tracing::info!(endpoint = %bound, "accepting other hosts' connections");
+        }
+        let record = server.prepare_readiness(socket, None);
         let lock = starting
             .finish(&record)
             .context("publishing the readiness record")?;
-        server.set_readiness(record.clone());
         tracing::info!(socket = %socket.display(), "the storage server serves");
         Self::run(server, lock, record)
     }
@@ -151,10 +84,9 @@ impl Storage {
         let (mut server, lock) = Server::thaw(handoff, Some(program))
             .context("going on with the storage server the previous image passed on")?;
         let socket = server.socket()?;
-        let record = readiness(&socket, server.tcp_endpoint(), server.settings());
+        let record = server.prepare_readiness(&socket, None);
         lock.publish(&record)
             .context("publishing the readiness record")?;
-        server.set_readiness(record.clone());
         tracing::info!(socket = %socket.display(), "the storage server goes on after the exec");
         Self::run(server, lock, record)
     }
@@ -195,6 +127,12 @@ impl Storage {
     /// The readiness record the server published: its endpoints and settings.
     pub fn record(&self) -> &::storage::Readiness {
         &self.record
+    }
+
+    /// Whether serving with `settings` requires passing the server across an exec rather than
+    /// configuring it in place.
+    pub fn restarts(&self, settings: &::storage::Settings) -> bool {
+        self.record.settings.restarts(settings)
     }
 
     /// Passes the server on across an exec of this process: waits until nothing is in flight
@@ -244,6 +182,96 @@ impl Drop for Storage {
     fn drop(&mut self) {
         if let Err(error) = self.end() {
             tracing::warn!("{error:#}");
+        }
+    }
+}
+
+impl Server {
+    /// Builds the operator's listing for [`::storage::protocol::Request::List`].
+    pub(super) fn listing(&self) -> Listing {
+        let mut device = BTreeMap::<([u8; 16], Retainer), u64>::new();
+        let mut host = BTreeMap::<Retainer, u64>::new();
+        let mut counted = BTreeSet::<(StorageId, Retainer)>::new();
+        let mut tensors = Vec::with_capacity(self.tensors.len());
+        for ((key, _), tensor) in &self.tensors {
+            let Some(storage) = self.storages.get(&tensor.storage) else {
+                continue;
+            };
+            for retainer in &tensor.retainers {
+                if !counted.insert((tensor.storage, retainer.clone())) {
+                    continue;
+                }
+                match storage.record.location {
+                    Location::Device { gpu } => {
+                        *device.entry((gpu, retainer.clone())).or_default() += storage.record.bytes;
+                    }
+                    Location::Host { .. } => {
+                        *host.entry(retainer.clone()).or_default() += storage.record.bytes;
+                    }
+                }
+            }
+            tensors.push(TensorListing {
+                key: *key,
+                name: tensor.name.clone(),
+                scopes: tensor
+                    .retainers
+                    .iter()
+                    .map(|retainer| retainer.scope.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                retainers: tensor.retainers.iter().cloned().collect(),
+                location: storage.record.location,
+                storage_bytes: storage.record.bytes,
+                dtype: tensor.dtype.clone(),
+                shape: tensor.shape.clone(),
+                access: tensor.access,
+                writer: tensor.writer.as_ref().map(|writer| writer.pid),
+            });
+        }
+        tensors.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut children = Vec::new();
+        if let Some(child) = self.kv_storage.listed() {
+            children.push(child);
+        }
+        if let Some(child) = self.transfers.process.listed() {
+            children.push(child);
+        }
+        Listing {
+            tensors,
+            device_bytes: device
+                .into_iter()
+                .map(|((gpu, retainer), bytes)| ScopeBytes {
+                    gpu: Some(gpu),
+                    scope: retainer.scope,
+                    epoch: retainer.epoch,
+                    bytes,
+                })
+                .collect(),
+            host_bytes: host
+                .into_iter()
+                .map(|(retainer, bytes)| ScopeBytes {
+                    gpu: None,
+                    scope: retainer.scope,
+                    epoch: retainer.epoch,
+                    bytes,
+                })
+                .collect(),
+            deployments: self
+                .deployments
+                .iter()
+                .map(|(deployment, entry)| DeploymentListing {
+                    deployment: deployment.clone(),
+                    head_connected: entry
+                        .head
+                        .is_some_and(|head| self.clients.contains_key(&head)),
+                })
+                .collect(),
+            connector: self.kv_storage.is_connected(),
+            children,
+            transfer: self.listed_transfer(),
+            quotas: self.quotas_of(&[], None),
+            buffer_pools: self.sessions.listing(),
         }
     }
 }
@@ -402,7 +430,7 @@ fn list_pool(pool: &BufferPoolListing, out: &mut impl Write) -> std::io::Result<
 
     // A task's deadline is on the host's monotonic clock, which this
     // process, on the same host, reads too.
-    let now = crate::sessions::polling::monotonic();
+    let now = crate::timer::monotonic();
     for copy in &pool.copies {
         let session = match copy.epoch {
             Some(epoch) => format!("epoch {epoch}"),
@@ -422,34 +450,4 @@ fn list_pool(pool: &BufferPoolListing, out: &mut impl Write) -> std::io::Result<
         )?;
     }
     Ok(())
-}
-
-/// Binds the TCP `endpoint` other hosts reach the server at (port 0 picks one).
-pub(crate) fn bind_tcp(endpoint: &Endpoint) -> std::io::Result<std::net::TcpListener> {
-    match endpoint {
-        Endpoint::Tcp { host, port } => std::net::TcpListener::bind((host.as_str(), *port)),
-        Endpoint::Unix(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("other hosts reach a server over TCP, not at {endpoint}"),
-        )),
-    }
-}
-
-/// The readiness record of a server of this process on `socket`, accepting other hosts on
-/// `peer`, serving with `settings`.
-pub(crate) fn readiness(
-    socket: &Path,
-    peer: Option<Endpoint>,
-    settings: &::storage::Settings,
-) -> ::storage::Readiness {
-    service::Readiness::of_process(
-        State::Serving,
-        None,
-        Endpoints {
-            storage: Some(Endpoint::unix(socket)),
-            peer,
-            ..Endpoints::default()
-        },
-        settings.clone(),
-    )
 }

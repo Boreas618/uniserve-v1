@@ -52,21 +52,22 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{
-    Link, LinkBandwidth, LinkEnd, Priority, TaskFailure, TaskStatus, Throttle,
+    FabricExport, Link, LinkBandwidth, LinkEnd, Priority, TaskFailure, TaskStatus, Throttle,
 };
 use platform::{
     DeviceId, Event, EventFlags, Pitched, PitchedBatch, SourceOrder, Stream, memcpy_async,
 };
+use scheduling::kv::Transport;
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
 use super::mooncake;
-use super::network::{Network, Reach, Source};
+use super::network::{Direction, Inbound, Lease, Network, Reach, Source};
 use super::nixl;
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
@@ -129,7 +130,7 @@ impl End {
                 Runner::Device(_),
             ) => {
                 let session = hold.session()?;
-                match mapped.end {
+                match mapped.link_end() {
                     LinkEnd::Device { .. } => session.device_address(mapped),
                     LinkEnd::Host => session.host_address(mapped),
                     LinkEnd::Remote { .. } => {
@@ -1241,6 +1242,213 @@ fn post_mooncake(
         "posted a Transfer Engine transfer with another host"
     );
     Ok(batch)
+}
+
+/// A task's pieces from other hosts, each on its copy thread, and the exposures
+/// it ends when it ends.
+pub(super) struct Sources {
+    pub(super) pieces: Vec<(ThreadKey, Piece)>,
+    pub(super) leases: Vec<Lease>,
+}
+
+/// Exposes remote regions through `network`, checks each span against its exposed range,
+/// registers local allocations (or imports NVLink fabric handles), and builds the pieces for
+/// task `task`. Releases any exposures acquired if preparing any move fails.
+pub(super) fn pieces(
+    network: &Network,
+    task: u64,
+    moves: Vec<Inbound>,
+    cancelled: &AtomicBool,
+) -> Result<Sources, (TaskFailure, String)> {
+    let (sources, leases) = network.expose_sources(&moves, cancelled)?;
+    match build_pieces(network, task, moves, &sources, cancelled) {
+        Ok(pieces) => Ok(Sources { pieces, leases }),
+        Err(failed) => {
+            network.unexpose(leases);
+            Err(failed)
+        }
+    }
+}
+
+fn build_pieces(
+    network: &Network,
+    task: u64,
+    moves: Vec<Inbound>,
+    sources: &super::network::ExposedSources,
+    cancelled: &AtomicBool,
+) -> Result<Vec<(ThreadKey, Piece)>, (TaskFailure, String)> {
+    let copy_err = |message: String| (TaskFailure::Copy, message);
+    let mut pieces = Vec::with_capacity(moves.len());
+    // Each fabric handle is imported once per task and GPU.
+    let mut imports: HashMap<([u8; 64], DeviceId), Arc<Fabric>> = HashMap::new();
+    for copy in moves {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(copy_err(
+                "the task was cancelled while registering local regions".into(),
+            ));
+        }
+        let transport = copy.transport;
+        let Some(source) = sources.get(&(copy.endpoint, copy.deployment, transport, copy.region))
+        else {
+            return Err(copy_err("a region was not exposed".into()));
+        };
+        // Another host checked the region; the span is checked here,
+        // against the range it registered from the region's first byte:
+        // from its first row's start to its last row's end.
+        let within = (copy.rows - 1)
+            .checked_mul(copy.remote_pitch)
+            .and_then(|start| start.checked_add(copy.remote_offset))
+            .and_then(|start| start.checked_add(copy.bytes))
+            .is_some_and(|end| end <= source.len);
+        if !within {
+            return Err(copy_err(format!(
+                "a span's end of {} rows of {} bytes at offset {} and pitch {} reaches \
+                 past the {} bytes of its region at {}",
+                copy.rows,
+                copy.bytes,
+                copy.remote_offset,
+                copy.remote_pitch,
+                source.len,
+                source.endpoint
+            )));
+        }
+        let local = End::Given {
+            mapped: Arc::clone(&copy.local),
+            hold: copy.hold.clone(),
+        };
+        if copy.direction == Direction::Write {
+            // A WRITE posts from this host's allocation into the other host's region.
+            network
+                .register_local(transport, &copy.local, copy.hold.as_ref())
+                .map_err(copy_err)?;
+            let link = Link {
+                source: copy.local.link_end(),
+                destination: source.end.clone(),
+            };
+            pieces.push((
+                ThreadKey {
+                    link,
+                    runner: Runner::Network,
+                    path: Some(remote_path(transport)),
+                },
+                Piece {
+                    task,
+                    source: local,
+                    source_offset: copy.local_offset,
+                    destination: End::Remote(Arc::clone(source)),
+                    destination_offset: copy.remote_offset,
+                    bytes: copy.bytes,
+                    rows: copy.rows,
+                    source_pitch: copy.local_pitch,
+                    destination_pitch: copy.remote_pitch,
+                },
+            ));
+            continue;
+        }
+        let read = Piece {
+            task,
+            source: End::Remote(Arc::clone(source)),
+            source_offset: copy.remote_offset,
+            destination: local,
+            destination_offset: copy.local_offset,
+            bytes: copy.bytes,
+            rows: copy.rows,
+            source_pitch: copy.remote_pitch,
+            destination_pitch: copy.local_pitch,
+        };
+        let End::Given { mapped, hold } = &read.destination else {
+            unreachable!("a READ's destination is this host's allocation");
+        };
+        // A span over the Transfer Engine is the engine's to carry.
+        let fabric = source.fabric.filter(|_| transport == Transport::Nixl);
+        if let (Some(fabric), Some(hold)) = (fabric, hold) {
+            match over_fabric(source, fabric, mapped, hold, &mut imports) {
+                Ok((thread, import)) => {
+                    let source_offset = fabric
+                        .offset
+                        .checked_add(read.source_offset)
+                        .ok_or_else(|| copy_err("a span's source offset overflows".into()))?;
+                    pieces.push((
+                        thread,
+                        Piece {
+                            source: import,
+                            source_offset,
+                            ..read
+                        },
+                    ));
+                    continue;
+                }
+                Err(message) => tracing::debug!(
+                    message,
+                    endpoint = source.endpoint,
+                    "a source's fabric handle did not import: READ it"
+                ),
+            }
+        }
+        network
+            .register_local(transport, mapped, hold.as_ref())
+            .map_err(copy_err)?;
+        let link = Link {
+            source: source.end.clone(),
+            destination: mapped.link_end(),
+        };
+        pieces.push((
+            ThreadKey {
+                link,
+                runner: Runner::Network,
+                path: Some(remote_path(transport)),
+            },
+            read,
+        ));
+    }
+    Ok(pieces)
+}
+
+/// The copy thread and the source end of a move from `source`, which its host
+/// exposed with the fabric handle `fabric`, into `destination`, copied over
+/// the NVLink fabric by the copy engines of the destination's GPU, which
+/// `hold` holds.
+fn over_fabric(
+    source: &Source,
+    fabric: FabricExport,
+    destination: &Mapping,
+    hold: &Hold,
+    imports: &mut HashMap<([u8; 64], DeviceId), Arc<Fabric>>,
+) -> Result<(ThreadKey, End), String> {
+    let LinkEnd::Remote { gpu: Some(gpu), .. } = &source.end else {
+        return Err("a fabric handle names device storage".into());
+    };
+    let device = destination.device()?;
+    // The destination's GPU context, which the import lives in.
+    hold.session()?;
+    let import = Arc::clone(
+        imports
+            .entry((fabric.handle.0, device))
+            .or_insert_with(|| Arc::new(Fabric::new(fabric.handle.0, fabric.bytes, device))),
+    );
+    import.address()?;
+    Ok((
+        ThreadKey {
+            link: Link {
+                source: LinkEnd::Device { gpu: *gpu },
+                destination: destination.link_end(),
+            },
+            runner: Runner::Device(device),
+            path: Some(RemotePath::Fabric),
+        },
+        End::Fabric {
+            import,
+            _hold: hold.clone(),
+        },
+    ))
+}
+
+/// The calibrated path of copies with another host over `transport`.
+fn remote_path(transport: Transport) -> RemotePath {
+    match transport {
+        Transport::Nixl => RemotePath::Read,
+        Transport::Mooncake => RemotePath::Mooncake,
+    }
 }
 
 /// End the process after a device fault: its CUDA contexts are no longer

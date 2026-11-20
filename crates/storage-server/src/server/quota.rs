@@ -55,7 +55,8 @@ use ::storage::protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{ClientId, TensorEntry};
+use super::TensorEntry;
+use crate::ClientId;
 
 /// What reserves an item: a worker of a scope and epoch, or the Transfer
 /// Server.
@@ -430,28 +431,21 @@ impl Quotas {
 }
 
 impl Quotas {
-    /// The quotas' own state as the server's trace states it ([`crate::trace`]): the limits
+    /// The quotas' own state as the server's trace states it ([`super::trace`]): the limits
     /// the epochs stated, each connected worker's reservations, the Transfer Server's (the
     /// largest of its processes', per GPU and item), what lost processes left, and the epochs
     /// kept as their weights.
     pub(crate) fn trace_state(&self) -> serde_json::Value {
-        let slot = |gpu: &[u8; 16], item: &Item| {
-            format!(
-                "{}|{}",
-                crate::trace::location(&::storage::protocol::Location::Device { gpu: *gpu }),
-                item.name()
-            )
+        let gpu_label = |gpu: &[u8; 16]| {
+            let hex: String = gpu.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("gpu:{hex}")
         };
+        let slot = |gpu: &[u8; 16], item: &Item| format!("{}|{}", gpu_label(gpu), item.name());
         let limits: Vec<serde_json::Value> = self
             .limits
             .iter()
             .map(|((deployment, gpu, epoch), limit)| {
-                serde_json::json!([
-                    deployment,
-                    crate::trace::location(&::storage::protocol::Location::Device { gpu: *gpu }),
-                    epoch,
-                    limit
-                ])
+                serde_json::json!([deployment, gpu_label(gpu), epoch, limit])
             })
             .collect();
         let mut workers = BTreeMap::new();
@@ -464,7 +458,7 @@ impl Quotas {
                 .collect();
             match reserver {
                 Reserver::Worker { .. } => {
-                    workers.insert(crate::trace::client(*client), items);
+                    workers.insert(format!("c{client}"), items);
                 }
                 Reserver::Transfer => {
                     for (at, bytes) in items {
@@ -483,7 +477,8 @@ impl Quotas {
                     .filter(|(_, bytes)| **bytes > 0)
                     .map(|((gpu, item), bytes)| (slot(gpu, item), *bytes))
                     .collect();
-                serde_json::json!([scope.deployment, crate::trace::scope(scope), epoch, items])
+                let scope_name = format!("{}/{}", scope.group, scope.rank);
+                serde_json::json!([scope.deployment, scope_name, epoch, items])
             })
             .collect();
         serde_json::json!({

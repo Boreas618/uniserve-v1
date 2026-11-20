@@ -28,8 +28,8 @@ mod capi;
 mod library;
 mod regions;
 
-pub(crate) use agent::{Agent, Backend, Transfer};
-pub(crate) use regions::{Access, Region, Registration, Segment, Span};
+pub(crate) use agent::{Agent, Backend, Registration, Transfer, agent_name};
+pub(crate) use regions::{Access, Region, Segment, Span};
 
 pub(crate) use crate::Error;
 
@@ -45,11 +45,6 @@ pub(crate) fn check(call: &'static str, status: capi::Status) -> Result<()> {
     } else {
         Err(Error::Nixl { call, status })
     }
-}
-
-/// The name of a NIXL status, as its C API declares it.
-pub(crate) fn status_name(status: i32) -> &'static str {
-    capi::status_name(status)
 }
 
 #[cfg(test)]

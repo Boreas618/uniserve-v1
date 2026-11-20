@@ -95,6 +95,11 @@ impl Node {
         Self { from, tiers, index }
     }
 
+    /// Whether this report arrived on `client`'s connection.
+    fn is_from(&self, client: ClientId) -> bool {
+        self.from == Some(client)
+    }
+
     /// The leading keys of `chain` the node holds on the tier of `bit`.
     fn leading(&self, chain: &[Key], bit: u8) -> u32 {
         let held = chain
@@ -102,6 +107,33 @@ impl Node {
             .take_while(|key| self.index.get(*key).is_some_and(|tiers| tiers & bit != 0))
             .count();
         u32::try_from(held).unwrap_or(u32::MAX)
+    }
+
+    /// This node's holdings rendered for the KV program's tiering hook.
+    fn to_kv(&self, name: &str) -> scheduling::kv::Node {
+        let tier = |tier: Tier| match tier {
+            Tier::Device => Some(scheduling::kv::Tier::Device),
+            Tier::Host => Some(scheduling::kv::Tier::Host),
+            Tier::Remote => None,
+        };
+        scheduling::kv::Node {
+            name: name.to_owned(),
+            tiers: self
+                .tiers
+                .iter()
+                .filter_map(|holding| {
+                    Some(scheduling::kv::Holding {
+                        tier: tier(holding.tier)?,
+                        keys: holding
+                            .keys
+                            .iter()
+                            .map(|key| scheduling::kv::Key(key.0))
+                            .collect(),
+                        capacity: holding.capacity,
+                    })
+                })
+                .collect(),
+        }
     }
 }
 
@@ -223,7 +255,7 @@ impl Directory {
     /// again.
     pub(crate) fn gone(&mut self, client: ClientId) {
         for view in self.views.values_mut() {
-            view.nodes.retain(|_, node| node.from != Some(client));
+            view.nodes.retain(|_, node| !node.is_from(client));
         }
     }
 
@@ -265,36 +297,14 @@ impl Directory {
     /// node first, then every other node that reported, by name, and the keys Mooncake Store
     /// holds.
     pub(crate) fn view(&self, deployment: &str) -> scheduling::kv::Directory {
-        let tier = |tier: Tier| match tier {
-            Tier::Device => Some(scheduling::kv::Tier::Device),
-            Tier::Host => Some(scheduling::kv::Tier::Host),
-            Tier::Remote => None,
-        };
-        let node = |(name, node): (&String, &Node)| scheduling::kv::Node {
-            name: name.clone(),
-            tiers: node
-                .tiers
-                .iter()
-                .filter_map(|holding| {
-                    Some(scheduling::kv::Holding {
-                        tier: tier(holding.tier)?,
-                        keys: holding
-                            .keys
-                            .iter()
-                            .map(|key| scheduling::kv::Key(key.0))
-                            .collect(),
-                        capacity: holding.capacity,
-                    })
-                })
-                .collect(),
-        };
-
         let mut nodes = Vec::new();
         if let Some(view) = self.views.get(deployment) {
-            let own = view.nodes.get_key_value(&self.node);
-            nodes.extend(own.map(node));
-            let others = view.nodes.iter().filter(|(name, _)| **name != self.node);
-            nodes.extend(others.map(node));
+            if let Some((name, node)) = view.nodes.get_key_value(&self.node) {
+                nodes.push(node.to_kv(name));
+            }
+            for (name, node) in view.nodes.iter().filter(|(name, _)| **name != self.node) {
+                nodes.push(node.to_kv(name));
+            }
         }
         scheduling::kv::Directory {
             nodes,

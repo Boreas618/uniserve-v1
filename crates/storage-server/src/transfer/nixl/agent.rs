@@ -9,8 +9,52 @@ use ::storage::settings::Transports;
 
 use super::capi::{self, Api, Handle};
 use super::check;
-use super::regions::{Access, Region, Registration, Span};
+use super::regions::{Access, Region, Span};
 use super::{Error, Result};
+
+/// A name no other agent takes, on any host or across restarts: 128 bits from the kernel's
+/// random source.
+pub(crate) fn agent_name() -> std::io::Result<String> {
+    let mut identity = [0_u8; 16];
+    let filled = rustix::rand::getrandom(&mut identity, rustix::rand::GetRandomFlags::empty())?;
+    if filled != identity.len() {
+        return Err(std::io::Error::other(
+            "the kernel gave fewer random bytes than asked",
+        ));
+    }
+    let hex: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("uniserve-transfer-{hex}"))
+}
+
+/// A region registered with an agent's backend. Dropping it deregisters
+/// the region; it keeps the agent alive until then.
+pub(crate) struct Registration {
+    agent: Arc<Shared>,
+    region: Region,
+    access: Access,
+}
+
+impl Registration {
+    pub(crate) fn region(&self) -> Region {
+        self.region
+    }
+}
+
+impl std::fmt::Debug for Registration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Registration")
+            .field("region", &self.region)
+            .field("access", &self.access)
+            .finish()
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.agent.deregister(self.region);
+    }
+}
 
 /// The UCX backend's plugin name: the backend NIXL reaches other hosts' RDMA ports with.
 const UCX: &CStr = c"UCX";

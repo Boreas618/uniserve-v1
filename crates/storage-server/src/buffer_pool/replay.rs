@@ -197,8 +197,8 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     };
     write(format!(
         "{}state 0\n{}\n\n",
-        layout(&pool, &names),
-        stated(&pool, &names, &owners, 0)
+        pool.replay_layout(&names),
+        pool.replay_stated(&names, &owners, 0)
     ))?;
     for (at, input) in &records {
         let named = |pool: &BufferPool, names: &SessionNames| {
@@ -239,7 +239,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         granted
             .follow(&pool, input)
             .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
-        names.update(&pool);
+        names.update(&pool.open_sessions());
         if let Input::Image(_) = input {
             // The tasks a pool started and the run did not record are gone with it.
             started.clear();
@@ -249,7 +249,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
             requests += 1;
         }
 
-        for (queue, request, completion) in pool.completions() {
+        while let Some((queue, request, completion)) = pool.next_completion() {
             copies += copies_asked(&completion);
             let mut record = Vec::new();
             completion.encode(request, &mut record);
@@ -266,8 +266,10 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
                 None => {}
             }
         }
-        started.extend(pool.started());
-        pool.stopped();
+        while let Some(task) = pool.next_started() {
+            started.push_back(task);
+        }
+        while pool.next_stopped().is_some() {}
         pool.check()
             .map_err(|inconsistency| format!("after {}: {inconsistency}", named(&pool, &names)))?;
         granted
@@ -280,12 +282,12 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
             replayed - 1,
             text,
             if changes_layout {
-                layout(&pool, &names)
+                pool.replay_layout(&names)
             } else {
                 String::new()
             },
-            stated(&pool, &names, &owners, copies),
-            classes(&pool, &names)
+            pool.replay_stated(&names, &owners, copies),
+            pool.replay_classes(&names)
         ))?;
     }
     if let Some((at, queue, record)) = recorded.pop_front() {
@@ -391,17 +393,10 @@ impl Grants {
     /// The pool a trace goes on from: every space's memory and table as
     /// the image states them.
     fn restart(&mut self, pool: &BufferPool) {
-        *self = Self::default();
-        for (number, name) in pool.spaces.iter().enumerate() {
-            self.memory.insert(name.clone(), held_memory(pool, number));
-            let table = pool.segments.get(number).cloned().unwrap_or_default();
-            self.segments.insert(name.clone(), table);
-        }
-        for region in &pool.regions {
-            let space = pool.spaces[usize::from(region.space)].clone();
-            let entry = (space, region.unit_bytes, region.span().0);
-            self.regions.insert(region.name.clone(), entry);
-        }
+        let (memory, segments, regions) = pool.snapshot_grants();
+        self.memory = memory;
+        self.segments = segments;
+        self.regions = regions;
     }
 
     /// A region's memory space, unit bytes and reserved units.
@@ -446,16 +441,55 @@ impl Grants {
     /// The first memory space whose memory or segment table is not what the
     /// recorded responses state.
     fn check(&self, pool: &BufferPool) -> Result<(), String> {
-        for (number, name) in pool.spaces.iter().enumerate() {
-            let held = held_memory(pool, number);
-            let granted = self.memory.get(name).map_or(&[][..], Vec::as_slice);
+        pool.check_grants(&self.memory, &self.segments)
+    }
+}
+
+impl BufferPool {
+    /// Snapshots every space's held memory, segment table, and region metadata for `Grants::restart`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "mirrors Grants' three tables without introducing a one-off snapshot struct"
+    )]
+    fn snapshot_grants(
+        &self,
+    ) -> (
+        BTreeMap<String, Vec<(u64, u64)>>,
+        BTreeMap<String, storage::runtime::Segments>,
+        BTreeMap<String, (String, u64, u32)>,
+    ) {
+        let mut memory = BTreeMap::new();
+        let mut segments = BTreeMap::new();
+        for (number, name) in self.spaces.iter().enumerate() {
+            memory.insert(name.clone(), self.held_memory(number));
+            let table = self.segments.get(number).cloned().unwrap_or_default();
+            segments.insert(name.clone(), table);
+        }
+        let mut regions = BTreeMap::new();
+        for region in &self.regions {
+            let space = self.spaces[usize::from(region.space)].clone();
+            let entry = (space, region.unit_bytes, region.span().0);
+            regions.insert(region.name.clone(), entry);
+        }
+        (memory, segments, regions)
+    }
+
+    /// Checks every space's held memory and segment table against recorded grant responses.
+    fn check_grants(
+        &self,
+        memory: &BTreeMap<String, Vec<(u64, u64)>>,
+        segments: &BTreeMap<String, storage::runtime::Segments>,
+    ) -> Result<(), String> {
+        for (number, name) in self.spaces.iter().enumerate() {
+            let held = self.held_memory(number);
+            let granted = memory.get(name).map_or(&[][..], Vec::as_slice);
             if held != granted {
                 return Err(format!(
                     "memory space {name}: the pool's free ranges and regions hold bytes {held:?}, the recorded responses granted {granted:?}"
                 ));
             }
-            let table = pool.segments.get(number).map_or(&[][..], Vec::as_slice);
-            let recorded = self.segments.get(name).map_or(&[][..], Vec::as_slice);
+            let table = self.segments.get(number).map_or(&[][..], Vec::as_slice);
+            let recorded = segments.get(name).map_or(&[][..], Vec::as_slice);
             if table != recorded {
                 return Err(format!(
                     "memory space {name}: the pool's segment table is {table:?}, the recorded responses leave {recorded:?}"
@@ -464,42 +498,52 @@ impl Grants {
         }
         Ok(())
     }
-}
 
-/// The bytes of memory space `space` of `pool` that its free ranges and its
-/// regions' units hold, sorted and joined: a region's units are those of its
-/// numbering past its reserved ones that are not outside it.
-fn held_memory(pool: &BufferPool, space: usize) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = pool
-        .quota
-        .get(space)
-        .into_iter()
-        .flatten()
-        .map(|(offset, bytes)| (*offset, *bytes))
-        .collect();
-    for region in pool
-        .regions
-        .iter()
-        .filter(|region| usize::from(region.space) == space)
-    {
-        let (mut next, limit) = region.span();
-        let bytes = |first: u32, last: u32| {
-            (
-                u64::from(first) * region.unit_bytes,
-                u64::from(last - first) * region.unit_bytes,
-            )
-        };
-        for (first, count) in region.outside_runs() {
-            if first > next {
-                ranges.push(bytes(next, first));
+    /// The bytes of memory space `space` that its free ranges and its regions' units hold,
+    /// sorted and joined.
+    fn held_memory(&self, space: usize) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = self
+            .quota
+            .get(space)
+            .into_iter()
+            .flatten()
+            .map(|(offset, bytes)| (*offset, *bytes))
+            .collect();
+        for region in self
+            .regions
+            .iter()
+            .filter(|region| usize::from(region.space) == space)
+        {
+            let (mut next, limit) = region.span();
+            let bytes = |first: u32, last: u32| {
+                (
+                    u64::from(first) * region.unit_bytes,
+                    u64::from(last - first) * region.unit_bytes,
+                )
+            };
+            for (first, count) in region.outside_runs() {
+                if first > next {
+                    ranges.push(bytes(next, first));
+                }
+                next = next.max(first + count);
             }
-            next = next.max(first + count);
+            if limit > next {
+                ranges.push(bytes(next, limit));
+            }
         }
-        if limit > next {
-            ranges.push(bytes(next, limit));
-        }
+        joined(ranges)
     }
-    joined(ranges)
+
+    /// Currently open sessions sorted by client id.
+    pub(crate) fn open_sessions(&self) -> Vec<(ClientId, u64)> {
+        let mut open: Vec<(ClientId, u64)> = self
+            .sessions
+            .iter()
+            .map(|(client, epoch)| (*client, *epoch))
+            .collect();
+        open.sort_unstable();
+        open
+    }
 }
 
 /// Byte ranges sorted, with those that touch or overlap joined.
@@ -560,13 +604,13 @@ pub(crate) struct SessionNames {
 }
 
 impl SessionNames {
-    /// Names the sessions `pool` has open that have no name yet, in the
+    /// Names the open `(client, epoch)` sessions that have no name yet, in the
     /// order of their clients, and sets aside those of closed sessions.
-    pub(crate) fn update(&mut self, pool: &BufferPool) {
+    pub(crate) fn update(&mut self, open: &[(ClientId, u64)]) {
         let closing: Vec<ClientId> = self
             .names
             .keys()
-            .filter(|client| !pool.sessions.contains_key(client))
+            .filter(|client| open.iter().all(|(id, _)| id != *client))
             .copied()
             .collect();
         for client in closing {
@@ -574,13 +618,7 @@ impl SessionNames {
                 self.closed.insert(client, name);
             }
         }
-        let mut open: Vec<(ClientId, u64)> = pool
-            .sessions
-            .iter()
-            .map(|(client, epoch)| (*client, *epoch))
-            .collect();
-        open.sort_unstable();
-        for (client, epoch) in open {
+        for &(client, epoch) in open {
             if self.names.contains_key(&client) {
                 continue;
             }
@@ -595,10 +633,10 @@ impl SessionNames {
         }
     }
 
-    /// The name of a client's session: its open session's, else its last
-    /// closed session's; `e?` for a client that never had one named.
-    fn of(&self, pool: &BufferPool, client: ClientId) -> String {
-        match pool.sessions.get(&client) {
+    /// The name of a client's session given its current open epoch (if any): its open session's,
+    /// else its last closed session's; `e?` for a client that never had one named.
+    fn of(&self, epoch: Option<u64>, client: ClientId) -> String {
+        match epoch {
             None => self
                 .closed
                 .get(&client)
@@ -619,7 +657,7 @@ impl SessionNames {
 /// 32 bytes in hex, stamps as `<group>:<sequence>`, a request's session as
 /// `e=`; an update's commit and rollback name the engine epoch, `e<epoch>`).
 pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Input) -> String {
-    let session = |client: ClientId| names.of(pool, client);
+    let session = |client: ClientId| names.of(pool.epoch(client), client);
     match input {
         Input::Image(_) => "image".into(),
         Input::Open(_, _, response) => format!("open ok={}", u8::from(response.is_ok())),
@@ -846,613 +884,592 @@ fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) -> Str
     format!("{text} e={session}")
 }
 
-/// What a state in the model's terms leaves out and the model has no terms
-/// for, in lines that start with `#`, which `tools/verification/buffer-pool/scripts/steps.py`
-/// reads and `agreement.py` never sees: the class of each key cached in a
-/// class other than 0 (the model has one class, so a key cached in another is
-/// outside its terms, A6; a key with no such line is of the class 0), each
-/// key cached on the device in more than one region, and the units each
-/// owner of an open session holds in each class other than 0, as runs
-/// (`# held e<epoch>.<owner> class=<class> <region:first-last>...`):
-/// [`stated`] states an owner's table of the class 0 alone, so a unit of the
-/// model's region that another class's block holds is neither free nor held
-/// in its terms, and such a state is outside them.
-pub(crate) fn classes(pool: &BufferPool, names: &SessionNames) -> String {
-    let classes: BTreeMap<String, u8> = pool
-        .cache
-        .iter()
-        .filter(|(_, entry)| entry.class != 0)
-        .map(|(key, entry)| (key.hex(), entry.class))
-        .collect();
-    let mut lines: Vec<String> = classes
-        .into_iter()
-        .map(|(key, class)| format!("# class {key} {class}"))
-        .collect();
-    // A key cached on the device in several regions (one per layout): the
-    // model caches a key in one device block.
-    let mut copies: Vec<String> = pool
-        .cache
-        .iter()
-        .filter(|(_, entry)| entry.device.len() > 1)
-        .map(|(key, entry)| format!("# device {} {}", key.hex(), entry.device.len()))
-        .collect();
-    copies.sort_unstable();
-    lines.extend(copies);
-    // The units of an owner's tables of the other classes, in any region:
-    // a draft model's cache pages, say, taken from the region of the class 0.
-    let mut held = Vec::new();
-    for ((client, number), owner) in &pool.owners {
-        if !pool.sessions.contains_key(client) {
-            continue;
-        }
-        for (class, table) in owner.tables.iter().enumerate().skip(1) {
-            // Each run of a block as `region:first-last`, or `region:unit`.
-            let units: Vec<String> = table
-                .values()
-                .flat_map(|entry| entry.block().stated())
-                .map(|(region, first, count)| match count {
-                    1 => format!("{region}:{first}"),
-                    _ => format!("{region}:{first}-{}", first + count - 1),
-                })
-                .collect();
-            if !units.is_empty() {
-                held.push(format!(
-                    "# held {}.{} class={class} {}",
-                    names.of(pool, *client),
-                    number.0,
-                    units.join(" ")
-                ));
-            }
-        }
-    }
-    held.sort_unstable();
-    lines.extend(held);
-    lines.join("\n")
-}
-
-/// The layout of the pool's sessions in the terms of [`stated`], or `layout
-/// none` while no session is open: per group, qualified by its session's
-/// name ([`SessionNames`]), the bit of its memory, the region of its slot
-/// rows, its regions of the class 0 and the bits of the host parts it copies
-/// that class with; each open session by its name, with groups on this
-/// server or none (a deployment over several hosts opens a session on each
-/// host's server); per class, its host region; per region a group names,
-/// its memory space and the bytes of a unit (the unit `i` of a region
-/// occupies the bytes from `i` units of its space, so regions of two layouts
-/// over one space share memory).
-pub(crate) fn layout(pool: &BufferPool, names: &SessionNames) -> String {
-    if pool.sessions.is_empty() {
-        return "layout none\n".into();
-    }
-    let mut text = String::new();
-    // By epoch, session and group.
-    let groups: BTreeMap<(u64, ClientId, u8), _> = pool
-        .groups
-        .iter()
-        .filter_map(|((client, group), found)| {
-            let epoch = pool.sessions.get(client)?;
-            Some(((*epoch, *client, group.0), found))
-        })
-        .collect();
-    let mut named = BTreeSet::new();
-    for ((_, client, group), found) in groups {
-        let kv: Vec<u8> = found
-            .regions
-            .first()
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
-        named.extend(kv.iter().copied());
-        named.insert(found.slots);
-        let kv: Vec<String> = kv.iter().map(u8::to_string).collect();
-        let parts = found.parts.first().copied().unwrap_or(Memories::NONE);
-        let parts: Vec<String> = parts.iter().map(|memory| format!("m{memory}")).collect();
-        let _ = writeln!(
-            text,
-            "layout group {}.g{group} memory m{} rows {} kv {} parts {}",
-            names.of(pool, client),
-            found.memory,
-            found.slots,
-            kv.join(","),
-            parts.join(",")
-        );
-    }
-    let mut sessions: Vec<(u64, ClientId)> = pool
-        .sessions
-        .iter()
-        .map(|(client, epoch)| (*epoch, *client))
-        .collect();
-    sessions.sort_unstable();
-    for (_, client) in sessions {
-        let _ = writeln!(text, "layout session {}", names.of(pool, client));
-    }
-    let hosts: BTreeSet<u8> = pool
-        .classes
-        .values()
-        .flat_map(|(classes, _)| {
-            classes
-                .iter()
-                .filter_map(|class| class.host.map(|(region, _)| region))
-        })
-        .collect();
-    for region in &hosts {
-        let _ = writeln!(text, "layout host {region}");
-    }
-    for region in named.iter().chain(&hosts) {
-        if let Some(found) = pool.regions.get(usize::from(*region)) {
-            let _ = writeln!(
-                text,
-                "layout region {region} space {} bytes {}",
-                found.space, found.unit_bytes
-            );
-        }
-    }
-    text
-}
-
-/// The pool's state in the terms of the design model, one line per fact, in
-/// order: the copies the workers were asked for (`copies`), each group's
-/// `completed` word, the free units as runs (`region:first-last`), each owner
-/// of `owners` by the queue pair that attaches it (live with its group, slot
-/// and its table of the class 0 by position, or gone, or new), each cached
-/// key with its copies, the
-/// memories that hold each block an owner or the cache holds on the device
-/// and the host parts that hold each host copy, the copies in flight with
-/// their keys and the host parts a store or a save writes, what waits for a
-/// stamp with the stamps it still waits for (`after=g<n>:<sequence>,...`,
-/// one `release` line per group and stamp a release waits for), the lends
-/// that stand (`lent`) and the blocks each borrow of a lend holds, and the
-/// tasks with their keys and the host parts a prefetch writes, a task of
-/// several keys as one per key, an import with the block each position takes
-/// (`p<position>=`) and the lent blocks it reads. A block a waiting commit holds states its
-/// memories too. A unit is `region:unit`, a key its 32 bytes in hex. `tools/verification/buffer-pool/scripts/agreement.py` writes the
-/// model's states in the same lines.
-pub(crate) fn stated(
-    pool: &BufferPool,
-    names: &SessionNames,
-    owners: &[(QueueId, OwnerId)],
-    copies: u32,
-) -> String {
-    let unit = |block: &Rc<Block>| {
-        let runs: Vec<String> = block
-            .stated()
-            .into_iter()
-            .map(|run| format!("{}:{}", run.0, run.1))
-            .collect();
-        runs.join("+")
-    };
-    let units = |blocks: BTreeSet<String>| blocks.into_iter().collect::<Vec<_>>().join(" ");
-    // Memories by their numbers: `m2,m3`.
-    let bits = |memories: Memories| {
-        let named: Vec<String> = memories.iter().map(|memory| format!("m{memory}")).collect();
-        named.join(",")
-    };
-    let mut lines = vec![format!("ncopy {copies}")];
-
-    // Each group of an open session, qualified by its epoch.
-    let group_name =
-        |client: ClientId, group: GroupId| format!("{}.g{}", names.of(pool, client), group.0);
-    let owner_name =
-        |client: ClientId, owner: OwnerId| format!("{}.{}", names.of(pool, client), owner.0);
-    let completed: BTreeMap<String, u64> = pool
-        .groups
-        .iter()
-        .filter(|((client, _), _)| pool.sessions.contains_key(client))
-        .map(|((client, group), found)| (group_name(*client, *group), found.completed))
-        .collect();
-    lines.push(
-        completed
+impl BufferPool {
+    /// What a state in the model's terms leaves out and the model has no terms
+    /// for, in lines that start with `#`, which `tools/verification/buffer-pool/scripts/steps.py`
+    /// reads and `agreement.py` never sees.
+    pub(crate) fn replay_classes(&self, names: &SessionNames) -> String {
+        let classes: BTreeMap<String, u8> = self
+            .cache
             .iter()
-            .fold("completed".to_owned(), |line, (group, at)| {
-                format!("{line} {group}={at}")
-            }),
-    );
-
-    // Each of the model's epochs the state names: an open session, with its
-    // engine epoch's trial; and an engine epoch with no session open that is
-    // still on trial, or whose update was rolled back and that made a copy
-    // still cached (R8), as `e<epoch>`.
-    let trial = |epoch: u64| match pool.trial.get(&epoch) {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "rolled",
-    };
-    for (client, epoch) in &pool.sessions {
-        let name = names.of(pool, *client);
-        lines.push(format!("epoch {name} open trial={}", trial(*epoch)));
-    }
-    let mut closed: BTreeSet<u64> = pool
-        .trial
-        .iter()
-        .filter(|(_, trial)| **trial)
-        .map(|(epoch, _)| *epoch)
-        .collect();
-    closed.extend(
-        pool.cache
-            .values()
-            .flat_map(|entry| entry.copies().filter_map(|(_, maker)| *maker)),
-    );
-    for epoch in closed {
-        if !pool.sessions.values().any(|of| *of == epoch) {
-            lines.push(format!("epoch e{epoch} closed trial={}", trial(epoch)));
-        }
-    }
-
-    // The free units as runs, `region:first-last` or `region:unit` for one,
-    // each as long as it can be, by region and first unit: a state grows with
-    // what is held, not with the regions' size.
-    let mut free = Vec::new();
-    for (id, region) in pool.regions.iter().enumerate() {
-        let mut runs: Vec<(u32, u32)> = region
-            .free_runs()
-            .filter(|(_, count)| *count > 0)
-            .map(|(first, count)| (first, first + count - 1))
+            .filter(|(_, entry)| entry.class != 0)
+            .map(|(key, entry)| (key.hex(), entry.class))
             .collect();
-        runs.sort_unstable();
-        let mut joined: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
-        for (first, last) in runs {
-            match joined.last_mut() {
-                Some(previous) if previous.1 + 1 == first => previous.1 = last,
-                _ => joined.push((first, last)),
-            }
-        }
-        free.extend(joined.into_iter().map(|(first, last)| {
-            if first == last {
-                format!("{id}:{first}")
-            } else {
-                format!("{id}:{first}-{last}")
-            }
-        }));
-    }
-    lines.push(format!("free {}", free.join(" ")));
-
-    // An owner's number is taken once on its queue pair: a number at or
-    // below the highest taken there that names no owner is of one that is
-    // gone. The owners stated are those of `owners` and every live one (a
-    // pool's image hands over owners no input of the trace attaches), of
-    // the open sessions.
-    let mut stated_owners = BTreeMap::new();
-    for (queue, number) in owners {
-        if !pool.sessions.contains_key(&queue.0) || pool.owners.contains_key(&(queue.0, *number)) {
-            continue;
-        }
-        let taken = pool.numbers.get(queue).map_or(0, |numbers| numbers.0);
-        let is = if number.0 <= taken { "gone" } else { "new" };
-        let name = owner_name(queue.0, *number);
-        stated_owners.insert(name.clone(), format!("owner {name} {is}"));
-    }
-    for ((client, number), owner) in &pool.owners {
-        if !pool.sessions.contains_key(client) {
-            continue;
-        }
-        let name = owner_name(*client, *number);
-        let mut line = format!(
-            "owner {name} live {} slot={}",
-            group_name(*client, owner.group),
-            unit(&owner.slot)
-        );
-        for (position, held) in owner.tables.first().into_iter().flatten() {
-            let kind = if matches!(held, Held::Private(_)) {
-                "private"
-            } else {
-                "shared"
-            };
-            let _ = write!(line, " p{position}={kind}:{}", unit(held.block()));
-        }
-        stated_owners.insert(name, line);
-    }
-    lines.extend(stated_owners.into_values());
-
-    let mut valid = BTreeMap::new();
-    let mut note = |block: &Rc<Block>| {
-        // A noted block is a KV block, never a slot row, so its validity names its memories.
-        let held_in = block.valid.get().memories().unwrap_or(Memories::NONE);
-        let memories: Vec<String> = held_in.iter().map(|memory| format!("m{memory}")).collect();
-        valid.insert(unit(block), memories.join(" "));
-    };
-    for owner in pool.owners.values() {
-        owner
-            .tables
-            .first()
+        let mut lines: Vec<String> = classes
             .into_iter()
-            .flatten()
-            .for_each(|(_, held)| note(held.block()));
-    }
-    // A commit that waits holds its block, whose memories the commit's
-    // effect keeps when the owner is gone.
-    for (_, work) in pool.groups.values().flat_map(|group| &group.deferred) {
-        if let Deferred::Commit { block, .. } = work {
-            note(block);
-        }
-    }
-    for (key, entry) in &pool.cache {
-        entry.device.iter().for_each(|(block, _)| note(block));
-        entry.host.iter().for_each(|(block, ..)| note(block));
-        let device = entry
-            .device
-            .first()
-            .map_or("-".to_owned(), |(block, _)| unit(block));
-        let host = entry
-            .host
-            .as_ref()
-            .map_or("-".to_owned(), |(block, ..)| unit(block));
-        // The epoch on trial each copy is visible to alone (R8), or `-`.
-        let maker = |maker: Option<u64>| maker.map_or("-".to_owned(), |epoch| format!("e{epoch}"));
-        let made = entry
-            .device
-            .first()
-            .map_or("-".to_owned(), |(_, of)| maker(*of));
-        let host_made = entry
-            .host
-            .as_ref()
-            .map_or("-".to_owned(), |(_, of, _)| maker(*of));
-        lines.push(format!(
-            "key {} d={device} h={host} remote={} vd={made} vh={host_made}",
-            key.hex(),
-            u8::from(entry.remote)
-        ));
-    }
-    lines.extend(
-        valid
-            .into_iter()
-            .map(|(unit, memories)| format!("valid {unit} {memories}").trim_end().to_owned()),
-    );
-
-    let copy_line = |client: ClientId, copy: &Copy| {
-        // The key a copy caches its block under: a load's, a store's and a
-        // save's; a clone and a restore cache nothing.
-        let key = match &copy.to {
-            Target::Owner { key: Some(key), .. } | Target::Entry { key, .. } => key.hex(),
-            _ => "-".to_owned(),
-        };
-        let (kind, owner, position, memory) = match copy.to {
-            Target::Owner {
-                owner,
-                at,
-                key: None,
-                ..
-            } => (
-                "clone",
-                owner_name(client, owner),
-                at.to_string(),
-                copy.memory,
-            ),
-            Target::Owner {
-                owner,
-                at,
-                key: Some(_),
-                ..
-            } => (
-                "load",
-                owner_name(client, owner),
-                at.to_string(),
-                copy.memory,
-            ),
-            Target::Slot { owner } => (
-                "restore",
-                owner_name(client, owner),
-                "-".to_owned(),
-                Memories::NONE,
-            ),
-            Target::Entry { .. }
-                if copy
-                    .reads
-                    .first()
-                    .is_some_and(|block| block.class.is_none()) =>
-            {
-                // A save reads its owner's slot, while that owner is there.
-                let owner = pool
-                    .owners
-                    .iter()
-                    .find(|(_, owner)| Rc::ptr_eq(&owner.slot, &copy.reads[0]));
-                let owner =
-                    owner.map_or("-".to_owned(), |((of, owner), _)| owner_name(*of, *owner));
-                ("save", owner, "-".to_owned(), Memories::NONE)
-            }
-            _ => ("store", "-".to_owned(), "-".to_owned(), Memories::NONE),
-        };
-        // A copy into device memory writes one memory.
-        let memory = memory
+            .map(|(key, class)| format!("# class {key} {class}"))
+            .collect();
+        // A key cached on the device in several regions (one per layout): the
+        // model caches a key in one device block.
+        let mut copies: Vec<String> = self
+            .cache
             .iter()
-            .next()
-            .map_or("-".to_owned(), |memory| format!("m{memory}"));
-        // The host parts a store or a save writes: a store's fill those its
-        // host block lacks, otherwise those of its group.
-        let parts = if matches!(kind, "store" | "save") {
-            bits(copy.memory)
-        } else {
-            String::new()
-        };
-        // The session whose request asked for the copy.
-        format!(
-            "kind={kind} o={owner} p={position} read={} write={} fill={} mem={memory} k={key} parts={parts} s={}",
-            unit(&copy.reads[0]),
-            unit(&copy.write),
-            u8::from(copy.fill),
-            names.of(pool, client)
-        )
-    };
-
-    // The stamps work still waits for: the one it waits at and those of its
-    // `rest` that its group's `completed` word has not reached, by group.
-    let pending = |client: ClientId, at: (GroupId, u64), rest: &Stamps| {
-        let completed = |group: GroupId| {
-            pool.groups
-                .get(&(client, group))
-                .map_or(0, |found| found.completed)
-        };
-        let waits: BTreeMap<String, u64> = std::iter::once(at)
-            .chain(rest.iter().copied())
-            .filter(|(group, stamp)| *stamp > completed(*group))
-            .map(|(group, stamp)| (group_name(client, group), stamp))
+            .filter(|(_, entry)| entry.device.len() > 1)
+            .map(|(key, entry)| format!("# device {} {}", key.hex(), entry.device.len()))
             .collect();
-        let named: Vec<String> = waits
-            .into_iter()
-            .map(|(group, stamp)| format!("{group}:{stamp}"))
-            .collect();
-        named.join(",")
-    };
-
-    for ((client, group), found) in &pool.groups {
-        for (stamp, work) in &found.deferred {
-            let at = (*group, *stamp);
-            match work {
-                Deferred::Release { blocks } => {
-                    let held: BTreeSet<String> = blocks.iter().map(&unit).collect();
-                    lines.push(format!(
-                        "release after={} {}",
-                        pending(*client, at, &Vec::new()),
-                        units(held)
+        copies.sort_unstable();
+        lines.extend(copies);
+        // The units of an owner's tables of the other classes, in any region:
+        // a draft model's cache pages, say, taken from the region of the class 0.
+        let mut held = Vec::new();
+        for ((client, number), owner) in &self.owners {
+            if !self.sessions.contains_key(client) {
+                continue;
+            }
+            for (class, table) in owner.tables.iter().enumerate().skip(1) {
+                // Each run of a block as `region:first-last`, or `region:unit`.
+                let units: Vec<String> = table
+                    .values()
+                    .flat_map(|entry| entry.block().stated())
+                    .map(|(region, first, count)| match count {
+                        1 => format!("{region}:{first}"),
+                        _ => format!("{region}:{first}-{}", first + count - 1),
+                    })
+                    .collect();
+                if !units.is_empty() {
+                    held.push(format!(
+                        "# held {}.{} class={class} {}",
+                        names.of(self.epoch(*client), *client),
+                        number.0,
+                        units.join(" ")
                     ));
                 }
-                Deferred::Commit {
-                    owner,
-                    at: position,
-                    block,
-                    key,
-                    rest,
-                    ..
-                } => lines.push(format!(
-                    "commit o={} p={position} u={} k={} after={}",
-                    owner_name(*client, *owner),
-                    unit(block),
-                    key.hex(),
-                    pending(*client, at, rest)
-                )),
-                Deferred::Finish {
-                    queue,
-                    copy,
-                    ok,
-                    rest,
-                    ..
-                } => {
-                    let copies = pool
-                        .copies
-                        .get(&(*queue, *copy))
-                        .map_or(&[][..], Vec::as_slice);
-                    let after = pending(*client, at, rest);
-                    lines.extend(copies.iter().map(|copy| {
-                        format!(
-                            "finish ok={} after={after} {}",
-                            u8::from(*ok),
-                            copy_line(queue.0, copy)
-                        )
-                    }));
-                }
-                Deferred::Lend { owner, rest, .. } => lines.push(format!(
-                    "lend o={} after={}",
-                    owner_name(*client, *owner),
-                    pending(*client, at, rest)
-                )),
-                Deferred::Replicate {
-                    owner,
-                    at: position,
-                    block,
-                    to,
-                    rest,
-                    ..
-                } => lines.push(format!(
-                    "replicate o={} p={position} to={} u={} after={}",
-                    owner_name(*client, *owner),
-                    group_name(*client, *to),
-                    unit(block),
-                    pending(*client, at, rest)
-                )),
             }
         }
+        held.sort_unstable();
+        lines.extend(held);
+        lines.join("\n")
     }
 
-    // A lend that stands, of an owner that is there: a lend of an owner that is gone lends
-    // nothing, as none stands.
-    for (client, owner) in pool.lends.keys() {
-        if pool.sessions.contains_key(client) && pool.owners.contains_key(&(*client, *owner)) {
-            lines.push(format!("lent o={}", owner_name(*client, *owner)));
+    /// The layout of the pool's sessions in the terms of [`Self::replay_stated`], or `layout
+    /// none` while no session is open.
+    pub(crate) fn replay_layout(&self, names: &SessionNames) -> String {
+        if self.sessions.is_empty() {
+            return "layout none\n".into();
         }
+        let mut text = String::new();
+        // By epoch, session and group.
+        let groups: BTreeMap<(u64, ClientId, u8), _> = self
+            .groups
+            .iter()
+            .filter_map(|((client, group), found)| {
+                let epoch = self.sessions.get(client)?;
+                Some(((*epoch, *client, group.0), found))
+            })
+            .collect();
+        let mut named = BTreeSet::new();
+        for ((_, client, group), found) in groups {
+            let kv: Vec<u8> = found
+                .regions
+                .first()
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            named.extend(kv.iter().copied());
+            named.insert(found.slots);
+            let kv: Vec<String> = kv.iter().map(u8::to_string).collect();
+            let parts = found.parts.first().copied().unwrap_or(Memories::NONE);
+            let parts: Vec<String> = parts.iter().map(|memory| format!("m{memory}")).collect();
+            let _ = writeln!(
+                text,
+                "layout group {}.g{group} memory m{} rows {} kv {} parts {}",
+                names.of(self.epoch(client), client),
+                found.memory,
+                found.slots,
+                kv.join(","),
+                parts.join(",")
+            );
+        }
+        let mut sessions: Vec<(u64, ClientId)> = self
+            .sessions
+            .iter()
+            .map(|(client, epoch)| (*epoch, *client))
+            .collect();
+        sessions.sort_unstable();
+        for (_, client) in sessions {
+            let _ = writeln!(
+                text,
+                "layout session {}",
+                names.of(self.epoch(client), client)
+            );
+        }
+        let hosts: BTreeSet<u8> = self
+            .classes
+            .values()
+            .flat_map(|(classes, _)| {
+                classes
+                    .iter()
+                    .filter_map(|class| class.host.map(|(region, _)| region))
+            })
+            .collect();
+        for region in &hosts {
+            let _ = writeln!(text, "layout host {region}");
+        }
+        for region in named.iter().chain(&hosts) {
+            if let Some(found) = self.regions.get(usize::from(*region)) {
+                let _ = writeln!(
+                    text,
+                    "layout region {region} space {} bytes {}",
+                    found.space, found.unit_bytes
+                );
+            }
+        }
+        text
     }
-    // A borrow of a lend holds the lent blocks for another host's import, whichever peer holds
-    // it.
-    for ((_, client, owner), blocks) in &pool.borrows {
-        let held: BTreeSet<String> = blocks.iter().map(&unit).collect();
+
+    /// The pool's state in the terms of the design model, one line per fact.
+    pub(crate) fn replay_stated(
+        &self,
+        names: &SessionNames,
+        owners: &[(QueueId, OwnerId)],
+        copies: u32,
+    ) -> String {
+        let unit = |block: &Rc<Block>| {
+            let runs: Vec<String> = block
+                .stated()
+                .into_iter()
+                .map(|run| format!("{}:{}", run.0, run.1))
+                .collect();
+            runs.join("+")
+        };
+        let units = |blocks: BTreeSet<String>| blocks.into_iter().collect::<Vec<_>>().join(" ");
+        // Memories by their numbers: `m2,m3`.
+        let bits = |memories: Memories| {
+            let named: Vec<String> = memories.iter().map(|memory| format!("m{memory}")).collect();
+            named.join(",")
+        };
+        let mut lines = vec![format!("ncopy {copies}")];
+
+        // Each group of an open session, qualified by its epoch.
+        let group_name = |client: ClientId, group: GroupId| {
+            format!("{}.g{}", names.of(self.epoch(client), client), group.0)
+        };
+        let owner_name = |client: ClientId, owner: OwnerId| {
+            format!("{}.{}", names.of(self.epoch(client), client), owner.0)
+        };
+        let completed: BTreeMap<String, u64> = self
+            .groups
+            .iter()
+            .filter(|((client, _), _)| self.sessions.contains_key(client))
+            .map(|((client, group), found)| (group_name(*client, *group), found.completed))
+            .collect();
         lines.push(
-            format!("borrow o={} {}", owner_name(*client, *owner), units(held))
-                .trim_end()
-                .to_owned(),
+            completed
+                .iter()
+                .fold("completed".to_owned(), |line, (group, at)| {
+                    format!("{line} {group}={at}")
+                }),
         );
-    }
 
-    for (task, copies) in &pool.copies {
-        let expired = u8::from(!pool.responses.contains_key(task));
-        // An import, of pages or of none: the block each position takes, and the lent blocks
-        // it reads.
-        if let Some(importing) = pool.imports.get(task) {
-            let mut line = format!("task import o={}", owner_name(task.0.0, importing.owner));
-            let mut reads = BTreeSet::new();
-            for copy in copies {
-                if let Target::Import { class, at, .. } = copy.to {
-                    let place = if class == 0 {
-                        format!("p{at}")
-                    } else {
-                        format!("c{class}p{at}")
-                    };
-                    let _ = write!(line, " {place}={}", unit(&copy.write));
-                }
-                reads.extend(copy.reads.iter().map(&unit));
-            }
-            let reads: Vec<String> = reads.into_iter().collect();
-            let reads = if reads.is_empty() {
-                "-".to_owned()
-            } else {
-                reads.join(",")
-            };
-            let _ = write!(line, " reads={reads}");
-            lines.push(line);
-            continue;
+        // Each of the model's epochs the state names: an open session, with its
+        // engine epoch's trial; and an engine epoch with no session open that is
+        // still on trial, or whose update was rolled back and that made a copy
+        // still cached (R8), as `e<epoch>`.
+        let trial = |epoch: u64| match self.trial.get(&epoch) {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "rolled",
+        };
+        for (client, epoch) in &self.sessions {
+            let name = names.of(self.epoch(*client), *client);
+            lines.push(format!("epoch {name} open trial={}", trial(*epoch)));
         }
-        match copies.first().map(|copy| &copy.to) {
-            Some(Target::Memory {
-                owner, at, group, ..
-            }) => lines.push(format!(
-                "task replicate o={} p={at} to={} u={}",
-                owner_name(task.0.0, *owner),
-                group_name(task.0.0, *group),
-                unit(&copies[0].write)
-            )),
-            Some(Target::Entry { remote, .. }) if copies[0].deadline.is_some() => {
-                // A task of several keys is a task per key to the model,
-                // which makes one per key. A prefetch writes the host parts
-                // of the group that asked for it; a put writes none.
-                let kind = if *remote { "put" } else { "prefetch" };
-                for copy in copies {
-                    if let Target::Entry { key, .. } = &copy.to {
-                        // A prefetch's session, whose group's host parts it
-                        // writes; a put's is none of the model's.
-                        let asked = if *remote {
-                            "-".to_owned()
-                        } else {
-                            names.of(pool, task.0.0)
-                        };
+        let mut closed: BTreeSet<u64> = self
+            .trial
+            .iter()
+            .filter(|(_, trial)| **trial)
+            .map(|(epoch, _)| *epoch)
+            .collect();
+        closed.extend(
+            self.cache
+                .values()
+                .flat_map(|entry| entry.copies().filter_map(|(_, maker)| *maker)),
+        );
+        for epoch in closed {
+            if !self.sessions.values().any(|of| *of == epoch) {
+                lines.push(format!("epoch e{epoch} closed trial={}", trial(epoch)));
+            }
+        }
+
+        // The free units as runs, `region:first-last` or `region:unit` for one,
+        // each as long as it can be, by region and first unit: a state grows with
+        // what is held, not with the regions' size.
+        let mut free = Vec::new();
+        for (id, region) in self.regions.iter().enumerate() {
+            let mut runs: Vec<(u32, u32)> = region
+                .free_runs()
+                .filter(|(_, count)| *count > 0)
+                .map(|(first, count)| (first, first + count - 1))
+                .collect();
+            runs.sort_unstable();
+            let mut joined: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
+            for (first, last) in runs {
+                match joined.last_mut() {
+                    Some(previous) if previous.1 + 1 == first => previous.1 = last,
+                    _ => joined.push((first, last)),
+                }
+            }
+            free.extend(joined.into_iter().map(|(first, last)| {
+                if first == last {
+                    format!("{id}:{first}")
+                } else {
+                    format!("{id}:{first}-{last}")
+                }
+            }));
+        }
+        lines.push(format!("free {}", free.join(" ")));
+
+        // An owner's number is taken once on its queue pair: a number at or
+        // below the highest taken there that names no owner is of one that is
+        // gone. The owners stated are those of `owners` and every live one (a
+        // pool's image hands over owners no input of the trace attaches), of
+        // the open sessions.
+        let mut stated_owners = BTreeMap::new();
+        for (queue, number) in owners {
+            if !self.sessions.contains_key(&queue.0)
+                || self.owners.contains_key(&(queue.0, *number))
+            {
+                continue;
+            }
+            let taken = self.numbers.get(queue).map_or(0, |numbers| numbers.0);
+            let is = if number.0 <= taken { "gone" } else { "new" };
+            let name = owner_name(queue.0, *number);
+            stated_owners.insert(name.clone(), format!("owner {name} {is}"));
+        }
+        for ((client, number), owner) in &self.owners {
+            if !self.sessions.contains_key(client) {
+                continue;
+            }
+            let name = owner_name(*client, *number);
+            let mut line = format!(
+                "owner {name} live {} slot={}",
+                group_name(*client, owner.group),
+                unit(&owner.slot)
+            );
+            for (position, held) in owner.tables.first().into_iter().flatten() {
+                let kind = if matches!(held, Held::Private(_)) {
+                    "private"
+                } else {
+                    "shared"
+                };
+                let _ = write!(line, " p{position}={kind}:{}", unit(held.block()));
+            }
+            stated_owners.insert(name, line);
+        }
+        lines.extend(stated_owners.into_values());
+
+        let mut valid = BTreeMap::new();
+        let mut note = |block: &Rc<Block>| {
+            // A noted block is a KV block, never a slot row, so its validity names its memories.
+            let held_in = block.valid.get().memories().unwrap_or(Memories::NONE);
+            let memories: Vec<String> = held_in.iter().map(|memory| format!("m{memory}")).collect();
+            valid.insert(unit(block), memories.join(" "));
+        };
+        for owner in self.owners.values() {
+            owner
+                .tables
+                .first()
+                .into_iter()
+                .flatten()
+                .for_each(|(_, held)| note(held.block()));
+        }
+        // A commit that waits holds its block, whose memories the commit's
+        // effect keeps when the owner is gone.
+        for (_, work) in self.groups.values().flat_map(|group| &group.deferred) {
+            if let Deferred::Commit { block, .. } = work {
+                note(block);
+            }
+        }
+        for (key, entry) in &self.cache {
+            entry.device.iter().for_each(|(block, _)| note(block));
+            entry.host.iter().for_each(|(block, ..)| note(block));
+            let device = entry
+                .device
+                .first()
+                .map_or("-".to_owned(), |(block, _)| unit(block));
+            let host = entry
+                .host
+                .as_ref()
+                .map_or("-".to_owned(), |(block, ..)| unit(block));
+            // The epoch on trial each copy is visible to alone (R8), or `-`.
+            let maker =
+                |maker: Option<u64>| maker.map_or("-".to_owned(), |epoch| format!("e{epoch}"));
+            let made = entry
+                .device
+                .first()
+                .map_or("-".to_owned(), |(_, of)| maker(*of));
+            let host_made = entry
+                .host
+                .as_ref()
+                .map_or("-".to_owned(), |(_, of, _)| maker(*of));
+            lines.push(format!(
+                "key {} d={device} h={host} remote={} vd={made} vh={host_made}",
+                key.hex(),
+                u8::from(entry.remote)
+            ));
+        }
+        lines.extend(
+            valid
+                .into_iter()
+                .map(|(unit, memories)| format!("valid {unit} {memories}").trim_end().to_owned()),
+        );
+
+        let copy_line = |client: ClientId, copy: &Copy| {
+            // The key a copy caches its block under: a load's, a store's and a
+            // save's; a clone and a restore cache nothing.
+            let key = match &copy.to {
+                Target::Owner { key: Some(key), .. } | Target::Entry { key, .. } => key.hex(),
+                _ => "-".to_owned(),
+            };
+            let (kind, owner, position, memory) = match copy.to {
+                Target::Owner {
+                    owner,
+                    at,
+                    key: None,
+                    ..
+                } => (
+                    "clone",
+                    owner_name(client, owner),
+                    at.to_string(),
+                    copy.memory,
+                ),
+                Target::Owner {
+                    owner,
+                    at,
+                    key: Some(_),
+                    ..
+                } => (
+                    "load",
+                    owner_name(client, owner),
+                    at.to_string(),
+                    copy.memory,
+                ),
+                Target::Slot { owner } => (
+                    "restore",
+                    owner_name(client, owner),
+                    "-".to_owned(),
+                    Memories::NONE,
+                ),
+                Target::Entry { .. }
+                    if copy
+                        .reads
+                        .first()
+                        .is_some_and(|block| block.class.is_none()) =>
+                {
+                    // A save reads its owner's slot, while that owner is there.
+                    let owner = self
+                        .owners
+                        .iter()
+                        .find(|(_, owner)| Rc::ptr_eq(&owner.slot, &copy.reads[0]));
+                    let owner =
+                        owner.map_or("-".to_owned(), |((of, owner), _)| owner_name(*of, *owner));
+                    ("save", owner, "-".to_owned(), Memories::NONE)
+                }
+                _ => ("store", "-".to_owned(), "-".to_owned(), Memories::NONE),
+            };
+            // A copy into device memory writes one memory.
+            let memory = memory
+                .iter()
+                .next()
+                .map_or("-".to_owned(), |memory| format!("m{memory}"));
+            // The host parts a store or a save writes: a store's fill those its
+            // host block lacks, otherwise those of its group.
+            let parts = if matches!(kind, "store" | "save") {
+                bits(copy.memory)
+            } else {
+                String::new()
+            };
+            // The session whose request asked for the copy.
+            format!(
+                "kind={kind} o={owner} p={position} read={} write={} fill={} mem={memory} k={key} parts={parts} s={}",
+                unit(&copy.reads[0]),
+                unit(&copy.write),
+                u8::from(copy.fill),
+                names.of(self.epoch(client), client)
+            )
+        };
+
+        // The stamps work still waits for: the one it waits at and those of its
+        // `rest` that its group's `completed` word has not reached, by group.
+        let pending = |client: ClientId, at: (GroupId, u64), rest: &Stamps| {
+            let completed = |group: GroupId| {
+                self.groups
+                    .get(&(client, group))
+                    .map_or(0, |found| found.completed)
+            };
+            let waits: BTreeMap<String, u64> = std::iter::once(at)
+                .chain(rest.iter().copied())
+                .filter(|(group, stamp)| *stamp > completed(*group))
+                .map(|(group, stamp)| (group_name(client, group), stamp))
+                .collect();
+            let named: Vec<String> = waits
+                .into_iter()
+                .map(|(group, stamp)| format!("{group}:{stamp}"))
+                .collect();
+            named.join(",")
+        };
+
+        for ((client, group), found) in &self.groups {
+            for (stamp, work) in &found.deferred {
+                let at = (*group, *stamp);
+                match work {
+                    Deferred::Release { blocks } => {
+                        let held: BTreeSet<String> = blocks.iter().map(&unit).collect();
                         lines.push(format!(
-                            "task {kind} h={} expired={expired} k={} parts={} s={asked}",
-                            unit(&copy.write),
-                            key.hex(),
-                            bits(copy.memory)
+                            "release after={} {}",
+                            pending(*client, at, &Vec::new()),
+                            units(held)
                         ));
                     }
+                    Deferred::Commit {
+                        owner,
+                        at: position,
+                        block,
+                        key,
+                        rest,
+                        ..
+                    } => lines.push(format!(
+                        "commit o={} p={position} u={} k={} after={}",
+                        owner_name(*client, *owner),
+                        unit(block),
+                        key.hex(),
+                        pending(*client, at, rest)
+                    )),
+                    Deferred::Finish {
+                        queue,
+                        copy,
+                        ok,
+                        rest,
+                        ..
+                    } => {
+                        let copies = self
+                            .copies
+                            .get(&(*queue, *copy))
+                            .map_or(&[][..], Vec::as_slice);
+                        let after = pending(*client, at, rest);
+                        lines.extend(copies.iter().map(|copy| {
+                            format!(
+                                "finish ok={} after={after} {}",
+                                u8::from(*ok),
+                                copy_line(queue.0, copy)
+                            )
+                        }));
+                    }
+                    Deferred::Lend { owner, rest, .. } => lines.push(format!(
+                        "lend o={} after={}",
+                        owner_name(*client, *owner),
+                        pending(*client, at, rest)
+                    )),
+                    Deferred::Replicate {
+                        owner,
+                        at: position,
+                        block,
+                        to,
+                        rest,
+                        ..
+                    } => lines.push(format!(
+                        "replicate o={} p={position} to={} u={} after={}",
+                        owner_name(*client, *owner),
+                        group_name(*client, *to),
+                        unit(block),
+                        pending(*client, at, rest)
+                    )),
                 }
             }
-            _ => lines.extend(
-                copies
-                    .iter()
-                    .map(|copy| format!("copy {}", copy_line(task.0.0, copy))),
-            ),
         }
+
+        // A lend that stands, of an owner that is there: a lend of an owner that is gone lends
+        // nothing, as none stands.
+        for (client, owner) in self.lends.keys() {
+            if self.sessions.contains_key(client) && self.owners.contains_key(&(*client, *owner)) {
+                lines.push(format!("lent o={}", owner_name(*client, *owner)));
+            }
+        }
+        // A borrow of a lend holds the lent blocks for another host's import, whichever peer holds
+        // it.
+        for ((_, client, owner), blocks) in &self.borrows {
+            let held: BTreeSet<String> = blocks.iter().map(&unit).collect();
+            lines.push(
+                format!("borrow o={} {}", owner_name(*client, *owner), units(held))
+                    .trim_end()
+                    .to_owned(),
+            );
+        }
+
+        for (task, copies) in &self.copies {
+            let expired = u8::from(!self.responses.contains_key(task));
+            // An import, of pages or of none: the block each position takes, and the lent blocks
+            // it reads.
+            if let Some(importing) = self.imports.get(task) {
+                let mut line = format!("task import o={}", owner_name(task.0.0, importing.owner));
+                let mut reads = BTreeSet::new();
+                for copy in copies {
+                    if let Target::Import { class, at, .. } = copy.to {
+                        let place = if class == 0 {
+                            format!("p{at}")
+                        } else {
+                            format!("c{class}p{at}")
+                        };
+                        let _ = write!(line, " {place}={}", unit(&copy.write));
+                    }
+                    reads.extend(copy.reads.iter().map(&unit));
+                }
+                let reads: Vec<String> = reads.into_iter().collect();
+                let reads = if reads.is_empty() {
+                    "-".to_owned()
+                } else {
+                    reads.join(",")
+                };
+                let _ = write!(line, " reads={reads}");
+                lines.push(line);
+                continue;
+            }
+            match copies.first().map(|copy| &copy.to) {
+                Some(Target::Memory {
+                    owner, at, group, ..
+                }) => lines.push(format!(
+                    "task replicate o={} p={at} to={} u={}",
+                    owner_name(task.0.0, *owner),
+                    group_name(task.0.0, *group),
+                    unit(&copies[0].write)
+                )),
+                Some(Target::Entry { remote, .. }) if copies[0].deadline.is_some() => {
+                    // A task of several keys is a task per key to the model,
+                    // which makes one per key. A prefetch writes the host parts
+                    // of the group that asked for it; a put writes none.
+                    let kind = if *remote { "put" } else { "prefetch" };
+                    for copy in copies {
+                        if let Target::Entry { key, .. } = &copy.to {
+                            // A prefetch's session, whose group's host parts it
+                            // writes; a put's is none of the model's.
+                            let asked = if *remote {
+                                "-".to_owned()
+                            } else {
+                                names.of(self.epoch(task.0.0), task.0.0)
+                            };
+                            lines.push(format!(
+                                "task {kind} h={} expired={expired} k={} parts={} s={asked}",
+                                unit(&copy.write),
+                                key.hex(),
+                                bits(copy.memory)
+                            ));
+                        }
+                    }
+                }
+                _ => lines.extend(
+                    copies
+                        .iter()
+                        .map(|copy| format!("copy {}", copy_line(task.0.0, copy))),
+                ),
+            }
+        }
+        // A fact is stated once: two releases of the same blocks at the same
+        // stamp are one line, as they are one release of the model.
+        lines.sort_unstable();
+        lines.dedup();
+        lines.join("\n")
     }
-    // A fact is stated once: two releases of the same blocks at the same
-    // stamp are one line, as they are one release of the model.
-    lines.sort_unstable();
-    lines.dedup();
-    lines.join("\n")
 }
 
 /// A trace's records read back: the inverse of [`Input::encode`].

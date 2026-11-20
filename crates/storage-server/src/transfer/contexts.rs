@@ -46,7 +46,7 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext, Protection};
+use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext};
 
 use super::mooncake;
 use super::nixl;
@@ -107,7 +107,8 @@ impl Reservations {
 
 /// Idle sessions waiting out [`IDLE_GRACE`] on the reaper thread before tearing down.
 struct Reaper {
-    pending: Vec<(Instant, Arc<Slot>, u64)>,
+    /// `(deadline, slot_index, generation)` so `Reaper` holds no reference back to `Slot`.
+    pending: Vec<(Instant, usize, u64)>,
     stopping: bool,
 }
 
@@ -154,31 +155,41 @@ impl Contexts {
             }),
             Condvar::new(),
         ));
+        let slots: Vec<Arc<Slot>> = gpus
+            .into_iter()
+            .enumerate()
+            .map(|(index, gpu)| {
+                Arc::new(Slot {
+                    index,
+                    gpu,
+                    reservations: Arc::clone(&reservations),
+                    reaper: Arc::clone(&reaper),
+                    state: Mutex::new(State {
+                        holders: 0,
+                        generation: 0,
+                        session: None,
+                        changing: false,
+                    }),
+                    changed: Condvar::new(),
+                })
+            })
+            .collect();
         let reap_state = Arc::clone(&reaper);
+        let reap_slots = slots.clone();
         std::thread::Builder::new()
             .name("uniserve-transfer-reap".into())
-            .spawn(move || reap_idle(&reap_state))?;
+            .spawn(move || reap_idle(&reap_state, &reap_slots))?;
         Ok(Self {
             releases,
-            slots: gpus
-                .into_iter()
-                .map(|gpu| {
-                    Arc::new(Slot {
-                        gpu,
-                        reservations: Arc::clone(&reservations),
-                        reaper: Arc::clone(&reaper),
-                        state: Mutex::new(State {
-                            holders: 0,
-                            generation: 0,
-                            session: None,
-                            changing: false,
-                        }),
-                        changed: Condvar::new(),
-                    })
-                })
-                .collect(),
+            slots,
             reaper,
         })
+    }
+
+    /// Hook called when an allocation mapping drops so live GPU sessions release its entries.
+    pub(super) fn forget_hook(self: &Arc<Self>) -> Arc<dyn Fn(u64) + Send + Sync> {
+        let contexts = Arc::clone(self);
+        Arc::new(move |id| contexts.forget(id))
     }
 
     /// End `holds` on the release thread: the last hold of a GPU releases its
@@ -223,7 +234,7 @@ impl Contexts {
 
 /// Tears down idle GPU sessions once their [`IDLE_GRACE`] expires without a new hold arriving,
 /// or immediately when [`Contexts`] is shutting down.
-fn reap_idle(reaper: &(Mutex<Reaper>, Condvar)) {
+fn reap_idle(reaper: &(Mutex<Reaper>, Condvar), slots: &[Arc<Slot>]) {
     let (lock, wake) = reaper;
     loop {
         let due = {
@@ -233,11 +244,13 @@ fn reap_idle(reaper: &(Mutex<Reaper>, Condvar)) {
                     let drained: Vec<_> = state
                         .pending
                         .drain(..)
-                        .map(|(_, slot, generation)| (slot, generation))
+                        .map(|(_, index, generation)| (index, generation))
                         .collect();
                     drop(state);
-                    for (slot, generation) in drained {
-                        slot.release_if_idle(generation);
+                    for (index, generation) in drained {
+                        if let Some(slot) = slots.get(index) {
+                            slot.release_if_idle(generation);
+                        }
                     }
                     return;
                 }
@@ -263,14 +276,17 @@ fn reap_idle(reaper: &(Mutex<Reaper>, Condvar)) {
                 }
             }
         };
-        for (slot, generation) in due {
-            slot.release_if_idle(generation);
+        for (index, generation) in due {
+            if let Some(slot) = slots.get(index) {
+                slot.release_if_idle(generation);
+            }
         }
     }
 }
 
 /// One GPU's holds and, while one of them used the GPU, its session.
 pub(super) struct Slot {
+    index: usize,
     gpu: GpuContext,
     reservations: Arc<Reservations>,
     reaper: Arc<(Mutex<Reaper>, Condvar)>,
@@ -463,7 +479,7 @@ impl Drop for Guard {
             } else {
                 reaper
                     .pending
-                    .push((Instant::now() + grace, Arc::clone(slot), generation));
+                    .push((Instant::now() + grace, slot.index, generation));
                 false
             }
         };
@@ -538,21 +554,7 @@ impl Session {
         let entry = self.entry(
             |live| &mut live.mappings,
             mapped.id(),
-            || {
-                let protection = if mapped.writable() {
-                    Protection::ReadWrite
-                } else {
-                    Protection::ReadOnly
-                };
-                PeerMapping::import_retained(
-                    self.device,
-                    mapped.descriptor(),
-                    mapped.length()?,
-                    mapped.readers(),
-                    protection,
-                )
-                .map_err(|error| format!("mapping a device allocation: {error}"))
-            },
+            || mapped.import_device(self.device),
         )?;
         let made = entry.get().map(Result::as_ref);
         match made {
@@ -576,9 +578,7 @@ impl Session {
             |live| &mut live.host,
             mapped.id(),
             || {
-                let length = mapped.length()?;
-                let map = HostMap::new(mapped.descriptor(), length, mapped.writable())
-                    .map_err(|error| format!("mapping host storage: {error}"))?;
+                let (map, length) = mapped.map_host()?;
                 let pointer = map.address() as *mut u8;
                 let read_only = !mapped.writable() && self.read_only_registration;
                 // SAFETY: `map` maps the whole range and is kept beside the

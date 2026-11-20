@@ -235,16 +235,31 @@ impl BufferPool {
         name: &str,
         tier: Tier,
         space: u8,
-        (unit_bytes, part_bytes): (u64, u64),
+        bytes: (u64, u64),
         reserved: u32,
         units: u32,
         limit: u32,
     ) -> u8 {
+        self.open_region_with(name, tier, space, bytes, reserved, units, limit, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_region_with(
+        &mut self,
+        name: &str,
+        tier: Tier,
+        space: u8,
+        (unit_bytes, part_bytes): (u64, u64),
+        reserved: u32,
+        units: u32,
+        limit: u32,
+        memory: Option<u8>,
+    ) -> u8 {
         // A closed region leaves its number to a new one: the lowest closed number, else the next.
-        let reused = (0..self.regions.len()).find(|index| self.regions[*index].closed);
+        let reused = (0..self.regions.len()).find(|index| self.regions[*index].is_closed());
         let id = reused.unwrap_or(self.regions.len()) as u8;
         let bytes = (unit_bytes, part_bytes);
-        let mut region = Region::new(id, name, tier, space, bytes, reserved, 0, limit);
+        let mut region = Region::new(id, name, tier, space, bytes, reserved, 0, limit, memory);
         if let Some(quota) = self.quota.get_mut(usize::from(space)) {
             region.grow(units, |offset, unit_bytes, units| {
                 take_units(quota, offset, unit_bytes, units)
@@ -271,10 +286,9 @@ impl BufferPool {
         }
         let found = &mut self.regions[usize::from(region)];
         let space = usize::from(found.space);
-        for (offset, bytes) in found.shrink_from(0) {
+        for (offset, bytes) in found.close() {
             insert_range(&mut self.quota[space], offset, bytes);
         }
-        found.closed = true;
         self.settle_counts();
     }
 
@@ -318,7 +332,7 @@ impl BufferPool {
                 .iter_mut()
                 .find(|region| region.name == stated.name)
             {
-                found.closed = false;
+                found.reopen();
             }
         }
         let mut reserved = self.memories_in_use();
@@ -358,7 +372,9 @@ impl BufferPool {
                 numbers.push(found as u8);
                 continue;
             }
-            let number = self.open_region(
+            let memory = (!stated.memory.is_empty())
+                .then(|| self.number_memory((stated.memory.clone(), None), &mut reserved));
+            let number = self.open_region_with(
                 &stated.name,
                 stated.tier,
                 space,
@@ -366,11 +382,8 @@ impl BufferPool {
                 stated.reserved,
                 stated.units,
                 stated.limit,
+                memory,
             );
-            if !stated.memory.is_empty() {
-                let memory = self.number_memory((stated.memory.clone(), None), &mut reserved);
-                self.regions[usize::from(number)].memory = Some(memory);
-            }
             numbers.push(number);
         }
 
@@ -490,7 +503,7 @@ impl BufferPool {
         let regions = self
             .regions
             .iter()
-            .filter_map(|region| region.memory.map(Memories::one));
+            .filter_map(|region| region.memory().map(Memories::one));
         let blocks = self
             .blocks()
             .into_iter()
@@ -612,7 +625,7 @@ impl BufferPool {
             if let Some(found) = self.regions.iter().find(|found| found.name == region.name) {
                 let space = self.spaces.get(usize::from(found.space));
                 let memory = found
-                    .memory
+                    .memory()
                     .and_then(|bit| self.memories.get(usize::from(bit)));
                 let lies = memory.map_or("", |(name, _)| name.as_str());
                 let same = found.tier == region.tier
@@ -638,7 +651,7 @@ impl BufferPool {
         let reusable = self
             .regions
             .iter()
-            .filter(|region| region.closed && !names.contains(&region.name.as_str()))
+            .filter(|region| region.is_closed() && !names.contains(&region.name.as_str()))
             .count();
         if self.regions.len() + new.saturating_sub(reusable) > REGIONS {
             return Err(format!(
@@ -736,32 +749,12 @@ impl BufferPool {
             .map(|(client, _)| *client)
     }
 
-    /// The epoch of a session, while it is open.
-    pub fn epoch(&self, client: ClientId) -> Option<u64> {
-        self.sessions.get(&client).copied()
-    }
-
-    /// The name of a region, by a number the pool gave it: a region keeps its place among the
-    /// pool's regions for the pool's life, so every number a run or a completion states names
-    /// one.
-    pub fn region_name(&self, region: u8) -> &str {
-        &self.regions[usize::from(region)].name
-    }
-
     /// The name of the device memory, or of the memory of a main process, numbered `memory`;
     /// `None` for a host part.
     fn memory_name(&self, memory: u8) -> Option<&str> {
         match self.memories.get(usize::from(memory))? {
             (name, None) => Some(name),
             (_, Some(_)) => None,
-        }
-    }
-
-    /// The host and the part index of the host part numbered `memory`; `None` for a memory.
-    pub(super) fn host_part(&self, memory: u8) -> Option<(&str, u32)> {
-        match self.memories.get(usize::from(memory))? {
-            (host, Some(part)) => Some((host, *part)),
-            (_, None) => None,
         }
     }
 
@@ -866,7 +859,7 @@ impl BufferPool {
                 self.finished(task.0, task.1, false);
             } else if self.responses.remove(&task).is_some() {
                 self.evictions.remove(&task);
-                self.stopped.push(task);
+                self.stopped.push_back(task);
             }
         }
 
@@ -962,25 +955,6 @@ impl BufferPool {
             self.trial.remove(&epoch);
             self.sweep();
             self.settle_counts();
-        }
-    }
-
-    /// Evicts the copies an epoch made whose update was rolled back, as far
-    /// as nothing else holds them: no epoch can use them.
-    pub(super) fn sweep(&mut self) {
-        let rolled =
-            |maker: &Option<u64>| maker.is_some_and(|epoch| !self.trial.contains_key(&epoch));
-        let mut copies = Vec::new();
-        for (key, entry) in &self.cache {
-            copies.extend(
-                entry
-                    .copies()
-                    .filter(|(_, maker)| rolled(maker))
-                    .map(|(block, _)| (*key, block.region())),
-            );
-        }
-        for (key, region) in copies {
-            self.evict_in(&key, region);
         }
     }
 }

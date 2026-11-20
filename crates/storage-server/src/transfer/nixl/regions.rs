@@ -1,8 +1,5 @@
 //! Byte ranges an agent registers and transfers move between.
 
-use std::sync::Arc;
-
-use super::agent::Shared;
 use super::capi::{MEM_DRAM, MEM_VRAM, MemType};
 
 /// The storage a region lies in, as NIXL distinguishes it.
@@ -80,34 +77,4 @@ pub(crate) struct Region {
 pub(crate) struct Span {
     pub(crate) source: Region,
     pub(crate) destination: Region,
-}
-
-/// A region registered with an agent's backend. Dropping it deregisters
-/// the region; it keeps the agent alive until then.
-pub(crate) struct Registration {
-    pub(crate) agent: Arc<Shared>,
-    pub(crate) region: Region,
-    pub(crate) access: Access,
-}
-
-impl Registration {
-    pub(crate) fn region(&self) -> Region {
-        self.region
-    }
-}
-
-impl std::fmt::Debug for Registration {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Registration")
-            .field("region", &self.region)
-            .field("access", &self.access)
-            .finish()
-    }
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        self.agent.deregister(self.region);
-    }
 }

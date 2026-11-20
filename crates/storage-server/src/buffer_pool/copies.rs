@@ -324,8 +324,7 @@ impl BufferPool {
         }
         match tier {
             Tier::Host => {}
-            Tier::Remote => return self.put(queue, id, keys),
-            Tier::Device => return Err(Cause::Class),
+            Tier::Device | Tier::Remote => return Err(Cause::Class),
         }
         let memory = self.memory(client, group);
         let maker = self.made_by(client);

@@ -38,13 +38,17 @@ use serde::{Deserialize, Serialize};
 use service::host::SocketLock;
 use service::{Connection, SocketHandoff};
 
+use super::kv_storage::KvStorage;
+use super::moves::Moves;
+use super::quota::Quotas;
+use super::sessions::{Sessions, SessionsHandoff};
+use super::shoot::ShootDowns;
+use super::trace::Trace;
+use super::transfers::Transfers;
+use super::{Client, Deployment, Holder, Server, StorageEntry, TensorEntry};
+use crate::ClientId;
 use crate::buffer_pool::FORMATS;
 use crate::child::Program;
-use crate::kv_storage::KvStorage;
-use crate::quota::Quotas;
-use crate::sessions::{Sessions, SessionsHandoff};
-use crate::transfers::Transfers;
-use crate::{ClientId, Deployment, Holder, Server, StorageEntry, TensorEntry};
 use ::storage::protocol::Retainer;
 
 /// The server's state as it crosses an exec, its descriptors travelling apart
@@ -240,7 +244,7 @@ impl Server {
         // The device storage model's restart in place: its request, and its successor's
         // agreement, which an exec's next image gives by reading the state.
         let settings = settings.unwrap_or_else(|| self.settings.clone());
-        self.sessions.thread.send(|pools| pools.freeze());
+        self.sessions.freeze();
         // The exec is agreed on as soon as it is asked, as the model's restart is once its
         // successor responded: the next image states a refusal by executing the image the process
         // ran before.
@@ -296,8 +300,7 @@ impl Server {
     /// The buffer pools' thread ended, which leaves nothing to hand over.
     pub(crate) fn quiescent(&self) -> io::Result<bool> {
         Ok(!self.shootdowns.killing()
-            && self.kv_storage.tasks.is_empty()
-            && self.kv_storage.lost.is_empty()
+            && self.kv_storage.is_quiescent()
             && self.transfers.tasks.is_empty()
             && self.events.is_empty()
             && self.clients.values().all(|client| {
@@ -318,7 +321,7 @@ impl Server {
         self.traced(|_| serde_json::json!({ "kind": "handover", "successor": std::process::id() }));
         // The next image starts a connector and a Transfer Server of its own; the channels of
         // these end with them.
-        self.kv_storage.process.stop();
+        self.kv_storage.stop();
         self.transfers.process.stop();
         self.clients.retain(|_, client| client.child.is_none());
         // The quotas carry the reservations of the clients the state carries: the children's
@@ -373,18 +376,9 @@ impl Server {
                 },
             ));
         }
-        let shot_finished = self
+        let (shot_finished, shot_failed, followed) = self
             .shootdowns
-            .finished_pidfds()
-            .iter()
-            .map(|pidfd| pidfds.index(pidfd))
-            .collect();
-        let shot_failed = self
-            .shootdowns
-            .failed_pidfds()
-            .iter()
-            .map(|pidfd| pidfds.index(pidfd))
-            .collect();
+            .freeze_pidfds(&mut |pidfd| pidfds.index(pidfd));
         let mut storages = Vec::with_capacity(self.storages.len());
         let mut storage_descriptors = Vec::with_capacity(self.storages.len());
         let mut moved = Vec::new();
@@ -393,12 +387,6 @@ impl Server {
             moved.extend(storage.moved_from.map(|gpu| (id, gpu)));
             storage_descriptors.push(storage._descriptor);
         }
-        let followed = self
-            .shootdowns
-            .followed()
-            .into_iter()
-            .map(|(pid, pidfd, gpus)| (pid, pidfds.index(&pidfd), gpus))
-            .collect();
         let (sessions, queue_descriptors) = self.sessions.hand_over(|pidfd| pidfds.index(pidfd))?;
 
         // A listener for other hosts the next settings state otherwise is bound after the exec;
@@ -492,7 +480,7 @@ impl Server {
             // The server accepted other hosts elsewhere or not at all before the exec: it binds
             // the endpoint its settings state now.
             (None, Some(endpoint)) => {
-                let listener = crate::serve::bind_tcp(endpoint)?;
+                let listener = super::bind_tcp(endpoint)?;
                 listener.set_nonblocking(true)?;
                 let address = listener.local_addr()?;
                 tracing::info!(%address, "accepting other hosts' connections");
@@ -517,7 +505,7 @@ impl Server {
             })?;
             clients.insert(
                 client.id,
-                crate::Client {
+                Client {
                     connection,
                     pid: client.pid,
                     pidfd: client.pidfd.map(pidfd).transpose()?,
@@ -601,7 +589,7 @@ impl Server {
             .map(|_| next())
             .collect::<io::Result<Vec<_>>>()?;
         let sessions = Sessions::resume(handoff.sessions, queues, pidfd, &handoff.settings.server)?;
-        let mut shootdowns = crate::shoot::ShootDowns::new(handoff.settings.server.shoot_down())?;
+        let mut shootdowns = ShootDowns::new(handoff.settings.server.shoot_down())?;
         for index in handoff.shot_finished {
             shootdowns.note_finished(pidfd(index)?);
         }
@@ -636,10 +624,10 @@ impl Server {
                 transfers
             },
             program,
-            moves: crate::moves::Moves::default(),
+            moves: Moves::default(),
             events: Vec::new(),
             exec: None,
-            trace: crate::trace::Trace::default(),
+            trace: Trace::default(),
             sessions,
             readiness: None,
             programs: crate::programs::Programs::resume(handoff.programs),
@@ -651,7 +639,7 @@ impl Server {
         server.watch_pools(handoff.settings.server.buffer_pool_trace.clone());
         // The trace goes on in a new file: its holders are named after the clients that
         // connected them, and its first record is the state the server resumed with.
-        server.trace = crate::trace::Trace::open(handoff.settings.server.server_trace.as_deref());
+        server.trace = Trace::open(handoff.settings.server.server_trace.as_deref());
         let named: Vec<(Arc<OwnedFd>, ClientId)> = server
             .tensors
             .values()
@@ -683,8 +671,8 @@ mod tests {
     use ::storage::protocol::{Item, Location, Mode, TensorRecord};
     use ::storage::{Claimant, Client};
 
+    use super::super::{Control, quota, readiness};
     use super::*;
-    use crate::serve::Control;
 
     /// Runs `server` on a thread of its own under `control`: the server and the exec under way
     /// once one may pass it on, or nothing once stopped.
@@ -722,11 +710,7 @@ mod tests {
             .owned(&path)
             .unwrap();
         let lock = starting
-            .finish(&crate::serve::readiness(
-                &path,
-                None,
-                &::storage::Settings::default(),
-            ))
+            .finish(&readiness(&path, None, &::storage::Settings::default()))
             .unwrap();
         let server = server_on(listener);
         let control = Arc::new(Control::new().unwrap());
@@ -840,7 +824,7 @@ mod tests {
         let child = server.next_client + 1;
         server.quotas.reserve(
             child,
-            crate::quota::Reserver::Transfer,
+            quota::Reserver::Transfer,
             gpu,
             1000,
             None,
@@ -934,11 +918,7 @@ mod tests {
             .owned(&path)
             .unwrap();
         let lock = starting
-            .finish(&crate::serve::readiness(
-                &path,
-                None,
-                &::storage::Settings::default(),
-            ))
+            .finish(&readiness(&path, None, &::storage::Settings::default()))
             .unwrap();
         let server = server_on(listener);
         let control = Arc::new(Control::new().unwrap());

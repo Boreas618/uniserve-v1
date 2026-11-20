@@ -26,17 +26,6 @@ use super::{
 pub(super) type Runs = Vec<storage::runtime::Run>;
 
 impl BufferPool {
-    /// The tasks to start since the last call.
-    pub fn started(&mut self) -> Vec<(QueueId, RequestId)> {
-        std::mem::take(&mut self.started)
-    }
-
-    /// The tasks to stop since the last call: past their deadline, or of a
-    /// session that closed.
-    pub fn stopped(&mut self) -> Vec<(QueueId, RequestId)> {
-        std::mem::take(&mut self.stopped)
-    }
-
     /// What a task copies: per copy, the key it is for if any, the runs it
     /// reads and writes, where the content it reads is valid and the
     /// memories it writes. An import's copies are stated apart
@@ -98,34 +87,6 @@ impl BufferPool {
     pub fn tasks(&self) -> bool {
         let task = |copies: &Vec<Copy>| copies.iter().any(|copy| copy.deadline.is_some());
         !self.started.is_empty() || !self.stopped.is_empty() || self.copies.values().any(task)
-    }
-
-    /// Whether a crossing of the owner waits for its stamps or for a copy
-    /// to end, or runs: any of its crossings, or with `entry` the one of its
-    /// position of a class into a group.
-    pub(super) fn replicating(
-        &self,
-        client: ClientId,
-        owner: OwnerId,
-        entry: Option<(u8, u32, GroupId)>,
-    ) -> bool {
-        let named = |class: u8, at: u32, group: GroupId| {
-            entry.is_none_or(|entry| entry == (class, at, group))
-        };
-        let deferred = self
-            .groups
-            .iter()
-            .filter(|((of, _), _)| *of == client)
-            .flat_map(|(_, group)| &group.deferred);
-        let waits = deferred.into_iter().any(|(_, work)| {
-            matches!(work, Deferred::Replicate { owner: other, class, at, to, .. }
-                if *other == owner && named(*class, *at, *to))
-        });
-        let runs = self.copies_of(client).any(|copy| {
-            matches!(copy.to, Target::Memory { owner: other, class, at, group, .. }
-                if other == owner && named(class, at, group))
-        });
-        waits || runs
     }
 
     /// The memories a group reads a class in: those of its regions and of
@@ -413,7 +374,7 @@ impl BufferPool {
         // evicted.
         self.reclaim(block);
         self.responses.entry((queue, request)).or_default();
-        self.started.push((queue, request));
+        self.started.push_back((queue, request));
         None
     }
 
@@ -566,7 +527,7 @@ impl BufferPool {
         self.hold_copies((queue, id), copies);
         self.responses.insert((queue, id), found);
         self.evictions.insert((queue, id), evicted);
-        self.started.push((queue, id));
+        self.started.push_back((queue, id));
         Ok(None)
     }
 
@@ -619,7 +580,7 @@ impl BufferPool {
 
         self.hold_copies((queue, id), copies);
         self.responses.insert((queue, id), Vec::new());
-        self.started.push((queue, id));
+        self.started.push_back((queue, id));
         Ok(None)
     }
 
@@ -831,7 +792,7 @@ impl BufferPool {
                     .map(|keys| self.prefetched(task, keys.len() as u32)),
                 _ => None,
             };
-            self.stopped.push(task);
+            self.stopped.push_back(task);
             if let Some(completion) = completion {
                 self.complete(task.0, task.1, completion);
             }

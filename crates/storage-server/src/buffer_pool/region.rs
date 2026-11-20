@@ -77,12 +77,12 @@ pub(crate) struct Region {
     /// The memory the region lies in, as its bit's number in a block's
     /// validity, when its units exist once (a rank's product buffer); `None`
     /// when they exist in every memory that maps it (`storage::runtime::Region::memory`).
-    pub(crate) memory: Option<u8>,
+    memory: Option<u8>,
     /// Whether the region was closed ([`super::BufferPool::close_region`]): its units went back
     /// to the quota and its number is free for the next region opened. A region opened and not
     /// yet named by a session (one an admission states before its session opens) is not closed,
     /// however few units it holds.
-    pub(crate) closed: bool,
+    closed: bool,
     /// The free runs by their first unit; neighbours are joined.
     free: BTreeMap<u32, Run>,
     /// The runs outside the region by their first unit.
@@ -97,7 +97,7 @@ pub(crate) struct Region {
     returned: Vec<u32>,
     /// Per queue pair (its session and its scheduler's index), the keys its
     /// allocations may evict here, first first.
-    pub(crate) orders: BTreeMap<(u32, u16), Vec<Key>>,
+    orders: BTreeMap<(u32, u16), Vec<Key>>,
     /// The counts the capacity words are made of, kept by the handlers
     /// that change them so that a word costs no scan (`specs/buffer-pool.md`
     /// §10, F6); an image leaves them out and the pool made of it counts
@@ -114,7 +114,7 @@ pub(crate) struct Region {
     /// units here of the shared blocks among them nothing but their entry
     /// holds.
     #[serde(skip)]
-    pub(crate) installed: BTreeMap<(u32, u16), (HashSet<Key>, u32)>,
+    installed: BTreeMap<(u32, u16), (HashSet<Key>, u32)>,
 }
 
 impl Region {
@@ -132,6 +132,7 @@ impl Region {
         reserved: u32,
         units: u32,
         limit: u32,
+        memory: Option<u8>,
     ) -> Self {
         let mut region = Self {
             name: name.to_owned(),
@@ -139,7 +140,7 @@ impl Region {
             space,
             unit_bytes,
             part_bytes,
-            memory: None,
+            memory,
             closed: false,
             free: BTreeMap::new(),
             outside: BTreeMap::new(),
@@ -180,6 +181,74 @@ impl Region {
     /// The units in the region.
     pub(crate) fn units(&self) -> u32 {
         self.units
+    }
+
+    /// The memory bit the region lies in, when its units exist once.
+    pub(crate) fn memory(&self) -> Option<u8> {
+        self.memory
+    }
+
+    /// Whether the region was closed and its number is free for reuse.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Reopens a previously closed region under its existing number and layout.
+    pub(crate) fn reopen(&mut self) {
+        self.closed = false;
+    }
+
+    /// Shrinks all free units out of the region and marks it closed, returning the freed byte ranges.
+    pub(crate) fn close(&mut self) -> Vec<(u64, u64)> {
+        let left = self.shrink_from(0);
+        self.closed = true;
+        left
+    }
+
+    /// The eviction order a queue pair installed in this region.
+    pub(crate) fn order_for(&self, queue: (u32, u16)) -> &[Key] {
+        self.orders.get(&queue).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// Records the earliest eviction rank of each key across all orders installed here.
+    pub(crate) fn record_eviction_order(&self, place: &mut std::collections::HashMap<Key, usize>) {
+        for order in self.orders.values() {
+            for (index, key) in order.iter().enumerate() {
+                let earliest = place.entry(*key).or_insert(index);
+                *earliest = (*earliest).min(index);
+            }
+        }
+    }
+
+    /// Checks that this region's cached per-queue-pair installed counts match a fresh scan of its
+    /// eviction orders (`evictable_units` returns the evictable units of `key` in this region).
+    pub(crate) fn check_orders(
+        &self,
+        id: usize,
+        mut evictable_units: impl FnMut(&Key) -> u32,
+    ) -> Result<(), String> {
+        let mut scanned = BTreeMap::new();
+        for (queue, order) in &self.orders {
+            let distinct: HashSet<&Key> = order.iter().collect();
+            let installed: u32 = distinct.into_iter().map(&mut evictable_units).sum();
+            scanned.insert(*queue, installed);
+        }
+        let kept: BTreeMap<(u32, u16), u32> = self
+            .installed
+            .iter()
+            .map(|(queue, (_, units))| (*queue, *units))
+            .collect();
+        let named = self.installed.iter().all(|(queue, (keys, _))| {
+            let order = self.order_for(*queue);
+            *keys == order.iter().copied().collect::<HashSet<Key>>()
+        });
+        if kept != scanned || !named {
+            return Err(format!(
+                "region {id} counts {kept:?} units in the queue pairs' orders, a scan \
+                 {scanned:?}"
+            ));
+        }
+        Ok(())
     }
 
     /// The first unit that can be allocated and the limit of the numbering.
@@ -478,7 +547,7 @@ mod tests {
     use super::*;
 
     fn region(units: u32, limit: u32) -> Region {
-        Region::new(0, "units", Tier::Device, 0, (64, 64), 1, units, limit)
+        Region::new(0, "units", Tier::Device, 0, (64, 64), 1, units, limit, None)
     }
 
     #[test]
