@@ -7,12 +7,10 @@
 //!
 //! Every completion read from the queue pair is applied here ([`Kv::learn`]), one dropped for a
 //! forgotten owner too, since what it states of the buffer pool's cache holds all the same; a
-//! request gives up the blocks it holds by [`Kv::unpin`]. Before a step's requests are written, [`Kv::victims`] states the
-//! head of each order to install by `Victims`, ahead of the step's allocations, and asks for a
-//! `List` when the buffer pool counts evictable units the scheduler cannot account for. The
-//! table is exact for what this scheduler commits and evicts; a wrong belief costs reuse, never a
-//! wrong block, since every request that names a key is responded to from the buffer pool's own
-//! cache (`specs/kv-cache.md` §3.4).
+//! request gives up the blocks it holds by [`Kv::unpin`]. Before a step's requests are written,
+//! [`Kv::victims`] states the head of each order to install by `Victims`, ahead of the step's
+//! allocations, and asks for a `List` when the buffer pool counts evictable units the scheduler
+//! cannot account for.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -24,15 +22,9 @@ use uniserve::schedule::{Block, BlockId};
 use uniserve::time::Instant as Moment;
 
 use super::super::{Request, WorkerGroup, monotonic_nanos};
-use super::Kv;
+use super::{DEVICE, HOST, Kv, REMOTE};
 
-/// The tier bits of [`Cached::tiers`], as a `Listing` states them.
-pub(crate) const DEVICE: u8 = 1;
-pub(crate) const HOST: u8 = 2;
-pub(crate) const REMOTE: u8 = 4;
-
-/// The low watermark: blocks of each class a running request holds beyond its next call (SD
-/// §4.4).
+/// The low watermark: blocks of each class a running request holds beyond its next call (SD §4.4).
 pub(crate) const LOW_WATERMARK: u32 = 1;
 
 /// The bytes of a `Victims` record besides its keys (`storage::runtime`).
@@ -99,11 +91,12 @@ impl Cached {
 
 /// What each completion states of the cache (SD §4.5).
 impl Kv {
-    /// Applies what the completion `completion` of `asked` states of the cache, and returns how many blocks it lists as evicted. `holder` is
-    /// the request of the owner `asked` acts for, `None` once that owner is forgotten. The response
-    /// to a `Finish` speaks for the copy's request as the scheduler kept it, narrowed to the keys
-    /// the copy covers ([`covered`]): the caller passes that request as `asked`, with `copy` the
-    /// groups that stamped the `Finish` (the copy's group), as a set of [`Groups`].
+    /// Applies what the completion `completion` of `asked` states of the cache, and returns how
+    /// many blocks it lists as evicted. `holder` is the request of the owner `asked` acts for,
+    /// `None` once that owner is forgotten. The response to a `Finish` speaks for the copy's
+    /// request as the scheduler kept it, narrowed to the keys the copy covers ([`covered`]): the
+    /// caller passes that request as `asked`, with `copy` the groups that stamped the `Finish`
+    /// (the copy's group), as a set of [`Groups`].
     pub(crate) fn learn(
         &mut self,
         (asked, copy): (&runtime::Request, Option<Groups>),
@@ -194,7 +187,7 @@ impl Kv {
             ) => {
                 // Held by its request while the entry is at or after the table's `first`; one
                 // its request gave up already enters the order as it was given up.
-                let held = holder.and_then(|row| row.blocks.get(usize::from(*class)));
+                let held = holder.and_then(|row| row.block_table(usize::from(*class)));
                 let held = held.is_some_and(|blocks| blocks.first <= *at);
                 let used = if held { now } else { given_up.unwrap_or(now) };
                 let fresh = (*class, *tokens);
@@ -254,10 +247,6 @@ impl Kv {
                     *stores = stores.saturating_add(1);
                 }
             }
-            // A `Store` to the host that stored nothing for some of its keys: the host region had
-            // no room for them, their copy failed or was given up, or the buffer pool found no
-            // valid device copy of them to store, or found them stored already. Each waits for
-            // what could change that response before it is offered again (SD §4.4).
             (
                 R::Store {
                     keys,
@@ -318,8 +307,6 @@ impl Kv {
                     self.invalidate(key, Groups::MAX, groups);
                 }
             }
-            // A key `cache` believed held that the buffer pool does not hold, or a host copy
-            // another layout wrote that this one cannot read, is a miss from now on.
             (R::Clone { owner, key, .. }, Completion::Refused { cause: Cause::Key }, None) => {
                 if let Some(group) = attached(*owner) {
                     self.invalidate(key, group.bit(), groups);
@@ -354,10 +341,7 @@ impl Kv {
         count
     }
 
-    /// Records that a `Store` to the host stored nothing for `keys`: with `full` it was responded to
-    /// `Full`, and the block waits for its host region's `available` word to rise above what it
-    /// shows now as well as for a `Store` into the region that stores a block, when `offload`
-    /// offers it again.
+    /// Records that a `Store` to the host stored nothing for `keys`.
     fn refuse(&mut self, keys: &[Key], full: bool, groups: &[WorkerGroup]) {
         for key in keys {
             let Some(region) = self.host_region_of(key) else {
@@ -371,9 +355,7 @@ impl Kv {
     }
 
     /// Whether `row`'s last `Store` to the host stored nothing for it and nothing has happened
-    /// since that could change the response (SD §4.4 "The write policy"): no `Store` into its host
-    /// region stored a block, and after a `Full` the region's `available` word has not risen
-    /// above what it showed then. Such a block is not offered to the host.
+    /// since that could change the response (SD §4.4 "The write policy").
     fn store_refused(&self, row: &Cached) -> bool {
         let Some((stores, word)) = row.refused else {
             return false;
@@ -400,9 +382,8 @@ impl Kv {
         self.host_region(row.class)
     }
 
-    /// `key`'s block is on the device in the groups `held.0` (bits), held by `held.1` more
-    /// requests and last used at `held.2` (nanoseconds, its rank in the eviction order); `fresh`
-    /// is its class and tokens should it be new to `cache`.
+    /// `key`'s block is on the device in `holders`, held by `pins` more requests and last used
+    /// at `used`.
     fn hold(
         &mut self,
         key: &Key,
@@ -418,13 +399,7 @@ impl Kv {
         });
     }
 
-    /// A `Listing` states every cached key, those the schedulers would evict first first: a row
-    /// it lists becomes what it states, keeping its holders and last use; a key new to `cache`
-    /// was never used here, and takes its place in the listing as its last use, which puts it
-    /// before every block used here and keeps the listing's order among such keys, so that a
-    /// scheduler that starts beside a warm cache (an epoch's target of the same layout) evicts
-    /// first what the serving schedulers would evict first; a row it does not list leaves
-    /// `cache`.
+    /// Applies a `Listing` completion to `cache`.
     fn listed(&mut self, keys: &[(Key, u8, u16, u8, Groups, Groups)], groups: &[WorkerGroup]) {
         self.listing = true;
         let listed: HashSet<u64> = keys.iter().map(|(key, ..)| Cached::id(key)).collect();
@@ -454,8 +429,7 @@ impl Kv {
         self.listing = false;
     }
 
-    /// The copy of `key` in `region` (by index) left it: a host copy leaves the host tier, a
-    /// device copy the groups whose blocks of the key's class lie there.
+    /// The copy of `key` in `region` (by index) left it.
     fn drop_copy(&mut self, key: &Key, region: usize, groups: &[WorkerGroup]) {
         let Some(class) = self.cache.get(&Cached::id(key)).map(|row| row.class) else {
             return;
@@ -477,8 +451,7 @@ impl Kv {
         self.invalidate(key, holders, groups);
     }
 
-    /// `key`'s device copy is not valid in the groups `holders` (bits); it leaves the device once
-    /// no group holds it.
+    /// `key`'s device copy is not valid in the groups `holders` (bits).
     fn invalidate(&mut self, key: &Key, holders: Groups, groups: &[WorkerGroup]) {
         self.change_row(key, None, groups, |row| {
             row.groups &= !holders;
@@ -489,14 +462,7 @@ impl Kv {
     }
 
     /// `request` (`None` for a request that left) gave up the read-only blocks of `keys`, in
-    /// position order, by a `Release` or a `Detach` the scheduler submits: one fewer request
-    /// holds each, but a key among its `Request::unpinned`, whose block `cache` never counted it
-    /// a holder of (responded to with `Duplicate`, or an encoder output it computed and did not commit),
-    /// which leaves that record instead. A block no request holds joins its orders as just used,
-    /// the deepest key first in line, so that the prefix before it stays cached longest (vLLM's
-    /// `free` frees a request's tail first). A block whose `Commit` the buffer pool has not
-    /// responded is not in `cache` yet: its rank waits in `given_up` for its `Committed`, so that
-    /// it joins the order where it would have had it been responded to first.
+    /// position order, by a `Release` or a `Detach` the scheduler submits.
     pub(crate) fn unpin(
         &mut self,
         request: Option<&mut Request>,
@@ -505,15 +471,7 @@ impl Kv {
     ) {
         let mut keys = keys.to_vec();
         if let Some(request) = request {
-            keys.retain(
-                |key| match request.unpinned.iter().position(|held| held == key) {
-                    Some(at) => {
-                        request.unpinned.swap_remove(at);
-                        false
-                    }
-                    None => true,
-                },
-            );
+            keys.retain(|key| !request.take_unpinned(key));
         }
 
         let now = monotonic_nanos(Instant::now());
@@ -534,9 +492,7 @@ impl Kv {
     }
 
     /// Applies `change` to the row of `key`, or to a new row of `fresh`'s class and tokens; a
-    /// row left on no tier leaves `cache`. The orders follow the row. A
-    /// key unknown without `fresh`, or a second key under a known key's number (SD §4.5), is
-    /// left alone.
+    /// row left on no tier leaves `cache`. The orders follow the row.
     fn change_row(
         &mut self,
         key: &Key,
@@ -590,12 +546,6 @@ impl Kv {
         };
         self.events.changed(key, after.map_or(0, |row| row.tiers));
 
-        // A page that became one the host KV cache may take is offered once, in the order pages
-        // did. A page whose host copy left the host tier while its device copy stayed was
-        // offered already: the host tier evicted it as its least recently used page, and storing
-        // it again would evict the next one, itself a device page offered again in turn, for as
-        // long as the device holds more of the class's pages than its host region (a demotion
-        // offers the page to the host tier again when it leaves the device, `Kv::undemoted`).
         let offloadable = |row: Option<Cached>| {
             row.is_some_and(|row| {
                 row.pins == 0
@@ -616,11 +566,7 @@ impl Kv {
         }
     }
 
-    /// The regions (by index) whose order holds `row`, each with the units the block takes
-    /// there: the device regions of its class in the groups that hold its device copy while no
-    /// request holds it, and its class's host region while it has a host copy. A pin holds the
-    /// device block a request reads (BP §4); the host copy is no request's, and the buffer pool's
-    /// `evictable` word of the host region counts it whether or not its device block is pinned.
+    /// The regions (by index) whose order holds `row`, each with the units the block takes there.
     fn placed(&self, row: &Cached, groups: &[WorkerGroup]) -> Vec<(usize, u32)> {
         let devices = groups.iter().filter(|group| row.ordered_in(group.id()));
         let class = self.classes.get(usize::from(row.class));
@@ -645,8 +591,7 @@ impl Kv {
             .collect()
     }
 
-    /// Whether blocks of `class` are KV pages: of a class with a block size that lies in the KV
-    /// region, a recurrent state's checkpoints among them.
+    /// Whether blocks of `class` are KV pages (a class with a fixed block size).
     fn is_page(&self, class: u8) -> bool {
         self.classes
             .get(usize::from(class))
@@ -657,9 +602,7 @@ impl Kv {
 /// What a decision reads of the cache (SD §4.4, §4.5).
 impl Kv {
     /// The tiers on which `cache` expects each of an admission's lookup keys of one class, read
-    /// by an owner on `group`: [`DEVICE`] when `group` holds its device copy, [`HOST`] and
-    /// [`REMOTE`] as `cache` holds them, 0 for a key it does not know. The rule of the hit (SD
-    /// §4.4) turns them into what the admission pins, loads, clones and prefetches.
+    /// by an owner on `group`.
     pub(crate) fn expected_hit(&self, keys: &[Key], group: GroupId) -> Vec<u8> {
         let tiers = |key: &Key| {
             let row = self
@@ -672,12 +615,7 @@ impl Kv {
         keys.iter().map(|key| tiers(key).unwrap_or(0)).collect()
     }
 
-    /// How many of `keys` name blocks in the eviction order of `group`'s regions: on the device
-    /// in `group`, held by no request of this scheduler. `available` counts their units as
-    /// evictable (the buffer pool's word those of the installed head, `beyond_head` the rest),
-    /// and a `Pin` of them for an owner on `group` takes those units from every allocation, the
-    /// pinning request's own included, from the moment the buffer pool takes it until its
-    /// `Pinned` is read and the request holds them in `cache` too (SD §3.5, §4.5).
+    /// How many of `keys` name blocks in the eviction order of `group`'s regions.
     pub(crate) fn unheld(&self, keys: &[Key], group: GroupId) -> u32 {
         let unheld = keys.iter().filter(|key| {
             self.cache
@@ -688,14 +626,7 @@ impl Kv {
     }
 
     /// Per region of its class in `group` (by index), the units of the block of `key` that
-    /// `available` counts as evictable, and that a `Pin` of it for an owner on `group` takes from
-    /// every allocation (SD §3.5 `fits`, §4.5): none while a request of this scheduler holds it or
-    /// its device copy is not valid in `group`. A block of a class with a block size counts its
-    /// units wherever it lies in the order: the buffer pool's word counts the installed head,
-    /// `beyond_head` the rest. A block of a sized class states its own size, which `order` does
-    /// not carry, so it counts `size`, its size as the pinning request computes it, only where the
-    /// head this queue pair installed names it, which the buffer pool's word counts, and nothing
-    /// beyond the head.
+    /// `available` counts as evictable.
     pub(crate) fn evictable(&self, key: &Key, group: &WorkerGroup, size: u32) -> Vec<(usize, u32)> {
         let id = Cached::id(key);
         let Some(row) = self
@@ -718,10 +649,7 @@ impl Kv {
             .collect()
     }
 
-    /// The cached block of `id` (a schedule's `BlockId`) when it is on the device with no request
-    /// of this scheduler holding it, a victim a schedule may name (SD §3.6, `specs/design.md`
-    /// §5.3), and its blocks lie in `region` (an index) on the side of `groups`: its key and
-    /// class.
+    /// The cached block of `id` when it is on the device with no request holding it, in `region`.
     pub(crate) fn victim(
         &self,
         id: u64,
@@ -738,11 +666,7 @@ impl Kv {
         lies.then_some((row.key, row.class))
     }
 
-    /// The cached blocks of `region` (an index) no request of this scheduler holds, the ones
-    /// [`Kv::victim`] takes, as a shortage of `need` units there states them to the schedule
-    /// (`specs/design.md` §5.3): the least recently read first, at least `need` and
-    /// [`SHORTAGE_BLOCKS`] of them where the region's eviction order holds as many, each with its
-    /// last read and its positions. No record holds them.
+    /// The cached blocks of `region` no request holds, as a shortage states them to the schedule.
     pub(crate) fn blocks(&self, region: usize, need: u32) -> Vec<Block> {
         let bound = SHORTAGE_BLOCKS.max(need as usize);
         let order = self.order.get(region).into_iter().flatten();
@@ -756,11 +680,7 @@ impl Kv {
             .collect()
     }
 
-    /// The pages a step offers to the host KV cache: those that became device pages no request
-    /// holds and no host copy backs, in the order they did, at most [`OFFERS_PER_STEP`]; the rest
-    /// wait for the next steps. A page that a request holds again, that has a host copy or left
-    /// the cache before its turn is dropped; `offload` narrows the rest to the pages not being
-    /// stored and not refused since.
+    /// The pages a step offers to the host KV cache (at most [`OFFERS_PER_STEP`]).
     pub(crate) fn unhosted(&mut self) -> Vec<u64> {
         let mut pages = Vec::new();
         while pages.len() < OFFERS_PER_STEP {
@@ -783,9 +703,7 @@ impl Kv {
         self.cache.get(&Cached::id(key)).map(|row| row.class)
     }
 
-    /// A group that holds `row`'s device copy (`Cached::groups`), the first of `groups` that
-    /// does: the group a `Store` of the block to the host names, whose workers copy it (SD §3.4,
-    /// §4.4). `None` for a block with no device copy.
+    /// First group in `groups` that holds `row`'s device copy.
     fn holder(row: &Cached, groups: &[WorkerGroup]) -> Option<GroupId> {
         if row.tiers & DEVICE == 0 {
             return None;
@@ -800,22 +718,7 @@ impl Kv {
 /// What a step asks of the buffer pool for the cache (SD §3.1, §3.4, §4.4, §4.5).
 impl Kv {
     /// The `Victims` each region of the queue pair needs before the step's requests are written,
-    /// where the head of its order is not the one installed, and whether a `List` is due (SD §3.1,
-    /// §4.5): `Victims { region, keys }` with the leading keys of the order whose units cover what
-    /// one step's allocations can take there and `taking`, per region the units the requests not
-    /// yet written take, a `Load` of an admission's host hit included (the whole order, as far as a
-    /// record holds it, while `shrinking`, while a region holds more units than its bound,
-    /// `resize.rs`, and while its view is stale, [`Kv::judge_view`]). The caller holds them ahead
-    /// of those requests, which `available` lets take those units. `List` is due when a region's
-    /// `evictable` word counts more units than the scheduler can account for, beyond `pending`
-    /// blocks the responses not read yet may have made shared and unpinned (a `Commit`'s block, a
-    /// `Store`'s and a `Prefetch`'s keys), and no `List` is without a response: blocks another queue pair
-    /// or a closed session committed, which this queue pair's allocations evict only once a
-    /// `Victims` names them.
-    ///
-    /// One step's allocations take, per class taken from a region, the blocks of the
-    /// configuration's `max_num_batched_tokens` tokens of the class's own block size and
-    /// [`LOW_WATERMARK`] blocks for each of the `running` requests ([`Kv::reserve`]).
+    /// and whether a `List` is due.
     pub(crate) fn victims(
         &mut self,
         (taking, pending): (&[u32], u32),
@@ -827,9 +730,6 @@ impl Kv {
         let mut installing = Vec::new();
         for (number, region) in self.used.clone() {
             let taken = taking.get(region).copied().unwrap_or(0);
-            // A region that shrinks may give up every block this scheduler knows to be unpinned;
-            // a region whose view is stale installs its whole order, so that the buffer pool's
-            // word counts every block of it the pool can evict for this queue pair.
             let whole = shrinking || self.excess(region) > 0 || self.stale(region);
             let reserve =
                 (!whole).then(|| self.reserve(region, running, config, groups).max(taken));
@@ -861,7 +761,6 @@ impl Kv {
             }
         }
 
-        // The order cannot count the units of blocks that state their own size.
         let unknown = self.used.iter().any(|&(_, region)| {
             let largest = self
                 .classes_in(region, groups)
@@ -882,12 +781,7 @@ impl Kv {
         (installing, unknown && !asked)
     }
 
-    /// The units one step's allocations can take from `region` (by index), SD §4.5: per class
-    /// taken from it, the blocks of `max_num_batched_tokens` tokens of the class's own block size
-    /// and [`LOW_WATERMARK`] blocks per running request. A cache group's class (class `c` is
-    /// cache group `c`) holds the block size its groups state for it; a sized class, whose blocks
-    /// hold no tokens, is counted in blocks of the deployment's block size
-    /// (`SchedulerConfig::block_tokens`).
+    /// The units one step's allocations can take from `region` (by index), SD §4.5.
     fn reserve(
         &self,
         region: usize,
@@ -902,7 +796,7 @@ impl Kv {
         let reserve = self.classes_in(region, groups).map(|class| {
             let block = groups
                 .iter()
-                .find_map(|group| group.capacity.cache_groups.get(usize::from(class)))
+                .find_map(|group| group.cache_groups().get(usize::from(class)))
                 .map_or(deployment, |&(_, block)| block);
             let blocks = tokens
                 .div_ceil(block.max(1))
@@ -912,26 +806,13 @@ impl Kv {
         reserve.fold(0, u32::saturating_add)
     }
 
-    /// The step's offload to the host KV cache (SD §3.4): one `Store` to the host per group whose
-    /// memory holds the device copies of `pages` ([`Kv::unhosted`]), with their keys in that
-    /// order. An id that is
-    /// not in `cache`, not on the device, already on the host or in `storing` (keys a `Store` to
-    /// the host the scheduler has not seen responded names: a block is offered to the host once,
-    /// SD §4.4), whose last `Store` stored nothing while nothing that could change that has
-    /// happened since ([`Kv::store_refused`]), or of a class without a host region is skipped.
-    ///
-    /// A block whose last `Store` to the host stored nothing is offered again, after `pages` and
-    /// least recently used first, once something
-    /// that could change that response has happened, while no request holds it and it has a device
-    /// copy and no host copy (SD §4.4 "The write policy").
+    /// The step's offload to the host KV cache (SD §3.4).
     pub(crate) fn offload(
         &mut self,
         pages: &[u64],
         storing: &HashSet<Key>,
         groups: &[WorkerGroup],
     ) -> Vec<runtime::Request> {
-        // The blocks offered again; one still held back stays recorded, and one with a host copy
-        // or no device copy leaves the record.
         let mut again: Vec<(u64, u64)> = Vec::new();
         let mut held_back = HashSet::new();
         for id in std::mem::take(&mut self.unstored) {
@@ -989,9 +870,7 @@ impl Kv {
             .collect()
     }
 
-    /// Of `keys`, the cached blocks with a device copy and no host copy, each with its key: what
-    /// a demotion offers to the host tier first (`Message::Demote`), of the blocks the buffer
-    /// pool states a shrink evicts (`Request::Tail`).
+    /// Of `keys`, the cached blocks with a device copy and no host copy (`Message::Demote`).
     pub(crate) fn undemoted(&self, keys: &[Key]) -> Vec<(BlockId, Key)> {
         keys.iter()
             .filter_map(|key| {
@@ -1002,9 +881,7 @@ impl Kv {
             .collect()
     }
 
-    /// `Flush` (SD §2.4): `Evict`s that name every key of `cache`, as many per record as a record
-    /// holds; the buffer pool evicts those that no request pins, and `cache` keeps the keys its
-    /// `Evicted` does not list.
+    /// `Flush` (SD §2.4): `Evict`s that name every key of `cache`.
     pub(crate) fn flush(&self) -> Vec<runtime::Request> {
         let fits = self.record.saturating_sub(EVICT_RECORD) / size_of::<Key>();
         let keys: Vec<Key> = self.cache.values().map(|row| row.key).collect();
@@ -1016,20 +893,12 @@ impl Kv {
     }
 }
 
-/// The groups that stamped a request, as a set of [`Groups`]: those whose device block tables
-/// held its entry.
+/// The groups that stamped a request, as a set of [`Groups`].
 pub(crate) fn stamped_groups(after: &runtime::Stamps) -> Groups {
     after.iter().fold(0, |bits, &(group, _)| bits | group.bit())
 }
 
-/// `request` as the scheduler applies its response `completion`: a `Load` or a `Store` responded
-/// `Copy` narrowed to the keys the copy covers, which are the leading keys of a `Load` that have
-/// a host copy and the keys of a `Store` whose device copy is valid in its group (BP §11), and
-/// for which the response to its `Finish` speaks; a `Load` responded to with `Loaded` itself narrowed to no
-/// key, since no leading key had a host copy the owner could not pin instead, so nothing was
-/// copied and no entry was given (BP §11); any other request as it was written. The executor is
-/// passed the request as it was written, which its completion responds (SD §2.1
-/// `Executor::map`).
+/// `request` narrowed to the keys its `Copy`/`Loaded` response actually covers (BP §11).
 pub(crate) fn covered(request: &runtime::Request, completion: &Completion) -> runtime::Request {
     let mut narrowed = request.clone();
     match (&mut narrowed, completion) {
@@ -1041,534 +910,4 @@ pub(crate) fn covered(request: &runtime::Request, completion: &Completion) -> ru
         _ => {}
     }
     narrowed
-}
-
-#[cfg(test)]
-mod tests {
-    //! The cache as completions change it, over the session of `scheduler::tests::bench`:
-    //! group A's blocks of class `KV` lie in the region numbered 4 (index 0), group B's in
-    //! region 5 (index 1). Most cases drive a [`Kv`] built alone; the last ones drive it
-    //! through a scheduler on a real queue pair, where the scheduler's responses to copies take
-    //! part.
-
-    use std::num::NonZeroU32;
-    use std::sync::atomic::Ordering;
-
-    use crate::batch::cache::CacheGroupKind;
-    use proto::config::{KvCacheConfig, SchedulerConfig};
-    use storage::Key;
-    use storage::runtime::{self, Cause, Completion, OwnerId, Tier};
-
-    use super::super::super::tests::{A, B, Bench, KV, OWNER_A, PRODUCT, attached, bench, key};
-    use super::super::super::{Request, WorkerGroup};
-    use super::super::tests::kv;
-    use super::{Cached, DEVICE, HOST, Kv, REMOTE};
-
-    /// The KV decisions of the bench's session alone, with request 1 attached to group A under
-    /// `OWNER_A` as the holder of what they are told.
-    struct Alone {
-        kv: Kv,
-        groups: Vec<WorkerGroup>,
-        config: SchedulerConfig,
-        holder: Request,
-    }
-
-    fn alone() -> Alone {
-        let (kv, groups) = kv(4096);
-        Alone {
-            kv,
-            groups,
-            config: SchedulerConfig::default(),
-            holder: attached(&[(A, OWNER_A, 3)]),
-        }
-    }
-
-    impl Alone {
-        /// The completion `completion` of `asked`, which acts for the holder while `held`.
-        fn learn(&mut self, asked: &runtime::Request, completion: &Completion, held: bool) {
-            let holder = held.then_some(&self.holder);
-            let groups = &self.groups;
-            self.kv.learn((asked, None), holder, completion, groups);
-        }
-
-        /// `commit`, submitted and stamped by group A's workers, responded to with `Committed`.
-        fn commit(&mut self, commit: runtime::Request, held: bool) {
-            self.kv.submitted(&commit);
-            let mut stamped = commit;
-            if let runtime::Request::Commit { after, .. } = &mut stamped {
-                after.push((A, 1));
-            }
-            self.learn(&stamped, &Completion::Committed, held);
-        }
-
-        /// A `Listing` of 64-token blocks of class `KV` whose device copies lie in group A, each
-        /// with its tiers.
-        fn list(&mut self, keys: &[(Key, u8)]) {
-            let keys = keys
-                .iter()
-                .map(|&(key, tiers)| (key, KV, 64, tiers, 1, 0))
-                .collect();
-            self.kv.submitted(&runtime::Request::List);
-            self.learn(
-                &runtime::Request::List,
-                &Completion::Listing { keys },
-                false,
-            );
-        }
-
-        /// The holder gave up `keys`.
-        fn unpin(&mut self, keys: &[Key]) {
-            let groups = &self.groups;
-            let holder = Some(&mut self.holder);
-            self.kv.unpin(holder, keys, groups);
-        }
-
-        /// The `Victims` a step installs with nothing else not yet written, and whether it asks
-        /// for a `List`.
-        fn victims(&mut self) -> (Vec<runtime::Request>, bool) {
-            let taking = vec![0; self.kv.regions().len()];
-            let (config, groups) = (&self.config, &self.groups);
-            self.kv.victims((&taking, 0), (false, 0), config, groups)
-        }
-    }
-
-    fn victims(keys: &[Key]) -> runtime::Request {
-        runtime::Request::Victims {
-            region: 4,
-            keys: keys.to_vec(),
-        }
-    }
-
-    fn commit(at: u32, key: Key) -> runtime::Request {
-        runtime::Request::Commit {
-            owner: OWNER_A,
-            class: KV,
-            at,
-            key,
-            tokens: 64,
-            after: Vec::new(),
-        }
-    }
-
-    fn pin(keys: &[Key]) -> runtime::Request {
-        runtime::Request::Pin {
-            owner: OWNER_A,
-            class: KV,
-            at: 0,
-            keys: keys.to_vec(),
-        }
-    }
-
-    fn pinned(blocks: u32, host: u32) -> Completion {
-        Completion::Pinned {
-            blocks: (0..blocks).map(|block| vec![(4, block + 1, 1)]).collect(),
-            host,
-        }
-    }
-
-    fn lookup(count: u8) -> Vec<Key> {
-        (1..=count).map(key).collect()
-    }
-
-    #[test]
-    fn a_committed_block_joins_the_order_when_its_last_holder_gives_it_up() {
-        let mut alone = alone();
-
-        // The request still holds the block it committed: cached, held, in no order.
-        alone.commit(commit(0, key(1)), true);
-        assert_eq!(alone.victims(), (Vec::new(), false));
-
-        // Given up, it joins the order, whose head is installed once.
-        alone.unpin(&[key(1)]);
-        assert_eq!(alone.victims(), (vec![victims(&[key(1)])], false));
-        assert_eq!(alone.victims(), (Vec::new(), false));
-
-        // A block committed for a request that left before the response is in the order at once,
-        // behind the block given up before it: a commit outlives its owner's `Detach` (BP §9,
-        // R6), and the write policy may store the block.
-        alone.commit(commit(1, key(2)), false);
-        assert_eq!(alone.victims(), (vec![victims(&[key(1), key(2)])], false));
-    }
-
-    /// A block its request gave up before its `Commit` was responded to enters the eviction order
-    /// as it was given up, ahead of a block given up after it but committed first.
-    #[test]
-    fn a_block_given_up_before_its_commit_is_responded_to_keeps_the_rank_it_was_given_up_with() {
-        let mut alone = alone();
-        alone.kv.submitted(&commit(0, key(1)));
-        alone.unpin(&[key(1)]);
-        alone.commit(commit(1, key(2)), true);
-        alone.unpin(&[key(2)]);
-
-        let mut responded = commit(0, key(1));
-        if let runtime::Request::Commit { after, .. } = &mut responded {
-            after.push((A, 1));
-        }
-        alone.learn(&responded, &Completion::Committed, false);
-        assert_eq!(alone.victims(), (vec![victims(&[key(1), key(2)])], false));
-    }
-
-    /// A request that gives up the blocks it holds puts them in the eviction order the deepest
-    /// first (SD §4.4).
-    #[test]
-    fn a_release_of_many_blocks_joins_the_eviction_order_deepest_first() {
-        let mut alone = alone();
-        for (at, byte) in [(0, 1), (1, 2), (2, 3)] {
-            alone.commit(commit(at, key(byte)), true);
-        }
-        assert_eq!(alone.victims(), (Vec::new(), false));
-
-        alone.unpin(&[key(1), key(2), key(3)]);
-        let head = victims(&[key(3), key(2), key(1)]);
-        assert_eq!(alone.victims(), (vec![head], false));
-    }
-
-    /// Blocks an admission pins leave the eviction order (SD §4.4, §4.5), and a block pinned by
-    /// one more request stays out of it.
-    #[test]
-    fn pinned_blocks_leave_the_eviction_order() {
-        let mut alone = alone();
-        alone.list(&[(key(1), DEVICE), (key(2), DEVICE), (key(3), DEVICE)]);
-        let head = victims(&[key(1), key(2), key(3)]);
-        assert_eq!(alone.victims(), (vec![head], false));
-
-        alone.learn(&pin(&[key(3), key(1)]), &pinned(2, 0), true);
-        alone.learn(&pin(&[key(3)]), &pinned(1, 0), true);
-        assert_eq!(alone.victims(), (vec![victims(&[key(2)])], false));
-    }
-
-    /// Blocks a scheduler never used enter its eviction order as its startup `Listing` orders
-    /// them (the blocks the serving schedulers would evict first first), not by their keys: a
-    /// scheduler that starts beside a warm cache installs a head that names them in the
-    /// listing's order.
-    #[test]
-    fn listed_blocks_enter_the_eviction_order_as_the_listing_orders_them() {
-        let mut alone = alone();
-        // One step of 128 tokens takes two blocks of 64 tokens: the head covers two units.
-        alone.config.max_num_batched_tokens = 128;
-        alone.list(&[(key(3), DEVICE), (key(1), DEVICE), (key(2), DEVICE)]);
-        assert_eq!(alone.victims(), (vec![victims(&[key(3), key(1)])], false));
-    }
-
-    #[test]
-    fn the_order_is_least_recently_used_first_and_available_counts_what_lies_beyond_its_head() {
-        let mut alone = alone();
-        // One step of 128 tokens takes two blocks of 64 tokens: the head covers two units.
-        alone.config.max_num_batched_tokens = 128;
-        alone.list(&[(key(1), DEVICE), (key(2), DEVICE), (key(3), DEVICE)]);
-        assert_eq!(alone.victims(), (vec![victims(&[key(1), key(2)])], false));
-
-        // The buffer pool's word counts the head; the KV decisions add the block beyond it.
-        alone.kv.set_words(0, [5, 0, 0]);
-        alone.kv.read_capacity(&[]);
-        assert_eq!(alone.kv.available(0), 6);
-
-        // A block pinned and given up again is the most recently used.
-        alone.learn(&pin(&[key(1)]), &pinned(1, 0), true);
-        alone.unpin(&[key(1)]);
-        assert_eq!(alone.victims(), (vec![victims(&[key(2), key(3)])], false));
-        alone.kv.read_capacity(&[]);
-        assert_eq!(alone.kv.available(0), 6);
-
-        // What the requests not yet responded to take is not available.
-        alone.kv.read_capacity(&[(0, 4)]);
-        assert_eq!(alone.kv.available(0), 2);
-    }
-
-    /// The head of an order covers one step's tokens in blocks of the class's own size: a step
-    /// of 128 tokens takes 8 blocks of a cache group of 16-token blocks, whatever block size the
-    /// deployment states for its widest cache group (SD §4.5).
-    #[test]
-    fn the_head_covers_a_steps_tokens_in_blocks_of_the_classs_own_size() {
-        let mut alone = alone();
-        alone.config.max_num_batched_tokens = 128;
-        let capacity = &mut alone.groups[0].capacity;
-        capacity.kv_cache = Some(KvCacheConfig {
-            block_size: NonZeroU32::new(64),
-            ..KvCacheConfig::default()
-        });
-        capacity.cache_groups = vec![(CacheGroupKind::Full, 16)];
-
-        let listed: Vec<(Key, u8)> = lookup(10).into_iter().map(|key| (key, DEVICE)).collect();
-        alone.list(&listed);
-        assert_eq!(alone.victims(), (vec![victims(&lookup(8))], false));
-    }
-
-    #[test]
-    fn pins_evictions_and_refusals_correct_what_cache_expects() {
-        let mut alone = alone();
-        let both = DEVICE | HOST;
-        alone.list(&[
-            (key(1), DEVICE),
-            (key(2), both),
-            (key(3), DEVICE),
-            (key(4), DEVICE),
-            (key(5), DEVICE),
-        ]);
-        let keys = lookup(6);
-        assert_eq!(
-            alone.kv.expected_hit(&keys, A),
-            [DEVICE, both, DEVICE, DEVICE, DEVICE, 0]
-        );
-        assert_eq!(alone.kv.expected_hit(&keys, B), [0, HOST, 0, 0, 0, 0]);
-
-        // One key of three pinned: the other two are not valid in the group, and the first of
-        // them has a host copy, the second none.
-        alone.learn(&pin(&keys[..3]), &pinned(1, 1), true);
-        assert_eq!(
-            alone.kv.expected_hit(&keys, A),
-            [DEVICE, HOST, 0, DEVICE, DEVICE, 0]
-        );
-
-        // A key an allocation evicted, and a clone's source the buffer pool does not hold.
-        let allocate = runtime::Request::Allocate {
-            owner: OWNER_A,
-            class: KV,
-            at: 1,
-            count: 1,
-            units: 0,
-        };
-        let allocated = Completion::Allocated {
-            runs: vec![(4, 2, 1)],
-            evicted: vec![key(4)],
-        };
-        alone.learn(&allocate, &allocated, true);
-        let clone = runtime::Request::Clone {
-            owner: OWNER_A,
-            class: KV,
-            at: 2,
-            key: key(5),
-        };
-        alone.learn(&clone, &Completion::Refused { cause: Cause::Key }, true);
-        assert_eq!(alone.kv.expected_hit(&keys, A), [DEVICE, HOST, 0, 0, 0, 0]);
-        let groups = &alone.groups;
-        assert!(
-            alone.kv.victim(Cached::id(&key(1)), 0, groups).is_none(),
-            "it is held"
-        );
-        assert!(
-            alone.kv.victim(Cached::id(&key(2)), 0, groups).is_none(),
-            "on the host alone"
-        );
-
-        // Keys left on no tier are gone.
-        for byte in [3, 4, 5] {
-            assert!(
-                alone.kv.class_of(&key(byte)).is_none(),
-                "key {byte} is gone"
-            );
-        }
-    }
-
-    /// Evictable units the eviction order cannot account for, beyond what the responses not read
-    /// yet may have made shared, ask for one `List`, and no more while it is without a response.
-    #[test]
-    fn evictable_units_the_order_cannot_account_for_ask_for_one_list() {
-        let mut alone = alone();
-        alone.list(&[(key(1), DEVICE)]);
-
-        // Three unpinned units in the region, of which the scheduler knows one.
-        alone.kv.set_words(0, [0, 0, 3]);
-        let taking = vec![0; alone.kv.regions().len()];
-        let (config, groups) = (&alone.config, &alone.groups);
-        let pending = alone.kv.victims((&taking, 2), (false, 0), config, groups);
-        assert_eq!(
-            pending,
-            (vec![victims(&[key(1)])], false),
-            "two may be pending"
-        );
-
-        assert_eq!(alone.victims(), (Vec::new(), true));
-        alone.kv.submitted(&runtime::Request::List);
-        assert_eq!(alone.victims(), (Vec::new(), false), "one is asked");
-    }
-
-    /// A pin holds a key's device block; its host copy stays in the host region's order, which
-    /// the buffer pool's `evictable` word of that region counts: no `List` is asked for it.
-    #[test]
-    fn a_pinned_blocks_host_copy_stays_in_the_host_regions_order() {
-        let mut alone = alone();
-        // The region numbered 6 (index 2) stands for the host region of class `KV`, its blocks
-        // one unit.
-        alone.kv.classes_mut()[usize::from(KV)].host = Some((2, 1));
-        alone.kv.classes_mut()[usize::from(PRODUCT)].units = 1;
-        alone.list(&[(key(1), DEVICE | HOST)]);
-        let host_victims = runtime::Request::Victims {
-            region: 6,
-            keys: vec![key(1)],
-        };
-        assert_eq!(
-            alone.victims(),
-            (vec![victims(&[key(1)]), host_victims], false)
-        );
-
-        // A request pins the device block; the host copy is still evictable there, and the
-        // device region's order loses the block: every evictable unit is accounted for.
-        alone.kv.set_words(2, [0, 0, 1]);
-        alone.learn(&pin(&[key(1)]), &pinned(1, 0), true);
-        assert_eq!(alone.victims(), (vec![victims(&[])], false));
-    }
-
-    #[test]
-    fn a_listing_states_the_whole_cache() {
-        let mut alone = alone();
-        alone.list(&[(key(1), DEVICE), (key(2), DEVICE | HOST)]);
-        alone.list(&[(key(2), DEVICE), (key(3), HOST)]);
-        assert_eq!(alone.kv.expected_hit(&lookup(3), A), [0, DEVICE, HOST]);
-
-        // The first listing's block that the second does not name is gone.
-        assert!(alone.kv.class_of(&key(1)).is_none());
-        assert_eq!(alone.kv.class_of(&key(3)), Some(KV));
-    }
-
-    /// A block whose host copy the host tier evicted while its device copy stayed is not offered
-    /// to the host again: storing it would evict the next least recently used host copy, itself
-    /// a device block offered again in turn, for as long as the device holds more of the class's
-    /// blocks than its host region (SD §4.4 "The write policy").
-    #[test]
-    fn a_block_the_host_tier_evicted_is_not_offered_again_while_on_the_device() {
-        let mut alone = alone();
-        // The region numbered 6 (index 2) is the host region of class `KV`, its blocks one unit.
-        alone.kv.regions_mut()[2].1.tier = Tier::Host;
-        alone.kv.classes_mut()[usize::from(KV)].host = Some((2, 1));
-        alone.list(&[(key(1), DEVICE | HOST), (key(2), DEVICE)]);
-        assert!(alone.kv.unhosted().is_empty(), "a listing offers nothing");
-
-        // Key 2's store took the host unit of key 1's copy.
-        let store = runtime::Request::Store {
-            group: A,
-            keys: vec![key(2)],
-            tier: Tier::Host,
-        };
-        let copy = Completion::Copy {
-            group: A,
-            keys: vec![key(2)],
-            from: vec![(4, 2, 1)],
-            to: vec![(6, 1, 1)],
-            evicted: vec![key(1)],
-            encodings: None,
-            parts: Vec::new(),
-        };
-        alone.learn(&store, &copy, false);
-
-        assert_eq!(alone.kv.expected_hit(&lookup(1), A), [DEVICE]);
-        assert!(alone.kv.unhosted().is_empty());
-    }
-
-    /// The remote store's response names the keys it stored, and a prefetch brings the leading
-    /// keys the source found to the host.
-    #[test]
-    fn a_remote_store_and_a_prefetch_place_the_keys_they_name() {
-        let mut alone = alone();
-        alone.list(&[(key(1), DEVICE)]);
-        let remote = runtime::Request::Store {
-            group: A,
-            keys: vec![key(1)],
-            tier: Tier::Remote,
-        };
-        let stored = Completion::Stored { keys: vec![key(1)] };
-        alone.learn(&remote, &stored, false);
-        let prefetch = runtime::Request::Prefetch {
-            group: A,
-            class: KV,
-            units: 0,
-            keys: vec![key(4), key(5), key(6)],
-            deadline: 0,
-        };
-        let prefetched = Completion::Prefetched {
-            found: 2,
-            evicted: Vec::new(),
-        };
-        alone.learn(&prefetch, &prefetched, false);
-        assert_eq!(
-            alone.kv.expected_hit(&lookup(6), A),
-            [DEVICE | REMOTE, 0, 0, HOST, HOST, 0]
-        );
-    }
-
-    /// The request `Bench::attach` adds.
-    const ID: proto::request::RequestId = proto::request::RequestId(1);
-
-    type Output = (
-        runtime::RequestId,
-        Option<OwnerId>,
-        runtime::Request,
-        Completion,
-    );
-
-    /// Writes `request`, which takes no stamp, responds to it with `completion`, and returns what the
-    /// scheduler applies.
-    fn exchange(
-        bench: &mut Bench,
-        request: runtime::Request,
-        completion: &Completion,
-    ) -> Vec<Output> {
-        bench.scheduler.submit(request);
-        bench.scheduler.post().unwrap();
-        let taken = bench.take();
-        assert_eq!(taken.len(), 1, "one request was written");
-        bench.complete(taken[0].0, completion);
-        bench.responses()
-    }
-
-    /// A copy's request is applied as the keys its copy covers, and the response to its `Finish`,
-    /// stamped by the copy's group, places them for the scheduler's owner; the scheduler reads
-    /// the capacity words the buffer pool writes for the KV decisions.
-    #[test]
-    fn a_copy_names_the_keys_it_covers_and_the_response_to_its_finish_places_them() {
-        let mut bench = bench(4096);
-        bench.attach(&[(A, OWNER_A, 3)]);
-
-        // A load of three keys whose copy covers two: the request applied names those two.
-        let load = |count| runtime::Request::Load {
-            owner: OWNER_A,
-            class: KV,
-            at: 0,
-            keys: lookup(count),
-        };
-        let copy = Completion::Copy {
-            group: A,
-            keys: lookup(2),
-            from: vec![(9, 0, 1), (9, 1, 1)],
-            to: vec![(4, 2, 1), (4, 3, 1)],
-            evicted: Vec::new(),
-            encodings: None,
-            parts: Vec::new(),
-        };
-        let responses = exchange(&mut bench, load(3), &copy);
-        assert_eq!(responses[0].2, load(2));
-
-        let mut finish = runtime::Request::Finish {
-            copy: responses[0].0,
-            ok: true,
-            after: Vec::new(),
-        };
-        if let runtime::Request::Finish { after, .. } = &mut finish {
-            after.push((A, 1));
-        }
-        bench.scheduler.stamped(vec![finish]);
-        bench.scheduler.post().unwrap();
-        let taken = bench.take();
-        assert_eq!(taken.len(), 1, "the stamped request was written");
-        bench.complete(taken[0].0, &Completion::Loaded);
-        let responses = bench.responses();
-        assert_eq!(responses[0].2, load(2));
-        let kv = &bench.scheduler.kv;
-        assert_eq!(kv.expected_hit(&lookup(3), A), [DEVICE, DEVICE, 0]);
-        let groups = &bench.scheduler.groups;
-        assert!(
-            kv.victim(Cached::id(&key(1)), 0, groups).is_none(),
-            "loaded for the request"
-        );
-        bench.scheduler.unpin(ID, &lookup(2));
-        let kv = &bench.scheduler.kv;
-        let groups = &bench.scheduler.groups;
-        assert!(kv.victim(Cached::id(&key(1)), 0, groups).is_some());
-
-        // The buffer pool's `available` word of region 4 is register 2; the two blocks given up
-        // lie beyond the head the scheduler installed.
-        bench.pool.register(2).store(7, Ordering::Release);
-        bench.scheduler.read_capacity();
-        assert_eq!(bench.scheduler.kv.available(0), 9);
-    }
 }

@@ -35,17 +35,53 @@ use uniserve::time::Instant as Moment;
 use crate::batch::Phase;
 use crate::package::{Next, Waiting};
 
-use super::{Request, RequestStatus, Scheduler, monotonic_nanos, video};
+use super::{Request, RequestStatus, Scheduler, WorkerGroup, monotonic_nanos};
+
+/// The model function each phase's calls compute, as a video model's `Model::next` names it.
+pub(super) const FUNCTIONS: [(Phase, &str); 5] = [
+    (Phase::TextEncode, "encode"),
+    (Phase::LatentPrepare, "condition"),
+    (Phase::Denoise, "denoise"),
+    (Phase::AudioDecode, "decode_audio"),
+    (Phase::VideoDecode, "decode_video"),
+];
+
+/// The phase whose calls compute the model function `function`; `None` for a function no phase
+/// computes.
+pub(super) fn phase_of(function: &str) -> Option<Phase> {
+    FUNCTIONS
+        .iter()
+        .find(|(_, name)| *name == function)
+        .map(|(phase, _)| *phase)
+}
+
+/// The record a video model's `next` reads of a request whose model functions were given `given`
+/// calls so far, by phase.
+pub(super) fn plan_fields(
+    given: &[u32; Phase::COUNT],
+    units: u32,
+) -> (u32, HashMap<String, String>) {
+    let computed: Vec<String> = FUNCTIONS
+        .iter()
+        .filter(|(phase, _)| given[phase.index()] > 0)
+        .map(|(phase, name)| format!("{name}:{}", given[phase.index()]))
+        .collect();
+    let extra = HashMap::from([
+        ("computed".to_owned(), computed.join(",")),
+        ("video_units".to_owned(), units.to_string()),
+    ]);
+    (given[Phase::Denoise.index()], extra)
+}
 
 /// The interface a schedule is registered under, and the key the scheduler calls.
 const INTERFACE: &str = "Schedule";
 const KEY: &str = "schedule";
 
-/// The methods of `Schedule` in their declaration order (`uniserve::schedule`).
 /// The most answers a video request's `next` gives before it ends the request: the functions of
 /// a pipeline are few, and a model that names functions past this is defective.
 const MAX_FUNCTIONS: usize = 64;
 
+/// The methods of `Schedule` in their declaration order (`uniserve::schedule`).
 const PICK: u32 = 0;
 const PREEMPT: u32 = 1;
 
@@ -168,7 +204,7 @@ pub(crate) struct Schedule {
     /// generation's rollback that follows finds it serving already.
     restored: bool,
     /// The calls that reached the schedule.
-    pub calls: u64,
+    calls: u64,
 }
 
 impl Schedule {
@@ -191,6 +227,16 @@ impl Schedule {
             restored: false,
             calls: 0,
         })
+    }
+
+    /// Number of calls that reached the schedule.
+    pub(super) fn calls(&self) -> u64 {
+        self.calls
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_calls_for_test(&mut self, calls: u64) {
+        self.calls = calls;
     }
 
     /// The schedule of `module` serves from the next step on; the serving one is kept until
@@ -266,8 +312,7 @@ impl Schedule {
     }
 
     /// Asks every registry from here on what a request computes next of the model `checkpoint`
-    /// is opened as: the serving one now, and each a switch or a
-    /// recovery makes.
+    /// is opened as: the serving one now, and each a switch or a recovery makes.
     ///
     /// # Errors
     ///
@@ -336,8 +381,8 @@ impl Schedule {
     }
 }
 
-/// The model of `module` for `checkpoint` as [`Next`] opens it, or the
-/// built-in package's; `None` when neither registers one.
+/// The model of `module` for `checkpoint` as [`Next`] opens it, or the built-in package's;
+/// `None` when neither registers one.
 fn opened(
     module: Option<&Module>,
     checkpoint: &Arc<nn::Checkpoint>,
@@ -398,14 +443,7 @@ pub(super) struct Stated {
 }
 
 /// `batches`, as a schedule returned them for a queue that stated `stated`, held to the
-/// interface (`specs/design.md` §4.4): every batch names a group of the queue; a request appears
-/// at most once in the step and is one the queue lists; a running request computes on the group
-/// that holds it; every work computes at least one token and no more than the request's
-/// `pending()`; the tokens of the running requests' work are within `budget.tokens` and that work
-/// within `budget.requests`. A waiting request's work starts its admission, which computes
-/// nothing in this step, so the budget does not count it. The work, the batches' in turn: the
-/// first of every batch in the order of the batches, then the second of every batch, and so on,
-/// so that the order a schedule iterates in holds across groups, the admissions' among them.
+/// interface (`specs/design.md` §4.4).
 ///
 /// # Errors
 ///
@@ -540,35 +578,36 @@ impl Scheduler {
             return primary;
         }
         (0..self.groups.len())
-            .filter(|&index| self.groups[index].capacity.phases != 0)
+            .filter(|&index| self.groups[index].serves_any_phase())
             .collect()
     }
 
-    /// The tokens `request`'s next call computes, as the schedule reads them (`pending()`): the
-    /// prompt left for a prefill, one for a decode, one and its drafts for a verification, one
-    /// for a media call; none while the step cannot form its call (its blocks or its consumer's
-    /// window, [`Request::callable`]) or it has no call ready.
+    /// The tokens `request`'s next call computes, as the schedule reads them (`pending()`).
     fn pending(&self, request: &Request) -> u32 {
-        let prompt_left = request
-            .num_prompt_tokens
-            .saturating_sub(request.num_computed_tokens.max(request.num_cached_tokens));
+        let prompt_left = request.num_prompt_tokens().saturating_sub(
+            request
+                .num_computed_tokens()
+                .max(request.num_cached_tokens()),
+        );
 
-        if request.queued {
+        if request.is_queued() {
             return match request.is_video() {
                 true => 1,
                 false => prompt_left.max(1),
             };
         }
         // A request that waits for its transfer computes nothing.
-        if request.status != RequestStatus::Running || !request.callable {
+        if request.status() != RequestStatus::Running || !request.is_callable() {
             return 0;
         }
         match request.ready_phases(&self.groups).next() {
             None => 0,
             Some(Phase::Prefill) => prompt_left.max(1),
             Some(Phase::Verify) => {
-                let group = request.placement[Phase::Verify.index()].and_then(|id| self.group(id));
-                let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
+                let group = request
+                    .placement_of(Phase::Verify)
+                    .and_then(|id| self.group(id));
+                let eos = group.map_or(&[][..], WorkerGroup::eos_token_ids);
                 1 + request.drafts(eos)
             }
             // A decode, a refill (which the base sizes) and a media call.
@@ -579,14 +618,14 @@ impl Scheduler {
     /// The fields of `request` a schedule reads: its `pending()` the tokens the base can compute
     /// of it this step, within those the model's `next` said wait.
     fn fields(&self, request: &Request) -> Fields {
-        let pending = match self.next.get(&request.id) {
+        let pending = match self.next.get(&request.id()) {
             Some((_, Some(call))) => self.pending(request).min(call.tokens()),
             _ => self.pending(request),
         };
         Fields {
-            priority: request.input.priority(),
-            arrived_at: monotonic_nanos(request.arrival),
-            emitted_at: monotonic_nanos(request.last_progress),
+            priority: request.priority(),
+            arrived_at: monotonic_nanos(request.arrival()),
+            emitted_at: monotonic_nanos(request.last_progress()),
             generated: if request.is_video() {
                 0
             } else {
@@ -600,11 +639,11 @@ impl Scheduler {
     /// (`Phase::Denoise` for video requests, `Phase::Prefill` for token requests) in `groups`,
     /// falling back to the first placed phase held by a group in `groups` so an auxiliary stage
     /// (such as a split text encoder) does not hide the primary group.
-    fn holder(request: &Request, groups: &[usize], all: &[super::WorkerGroup]) -> Option<usize> {
+    fn holder(request: &Request, groups: &[usize], all: &[WorkerGroup]) -> Option<usize> {
         let primary = if request.is_video() {
-            request.placement[Phase::Denoise.index()]
+            request.placement_of(Phase::Denoise)
         } else {
-            request.placement[Phase::Prefill.index()]
+            request.placement_of(Phase::Prefill)
         };
         if let Some(held) = primary
             && let Some(position) = groups.iter().position(|&index| all[index].id() == held)
@@ -612,16 +651,15 @@ impl Scheduler {
             return Some(position);
         }
         request
-            .placement
-            .iter()
-            .flatten()
-            .find_map(|held| groups.iter().position(|&index| all[index].id() == *held))
+            .placed_groups()
+            .into_iter()
+            .find_map(|held| groups.iter().position(|&index| all[index].id() == held))
     }
 
     /// The positions `group`'s free device memory still holds: the units its first cache class's
     /// regions have available, at the class's block size; unbounded for a group that holds no
     /// cache.
-    fn free_positions(&self, group: &super::WorkerGroup) -> u32 {
+    fn free_positions(&self, group: &WorkerGroup) -> u32 {
         let units = self.kv.block_units(0, 0).unwrap_or(0).max(1);
         group
             .regions(0)
@@ -651,38 +689,42 @@ impl Scheduler {
             .running
             .iter()
             .filter_map(|id| self.requests.get(id))
-            .filter(|request| request.status != RequestStatus::Finished)
+            .filter(|request| request.status() != RequestStatus::Finished)
             .collect();
-        running.sort_by_key(|request| (request.arrival, request.id.0));
+        running.sort_by_key(|request| (request.arrival(), request.id().0));
         // A waiting request whose admission is under way waits too: the step that names it again
         // asks its next round.
         let waiting: Vec<&Request> = self
             .waiting
             .iter()
             .filter_map(|id| self.requests.get(id))
-            .filter(|request| request.queued && request.status != RequestStatus::Finished)
+            .filter(|request| request.is_queued() && request.status() != RequestStatus::Finished)
             .collect();
 
         let mut held: Vec<Vec<View>> = groups.iter().map(|_| Vec::new()).collect();
         let mut views = Vec::with_capacity(running.len());
         for request in running {
+            let id = request.id();
             let group = Self::holder(request, &groups, &self.groups);
-            stated.running.insert(request.id, group);
+            stated.running.insert(id, group);
             let fields = self.fields(request);
-            stated.fields.insert(request.id.0, fields);
+            stated.fields.insert(id.0, fields);
             if let Some(group) = group {
-                held[group].push(View::new(ViewId(request.id.0), Some(group)));
+                held[group].push(View::new(ViewId(id.0), Some(group)));
                 // The positions a running request reads that its group holds: what it computed.
-                let positions = request.num_computed_tokens.max(request.num_cached_tokens);
-                inputs.hits.insert((group as u32, request.id.0), positions);
+                let positions = request
+                    .num_computed_tokens()
+                    .max(request.num_cached_tokens());
+                inputs.hits.insert((group as u32, id.0), positions);
             }
-            views.push(View::new(ViewId(request.id.0), group));
+            views.push(View::new(ViewId(id.0), group));
         }
         let mut queued = Vec::with_capacity(waiting.len());
         for request in waiting {
-            stated.waiting.insert(request.id);
-            stated.fields.insert(request.id.0, self.fields(request));
-            queued.push(View::new(ViewId(request.id.0), None));
+            let id = request.id();
+            stated.waiting.insert(id);
+            stated.fields.insert(id.0, self.fields(request));
+            queued.push(View::new(ViewId(id.0), None));
         }
         inputs.fields.clone_from(&stated.fields);
 
@@ -703,7 +745,7 @@ impl Scheduler {
     fn served_shapes(&self) -> Vec<Bucket> {
         let mut shapes: Vec<Bucket> = Vec::new();
         for index in self.scheduled_groups() {
-            for shape in &self.groups[index].capacity.buckets {
+            for shape in self.groups[index].buckets() {
                 let Some(shape) = crate::runner::policy::batch_shape(shape) else {
                     continue;
                 };
@@ -727,10 +769,7 @@ impl Scheduler {
     }
 
     /// Takes in the device time of `batch`, which `output` measured, as the step time of the
-    /// smallest shape its groups' runners serve that holds it: the shape its step ran at. The
-    /// step time of a shape is smoothed over its batches, a quarter of the weight to each new
-    /// one, so one slow batch moves it little. A batch of no runner function (a media call, a
-    /// refill, an expert join) or one that measured nothing is not taken in.
+    /// smallest shape its groups' runners serve that holds it: the shape its step ran at.
     pub(super) fn measure_step(
         &mut self,
         batch: &crate::batch::Batch,
@@ -767,9 +806,7 @@ impl Scheduler {
         *time = (*time * 3 + measured) / 4;
     }
 
-    /// Asks the model of `checkpoint` (as the deployment's family reads it) what each request
-    /// computes next, from the next step on: the model the deployment's module registers for the checkpoint's
-    /// architecture, or the built-in package's, which switches with the schedule's module.
+    /// Asks the model of `checkpoint` what each request computes next, from the next step on.
     ///
     /// # Errors
     ///
@@ -809,7 +846,7 @@ impl Scheduler {
             max_model_len: self
                 .groups
                 .iter()
-                .map(|group| group.capacity.max_model_len)
+                .map(WorkerGroup::max_model_len)
                 .max()
                 .unwrap_or(0),
             max_num_batched_tokens: self.budget.tokens,
@@ -820,12 +857,8 @@ impl Scheduler {
         }
     }
 
-    /// Asks the model the scheduler serves what each request computes next, of every request that
-    /// arrived or computed a step since it was last asked (`specs/design.md` §4.3 step 2): a
-    /// request's `pending()` is what `next` says waits, within what the base can compute of it
-    /// this step, and a request `next` ends is finished as stopped. A video request is asked
-    /// once for each function of its chain, which plans its calls ([`Scheduler::plan_videos`]).
-    /// A scheduler that asks no model leaves its requests unasked.
+    /// Asks the model the scheduler serves what each request computes next (`specs/design.md`
+    /// §4.3 step 2).
     ///
     /// # Errors
     ///
@@ -843,7 +876,7 @@ impl Scheduler {
             .filter(|id| {
                 self.requests.get(id).is_some_and(|request| {
                     !request.is_video()
-                        && request.status != RequestStatus::Finished
+                        && request.status() != RequestStatus::Finished
                         && self
                             .next
                             .get(id)
@@ -859,8 +892,8 @@ impl Scheduler {
             };
             let computed = request.computed();
             let waiting = Waiting {
-                prompt: request.num_prompt_tokens,
-                generated: if request.queued {
+                prompt: request.num_prompt_tokens(),
+                generated: if request.is_queued() {
                     0
                 } else {
                     request.generated()
@@ -887,11 +920,7 @@ impl Scheduler {
     }
 
     /// Asks the model what each video request that has no plan yet computes, function after
-    /// function (design §4.3 step 2): the model names the function the request computes next and
-    /// its calls, the base counts them given and asks again, until the model ends the request.
-    /// A video request's functions follow from its record alone, so the answers are its plan
-    /// ([`Request::plan`]): the calls of each phase the scheduler forms batches of, one batch per
-    /// named function. A scheduler that asks no model plans nothing.
+    /// function (design §4.3 step 2).
     ///
     /// # Errors
     ///
@@ -906,8 +935,8 @@ impl Scheduler {
             .filter(|id| {
                 self.requests.get(id).is_some_and(|request| {
                     request.is_video()
-                        && request.plan.is_none()
-                        && request.status != RequestStatus::Finished
+                        && !request.has_plan()
+                        && request.status() != RequestStatus::Finished
                 })
             })
             .collect();
@@ -925,7 +954,7 @@ impl Scheduler {
 
             let mut plan = [0; Phase::COUNT];
             for _ in 0..MAX_FUNCTIONS {
-                let (generated, extra) = video::plan_fields(&plan, units);
+                let (generated, extra) = plan_fields(&plan, units);
                 let waiting = Waiting {
                     prompt,
                     generated,
@@ -938,7 +967,7 @@ impl Scheduler {
                 let Some(call) = next? else {
                     break;
                 };
-                let phase = video::phase_of(call.name()).ok_or_else(|| {
+                let phase = phase_of(call.name()).ok_or_else(|| {
                     Fault::Model(format!(
                         "the model's `next` names `{}`, which no phase of a video request \
                          computes",
@@ -947,7 +976,7 @@ impl Scheduler {
                 })?;
                 plan[phase.index()] = plan[phase.index()].saturating_add(call.tokens());
             }
-            let calls: Vec<String> = video::FUNCTIONS
+            let calls: Vec<String> = FUNCTIONS
                 .iter()
                 .map(|(phase, function)| format!("{function}:{}", plan[phase.index()]))
                 .collect();
@@ -958,7 +987,7 @@ impl Scheduler {
                 "the model planned a video request's functions"
             );
             if let Some(request) = self.requests.get_mut(&id) {
-                request.plan = Some(plan);
+                request.install_video_plan(plan);
             }
         }
         Ok(())
@@ -967,15 +996,19 @@ impl Scheduler {
     /// The tokens of `request` the base has not computed: the rest of its prompt, or the token it
     /// sampled last with the drafts that follow it.
     fn uncomputed(&self, request: &Request) -> u32 {
-        let prompt_left = request
-            .num_prompt_tokens
-            .saturating_sub(request.num_computed_tokens.max(request.num_cached_tokens));
+        let prompt_left = request.num_prompt_tokens().saturating_sub(
+            request
+                .num_computed_tokens()
+                .max(request.num_cached_tokens()),
+        );
         if prompt_left > 0 {
             return prompt_left;
         }
 
-        let group = request.placement[Phase::Verify.index()].and_then(|id| self.group(id));
-        let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
+        let group = request
+            .placement_of(Phase::Verify)
+            .and_then(|id| self.group(id));
+        let eos = group.map_or(&[][..], WorkerGroup::eos_token_ids);
         1 + request.drafts(eos)
     }
 
@@ -1019,14 +1052,7 @@ impl Scheduler {
         victims_checked(victims, &stated, &offered)
     }
 
-    /// A fault of the serving schedule (SD §5.2 "Faults"): the schedule a trial kept serves again,
-    /// or with none kept a fresh instance of the serving one, and the engine is told; a fault of
-    /// a fresh instance before it completed a `pick`, or one whose recovery faults, fails the
-    /// scheduler.
-    ///
-    /// A value the interface refused is counted (`SchedulerStats::schedule_refusals`) and leaves
-    /// the instance whole: the step formed nothing of it, and outside a trial the serving schedule
-    /// is asked again at the next step; on trial the schedule it replaced serves again.
+    /// A fault of the serving schedule (SD §5.2 "Faults").
     pub(super) fn schedule_failed(&mut self, fault: Fault) {
         tracing::warn!(scheduler = self.index, %fault, "the schedule faulted");
         if matches!(fault, Fault::Illegal(_)) {

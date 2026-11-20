@@ -1,28 +1,25 @@
-//! Leaving the engine (`specs/scheduler-design.md` §3.8): a drain admits nothing, ends every
-//! waiting request as migratable at once, lets the running ones end by themselves until its
-//! deadline and ends the rest as migratable then, a video request at a step boundary. A drain to
-//! an epoch of another layout also gives the device memory back as requests end, by `Resize`.
+//! Leaving the engine and sizing its regions (`specs/scheduler-design.md` §3.8, §2.4 `Resize`):
 //!
-//! The drain is responded to by `reply_at_boundary` (`mod.rs`) once no request remains and, with
-//! `shrink`, no `Resize` and no request that gives units back (`Scheduler::gives_back`: a
-//! `Detach`, the `Commit`s of a request that left, the `Store`s of its blocks to the host) of the
-//! scheduler is still to be taken or responded and every device region responded to a `Resize`
-//! submitted after the last such request was responded to. `shrink_regions` therefore asks for a
-//! region's units while something there is free beyond what the running requests may still take
-//! before they end, or still retiring once no request remains, and once after each such response,
-//! whose units the capacity words read with it may not show yet; the shrink ends once nothing
-//! more frees.
+//! - **Drain.** A drain admits nothing, ends every waiting request as migratable at once, lets the
+//!   running ones end by themselves until its deadline and ends the rest as migratable then, a
+//!   video request at a step boundary. A drain to an epoch of another layout also gives the device
+//!   memory back as requests end, by `Resize`.
+//! - **Region bounds and demotion.** An engine's `Resize`, `Bound`, and `Demote` bound what a
+//!   region holds from then on, demote cached blocks in the tail to the host tier before giving
+//!   units back, and keep asking the buffer pool to shrink toward each bound as units come free.
+//!   A drain ends active bounds.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
-use crate::batch::Phase;
 use crossbeam_channel::Sender;
 use proto::request::MigrationCause;
-use storage::runtime::{self, Tier};
+use storage::runtime;
 
 use super::Scheduler;
-use super::update::migratable;
+use super::lifecycle::migratable;
 
+/// Drain lifecycle and shrinking device regions (SD §3.8).
 impl Scheduler {
     /// Starts a drain for `cause` (SD §3.8): from here on nothing new is admitted; every queued
     /// request leaves at once as migratable, holding nothing worth keeping, and the daemon
@@ -40,9 +37,8 @@ impl Scheduler {
     ) {
         self.draining = Some((reply, cause, deadline, shrink));
         self.released.fill(false);
-        // A draining epoch no longer sizes its regions (`resize.rs`): with `shrink` it gives
-        // them back, and otherwise the epoch of the same layout serving beside it sizes the
-        // regions the two share.
+        // A draining epoch no longer sizes its regions: with `shrink` it gives them back, and
+        // otherwise the epoch of the same layout serving beside it sizes the regions the two share.
         self.end_bounds();
         self.drain_due(Instant::now());
     }
@@ -68,8 +64,7 @@ impl Scheduler {
         let queued: Vec<_> = self.waiting.iter().copied().collect();
         for id in queued {
             if let Some(request) = self.requests.get_mut(&id) {
-                request.scheduled[Phase::Denoise.index()] = 0;
-                request.completed[Phase::Denoise.index()] = 0;
+                request.clear_denoising_progress();
             }
             self.finish(id, migratable(cause));
         }
@@ -91,34 +86,15 @@ impl Scheduler {
     }
 
     /// Gives a drain's device memory back (SD §3.8): for each device region of this queue pair
-    /// with no `Resize` held or outstanding, `Resize { region, units }` giving back the units free
-    /// or evictable now that no running request may still take before it ends
-    /// (`Kv::units_to_end`), when there are such units; once no request remains, also
-    /// while units still retire, which come free once the batches that may read them have ended;
-    /// and when a request that gives units back was responded to since the region's last `Resize`
-    /// (`Scheduler::released`).
-    /// A running request steps on to its end, and gives its units back as it leaves. The buffer
-    /// pool evicts in the order this queue pair installed, the whole of each region's order
-    /// while it shrinks (`install_victims`), and never takes a private or pinned block, so a
-    /// shrink stops short while requests run and each `Resized` lets the next one take what has
-    /// come free since. Each `Resized` is reported as `Output::Shrunk` (`responded`).
-    ///
-    /// What a region gives back is never more than it holds beyond the blocks the live requests
-    /// asked for (`Kv::units_asked`) and the units the running ones may still take: the
-    /// scheduler's own count of its requests. `available` alone may show more than the region
-    /// can give, since the capacity words read with a response may not show what it changed yet,
-    /// a `Resized` among them, and since it counts, beyond the installed head, the blocks the
-    /// scheduler believes to be in the region's order, a belief that another queue pair's
-    /// evictions may have made wrong (SD §4.5). A `Resize` that asked for fewer units would take
-    /// the units a running request is still to take, which would end it at the length the
-    /// region holds.
+    /// with no `Resize` held or outstanding, submits `Resize { region, units }` giving back free
+    /// or evictable units that no running request may still take before it ends.
     fn shrink_regions(&mut self) {
         let ended = self.requests.is_empty();
         let running = self.running.iter().filter_map(|id| self.requests.get(id));
         let kept = self.kv.units_to_end(running, &self.groups, &self.budget);
         // Counted once a region shows something to give back.
         let mut asked: Option<Vec<u32>> = None;
-        for (index, number) in self.device_regions() {
+        for (index, number) in self.kv.device_regions() {
             if self.resizing_region(number) {
                 continue;
             }
@@ -149,23 +125,138 @@ impl Scheduler {
             }
         }
     }
+}
 
-    /// The device regions this queue pair uses: each one's index in the session's regions and
-    /// the number the buffer pool names it by.
-    pub(super) fn device_regions(&self) -> Vec<(usize, u8)> {
-        let used = self.kv.used().iter();
-        used.filter(|&&(_, index)| self.kv.on_tier(index, Tier::Device))
-            .map(|&(number, index)| (index, number))
-            .collect()
+/// Region bounds, shrinking to bounds, and tail demotions (SD §2.4 `Resize`, `Bound`, `Demote`).
+impl Scheduler {
+    /// `Message::Demote`: asks the buffer pool for the cached blocks of region `region` (by
+    /// number) past `units` (`Request::Tail`, responded in [`Scheduler::demote_tail`]).
+    pub(super) fn demote(&mut self, region: u8, units: u32, reply: Sender<u32>) {
+        if self.kv.region_index(region).is_none() {
+            let _ = reply.send(0);
+            return;
+        }
+        self.submit(runtime::Request::Tail { region, units });
+        self.tails.push((region, reply));
     }
 
-    /// Whether a `Resize` of region `number` is held or outstanding: one at a time per region.
-    pub(super) fn resizing_region(&self, number: u8) -> bool {
-        let of = |request: &runtime::Request| match request {
-            runtime::Request::Resize { region, .. } => *region == number,
-            _ => false,
+    /// The response to a demotion's `Tail`: offers blocks without a host copy to the host tier
+    /// and waits for their stores to end before replying.
+    pub(super) fn demote_tail(&mut self, region: u8, keys: &[storage::Key]) {
+        let Some(at) = self.tails.iter().position(|(owed, _)| *owed == region) else {
+            return;
         };
-        self.held.iter().any(of) || self.outstanding.values().any(|(_, request, _)| of(request))
+        let (_, reply) = self.tails.remove(at);
+        let pages = self.kv.undemoted(keys);
+        let ids: Vec<u64> = pages.iter().map(|(page, _)| page.0).collect();
+        self.offload(&ids);
+
+        // The demotion waits for the stores it started, of the keys now stored or storing.
+        let storing = self.host_stores();
+        let keys: HashSet<_> = pages
+            .into_iter()
+            .map(|(_, key)| key)
+            .filter(|key| storing.contains(key))
+            .collect();
+        let demoted = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+        self.demoting.push((keys, demoted, reply));
+        self.respond_to_demotions();
+    }
+
+    /// Responds to each `Message::Demote` whose stores all ended.
+    pub(super) fn respond_to_demotions(&mut self) {
+        if self.demoting.is_empty() {
+            return;
+        }
+        let storing = self.host_stores();
+        let (ended, owed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.demoting)
+            .into_iter()
+            .partition(|(keys, _, _)| keys.is_disjoint(&storing));
+        self.demoting = owed;
+        // A requester that stopped waiting needs no reply.
+        for (_, demoted, reply) in ended {
+            let _ = reply.send(demoted);
+        }
+    }
+
+    /// `Message::Resize`: bounds region `region` to `units` and replies with the units reached.
+    pub(super) fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
+        self.set_bound(region, units);
+        self.resizing.push((region, Some(reply)));
+    }
+
+    /// `Message::Bound`: bounds region `region` to `units`, replying once the region holds no
+    /// more than `units`.
+    pub(super) fn bound(&mut self, region: u8, units: u32, reply: Sender<u32>) {
+        self.set_bound(region, units);
+        self.resizing.push((region, None));
+        self.bounded.push((region, reply));
+    }
+
+    /// Bounds region `region` (by number) to `units` from here on, and asks the buffer pool for
+    /// that size.
+    fn set_bound(&mut self, region: u8, units: u32) {
+        if let Some(index) = self.kv.region_index(region) {
+            self.kv.bound(index, units);
+            if let Some(released) = self.released.get_mut(index) {
+                *released = false;
+            }
+        }
+        self.submit(runtime::Request::Resize { region, units });
+    }
+
+    /// Responds to each `Message::Bound` of region `region` whose region holds no more than its
+    /// bound now.
+    pub(super) fn respond_to_bounds(&mut self, region: u8) {
+        let Some(index) = self.kv.region_index(region) else {
+            return;
+        };
+        let units = self.kv.capacity(index);
+        let reached = self.kv.bound_of(index).is_some_and(|bound| units <= bound);
+        if !reached {
+            return;
+        }
+
+        let (responded, owed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bounded)
+            .into_iter()
+            .partition(|(owed, _)| *owed == region);
+        self.bounded = owed;
+        // A requester that stopped waiting needs no reply.
+        for (_, reply) in responded {
+            let _ = reply.send(units);
+        }
+    }
+
+    /// Responds to every `Message::Bound` still owed with the units its region holds now.
+    pub(super) fn end_bounds(&mut self) {
+        self.kv.end_bounds();
+        for (region, reply) in std::mem::take(&mut self.bounded) {
+            let units = self
+                .kv
+                .region_index(region)
+                .map_or(0, |index| self.kv.capacity(index));
+            let _ = reply.send(units);
+        }
+    }
+
+    /// Asks each region that holds more units than its bound to shrink to it again, once
+    /// something there may leave (`Scheduler::released`).
+    pub(super) fn shrink_to_bounds(&mut self) {
+        for (number, index, bound) in self.kv.bounded_excess() {
+            let released = self.released.get(index).copied().unwrap_or(false);
+            if self.resizing_region(number) || !released {
+                continue;
+            }
+
+            self.submit(runtime::Request::Resize {
+                region: number,
+                units: bound,
+            });
+            self.resizing.push((number, None));
+            if let Some(released) = self.released.get_mut(index) {
+                *released = false;
+            }
+        }
     }
 }
 
@@ -229,10 +320,10 @@ mod tests {
         let queued = RequestId(1);
         let running = RequestId(2);
         let mut request = scheduler.requests[&queued].clone();
-        request.id = running;
-        request.status = RequestStatus::Running;
-        request.queued = false;
-        request.attachments.clear();
+        request.set_id_for_test(running);
+        request.set_status_for_test(RequestStatus::Running);
+        request.set_queued_for_test(false);
+        request.attachments_mut_for_test().clear();
         scheduler.requests.insert(running, request);
         scheduler.waiting.push_back(queued);
         scheduler.running.push(running);
@@ -250,10 +341,10 @@ mod tests {
 
         // A request that arrives while the drain runs leaves at the next pass.
         let mut arrived = scheduler.requests[&running].clone();
-        arrived.id = RequestId(3);
-        arrived.status = RequestStatus::Waiting;
-        arrived.queued = true;
-        scheduler.requests.insert(arrived.id, arrived);
+        arrived.set_id_for_test(RequestId(3));
+        arrived.set_status_for_test(RequestStatus::Waiting);
+        arrived.set_queued_for_test(true);
+        scheduler.requests.insert(arrived.id(), arrived);
         scheduler.waiting.push_back(RequestId(3));
         scheduler.drain_due(now);
         assert_eq!(migrated(&outputs), [RequestId(3)]);
@@ -274,10 +365,10 @@ mod tests {
         let queued = RequestId(1);
         let running = RequestId(2);
         let mut request = scheduler.requests[&queued].clone();
-        request.id = running;
-        request.status = RequestStatus::Running;
-        request.queued = false;
-        request.attachments.clear();
+        request.set_id_for_test(running);
+        request.set_status_for_test(RequestStatus::Running);
+        request.set_queued_for_test(false);
+        request.attachments_mut_for_test().clear();
         scheduler.requests.insert(running, request);
         scheduler.waiting.push_back(queued);
         scheduler.running.push(running);
@@ -368,8 +459,8 @@ mod tests {
         bench.attach(&[(A, OWNER_A, 3)]);
         let scheduler = &mut bench.scheduler;
         let request = scheduler.requests.get_mut(&RequestId(1)).unwrap();
-        request.status = RequestStatus::Running;
-        request.queued = false;
+        request.set_status_for_test(RequestStatus::Running);
+        request.set_queued_for_test(false);
         scheduler.running.push(RequestId(1));
         *scheduler.kv.available_mut() = vec![0; 4];
 

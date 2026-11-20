@@ -268,55 +268,30 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         transfer: false,
         lend: None,
     };
-    let now = Instant::now();
-    Request {
-        id,
-        input: input.into(),
-        arrival: now,
-        status: RequestStatus::WaitingForRemoteKvs,
-        placement: [None; crate::batch::Phase::COUNT],
-        attachments: attachments
+    let mut request = Request::new(
+        input.into(),
+        0,
+        Instant::now(),
+        std::num::NonZeroU32::new(64).unwrap(),
+        0,
+        0,
+    );
+    request.set_status_for_test(RequestStatus::WaitingForRemoteKvs);
+    request.set_attachments_for_test(
+        attachments
             .iter()
             .map(|&(group, owner, slot)| (group, owner, slot, false))
             .collect(),
-        scheduled: [0; crate::batch::Phase::COUNT],
-        completed: [0; crate::batch::Phase::COUNT],
-        plan: None,
-        early: Vec::new(),
-        blocks: vec![Blocks::default(); 2],
-        queued: true,
-        pending: 0,
-        token_ids: vec![1, 2, 3],
-        num_prompt_tokens: 3,
-        num_computed_tokens: 0,
-        num_cached_tokens: 0,
-        num_host_tokens: 0,
-        listing: 0,
-        keys: Vec::new(),
-        spec_token_ids: Vec::new(),
-        num_draft_tokens: 0,
-        live: 0,
-        live_asked: 0,
-        num_encoded_inputs: 0,
-        encodings: Vec::new(),
-        unpinned: Vec::new(),
-        crossings: Vec::new(),
-        num_acknowledged_tokens: 0,
-        terminal: None,
-        event_credit: 64,
-        event_window: 64,
-        draft_limit: 0,
-        last_progress: now,
-        callable: true,
-        path: None,
-    }
+    );
+    request.set_blocks_for_test(vec![Blocks::default(); 2]);
+    request
 }
 
 impl Bench {
     /// Request 1, attached to the groups `attachments` names, with live owners ([`attached`]).
     pub(super) fn attach(&mut self, attachments: &[(GroupId, OwnerId, u32)]) {
         let request = attached(attachments);
-        let id = request.id;
+        let id = request.id();
         for &(_, owner, _) in attachments {
             self.scheduler.owners.insert(owner, id);
         }
@@ -1091,8 +1066,8 @@ fn a_step_takes_the_groups_depths_and_the_switches_of_its_snapshot() {
     let Ok(mut bench) = built(1024, SchedulerConfig::default(), groups.collect()) else {
         panic!("the startup checks pass both groups");
     };
-    let named = bench.scheduler.groups[0].config.id.0.clone();
-    let other = bench.scheduler.groups[1].config.queue_depth;
+    let named = bench.scheduler.groups[0].name().to_owned();
+    let other = bench.scheduler.groups[1].config_for_test().queue_depth;
 
     bench.scheduler.tune(|tuning| {
         tuning.revision = 9;
@@ -1106,9 +1081,12 @@ fn a_step_takes_the_groups_depths_and_the_switches_of_its_snapshot() {
     });
     bench.scheduler.step();
     let group = &bench.scheduler.groups[0];
-    assert_eq!(group.config.queue_depth, 5);
-    assert_eq!(group.capacity.call_window, 5);
-    assert_eq!(bench.scheduler.groups[1].config.queue_depth, other);
+    assert_eq!(group.config_for_test().queue_depth, 5);
+    assert_eq!(group.call_window(), 5);
+    assert_eq!(
+        bench.scheduler.groups[1].config_for_test().queue_depth,
+        other
+    );
     assert_eq!(
         bench.scheduler.config.report_period,
         std::time::Duration::from_millis(250)
@@ -1335,15 +1313,15 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
 
     let mut bench = bench(1024);
     let scheduler = &mut bench.scheduler;
-    scheduler.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    scheduler.groups[0].capacity_mut().kv_cache = Some(proto::config::KvCacheConfig::default());
     scheduler.limits.features = proto::request::GenerationFeatures::all();
-    scheduler.groups[0].capacity.buckets = vec![
+    scheduler.groups[0].capacity_mut().buckets = vec![
         Shape::decode(8, Variant::DecodeGreedy),
         Shape::prefill(8, 512, Variant::PrefillGreedy),
     ];
     let serving = Arc::new(super::GraphLimits {
         config: SchedulerConfig::default(),
-        buckets: vec![(A, scheduler.groups[0].capacity.buckets.clone())],
+        buckets: vec![(A, scheduler.groups[0].buckets().to_vec())],
         phases: Vec::new(),
         max_logprobs: 0,
     });
@@ -1403,7 +1381,7 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
     assert_eq!(scheduler.ceilings.rows, 4);
     assert_eq!(scheduler.config.max_num_batched_tokens, 128);
     assert_eq!(scheduler.config.draft_tokens, 2);
-    assert_eq!(scheduler.groups[0].capacity.buckets, next.buckets[0].1);
+    assert_eq!(scheduler.groups[0].buckets(), next.buckets[0].1.as_slice());
 
     // The serving graphs' limits, given back, bound the steps as before.
     take(scheduler, &serving);

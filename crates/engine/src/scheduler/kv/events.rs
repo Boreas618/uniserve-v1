@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 use zeromq::{Socket as _, SocketRecv as _, SocketSend as _, ZmqMessage};
 
-use super::kv::{DEVICE, HOST, REMOTE};
+use super::{DEVICE, HOST, REMOTE};
 
 /// The media of the tier bits of a cached block (`Cached::tiers`), each with its bit.
 const MEDIA: [(u8, Medium); 3] = [
@@ -93,7 +93,9 @@ impl Events {
     /// index in its engine); a publisher already bound keeps its endpoint until the next change
     /// of the settings.
     pub(super) fn number(&mut self, ordinal: u32) {
-        self.ordinal = ordinal;
+        if self.ordinal != ordinal {
+            self.ordinal = ordinal;
+        }
     }
 
     /// Whether the scheduler publishes: only then are pages offered and tracked.
