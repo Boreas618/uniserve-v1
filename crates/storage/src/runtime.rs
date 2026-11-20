@@ -546,7 +546,7 @@ pub enum Request {
         tables: Vec<(u8, u32, u32)>,
         lender: Lender,
         push: bool,
-        transport: scheduling::kv::Transport,
+        transport: uniserve::kv::Transport,
         trace: u64,
     },
 }
@@ -1068,8 +1068,8 @@ impl Request {
                 writer.long(lender.owner.0);
                 writer.byte(u8::from(*push));
                 writer.byte(match transport {
-                    scheduling::kv::Transport::Nixl => 0,
-                    scheduling::kv::Transport::Mooncake => 1,
+                    uniserve::kv::Transport::Nixl => 0,
+                    uniserve::kv::Transport::Mooncake => 1,
                 });
                 writer.long(*trace);
             }
@@ -1204,8 +1204,8 @@ impl Request {
                 };
                 let push = reader.flag()?;
                 let transport = match reader.byte()? {
-                    0 => scheduling::kv::Transport::Nixl,
-                    1 => scheduling::kv::Transport::Mooncake,
+                    0 => uniserve::kv::Transport::Nixl,
+                    1 => uniserve::kv::Transport::Mooncake,
                     other => {
                         return Err(Error::Protocol(format!(
                             "an import names transport {other}"
@@ -1571,7 +1571,7 @@ mod tests {
                     owner: OwnerId(7),
                 },
                 push: true,
-                transport: scheduling::kv::Transport::Mooncake,
+                transport: uniserve::kv::Transport::Mooncake,
                 trace: 1 << 40,
             },
             Request::Import {
@@ -1583,7 +1583,7 @@ mod tests {
                     owner: OwnerId(3),
                 },
                 push: false,
-                transport: scheduling::kv::Transport::Nixl,
+                transport: uniserve::kv::Transport::Nixl,
                 trace: 0,
             },
             Request::Evict { keys: vec![] },

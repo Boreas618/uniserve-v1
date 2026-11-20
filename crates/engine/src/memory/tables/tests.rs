@@ -858,7 +858,7 @@ fn a_rank_keeps_the_run_of_a_block_in_its_own_region() {
             owner: OwnerId(9),
         },
         push: false,
-        transport: scheduling::kv::Transport::Nixl,
+        transport: uniserve::kv::Transport::Nixl,
         trace: 0,
     };
     let short = Completion::Imported {

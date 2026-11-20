@@ -1,10 +1,10 @@
 //! Video requests: the processor a video family binds, which validates a model-agnostic request
 //! and processes it into the engine's input. The request, its media's facts and the input are the
-//! processing interface's types (`scheduling::processing::video`).
+//! processing interface's types (`crate::protocol::video`).
 
 use serde_json::{Map, Value};
 
-pub use scheduling::processing::video::{
+pub use crate::protocol::video::{
     ConditionInput, InputError, Length, Reference, ReferenceKind, VideoInput, VideoSpec,
 };
 

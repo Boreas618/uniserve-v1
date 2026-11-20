@@ -364,7 +364,7 @@ fn import(owner: u64, at: u32, count: u32, lent: u64) -> Request {
         tables: vec![(KV, at, count)],
         lender: lender(SERVING, lent),
         push: false,
-        transport: scheduling::kv::Transport::Nixl,
+        transport: uniserve::kv::Transport::Nixl,
         trace: 0,
     }
 }

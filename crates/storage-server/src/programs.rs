@@ -1,13 +1,13 @@
-//! The deployments' KV programs on this server (`specs/kv-cache.md` §5): one instance of each
-//! deployment's program, run by the program host every process of a deployment shares
-//! (`program`), at its two hooks.
+//! The deployments' KV policies on this server (`specs/kv-cache.md` §5): one instance of each
+//! deployment's policy module, hosted by the unified package registry (`registry`) through the
+//! `uniserve::kv::KvPolicy` interface at its two hooks.
 //!
 //! - **Handoff**, on the decode side's server, for every prefill-to-decode handoff
-//!   ([`Request::Handoff`](::storage::protocol::Request::Handoff)): the program chooses how the
+//!   ([`Request::Handoff`](::storage::protocol::Request::Handoff)): the policy chooses how the
 //!   full pages reach the decode replica. The response is local, a call into the instance on the
 //!   server's own thread, so the handoff's critical path takes no network hop.
 //! - **Tiering**, every period on the leader node's server
-//!   ([`KvProgram::tiering`]): the program reads the cluster directory, which that server holds
+//!   ([`KvProgram::tiering`]): the policy reads the cluster directory, which that server holds
 //!   (`crate::directory`: every node's device and host pages, and Mooncake Store's), and gives
 //!   the moves to make. The server carries out what it can itself: a copy of a host page of its
 //!   own node into Mooncake Store, through its connector. A page on a device moves through the
@@ -16,21 +16,18 @@
 //!   is skipped with its reason.
 //!
 //! The server checks every output and takes the default rule on one it cannot use: a handoff
-//! pushes over the first transport both sides have. A program that fails (a panic, past its fuel
+//! pushes over the first transport both sides have. A policy that fails (a panic, past its fuel
 //! or memory, a trap) ends its instance and the default rules take over until its head sets a
-//! program again; what it decided before stays. What the program logs, its end and every output
+//! policy again; what it decided before stays. What the policy logs, its end and every output
 //! the server refused or skipped are kept as records its head drains
 //! ([`Request::ProgramRecords`](::storage::protocol::Request::ProgramRecords)) into the
 //! deployment's `events` table.
 //!
-//! The program's fields are its state. The server saves it with the program's arguments as
-//! `<name>.state` in the directory its head names (the node's `program-state/`, the file the
-//! daemon keeps its own programs' states in, `{"args": ..., "state": ...}`) after every period
-//! (the tiering step's on the leader's node), before a new instance replaces it, and when the
-//! server ends or hands over to a successor. A new instance is restored from it when it was saved
-//! under the same arguments and decodes as the program's type: a new module of the program, or a
-//! new server, goes on from it, while new arguments start the program anew, since a program keeps
-//! the arguments it was created with in its fields.
+//! The policy's state is saved with its arguments as `<name>.state` in the directory its head
+//! names (`{"args": ..., "state": ...}`) after every period, before a new instance replaces it,
+//! and when the server ends or hands over to a successor. A new instance is restored from it when
+//! it was saved under the same arguments and decodes as the policy's state type; otherwise it is
+//! configured anew from its arguments.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -39,25 +36,35 @@ use std::path::{Path as FilePath, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ::storage::protocol::{KvProgram, ProgramEvent, ProgramRecord, ProgramStart};
-use program::{Budget, Error, Host, Instance, Kind, Level, Module};
-use scheduling::kv::{
-    Directory, Handoff, Hook, Key, Location, Move, Path, Tier, Tiering, Transport,
-};
+use registry::{Budget, Error, Instance, Module};
+use uniserve::host::{Host, Level};
+use uniserve::kv::{Directory, Handoff, Key, Location, Move, Path, Tier, Tiering, Transport};
+use uniserve::time::Instant;
 
 use crate::timer::Timer;
 
-/// What each call into a KV program runs within. A tiering step decodes the directory, a
-/// thousand pages of keys in a few hundred kilobytes, within the fuel each byte adds.
+/// The interface and key under which KV policies register (`uniserve::register::kv`).
+const KV_POLICY: &str = "KvPolicy";
+const KV_KEY: &str = "kv";
+
+/// Method dispatch indices of `uniserve::kv::KvPolicy` in declaration order.
+const CONFIGURE: u32 = 0;
+const HANDOFF: u32 = 1;
+const TIERING: u32 = 2;
+const SAVE: u32 = 3;
+const RESTORE: u32 = 4;
+
+/// What each call into a KV policy runs within. A tiering step decodes the directory, a
+/// thousand pages of keys in a few hundred kilobytes, well within 200M instructions and 256 MiB.
 const BUDGET: Budget = Budget {
     fuel: 200_000_000,
-    per_byte: 200,
     memory: 256 << 20,
 };
 
-/// The most records a deployment's program keeps for its head; past it the oldest go.
+/// The most records a deployment's policy keeps for its head; past it the oldest go.
 const RECORDS: usize = 4096;
 
-/// The embedder of a KV program: what it logs, kept as records of its program.
+/// The embedder of a KV policy: what it logs through `uniserve::base::log`, kept as records.
 pub(crate) struct Logs {
     program: String,
     records: Vec<ProgramRecord>,
@@ -91,11 +98,11 @@ fn now() -> u64 {
         })
 }
 
-/// One deployment's program on this server.
+/// One deployment's KV policy on this server.
 struct Running {
     /// What its head set.
     setup: KvProgram,
-    /// The instance; `None` once it ended, until the head sets a program again.
+    /// The instance; `None` once it ended, until the head sets a policy again.
     instance: Option<Instance<Logs>>,
     /// Fires every period: the tiering step, and the save of the state.
     timer: Timer,
@@ -121,7 +128,7 @@ impl Running {
         self.keep(logged);
     }
 
-    /// Records `event` of the program.
+    /// Records `event` of the policy.
     fn note(&mut self, event: ProgramEvent) {
         let noted = record(&self.setup.name, event);
         self.keep([noted]);
@@ -136,12 +143,16 @@ impl Running {
         self.note(ProgramEvent::Ended { reason });
     }
 
-    /// One step of the instance at `hook`; `None` when there is none or it ended in the step.
-    fn step<O: serde::de::DeserializeOwned>(
+    /// Calls method `method` on the registered `KvPolicy`; `None` when none runs or it ended.
+    fn call<A: serde::Serialize, O: serde::de::DeserializeOwned>(
         &mut self,
-        hook: &Hook<&Handoff, &Tiering>,
+        method: u32,
+        arguments: &A,
     ) -> Option<O> {
-        let stepped = self.instance.as_mut()?.step::<_, O>(hook);
+        let stepped = self
+            .instance
+            .as_mut()?
+            .call::<A, O>(KV_POLICY, KV_KEY, method, arguments);
         match stepped {
             Ok(output) => {
                 self.collect();
@@ -154,14 +165,19 @@ impl Running {
         }
     }
 
-    /// Saves the instance's state under the program's name, atomically: a crash leaves the
+    /// Saves the instance's state under the policy's name, atomically: a crash leaves the
     /// previous state or this one. An instance that fails to save ends.
     fn save(&mut self) {
         let Some(instance) = self.instance.as_mut() else {
             return;
         };
-        let state = match instance.save() {
-            Ok(state) => state,
+        let state = match instance.call::<(), Result<Vec<u8>, String>>(KV_POLICY, KV_KEY, SAVE, &())
+        {
+            Ok(Ok(state)) => state,
+            Ok(Err(reason)) => {
+                self.end(&Error::Call(reason));
+                return;
+            }
             Err(error) => {
                 self.end(&error);
                 return;
@@ -179,21 +195,20 @@ impl Running {
     }
 }
 
-/// The file the state of the program `name` is saved in.
+/// The file the state of the policy `name` is saved in.
 fn state_file(directory: &FilePath, name: &str) -> PathBuf {
     directory.join(format!("{name}.state"))
 }
 
-/// A program's state as its file holds it: the arguments the program ran with, and the JSON of
-/// its fields, as its `save` replied them.
+/// A policy's state as its file holds it: the arguments it ran with, and the JSON of its state.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Snapshot {
     args: serde_json::Value,
     state: serde_json::Value,
 }
 
-/// Writes `state`, the reply of the program's `save`, as the saved state of `name`, created
-/// from `args`, in `directory`: a temporary file renamed over it once synced.
+/// Writes `state`, the reply of `KvPolicy::save`, as the saved state of `name`, created from
+/// `args`, in `directory`: a temporary file renamed over it once synced.
 fn write_state(
     directory: &FilePath,
     name: &str,
@@ -211,8 +226,8 @@ fn write_state(
     std::fs::rename(&temporary, state_file(directory, name))
 }
 
-/// The state of `setup`'s program saved under the arguments it now has, as its `restore` takes
-/// it; `None` when none was saved, or it was saved under other arguments.
+/// The state of `setup`'s policy saved under the arguments it now has, as `KvPolicy::restore`
+/// takes it; `None` when none was saved, or it was saved under other arguments.
 ///
 /// # Errors
 ///
@@ -234,7 +249,7 @@ fn read_state(setup: &KvProgram) -> Result<Option<Vec<u8>>, String> {
         .map_err(|error| error.to_string())
 }
 
-/// The deployments' KV programs.
+/// The deployments' KV policies.
 #[derive(Default)]
 pub(crate) struct Programs {
     running: HashMap<String, Running>,
@@ -253,13 +268,13 @@ pub(crate) struct Upload {
 }
 
 impl Programs {
-    /// Runs `setup` as `deployment`'s program, or none (see
+    /// Runs `setup` as `deployment`'s KV policy, or none (see
     /// [`Request::Program`](::storage::protocol::Request::Program)).
     ///
     /// # Errors
     ///
-    /// The reason the module does not load or the arguments are not the program's; nothing
-    /// changed then.
+    /// The reason the module does not load, registers no `KvPolicy`, or refuses the arguments;
+    /// nothing changed then.
     pub(crate) fn set(
         &mut self,
         deployment: &str,
@@ -289,18 +304,24 @@ impl Programs {
             return Ok(Some(ProgramStart::Kept));
         }
 
-        let module = Module::<Logs>::new(&setup.module).map_err(|error| error.to_string())?;
-        if module.kind() != Kind::Kv {
-            return Err(format!(
-                "the module is a {} program, not a KV program",
-                module.kind().name()
-            ));
+        // Compile and instantiate before saving or replacing the existing policy so an invalid
+        // module leaves the running policy untouched.
+        let module = Module::new(&setup.module).map_err(|error| error.to_string())?;
+        let logs = Logs {
+            program: setup.name.clone(),
+            records: Vec::new(),
+        };
+        let mut instance =
+            Instance::new(&module, logs, BUDGET).map_err(|error| error.to_string())?;
+        if instance.table().resolve(KV_POLICY, KV_KEY).is_none() {
+            return Err("the module registers no KvPolicy at `kv`".to_owned());
         }
+
         // The instance this one replaces leaves its state for it.
         if let Some(running) = self.running.get_mut(deployment) {
             running.save();
         }
-        let (instance, start) = instantiate(&module, &setup)?;
+        let start = initialize(&mut instance, &setup)?;
         let timer = Timer::new().map_err(|error| error.to_string())?;
         timer.arm(period).map_err(|error| error.to_string())?;
 
@@ -322,9 +343,9 @@ impl Programs {
         Ok(Some(start))
     }
 
-    /// How the full pages of `handoff` reach the decode replica: `deployment`'s program's
-    /// path when the handoff can take it, and otherwise a push over the first transport both
-    /// sides have.
+    /// How the full pages of `handoff` reach the decode replica: `deployment`'s policy's path
+    /// when the handoff can take it, and otherwise a push over the first transport both sides
+    /// have.
     ///
     /// # Errors
     ///
@@ -338,7 +359,7 @@ impl Programs {
         let Some(running) = self.running.get_mut(deployment) else {
             return Ok(default);
         };
-        let Some(path) = running.step::<Path>(&Hook::Handoff(handoff)) else {
+        let Some(path) = running.call::<_, Path>(HANDOFF, &(handoff,)) else {
             return Ok(default);
         };
 
@@ -354,8 +375,7 @@ impl Programs {
         }
     }
 
-    /// What every program logged and how its outputs fared, of `deployment`, since the last
-    /// call.
+    /// What every policy logged and how its outputs fared, of `deployment`, since the last call.
     pub(crate) fn drain(&mut self, deployment: &str) -> Vec<ProgramRecord> {
         self.running
             .get_mut(deployment)
@@ -363,13 +383,13 @@ impl Programs {
             .unwrap_or_default()
     }
 
-    /// The timers of the programs, which the server's loop waits on.
+    /// The timers of the policies, which the server's loop waits on.
     pub(crate) fn timers(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
         self.running.values().map(|running| running.timer.as_fd())
     }
 
-    /// The deployments whose period came, each armed for its next: each program's state is
-    /// saved, and the deployments returned step their tiering hook.
+    /// The deployments whose period came, each armed for its next: each policy's state is saved,
+    /// and the deployments returned step their tiering hook.
     pub(crate) fn due(&mut self) -> Vec<String> {
         let mut tiering = Vec::new();
         for (deployment, running) in &mut self.running {
@@ -389,20 +409,20 @@ impl Programs {
         tiering
     }
 
-    /// One tiering step of `deployment`'s program over `directory`, the cluster directory with
-    /// this node first, and its state saved after it: the moves this server carries out. Every other move is
-    /// recorded, refused when the directory has no such place, skipped when it is one this
-    /// server cannot move between.
+    /// One tiering step of `deployment`'s policy over `directory`, the cluster directory with
+    /// this node first, and its state saved after it: the moves this server carries out. Every
+    /// other move is recorded, refused when the directory has no such place, skipped when it is
+    /// one this server cannot move between.
     pub(crate) fn tiering(&mut self, deployment: &str, directory: Directory) -> Upload {
         let mut upload = Upload { keys: Vec::new() };
         let Some(running) = self.running.get_mut(deployment) else {
             return upload;
         };
         let tiering = Tiering {
-            time: scheduling::time::Instant(now()),
+            time: Instant::from_nanos(now()),
             directory,
         };
-        let moves = running.step::<Vec<Move>>(&Hook::Tiering(&tiering));
+        let moves = running.call::<_, Vec<Move>>(TIERING, &(&tiering,));
         running.save();
 
         for found in moves.unwrap_or_default() {
@@ -414,7 +434,7 @@ impl Programs {
         upload
     }
 
-    /// Records, of `deployment`'s program, that the move of `key` was skipped, and why.
+    /// Records, of `deployment`'s policy, that the move of `key` was skipped, and why.
     pub(crate) fn skipped(
         &mut self,
         deployment: &str,
@@ -473,14 +493,14 @@ impl Programs {
         Some(deployment)
     }
 
-    /// Saves every program's state: the server ends or hands over.
+    /// Saves every policy's state: the server ends or hands over.
     pub(crate) fn save_all(&mut self) {
         for running in self.running.values_mut() {
             running.save();
         }
     }
 
-    /// Every deployment's program as its head set it, which a successor runs again.
+    /// Every deployment's policy as its head set it, which a successor runs again.
     pub(crate) fn setups(&self) -> Vec<(String, KvProgram)> {
         self.running
             .iter()
@@ -488,7 +508,7 @@ impl Programs {
             .collect()
     }
 
-    /// The programs a predecessor ran, each restored from the state it saved before it passed
+    /// The policies a predecessor ran, each restored from the state it saved before it passed
     /// over; one that no longer loads is left out, logged.
     pub(crate) fn resume(setups: Vec<(String, KvProgram)>) -> Self {
         let mut programs = Self::default();
@@ -501,29 +521,31 @@ impl Programs {
     }
 }
 
-/// A new instance of `module` for `setup`: restored from the program's state saved under its
-/// arguments when that state decodes as its type, and created from its arguments otherwise.
-fn instantiate(
-    module: &Module<Logs>,
-    setup: &KvProgram,
-) -> Result<(Instance<Logs>, ProgramStart), String> {
-    let logs = || Logs {
-        program: setup.name.clone(),
-        records: Vec::new(),
-    };
+/// Initializes `instance` for `setup`: restores from state saved under its arguments when that
+/// state decodes as the policy's state type, and configures it from its arguments otherwise.
+fn initialize(instance: &mut Instance<Logs>, setup: &KvProgram) -> Result<ProgramStart, String> {
     if let Some(saved) = read_state(setup)? {
-        match Instance::restore(module, logs(), &BUDGET, &saved) {
-            Ok(instance) => return Ok((instance, ProgramStart::Restored)),
-            // A state of another type is the program's previous version's: it starts anew.
-            Err(Error::State(reason)) => {
+        match instance.call::<(&[u8],), Result<(), String>>(
+            KV_POLICY,
+            KV_KEY,
+            RESTORE,
+            &(&saved[..],),
+        ) {
+            Ok(Ok(())) => return Ok(ProgramStart::Restored),
+            // A state of another schema is a previous version's: configure anew.
+            Ok(Err(reason)) => {
                 tracing::info!(program = %setup.name, %reason, "the saved state is not the program's type");
             }
             Err(error) => return Err(error.to_string()),
         }
     }
-    let instance =
-        Instance::new(module, logs(), &BUDGET, &setup.args).map_err(|error| error.to_string())?;
-    Ok((instance, ProgramStart::Created))
+    let args = serde_json::to_vec(&setup.args).map_err(|error| error.to_string())?;
+    match instance.call::<(&[u8],), Result<(), String>>(KV_POLICY, KV_KEY, CONFIGURE, &(&args[..],))
+    {
+        Ok(Ok(())) => Ok(ProgramStart::Created),
+        Ok(Err(reason)) => Err(reason),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Why `handoff` cannot take `path`; `None` when it can.
@@ -567,9 +589,9 @@ fn transport_name(transport: Transport) -> &'static str {
 }
 
 /// What the server does with `found`, a move of the tiering hook over `directory`: the key of a
-/// host page of this node it copies into Mooncake Store, or the event the program is told
-/// instead: `Refused` for a move between places the directory does not have, `Skipped` for a
-/// move this server cannot make.
+/// host page of this node it copies into Mooncake Store, or the event the policy is told instead:
+/// `Refused` for a move between places the directory does not have, `Skipped` for a move this
+/// server cannot make.
 fn carry(directory: &Directory, found: Move) -> Result<Key, ProgramEvent> {
     let refused = |reason| ProgramEvent::Refused {
         hook: "tiering".to_owned(),
@@ -622,7 +644,7 @@ fn carry(directory: &Directory, found: Move) -> Result<Key, ProgramEvent> {
 }
 
 impl Drop for Programs {
-    /// The server ends: every program leaves its state for the next instance.
+    /// The server ends: every policy leaves its state for the next instance.
     fn drop(&mut self) {
         self.save_all();
     }

@@ -45,8 +45,8 @@ impl From<&storage::Settings> for StorageSettings {
                 .iter()
                 .map(|transport| {
                     i32::from(match transport {
-                        scheduling::kv::Transport::Nixl => HandoffTransport::Nixl,
-                        scheduling::kv::Transport::Mooncake => HandoffTransport::Mooncake,
+                        uniserve::kv::Transport::Nixl => HandoffTransport::Nixl,
+                        uniserve::kv::Transport::Mooncake => HandoffTransport::Mooncake,
                     })
                 })
                 .collect(),
@@ -117,8 +117,8 @@ impl TryFrom<&StorageSettings> for storage::Settings {
             .handoff_transports
             .iter()
             .map(|transport| match HandoffTransport::try_from(*transport) {
-                Ok(HandoffTransport::Nixl) => Ok(scheduling::kv::Transport::Nixl),
-                Ok(HandoffTransport::Mooncake) => Ok(scheduling::kv::Transport::Mooncake),
+                Ok(HandoffTransport::Nixl) => Ok(uniserve::kv::Transport::Nixl),
+                Ok(HandoffTransport::Mooncake) => Ok(uniserve::kv::Transport::Mooncake),
                 Err(_) => Err(format!("{transport} names no handoff transport")),
             })
             .collect::<Result<_, String>>()?;
@@ -171,8 +171,8 @@ mod tests {
                 directory: Some("10.0.0.1:7100".parse().unwrap()),
                 directory_period_ms: 250,
                 handoff_transports: vec![
-                    scheduling::kv::Transport::Mooncake,
-                    scheduling::kv::Transport::Nixl,
+                    uniserve::kv::Transport::Mooncake,
+                    uniserve::kv::Transport::Nixl,
                 ],
                 ..storage::ServerSettings::default()
             },

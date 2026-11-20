@@ -110,24 +110,24 @@ impl Node {
     }
 
     /// This node's holdings rendered for the KV program's tiering hook.
-    fn to_kv(&self, name: &str) -> scheduling::kv::Node {
+    fn to_kv(&self, name: &str) -> uniserve::kv::Node {
         let tier = |tier: Tier| match tier {
-            Tier::Device => Some(scheduling::kv::Tier::Device),
-            Tier::Host => Some(scheduling::kv::Tier::Host),
+            Tier::Device => Some(uniserve::kv::Tier::Device),
+            Tier::Host => Some(uniserve::kv::Tier::Host),
             Tier::Remote => None,
         };
-        scheduling::kv::Node {
+        uniserve::kv::Node {
             name: name.to_owned(),
             tiers: self
                 .tiers
                 .iter()
                 .filter_map(|holding| {
-                    Some(scheduling::kv::Holding {
+                    Some(uniserve::kv::Holding {
                         tier: tier(holding.tier)?,
                         keys: holding
                             .keys
                             .iter()
-                            .map(|key| scheduling::kv::Key(key.0))
+                            .map(|key| uniserve::kv::Key(key.0))
                             .collect(),
                         capacity: holding.capacity,
                     })
@@ -296,7 +296,7 @@ impl Directory {
     /// `deployment`'s directory as the KV program's tiering hook reads it: this server's own
     /// node first, then every other node that reported, by name, and the keys Mooncake Store
     /// holds.
-    pub(crate) fn view(&self, deployment: &str) -> scheduling::kv::Directory {
+    pub(crate) fn view(&self, deployment: &str) -> uniserve::kv::Directory {
         let mut nodes = Vec::new();
         if let Some(view) = self.views.get(deployment) {
             if let Some((name, node)) = view.nodes.get_key_value(&self.node) {
@@ -306,12 +306,12 @@ impl Directory {
                 nodes.push(node.to_kv(name));
             }
         }
-        scheduling::kv::Directory {
+        uniserve::kv::Directory {
             nodes,
             store: self
                 .store
                 .keys()
-                .map(|key| scheduling::kv::Key(key.0))
+                .map(|key| uniserve::kv::Key(key.0))
                 .collect(),
         }
     }

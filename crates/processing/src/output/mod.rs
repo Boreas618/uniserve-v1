@@ -1,5 +1,5 @@
 //! The parsing of a chat response's decoded text into the events its response is assembled
-//! from (`scheduling::processing::Event`), as vLLM's chat serving does with its reasoning and
+//! from (`crate::protocol::Event`), as vLLM's chat serving does with its reasoning and
 //! tool parsers.
 //!
 //! A response's [`Parser`] holds an optional reasoning parser, which splits reasoning from
@@ -17,7 +17,7 @@ pub mod reasoning;
 mod tool;
 pub mod tools;
 
-use scheduling::processing::{Event, Tool};
+use crate::protocol::{Event, Tool};
 use serde::{Deserialize, Serialize};
 
 use self::reasoning::{DelimitedReasoningParser, ReasoningDelta};

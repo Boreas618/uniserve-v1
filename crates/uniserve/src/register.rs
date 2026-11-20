@@ -11,6 +11,7 @@ use crate::context::Context;
 use crate::controller::Controller;
 use crate::handler::{Handler, Processor};
 use crate::interface::{self, Interface, output, unknown};
+use crate::kv::KvPolicy;
 use crate::mesh::DeviceMesh;
 use crate::model::{Batch, Call, Model, Outputs, State};
 use crate::ops::{Kernel, Op};
@@ -269,4 +270,9 @@ pub fn handler(path: &str, handler: impl Handler + 'static) {
 /// Registers the processor of the models whose `config.json` states `architecture`.
 pub fn processor(architecture: &str, processor: impl Processor + 'static) {
     interface::register::<dyn Processor>(architecture, Box::new(processor));
+}
+
+/// Registers the deployment's KV movement policy.
+pub fn kv(policy: impl KvPolicy + 'static) {
+    interface::register::<dyn KvPolicy>("kv", Box::new(policy));
 }

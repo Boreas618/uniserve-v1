@@ -1,9 +1,8 @@
 //! The versions of an interface a peer speaks, and the one two peers agree on at their hello.
 //!
 //! Every interface between the processes of a deployment is versioned: the engine interface
-//! (`proto::ENGINE_INTERFACE`), the Storage Server's protocol (`storage::protocol::VERSIONS`),
-//! the buffer pool's runtime interface (`storage::runtime::VERSIONS`) and the program
-//! interfaces (`program::versions`). A build speaks a window of each, [`Versions`]: every version
+//! (`proto::ENGINE_INTERFACE`), the Storage Server's protocol (`storage::protocol::VERSIONS`)
+//! and the buffer pool's runtime interface (`storage::runtime::VERSIONS`). A build speaks a window of each, [`Versions`]: every version
 //! from its oldest to its newest. At an interface's hello each peer states its window, and the
 //! two agree on the newest version both speak ([`Versions::agree`]); a peer whose window shares
 //! no version with the other's is refused with a refusal that names both windows.

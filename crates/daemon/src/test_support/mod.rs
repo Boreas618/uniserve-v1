@@ -366,10 +366,7 @@ pub(crate) fn test_model(family: &str) -> ModelConfig {
     let declared = crate::api::test_support::processors()
         .family(family)
         .expect("the tests' program serves the family");
-    let chat = matches!(
-        declared.serving,
-        scheduling::processing::Serving::Chat { .. }
-    );
+    let chat = matches!(declared.serving, processing::protocol::Serving::Chat { .. });
     ModelConfig {
         family: declared,
         sampling_defaults: SamplingDefaults::default(),

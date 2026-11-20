@@ -15,7 +15,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use scheduling::processing::{Family, RootFile};
+use processing::protocol::{Family, RootFile};
 
 use crate::api::processing::Processors;
 

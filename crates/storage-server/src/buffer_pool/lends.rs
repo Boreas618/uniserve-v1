@@ -40,7 +40,7 @@ pub struct ImportWork {
     /// reads them.
     pub push: bool,
     /// The transport the pages cross between the two hosts by.
-    pub transport: scheduling::kv::Transport,
+    pub transport: uniserve::kv::Transport,
     /// The memory the importing owner's group addresses.
     pub memory: String,
     /// Per page, its class and position, the runs of the importing owner's block, and for a
@@ -57,7 +57,7 @@ pub(super) struct Import {
     pub(super) owner: OwnerId,
     pub(super) lender: Lender,
     pub(super) push: bool,
-    pub(super) transport: scheduling::kv::Transport,
+    pub(super) transport: uniserve::kv::Transport,
     /// The keys evicted for its blocks, which its response lists.
     pub(super) evicted: Vec<storage::protocol::Key>,
 }
@@ -236,7 +236,7 @@ impl BufferPool {
         request: RequestId,
         owner: OwnerId,
         tables: &[(u8, u32, u32)],
-        (lender, push, transport): (Lender, bool, scheduling::kv::Transport),
+        (lender, push, transport): (Lender, bool, uniserve::kv::Transport),
     ) -> Taken {
         let client = queue.0;
         let group = self.settled(client, owner)?.group;

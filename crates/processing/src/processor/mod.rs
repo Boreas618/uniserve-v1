@@ -15,8 +15,8 @@
 
 use std::collections::BTreeSet;
 
-use scheduling::processing::video::{self, Facts, InputError, Process, VideoInput, VideoSpec};
-use scheduling::processing::{
+use crate::protocol::video::{self, Facts, InputError, Process, VideoInput, VideoSpec};
+use crate::protocol::{
     self as interface, Bind, Bound, ChatFacts, CheckpointFile, Event, ImageSize, Open, Prompt,
     Refusal, Render, SamplingDefaults, Segment,
 };

@@ -157,7 +157,7 @@ impl Binding {
             Self::Remote { endpoint, .. } => Region::Remote {
                 endpoint: endpoint.clone(),
                 region: Box::new(region),
-                transport: scheduling::kv::Transport::Nixl,
+                transport: uniserve::kv::Transport::Nixl,
             },
             _ => region,
         })

@@ -15,7 +15,7 @@ pub enum TokenizeError {
     /// The epoch's processing program refuses to render the request: its family's prompt
     /// cannot be made of it.
     #[error("{0}")]
-    Render(scheduling::processing::Refusal),
+    Render(processing::protocol::Refusal),
     /// The epoch's processing program cannot open the response's parser for the request.
     #[error("{0}")]
     Parser(String),
@@ -94,7 +94,7 @@ pub enum ServeError {
     },
     /// The video model refuses a video request, or its processing fails.
     #[error(transparent)]
-    Video(#[from] scheduling::processing::video::InputError),
+    Video(#[from] processing::protocol::video::InputError),
     /// The epoch's processing program failed processing the request: its instance ended.
     #[error(transparent)]
     Processing(#[from] crate::api::processing::Error),

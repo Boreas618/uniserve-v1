@@ -1657,7 +1657,7 @@ impl MainProcess {
     /// this host's Storage Server chooses how its full pages arrive (`handoff`), on a thread of
     /// its own, and the scheduler is told the path. An engine with no session head, or a server
     /// that cannot respond, reads them over NIXL, as the server's own rule would push them.
-    fn handoff(&mut self, scheduler: usize, request: RequestId, handoff: scheduling::kv::Handoff) {
+    fn handoff(&mut self, scheduler: usize, request: RequestId, handoff: uniserve::kv::Handoff) {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
@@ -1665,7 +1665,7 @@ impl MainProcess {
             return;
         };
         let head = engine.head.clone();
-        let fallback = scheduling::kv::Path::Read(scheduling::kv::Transport::Nixl);
+        let fallback = uniserve::kv::Path::Read(uniserve::kv::Transport::Nixl);
         let asked = std::thread::Builder::new()
             .name("uniserve-handoff".into())
             .spawn(move || {

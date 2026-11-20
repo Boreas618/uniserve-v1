@@ -106,7 +106,7 @@ impl BufferPool {
     }
 
     /// What the pool holds on each of its tiers, for the deployment's KV program's directory
-    /// (`scheduling::kv::Directory`): per tier, the device's then the host's, the keys of the
+    /// (`uniserve::kv::Directory`): per tier, the device's then the host's, the keys of the
     /// committed copies on it, those its schedulers would evict first first (their installed
     /// orders, a key at its earliest place in any of them) and the others after them by key, and
     /// the units of the tier's open regions that hold blocks of a class: the device regions the

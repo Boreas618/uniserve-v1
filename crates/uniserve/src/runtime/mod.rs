@@ -7,6 +7,7 @@ pub mod compute;
 pub mod context;
 pub mod controller;
 pub mod handler;
+pub mod kv;
 pub mod model;
 pub mod probe;
 pub mod runner;

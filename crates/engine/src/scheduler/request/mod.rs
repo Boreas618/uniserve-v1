@@ -166,7 +166,7 @@ pub(crate) struct Request {
     pub callable: bool,
     /// For a request that imports a lend, how its full pages arrive, as the KV program chose
     /// (`super::handoff`); `None` until it responded.
-    pub path: Option<scheduling::kv::Path>,
+    pub path: Option<uniserve::kv::Path>,
 }
 
 /// Whether a call of `phase` is a token call, which writes the request's cache.

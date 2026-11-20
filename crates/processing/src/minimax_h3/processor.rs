@@ -8,7 +8,7 @@
 //! aligns up to the `17n + 5` frame rule, and a frame count must already be one of it. Every
 //! refusal names the public request parameter at fault.
 
-use scheduling::processing::video::{ConditionRole, Resolution};
+use crate::protocol::video::{ConditionRole, Resolution};
 use serde_json::{Value, json};
 
 use super::prompt::present;

@@ -3,14 +3,14 @@
 //! Every chat checkpoint publishes its tokenizer definition at its root (`tokenizer.json`, with
 //! the tokens `tokenizer_config.json` declares, as `transformers` saves a tokenizer), which the
 //! daemon loads itself. Every other file request processing reads is the family's declaration
-//! (`scheduling::processing::Serving::Chat`): the processing program names each file its binding
+//! (`processing::protocol::Serving::Chat`): the processing program names each file its binding
 //! reads and whether a checkpoint must publish it, and the daemon reads exactly those, so
 //! nothing is found by trying the places other families use.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use scheduling::processing::CheckpointFile;
+use processing::protocol::CheckpointFile;
 
 use crate::api::model::assets::error::{Error, Result};
 use crate::api::model::assets::{optional_file, required_file};

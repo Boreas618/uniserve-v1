@@ -29,9 +29,8 @@ minijinja.workspace = true
 minijinja-contrib.workspace = true
 # A video denoiser's description is the family's own Protobuf message (`minimax_h3::wire`).
 prost.workspace = true
-# The messages of request processing between the daemon and a family, and the video vocabulary
-# they state.
-scheduling.workspace = true
+# The video media vocabulary shared with models and the engine (`uniserve::video`).
+uniserve.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `tojson`'s Python `json.dumps` formatting.

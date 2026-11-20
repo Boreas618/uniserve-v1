@@ -27,7 +27,7 @@ pub use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use scheduling::processing::{Family, Serving};
+use processing::protocol::{Family, Serving};
 
 pub use args::{Stated, parse, parse_table, printed};
 use proto::admin::{InFlight, PreviousEpoch, RollbackConfig};

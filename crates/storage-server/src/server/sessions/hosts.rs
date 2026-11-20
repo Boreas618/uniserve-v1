@@ -25,10 +25,10 @@ use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::time::{Duration, Instant};
 
-use scheduling::kv::Transport;
 use storage::client::Wait;
 use storage::protocol::{Priority, Region, Request, Role, Span, TaskStatus};
 use storage::{Client, Error, Result};
+use uniserve::kv::Transport;
 
 use super::Pages;
 use super::polling::{Notice, Notifier};

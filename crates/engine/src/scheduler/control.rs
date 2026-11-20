@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use proto::request::{Event, FinishReason, Lend, MigrationCause, RequestId};
-use scheduling::kv::{Path, Tier};
 use storage::runtime::{self, Lender, OwnerId};
+use uniserve::kv::{Path, Tier};
 
 use crate::batch::Phase;
 use uniserve::schedule::{BlockId, Victim};

@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use super::XmlToolParser;
 use crate::output::Error;
 use crate::output::tools::{ToolParser, ToolParserItem, ToolParserOutput};
+use crate::protocol::{Function, Tool};
 use crate::testing::tool_parsing::{chunks_of, parse_chunks, parse_whole};
-use scheduling::processing::{Function, Tool};
 
 /// A function tool named `name` whose parameters are `parameters`.
 fn function(name: &str, parameters: Value) -> Tool {

@@ -1285,7 +1285,7 @@ impl Harness {
 
     /// The handoffs the scheduler asked the KV program about (`Output::Handoff`), with their
     /// requests, in the order it asked.
-    pub(crate) fn handoffs(&self) -> Vec<(RequestId, scheduling::kv::Handoff)> {
+    pub(crate) fn handoffs(&self) -> Vec<(RequestId, uniserve::kv::Handoff)> {
         let asked = self.record.iter().filter_map(|output| match output {
             Output::Handoff(id, handoff) => Some((*id, handoff.clone())),
             _ => None,
@@ -1295,7 +1295,7 @@ impl Harness {
 
     /// Responds request `id`'s handoff with the path the KV program chose, as the engine does
     /// (`Message::Path`).
-    pub(crate) fn route(&mut self, id: RequestId, path: scheduling::kv::Path) {
+    pub(crate) fn route(&mut self, id: RequestId, path: uniserve::kv::Path) {
         self.apply(Message::Path(id, path));
     }
 

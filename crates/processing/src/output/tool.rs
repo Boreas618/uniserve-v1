@@ -5,7 +5,7 @@
 //! fails the response, so the response reports the model's malformed call instead of passing it
 //! on as text. The daemon names each call as it opens.
 
-use scheduling::processing::Event;
+use crate::protocol::Event;
 use serde::{Deserialize, Serialize};
 
 use super::tools::{self, ToolCallDelta, ToolParser, ToolParserItem, ToolParserOutput};

@@ -8,6 +8,33 @@
 
 use crate::mesh::{Axis, DeviceMesh, Split};
 
+/// Severity of a log record emitted by a package through [`crate::base::log`].
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Trace = 5,
+}
+
+impl Level {
+    /// Decodes a wire severity code passed across the module boundary.
+    pub const fn from_wire(level: u32) -> Option<Self> {
+        match level {
+            1 => Some(Self::Error),
+            2 => Some(Self::Warn),
+            3 => Some(Self::Info),
+            4 => Some(Self::Debug),
+            5 => Some(Self::Trace),
+            _ => None,
+        }
+    }
+}
+
 /// One argument of an operator call to a kernel of the base, decoded from its
 /// [`crate::abi::ArgEntry`]; a list of them is also what the base hands a module's kernel a call
 /// in (`launch_arguments` of the `Kernel` interface).
@@ -394,6 +421,11 @@ pub trait Host: Send + 'static {
     /// (`crate::base::MetricKind`), `message` its name and labels.
     fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
         let _ = (kind, message, value);
+    }
+
+    /// A structured log record emitted by the package.
+    fn log(&mut self, level: Level, message: &str) {
+        let _ = (level, message);
     }
 
     /// The field `field` of span `span`.

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use scheduling::processing::video::Binding as VideoBinding;
-use scheduling::processing::{ChatOptions, Event, ImageBlock};
+use crate::protocol::video::Binding as VideoBinding;
+use crate::protocol::{ChatOptions, Event, ImageBlock};
 use serde_json::{Map, json};
 
 use super::*;
@@ -558,7 +558,7 @@ fn the_prompt_tail_decides_where_generation_starts() {
 /// holds a request to its rules and processes one through the tokenizer the daemon holds.
 #[test]
 fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
-    let resolution = |width, height| scheduling::processing::video::Resolution { width, height };
+    let resolution = |width, height| crate::protocol::video::Resolution { width, height };
     let description = DenoiserInfo {
         tasks: vec![VideoTask::TextToVideoAudio],
         schedule_points: 9,

@@ -1135,8 +1135,8 @@ mod tests {
     /// The parser of a request that may call the tool `lookup`, written as function and
     /// parameter tags.
     fn lookup_parser() -> Instance {
-        let lookup = scheduling::processing::Tool::Function {
-            function: scheduling::processing::Function {
+        let lookup = processing::protocol::Tool::Function {
+            function: processing::protocol::Function {
                 name: "lookup".to_owned(),
                 description: None,
                 parameters: json!({

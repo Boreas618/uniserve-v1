@@ -66,8 +66,6 @@ graph-runner.workspace = true
 qwen3.workspace = true
 qwen36-mtp.workspace = true
 qwen4-exp.workspace = true
-# The KV program's keys and tiers, which the buffer pool's session names blocks by.
-scheduling.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_bytes.workspace = true
 serde_json.workspace = true

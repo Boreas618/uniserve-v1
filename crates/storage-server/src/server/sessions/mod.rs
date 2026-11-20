@@ -1383,11 +1383,11 @@ impl Sessions {
                                 span.source = Region::Remote {
                                     endpoint: endpoint.clone(),
                                     region: Box::new(span.source),
-                                    transport: scheduling::kv::Transport::Nixl,
+                                    transport: uniserve::kv::Transport::Nixl,
                                 };
                                 Here::Neither
                             }
-                            (None, _) => Here::Source(scheduling::kv::Transport::Nixl),
+                            (None, _) => Here::Source(uniserve::kv::Transport::Nixl),
                         };
                         tasks.entry(at.clone()).or_default().push((span, here));
                     }

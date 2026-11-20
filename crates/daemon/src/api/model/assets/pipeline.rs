@@ -2,7 +2,7 @@
 //!
 //! A pipeline checkpoint holds its stages in the folders its root index names
 //! ([`PipelineIndex`]). A family whose checkpoints may hold only some of them declares where they
-//! pin the release whose folders supply the others (`scheduling::processing::video::BasePin`); such
+//! pin the release whose folders supply the others (`processing::protocol::video::BasePin`); such
 //! a checkpoint
 //! holds the stage folders it replaces, and every other stage is read from the release's
 //! snapshot. An engine opens the checkpoint and the release as one checkpoint
@@ -10,8 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
-use scheduling::processing::RootFile;
-use scheduling::processing::video::BasePin;
+use processing::protocol::RootFile;
+use processing::protocol::video::BasePin;
 use serde_json::Value;
 
 use crate::api::model::assets::error::{Error, Result};

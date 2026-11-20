@@ -1123,7 +1123,7 @@ impl Driver {
                     },
                 },
                 push: false,
-                transport: scheduling::kv::Transport::Nixl,
+                transport: uniserve::kv::Transport::Nixl,
                 trace: 0,
             },
             Step::GiveBack(o) => return self.acted(Input::GiveBack(queue.0, owner(o))),

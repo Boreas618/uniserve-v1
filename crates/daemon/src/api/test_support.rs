@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use scheduling::processing::{Bind, ChatOptions, Open};
+use processing::protocol::{Bind, ChatOptions, Open};
 use tokenizers::AddedToken;
 use tokenizers::Tokenizer as TokenizerBuilder;
 use tokenizers::models::bpe::{BPE, Vocab};
@@ -161,7 +161,7 @@ pub fn session() -> Session {
 
 /// An instance of `family`'s binding ([`binding`]) for one response, its parser open for a
 /// prompt that leaves generation outside reasoning, against `tools`.
-pub fn session_of(family: &str, tools: Option<Vec<scheduling::processing::Tool>>) -> Session {
+pub fn session_of(family: &str, tools: Option<Vec<processing::protocol::Tool>>) -> Session {
     let mut session = binding(family).checkout().expect("an instance");
     session
         .open(&Open {
@@ -178,7 +178,7 @@ pub fn session_of(family: &str, tools: Option<Vec<scheduling::processing::Tool>>
 pub fn video_binding() -> Arc<Binding> {
     let bind = Bind {
         family: VIDEO.to_owned(),
-        video: Some(scheduling::processing::video::Binding {
+        video: Some(processing::protocol::video::Binding {
             description: Vec::new(),
             max_seconds: 4.0,
         }),

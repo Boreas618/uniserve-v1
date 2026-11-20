@@ -1,5 +1,5 @@
 //! The request side of chat: a validated chat request as the epoch's processing program reads
-//! it (`scheduling::processing::Render`).
+//! it (`processing::protocol::Render`).
 //!
 //! The program renders the prompt with the family's template; the daemon states what the prompt
 //! is made of, in the OpenAI shape the client sent it in: the messages, the tools the model may
@@ -7,7 +7,7 @@
 //! effort, and the displayed size of each image it fetched, in the order the conversation's
 //! image parts appear.
 
-use scheduling::processing::{self as interface, ImageSize, Render};
+use processing::protocol::{self as interface, ImageSize, Render};
 
 use crate::api::input::ImageInput;
 use crate::api::protocol::{

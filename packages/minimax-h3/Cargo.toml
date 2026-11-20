@@ -11,8 +11,6 @@ description = "MiniMax-H3 and its FastH3 students (`MiniMaxH3ModularPipeline`) a
 # condition packing and description), which request processing checks requests by too.
 processing.workspace = true
 qwen3-vl = { path = "../qwen3-vl" }
-# The raster a request is generated at, in the vocabulary request processing states it in.
-scheduling.workspace = true
 serde_json.workspace = true
 uniserve.workspace = true
 
