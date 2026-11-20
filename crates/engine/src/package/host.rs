@@ -769,6 +769,11 @@ impl TensorHost {
         if let Some(projection) = self.opened_projections.get(&key) {
             return Ok(Some(Arc::clone(projection)));
         }
+        // A model opened again in a new instance reads what its first `open` read, with no
+        // loader: a weight that read as stored is among the opened tensors.
+        if self.opened.contains_key(&key) {
+            return Ok(None);
+        }
         let loader = self.loader()?;
         let scheme = loader.scheme(name);
         if scheme == nn::quantization::Scheme::Dense {
@@ -3733,5 +3738,39 @@ impl Host for ShapeHost {
                     .collect()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use registry::Host;
+    use tensor::{DType, Device, Tensor};
+    use uniserve::mesh::Split;
+
+    use super::TensorHost;
+
+    /// A model opened again after a trap reads its weights from what its first `open` read: the
+    /// new instance's host has no loader, and a weight stored as it is read binds the tensor the
+    /// first `open` read.
+    #[test]
+    fn a_model_opened_again_reads_its_weights_without_a_loader() {
+        let weight = Tensor::zeros((2, 3), DType::BF16, &Device::Cpu).unwrap();
+        let opened = HashMap::from([("layers.0.mlp.down_proj.weight".to_owned(), weight)]);
+        let mut host = TensorHost::reopened(
+            PathBuf::from("/nonexistent"),
+            (opened, HashMap::new(), HashMap::new()),
+        );
+
+        let handle = host
+            .checkpoint_tensor(0, "layers.0.mlp.down_proj.weight", 0, Split::WHOLE)
+            .expect("a weight the first open read");
+        assert_eq!(host.tensor(handle).unwrap().dims(), [2, 3]);
+
+        // A weight the first open did not read needs the loader a reopened host has none of.
+        let refused = host.checkpoint_tensor(0, "layers.1.mlp.down_proj.weight", 0, Split::WHOLE);
+        assert!(refused.is_err());
     }
 }
