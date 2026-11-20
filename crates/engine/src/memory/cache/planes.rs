@@ -1042,6 +1042,7 @@ pub(super) fn release_split(
         return Ok(());
     }
 
+    let began = std::time::Instant::now();
     let indices = segments.parts_of(first..from);
     for (name, storage) in segments.names.iter().zip(storages) {
         owner.release_segments(&segmented_config(device, segments, name), storage, &indices)?;
@@ -1054,6 +1055,7 @@ pub(super) fn release_split(
         first,
         segments = from - first,
         units = released,
+        elapsed_ms = began.elapsed().as_millis() as u64,
         "gave back segments"
     );
     Ok(())

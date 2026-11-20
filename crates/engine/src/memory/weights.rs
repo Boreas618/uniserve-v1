@@ -560,6 +560,53 @@ impl WeightStore {
         Ok(released.len())
     }
 
+    /// Asks for the room a load of `weights` takes beside what the GPU's quota holds, before
+    /// the load publishes any of them: one ask for the whole load, when the `available` bytes
+    /// the quota and the device leave now do not hold it. `weights` are `(key, writable,
+    /// length)` in a load's order, as a meta load of the same model states them
+    /// ([`MetaWeights::into_loads`](crate::memory::reload::MetaWeights::into_loads)); what the
+    /// load takes is [`Self::added_bytes`] of those the Storage Server does not retain on this
+    /// GPU yet, each key counted once. Returns the bytes asked for, 0 when none were.
+    ///
+    /// A start beside a serving epoch whose load is not asked for at once asks for each
+    /// publication the quota refuses (`Self::put`), and each ask waits for the serving engines'
+    /// KV caches to give back their tail: a load of tens of gigabytes takes as many rounds as it
+    /// publishes allocations. A publication the estimate misses still asks for its own room.
+    ///
+    /// # Errors
+    ///
+    /// The server's refusal to list what it retains, or the room not made, why the serving
+    /// epoch could not give it back.
+    pub(crate) fn ask_room(
+        &self,
+        weights: &[(WeightKey, bool, u64)],
+        available: u64,
+    ) -> Result<u64> {
+        let Some(room) = &self.room else {
+            return Ok(0);
+        };
+        let listing = self
+            .client
+            .call("listing the storages the server retains", |client| {
+                client.list()
+            })?;
+        let retained: BTreeSet<Key> = listing.tensors.iter().map(|tensor| tensor.key).collect();
+
+        let added = unretained(weights, &retained, |key| self.key(key));
+        let bytes = self.added_bytes(&added);
+        if bytes <= available {
+            return Ok(0);
+        }
+
+        room.ask(&[(self.gpu, bytes)]).map_err(|reason| {
+            Error::Unsupported(format!(
+                "the load's {bytes} bytes of new weights beside the {available} the GPU's quota \
+                 leaves, and no room was made for them: {reason}"
+            ))
+        })?;
+        Ok(bytes)
+    }
+
     /// The device bytes a load of `weights`, `(key, writable, length)` of weights this rank
     /// maps none of, takes on the device: a weight of its own allocation its length rounded up
     /// to the granularity, the packed weights the allocations of the granularity their aligned
@@ -984,6 +1031,26 @@ impl RetainedWeights for WeightStore {
     }
 }
 
+/// The weights of a load of `weights` (`(key, writable, length)` in its order) that it publishes
+/// or allocates beside what the Storage Server retains: those whose copy on the device, keyed by
+/// `device`, is not in `retained`, each key once, and every table the model writes, which is
+/// device storage of the loading process.
+fn unretained(
+    weights: &[(WeightKey, bool, u64)],
+    retained: &BTreeSet<Key>,
+    device: impl Fn(&WeightKey) -> Key,
+) -> Vec<(WeightKey, bool, u64)> {
+    let mut seen = BTreeSet::new();
+    weights
+        .iter()
+        .filter(|(key, writable, _)| {
+            let copy = device(key);
+            *writable || (!retained.contains(&copy) && seen.insert(copy))
+        })
+        .cloned()
+        .collect()
+}
+
 /// The name a weight's record is listed under at the Storage Server.
 fn weight_name(key: &Key) -> String {
     format!("weight-{}", key.hex())
@@ -1042,6 +1109,39 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(storage_key(&base), storage_key(&other));
+    }
+
+    /// A load beside the weights the server retains takes room for the others alone: a
+    /// retained weight is mapped, a weight the load reaches twice is published once, and a table
+    /// the model writes is allocated whatever the server retains.
+    #[test]
+    fn a_load_takes_room_for_the_weights_the_server_does_not_retain() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let up = key(root, "aaa", DType::BF16, "model.layers.0.mlp.up");
+        let down = key(root, "aaa", DType::BF16, "model.layers.0.mlp.down");
+        let gate = key(root, "aaa", DType::BF16, "model.layers.0.mlp.gate");
+        let table = key(root, "aaa", DType::F32, "model.rotary.cos");
+        let loads = vec![
+            (up.clone(), false, 64),
+            (down.clone(), false, 64),
+            (up.clone(), false, 64),
+            (gate.clone(), false, 64),
+            (table.clone(), true, 32),
+        ];
+
+        let retained: BTreeSet<Key> = [storage_key(&down)].into_iter().collect();
+        let added = unretained(&loads, &retained, storage_key);
+        let named: Vec<(&WeightKey, bool)> = added
+            .iter()
+            .map(|(key, writable, _)| (key, *writable))
+            .collect();
+        assert_eq!(named, [(&up, false), (&gate, false), (&table, true)]);
+
+        // Every weight retained leaves the table alone.
+        let retained: BTreeSet<Key> = [&up, &down, &gate].into_iter().map(storage_key).collect();
+        let added = unretained(&loads, &retained, storage_key);
+        assert_eq!(added, [(table, true, 32)]);
     }
 
     /// A rank's load publishes through its store on one thread while the engine reads the store
