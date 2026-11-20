@@ -103,8 +103,8 @@ struct ForwardTime;
 impl Probe for ForwardTime {
     fn enabled(&self, function: &Function) -> bool {
         let name = function.name();
-        name.ends_with("nn::Attention>::forward")
-            || name.ends_with("nn::Mlp>::forward")
+        name.ends_with("::Attention>::forward")
+            || name.ends_with("::Mlp>::forward")
     }
 
     fn on_close(&mut self, span: &Span) {
