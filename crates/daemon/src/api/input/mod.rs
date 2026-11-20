@@ -18,7 +18,7 @@ pub mod video;
 pub use error::{ServeError, TokenizeError};
 pub use media::ImageInput;
 pub use processor::{AdapterSelection, ModelResolutionError, Processor};
-pub use processor::{LoadedBinding, LoadedModel};
+pub use processor::{FamilyBinding, ModelFiles};
 
 /// Result type returned by serving-runtime calls.
 pub type Result<T> = std::result::Result<T, ServeError>;

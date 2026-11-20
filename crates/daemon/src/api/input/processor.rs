@@ -5,7 +5,7 @@
 //! declares and the tokenizer, and binds the family to them: a chat family's binding states the
 //! model's facts, and is rendered and parsed by the deployment's processor when its module
 //! registers one for the checkpoint's architecture; a video family binds once its workers
-//! described the placed denoiser ([`LoadedBinding`]). [`Processor::new`] then binds the generation limits
+//! described the placed denoiser ([`FamilyBinding`]). [`Processor::new`] then binds the generation limits
 //! the started workers report, and the result is shared immutably by the serving runtime.
 //!
 //! [`Processor`] is the deployment's input processing, as vLLM's `Processor` is: it binds the
@@ -112,20 +112,24 @@ pub enum ModelResolutionError {
     },
 }
 
-/// The model facts and preprocessing resources startup resolves.
-pub struct LoadedModel {
+/// A checkpoint's files as request processing loads them ([`ModelConfig::load`]): the model's
+/// facts, the prompt tokenizer, the family that processes its requests, and the local
+/// directories its engines open. The leader binds them into the deployment's [`Processor`] once
+/// its engines described what they serve.
+pub struct ModelFiles {
     /// Immutable model facts.
     pub config: ModelConfig,
     /// The prompt tokenizer.
     pub tokenizer: DynTokenizer,
     /// The family bound, or to bind.
-    pub binding: LoadedBinding,
+    pub binding: FamilyBinding,
     /// The checkpoint in the local directories its engines open.
     pub checkpoint: Checkpoint,
 }
 
-/// A loaded checkpoint's family.
-pub enum LoadedBinding {
+/// The family of a checkpoint's files: a chat family is bound to them as they load, a video
+/// family once its workers described the denoiser they placed.
+pub enum FamilyBinding {
     /// A chat family, bound to the checkpoint.
     Chat(Arc<Binding>),
     /// A video family, with what it binds with beside the description its workers state once
@@ -223,7 +227,7 @@ impl ModelConfig {
         chat: &proto::config::ChatConfig,
         processor_options: &serde_json::Map<String, serde_json::Value>,
         processors: &Arc<Processors>,
-    ) -> std::result::Result<LoadedModel, ModelResolutionError> {
+    ) -> std::result::Result<ModelFiles, ModelResolutionError> {
         let max_model_len = max_model_len.map(std::num::NonZeroU32::get);
         let snapshot = model.locate(hub).await?;
         snapshot.fetch(assets::root_file).await?;
@@ -264,10 +268,10 @@ impl ModelConfig {
                     max_model_len,
                     ..Bind::default()
                 };
-                return Ok(LoadedModel {
+                return Ok(ModelFiles {
                     config: Self::from_pipeline(family, max_model_len)?,
                     tokenizer,
-                    binding: LoadedBinding::Video {
+                    binding: FamilyBinding::Video {
                         processors: Arc::clone(processors),
                         bind: Box::new(bind),
                     },
@@ -298,10 +302,10 @@ impl ModelConfig {
             return Err(ModelResolutionError::Facts { family: family.id });
         };
         let config = Self::of_chat(family, facts);
-        Ok(LoadedModel {
+        Ok(ModelFiles {
             config,
             tokenizer,
-            binding: LoadedBinding::Chat(binding),
+            binding: FamilyBinding::Chat(binding),
             checkpoint: Checkpoint {
                 directory: directory.to_path_buf(),
                 base: None,

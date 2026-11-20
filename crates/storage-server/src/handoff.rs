@@ -23,13 +23,15 @@ use std::collections::BTreeMap;
 use scheduling::kv::Transport;
 use storage::protocol::{PageLayout, Region, Span, UnitLayout, UnitRun, planes};
 
-/// One rank of a side of a handoff: where it holds its part of the region's units, and how.
-#[derive(Clone, Copy)]
-pub(crate) struct Rank<'a> {
-    /// The Storage Server of the rank's host; `None` for this host.
-    pub(crate) endpoint: Option<&'a str>,
-    pub(crate) runs: &'a [UnitRun],
-    pub(crate) layout: &'a UnitLayout,
+/// One rank's part of a region's units, as the rank stated it (`Request::Place`): the Storage
+/// Server of its host (`None` for this host), the runs of storage its units lie in, and how its
+/// units lay out the pages of each class, when it states that. A side of a handoff is the ranks
+/// of its region, by part.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Rank {
+    pub(crate) endpoint: Option<String>,
+    pub(crate) runs: Vec<UnitRun>,
+    pub(crate) layout: Option<UnitLayout>,
 }
 
 /// One page a handoff copies: its class and the units its block takes on each side, in page
@@ -81,9 +83,19 @@ fn cell(runs: &[UnitRun], field: &str, unit: u32, bytes: u64) -> Result<Cell, St
     })
 }
 
-/// A class's page layout on a rank.
-fn class_of<'a>(rank: &Rank<'a>, class: u8) -> Option<&'a PageLayout> {
-    rank.layout.classes.iter().find(|page| page.class == class)
+/// A class's page layout on a rank; `None` for a rank that states no layout or none of the
+/// class.
+fn class_of(rank: &Rank, class: u8) -> Option<&PageLayout> {
+    rank.layout
+        .as_ref()?
+        .classes
+        .iter()
+        .find(|page| page.class == class)
+}
+
+/// The columns a rank lays its units' layers out in: one for a rank that states no layout.
+fn columns(rank: &Rank) -> u32 {
+    rank.layout.as_ref().map_or(1, |layout| layout.columns)
 }
 
 /// The bytes of one plane cell of a page.
@@ -107,8 +119,8 @@ fn layer_at(page: &PageLayout, columns: u32, layer: u32) -> Option<(usize, u32)>
 /// layer or an FP8 representation only one side has), a destination head no source rank
 /// holds, an FP8 destination cell whose heads two source cells hold, or a unit no run holds.
 pub(crate) fn spans(
-    source: &BTreeMap<u32, Rank<'_>>,
-    destination: &BTreeMap<u32, Rank<'_>>,
+    source: &BTreeMap<u32, Rank>,
+    destination: &BTreeMap<u32, Rank>,
     pages: &[Page],
     transport: Transport,
 ) -> Result<Vec<Span>, String> {
@@ -148,7 +160,7 @@ pub(crate) fn spans(
 /// The spans of one cell of one destination rank: layer `layer`'s plane `plane` (keys or
 /// values, whose storage is `values`) of `page`, and the cell's flag, scale and index keys.
 fn copy_cell(
-    (source, (part, to)): (&BTreeMap<u32, Rank<'_>>, (u32, &Rank<'_>)),
+    (source, (part, to)): (&BTreeMap<u32, Rank>, (u32, &Rank)),
     (class, layer, plane, values): (u8, u32, usize, &str),
     page: &Page,
     transport: Transport,
@@ -156,7 +168,7 @@ fn copy_cell(
 ) -> Result<(), String> {
     let wanted =
         class_of(to, class).ok_or_else(|| format!("rank {part} holds no class {class}"))?;
-    let (unit, column) = layer_at(wanted, to.layout.columns, layer)
+    let (unit, column) = layer_at(wanted, columns(to), layer)
         .ok_or_else(|| format!("rank {part} holds no layer {layer}"))?;
     let destination_unit = *page
         .destination
@@ -166,11 +178,11 @@ fn copy_cell(
     let row = u64::from(wanted.kv_heads) * u64::from(wanted.head_bytes);
 
     // The source ranks that hold the layer, each with its page layout and where the layer lies.
-    let holders: Vec<(u32, &Rank<'_>, &PageLayout, u32, u32)> = source
+    let holders: Vec<(u32, &Rank, &PageLayout, u32, u32)> = source
         .iter()
         .filter_map(|(held, rank)| {
             let layout = class_of(rank, class)?;
-            let (unit, column) = layer_at(layout, rank.layout.columns, layer)?;
+            let (unit, column) = layer_at(layout, columns(rank), layer)?;
             let source_unit = *page.source.get(unit)?;
             Some((*held, rank, layout, source_unit, column))
         })
@@ -203,7 +215,7 @@ fn copy_cell(
 
     let destination_field = planes::field(values, column);
     let destination_cell = cell(
-        to.runs,
+        &to.runs,
         &destination_field,
         destination_unit,
         destination_bytes,
@@ -217,7 +229,7 @@ fn copy_cell(
         let heads = u64::from(last - head);
         let source_row = u64::from(layout.kv_heads) * u64::from(layout.head_bytes);
         let source_field = planes::field(values, *source_column);
-        let source_cell = cell(from.runs, &source_field, *source_unit, plane_bytes(layout))?;
+        let source_cell = cell(&from.runs, &source_field, *source_unit, plane_bytes(layout))?;
         let whole = heads == u64::from(layout.kv_heads) && heads == u64::from(wanted.kv_heads);
         let source_offset = source_cell.offset
             + u64::from(head - layout.kv_head_offset) * u64::from(layout.head_bytes);
@@ -247,8 +259,8 @@ fn copy_cell(
             }
         };
         placed.push(Span {
-            source: region_at(from.endpoint, span.source, transport),
-            destination: region_at(to.endpoint, span.destination, transport),
+            source: region_at(from.endpoint.as_deref(), span.source, transport),
+            destination: region_at(to.endpoint.as_deref(), span.destination, transport),
             ..span
         });
         head = last;
@@ -259,21 +271,21 @@ fn copy_cell(
         .ok_or_else(|| format!("no rank of the lender holds layer {layer}"))?;
     let mut whole_cell = |name: &str, bytes: u64, source_bytes: u64| -> Result<(), String> {
         let source_cell = cell(
-            from.runs,
+            &from.runs,
             &planes::field(name, *source_column),
             *source_unit,
             source_bytes,
         )?;
         let destination_cell = cell(
-            to.runs,
+            &to.runs,
             &planes::field(name, column),
             destination_unit,
             bytes,
         )?;
         placed.push(Span {
-            source: region_at(from.endpoint, tensor(&source_cell), transport),
+            source: region_at(from.endpoint.as_deref(), tensor(&source_cell), transport),
             source_offset: source_cell.offset,
-            destination: region_at(to.endpoint, tensor(&destination_cell), transport),
+            destination: region_at(to.endpoint.as_deref(), tensor(&destination_cell), transport),
             destination_offset: destination_cell.offset,
             bytes,
             rows: 1,
@@ -520,20 +532,20 @@ mod tests {
         }
     }
 
-    fn side<'a>(
-        endpoint: Option<&'a str>,
-        runs: &'a [Vec<UnitRun>],
-        layouts: &'a [UnitLayout],
-    ) -> BTreeMap<u32, Rank<'a>> {
+    fn side(
+        endpoint: Option<&str>,
+        runs: &[Vec<UnitRun>],
+        layouts: &[UnitLayout],
+    ) -> BTreeMap<u32, Rank> {
         (0..runs.len() as u32)
             .map(|part| {
                 let index = part as usize;
                 (
                     part,
                     Rank {
-                        endpoint,
-                        runs: &runs[index],
-                        layout: &layouts[index],
+                        endpoint: endpoint.map(str::to_owned),
+                        runs: runs[index].clone(),
+                        layout: Some(layouts[index].clone()),
                     },
                 )
             })

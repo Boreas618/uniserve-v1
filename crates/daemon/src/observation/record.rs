@@ -15,13 +15,12 @@
 //! The statistics log (`logging_config.log_stats`) is fed by the same writers
 //! ([`super::log::StatsLog`]) and reads no row back.
 
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll, ready};
+
 use std::time::{Duration, Instant, SystemTime};
 
-use futures::{Stream, StreamExt as _};
+use futures::StreamExt as _;
 
 use proto::admin::ManagedProcess;
 use proto::report::{DomainSchedulerStats, ForwardStats, Sample, SchedulerStats};
@@ -918,31 +917,22 @@ impl Drop for Request {
     }
 }
 
-/// The output stream of one request a scheduler accepted, which records the request once
-/// ([`Request`]) as its events pass through unchanged.
-pub(crate) struct Recorded {
-    inner: RequestOutputStream,
-    request: Request,
-}
-
-impl Recorded {
-    /// Wraps `inner`, the output of the request `request` records.
-    pub(crate) fn new(inner: RequestOutputStream, request: Request) -> Self {
-        Self { inner, request }
-    }
-}
-
-impl Stream for Recorded {
-    type Item = Result<RequestOutput, crate::api::output::OutputError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let next = ready!(self.inner.poll_next_unpin(cx));
-        match &next {
-            Some(Ok(event)) => crate::api::events::Stats::observe(&mut self.request, event),
-            Some(Err(_)) | None => self.request.record(&FinishReason::Error, None),
-        }
-        Poll::Ready(next)
-    }
+/// The output stream `inner` of one request a scheduler accepted, whose events pass through
+/// unchanged while `request` records the request once: at its terminal event, or failed when the
+/// stream fails or ends without one.
+pub(crate) fn output(inner: RequestOutputStream, request: Request) -> RequestOutputStream {
+    Box::pin(futures::stream::unfold(
+        Some((inner, request)),
+        |state| async move {
+            let (mut inner, mut request) = state?;
+            let next = inner.next().await;
+            match &next {
+                Some(Ok(event)) => crate::api::events::Stats::observe(&mut request, event),
+                Some(Err(_)) | None => request.record(&FinishReason::Error, None),
+            }
+            Some((next?, Some((inner, request))))
+        },
+    ))
 }
 
 /// A finished request's time per output token after its first, in seconds: the rest of the

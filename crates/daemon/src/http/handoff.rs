@@ -20,8 +20,8 @@
 //!
 //! The round asks a response by arming its report and then raising its pause request, so a
 //! response that sees the request always has a round to report to; a response is asked at most
-//! once. Every report is responded to: a frozen response is decided by the exec, and one dropped
-//! undecided resumes here ([`FrozenStream`]).
+//! once. Every report is responded to: a response handed over is decided by the exec, and one
+//! dropped undecided resumes here ([`Handover`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
@@ -84,22 +84,16 @@ impl Admissions {
     }
 }
 
-/// One response in flight, frozen at an event boundary: everything the next
-/// image needs of it besides the state and the socket, and the channel the
-/// exec's decision reaches it by.
+/// One response's handover at an event boundary: the state the next image continues it from,
+/// a descriptor of its socket, and the channel the exec's decision reaches it by.
 ///
-/// A frozen response is decided once ([`FrozenStream::decide`]); one dropped
-/// undecided resumes here, so the response that waits for its decision always
-/// receives one.
+/// A handover is decided once ([`Handover::decide`]); one dropped undecided resumes here, so
+/// the response that waits for its decision always receives one.
 #[derive(Debug)]
-pub(crate) struct FrozenStream {
-    /// The request's identity as the deployment named it, which the pause
-    /// record reports.
-    pub(crate) request_id: String,
-    /// When this daemon stopped the response's socket, on `CLOCK_MONOTONIC`.
-    pub(crate) frozen_at_ns: u64,
-    /// The state the next image continues from, with the HTTP framing the
-    /// connection filled in.
+pub(crate) struct Handover {
+    /// The state the next image continues from (`uniserve.handoff.Stream`): the request's
+    /// identity, when this daemon stopped the socket, the HTTP framing the connection filled in
+    /// and the response's application. It crosses the exec as its encoding.
     pub(crate) state: handoff::Stream,
     /// A descriptor of the response's socket: the same socket object the
     /// kernel holds the connection's bytes in.
@@ -109,17 +103,11 @@ pub(crate) struct FrozenStream {
     decision: Option<oneshot::Sender<Decision>>,
 }
 
-impl FrozenStream {
-    /// The response `request_id` frozen now with `state`, on the socket
-    /// `descriptor`.
-    pub(crate) fn new(
-        request_id: String,
-        state: handoff::Stream,
-        descriptor: std::os::fd::OwnedFd,
-    ) -> Self {
+impl Handover {
+    /// The response of `state` stopped now on the socket `descriptor`.
+    pub(crate) fn new(mut state: handoff::Stream, descriptor: std::os::fd::OwnedFd) -> Self {
+        state.stopped_ns = now_ns();
         Self {
-            request_id,
-            frozen_at_ns: now_ns(),
             state,
             descriptor,
             decision: None,
@@ -135,8 +123,8 @@ impl FrozenStream {
     }
 }
 
-impl Drop for FrozenStream {
-    /// A frozen response nobody decided resumes here.
+impl Drop for Handover {
+    /// A response handed over that nobody decided resumes here.
     fn drop(&mut self) {
         if let Some(decided) = self.decision.take() {
             let _ = decided.send(Decision::Resume);
@@ -147,8 +135,8 @@ impl Drop for FrozenStream {
 /// What a response reports to the round that asked it.
 #[derive(Debug)]
 enum Report {
-    /// It froze at its boundary: the next image may take it over.
-    Frozen(Box<FrozenStream>),
+    /// It stopped at its boundary: the next image may take it over.
+    Handover(Box<Handover>),
     /// Its state cannot be frozen at its boundary; its connection ends it.
     Unhandable,
 }
@@ -232,7 +220,7 @@ impl Handoff {
     /// connection in the middle of a request is waited for: its handler responds, and its
     /// response either registers (and is asked) or is written before the connection reaches its
     /// next request boundary.
-    pub(crate) async fn pause(&self) -> (Vec<FrozenStream>, Vec<(OwnedFd, Vec<u8>)>) {
+    pub(crate) async fn pause(&self) -> (Vec<Handover>, Vec<(OwnedFd, Vec<u8>)>) {
         // No connection starts a request from here on: each hands itself over at its next
         // request boundary.
         self.inner.admitting.close();
@@ -270,7 +258,7 @@ impl Handoff {
                 // pause it left (the registry holds the registration weakly).
                 drop(registration);
                 // A response that ended before it froze dropped its report.
-                if let Ok(Report::Frozen(stream)) = responded.await {
+                if let Ok(Report::Handover(stream)) = responded.await {
                     streams.push(*stream);
                 }
             }
@@ -382,13 +370,13 @@ impl Registration {
     /// socket is not written and the request's engine stream is not read until
     /// the decision arrives, so the response still belongs to this daemon:
     /// [`Decision::Resume`] continues it here, [`Decision::Adopt`] ends it.
-    pub(crate) async fn report(&self, mut frozen: FrozenStream) -> Decision {
+    pub(crate) async fn report(&self, mut handover: Handover) -> Decision {
         let report = self.take_report();
         let (decide, decided) = oneshot::channel();
-        frozen.decision = Some(decide);
+        handover.decision = Some(decide);
         // A round that is gone drops the response it was passed, which resumes
-        // it (`FrozenStream`'s drop), so the decision always arrives.
-        let _ = report.send(Report::Frozen(Box::new(frozen)));
+        // it (`Handover`'s drop), so the decision always arrives.
+        let _ = report.send(Report::Handover(Box::new(handover)));
         #[expect(
             clippy::expect_used,
             reason = "a frozen response is decided, or resumes when it is dropped undecided"
@@ -419,15 +407,17 @@ impl Drop for Registration {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Decision, FrozenStream, Handoff, Registration};
+    use super::{Decision, Handoff, Handover, Registration};
 
-    /// A frozen response's minimal state: a socket descriptor is all the
-    /// pause needs of it beyond the state the connection filled in.
-    fn frozen(request_id: &str) -> FrozenStream {
+    /// A response's minimal handover: a socket descriptor is all the pause needs of it beyond
+    /// the state the connection filled in.
+    fn frozen(request_id: &str) -> Handover {
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
-        FrozenStream::new(
-            request_id.to_owned(),
-            proto::handoff::Stream::default(),
+        Handover::new(
+            proto::handoff::Stream {
+                request_id: request_id.to_owned(),
+                ..proto::handoff::Stream::default()
+            },
             socket.into(),
         )
     }
@@ -461,7 +451,7 @@ mod tests {
 
         let paused = handoff.pause().await.0;
         assert_eq!(paused.len(), 1, "only the response that froze is passed on");
-        assert_eq!(paused[0].request_id, "kept");
+        assert_eq!(paused[0].state.request_id, "kept");
 
         // The exec's decision reaches the response that froze.
         paused
@@ -552,11 +542,15 @@ mod tests {
 
         let paused = pausing.await.expect("the pause task").0;
         assert!(
-            paused.iter().any(|stream| stream.request_id == "late"),
+            paused
+                .iter()
+                .any(|stream| stream.state.request_id == "late"),
             "the response registered during the pause is passed on"
         );
         assert!(
-            paused.iter().any(|stream| stream.request_id == "held"),
+            paused
+                .iter()
+                .any(|stream| stream.state.request_id == "held"),
             "the response that held the pause is passed on"
         );
         for stream in paused {

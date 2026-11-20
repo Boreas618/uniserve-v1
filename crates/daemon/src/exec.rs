@@ -50,6 +50,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use service::SocketHandoff;
 use tokio_util::sync::CancellationToken;
@@ -124,7 +125,9 @@ pub(crate) struct Handoff {
     command: Indexed<(ListenerHandoff, usize)>,
     /// The connection of the command whose change the exec serves.
     commanded: Option<usize>,
-    streams: Vec<Indexed<streams::StreamHandoff>>,
+    /// Each response handed over, as its state's encoding (`uniserve.handoff.Stream`), at its
+    /// socket's descriptor.
+    streams: Vec<Indexed<Vec<u8>>>,
     idle: Vec<Indexed<Vec<u8>>>,
     jobs: Vec<(Job, Option<(u64, usize)>)>,
     /// The change the next image converges.
@@ -359,7 +362,7 @@ pub(crate) async fn exec(
                 .context("duplicating a response's socket")?,
         );
         stream_records.push(Indexed {
-            value: streams::StreamHandoff::of(stream),
+            value: stream.state.encode_to_vec(),
             at,
         });
     }
@@ -419,7 +422,7 @@ pub(crate) async fn exec(
         previous,
         descriptors: Vec::new(),
     };
-    // The responses this image froze are the next image's.
+    // The responses this image handed over are the next image's.
     for stream in streams {
         stream.decide(crate::http::handoff::Decision::Adopt);
     }
@@ -944,7 +947,7 @@ async fn go_on(
     let mut sockets = sockets.into_iter();
     let adopted = streams::adopt(
         &leader,
-        records,
+        &records,
         &video_jobs,
         config.server_config.stream_keep_alive,
         &mut || {

@@ -33,40 +33,11 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use prost::Message as _;
 use proto::handoff;
-use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::api::openai::video_jobs::VideoJobs;
-use crate::http::handoff::FrozenStream;
 use crate::http::stream::ResponseStream;
 use crate::leader::Leader;
-
-/// One response the image froze, as it travels to the next image.
-///
-/// The state is `uniserve.handoff.Stream`'s own encoding: the handoff's serializer is not a
-/// protocol schema, so the state travels as bytes and the next image reads it with the build it
-/// serves with.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct StreamHandoff {
-    /// The request's identity as the deployment named it, for the record.
-    pub(crate) request_id: String,
-    /// When the image stopped the response's socket, as `CLOCK_MONOTONIC` nanoseconds; the next
-    /// image records its first frame on the same clock, so the pause is one measurement.
-    pub(crate) frozen_at_ns: u64,
-    /// The response's state (`uniserve.handoff.Stream`).
-    pub(crate) state: Vec<u8>,
-}
-
-impl StreamHandoff {
-    /// The handoff state of one frozen response.
-    pub(crate) fn of(frozen: &FrozenStream) -> Self {
-        Self {
-            request_id: frozen.request_id.clone(),
-            frozen_at_ns: frozen.frozen_at_ns,
-            state: frozen.state.encode_to_vec(),
-        }
-    }
-}
 
 /// One response the next image took over, which its HTTP server serves: the handoff's record of
 /// it, resumed on this image's engine stream and socket.
@@ -74,7 +45,7 @@ pub(crate) struct Takeover {
     /// The request's identity, as the deployment named it.
     pub(crate) request_id: String,
     /// When the previous image stopped the socket, as `CLOCK_MONOTONIC` nanoseconds.
-    pub(crate) frozen_at_ns: u64,
+    pub(crate) stopped_ns: u64,
     /// The response's HTTP framing, with the bytes the previous image did not write.
     pub(crate) http: handoff::Http,
     /// The resumed body.
@@ -83,35 +54,38 @@ pub(crate) struct Takeover {
     pub(crate) descriptor: OwnedFd,
 }
 
-/// Takes the responses `records` describe over, whose sockets follow in `next`.
+/// Takes the responses of `states` over (each a `uniserve.handoff.Stream`'s encoding, as the
+/// previous image's [`crate::http::handoff::Handover`] stated it), whose sockets follow in `next`.
 ///
-/// Every record's state is read before anything moves. Each response's engine stream is then
-/// taken over first, so a response only moves once the engine serves it; a response whose
-/// takeover fails (its engine stream or its job's media is not here) ends.
+/// Every state is read before anything moves. Each response's engine stream is then taken over
+/// first, so a response only moves once the engine serves it; a response whose takeover fails
+/// (its engine stream or its job's media is not here) ends.
 ///
 /// # Errors
 ///
-/// A record whose state is no `uniserve.handoff.Stream`, or one that states no HTTP framing or
-/// no application.
+/// A state that is no `uniserve.handoff.Stream`, or one that states no HTTP framing or no
+/// application.
 pub(crate) fn adopt(
     leader: &Arc<Leader>,
-    records: Vec<StreamHandoff>,
+    states: &[Vec<u8>],
     jobs: &Arc<VideoJobs>,
     keep_alive: std::time::Duration,
     next: &mut impl FnMut() -> anyhow::Result<OwnedFd>,
 ) -> anyhow::Result<Vec<Takeover>> {
-    let states = records
+    let states = states
         .iter()
-        .map(read)
+        .enumerate()
+        .map(|(index, state)| read(index, state))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut adopted = Vec::new();
-    for (record, state) in records.into_iter().zip(states) {
-        match take_over(leader, jobs, &record, state, keep_alive, next) {
+    for state in states {
+        let request_id = state.0.request_id.clone();
+        match take_over(leader, jobs, state, keep_alive, next) {
             Ok(response) => adopted.push(response),
             Err(error) => {
                 warn!(
-                    request_id = %record.request_id,
+                    %request_id,
                     error = %error,
                     "a response of the handoff cannot be taken over; it ends"
                 );
@@ -121,33 +95,32 @@ pub(crate) fn adopt(
     Ok(adopted)
 }
 
-/// Reads `record`'s state: the response's HTTP framing and its application.
+/// Reads the state of the handoff's response `index`: the response, its HTTP framing and its
+/// application.
 ///
 /// # Errors
 ///
-/// A state that is no `uniserve.handoff.Stream`, or one that states no HTTP
-/// framing or no application.
-fn read(record: &StreamHandoff) -> anyhow::Result<(handoff::Http, handoff::stream::Application)> {
-    let state = handoff::Stream::decode(record.state.as_slice()).with_context(|| {
+/// A state that is no `uniserve.handoff.Stream`, or one that states no HTTP framing or no
+/// application.
+fn read(
+    index: usize,
+    state: &[u8],
+) -> anyhow::Result<(handoff::Stream, handoff::Http, handoff::stream::Application)> {
+    let mut state = handoff::Stream::decode(state)
+        .with_context(|| format!("reading the state of response {index} of the handoff"))?;
+    let http = state.http.take().with_context(|| {
         format!(
-            "reading the state of response {} of the handoff",
-            record.request_id
+            "response {} of the handoff states no HTTP framing",
+            state.request_id
         )
     })?;
-    Ok((
-        state.http.with_context(|| {
-            format!(
-                "response {} of the handoff states no HTTP framing",
-                record.request_id
-            )
-        })?,
-        state.application.with_context(|| {
-            format!(
-                "response {} of the handoff states no application",
-                record.request_id
-            )
-        })?,
-    ))
+    let application = state.application.take().with_context(|| {
+        format!(
+            "response {} of the handoff states no application",
+            state.request_id
+        )
+    })?;
+    Ok((state, http, application))
 }
 
 /// Takes one response of the handoff over: its engine stream first, then its body
@@ -155,8 +128,7 @@ fn read(record: &StreamHandoff) -> anyhow::Result<(handoff::Http, handoff::strea
 fn take_over(
     leader: &Arc<Leader>,
     jobs: &Arc<VideoJobs>,
-    record: &StreamHandoff,
-    (http, application): (handoff::Http, handoff::stream::Application),
+    (record, http, application): (handoff::Stream, handoff::Http, handoff::stream::Application),
     keep_alive: std::time::Duration,
     next: &mut impl FnMut() -> anyhow::Result<OwnedFd>,
 ) -> anyhow::Result<Takeover> {
@@ -211,12 +183,12 @@ fn take_over(
     };
     info!(
         request_id = %record.request_id,
-        frozen_at_ns = record.frozen_at_ns,
+        stopped_ns = record.stopped_ns,
         "a response of the handoff is taken over"
     );
     Ok(Takeover {
         request_id: record.request_id.clone(),
-        frozen_at_ns: record.frozen_at_ns,
+        stopped_ns: record.stopped_ns,
         http,
         body,
         descriptor,
@@ -229,11 +201,11 @@ fn take_over(
 /// The record is one log line whose message is `handoff adopted ` and one JSON object, which the
 /// deployment's exec test parses. Exactly one is written per response of the handoff, so `at_ns`
 /// is the moment the response goes on and `pause_ms` is the pause its client sees.
-pub(crate) fn adopted(request_id: &str, frozen_at_ns: u64) {
+pub(crate) fn adopted(request_id: &str, stopped_ns: u64) {
     let at_ns = crate::http::handoff::now_ns();
     info!(
         request_id,
-        frozen_at_ns, at_ns, "a response of the handoff is served here"
+        stopped_ns, at_ns, "a response of the handoff is served here"
     );
     info!(
         "handoff adopted {}",
@@ -241,8 +213,8 @@ pub(crate) fn adopted(request_id: &str, frozen_at_ns: u64) {
             "request_id": request_id,
             "pid": std::process::id(),
             "at_ns": at_ns,
-            "frozen_at_ns": frozen_at_ns,
-            "pause_ms": at_ns.saturating_sub(frozen_at_ns) / 1_000_000,
+            "stopped_ns": stopped_ns,
+            "pause_ms": at_ns.saturating_sub(stopped_ns) / 1_000_000,
         })
     );
 }
@@ -293,20 +265,16 @@ mod tests {
         ));
 
         // Bytes that are not a `uniserve.handoff.Stream`.
-        let record = StreamHandoff {
-            request_id: "refused-handoff-request".to_owned(),
-            frozen_at_ns: 1,
-            state: b"not a stream's handoff".to_vec(),
-        };
+        let state = b"not a stream's handoff".to_vec();
         let mut socket_taken = false;
         let keep_alive = crate::config::ServerConfig::default().stream_keep_alive;
-        let adoption = adopt(&leader, vec![record], &jobs, keep_alive, &mut || {
+        let adoption = adopt(&leader, &[state], &jobs, keep_alive, &mut || {
             socket_taken = true;
             anyhow::bail!("a refused response must not take a descriptor")
         });
 
         let refused = format!("{:#}", adoption.err().expect("the handoff is refused"));
-        assert!(refused.contains("refused-handoff-request"), "{refused}");
+        assert!(refused.contains("response 0 of the handoff"), "{refused}");
         assert!(
             !socket_taken,
             "the image takes no socket of a response it did not take over"
@@ -331,15 +299,10 @@ mod tests {
             VideoJobConfig::default(),
             CancellationToken::new(),
         ));
-        let state = StreamHandoff {
-            request_id: "nameless-application".to_owned(),
-            frozen_at_ns: 1,
-            state: Vec::new(),
-        };
         // A decoded stream with no application and no framing.
-        let mut record = state;
-        record.state = handoff::Stream {
+        let state = handoff::Stream {
             request_id: "nameless-application".to_owned(),
+            stopped_ns: 1,
             http: None,
             application: None::<Application>,
         }
@@ -347,7 +310,7 @@ mod tests {
 
         let mut socket_taken = false;
         let keep_alive = crate::config::ServerConfig::default().stream_keep_alive;
-        let adoption = adopt(&leader, vec![record], &jobs, keep_alive, &mut || {
+        let adoption = adopt(&leader, &[state], &jobs, keep_alive, &mut || {
             socket_taken = true;
             anyhow::bail!("a refused response must not take a descriptor")
         });

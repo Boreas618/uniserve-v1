@@ -150,11 +150,7 @@ pub(crate) struct Sessions {
     /// Storage Server of its host when it is another host, at which its runs'
     /// tensors are retained, the runs, and for a KV region how the rank lays
     /// its part of a unit out.
-    #[expect(
-        clippy::type_complexity,
-        reason = "a rank's statement of where its units lie: its host, its runs and its layout"
-    )]
-    places: BTreeMap<Place, (Option<String>, Vec<UnitRun>, Option<UnitLayout>)>,
+    places: BTreeMap<Place, crate::handoff::Rank>,
     /// The parts of each engine's ranks of other hosts, each with the
     /// endpoint of its host's Storage Server, as the head of the engine's
     /// session stated where those ranks' units lie
@@ -255,11 +251,7 @@ pub(crate) struct SessionsHandoff {
     gone: Vec<(Engine, (PoolSession, Vec<usize>))>,
     hosts: Vec<((String, String), HostRegion)>,
     parts: Vec<((String, String, u32), Part)>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "a rank's statement of where its units lie: its host, its runs and its layout"
-    )]
-    places: Vec<(Place, (Option<String>, Vec<UnitRun>, Option<UnitLayout>))>,
+    places: Vec<(Place, crate::handoff::Rank)>,
     remote: Vec<(Engine, BTreeSet<(u32, String)>)>,
     next: u64,
     rolled: Vec<(String, u64)>,
@@ -737,9 +729,12 @@ impl Server {
             )));
         }
         let place = (deployment, region.to_owned(), memory.to_owned(), part);
-        self.sessions
-            .places
-            .insert(place, (None, runs.to_vec(), layout));
+        let rank = crate::handoff::Rank {
+            endpoint: None,
+            runs: runs.to_vec(),
+            layout,
+        };
+        self.sessions.places.insert(place, rank);
         Ok(Handling::Response(Response::Placed, Vec::new()))
     }
 
@@ -784,8 +779,12 @@ impl Server {
             memory.to_owned(),
             part,
         );
-        let placed = (Some(endpoint.to_owned()), runs.to_vec(), layout);
-        self.sessions.places.insert(place, placed);
+        let rank = crate::handoff::Rank {
+            endpoint: Some(endpoint.to_owned()),
+            runs: runs.to_vec(),
+            layout,
+        };
+        self.sessions.places.insert(place, rank);
         self.sessions
             .remote
             .entry(engine)
@@ -1027,15 +1026,15 @@ impl Server {
                 host.clone(),
                 *part,
             );
-            let (at, ..) = self.sessions.places.get(&place)?;
-            let bytes = match at {
+            let rank = self.sessions.places.get(&place)?;
+            let bytes = match &rank.endpoint {
                 None => {
                     let held = (deployment.to_owned(), region.to_owned(), *part);
                     self.sessions.parts.get(&held)?.bytes
                 }
                 Some(_) => part_bytes,
             };
-            Some((*part, at.clone(), bytes))
+            Some((*part, rank.endpoint.clone(), bytes))
         };
         let parts = named
             .iter()
@@ -1362,16 +1361,12 @@ impl Server {
 
     /// The ranks of a deployment's memory that placed a region's units,
     /// by rank index, with where their units lie.
-    #[expect(
-        clippy::type_complexity,
-        reason = "a rank's statement of where its units lie: its host, its runs and its layout"
-    )]
     fn ranks(
         &self,
         deployment: &str,
         region: &str,
         memory: &str,
-    ) -> BTreeMap<u32, &(Option<String>, Vec<UnitRun>, Option<UnitLayout>)> {
+    ) -> BTreeMap<u32, &crate::handoff::Rank> {
         self.sessions
             .places
             .iter()
@@ -1449,12 +1444,13 @@ impl Server {
                 if destinations.is_empty() {
                     return Err(format!("no rank of {to} placed the units of {region}"));
                 }
-                for (rank, (at, destination, _)) in destinations {
-                    let (source_at, source, _) = sources.get(&rank).ok_or_else(|| {
+                for (rank, destination) in destinations {
+                    let source = sources.get(&rank).ok_or_else(|| {
                         format!("rank {rank} of {from} placed no unit of {source_region}")
                     })?;
+                    let (source_at, at) = (&source.endpoint, &destination.endpoint);
                     let firsts = (*source_first, *first);
-                    for mut span in spans(source, destination, firsts, *count)? {
+                    for mut span in spans(&source.runs, &destination.runs, firsts, *count)? {
                         let here = match (source_at, at) {
                             (source_at, at) if source_at == at => Here::Neither,
                             // A media deployment's products cross hosts over NIXL.

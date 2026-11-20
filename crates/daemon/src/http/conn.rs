@@ -68,7 +68,7 @@ use tower::ServiceExt as _;
 use tracing::{debug, error, trace, warn};
 
 use crate::api::body::Document;
-use crate::http::handoff::{self, Admissions, ConnectionState, Decision, FrozenStream};
+use crate::http::handoff::{self, Admissions, ConnectionState, Decision, Handover};
 use crate::http::listener::Listener;
 use crate::http::stream::{Pause, ResponseBody, ResponseStream};
 
@@ -1005,11 +1005,11 @@ impl Connection {
         let state = proto::handoff::Stream {
             http: Some(http),
             request_id: request_id.to_owned(),
+            stopped_ns: 0,
             application: Some(application),
         };
         let descriptor = self.descriptor()?;
-        let frozen = FrozenStream::new(request_id.to_owned(), state, descriptor);
-        match registration.report(frozen).await {
+        match registration.report(Handover::new(state, descriptor)).await {
             Decision::Resume => {
                 // The carried bytes are written here, from where the socket
                 // left off, and the body goes on producing.
@@ -2551,7 +2551,6 @@ mod tests {
         let frozen = registry.pause().await.0;
         assert_eq!(frozen.len(), 1, "the response in flight froze");
         let frozen = frozen.into_iter().next().expect("one frozen response");
-        assert_eq!(frozen.request_id, "handoff-stream-1");
         assert_eq!(frozen.state.request_id, "handoff-stream-1");
         let http = frozen.state.http.as_ref().expect("the HTTP framing");
         assert!(http.keep_alive, "the connection was kept alive");
