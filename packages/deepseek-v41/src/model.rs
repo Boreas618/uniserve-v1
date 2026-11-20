@@ -106,20 +106,26 @@ impl Head {
             indices: rows,
             out: &mut gathered,
         })?;
-        let projected = self.projection.forward(&gathered, DType::F32)?;
-        drop(gathered);
+
+        self.project(&gathered)
+    }
+
+    /// The logits of `hidden`, its rows already gathered: FP32 `[rows, vocabulary]`.
+    fn project(&self, hidden: &Tensor) -> Result<Tensor> {
+        let rows = hidden.len();
+        let projected = self.projection.forward(hidden, DType::F32)?;
 
         // The group's shards of every row, side by side: rank `r`'s columns at `r · shard`.
         let shards = match self.ranks {
             1 => projected,
             ranks => {
                 let width = projected.width();
-                let mut shards = Tensor::temporary(&[rows.len(), width * ranks], DType::F32);
+                let mut shards = Tensor::temporary(&[rows, width * ranks], DType::F32);
                 collective::all_gather(Axis::Tensor, &projected, &mut shards)?;
                 shards
             }
         };
-        let mut logits = Tensor::temporary(&[rows.len(), self.vocabulary], DType::F32);
+        let mut logits = Tensor::temporary(&[rows, self.vocabulary], DType::F32);
         call::<VocabUnpad>(VocabUnpadArgs {
             projected: &shards,
             vocabulary: self.vocabulary,
@@ -278,6 +284,11 @@ impl Model for DeepseekV41 {
         let tokens = sample(&logits, sampling)?;
 
         Ok(Outputs::tokens(tokens).hidden(normalized))
+    }
+
+    /// The head's logits of normalized hidden rows, as the forward projects its chosen rows.
+    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.head.project(hidden)
     }
 }
 

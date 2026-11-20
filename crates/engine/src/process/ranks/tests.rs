@@ -112,7 +112,12 @@ fn succeeded(submission: crate::worker::Result<Submission>) {
 
 /// The ranks of `launch`'s process loaded onto the meta device to their division.
 pub(crate) fn loaded(launch: &EngineArgs) -> Vec<LoadedRank> {
-    let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
+    loaded_of(launch, models::qwen3::family::FAMILY)
+}
+
+/// [`loaded`] for a checkpoint of `family`.
+fn loaded_of(launch: &EngineArgs, family: nn::family::Family) -> Vec<LoadedRank> {
+    let registry = nn::family::Registry::new([family]).unwrap();
     let family =
         crate::process::family::resolve(&registry, Path::new(&launch.engine_config.model.model))
             .unwrap();
@@ -1673,6 +1678,122 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
         limit - reserved
     );
     assert!(reserved + slot_storage <= limit);
+}
+
+/// What the Storage Server and the device stated of case 4(a)'s Qwen3.6-35B-A3B rank on one GB200
+/// as it divided the GPU's quota (`artifacts/cases/bespoke/dev/failed/uniserve-qwen-mtp-quota/`,
+/// the division's line): the checkpoint's weights as the server retains them, and the process
+/// measured before its warm-up beside its pools and the server's storages.
+const QWEN36_RETAINED_WEIGHTS: u64 = 71_991_033_856;
+const QWEN36_PROCESS: u64 = 731_906_048;
+
+/// Case 4(a)'s deployment `qwen-mtp` (`artifacts/cases/bespoke/protocol.md`): one rank of one
+/// GB200 serving Qwen3.6-35B-A3B with its MTP layer drafting three tokens, at a context of 16384
+/// tokens and `mem_fraction_static` 0.85, with the daemon's defaults otherwise: 128 request
+/// slots, 20 log-probability candidates and the default graph buckets.
+fn qwen36_mtp_launch() -> EngineArgs {
+    let mut launch = launch();
+    let config = &mut launch.engine_config;
+
+    config.model.model = testkit::assets::QWEN3_6_35B_A3B
+        .snapshot()
+        .to_string_lossy()
+        .into_owned();
+    config.model.max_model_len = 16_384;
+    config.max_running_requests =
+        std::num::NonZeroUsize::new(proto::config::DEFAULT_MAX_RUNNING_REQUESTS).unwrap();
+    config.mem_fraction_static = 0.85;
+    config.max_logprobs = 20;
+    config.speculative.num_draft_tokens = 3;
+    config.cuda_graph = Default::default();
+    launch
+}
+
+/// The runner's regions hold what its buckets' forwards need: a prefill that scores its prompt
+/// projects every token's hidden state 64 rows at a time, so neither the region nor the shadow
+/// region holds the logits of every token of the top bucket (128 rows of 16384 tokens over a
+/// vocabulary of 248320, 16.3 GB in FP32). Case 4(a)'s drafting deployment of Qwen3.6-35B-A3B
+/// started on the meta device from the released checkpoint's headers therefore divides what a
+/// GB200's quota at 0.85 leaves beside its weights and its process: the fewest bytes its division
+/// takes fit, and it keeps every one of its 128 request slots.
+#[test]
+#[ignore = "reads the headers of the released Qwen3.6-35B-A3B checkpoint, which the repository does not hold"]
+fn the_drafting_qwen36_deployment_divides_a_gb200_s_quota_at_a_fraction_of_0_85() {
+    let launch = qwen36_mtp_launch();
+    let ranks = loaded_of(&launch, models::qwen3::family::HYBRID_FAMILY);
+    assert_eq!(ranks.len(), 1);
+    let rank = &ranks[0];
+    let text = rank.text().unwrap();
+    let model = text.model.as_ref();
+    let layout = std::sync::Arc::clone(service::lock(&text.cache).layout());
+
+    // The top bucket, and what its every token's logits would take.
+    assert_eq!(rank.model_runner.buckets().bounds(), (128, 16_384));
+    assert_eq!(model.vocabulary(), 248_320);
+    let every_token = 16_384 * 248_320 * 4;
+
+    let peaks = text.peaks;
+    eprintln!(
+        "qwen-mtp: region {}, shadow region {}, vision region {:?}",
+        peaks.graph,
+        peaks.shadow,
+        text.vision.map(|vision| vision.graph)
+    );
+    assert!(peaks.graph < every_token, "region {}", peaks.graph);
+    assert!(peaks.shadow < every_token, "shadow region {}", peaks.shadow);
+
+    // The fixed regions the start divides beside the request slots and the cache, as the start
+    // assembles them on a device of the GB200's allocation granularity.
+    let scratch_set = crate::process::ranks::rank::memory::scratch_bytes(
+        &text.config,
+        service::lock(&text.cache).config(),
+        GB200_GRANULARITY,
+    );
+    let shadows: Vec<u64> = std::iter::once(peaks.shadow + scratch_set)
+        .chain(text.vision.map(|vision| vision.shadow))
+        .collect();
+    let graphs: Vec<u64> = super::runner_peaks(peaks, text.vision)
+        .iter()
+        .map(|peaks| peaks.graph)
+        .collect();
+    let (graph, scratch) =
+        crate::memory::division::pool_bytes(GB200_GRANULARITY, &graphs, &shadows);
+    let mut regions = vec![("graph pool", graph), ("scratch pool", scratch)];
+    if text.vision.is_some() {
+        let images = rank.model_runner.image_rows(model);
+        regions.push(("buffer pool", super::encoder_bytes(model, images).unwrap()));
+        let features =
+            crate::runner::causal_lm::CausalLmRunner::image_bytes(&text.config, model).unwrap();
+        regions.push(("image features", features));
+    }
+    regions.push(("expert transport", 0));
+
+    // What the quota leaves the rank: its limit less the retained weights and the process.
+    let limit = crate::memory::client::quota_limit(GB200_BYTES, 0.85);
+    let unreserved = limit - QWEN36_RETAINED_WEIGHTS - QWEN36_PROCESS;
+    assert_eq!(unreserved, 95_490_146_304);
+
+    let fewest = rank
+        .model_runner
+        .fewest_bytes(unreserved, GB200_GRANULARITY, model, &layout, &regions)
+        .unwrap();
+    eprintln!("qwen-mtp: regions {regions:?}; fewest {fewest} of {unreserved}");
+    assert!(fewest <= unreserved, "fewest {fewest} of {unreserved}");
+
+    let host = crate::parallel::HostGroup::local(1).unwrap().remove(0);
+    let (slots, (units, _)) = rank
+        .model_runner
+        .divide_unreserved(
+            (unreserved, unreserved),
+            GB200_GRANULARITY,
+            &host,
+            model,
+            &layout,
+            &regions,
+        )
+        .unwrap();
+    eprintln!("qwen-mtp: request slots {slots}, cache units {units}");
+    assert_eq!(slots, 128);
 }
 
 /// The head of `launch`'s epoch on `server`, its session open over the layout of `ranks`, and

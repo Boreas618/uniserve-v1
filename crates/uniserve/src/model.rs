@@ -52,6 +52,22 @@ pub trait Model: Sized + 'static {
     /// One step of a batch. It depends on the batch's shape only, so a runner may capture it
     /// once and replay it.
     fn forward(&self, batch: &mut Batch<Self::State>) -> Result<Outputs>;
+
+    /// The logits of `hidden`, rows of the last hidden states a step returned
+    /// ([`Outputs::hidden`]): `[rows, vocabulary]` FP32, each row the distribution of the token
+    /// after its own.
+    ///
+    /// The base scores a prompt through it (a request's `prompt_logprobs`): the step chooses the
+    /// tokens of [`Batch::logits`] alone, and the base projects every prompt token's hidden state
+    /// a few rows at a time, so no step holds the logits of every token at once. Over a tensor
+    /// split every rank of the group is called with its copy of the same rows. A model that
+    /// scores no prompt keeps the default, which refuses.
+    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        let _ = hidden;
+        Err(crate::Error::new(
+            "the model computes no logits of hidden states, so it scores no prompt",
+        ))
+    }
 }
 
 /// What a request computes next: a function of the model and the tokens that wait for it. How

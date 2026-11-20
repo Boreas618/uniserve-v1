@@ -17,7 +17,7 @@
 //! | [`Column::Positions`] | I32 `[T]` | rotary positions | `0` |
 //! | [`Column::SlotMapping`] | U32 `[T]` | the cache slot each token writes ([`slot_mapping`]) | [`NO_SLOT`] |
 //! | [`Column::Targets`] | U32 `[T]` | the prompt token each token's logits score | [`NO_SLOT`] |
-//! | [`Column::TokenRows`] | U32 `[T]` | each token's own row, `0..T`: the logits rows of a model that scores every token in its own forward | its row |
+//! | [`Column::TokenRows`] | U32 `[T]` | each token's own row, `0..T`: the rows a drafter that computes its steps whole proposes from | its row |
 //! | [`Column::SeqLens`] | U32 `[R]` | keys visible to each row's last query | `0` |
 //! | [`Column::QueryOffsets`] | U32 `[R + 1]` | packed query offsets | the batch's token count |
 //! | [`Column::LogitsRows`] | U32 `[R]` | the hidden row each row's logits are computed from | `0` |

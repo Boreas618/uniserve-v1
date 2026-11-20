@@ -69,8 +69,10 @@ pub trait CausalLm {
         hidden: &Tensor,
     ) -> Result<Tensor>;
 
-    /// The logits of `hidden`, the rows of [`Self::forward`]'s result named by
-    /// [`TokenBatch::logits_rows`], which execution gathered: `[rows, vocabulary]` FP32.
+    /// The logits of `hidden`, rows of the last hidden states a step returned: the rows of
+    /// [`Self::forward`]'s result named by [`TokenBatch::logits_rows`], which execution
+    /// gathered, or a chunk of the hidden states of every token of a prefill that scores its
+    /// prompt, of either kind of model: `[rows, vocabulary]` FP32.
     ///
     /// # Errors
     ///
@@ -78,13 +80,13 @@ pub trait CausalLm {
     fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor>;
 
     /// One step computed whole by the model's own forward, for a model that does not compute
-    /// through [`Self::embed_input_ids`], [`Self::forward`] and [`Self::compute_logits`]: the
-    /// batch's token ids `ids` in, the last hidden states and each logits row's chosen token
-    /// out. The model chooses its tokens with `sample`, which execution supplies over `sampling`,
-    /// the batch's sampling parameters, and the logits of the hidden rows `logits` names: the
-    /// rows of [`TokenBatch::logits_rows`], or every token of a prefill that scores its prompt.
-    /// The contexts are lent as [`Self::forward`] takes them. `None` for a model of the three
-    /// methods.
+    /// its step through [`Self::embed_input_ids`] and [`Self::forward`]: the batch's token ids
+    /// `ids` in, the last hidden states and each logits row's chosen token out. The model
+    /// chooses its tokens with `sample`, which execution supplies over `sampling`, the batch's
+    /// sampling parameters, and the logits of the hidden rows `logits` names, the rows of
+    /// [`TokenBatch::logits_rows`]; a prefill that scores its prompt scores it after the step
+    /// through [`Self::compute_logits`]. The contexts are lent as [`Self::forward`] takes them.
+    /// `None` for a model of those methods.
     fn step(
         &self,
         batch: &TokenBatch,

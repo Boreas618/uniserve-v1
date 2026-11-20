@@ -334,15 +334,6 @@ impl Qwen4Exp {
             None => Ok(residual),
         }
     }
-
-    /// The logits of `rows`, rows of the streams `[rows, C · H]`, normalized and mixed by the
-    /// read-out first.
-    pub fn compute_logits(&self, rows: &Tensor) -> Result<Tensor> {
-        let mixer = &self.hyper_connection_mixer;
-        let (mixed, _) = mixer.mix(&mixer.norm(rows)?)?;
-
-        self.lm_head.project(&mixed)
-    }
 }
 
 impl Model for Qwen4Exp {
@@ -463,5 +454,14 @@ impl Model for Qwen4Exp {
         let tokens = sample(&logits, batch.sampling)?;
 
         Ok(Outputs::tokens(tokens).hidden(streams))
+    }
+
+    /// The logits of `rows`, rows of the streams `[rows, C · H]` the forward returns, normalized
+    /// and mixed by the read-out first.
+    fn compute_logits(&self, rows: &Tensor) -> Result<Tensor> {
+        let mixer = &self.hyper_connection_mixer;
+        let (mixed, _) = mixer.mix(&mixer.norm(rows)?)?;
+
+        self.lm_head.project(&mixed)
     }
 }
