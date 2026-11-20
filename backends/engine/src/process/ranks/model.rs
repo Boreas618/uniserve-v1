@@ -641,9 +641,8 @@ impl ModelRunner {
         if self.engine_config().load.format == "dummy" {
             Ok(nn::Checkpoint::config_only(self.checkpoint()))
         } else {
-            nn::Checkpoint::open(self.checkpoint()).with_context(|| {
-                format!("opening the checkpoint {}", self.checkpoint().display())
-            })
+            nn::Checkpoint::open(self.checkpoint())
+                .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
         }
     }
 

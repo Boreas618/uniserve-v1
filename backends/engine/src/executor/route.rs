@@ -56,7 +56,7 @@ use super::peers::Remote;
 use crate::worker::capture::Key;
 use crate::worker::completion::Submission;
 use crate::worker::{Error, Result};
-use crate::worker::{Sequences, Worker, alone};
+use crate::worker::{PassGate, Sequences, Worker, alone};
 use service::lock;
 
 /// A node's workers and peer links, by worker group, as the engine hands them its jobs.
@@ -572,15 +572,36 @@ impl Group {
             None => batch,
         };
 
-        for (index, worker) in self.workers.iter().enumerate() {
-            let runs = !pass
-                && named.is_none_or(|rank| rank as usize == index)
-                && worker.serves(&own.function);
+        let worker_runs: Vec<bool> = self
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(index, worker)| {
+                !pass
+                    && named.is_none_or(|rank| rank as usize == index)
+                    && worker.serves(&own.function)
+            })
+            .collect();
+        let running_count = worker_runs.iter().filter(|&&runs| runs).count();
+        let passing_count = worker_runs.len() - running_count;
+        // When a non-shadow batch runs on only a subset of this node's local ranks (e.g.,
+        // `encode_image` on rank 0 of a TP group), attach a `PassGate` so passing local ranks
+        // wait for the running rank(s) before launching the next collective step.
+        let (pass_gate, mut pass_guards) = if !shadow && running_count > 0 && passing_count > 0 {
+            let (gate, guards) = PassGate::new(running_count);
+            (Some(gate), guards)
+        } else {
+            (None, Vec::new())
+        };
 
+        for (worker, runs) in self.workers.iter().zip(worker_runs) {
             match (runs, shadow) {
                 (true, true) => running.push(worker.shadow(sequence, Arc::clone(&own))?),
-                (true, false) => running.push(worker.submit(sequence, Arc::clone(&own))?),
-                (false, _) => passing.push(worker.pass(sequence)?),
+                (true, false) => {
+                    let guard = pass_guards.pop();
+                    running.push(worker.submit_guarded(sequence, Arc::clone(&own), guard)?);
+                }
+                (false, _) => passing.push(worker.pass_guarded(sequence, pass_gate.clone())?),
             }
         }
 

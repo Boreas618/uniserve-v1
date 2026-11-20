@@ -501,9 +501,12 @@ impl WeightBinding {
                     continue;
                 }
                 if let Some((table, unit_bytes)) = lock(cache).segment_table(*region) {
-                    entry.1 = entry
-                        .1
-                        .saturating_add(own_tail_bytes(&table, unit_bytes, epoch));
+                    entry.1 = entry.1.saturating_add(own_tail_bytes(
+                        &table,
+                        unit_bytes,
+                        epoch,
+                        rank.min_cache_units,
+                    ));
                 }
             }
         }
@@ -566,6 +569,25 @@ impl WeightBinding {
         let (mut rooms, peers) = both(here, peers)?;
         rooms.extend(peers.into_iter().flatten());
         Ok(rooms)
+    }
+
+    /// Whether any rank of this binding (or any remote peer rank) runs on a GPU named in
+    /// `devices`.
+    ///
+    /// Returns `true` conservatively when this binding spans remote peers or when a local
+    /// device's UUID cannot be read, so a `MakeRoom` operation skips the serial operations
+    /// thread only when it is certain no rank touches any requested GPU.
+    pub(crate) fn touches_devices(&self, devices: &BTreeMap<[u8; 16], u64>) -> bool {
+        if !self.remotes.is_empty() {
+            return true;
+        }
+        self.ranks.iter().any(|rank| {
+            let rank = lock(rank);
+            match rank.device.uuid() {
+                Ok(uuid) => devices.contains_key(&uuid.0),
+                Err(_) => true,
+            }
+        })
     }
 
     /// [`Self::device_rooms`] of this process's ranks.

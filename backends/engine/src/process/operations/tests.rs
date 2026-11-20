@@ -18,7 +18,7 @@ use proto::config::{SchedulerConfig, WorkerGroupConfig};
 use proto::report::SchedulerStats;
 use proto::request::GenerationLimits;
 use service::lock;
-use storage::runtime::{self, Class, Open, Opened, Region, Segments, Medium};
+use storage::runtime::{self, Class, Medium, Open, Opened, Region, Segments};
 
 use super::at_boundary;
 use crate::executor::WorkerExecutor;

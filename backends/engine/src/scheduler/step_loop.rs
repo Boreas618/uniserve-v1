@@ -82,7 +82,12 @@ impl StepOutputs {
     pub fn accepted_tokens(&self) -> Vec<Token> {
         self.tokens
             .iter()
-            .zip(self.commit_mask.iter().copied().chain(std::iter::repeat(true)))
+            .zip(
+                self.commit_mask
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat(true)),
+            )
             .filter_map(|(&tok, keep)| keep.then_some(tok))
             .collect()
     }
@@ -164,7 +169,13 @@ impl AcceptOp for ScriptedAccept {
 /// Unified model step contract invoked by [`StepLoop`].
 pub trait StepModel {
     fn contexts(&self) -> Vec<ContextDecl>;
-    fn next(&self, request: u64, committed: usize, prompt_len: usize, generated: usize) -> Option<NextCall>;
+    fn next(
+        &self,
+        request: u64,
+        committed: usize,
+        prompt_len: usize,
+        generated: usize,
+    ) -> Option<NextCall>;
     fn forward(
         &self,
         request: u64,
@@ -327,8 +338,9 @@ impl StepLoop {
                     rank,
                 });
             }
-            self.requests
-                .take(ReqInput::ContextCommit { request: request_id });
+            self.requests.take(ReqInput::ContextCommit {
+                request: request_id,
+            });
             self.requests.take(ReqInput::RecordCommitPosOnly {
                 request: request_id,
             });
@@ -478,8 +490,9 @@ impl StepLoop {
                     .collect();
 
                 if accepted.is_empty() {
-                    self.requests
-                        .take(ReqInput::ContextCommit { request: work.request });
+                    self.requests.take(ReqInput::ContextCommit {
+                        request: work.request,
+                    });
                     self.requests.take(ReqInput::RecordCommitPosOnly {
                         request: work.request,
                     });
@@ -497,8 +510,9 @@ impl StepLoop {
                                 });
                             }
                         }
-                        self.requests
-                            .take(ReqInput::ContextCommit { request: work.request });
+                        self.requests.take(ReqInput::ContextCommit {
+                            request: work.request,
+                        });
                         let named_outputs = if idx + 1 == accepted.len() {
                             encoded_named.clone()
                         } else {
@@ -530,7 +544,8 @@ impl StepLoop {
                 self.executor.take(ExecutorInput::ReportEnded { rank });
             }
             while self.executor.next().is_some() {}
-            self.scheduler.take(SchedInput::Finished { group: batch.group });
+            self.scheduler
+                .take(SchedInput::Finished { group: batch.group });
             while let Some(out) = self.scheduler.next() {
                 if let SchedOutput::Ended(req) = out {
                     if let Some(next_call) = self.pending_calls.get(&req) {
@@ -630,7 +645,8 @@ mod tests {
                     drafts: Vec::new(),
                 })
             } else {
-                let drafts: Vec<Token> = (0..self.drafts_per_step).map(|i| 100 + i as u32).collect();
+                let drafts: Vec<Token> =
+                    (0..self.drafts_per_step).map(|i| 100 + i as u32).collect();
                 Some(NextCall {
                     function: "verify".to_owned(),
                     tokens: (1 + drafts.len()) as u32,
@@ -653,7 +669,9 @@ mod tests {
             let logits = [0.1, 0.9, 0.2, 0.3];
             let chosen_one = sample.sample(request, &logits);
             if call.drafts.is_empty() {
-                return Ok(StepOutputs::committed(vec![chosen_one]).with_output("survival", vec![1.0]));
+                return Ok(
+                    StepOutputs::committed(vec![chosen_one]).with_output("survival", vec![1.0])
+                );
             }
             let chosen = vec![chosen_one; call.drafts.len() + 1];
             let (agreed, mask) = accept.accept(&call.drafts, &chosen);
@@ -688,8 +706,12 @@ mod tests {
             tiers,
         );
         // Swap `sample` -> FixedSample(1000) and `accept` -> ScriptedAccept(3) (packages/mock!).
-        loop_.register_sample(Box::new(FixedSample { token: 1000 })).unwrap();
-        loop_.register_accept(Box::new(ScriptedAccept { accept: 3 })).unwrap();
+        loop_
+            .register_sample(Box::new(FixedSample { token: 1000 }))
+            .unwrap();
+        loop_
+            .register_accept(Box::new(ScriptedAccept { accept: 3 }))
+            .unwrap();
         loop_.seal();
 
         // 9-token prompt = 2 full blocks of 4 tokens + 1 final token: `Tier: mock` hits all 8
@@ -698,7 +720,10 @@ mod tests {
         let prefix = loop_
             .admit(1, vec![1, 2, 3, 4, 5, 6, 7, 8, 9], 42, &model)
             .unwrap();
-        assert_eq!(prefix, 8, "Tier: mock hits all full prompt prefix blocks without prefill");
+        assert_eq!(
+            prefix, 8,
+            "Tier: mock hits all full prompt prefix blocks without prefill"
+        );
 
         let faults = loop_.step(&model).unwrap();
         assert!(faults.is_empty());

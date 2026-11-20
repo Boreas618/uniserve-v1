@@ -141,6 +141,10 @@ pub(crate) struct EpochTarget {
     /// Whether the requests in flight at the switch continue with the state they reached
     /// where the target computes otherwise (`in_flight = keep`).
     pub(crate) keep: bool,
+    /// Serving replicas whose GPU memory fraction limit was raised ahead of the epoch switch so
+    /// the target epoch can reserve under its higher `mem_fraction_static` without violating S1;
+    /// restored if the epoch update rolls back or ends before committing.
+    pub(crate) raised_fractions: Vec<(usize, f64, std::collections::BTreeMap<String, f64>)>,
 }
 
 /// Keeps deployment updates and replica recovery out of a daemon handoff.
@@ -810,10 +814,9 @@ impl Replica {
         acknowledgement: Option<&proto::handoff::Acknowledgement>,
         record: Option<Request>,
     ) -> Result<RequestEvents, SubmitError> {
-        let client = self
-            .hold
-            .client()
-            .ok_or_else(|| SubmitError::Unavailable("adopted replica has no engine client".to_owned()))?;
+        let client = self.hold.client().ok_or_else(|| {
+            SubmitError::Unavailable("adopted replica has no engine client".to_owned())
+        })?;
         let stream = client.take_over(engine_request, consumed, acknowledgement)?;
         Ok(self.migrator.take_over(stream, consumed, record))
     }

@@ -48,12 +48,10 @@ use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Outputs;
 use uniserve::request::Request;
 
-use crate::memory::pool::Blocks;
 use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, StateField};
+use crate::memory::pool::Blocks;
 use crate::runner::model::{Images, StateViews};
-use host::{
-    ExchangedLayer, Files, Keys, Overwritten, Replaced, Select, ShapeHost, TensorHost,
-};
+use host::{ExchangedLayer, Files, Keys, Overwritten, Replaced, Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
@@ -194,7 +192,8 @@ impl Next {
         let (objects, host, checkpoint_handle) = ShapeHost::new(Arc::clone(&checkpoint))
             .with_format(load_format)
             .into_objects();
-        let mut registry = Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
+        let mut registry =
+            Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
         if !registry.resolves(MODEL, &architecture) {
             return Ok(None);
         }
@@ -359,7 +358,9 @@ pub(crate) fn load_with_format(
     load_format: &str,
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     if !serves_architecture(module, architecture)? {
-        return Err(refused(format!("no model is registered for {architecture}")));
+        return Err(refused(format!(
+            "no model is registered for {architecture}"
+        )));
     }
     let opened = if load_format == "dummy" {
         Arc::new(nn::Checkpoint::config_only(checkpoint.root()))
@@ -373,7 +374,9 @@ pub(crate) fn load_with_format(
     let mut shapes =
         Registry::with_builtins(module, shape_objects, Budget::MODEL).map_err(refused)?;
     if !shapes.resolves(MODEL, architecture) {
-        return Err(refused(format!("no model is registered for {architecture}")));
+        return Err(refused(format!(
+            "no model is registered for {architecture}"
+        )));
     }
     let contexts = forward_one_token(
         &mut shapes,
@@ -449,7 +452,9 @@ pub(crate) fn load_with_format(
     let mut registry =
         Registry::with_builtins(served.as_ref(), tensor_objects, Budget::MODEL).map_err(refused)?;
     if !registry.resolves(MODEL, architecture) {
-        return Err(refused(format!("no model is registered for {architecture}")));
+        return Err(refused(format!(
+            "no model is registered for {architecture}"
+        )));
     }
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
@@ -485,7 +490,7 @@ pub(crate) fn load_with_format(
     };
     // Each routed block's experts are held in the slots its order states, the checkpoint's order
     // when the deployment states none.
-    let held = lock(&tensor_host).hold_experts(&experts);
+    let held = lock(&tensor_host).hold_experts(&experts, &routed_blocks);
     lock(&tensor_host).end_lending(registry.objects_mut().handles_mut());
     // Every tensor created during `open` is published read-only from here on.
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
@@ -1159,8 +1164,7 @@ impl PackageModel {
                         inert()
                     } else {
                         let past = host.lend(handles, batch.seq_lens.clone(), Access::Read);
-                        let present =
-                            host.lend(handles, batch.slot_mapping.clone(), Access::Write);
+                        let present = host.lend(handles, batch.slot_mapping.clone(), Access::Write);
                         appended = Some(present);
                         contexts.push((name.clone(), past, present));
                         continue;
@@ -1277,12 +1281,10 @@ impl PackageModel {
             let lent = lock(&loaded.host)
                 .prepare_logits(loaded.registry.objects_mut().handles_mut(), hidden);
 
-            let computed: Result<u32, _> = loaded.registry.call(
-                MODEL,
-                &model.architecture,
-                COMPUTE_LOGITS,
-                &(handle, lent),
-            );
+            let computed: Result<u32, _> =
+                loaded
+                    .registry
+                    .call(MODEL, &model.architecture, COMPUTE_LOGITS, &(handle, lent));
             let logits = computed.map_err(refused).and_then(|logits| {
                 lock(&loaded.host)
                     .take(loaded.registry.objects_mut().handles_mut(), logits)
@@ -1573,7 +1575,10 @@ mod tests {
             panic!("{backings:?}");
         };
         let planes = kv.planes.expect("kv attention planes");
-        assert_eq!((planes.layers, planes.kv_heads, planes.head_dim), (4, 8, 128));
+        assert_eq!(
+            (planes.layers, planes.kv_heads, planes.head_dim),
+            (4, 8, 128)
+        );
         assert!(gdn.is_overwrite());
         assert_eq!(gdn.fields.len(), 3);
         for fields in &gdn.fields {

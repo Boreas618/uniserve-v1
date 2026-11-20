@@ -569,8 +569,12 @@ impl Slots {
             if new.history.is_empty() {
                 self.zero(Table::Counts, u64::from(own) * row_bytes, self.vocabulary)?;
             } else {
-                let row =
-                    crate::batch::columns::count_row(self.slots, self.vocabulary, own, &new.history)?;
+                let row = crate::batch::columns::count_row(
+                    self.slots,
+                    self.vocabulary,
+                    own,
+                    &new.history,
+                )?;
                 self.write(Table::Counts, u64::from(own) * row_bytes, &row)?;
             }
 

@@ -23,7 +23,7 @@
 
 use proto::request::Lend;
 use storage::runtime::{self, Completion, Lender, OwnerId};
-use uniserve::kv::{Found, Handoff, Path, Medium, Transport};
+use uniserve::kv::{Found, Handoff, Medium, Path, Transport};
 
 use super::super::{Blocks, Request, WorkerGroup};
 use super::tables::{commit, kv_group, kv_owner, shapes, state_position, state_shape, whole_lend};
@@ -168,7 +168,7 @@ impl Kv {
                 state_shape(request, step.groups),
             ))
             .collect();
-        request.blocks = vec![Blocks::default(); shapes.len()];
+        request.blocks = vec![Blocks::default(); self.classes.len()];
         (request.live, request.live_asked) = (0, 0);
         request.num_cached_tokens = 0;
         request.num_host_tokens = 0;
@@ -267,8 +267,11 @@ impl Kv {
         }
         request.num_cached_tokens = reached;
 
-        // The first chunk's blocks, from where the request continues.
+        // The first chunk's blocks, from where the request continues, plus encoder outputs for
+        // any image not yet covered by `reached` (for example, a partial lend rewound to a state
+        // checkpoint before an image).
         let mut blocks = request.blocks.clone();
+        self.encoder_asks_from(request, reached, &mut blocks, &mut follow, step.groups);
         self.first_call_asks(request, (owner, reached), (&mut blocks, &mut follow), step);
         request.blocks = blocks;
         follow

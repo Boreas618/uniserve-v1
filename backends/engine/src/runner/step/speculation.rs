@@ -98,23 +98,23 @@ use crate::memory::pool::Blocks;
 use std::sync::Arc;
 
 use crate::batch::philox::DrawAddress;
-use std::borrow::Cow;
 use crate::batch::{Batch, CallOutput, CallStatus, Columns, DraftWork, Row, Rows};
 use nn::{NO_SLOT, TokenBatch, functional};
 use platform::Stream;
 use proto::module::commit::{COMMIT_FIELDS, column, mode};
 use proto::module::sampler::PARAMETER_COLUMNS;
+use std::borrow::Cow;
 use tensor::{DType, Shape, Tensor};
 
 use super::columns::{self, Column, Layout, slot_row};
 use super::{StepRunner, history_ids, write_rows};
+use crate::batch::columns as batch_columns;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::pool::CacheLayout;
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::model::StateViews;
-use crate::batch::columns as batch_columns;
 use ops::allocator::ALIGNMENT;
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 
@@ -574,28 +574,25 @@ pub(crate) fn verifies(columns: &Columns, drafts: u32) -> Result<bool> {
     Ok(true)
 }
 
-/// The columns of a verification batch with one row per token: each token attends as the
-/// decode step at its position and samples the position after it.
-///
-/// A row of `n` tokens whose last query sees `end` keys becomes `n` rows of one token, token
-/// `j` seeing `end - (n - 1 - j)` keys, on its row's slot, with its row's parameters and
-/// adjustments, and drawing at the address of the position after it in its request's stream.
-/// The calls keep their order and own their tokens' rows; the commit table stays one row per
-/// call, and the tokens keep their order and cache positions.
-pub(crate) fn token_rows(columns: &Columns) -> Columns {
+/// The columns of a verification batch with one uniform `(drafts + 1)`-token slice per call:
+/// call `index` occupies token slots `[index * width .. (index + 1) * width]` so multi-query
+/// generation attention (`mMaxSeqLenQ = drafts + 1`) reads each sequence's KV cache once for all
+/// its verification tokens while sampling still runs over every token slot.
+pub(crate) fn token_rows(columns: &Columns, drafts: usize) -> Columns {
     let rows = &columns.rows;
-    let tokens = rows.tokens();
-    let width = PARAMETER_COLUMNS as usize;
+    let width = drafts + 1;
+    let param_width = PARAMETER_COLUMNS as usize;
+    let total_tokens = rows.calls.len() * width;
 
     let mut expanded = Columns {
         rows: Rows {
-            positions: rows.positions.clone(),
-            cache_positions: rows.cache_positions.clone(),
-            query_offsets: (0..=tokens as i32).collect(),
-            logits_rows: (0..tokens as i32).collect(),
+            positions: Vec::with_capacity(total_tokens),
+            cache_positions: Vec::with_capacity(total_tokens),
+            query_offsets: (0..=total_tokens as i32).collect(),
+            logits_rows: (0..total_tokens as i32).collect(),
             ..Rows::default()
         },
-        input_ids: columns.input_ids.clone(),
+        input_ids: Vec::with_capacity(total_tokens),
         commit: columns.commit.clone(),
         checkpoints: columns.checkpoints.clone(),
         page_size: columns.page_size,
@@ -603,43 +600,70 @@ pub(crate) fn token_rows(columns: &Columns) -> Columns {
         ..Columns::default()
     };
 
-    let mut biased = Vec::new();
-    let mut banned = Vec::new();
+    let mut biased = Vec::with_capacity(total_tokens);
+    let mut banned = Vec::with_capacity(total_tokens);
 
-    for call in &rows.calls {
+    for (index, call) in rows.calls.iter().enumerate() {
         let row = call.rows.start as usize;
-        let span = |index: usize| rows.query_offsets.get(index).copied().unwrap_or(0).max(0);
+        let span = |at: usize| rows.query_offsets.get(at).copied().unwrap_or(0).max(0);
         let (first, last) = (span(row), span(row + 1));
+        let real_len = ((last - first).max(0) as usize).min(width);
 
         let end = rows.seq_lens.get(row).copied().unwrap_or(0);
         let start = rows.positions.get(first as usize).copied().unwrap_or(0);
         let key = columns.draws.get(row).map_or(0, |draw| draw.key);
 
-        for token in first..last {
+        for ahead in 0..real_len {
+            let token = first as usize + ahead;
+            expanded
+                .rows
+                .positions
+                .push(rows.positions.get(token).copied().unwrap_or(0));
+            expanded
+                .rows
+                .cache_positions
+                .push(rows.cache_positions.get(token).copied().unwrap_or(-1));
+            expanded
+                .input_ids
+                .push(columns.input_ids.get(token).copied().unwrap_or(0));
             expanded
                 .rows
                 .seq_lens
-                .push((end + 1 - (last - token)).max(0));
+                .push((end + 1 - (real_len - ahead) as i32).max(0));
             expanded
                 .slots
                 .push(columns.slots.get(row).copied().unwrap_or(-1));
             expanded.parameters.extend(
                 columns
                     .parameters
-                    .get(row * width..(row + 1) * width)
+                    .get(row * param_width..(row + 1) * param_width)
                     .unwrap_or(&NO_PARAMETERS),
             );
             expanded.draws.push(DrawAddress {
                 key,
-                position: (start.max(0) + (token - first) + 1) as u64,
+                position: (start.max(0) + ahead as i32 + 1) as u64,
             });
 
             biased.push(columns.biased.get(row).copied().unwrap_or(false));
             banned.push(columns.banned.get(row).cloned().unwrap_or_default());
         }
 
+        // Pad any call with fewer than `drafts` proposals to the uniform `drafts + 1` stride.
+        for _ in real_len..width {
+            expanded.rows.positions.push(0);
+            expanded.rows.cache_positions.push(-1);
+            expanded.input_ids.push(0);
+            expanded.rows.seq_lens.push(0);
+            expanded.slots.push(-1);
+            expanded.parameters.extend(&NO_PARAMETERS);
+            expanded.draws.push(DrawAddress::default());
+            biased.push(false);
+            banned.push(Vec::new());
+        }
+
+        let slot_base = (index * width) as u32;
         expanded.rows.calls.push(Row {
-            rows: first as u32..last as u32,
+            rows: slot_base..slot_base + real_len as u32,
             ..call.clone()
         });
     }
@@ -723,25 +747,13 @@ pub(crate) fn fill_verification(
     block: &mut [u8],
 ) -> Result<Vec<u32>> {
     let drafts = layout.drafts();
+    let stride_q = drafts + 1;
     let (bucket_rows, bucket_tokens) = (bucket.rows as usize, bucket.tokens as usize);
-    if drafts == 0 || bucket_tokens != bucket_rows * (drafts + 1) {
+    if drafts == 0 || bucket_tokens != bucket_rows * stride_q {
         return Err(Error::Invariant(format!(
             "bucket {bucket} is no verification of {drafts} drafts a row"
         )));
     }
-
-    // Each token is an attention row and a sampling row.
-    let rows_of_tokens = Bucket::prefill(bucket.tokens, bucket.tokens, bucket.mode);
-    let masks = columns::fill(
-        layout,
-        slots,
-        vocabulary,
-        expanded,
-        &rows_of_tokens,
-        mapping,
-        None,
-        block,
-    )?;
 
     let rows = &columns.rows;
     let calls = rows.calls.len();
@@ -758,6 +770,60 @@ pub(crate) fn fill_verification(
         (offset(row), offset(row + 1).min(tokens))
     };
 
+    // Align `mapping` onto the uniform `stride_q = drafts + 1` layout matching `expanded`.
+    let already_aligned = mapping.is_empty()
+        || rows.calls.iter().enumerate().all(|(index, call)| {
+            let (first, last) = span(call);
+            first == index * stride_q && last == (index + 1) * stride_q
+        });
+    let aligned_buf;
+    let aligned_mapping: &[u32] = if already_aligned {
+        mapping
+    } else {
+        let mut buf = vec![NO_SLOT; calls * stride_q];
+        for (index, call) in rows.calls.iter().enumerate() {
+            let (first, last) = span(call);
+            let real_len = (last - first).min(stride_q);
+            for ahead in 0..real_len {
+                if let Some(&slot) = mapping.get(first + ahead) {
+                    buf[index * stride_q + ahead] = slot;
+                }
+            }
+        }
+        aligned_buf = buf;
+        &aligned_buf
+    };
+
+    // Each token is a sampling row, laid out at uniform stride `drafts + 1` per sequence.
+    let rows_of_tokens = Bucket::prefill(bucket.tokens, bucket.tokens, bucket.mode);
+    let masks = columns::fill(
+        layout,
+        slots,
+        vocabulary,
+        expanded,
+        &rows_of_tokens,
+        aligned_mapping,
+        None,
+        block,
+    )?;
+
+    // ---- Write per-sequence attention columns (`TableRows`, `SeqLens`, `QueryOffsets`) ----
+    // Grouped-Q generation FMHA reads `bucket_rows` sequences of `max_q_len = drafts + 1`
+    // contiguous queries each, scanning the KV cache once per sequence instead of `drafts + 1`x.
+    layout
+        .slice_mut::<u32>(block, Column::TableRows, bucket_rows)?
+        .fill(slots);
+    layout
+        .slice_mut::<u32>(block, Column::SeqLens, bucket_rows)?
+        .fill(0);
+    {
+        let query_offsets =
+            layout.slice_mut::<u32>(block, Column::QueryOffsets, bucket_rows + 1)?;
+        for (r, dst) in query_offsets.iter_mut().enumerate() {
+            *dst = (r * stride_q) as u32;
+        }
+    }
+
     // ---- Write verification columns directly in-place into `block` ----
 
     let stride = layout.rows();
@@ -766,7 +832,7 @@ pub(crate) fn fill_verification(
 
     layout
         .slice_mut::<u32>(block, Column::StateOffsets, bucket_rows + 1)?
-        .fill(tokens as u32);
+        .fill((calls * stride_q) as u32);
     layout
         .slice_mut::<u32>(block, Column::StateLens, bucket_rows)?
         .fill(0);
@@ -783,7 +849,7 @@ pub(crate) fn fill_verification(
         .slice_mut::<u32>(block, Column::Extras, bucket_tokens * drafts)?
         .fill(NO_SLOT);
     layout
-        .slice_mut::<u32>(block, Column::Windows, bucket_rows * (drafts + 1))?
+        .slice_mut::<u32>(block, Column::Windows, bucket_rows * stride_q)?
         .fill(NO_SLOT);
     layout
         .slice_mut::<u32>(block, Column::DraftTokens, bucket_rows * drafts)?
@@ -825,6 +891,8 @@ pub(crate) fn fill_verification(
         }
     }
 
+    let table_rows_off = layout.offset(Column::TableRows) as usize;
+    let seq_lens_off = layout.offset(Column::SeqLens) as usize;
     let state_offsets_off = layout.offset(Column::StateOffsets) as usize;
     let state_lens_off = layout.offset(Column::StateLens) as usize;
     let state_slots_off = layout.offset(Column::StateSlots) as usize;
@@ -852,27 +920,45 @@ pub(crate) fn fill_verification(
     for (index, call) in rows.calls.iter().enumerate() {
         let row = call.rows.start as usize;
         let (first, last) = span(call);
+        let real_len = (last - first).min(stride_q);
+        let pad = stride_q - real_len;
+        let slot_base = index * stride_q;
 
-        write_u32(block, state_offsets_off, index, first as u32);
+        write_u32(block, state_offsets_off, index, slot_base as u32);
         let seq_len = rows
             .seq_lens
             .get(row)
             .map_or(0, |length| (*length).max(0) as u32);
-        write_u32(block, state_lens_off, index, seq_len);
-        write_u32(block, firsts_off, index, first as u32);
+        // When `real_len < stride_q`, shifting `seq_len` by `pad` keeps every real query `j <
+        // real_len` attending to exact keys `0 .. seq_len - (real_len - 1 - j)` under uniform
+        // `mMaxSeqLenQ = stride_q`, and keeps `start = padded_len - stride_q = seq_len - real_len`
+        // exact for recurrent state operators.
+        let padded_len = if real_len > 0 {
+            seq_len.saturating_add(pad as u32)
+        } else {
+            0
+        };
+        write_u32(block, seq_lens_off, index, padded_len);
+        write_u32(block, state_lens_off, index, padded_len);
+        write_u32(block, firsts_off, index, slot_base as u32);
 
         let own = match columns.slots.get(row).copied().map(u32::try_from) {
             Some(Ok(slot)) => Some(slot_row(slot, slots)?),
             _ => None,
         };
+        write_u32(block, table_rows_off, index, own.unwrap_or(slots));
         write_u32(block, state_slots_off, index, own.unwrap_or(NO_SLOT));
 
         // The row's drafts are its tokens after its first; read directly without heap Vec.
-        let ids = columns.input_ids.get(first..last).unwrap_or_default();
+        let ids = columns
+            .input_ids
+            .get(first..first + real_len)
+            .unwrap_or_default();
         let drafted_slice = ids.get(1..).unwrap_or_default();
         let drafted_len = drafted_slice.len();
 
-        for (ahead, token) in (first..last).enumerate() {
+        for ahead in 0..real_len {
+            let token = slot_base + ahead;
             if let Some(&draft_id) = drafted_slice.get(ahead) {
                 write_u32(block, drafts_off, token, draft_id.max(0) as u32);
             }
@@ -896,8 +982,8 @@ pub(crate) fn fill_verification(
             write_u32(
                 block,
                 windows_off,
-                index * (drafts + 1) + offset,
-                (first + offset.min(drafted_len)) as u32,
+                index * stride_q + offset,
+                (slot_base + offset.min(drafted_len)) as u32,
             );
         }
         for (k, &draft_id) in drafted_slice.iter().enumerate() {
@@ -1048,7 +1134,13 @@ pub(crate) fn fill_drafter(
     let mut entry_steps = vec![1_u32; bucket_tokens];
     let mut draft_slots = vec![NO_SLOT; bucket_tokens];
 
-    let mut state_offsets = vec![tokens as u32; bucket_rows + 1];
+    let stride_q = drafts + 1;
+    let state_end = if verify {
+        (sequences * stride_q) as u32
+    } else {
+        tokens as u32
+    };
+    let mut state_offsets = vec![state_end; bucket_rows + 1];
     let mut lens = vec![0_u32; bucket_rows];
     let mut pages = Vec::with_capacity(bucket_rows * layout.pages());
 
@@ -1076,24 +1168,31 @@ pub(crate) fn fill_drafter(
         let (page, _, written) = tables.get(row).unwrap_or(&empty);
         let work = row_work(columns, row);
 
-        state_offsets[row] = first as u32;
-        if last > first {
-            lens[row] = position(last - 1)? + 1;
-        }
-
         // The entry of the batch's token that the row's first proposal continues from, before
         // the length a verification agreed.
-        let base = if verify {
-            for (ahead, token) in (first..last).enumerate() {
-                next_rows[token] = token as u32;
-                entry_rows[token] = row as u32;
-                entry_steps[token] = ahead as u32;
-                draft_slots[token] = pool.slot(*page, written, position(token)?);
+        let (base, first_pos_token) = if verify {
+            let slot_base = row * stride_q;
+            let real_len = (last - first).min(stride_q);
+            let pad = stride_q - real_len;
+            state_offsets[row] = slot_base as u32;
+            if real_len > 0 {
+                lens[row] = position(first + real_len - 1)? + 1 + pad as u32;
+            }
+            for ahead in 0..real_len {
+                let dst = slot_base + ahead;
+                next_rows[dst] = dst as u32;
+                entry_rows[dst] = row as u32;
+                entry_steps[dst] = ahead as u32;
+                draft_slots[dst] = pool.slot(*page, written, position(first + ahead)?);
             }
             proposal_rows[row] = row as u32;
 
-            (last > first).then_some(first)
+            ((real_len > 0).then_some(slot_base), first)
         } else {
+            state_offsets[row] = first as u32;
+            if last > first {
+                lens[row] = position(last - 1)? + 1;
+            }
             let entries =
                 last_entry(rows, row, work.lookahead).map_or(0, |entry| entry + 1 - first);
 
@@ -1110,14 +1209,17 @@ pub(crate) fn fill_drafter(
                     next_ids[token] = work.lookahead.unwrap_or(0).min(vocabulary - 1);
                 }
             }
-            (entries > 0).then(|| first + entries - 1)
+            (
+                (entries > 0).then(|| first + entries - 1),
+                first + entries.saturating_sub(1),
+            )
         };
 
         let Some(base) = base else {
             continue;
         };
         last_entries[row] = base as u32;
-        let start = position(base)?;
+        let start = position(first_pos_token)?;
 
         for cell in 0..2 * drafts - 1 {
             chain_slots[row * cells + cell] = pool.slot(*page, written, start + cell as u32 + 1);
@@ -1133,7 +1235,7 @@ pub(crate) fn fill_drafter(
             }
         }
     }
-    state_offsets[sequences..].fill(tokens as u32);
+    state_offsets[sequences..].fill(state_end);
 
     for row in 0..bucket_rows {
         let (page, read, _) = tables.get(row).unwrap_or(&empty);
@@ -1253,9 +1355,15 @@ pub(crate) fn fill_drafter_fast(
     layout
         .slice_mut::<u32>(block, Column::TokenCap, bucket_tokens)?
         .fill(vocabulary - 1);
+    let stride_q = drafts + 1;
+    let state_end = if verify {
+        (sequences * stride_q) as u32
+    } else {
+        tokens as u32
+    };
     layout
         .slice_mut::<u32>(block, Column::StateOffsets, bucket_rows + 1)?
-        .fill(tokens as u32);
+        .fill(state_end);
     layout
         .slice_mut::<u32>(block, Column::DraftLens, bucket_rows)?
         .fill(0);
@@ -1334,23 +1442,35 @@ pub(crate) fn fill_drafter_fast(
             row_work(columns, row)
         };
 
-        write_u32(block, state_offsets_off, row, first as u32);
-        if last > first {
-            write_u32(block, draft_lens_off, row, position(last - 1)? + 1);
-        }
-
-        let base = if verify {
-            for (ahead, token) in (first..last).enumerate() {
-                write_u32(block, next_rows_off, token, token as u32);
-                write_u32(block, entry_rows_off, token, row as u32);
-                write_u32(block, entry_steps_off, token, ahead as u32);
-                let ds = slot_write(slot, position(token)?)?;
-                write_u32(block, draft_slots_off, token, ds);
+        let (base, first_pos_token) = if verify {
+            let slot_base = row * stride_q;
+            let real_len = (last - first).min(stride_q);
+            let pad = stride_q - real_len;
+            write_u32(block, state_offsets_off, row, slot_base as u32);
+            if real_len > 0 {
+                write_u32(
+                    block,
+                    draft_lens_off,
+                    row,
+                    position(first + real_len - 1)? + 1 + pad as u32,
+                );
+            }
+            for ahead in 0..real_len {
+                let dst = slot_base + ahead;
+                write_u32(block, next_rows_off, dst, dst as u32);
+                write_u32(block, entry_rows_off, dst, row as u32);
+                write_u32(block, entry_steps_off, dst, ahead as u32);
+                let ds = slot_write(slot, position(first + ahead)?)?;
+                write_u32(block, draft_slots_off, dst, ds);
             }
             write_u32(block, proposal_rows_off, row, row as u32);
 
-            (last > first).then_some(first)
+            ((real_len > 0).then_some(slot_base), first)
         } else {
+            write_u32(block, state_offsets_off, row, first as u32);
+            if last > first {
+                write_u32(block, draft_lens_off, row, position(last - 1)? + 1);
+            }
             let entries =
                 last_entry(rows, row, work.lookahead).map_or(0, |entry| entry + 1 - first);
 
@@ -1377,14 +1497,17 @@ pub(crate) fn fill_drafter_fast(
                     );
                 }
             }
-            (entries > 0).then(|| first + entries - 1)
+            (
+                (entries > 0).then(|| first + entries - 1),
+                first + entries.saturating_sub(1),
+            )
         };
 
         let Some(base) = base else {
             continue;
         };
         write_u32(block, last_entries_off, row, base as u32);
-        let start = position(base)?;
+        let start = position(first_pos_token)?;
 
         for cell in 0..2 * drafts - 1 {
             let cs = slot_write(slot, start + cell as u32 + 1)?;
@@ -1506,12 +1629,11 @@ impl StepRunner {
 
         // A paired forward commits nothing: the slots' state is the serving requests'.
         let calls = batch.columns.rows.calls.len();
-        let inert =
-            batch_columns::commit_table(
-                &batch_columns::inert_commit(calls),
-                calls,
-                self.layout.rows(),
-            )?;
+        let inert = batch_columns::commit_table(
+            &batch_columns::inert_commit(calls),
+            calls,
+            self.layout.rows(),
+        )?;
         self.layout.put(&mut self.inputs, Column::Commit, &inert)?;
 
         if let Some(class) = self.config.state_class {
@@ -1544,14 +1666,32 @@ impl StepRunner {
         let advanced = self.column(Column::AdvancedFrames, (rows, frames))?;
 
         // Each field spans as many frames of a block as its state holds; a row on no block
-        // names no frame, which the gather reads as zero and the scatter skips.
+        // names no frame, which the gather reads as zero and the scatter skips. Cache the
+        // flattened index vectors by unique frame count `held` so recurrent layers sharing a
+        // field width reuse one gather/cast instead of re-emitting copy_strided per layer.
         let fields = crate::memory::context::state_layers(&self.model.contexts());
+        let mut indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
+            std::collections::BTreeMap::new();
         let views = from.iter().flatten().zip(into.iter().flatten());
         for ((source, target), field) in views.zip(fields.iter().flatten()) {
             let held = field_frames(source, field);
-            let read = live.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
-            let written = advanced.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
-            write_rows(target, &written, &source.index_select(&read, 0)?)?;
+            let (read, written) = match indices.entry(held) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let read = live
+                        .narrow(1, 0, held)?
+                        .contiguous()?
+                        .flatten_all()?
+                        .view(DType::I32)?;
+                    let written = advanced
+                        .narrow(1, 0, held)?
+                        .contiguous()?
+                        .flatten_all()?
+                        .view(DType::I32)?;
+                    entry.insert((read, written))
+                }
+            };
+            functional::copy_rows_(target, written, source, read)?;
         }
         Ok(())
     }
@@ -1581,7 +1721,9 @@ impl StepRunner {
         }
 
         let slots = self.column(Column::Slots, tokens)?;
-        let pages = self.verified_pages(&self.column(Column::TableRows, tokens)?)?;
+        // One page-table row per sequence (not per token) so grouped-Q trtllm-gen generation FMHA
+        // attends all `drafts + 1` query tokens of each sequence in a single KV cache pass.
+        let pages = self.verified_pages(&self.column(Column::TableRows, rows)?)?;
         let ids = self.column(Column::InputIds, tokens)?;
 
         // A model that reads token ids reads the two ids before each token: its request's
@@ -1613,8 +1755,8 @@ impl StepRunner {
             token_history: contexts.clone(),
             positions: self.column(Column::Positions, tokens)?,
             slot_mapping: self.column(Column::SlotMapping, tokens)?,
-            seq_lens: self.column(Column::SeqLens, tokens)?,
-            query_offsets: self.column(Column::QueryOffsets, tokens + 1)?,
+            seq_lens: self.column(Column::SeqLens, rows)?,
+            query_offsets: self.column(Column::QueryOffsets, rows + 1)?,
             logits_rows: self.column(Column::LogitsRows, tokens)?,
             decode: true,
             page_size: self.config.page_size,
@@ -1744,15 +1886,27 @@ impl StepRunner {
                 .index_select(&last, 0)?;
             let written = self.column(Column::StateFrames, (rows, frames))?;
             let fields = crate::memory::context::state_layers(&self.model.contexts());
+            let mut indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
+                std::collections::BTreeMap::new();
             for (view, field) in views.iter().flatten().zip(fields.iter().flatten()) {
                 let held = field_frames(view, field);
-                let from = read.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
-                let into = written
-                    .narrow(1, 0, held)?
-                    .contiguous()?
-                    .flatten_all()?
-                    .to_dtype(DType::I32)?;
-                functional::place_rows_(view, &into, &view.index_select(&from, 0)?)?;
+                let (from, into) = match indices.entry(held) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let from = read
+                            .narrow(1, 0, held)?
+                            .contiguous()?
+                            .flatten_all()?
+                            .view(DType::I32)?;
+                        let into = written
+                            .narrow(1, 0, held)?
+                            .contiguous()?
+                            .flatten_all()?
+                            .view(DType::I32)?;
+                        entry.insert((from, into))
+                    }
+                };
+                functional::copy_rows_(view, into, view, from)?;
             }
         }
 
@@ -1852,9 +2006,13 @@ impl StepRunner {
     /// proposal of each chained step for every row, `[rows]` U32.
     pub(super) fn forward_drafter(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
         let speculation = self.speculating()?;
-        let drafter = self.model.has_drafter().then_some(&*self.model).ok_or(Error::State(
-            "a speculating runner's model carries its drafter",
-        ))?;
+        let drafter = self
+            .model
+            .has_drafter()
+            .then_some(&*self.model)
+            .ok_or(Error::State(
+                "a speculating runner's model carries its drafter",
+            ))?;
         let lent = speculation
             .draft
             .as_ref()
@@ -1901,7 +2059,7 @@ impl StepRunner {
             seq_lens: lens.clone(),
             query_offsets: self.column(Column::StateOffsets, rows + 1)?,
             logits_rows: lens,
-            decode: false,
+            decode: bucket.is_verify_draft(),
             page_size: speculation.pool.page,
             num_tokens: bucket.tokens,
             max_kv_len: self.config.max_kv_len,

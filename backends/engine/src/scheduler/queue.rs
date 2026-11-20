@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use proto::request::RequestId;
 use storage::Key;
-use storage::runtime::{self, Cause, Completion, GroupId, OwnerId, Medium};
+use storage::runtime::{self, Cause, Completion, GroupId, Medium, OwnerId};
 
 use crate::batch::Batch;
 
@@ -1693,10 +1693,9 @@ fn stamps_slice(request: &runtime::Request) -> &[(GroupId, u64)] {
 /// every entry in `Scheduler::stamping` on each returned stamp.
 fn same_request_ignoring_stamps(lhs: &runtime::Request, rhs: &runtime::Request) -> bool {
     match (lhs, rhs) {
-        (
-            runtime::Request::Detach { owner: a, .. },
-            runtime::Request::Detach { owner: b, .. },
-        ) => a == b,
+        (runtime::Request::Detach { owner: a, .. }, runtime::Request::Detach { owner: b, .. }) => {
+            a == b
+        }
         (
             runtime::Request::Release {
                 owner: a_o,

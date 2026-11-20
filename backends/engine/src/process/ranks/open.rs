@@ -678,7 +678,9 @@ fn open_media_memory(
     let shadows: Vec<u64> = video.peaks.iter().map(|(_, peaks)| peaks.shadow).collect();
     let pools = division::pool_bytes(granularity, &graphs, &shadows);
     let media = BufferMemory::device_bytes(units, slots, video.row, video.granularity);
-    let tables = store.as_deref().map_or(0, crate::memory::weights::WeightStore::table_bytes);
+    let tables = store
+        .as_deref()
+        .map_or(0, crate::memory::weights::WeightStore::table_bytes);
     model_runner.media_division(client, device, pools, media, video.buffers, tables)?;
     let resident = BufferMemory::device_bytes(0, slots, video.row, video.granularity);
     let regions: Vec<(RunnerId, u64)> = video
@@ -1179,8 +1181,7 @@ pub(crate) fn spawn(
                     "the rank's runner was spawned already, or the rank was never opened",
                 )?;
                 if let Some(barrier) = barriers.get(id) {
-                    crate::runner::Forward::graphs(&runner)
-                        .set_launch_barrier(Arc::clone(barrier));
+                    crate::runner::Forward::graphs(&runner).set_launch_barrier(Arc::clone(barrier));
                 }
                 // The vision step runner of a rank that encodes images is `RunnerId(1)`.
                 let mut runners: Vec<Box<dyn Runner>> = vec![Box::new(runner)];

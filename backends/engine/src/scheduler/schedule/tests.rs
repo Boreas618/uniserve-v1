@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use crate::batch::cache::ContextPolicy;
 use proto::config::{KvCacheConfig, WorkerGroupRole};
 use proto::request::{GenerationFeatures, GenerationLimits, GenerationRequest, RequestId};
-use storage::runtime::{self, Completion, OwnerId, Medium};
+use storage::runtime::{self, Completion, Medium, OwnerId};
 
 use super::super::tests::{A, Bench, KV, OWNER_A, bench, key};
 use super::super::{Blocks, Output, Request, RequestStatus};
@@ -149,7 +149,12 @@ fn a_resumed_request_waits_ahead_of_new_requests() {
 #[test]
 fn a_token_request_is_placed_by_the_roles_of_the_groups() {
     let mut bench = bench(1024);
-    serve(&mut bench, 0, WorkerGroupRole::Model, &["prefill", "decode"]);
+    serve(
+        &mut bench,
+        0,
+        WorkerGroupRole::Model,
+        &["prefill", "decode"],
+    );
     let scheduler = &mut bench.scheduler;
     let place = |scheduler: &mut super::Scheduler, id: u64| {
         let request = Request::new(tokens(id, &[1, 2], 4).into(), 1, Instant::now(), WINDOW, 0);
@@ -179,7 +184,8 @@ fn a_token_request_is_placed_by_the_roles_of_the_groups() {
 #[test]
 fn draft_tables_are_given_up_fewest_tokens_left_first() {
     let mut bench = bench(1024);
-    bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::optional_lookahead(), 16)];
+    bench.scheduler.groups[0].capacity.cache_groups =
+        vec![(ContextPolicy::optional_lookahead(), 16)];
     let first = running(&mut bench);
     let scheduler = &mut bench.scheduler;
     let table = |end| Blocks {
@@ -270,7 +276,8 @@ fn a_generation_of_no_drafts_gives_up_the_draft_tables_and_decodes() {
     };
 
     let mut bench = bench(1024);
-    bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::optional_lookahead(), 16)];
+    bench.scheduler.groups[0].capacity.cache_groups =
+        vec![(ContextPolicy::optional_lookahead(), 16)];
     bench.scheduler.groups[0].capacity.functions = verifying.clone();
     bench.scheduler.config.draft_tokens = 2;
     let id = running(&mut bench);
@@ -384,7 +391,10 @@ fn a_group_with_a_copy_to_run_is_sent_an_empty_batch() {
 
     let batches = bench.scheduler.schedule();
     assert_eq!(batches.len(), 1);
-    assert_eq!((batches[0].group, batches[0].function.as_ref()), (A, "prefill"));
+    assert_eq!(
+        (batches[0].group, batches[0].function.as_ref()),
+        (A, "prefill")
+    );
     assert!(batches[0].requests.is_empty());
 
     bench.scheduler.groups[0].occupancy.set_in_flight(1);

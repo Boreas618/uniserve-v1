@@ -14,7 +14,7 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::request::{GenerationLimits, GenerationRequest};
-use storage::runtime::{self, Class, Completion, GroupId, OwnerId, Region, Medium};
+use storage::runtime::{self, Class, Completion, GroupId, Medium, OwnerId, Region};
 use storage::{Key, QueuePair};
 
 use super::kv::{Cached, DEVICE};
@@ -1294,6 +1294,8 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
 
     let mut bench = bench(1024);
     let scheduler = &mut bench.scheduler;
+    let storage_endpoint = Some("10.0.0.1:39509".to_owned());
+    scheduler.config.storage = storage_endpoint.clone();
     scheduler.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
     scheduler.limits.features = proto::request::GenerationFeatures::all();
     scheduler.groups[0].capacity.buckets = vec![
@@ -1362,6 +1364,7 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
     assert_eq!(scheduler.ceilings.rows, 4);
     assert_eq!(scheduler.config.max_num_batched_tokens, 128);
     assert_eq!(scheduler.config.draft_tokens, 2);
+    assert_eq!(scheduler.config.storage, storage_endpoint);
     assert_eq!(scheduler.groups[0].capacity.buckets, next.buckets[0].1);
 
     // The serving graphs' limits, given back, bound the steps as before.
@@ -1370,4 +1373,5 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
     assert_eq!(scheduler.ceilings.tokens, 512);
     assert_eq!(scheduler.ceilings.rows, 8);
     assert_eq!(scheduler.config.draft_tokens, 0);
+    assert_eq!(scheduler.config.storage, storage_endpoint);
 }

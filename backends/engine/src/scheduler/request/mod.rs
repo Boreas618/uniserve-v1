@@ -24,9 +24,7 @@ use storage::key::latent_content;
 use storage::runtime::{GroupId, OwnerId};
 use uniserve::video::{Extent as VideoBlocks, Phase, Product, ProductSpec};
 
-use super::group::{
-    WorkerGroup, captured, decoder_block, ordered, pipeline, products, total,
-};
+use super::group::{WorkerGroup, captured, decoder_block, ordered, pipeline, products, total};
 
 /// The events a request's window keeps free for its terminal events (SD §7.1).
 const TERMINAL_RESERVE: u32 = 2;
@@ -319,9 +317,9 @@ impl Request {
 
     /// Whether no call of the request is in flight.
     pub(crate) fn idle(&self) -> bool {
-        self.scheduled
-            .iter()
-            .all(|(function, &scheduled)| scheduled <= self.completed.get(function).copied().unwrap_or(0))
+        self.scheduled.iter().all(|(function, &scheduled)| {
+            scheduled <= self.completed.get(function).copied().unwrap_or(0)
+        })
     }
 
     /// The blocks of a token request's input images in its context, in context order.
@@ -1140,14 +1138,23 @@ impl Request {
             .is_some();
         preempted
             && video.trajectory.id.is_some()
-            && self.completed.get(Phase::Denoise.name()).copied().unwrap_or(0) > 0
+            && self
+                .completed
+                .get(Phase::Denoise.name())
+                .copied()
+                .unwrap_or(0)
+                > 0
             && attached
     }
 
     /// The key a video request's trajectory at its completed step is stored under.
     pub(super) fn trajectory_key(&self, seed: u64) -> Option<Key> {
         let video = self.video()?;
-        let steps = self.completed.get(Phase::Denoise.name()).copied().unwrap_or(0);
+        let steps = self
+            .completed
+            .get(Phase::Denoise.name())
+            .copied()
+            .unwrap_or(0);
         let trajectory = video.trajectory.id?;
         Some(Key(latent_content(seed, trajectory.get(), steps)))
     }
@@ -1166,14 +1173,22 @@ impl Request {
     /// Whether a video request runs to its end instead of being preempted.
     pub(super) fn runs_to_end(&self, groups: &[WorkerGroup]) -> bool {
         self.is_video()
-            && self.scheduled.get(Phase::Denoise.name()).copied().unwrap_or(0)
+            && self
+                .scheduled
+                .get(Phase::Denoise.name())
+                .copied()
+                .unwrap_or(0)
                 >= self.video_needed(Phase::Denoise, groups)
     }
 
     /// The progress a video request reports once a call of `phase` was applied.
     pub(super) fn progress(&self, phase: Phase, groups: &[WorkerGroup]) -> Option<Event> {
         self.video()?;
-        let denoised = self.completed.get(Phase::Denoise.name()).copied().unwrap_or(0);
+        let denoised = self
+            .completed
+            .get(Phase::Denoise.name())
+            .copied()
+            .unwrap_or(0);
         let name = match phase {
             Phase::MediaRead | Phase::TextEncode => "preparing",
             Phase::LatentPrepare | Phase::Denoise
@@ -1215,7 +1230,12 @@ impl Request {
     /// Whether a video request holds its conditioning without encoding it.
     fn found_conditioning(&self) -> bool {
         let held = self.encodings.first().is_some_and(|(_, at)| at.is_some());
-        held && self.completed.get(Phase::TextEncode.name()).copied().unwrap_or(0) == 0
+        held && self
+            .completed
+            .get(Phase::TextEncode.name())
+            .copied()
+            .unwrap_or(0)
+            == 0
     }
 
     /// The position of the `index`-th declared result of `product`, if the request declares it.

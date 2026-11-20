@@ -122,6 +122,21 @@ impl Bucket {
         }
     }
 
+    /// The drafter's bucket behind a verification bucket of `rows` rows holding
+    /// `tokens = rows * (drafts + 1)` tokens, where every row has uniform query length
+    /// `drafts + 1` so drafter step 0 uses grouped-Q generation FMHA (`decode: true`).
+    pub(crate) const fn draft_verify(rows: u32, tokens: u32) -> Self {
+        Self {
+            function: Cow::Borrowed("draft"),
+            mode: StepMode::VERIFY_GREEDY,
+            rows,
+            tokens,
+            extent: Extent::None,
+            serves: None,
+            capacity: 0,
+        }
+    }
+
     /// A prefill bucket of `rows` rows holding `tokens` tokens with `mode`.
     pub(crate) const fn prefill(rows: u32, tokens: u32, mode: StepMode) -> Self {
         Self {
@@ -245,6 +260,11 @@ impl Bucket {
     /// Whether this bucket is a drafter bucket.
     pub fn is_draft(&self) -> bool {
         self.function == "draft"
+    }
+
+    /// Whether this bucket is a verification drafter bucket (uniform `q_len = drafts + 1` per row).
+    pub fn is_verify_draft(&self) -> bool {
+        self.is_draft() && self.mode == StepMode::VERIFY_GREEDY
     }
 
     /// Whether this bucket is an expert-union join bucket.
@@ -398,16 +418,13 @@ pub(crate) fn default_decode_rows() -> Vec<u32> {
     (1..=32).chain((40..=128).step_by(8)).collect()
 }
 
-/// The prefill token counts captured when the build config names none: fine near one prompt's first
-/// chunk, coarser as chunks grow, which is where a bucket's cost is amortised.
+/// The prefill token counts captured when the build config names none: geometric progression from
+/// small prompts up to 16K so default startups stay fast without over-padding chunks.
 pub(crate) fn default_prefill_tokens() -> Vec<u32> {
-    (4..=32)
-        .step_by(4)
-        .chain((48..=256).step_by(16))
-        .chain((288..=512).step_by(32))
-        .chain((576..=4096).step_by(64))
-        .chain((4608..=16384).step_by(512))
-        .collect()
+    vec![
+        4, 8, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288,
+        16384,
+    ]
 }
 
 /// The row buckets of prefill graphs for a batch of at most `rows` rows.
@@ -532,14 +549,18 @@ impl Buckets {
             } else {
                 bucket.clone()
             };
-            let drafted = target.extent == Extent::None
-                && !target.is_media()
-                && !target.is_expert_join();
+            let drafted =
+                target.extent == Extent::None && !target.is_media() && !target.is_expert_join();
+            let is_verify = target.is_verify();
             let (rows, tokens) = (target.rows, target.tokens);
             buckets.push(target);
 
             if drafted {
-                buckets.push(Bucket::draft(rows, tokens));
+                if is_verify {
+                    buckets.push(Bucket::draft_verify(rows, tokens));
+                } else {
+                    buckets.push(Bucket::draft(rows, tokens));
+                }
             }
         }
         Self::new(buckets)

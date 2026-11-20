@@ -24,7 +24,7 @@ use platform::{Event, Stream};
 use storage::runtime::Run;
 
 use super::speculation::DraftPool;
-use super::{StepConfig, StepRunner, PageWork, PageWorkHook};
+use super::{PageWork, PageWorkHook, StepConfig, StepRunner};
 use crate::error::{Error, Result};
 use crate::memory::pool::KvCacheMemory;
 use crate::memory::tables::BlockTables;

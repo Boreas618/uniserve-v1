@@ -937,15 +937,20 @@ impl BlockTables {
                 .insert((slot, class, position), (runs, writable, owner));
             self.changed.insert((slot, class, position), allocated);
 
-            let table = self.dense_runs.entry((slot, class)).or_default();
-            let pos = position as usize;
-            if pos >= table.len() {
-                if own != (0, 0) {
-                    table.resize(pos + 1, (0, 0));
+            // Only sequential paged block positions live in `dense_runs`; recurrent-state
+            // working blocks start at `LIVE` (`1 << 30`) and would otherwise resize a
+            // contiguous Vec to 8 GiB per request slot.
+            if position < crate::batch::cache::LIVE {
+                let table = self.dense_runs.entry((slot, class)).or_default();
+                let pos = position as usize;
+                if pos >= table.len() {
+                    if own != (0, 0) {
+                        table.resize(pos + 1, (0, 0));
+                        table[pos] = own;
+                    }
+                } else {
                     table[pos] = own;
                 }
-            } else {
-                table[pos] = own;
             }
         }
     }
@@ -962,7 +967,9 @@ impl BlockTables {
         for key in left {
             self.entries.remove(&key);
             self.changed.insert(key, false);
-            if let Some(table) = self.dense_runs.get_mut(&(key.0, key.1)) {
+            if key.2 < crate::batch::cache::LIVE
+                && let Some(table) = self.dense_runs.get_mut(&(key.0, key.1))
+            {
                 let pos = key.2 as usize;
                 if pos < table.len() {
                     table[pos] = (0, 0);

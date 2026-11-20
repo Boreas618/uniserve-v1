@@ -34,7 +34,7 @@ use proto::config::ParallelConfig;
 use proto::request::MigrationCause;
 use service::lock;
 use storage::Segment;
-use storage::runtime::{GroupId, Open, Opened, Medium};
+use storage::runtime::{GroupId, Medium, Open, Opened};
 
 use crate::memory::client::StorageClient;
 use crate::memory::room::RoomAsk;
@@ -202,10 +202,11 @@ pub(crate) fn by_host(
 ///
 /// A rank's failure or refusal, the Storage Server's refusal of a grant, or a scheduler that
 /// stopped.
-/// Maximum segments per region created in one grow round: bounds each round's
-/// latency so a rollback regrow never stalls serving batches or approaches the
-/// worker control timeout.
-const MAX_GROW_ROUND: u32 = 16;
+/// Maximum segments per region created in one grow round: `WeightBinding::create_segments`
+/// allocates and resets segments off worker threads and outside cache locks, so 256-segment
+/// rounds finish large regrows in a handful of rounds while the exponential ramp from 1 still
+/// returns the first units immediately.
+const MAX_GROW_ROUND: u32 = 256;
 
 pub(crate) fn grow(
     schedulers: &[Sender<Message>],

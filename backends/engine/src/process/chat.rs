@@ -25,8 +25,7 @@ use processing::protocol::{
     SamplingDefaults, Tool, ToolCall,
 };
 use processing::{
-    ChatProfile, ChatTemplate, ImageProcessor, Registry as FamilyRegistry, RootFile,
-    ToolCallFormat,
+    ChatProfile, ChatTemplate, ImageProcessor, Registry as FamilyRegistry, RootFile, ToolCallFormat,
 };
 use proto::request::{
     CachePolicy, Event, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
@@ -134,6 +133,7 @@ pub(super) struct LoweredChatRequest {
     pub(super) min_tokens: usize,
     pub(super) return_logprobs: bool,
     pub(super) return_prompt_logprobs: bool,
+    pub(super) return_token_ids: bool,
     pub(super) callable_tools: Option<Vec<Tool>>,
 }
 
@@ -141,6 +141,10 @@ pub(super) struct LoweredChatRequest {
 /// [`ChatEngine::build_outputs`].
 pub(super) struct CompletedChat<'a> {
     pub(super) prompt_ids: &'a [u32],
+    /// Minimal prompt suffix needed to initialize the reasoning parser (`None` falls back to
+    /// `prompt_ids`). Keeping this separate lets `ChatFormatSession` omit 128K `prompt_ids`
+    /// when the caller did not request `return_token_ids`.
+    pub(super) prompt_tail: Option<&'a [u32]>,
     pub(super) tokens: &'a [u32],
     pub(super) token_logprobs: &'a [Vec<TokenLogprob>],
     pub(super) prompt_logprobs: &'a [PositionLogprobs],
@@ -187,10 +191,17 @@ impl From<&StoredLogprob> for TokenLogprob {
 /// Self-contained opaque chat formatting state carried between the daemon and any serving engine
 /// across `HandleBytes` and `FormatEvents`, surviving mid-stream epoch switches without pinning
 /// per-request state to one engine process.
+///
+/// The session stays O(1) in prompt size for ordinary requests: `handler_request` is stripped of
+/// its raw HTTP body via `Request::accepted()`, `prompt_tail` stores only the 0–1 delimiter token
+/// needed to initialize the reasoning parser, and `prompt_ids` is populated only when the caller
+/// requested `return_token_ids` (and cleared once streamed `Output::Prompt` has been emitted).
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ChatFormatSession {
     pub(super) handler_key: String,
     pub(super) handler_request: uniserve::request::Request,
+    pub(super) prompt_len: u32,
+    pub(super) prompt_tail: Vec<u32>,
     pub(super) prompt_ids: Vec<u32>,
     pub(super) tokens: Vec<u32>,
     token_logprobs: Vec<Vec<StoredLogprob>>,
@@ -223,14 +234,25 @@ impl ChatFormatSession {
         handler_key: String,
         handler_request: uniserve::request::Request,
         lowered: &LoweredChatRequest,
+        prompt_tail: Vec<u32>,
         probe_request_id: u64,
         arrived_at: u64,
     ) -> Self {
+        let streamed = handler_request.is_streamed();
+        let prompt_len =
+            u32::try_from(lowered.generation.prompt_token_ids.len()).unwrap_or(u32::MAX);
+        let prompt_ids = if lowered.return_token_ids {
+            lowered.generation.prompt_token_ids.clone()
+        } else {
+            Vec::new()
+        };
         Self {
             handler_key,
-            streamed: handler_request.is_streamed(),
-            handler_request,
-            prompt_ids: lowered.generation.prompt_token_ids.clone(),
+            streamed,
+            handler_request: handler_request.accepted(),
+            prompt_len,
+            prompt_tail,
+            prompt_ids,
             tokens: Vec::new(),
             token_logprobs: Vec::new(),
             prompt_logprobs: Vec::new(),
@@ -470,11 +492,8 @@ impl ChatEngine {
         cache.read &= !sampling.prompt_logprobs_requested();
 
         // Render and tokenize prompt (messages, direct prompt, or direct prompt_token_ids).
-        let (prompt_token_ids, multimodal_inputs) = self.build_prompt(
-            &parsed,
-            callable_tools.clone(),
-            cache.isolation_key,
-        )?;
+        let (prompt_token_ids, multimodal_inputs) =
+            self.build_prompt(&parsed, callable_tools.clone(), cache.isolation_key)?;
 
         let image_tokens: u32 = multimodal_inputs
             .images
@@ -539,12 +558,14 @@ impl ChatEngine {
             .map_err(|err| invalid_request(None, err.to_string()))?;
 
         if let Some(limits) = limits {
-            limits.covers(generation.required_features()).map_err(|missing| {
-                invalid_request(
-                    None,
-                    format!("this deployment does not support `{}`", missing.name()),
-                )
-            })?;
+            limits
+                .covers(generation.required_features())
+                .map_err(|missing| {
+                    invalid_request(
+                        None,
+                        format!("this deployment does not support `{}`", missing.name()),
+                    )
+                })?;
             generation
                 .validate_resources(limits)
                 .map_err(|err| invalid_request(None, err.to_string()))?;
@@ -564,8 +585,35 @@ impl ChatEngine {
             min_tokens,
             return_logprobs,
             return_prompt_logprobs,
+            return_token_ids: parsed.return_token_ids,
             callable_tools,
         })
+    }
+
+    /// Computes the minimal prompt suffix (0 or 1 token) needed to initialize the reasoning
+    /// parser on subsequent `FormatEvents` calls without retaining the full prompt token vector.
+    pub(super) fn prompt_reasoning_tail(&self, prompt: &[u32]) -> Vec<u32> {
+        let Some(delimiters) = self.delimiters else {
+            return Vec::new();
+        };
+        let tail = self
+            .tokenizer
+            .as_ref()
+            .map_or(prompt, |tok| tok.prompt_tail(prompt));
+        let opens = tail
+            .iter()
+            .rev()
+            .find_map(|&id| match id {
+                id if id == delimiters.open => Some(true),
+                id if id == delimiters.close => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if opens {
+            vec![delimiters.open]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Decodes a token sequence into text using the loaded tokenizer, falling back to UTF-8 lossy
@@ -649,7 +697,7 @@ impl ChatEngine {
         let mut has_reasoning = false;
 
         let parse_result = self.parse_assistant_output(
-            completed.prompt_ids,
+            completed.prompt_tail.unwrap_or(completed.prompt_ids),
             &decoded_text,
             completed.callable_tools,
         );
@@ -879,18 +927,9 @@ impl ChatEngine {
                 .temperature
                 .or(self.sampling_defaults.temperature)
                 .unwrap_or(1.0),
-            top_k: parsed
-                .top_k
-                .or(self.sampling_defaults.top_k)
-                .unwrap_or(0),
-            top_p: parsed
-                .top_p
-                .or(self.sampling_defaults.top_p)
-                .unwrap_or(1.0),
-            min_p: parsed
-                .min_p
-                .or(self.sampling_defaults.min_p)
-                .unwrap_or(0.0),
+            top_k: parsed.top_k.or(self.sampling_defaults.top_k).unwrap_or(0),
+            top_p: parsed.top_p.or(self.sampling_defaults.top_p).unwrap_or(1.0),
+            min_p: parsed.min_p.or(self.sampling_defaults.min_p).unwrap_or(0.0),
             typical_p: parsed.typical_p.unwrap_or(1.0),
             repetition_penalty: parsed
                 .repetition_penalty
@@ -996,9 +1035,9 @@ impl ChatEngine {
                 .collect(),
         };
 
-        let rendered = renderer.render(&render, mode).map_err(|refusal| {
-            invalid_request(refusal.param.as_deref(), refusal.message)
-        })?;
+        let rendered = renderer
+            .render(&render, mode)
+            .map_err(|refusal| invalid_request(refusal.param.as_deref(), refusal.message))?;
 
         if decoded_images.is_empty() {
             let ids = tokenizer
@@ -1121,8 +1160,8 @@ impl ChatEngine {
             reasoning: self.delimiters.is_some(),
             tools: tools.map(<[Tool]>::to_vec),
         };
-        let mut parser = Parser::new(options, Ok(self.delimiters), format, tail)
-            .map_err(|err| err.report())?;
+        let mut parser =
+            Parser::new(options, Ok(self.delimiters), format, tail).map_err(|err| err.report())?;
         let mut events = parser.push(decoded_text).map_err(|err| err.report())?;
         events.extend(parser.finish().map_err(|err| err.report())?);
         Ok(events)
@@ -1154,8 +1193,8 @@ impl ChatEngine {
             reasoning: self.delimiters.is_some(),
             tools: tools.map(<[Tool]>::to_vec),
         };
-        let mut parser = Parser::new(options, Ok(self.delimiters), format, tail)
-            .map_err(|err| err.report())?;
+        let mut parser =
+            Parser::new(options, Ok(self.delimiters), format, tail).map_err(|err| err.report())?;
         let mut events = parser.push(decoded_text).map_err(|err| err.report())?;
         if finished {
             events.extend(parser.finish().map_err(|err| err.report())?);
@@ -1211,7 +1250,7 @@ impl ChatEngine {
         finished: bool,
     ) -> Result<(Vec<Output>, bool), String> {
         let events = self.parse_assistant_output_incremental(
-            &session.prompt_ids,
+            &session.prompt_tail,
             safe_text,
             session.callable_tools.as_deref(),
             finished,
@@ -1278,13 +1317,20 @@ impl ChatEngine {
     }
 
     /// Applies a batch of timestamped scheduler `events` to `session`, closing `Handler::respond`
-    /// probe spans synchronously and formatting outbound wire bytes through `host`.
-    pub(super) fn format_events(
+    /// probe spans synchronously and formatting outbound wire bytes through `respond_fn`.
+    ///
+    /// Taking a callback instead of a pre-locked `&mut HandlerHost` lets tokenization, stop-string
+    /// matching, and reasoning/tool parsing execute concurrently across worker threads while only
+    /// serializing the short wasm `Handler::respond` call.
+    pub(super) fn format_events<F>(
         &self,
         session: &mut ChatFormatSession,
-        host: &mut super::handlers::HandlerHost,
+        mut respond_fn: F,
         events: Vec<(u64, Event)>,
-    ) -> Result<FormattedBatch, String> {
+    ) -> Result<FormattedBatch, String>
+    where
+        F: FnMut(&str, &uniserve::request::Request, &[Output]) -> Result<Vec<u8>, String>,
+    {
         let mut batch = FormattedBatch {
             response: Vec::new(),
             stop_matched: false,
@@ -1294,18 +1340,35 @@ impl ChatEngine {
             samples: Vec::new(),
         };
 
-        let respond = |host: &mut super::handlers::HandlerHost,
-                       session: &ChatFormatSession,
-                       outputs: &[Output],
-                       buf: &mut Vec<u8>|
+        let mut respond = |session: &ChatFormatSession,
+                           outputs: &[Output],
+                           buf: &mut Vec<u8>|
          -> Result<(), String> {
-            // `format_events` closes exact per-token and completion `Handler::respond` spans
-            // synchronously below via `handlers::close_respond_span_sync`, so skip the default
-            // async span emission inside `HandlerHost::respond` to avoid double-counting.
-            let bytes = host
-                .respond_without_probe(&session.handler_key, &session.handler_request, outputs)
-                .map_err(|err| err.to_string())?;
+            let bytes = respond_fn(&session.handler_key, &session.handler_request, outputs)?;
             buf.extend_from_slice(&bytes);
+            Ok(())
+        };
+
+        type RespondFn<'a> =
+            &'a mut dyn FnMut(&ChatFormatSession, &[Output], &mut Vec<u8>) -> Result<(), String>;
+        let emit_prompt_once = |session: &mut ChatFormatSession,
+                                respond: RespondFn<'_>,
+                                buf: &mut Vec<u8>|
+         -> Result<(), String> {
+            if !session.prompt_emitted {
+                session.prompt_emitted = true;
+                // Take `prompt_ids` so a streamed session never re-serializes 128K prompt IDs
+                // after the initial `Output::Prompt` chunk has been emitted.
+                let token_ids = std::mem::take(&mut session.prompt_ids);
+                respond(
+                    session,
+                    &[Output::Prompt {
+                        token_ids,
+                        logprobs: None,
+                    }],
+                    buf,
+                )?;
+            }
             Ok(())
         };
 
@@ -1320,17 +1383,8 @@ impl ChatEngine {
                         session.scheduled_once = true;
                         session.admitted_at.get_or_insert(at_ns);
                     }
-                    if session.streamed && !session.prompt_emitted {
-                        session.prompt_emitted = true;
-                        respond(
-                            host,
-                            session,
-                            &[Output::Prompt {
-                                token_ids: session.prompt_ids.clone(),
-                                logprobs: None,
-                            }],
-                            &mut batch.response,
-                        )?;
+                    if session.streamed {
+                        emit_prompt_once(session, &mut respond, &mut batch.response)?;
                     }
                 }
                 Event::PromptLogprobs { positions } => {
@@ -1340,105 +1394,120 @@ impl ChatEngine {
                             .push(pos.entries.iter().map(StoredLogprob::from).collect());
                     }
                 }
-                Event::TextToken { id: token, logprob } => {
-                    let token = *token;
-                    if session.matched_stop.is_some() {
-                        i += 1;
-                        continue;
-                    }
-                    session.tokens.push(token);
-                    if session.return_logprobs {
-                        let fallback = logprob.map_or_else(Vec::new, |lp| {
-                            vec![StoredLogprob {
-                                token_id: token,
-                                logprob: lp,
-                                rank: 1,
-                            }]
-                        });
-                        session.token_logprobs.push(fallback);
-                    }
-                    // Coalesce immediately following `TokenLogprobs` for the same token so
-                    // streamed SSE chunks carry both delta and logprobs in one event.
-                    if let Some((_, Event::TokenLogprobs { id: lid, candidates })) = events.get(i + 1)
-                        && *lid == token
+                Event::TextToken { .. } => {
+                    // Coalesce consecutive `TextToken` (+ paired `TokenLogprobs`) events that
+                    // arrived together (e.g. from one speculative verification step) into a single
+                    // detokenize + parse + wasm `respond` call while preserving exact per-token
+                    // probe spans and stop-string semantics.
+                    let mut run_tokens: Vec<u32> = Vec::new();
+                    let logprob_start = session.token_logprobs.len();
+                    while let Some((tok_ns, Event::TextToken { id: token, logprob })) =
+                        events.get(i)
                     {
-                        i += 1;
-                        let stored: Vec<StoredLogprob> =
-                            candidates.iter().map(StoredLogprob::from).collect();
-                        if let Some(last) = session.token_logprobs.last_mut() {
-                            *last = stored;
-                        } else {
-                            session.token_logprobs.push(stored);
+                        let tok_ns = *tok_ns;
+                        let token = *token;
+                        if session.matched_stop.is_some() {
+                            i += 1;
+                            continue;
                         }
-                    }
+                        session.tokens.push(token);
+                        run_tokens.push(token);
+                        if session.return_logprobs {
+                            let fallback = logprob.map_or_else(Vec::new, |lp| {
+                                vec![StoredLogprob {
+                                    token_id: token,
+                                    logprob: lp,
+                                    rank: 1,
+                                }]
+                            });
+                            session.token_logprobs.push(fallback);
+                        }
+                        // Coalesce immediately following `TokenLogprobs` for the same token so
+                        // streamed SSE chunks carry both delta and logprobs in one event.
+                        if let Some((
+                            _,
+                            Event::TokenLogprobs {
+                                id: lid,
+                                candidates,
+                            },
+                        )) = events.get(i + 1)
+                            && *lid == token
+                        {
+                            i += 1;
+                            let stored: Vec<StoredLogprob> =
+                                candidates.iter().map(StoredLogprob::from).collect();
+                            if let Some(last) = session.token_logprobs.last_mut() {
+                                *last = stored;
+                            } else {
+                                session.token_logprobs.push(stored);
+                            }
+                        }
 
-                    // Close `Handler::respond` token probe span (`TTFT` / `ITL`).
-                    let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
-                    let span_samples = close_respond_span(
-                        session.probe_request_id,
-                        session.priority,
-                        session.arrived_at,
-                        admitted_at,
-                        session.emitted_at,
-                        at_ns,
-                        u32::try_from(session.prompt_ids.len()).unwrap_or(u32::MAX),
-                        u32::try_from(session.tokens.len()).unwrap_or(u32::MAX),
-                        1,
-                        vec![token],
-                    );
-                    batch.samples.extend(span_samples);
-                    session.emitted_at = at_ns;
+                        // Close `Handler::respond` token probe span (`TTFT` / `ITL`).
+                        let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
+                        let span_samples = close_respond_span(
+                            session.probe_request_id,
+                            session.priority,
+                            session.arrived_at,
+                            admitted_at,
+                            session.emitted_at,
+                            tok_ns,
+                            session.prompt_len,
+                            u32::try_from(session.tokens.len()).unwrap_or(u32::MAX),
+                            1,
+                            vec![token],
+                        );
+                        batch.samples.extend(span_samples);
+                        session.emitted_at = tok_ns;
 
-                    // Stop-string matching & prefix acknowledgement.
-                    if !session.stop_strings.is_empty() {
-                        if session.tokens.len() > session.min_tokens {
-                            if let Some(matched) = self.find_stop_string(
-                                &session.tokens,
-                                session.skip_special_tokens,
-                                &session.stop_strings,
-                            ) {
-                                session.matched_stop = Some(matched);
-                                batch.stop_matched = true;
+                        // Stop-string matching & prefix acknowledgement.
+                        if !session.stop_strings.is_empty() {
+                            if session.tokens.len() > session.min_tokens {
+                                if let Some(matched) = self.find_stop_string(
+                                    &session.tokens,
+                                    session.skip_special_tokens,
+                                    &session.stop_strings,
+                                ) {
+                                    session.matched_stop = Some(matched);
+                                    batch.stop_matched = true;
+                                } else {
+                                    batch.ack_tokens = Some(
+                                        u32::try_from(session.tokens.len()).unwrap_or(u32::MAX),
+                                    );
+                                }
                             } else {
                                 batch.ack_tokens =
                                     Some(u32::try_from(session.tokens.len()).unwrap_or(u32::MAX));
                             }
-                        } else {
-                            batch.ack_tokens =
-                                Some(u32::try_from(session.tokens.len()).unwrap_or(u32::MAX));
                         }
+
+                        if !matches!(events.get(i + 1), Some((_, Event::TextToken { .. }))) {
+                            break;
+                        }
+                        i += 1;
                     }
 
-                    if session.streamed {
-                        if !session.prompt_emitted {
-                            session.prompt_emitted = true;
-                            respond(
-                                host,
-                                session,
-                                &[Output::Prompt {
-                                    token_ids: session.prompt_ids.clone(),
-                                    logprobs: None,
-                                }],
-                                &mut batch.response,
-                            )?;
-                        }
+                    if session.streamed && !run_tokens.is_empty() {
+                        emit_prompt_once(session, &mut respond, &mut batch.response)?;
                         let safe = self.safe_streaming_text(session, false);
                         let (mut step_outputs, in_reasoning) =
                             self.diff_streaming_outputs(session, &safe, false)?;
                         let token_logprobs = session.return_logprobs.then(|| {
-                            let entries: Vec<TokenLogprob> = session
-                                .token_logprobs
-                                .last()
-                                .map(|v| v.iter().map(TokenLogprob::from).collect())
-                                .unwrap_or_default();
-                            vec![self.decode_candidates(&entries)]
+                            session.token_logprobs[logprob_start..]
+                                .iter()
+                                .map(|row| {
+                                    let entries: Vec<TokenLogprob> =
+                                        row.iter().map(TokenLogprob::from).collect();
+                                    self.decode_candidates(&entries)
+                                })
+                                .collect()
                         });
                         step_outputs.push(Output::Tokens {
-                            ids: vec![token],
+                            ids: run_tokens,
                             logprobs: token_logprobs,
                             reasoning: in_reasoning,
                         });
-                        respond(host, session, &step_outputs, &mut batch.response)?;
+                        respond(session, &step_outputs, &mut batch.response)?;
                     }
                 }
                 Event::TokenLogprobs {
@@ -1494,7 +1563,6 @@ impl ChatEngine {
                     if session.streamed {
                         if reason == FinishReason::Error {
                             respond(
-                                host,
                                 session,
                                 &[Output::Failed(Failure {
                                     status: 500,
@@ -1505,18 +1573,7 @@ impl ChatEngine {
                                 &mut batch.response,
                             )?;
                         } else {
-                            if !session.prompt_emitted {
-                                session.prompt_emitted = true;
-                                respond(
-                                    host,
-                                    session,
-                                    &[Output::Prompt {
-                                        token_ids: session.prompt_ids.clone(),
-                                        logprobs: None,
-                                    }],
-                                    &mut batch.response,
-                                )?;
-                            }
+                            emit_prompt_once(session, &mut respond, &mut batch.response)?;
                             let safe = self.safe_streaming_text(session, true);
                             let (mut final_outputs, _) =
                                 self.diff_streaming_outputs(session, &safe, true)?;
@@ -1552,7 +1609,7 @@ impl ChatEngine {
                                     cached_tokens: session.cached_tokens,
                                 },
                             });
-                            respond(host, session, &final_outputs, &mut batch.response)?;
+                            respond(session, &final_outputs, &mut batch.response)?;
                         }
                     } else {
                         let token_logprobs: Vec<Vec<TokenLogprob>> = session
@@ -1569,6 +1626,7 @@ impl ChatEngine {
                             .collect();
                         let outputs = self.build_outputs(CompletedChat {
                             prompt_ids: &session.prompt_ids,
+                            prompt_tail: Some(&session.prompt_tail),
                             tokens: &session.tokens,
                             token_logprobs: &token_logprobs,
                             prompt_logprobs: &prompt_logprobs,
@@ -1584,7 +1642,7 @@ impl ChatEngine {
                             completion_tokens,
                             cached_tokens: session.cached_tokens,
                         });
-                        respond(host, session, &outputs, &mut batch.response)?;
+                        respond(session, &outputs, &mut batch.response)?;
                     }
                     batch.finished = true;
                     batch.failed = is_error;
@@ -1595,7 +1653,6 @@ impl ChatEngine {
                         RejectionKind::Overloaded => (503, "server_overloaded"),
                     };
                     respond(
-                        host,
                         session,
                         &[Output::Failed(Failure {
                             status,
@@ -1610,7 +1667,6 @@ impl ChatEngine {
                 }
                 Event::Error { message } => {
                     respond(
-                        host,
                         session,
                         &[Output::Failed(Failure {
                             status: 500,
@@ -1761,7 +1817,11 @@ fn sampling_defaults_of(config: &GenerationConfig) -> SamplingDefaults {
     }
 }
 
-fn parse_logprob_count(value: i32, parameter: &'static str, max_logprobs: u32) -> Result<u32, Failure> {
+fn parse_logprob_count(
+    value: i32,
+    parameter: &'static str,
+    max_logprobs: u32,
+) -> Result<u32, Failure> {
     u32::try_from(value).map_err(|_| {
         let message = if value == -1 {
             format!(
@@ -1884,7 +1944,10 @@ fn convert_tools(raw_tools: &[RawTool]) -> Result<Vec<Tool>, Failure> {
             if tool.kind != "function" {
                 return Err(invalid_request(
                     Some("tools"),
-                    format!("unsupported tool type {:?}; only `function` is supported", tool.kind),
+                    format!(
+                        "unsupported tool type {:?}; only `function` is supported",
+                        tool.kind
+                    ),
                 ));
             }
             Ok(Tool::Function {
@@ -1903,10 +1966,7 @@ fn convert_tools(raw_tools: &[RawTool]) -> Result<Vec<Tool>, Failure> {
         .collect()
 }
 
-fn convert_message(
-    raw: &RawMessage,
-    images: &mut Vec<DecodedImage>,
-) -> Result<Message, Failure> {
+fn convert_message(raw: &RawMessage, images: &mut Vec<DecodedImage>) -> Result<Message, Failure> {
     match raw.role.as_str() {
         "system" => {
             let content = raw
@@ -1978,10 +2038,7 @@ fn convert_message(
                 .transpose()?
                 .unwrap_or_else(|| Content::Text(String::new()));
             let tool_call_id = raw.tool_call_id.clone().ok_or_else(|| {
-                invalid_request(
-                    Some("messages"),
-                    "tool message must specify `tool_call_id`",
-                )
+                invalid_request(Some("messages"), "tool message must specify `tool_call_id`")
             })?;
             Ok(Message::Tool {
                 content,
@@ -2278,6 +2335,8 @@ struct ChatBody {
     logprobs: bool,
     top_logprobs: Option<i32>,
     prompt_logprobs: Option<BoolOrInt>,
+    #[serde(default)]
+    return_token_ids: bool,
     priority: Option<i32>,
     cache_salt: Option<String>,
     cache: Option<CacheOverride>,
@@ -2544,7 +2603,13 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let lowered = engine
-            .lower_request(&default_req.to_string().into_bytes(), RequestId(1), false, None, 20)
+            .lower_request(
+                &default_req.to_string().into_bytes(),
+                RequestId(1),
+                false,
+                None,
+                20,
+            )
             .expect("lower default request");
         assert_eq!(lowered.generation.sampling.temperature, 1.0);
         assert_eq!(lowered.generation.sampling.top_p, 1.0);
@@ -2589,7 +2654,13 @@ mod tests {
             "cache_salt": "tenant-a"
         });
         let lowered = engine
-            .lower_request(&full_req.to_string().into_bytes(), RequestId(2), false, None, 20)
+            .lower_request(
+                &full_req.to_string().into_bytes(),
+                RequestId(2),
+                false,
+                None,
+                20,
+            )
             .expect("lower full request");
         let s = &lowered.generation.sampling;
         assert_eq!(s.temperature, 0.0);
@@ -2642,7 +2713,9 @@ mod tests {
     fn checkpoint_generation_config_defaults_and_bool_prompt_logprobs() {
         let dir = fixture_checkpoint(
             false,
-            Some(r#"{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "eos_token_id": [151645, 151643]}"#),
+            Some(
+                r#"{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "eos_token_id": [151645, 151643]}"#,
+            ),
         );
         let engine = ChatEngine::load(dir.path(), 0, &[]);
         let req = json!({
@@ -2691,7 +2764,12 @@ mod tests {
         assert_eq!(image.encoders[0].encoder, ImageEncoder::Vision);
         assert_eq!(image.encoders[0].num_cache_tokens, Some(294));
         // `<|image_pad|>` itself is spliced out; the image sits immediately after `<|vision_start|>`.
-        let pad_id = engine.tokenizer.as_ref().unwrap().token_to_id("<|image_pad|>").unwrap();
+        let pad_id = engine
+            .tokenizer
+            .as_ref()
+            .unwrap()
+            .token_to_id("<|image_pad|>")
+            .unwrap();
         assert!(!r1.generation.prompt_token_ids.contains(&pad_id));
 
         // Sending the identical image again yields the exact same content digest for cache reuse.
@@ -2711,10 +2789,12 @@ mod tests {
         let tok = engine.tokenizer.as_ref().unwrap();
 
         let prompt_ids = tok
-            .encode("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n", false)
+            .encode(
+                "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+                false,
+            )
             .unwrap();
-        let gen_text =
-            "<think>step</think>hello<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"SF\"}}\n</tool_call>";
+        let gen_text = "<think>step</think>hello<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"SF\"}}\n</tool_call>";
         let gen_ids = tok.encode(gen_text, false).unwrap();
 
         let tools = vec![Tool::Function {
@@ -2753,6 +2833,7 @@ mod tests {
 
         let outputs = engine.build_outputs(CompletedChat {
             prompt_ids: &prompt_ids,
+            prompt_tail: None,
             tokens: &gen_ids,
             token_logprobs: &token_positions,
             prompt_logprobs: &prompt_positions,
@@ -2781,10 +2862,24 @@ mod tests {
             other => panic!("expected Output::Prompt with logprobs, got {other:?}"),
         }
 
-        assert!(outputs.iter().any(|o| matches!(o, Output::Reasoning(r) if r == "step")));
-        assert!(outputs.iter().any(|o| matches!(o, Output::Text(t) if t == "hello")));
-        assert!(outputs.iter().any(|o| matches!(o, Output::ToolCall { index: 0, name, .. } if name == "get_weather")));
-        assert!(outputs.iter().any(|o| matches!(o, Output::Arguments { index: 0, text } if text.contains("SF"))));
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Reasoning(r) if r == "step"))
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Text(t) if t == "hello"))
+        );
+        assert!(outputs.iter().any(
+            |o| matches!(o, Output::ToolCall { index: 0, name, .. } if name == "get_weather")
+        ));
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Arguments { index: 0, text } if text.contains("SF")))
+        );
         assert!(outputs.iter().any(|o| matches!(
             o,
             Output::Tokens { ids, logprobs: Some(lp), reasoning: true }
@@ -2812,7 +2907,13 @@ mod tests {
             "temperature": 0.0
         });
         let lowered = engine
-            .lower_request(&direct.to_string().into_bytes(), RequestId(1), false, None, 20)
+            .lower_request(
+                &direct.to_string().into_bytes(),
+                RequestId(1),
+                false,
+                None,
+                20,
+            )
             .expect("prompt_token_ids works without tokenizer.json");
         assert_eq!(lowered.generation.prompt_token_ids, vec![1, 2, 3]);
         assert_eq!(lowered.generation.max_und_tokens, 8);
@@ -2821,7 +2922,13 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let err = engine
-            .lower_request(&msgs.to_string().into_bytes(), RequestId(2), false, None, 20)
+            .lower_request(
+                &msgs.to_string().into_bytes(),
+                RequestId(2),
+                false,
+                None,
+                20,
+            )
             .err()
             .expect("messages fails cleanly when tokenizer.json is absent");
         assert_eq!(err.status, 400);
@@ -2865,8 +2972,7 @@ mod tests {
             body.len(),
             body
         );
-        let AcceptedFrame::Compute { key, request, .. } =
-            host.accept(req_wire.as_bytes()).unwrap()
+        let AcceptedFrame::Compute { key, request, .. } = host.accept(req_wire.as_bytes()).unwrap()
         else {
             panic!("expected Compute frame");
         };
@@ -2905,6 +3011,7 @@ mod tests {
             .expect("stop string matches");
         let outputs = engine.build_outputs(CompletedChat {
             prompt_ids,
+            prompt_tail: None,
             tokens: &gen_ids,
             token_logprobs: &token_positions,
             prompt_logprobs: &prompt_positions,
@@ -2964,6 +3071,7 @@ mod tests {
         assert!(request.is_streamed());
         let stream_outputs = engine.build_outputs(CompletedChat {
             prompt_ids,
+            prompt_tail: None,
             tokens: &gen_ids,
             token_logprobs: &[],
             prompt_logprobs: &[],
@@ -2984,9 +3092,99 @@ mod tests {
         let wire_text = std::str::from_utf8(&wire).unwrap();
         assert!(wire_text.starts_with("HTTP/1.1 200 OK\r\n"), "{wire_text}");
         assert!(wire_text.contains("text/event-stream"), "{wire_text}");
-        assert!(wire_text.contains("transfer-encoding: chunked"), "{wire_text}");
+        assert!(
+            wire_text.contains("transfer-encoding: chunked"),
+            "{wire_text}"
+        );
         assert!(wire_text.contains("hello world"), "{wire_text}");
         assert!(wire_text.contains("data: [DONE]\n\n"), "{wire_text}");
         assert!(wire_text.ends_with("0\r\n\r\n"), "{wire_text}");
+    }
+
+    #[test]
+    fn chat_format_session_stays_small_for_large_prompts_and_coalesces_tokens() {
+        use super::super::handlers::{AcceptedFrame, HandlerContext, HandlerHost};
+
+        let dir = fixture_checkpoint(false, None);
+        let engine = ChatEngine::load(dir.path(), 131_072, &[]);
+        let tok = engine.tokenizer.as_ref().unwrap();
+        let mut host = HandlerHost::new(
+            None,
+            "/",
+            HandlerContext {
+                models: vec!["qwen3-test".to_owned()],
+                capabilities: b"{}".to_vec(),
+                stats_json: b"[]".to_vec(),
+                events_json: b"[]".to_vec(),
+            },
+        )
+        .expect("instantiate HandlerHost");
+
+        // Build a large (~200 KB) streaming request with a 65K-token prompt.
+        let large_ids: Vec<u32> = vec![10; 65_536];
+        let body = json!({
+            "model": "qwen3-test",
+            "prompt_token_ids": large_ids,
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "stream": true
+        })
+        .to_string();
+        assert!(body.len() > 150_000);
+        let req_wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let AcceptedFrame::Compute { key, request, .. } = host.accept(req_wire.as_bytes()).unwrap()
+        else {
+            panic!("expected Compute frame");
+        };
+        let lowered = engine
+            .lower_request(body.as_bytes(), RequestId(7), true, None, 20)
+            .unwrap();
+        let tail = engine.prompt_reasoning_tail(&lowered.generation.prompt_token_ids);
+        let mut session = ChatFormatSession::new(key, request, &lowered, tail, 7, 1_000);
+
+        // Encoded session must be O(1) — neither the raw HTTP body nor the 65K prompt_ids
+        // should be serialized across FormatEvents IPC.
+        let encoded = service::msgpack::encode(&session).unwrap();
+        assert!(
+            encoded.len() < 2048,
+            "ChatFormatSession must stay O(1) for large prompts, got {} bytes",
+            encoded.len()
+        );
+
+        // Coalesce multiple speculative TextTokens in a single format_events call and verify
+        // only one handler respond call is needed for the token run (plus one for Prompt).
+        let gen_ids = tok.encode("hello world", false).unwrap();
+        assert!(gen_ids.len() >= 2);
+        let mut events: Vec<(u64, Event)> = vec![(
+            2_000,
+            Event::Scheduled {
+                cached_tokens: 0,
+                queued_at: 1_000.0,
+                scheduled_at: 2_000.0,
+            },
+        )];
+        for (idx, &id) in gen_ids.iter().enumerate() {
+            events.push((3_000 + idx as u64, Event::TextToken { id, logprob: None }));
+        }
+        let mut respond_calls = 0usize;
+        let formatted = engine
+            .format_events(
+                &mut session,
+                |k, r, outputs| {
+                    respond_calls += 1;
+                    host.respond_without_probe(k, r, outputs)
+                        .map_err(|err| err.to_string())
+                },
+                events,
+            )
+            .unwrap();
+        // 1 call for Output::Prompt + 1 coalesced call for the entire token run.
+        assert_eq!(respond_calls, 2);
+        let wire_text = std::str::from_utf8(&formatted.response).unwrap();
+        assert!(wire_text.contains("hello world"), "{wire_text}");
     }
 }

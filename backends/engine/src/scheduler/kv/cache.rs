@@ -289,7 +289,8 @@ impl Kv {
             ) => self.refuse(keys, false, groups),
             (
                 R::Store {
-                    tier: Medium::Remote, ..
+                    tier: Medium::Remote,
+                    ..
                 },
                 Completion::Stored { keys },
                 None,
@@ -1052,7 +1053,7 @@ mod tests {
     use crate::batch::cache::ContextPolicy;
     use proto::config::{KvCacheConfig, SchedulerConfig};
     use storage::Key;
-    use storage::runtime::{self, Cause, Completion, OwnerId, Medium};
+    use storage::runtime::{self, Cause, Completion, Medium, OwnerId};
 
     use super::super::super::tests::{A, B, Bench, KV, OWNER_A, PRODUCT, attached, bench, key};
     use super::super::super::{Request, WorkerGroup};

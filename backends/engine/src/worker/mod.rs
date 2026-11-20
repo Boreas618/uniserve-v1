@@ -172,7 +172,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -255,6 +255,60 @@ pub(crate) struct Measured {
 /// so `RunnerId(index)` names `runners[index]`.
 pub(crate) type Operation = Box<dyn FnOnce(&mut [Box<dyn Runner>]) -> Result<()> + Send>;
 
+/// Completion gate shared between local workers of a multi-rank group when a job runs on a
+/// subset of local ranks while sibling ranks pass it (for example `encode_image` running on rank
+/// 0 of a TP group). Passing ranks wait on the gate before entering the next collective batch so
+/// their GPUs do not spin inside a cross-GPU collective while a sibling rank is executing eager
+/// CUDA allocations, synchronous HtoD copies, or cubin loads on the same process's driver lock.
+#[derive(Clone)]
+pub(crate) struct PassGate {
+    remaining: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl PassGate {
+    /// Creates a gate expecting `running` local workers to complete before it opens.
+    pub(crate) fn new(running: usize) -> (Self, Vec<PassGuard>) {
+        let remaining = Arc::new((Mutex::new(running), Condvar::new()));
+        let gate = Self {
+            remaining: Arc::clone(&remaining),
+        };
+        let guards = (0..running)
+            .map(|_| PassGuard {
+                remaining: Arc::clone(&remaining),
+            })
+            .collect();
+        (gate, guards)
+    }
+
+    /// Blocks until every guarded local worker has completed or dropped its job.
+    pub(crate) fn wait(&self) {
+        let (lock, condvar) = &*self.remaining;
+        let mut count = service::lock(lock);
+        while *count > 0 {
+            count = condvar
+                .wait(count)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+/// RAII release token held by a local worker running a subset-dispatched job; decrements the
+/// associated [`PassGate`] on normal completion, failure, or shutdown drop.
+pub(crate) struct PassGuard {
+    remaining: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.remaining;
+        let mut count = service::lock(lock);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            condvar.notify_all();
+        }
+    }
+}
+
 /// One job of a worker's queue.
 pub(crate) enum Job {
     /// Execute one batch through the runner that serves its phase. `sequence` is the batch's
@@ -263,6 +317,7 @@ pub(crate) enum Job {
     Execute {
         batch: Arc<Batch>,
         sequence: Option<u64>,
+        guard: Option<PassGuard>,
     },
     /// End `batch`, numbered `sequence`, whose host work its runner started and which ended:
     /// the runner writes what the work produced, and the batch ends with the copies that started
@@ -274,9 +329,15 @@ pub(crate) enum Job {
         copies: Started,
         /// The batch's wait in the queue, and when its first turn began.
         queued: (Duration, Instant),
+        guard: Option<PassGuard>,
     },
     /// Take the number of a batch another rank of the group runs alone, and run nothing.
-    Pass(u64),
+    /// When `wait` is present, this worker waits for that gate before entering a subsequent
+    /// collective batch.
+    Pass {
+        sequence: u64,
+        wait: Option<PassGate>,
+    },
     /// Run the paired forward of one shadow batch: the generation `batch.kernels` names, which
     /// is being prepared, computes the batch with every call of a changed function computed by
     /// both sides on the same inputs.
@@ -365,7 +426,7 @@ impl Job {
         match self {
             Self::Execute { .. } => c"uniserve.worker.execute",
             Self::Resume { .. } => c"uniserve.worker.resume",
-            Self::Pass(_) => c"uniserve.worker.pass",
+            Self::Pass { .. } => c"uniserve.worker.pass",
             Self::Shadow { .. } => c"uniserve.worker.shadow",
             Self::Map { .. } => c"uniserve.worker.map",
             Self::Stamp(_) => c"uniserve.worker.stamp",
@@ -399,7 +460,7 @@ impl std::fmt::Display for Job {
                 "ending batch {} of function {:?} ({}) after its host work",
                 batch.id.0, batch.function, batch.shape
             ),
-            Self::Pass(sequence) => write!(
+            Self::Pass { sequence, .. } => write!(
                 formatter,
                 "passing job {sequence}, which another rank runs alone"
             ),
@@ -676,7 +737,10 @@ impl Worker {
 
     /// Whether a runner of this worker serves `function`.
     pub(crate) fn serves(&self, function: &str) -> bool {
-        self.queue.functions().iter().any(|served| served == function)
+        self.queue
+            .functions()
+            .iter()
+            .any(|served| served == function)
     }
 
     /// Submits `batch`, the group's job number `sequence`, for execution; the submission completes
@@ -688,21 +752,29 @@ impl Worker {
     /// # Errors
     ///
     /// As [`Queue::submit`]: a batch no runner serves is refused here.
+    #[cfg(test)]
     pub(crate) fn submit(&self, sequence: u64, batch: impl Into<Arc<Batch>>) -> Result<Submission> {
+        self.submit_guarded(sequence, batch, None)
+    }
+
+    /// Submits `batch` with an optional [`PassGuard`] released once the batch completes or drops.
+    pub(crate) fn submit_guarded(
+        &self,
+        sequence: u64,
+        batch: impl Into<Arc<Batch>>,
+        guard: Option<PassGuard>,
+    ) -> Result<Submission> {
         self.queue.submit(Job::Execute {
             batch: batch.into(),
             sequence: Some(sequence),
+            guard,
         })
     }
 
-    /// Submits the group's job number `sequence`, a batch another rank runs alone: this rank
-    /// takes the number and runs nothing.
-    ///
-    /// # Errors
-    ///
-    /// Once the queue is closed.
-    pub(crate) fn pass(&self, sequence: u64) -> Result<Submission> {
-        self.queue.submit(Job::Pass(sequence))
+    /// Submits `Pass` with an optional [`PassGate`] awaited before this worker launches any
+    /// subsequent collective batch.
+    pub(crate) fn pass_guarded(&self, sequence: u64, wait: Option<PassGate>) -> Result<Submission> {
+        self.queue.submit(Job::Pass { sequence, wait })
     }
 
     /// Submits `batch`, a member's part in an expert union's step it has no tokens for (variant
@@ -725,6 +797,7 @@ impl Worker {
         self.queue.submit(Job::Execute {
             batch: Arc::new(batch),
             sequence: None,
+            guard: None,
         })
     }
 

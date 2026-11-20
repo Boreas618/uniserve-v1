@@ -181,6 +181,28 @@ pub(crate) fn unreserved(
         .min(free.saturating_add(kept)))
 }
 
+/// Absolute room (`Room::quota` and `Room::free`, as `MakeRoom` measures them) that the serving
+/// epoch must leave on the GPU so [`unreserved`] reaches at least `target` bytes.
+///
+/// Unlike `measured_room + (target - unreserved)`, this remains exact when the rank's unreserved
+/// `process` overhead already exceeds the quota's current slack and clamps `unreserved` to zero.
+pub(crate) fn room_needed(
+    quota: &Quota,
+    scope: &Scope,
+    epoch: u64,
+    kept: u64,
+    process: u64,
+    target: u64,
+) -> u64 {
+    let own = reserved_by(quota, scope, epoch);
+    let for_quota = target
+        .saturating_add(process)
+        .saturating_sub(own)
+        .saturating_sub(kept);
+    let for_free = target.saturating_sub(kept);
+    for_quota.max(for_free)
+}
+
 /// The bytes the processes of `scope` reserved themselves in `epoch` on the GPU of `quota`: their
 /// graph pools, process storage and staging ([`Item::of_process`]).
 ///
@@ -730,6 +752,50 @@ mod tests {
             unreserved(&quota, &scope(0), 1, 0, 0, GIB),
             Err(Error::State(_))
         ));
+    }
+
+    #[test]
+    fn room_needed_accounts_for_process_overhead_when_unreserved_saturates_at_zero() {
+        // The serving epoch holds almost the whole quota (`16 MiB` left), while the starting
+        // rank's CUDA process overhead (`1 GiB`) pushes `unreserved` past the limit to 0.
+        let mib = 1024 * 1024;
+        let serving = scope(0);
+        let limit = 70 * GIB;
+        let held = limit - 16 * mib;
+        let quota = quota(
+            limit,
+            vec![reservation(
+                Item::CacheSegment,
+                Some(serving.clone()),
+                &[1],
+                held,
+            )],
+        );
+        let process = GIB;
+        let target = 11 * GIB;
+        assert_eq!(
+            unreserved(&quota, &scope(0), 2, 0, process, 20 * GIB).unwrap(),
+            0
+        );
+
+        let wanted = room_needed(&quota, &scope(0), 2, 0, process, target);
+        assert_eq!(wanted, target + process);
+
+        // Once the serving epoch shrinks its cache so `limit - usage == wanted`, `unreserved`
+        // reaches `target` exactly.
+        let after = self::quota(
+            limit,
+            vec![reservation(
+                Item::CacheSegment,
+                Some(serving),
+                &[1],
+                limit - wanted,
+            )],
+        );
+        assert_eq!(
+            unreserved(&after, &scope(0), 2, 0, process, wanted).unwrap(),
+            target
+        );
     }
 
     #[test]

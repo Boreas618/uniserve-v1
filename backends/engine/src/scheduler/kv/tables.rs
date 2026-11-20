@@ -146,7 +146,12 @@ pub(crate) fn kept_for(
 pub(crate) fn whole_lend(request: &Request) -> Option<u32> {
     let input = request.generation()?;
     let lend = input.lend.as_ref()?;
-    (lend.tokens as usize == input.prompt_token_ids.len()).then_some(lend.tokens)
+    // `num_prompt_tokens` includes expanded image rows plus any resumed generated tokens,
+    // while the prefill replica's lend covers the original multimodal prompt before generation.
+    let prompt = request
+        .num_prompt_tokens
+        .saturating_sub(count(input.generated_token_ids.len()));
+    (lend.tokens == prompt).then_some(lend.tokens)
 }
 
 /// Whether `request` transfers its KV to a decode replica once its prompt is computed
@@ -307,9 +312,9 @@ pub(crate) fn kv_group(request: &Request, groups: &[WorkerGroup]) -> Option<Grou
         .map(|(group, _)| group)
         .or_else(|| request.placement.get("prefill").copied())
         .or_else(|| {
-            let serving = groups.iter().find(|group| {
-                group.serves("prefill") && !group.capacity.cache_groups.is_empty()
-            });
+            let serving = groups
+                .iter()
+                .find(|group| group.serves("prefill") && !group.capacity.cache_groups.is_empty());
             serving.map(WorkerGroup::id)
         })
 }
@@ -1201,14 +1206,10 @@ impl Kv {
         if request.is_video() {
             let results = self.declared_results(request, groups).unwrap_or_default();
             for (at, (phase, class, size)) in (0u32..).zip(results) {
-                let group = request
-                    .placement
-                    .get(phase.name())
-                    .copied()
-                    .or_else(|| {
-                        let serving = groups.iter().find(|group| group.serves(phase.name()));
-                        serving.map(WorkerGroup::id)
-                    });
+                let group = request.placement.get(phase.name()).copied().or_else(|| {
+                    let serving = groups.iter().find(|group| group.serves(phase.name()));
+                    serving.map(WorkerGroup::id)
+                });
                 let Some(group) = group else {
                     continue;
                 };
@@ -1724,12 +1725,28 @@ impl Kv {
         asks: &mut Vec<runtime::Request>,
         groups: &[WorkerGroup],
     ) {
+        self.encoder_asks_from(request, 0, blocks, asks, groups);
+    }
+
+    /// The encoder outputs' requests for every encoder input starting at or after context position
+    /// `from` (skipping images already covered by an imported prefix).
+    pub(super) fn encoder_asks_from(
+        &self,
+        request: &Request,
+        from: u32,
+        blocks: &mut [Blocks],
+        asks: &mut Vec<runtime::Request>,
+        groups: &[WorkerGroup],
+    ) {
         let Some(class) = self.encoder_class(request, groups) else {
             return;
         };
         let reads = request.generation().is_some_and(|input| input.cache.read);
         let inputs = request.encodings.iter().zip(request.image_spans());
-        for (at, ((key, _), (_, rows, _, input))) in (0u32..).zip(inputs) {
+        for (at, ((key, _), (start, rows, _, input))) in (0u32..).zip(inputs) {
+            if start < from {
+                continue;
+            }
             let function = match input.encoder {
                 ImageEncoder::Vision => "encode_image",
                 ImageEncoder::Latent => "encode_latent",
@@ -1826,8 +1843,7 @@ impl Kv {
                 let wanted = end.div_ceil(block) + LOW_WATERMARK;
                 (table.asked, wanted.saturating_sub(table.asked))
             } else if kind.is_overwrite() {
-                let Some(at) = kept_for(request, "prefill", (hit, end), block, interval)
-                else {
+                let Some(at) = kept_for(request, "prefill", (hit, end), block, interval) else {
                     continue;
                 };
                 (state_position(at, block), 1)

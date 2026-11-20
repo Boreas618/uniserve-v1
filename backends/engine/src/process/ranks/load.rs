@@ -431,9 +431,17 @@ impl LoadedRank {
             return Ok(None);
         };
         let device = self.device()?;
-        let cache = match &self.loaded {
-            Loaded::Text(text) => Some(Arc::clone(&text.cache)),
-            Loaded::Video(_) => None,
+        let (cache, min_cache_units) = match &self.loaded {
+            Loaded::Text(text) => {
+                let min_units = {
+                    let cache = service::lock(&text.cache);
+                    let layout = cache.layout();
+                    super::memory::fewest_units(layout)
+                        .saturating_add(self.model_runner.slot_state_units(layout))
+                };
+                (Some(Arc::clone(&text.cache)), min_units)
+            }
+            Loaded::Video(_) => (None, 0),
         };
 
         let (_, fraction) = self.model_runner.fractions()?;
@@ -445,6 +453,7 @@ impl LoadedRank {
             client: Arc::clone(client),
             weights: Arc::clone(store),
             cache,
+            min_cache_units,
             graphs: Arc::clone(pool),
             stream: Stream::new(device)
                 .with_context(|| format!("creating device {}'s stream", device.0))?,
@@ -968,8 +977,15 @@ fn load_rank(
         tables,
         room.as_ref(),
     )?;
-    let (slots, (units, first)) =
-        model_runner.divide(&client, device, &host, model.as_ref(), &layout, &regions, tables)?;
+    let (slots, (units, first)) = model_runner.divide(
+        &client,
+        device,
+        &host,
+        model.as_ref(),
+        &layout,
+        &regions,
+        tables,
+    )?;
     let replaces = replaces(&client, device, &host)?;
 
     // A rank whose share holds fewer slots than the deployment runs serves with those: the

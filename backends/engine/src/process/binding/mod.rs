@@ -196,6 +196,12 @@ pub(crate) struct Rank {
     pub weights: Arc<WeightStore>,
     /// The rank's KV cache, on a rank that keeps one.
     pub cache: Option<Arc<Mutex<KvCacheMemory>>>,
+    /// The fewest units of the rank's cache needed to admit one running request beside the
+    /// padding unit and one page per group (`fewest_units + slot_state_units`); zero for a rank
+    /// without a KV cache. `own_tail_bytes` protects the leading segments covering this floor so
+    /// a warm start asks the serving epoch for room rather than shrinking below one runnable
+    /// request before `Grow` completes.
+    pub min_cache_units: u32,
     /// The device's graph, scratch and resident pools.
     pub graphs: Arc<Mutex<GraphPool>>,
     /// A stream of the device that only the weight binding's control operations issue on: the
@@ -265,6 +271,11 @@ pub(crate) struct Room {
     /// Bytes the deployment's quota of the GPU leaves, the Transfer Server's context counted
     /// whether the server holds it now or not (`division::unheld_context`).
     pub quota: u64,
+    /// Bytes by which `quota.usage() + unheld_context` currently exceeds `quota.limit` (zero when
+    /// usage is within the limit). Preserved so [`Self::holds`] requires `given_back` to cover
+    /// both this overhang and the requested `bytes` rather than losing the deficit to saturation.
+    #[serde(default)]
+    pub quota_deficit: u64,
     /// Bytes the device has free.
     pub free: u64,
     /// Bytes of the quota that other epochs of the deployment hold and the rank's does not
@@ -308,6 +319,9 @@ impl Room {
             quota: quota
                 .limit
                 .map_or(free, |limit| limit.saturating_sub(reserved)),
+            quota_deficit: quota
+                .limit
+                .map_or(0, |limit| reserved.saturating_sub(limit)),
             free,
             elsewhere: division::held_elsewhere(quota, epoch),
         }
@@ -317,7 +331,12 @@ impl Room {
     /// pools a process gives back free the device and the quota alike, because a rank that serves
     /// reserves them in the quota and a suspension takes them out of it.
     pub(crate) fn holds(self, bytes: u64, given_back: u64) -> bool {
-        bytes <= self.quota.min(self.free).saturating_add(given_back)
+        let quota = self
+            .quota
+            .saturating_add(given_back)
+            .saturating_sub(self.quota_deficit);
+        let free = self.free.saturating_add(given_back);
+        bytes <= quota.min(free)
     }
 }
 
@@ -570,15 +589,37 @@ pub(crate) fn measure(
 /// would pass its limit once the rank reserves its warm process (`division::excess`). Only the
 /// segments epoch `epoch` created are given back: a segment another epoch created and the rank
 /// maps stays that epoch's storage, and giving it back would free nothing of the quota.
-/// The bytes of the segments of `table` past its first that epoch `epoch` created, counted from
-/// its tail to the first segment another epoch created: what a warm rank of `epoch` can give back
-/// of its own ([`kept_beside`]) while its region keeps the first segment it serves from. A unit
-/// takes `unit_bytes`.
-fn own_tail_bytes(table: &CacheTable, unit_bytes: u64, epoch: u64) -> u64 {
+/// The fewest leading segments of `table` needed to hold at least `min_units` pool units (always
+/// at least 1 when `table` holds any segment, capped at `table.held`): keeps segment 0 (padding)
+/// and one active request's working state blocks so a warm start beside a serving epoch can admit
+/// traffic immediately upon promotion before `Grow` runs.
+fn floor_segments(table: &CacheTable, min_units: u32) -> usize {
     let held = (table.held as usize).min(table.segments.len());
+    if held == 0 {
+        return 0;
+    }
+    let mut covered = 0_u32;
+    let mut count = 0_usize;
+    for segment in &table.segments[..held] {
+        covered = covered.saturating_add(segment.units);
+        count += 1;
+        if covered >= min_units {
+            break;
+        }
+    }
+    count.max(1)
+}
+
+/// The bytes of the segments of `table` past its startup floor (`floor_segments(table, min_units)`)
+/// that epoch `epoch` created, counted from its tail to the first segment another epoch created:
+/// what a warm rank of `epoch` can give back of its own ([`kept_beside`]) while keeping enough
+/// segments to serve at least one request upon promotion. A unit takes `unit_bytes`.
+fn own_tail_bytes(table: &CacheTable, unit_bytes: u64, epoch: u64, min_units: u32) -> u64 {
+    let held = (table.held as usize).min(table.segments.len());
+    let floor = floor_segments(table, min_units);
     table.segments[..held]
         .iter()
-        .skip(1)
+        .skip(floor)
         .rev()
         .take_while(|segment| segment.epoch == epoch)
         .fold(0_u64, |bytes, segment| {

@@ -163,15 +163,15 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
             let vision = (images > 0).then_some((text.model.as_ref(), images));
             // The host tier's parts are made as the session opens, before the warm-up, whose
             // graphs this process's ranks capture then, each holding its template and executable
-            // in host memory: the tier takes at most half of what the host has available beside
-            // every bucket of the ranks captured at the most a graph holds.
+            // in host memory: cap automatic sizing at a quarter of available memory beside graphs
+            // so concurrent epochs across layout-changing hot-updates keep ample host headroom.
             let available = platform::host::available_memory()
                 .context("reading the host's available memory, which bounds the host tier")?;
             let graphs: u64 = ranks
                 .iter()
                 .map(|rank| rank.model_runner.bucket_count())
                 .sum();
-            let host = available.saturating_sub(graphs.saturating_mul(GRAPH_HOST_BYTES)) / 2;
+            let host = available.saturating_sub(graphs.saturating_mul(GRAPH_HOST_BYTES)) / 4;
             text_layout(
                 launch,
                 &cache,

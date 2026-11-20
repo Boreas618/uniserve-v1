@@ -262,8 +262,13 @@ fn view_as_dtype(tensor: &Tensor, target: DType) -> Result<Tensor, String> {
         return host_tensor(&dims, target, &bytes);
     }
     let operand = ops::operand(tensor).map_err(|error| error.to_string())?;
-    ops::retained(operand.ptr.address(), dims.as_slice(), target, tensor.device())
-        .map_err(|error| error.to_string())
+    ops::retained(
+        operand.ptr.address(),
+        dims.as_slice(),
+        target,
+        tensor.device(),
+    )
+    .map_err(|error| error.to_string())
 }
 
 impl TensorHost {
@@ -273,11 +278,8 @@ impl TensorHost {
         let host = Arc::new(Mutex::new(self));
         let mut objects = Objects::new();
         objects.register_backend(CheckpointBackend(Arc::clone(&host)));
-        let checkpoint = objects.adopt_payload(
-            <dyn CheckpointObject as Interface>::NAME,
-            (),
-            Access::Read,
-        );
+        let checkpoint =
+            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
         objects.register_backend(TensorBackend(Arc::clone(&host)));
         objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ModuleBackend(Arc::clone(&host)));
@@ -727,7 +729,10 @@ impl TensorHost {
             return Ok(());
         }
         // Materializing or copying into a freshly declared tensor binds directly onto device.
-        if let Some(Slot::Declared { dtype: target_dt, .. }) = slot_ref(handles, to) {
+        if let Some(Slot::Declared {
+            dtype: target_dt, ..
+        }) = slot_ref(handles, to)
+        {
             let target_dt = *target_dt;
             let moved = if matches!(src.device(), Device::Cpu) {
                 if let Ok(loader) = self.loader() {
@@ -754,7 +759,13 @@ impl TensorHost {
                         Err(_) => Device::Cpu,
                     };
                     src.to_device(&device)
-                        .and_then(|t| if t.dtype() == target_dt { Ok(t) } else { t.to_dtype(target_dt) })
+                        .and_then(|t| {
+                            if t.dtype() == target_dt {
+                                Ok(t)
+                            } else {
+                                t.to_dtype(target_dt)
+                            }
+                        })
                         .map_err(|error| format!("copy to device: {error}"))?
                 }
             } else {
@@ -935,7 +946,17 @@ impl TensorHost {
                 Ok(vec![1])
             }
             "paged_attention" => {
-                let [query, key, value, _past, present, layer, scale_bits, max_kv_len, out] = args
+                let [
+                    query,
+                    key,
+                    value,
+                    _past,
+                    present,
+                    layer,
+                    scale_bits,
+                    max_kv_len,
+                    out,
+                ] = args
                 else {
                     return Err("paged_attention step_tensors expects 9 args".to_owned());
                 };
@@ -1015,14 +1036,9 @@ impl TensorHost {
                     self.tensor(handles, *weight as u32)?.clone(),
                 );
                 let (batch, window) = self.recurrent(*present as u32, *layer, WINDOW)?;
-                let conv = f::causal_conv1d(
-                    &x,
-                    &weight,
-                    (*dilation as u32, *silu != 0),
-                    batch,
-                    window,
-                )
-                .map_err(|e| e.to_string())?;
+                let conv =
+                    f::causal_conv1d(&x, &weight, (*dilation as u32, *silu != 0), batch, window)
+                        .map_err(|e| e.to_string())?;
                 self.bind(handles, *out as u32, conv)?;
                 self.launched += 1;
                 Ok(vec![1])
@@ -1060,16 +1076,7 @@ impl TensorHost {
                 let axes = state_axes(*axes)?;
                 let (batch, matrices) = self.recurrent(*present as u32, *layer, MATRICES)?;
                 let mixed = f::gated_delta_rule(
-                    &query,
-                    &key,
-                    &value,
-                    &a,
-                    &b,
-                    &a_log,
-                    &dt_bias,
-                    axes,
-                    batch,
-                    matrices,
+                    &query, &key, &value, &a, &b, &a_log, &dt_bias, axes, batch, matrices,
                 )
                 .map_err(|e| e.to_string())?;
                 self.bind(handles, *out as u32, mixed)?;
@@ -1082,13 +1089,12 @@ impl TensorHost {
                 };
                 let scores = self.tensor(handles, *scores as u32)?.clone();
                 let experts = scores.dims().get(1).copied().unwrap_or(0);
-                let slot_key = if !payload.is_empty()
-                    && self.order.contains_key(payload)
-                {
-                    ordered_slots(payload)
-                } else {
-                    expert_slots(experts)
-                };
+                let slot_key =
+                    if !payload.is_empty() && self.opened.contains_key(&ordered_slots(payload)) {
+                        ordered_slots(payload)
+                    } else {
+                        expert_slots(experts)
+                    };
                 let slots = self.opened.get(&slot_key).cloned();
                 let live = self
                     .batch
@@ -1149,7 +1155,9 @@ impl TensorHost {
                 );
                 let act = activation(*act)?;
                 let gated = match slot_ref(handles, *up_gate as u32) {
-                    Some(Slot::Bound(up_gate)) => f::gather_gemm(&hidden, up_gate, &ids, &maps, act),
+                    Some(Slot::Bound(up_gate)) => {
+                        f::gather_gemm(&hidden, up_gate, &ids, &maps, act)
+                    }
                     Some(Slot::Packed { stack, .. }) => {
                         let top = ids.dims().get(1).copied().unwrap_or(0) as u32;
                         f::gather_gemm_nvfp4(&hidden, stack, &maps, act, top)
@@ -1158,7 +1166,12 @@ impl TensorHost {
                         let top = ids.dims().get(1).copied().unwrap_or(0);
                         f::gather_dequant_gemm(&hidden, stack, &maps, act, top)
                     }
-                    _ => return Err(format!("no expert up_gate stack is named {}", *up_gate as u32)),
+                    _ => {
+                        return Err(format!(
+                            "no expert up_gate stack is named {}",
+                            *up_gate as u32
+                        ));
+                    }
                 }
                 .map_err(|e| e.to_string())?;
                 self.launched += 1;
@@ -1283,7 +1296,9 @@ impl TensorHost {
                 };
                 let proj: Vec<&str> = projections.split(',').collect();
                 let [up_name, gate_name, down_name] = proj.as_slice() else {
-                    return Err(format!("experts expects 3 projections, got `{projections}`"));
+                    return Err(format!(
+                        "experts expects 3 projections, got `{projections}`"
+                    ));
                 };
                 let window = held_experts(&self.order, block, *first as usize, *held as usize);
                 let col_range = (*first_column as u32)..(*first_column as u32 + *columns as u32);
@@ -1347,14 +1362,8 @@ impl TensorHost {
                     .index_keys(*layer as usize)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "index_scores: cache holds no index keys plane".to_owned())?;
-                let scores = f::index_scores(
-                    &query,
-                    &plane,
-                    &pages.tables,
-                    &entry,
-                    &visible,
-                )
-                .map_err(|e| e.to_string())?;
+                let scores = f::index_scores(&query, &plane, &pages.tables, &entry, &visible)
+                    .map_err(|e| e.to_string())?;
                 self.launched += 1;
                 Ok(vec![adopt_slot(
                     handles,
@@ -1856,8 +1865,12 @@ impl InterfaceBackend for TensorBackend {
                 )?;
                 let mut host = lock(&self.0);
                 let outcome = match method {
-                    7 => reply(axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle))),
-                    8 => reply(axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle))),
+                    7 => reply(
+                        axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle)),
+                    ),
+                    8 => reply(
+                        axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle)),
+                    ),
                     _ => reply(
                         axis_of(axis)
                             .and_then(|axis| host.start_all_to_all(handles, axis, send, handle)),
@@ -1917,8 +1930,7 @@ impl InterfaceBackend for TensorBackend {
                 )
             }
             10 => {
-                let (axis, own, first, count): (u32, u64, u64, u64) =
-                    uniserve::abi::decode(input)?;
+                let (axis, own, first, count): (u32, u64, u64, u64) = uniserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| {
                     host.start_gather_rows(handles, axis, handle, own, (first, count))
                 }))
@@ -2157,11 +2169,7 @@ impl OperatorBackend for TensorOperators {
         lock(&self.0).compares(key)
     }
 
-    fn lend(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        written: &[u32],
-    ) -> Result<(), String> {
+    fn lend(&mut self, handles: &mut Handles<ObjectEntry>, written: &[u32]) -> Result<(), String> {
         lock(&self.0).lend_compare(handles, written)
     }
 
@@ -2227,9 +2235,17 @@ mod tests {
 
         // 1. Writing into a read-only handle via `step_tensors` must fault with `ReadOnly`.
         let ro_sample = objects
-            .dispatch_object(0, dev, 6, &step_input("sample", &[rw_a as u64, rw_b as u64, ro as u64]))
+            .dispatch_object(
+                0,
+                dev,
+                6,
+                &step_input("sample", &[rw_a as u64, rw_b as u64, ro as u64]),
+            )
             .expect_err("writing read-only tokens handle must fault");
-        assert!(matches!(ro_sample, Fault::ReadOnly(h) if h == ro), "{ro_sample:?}");
+        assert!(
+            matches!(ro_sample, Fault::ReadOnly(h) if h == ro),
+            "{ro_sample:?}"
+        );
 
         let ro_present = objects
             .dispatch_object(
@@ -2252,7 +2268,10 @@ mod tests {
                 ),
             )
             .expect_err("read-only present handle must fault");
-        assert!(matches!(ro_present, Fault::ReadOnly(h) if h == ro), "{ro_present:?}");
+        assert!(
+            matches!(ro_present, Fault::ReadOnly(h) if h == ro),
+            "{ro_present:?}"
+        );
 
         // 2. Read-write or write-write aliasing must fault with `Aliased`.
         let rw_alias = objects
@@ -2263,7 +2282,10 @@ mod tests {
                 &step_input("sample", &[rw_a as u64, ro as u64, rw_a as u64]),
             )
             .expect_err("aliasing logits and tokens must fault");
-        assert!(matches!(rw_alias, Fault::Aliased(h) if h == rw_a), "{rw_alias:?}");
+        assert!(
+            matches!(rw_alias, Fault::Aliased(h) if h == rw_a),
+            "{rw_alias:?}"
+        );
 
         let ww_alias = objects
             .dispatch_object(
@@ -2276,18 +2298,19 @@ mod tests {
                 ),
             )
             .expect_err("write-write aliasing ids and weights must fault");
-        assert!(matches!(ww_alias, Fault::Aliased(h) if h == rw_a), "{ww_alias:?}");
+        assert!(
+            matches!(ww_alias, Fault::Aliased(h) if h == rw_a),
+            "{ww_alias:?}"
+        );
 
         // 3. Wrong-interface and nonexistent handles must fault cleanly.
         let wrong_iface = objects
-            .dispatch_object(
-                0,
-                dev,
-                6,
-                &step_input("embedding", &[checkpoint as u64]),
-            )
+            .dispatch_object(0, dev, 6, &step_input("embedding", &[checkpoint as u64]))
             .expect_err("checkpoint handle passed as tensor must fault");
-        assert!(matches!(wrong_iface, Fault::WrongInterface { .. }), "{wrong_iface:?}");
+        assert!(
+            matches!(wrong_iface, Fault::WrongInterface { .. }),
+            "{wrong_iface:?}"
+        );
 
         let missing = objects
             .dispatch_object(0, dev, 6, &step_input("embedding", &[999_999]))
@@ -2311,7 +2334,10 @@ mod tests {
         // 5. `step_tensors_extra_borrows` matches the same contract for direct trait callers.
         let extra = step_tensors_extra_borrows(
             6,
-            &step_input("moe_unpermute", &[ro as u64, ro as u64, ro as u64, rw_b as u64]),
+            &step_input(
+                "moe_unpermute",
+                &[ro as u64, ro as u64, ro as u64, rw_b as u64],
+            ),
         )
         .expect("extra borrows");
         assert_eq!(

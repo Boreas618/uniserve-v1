@@ -35,11 +35,11 @@
 use std::sync::Arc;
 
 use crate::memory::allocation::Storage;
-use crate::memory::pool::segments::{self, PlaneSegment};
-use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig};
 use crate::memory::client::{StorageClient, quota_limit};
 use crate::memory::context;
 use crate::memory::division;
+use crate::memory::pool::segments::{self, PlaneSegment};
+use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig};
 use crate::memory::room::{self, RoomAsk};
 use crate::parallel::HostGroup;
 use crate::runner::step::{StepConfig, StepRunner};
@@ -281,8 +281,8 @@ impl ModelRunner {
         let least = fewest_units(layout);
         let config = runner.causal_config(model, layout, least)?;
 
-        let state = StepRunner::slot_bytes(&config, model)?
-            + StepRunner::kept_bytes(&config, model)?;
+        let state =
+            StepRunner::slot_bytes(&config, model)? + StepRunner::kept_bytes(&config, model)?;
         let tables = runner
             .cache_config(Arc::clone(layout), least, None)
             .fixed_bytes();
@@ -369,31 +369,42 @@ impl ModelRunner {
     ) -> Result<()> {
         let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
-        let (now, alone) = unreserved(client, device, share, tables)?;
+        let nvml = platform::Nvml::init().context("opening NVML")?;
+        let process = division::process_bytes(&nvml, device, 0, 0)?.saturating_add(tables);
+        let (quota, _) = client.usage(device)?;
+        let (held, kept) = client.scope_bytes(device)?;
+        let memory = device.memory_info()?;
+        let epoch = client.epoch();
+
+        let own = quota_limit(memory.total, share).saturating_sub(held.saturating_add(tables));
+        let now = client
+            .unreserved(&quota, kept, process, memory.free)?
+            .min(own);
+        let elsewhere = division::held_elsewhere(&quota, epoch);
+        let alone = client
+            .unreserved(&quota, kept.saturating_add(elsewhere), process, memory.free)?
+            .min(own);
         let fewest = self.fewest_bytes(alone, granularity, model, layout, regions)?;
         if now >= fewest || now >= alone {
             return Ok(());
         }
 
-        // The serving engines measure the room as the lesser of the quota's room and the
-        // device's free bytes, which the ask states with what the rank lacks.
-        let (quota, _) = client.usage(device)?;
-        let free = device.memory_info()?.free;
-        let measured = crate::process::binding::Room::of(&quota, free, client.epoch());
-        let lacking = fewest - now;
+        // Compute the absolute room the serving epoch must leave so `division::unreserved` reaches
+        // `fewest`, accounting for `process` even when `now` saturated at 0.
+        let wanted = client.room_needed(&quota, kept, process, fewest)?;
+        let measured = crate::process::binding::Room::of(&quota, memory.free, epoch);
+        let lacking = wanted.saturating_sub(measured.quota.min(measured.free));
         let gpu = device.uuid()?.0;
         tracing::info!(
             device = device.0,
             now,
             fewest,
+            process,
+            wanted,
             lacking,
             "the GPU's quota holds less than the rank's division takes: it asks for room"
         );
-        room.ask(&[(
-            gpu,
-            room::wanted(measured.quota.min(measured.free), lacking),
-        )])
-        .map_err(|reason| {
+        room.ask(&[(gpu, wanted)]).map_err(|reason| {
             anyhow::anyhow!(
                 "the rank's division takes {fewest} bytes of its GPU's quota at the fewest, \
                  which holds {now} beside the epochs that serve, and no room was made: {reason}"
@@ -408,7 +419,11 @@ impl ModelRunner {
     /// Request slots are bounded by what `alone` holds beside `regions` and the cache's fewest
     /// units (`division::request_slots`), matching [`Self::divide_unreserved`]: a deployment whose
     /// `max_running_requests` exceeds its own quota alone asks only for the slots its quota can
-    /// hold, and a slot's state blocks lie inside the cache pool rather than outside it.
+    /// hold. A slot's fixed storages (`slot_storage`) are allocated at startup (`now`), whereas
+    /// its recurrent state blocks live in the cache planes numbered for `alone` and grown by
+    /// `Grow` as a predecessor drains; startup therefore only requires room in `now` for the
+    /// fixed `regions`, the slots' fixed storages, the unsplit planes, and enough initial segments
+    /// to serve at least one active request (`least + slot_units`).
     ///
     /// # Errors
     ///
@@ -468,15 +483,17 @@ impl ModelRunner {
         }
         let units = segments::segmented_units(units, layout.plane_bytes, granularity);
         let split = layout.split_bytes();
-        let segment = segments::segment_layout(units, layout.plane_bytes, granularity)
-            .map_or(0, |(_, per_segment)| {
-                u64::from(per_segment).saturating_mul(split)
-            });
+        let start_units = least.saturating_add(slot_units);
+        let initial_segments = startup_segment_bytes(units, start_units, layout, granularity);
         Ok(room::fewest(
             regions,
             storage,
-            (least.saturating_add(blocks), layout.unit_bytes),
-            (units, layout.unit_bytes.saturating_sub(split), segment),
+            (start_units, layout.unit_bytes),
+            (
+                units,
+                layout.unit_bytes.saturating_sub(split),
+                initial_segments,
+            ),
         ))
     }
 
@@ -498,22 +515,37 @@ impl ModelRunner {
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<(u32, (u32, u32))> {
-        // The pools, the slots and the cache's tables are made at the start, so they fit what
-        // the quota holds now; the planes are numbered for what it holds the epoch alone.
+        // The pools, the slots' fixed storages, and one active request's cache floor are made at
+        // the start, so they fit what the quota holds now; the cache planes—including every slot's
+        // recurrent state blocks—are numbered for what the quota holds the epoch alone and grown
+        // by `Grow` as a predecessor drains.
         let least = fewest_units(layout);
         let slot_units = self.slot_state_units(layout);
-        let state_bytes = u64::from(slot_units) * layout.unit_bytes;
-        let left = division::remainder(
+        let state_bytes = u64::from(slot_units).saturating_mul(layout.unit_bytes);
+        let start_units = least.saturating_add(slot_units);
+        let left_now = division::remainder(
             now,
+            regions,
+            u64::from(start_units),
+            &[("cache's fewest units", layout.unit_bytes)],
+        )?;
+        let slots_now = division::request_slots(self.slots(), left_now, |slots| {
+            self.slot_storage(model, layout, slots)
+        })?;
+        let left_alone = division::remainder(
+            alone,
             regions,
             u64::from(least),
             &[("cache's fewest units", layout.unit_bytes)],
         )?;
-        // A slot of a model that keeps a recurrent state costs its state blocks in the pool
-        // beside its storages.
-        let slots = division::request_slots(self.slots(), left, |slots| {
-            let blocks = u64::from(slots) * state_bytes;
-            Ok::<u64, anyhow::Error>(self.slot_storage(model, layout, slots)? + blocks)
+        // A slot of a model that keeps a recurrent state costs its state blocks in the cache pool
+        // (`alone`) beside its fixed startup storages (`now`).
+        let slots = division::request_slots(slots_now, left_alone, |slots| {
+            let blocks = u64::from(slots).saturating_mul(state_bytes);
+            Ok::<u64, anyhow::Error>(
+                self.slot_storage(model, layout, slots)?
+                    .saturating_add(blocks),
+            )
         })?;
         let slots = host
             .all_reduce_min(&[i64::from(slots)])
@@ -593,6 +625,30 @@ impl ModelRunner {
             WorkerGroupConfig::device_fraction(groups, &group.ranks[position], deployment),
         ))
     }
+}
+
+/// The bytes of the initial value-plane segments needed at startup for a cache of `units` units
+/// to cover `start_units` (the padding unit, one page per group, and one running request's
+/// working state blocks): at least one segment, and enough whole segments to hold `start_units`,
+/// capped at the cache's segment count.
+fn startup_segment_bytes(
+    units: u32,
+    start_units: u32,
+    layout: &CacheLayout,
+    granularity: u64,
+) -> u64 {
+    let split = layout.split_bytes();
+    segments::segment_layout(units, layout.plane_bytes, granularity).map_or(
+        0,
+        |(count, per_segment)| {
+            let needed = start_units
+                .div_ceil(per_segment.max(1))
+                .clamp(1, count.max(1));
+            u64::from(needed)
+                .saturating_mul(u64::from(per_segment))
+                .saturating_mul(split)
+        },
+    )
 }
 
 /// The units of a cache of `units` units laid out in `layout`, split into segments of whole
@@ -997,6 +1053,24 @@ mod tests {
         assert_eq!(layout.state_units(), 3);
         assert_eq!(layout.split_bytes(), values(&layout));
         assert_eq!(fewest_units(&layout), 1 + 1 + 3);
+
+        // Dense startup asks for one segment; a hybrid cache whose single-request working state
+        // spans multiple segments asks for enough whole segments to admit that request immediately
+        // before `Grow`, rather than every slot's state blocks up front.
+        let dense = tests::layout();
+        let dense_segment = 64 * values(&dense);
+        assert_eq!(
+            startup_segment_bytes(1024, fewest_units(&dense), &dense, GRANULARITY),
+            dense_segment
+        );
+
+        let start_units = fewest_units(&layout) + 3 * 5 * 16; // e.g., 5 state blocks across >1 segment
+        let unsplit = 1024 * (layout.unit_bytes - layout.split_bytes());
+        let initial = startup_segment_bytes(1024, start_units, &layout, GRANULARITY);
+        assert!(
+            first_units(1024, &layout, GRANULARITY, unsplit + initial) >= start_units,
+            "initial startup segments must cover at least one running request's state blocks"
+        );
     }
 
     #[test]

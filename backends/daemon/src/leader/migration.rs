@@ -657,6 +657,23 @@ impl RequestEvents {
         self.next_event().await
     }
 
+    /// Receives an immediately buffered non-migration event without blocking.
+    ///
+    /// Stops and returns `None` if a migration boundary is pending or encountered so the next
+    /// [`Self::recv`] drives the migration cleanly.
+    pub fn try_recv(&mut self) -> Option<Event> {
+        loop {
+            if self.pending.is_some() {
+                return None;
+            }
+            let event = self.stream.try_recv()?;
+            if let Some(event) = self.pends(event) {
+                self.observe(&event);
+                return Some(event);
+            }
+        }
+    }
+
     /// Executes a pending migration discovered by [`Self::poll_step`].
     pub async fn migrate_pending(&mut self) -> Result<(), Event> {
         match self.pending.take() {

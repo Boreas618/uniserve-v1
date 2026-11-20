@@ -1084,3 +1084,29 @@ fn a_rank_keeps_every_run_its_process_maps_and_runs_the_copies_of_its_own_memory
     tables.apply(&detach(2)).unwrap();
     assert_eq!(tables.runs(4, 5, 0), []);
 }
+
+/// Recurrent-state working blocks live at `LIVE` (`1 << 30`) and above; mapping them must stay
+/// indexed in `entries` without resizing `dense_runs` to an 8 GiB Vec per slot.
+#[test]
+fn live_state_positions_do_not_grow_dense_runs() {
+    let mut tables = tables();
+    attach(&mut tables, 1, 1);
+
+    let live = crate::batch::cache::LIVE;
+    let allocate = Request::Allocate {
+        owner: OwnerId(1),
+        class: 2,
+        at: live,
+        count: 2,
+        units: 4,
+    };
+    let allocated = Completion::Allocated {
+        runs: vec![(DEVICE, 10, 4), (DEVICE, 14, 4)],
+        evicted: vec![],
+    };
+    tables.map(1, RequestId(1), &allocate, &allocated).unwrap();
+
+    assert_eq!(tables.run(1, 2, live), Some((DEVICE, 10, 4)));
+    assert_eq!(tables.run(1, 2, live + 1), Some((DEVICE, 14, 4)));
+    assert!(tables.dense_runs(1, 2).is_empty());
+}

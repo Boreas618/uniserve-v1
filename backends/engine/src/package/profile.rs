@@ -30,8 +30,8 @@ use nn::{DType, ExpertExchange, ImageRows, MetaWeights, Split, Tensor};
 use nn_testing::text::{self, WORKSPACE_BYTES};
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
 
-use crate::memory::pool::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
 use crate::memory::context::{self, state_layers};
+use crate::memory::pool::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
 use crate::runner::model::StateViews;
 
 /// Qwen3.6-35B-A3B in BF16, at the commit the end-to-end cases serve.
@@ -344,7 +344,12 @@ fn assert_launches_repeat(what: &str, first: &[Launch], second: &[Launch]) {
 /// step recorded at the rank's place `axes` in its group and lent the expert group's exchange
 /// over `exchanged` ranks for a rank of an expert group, and for such a rank the joined step of
 /// a step with no tokens of its own (every routed layer's exchange).
-fn assert_rank_profiles(what: &str, model: &crate::package::PackageModel, axes: &[Split], exchanged: Option<u32>) {
+fn assert_rank_profiles(
+    what: &str,
+    model: &crate::package::PackageModel,
+    axes: &[Split],
+    exchanged: Option<u32>,
+) {
     let routes = model.experts().map(|shape| {
         (
             model.hidden() as usize,
@@ -604,13 +609,7 @@ const SPLITS: &[Shape] = &[
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3-30B-A3B and builds a package for wasm32"]
 fn the_qwen3_package_profiles_every_rank_of_every_split() {
-    assert_splits_profile(
-        QWEN3_30B_A3B,
-        nn::family::QWEN3,
-        "qwen3",
-        SPLITS,
-        &[],
-    );
+    assert_splits_profile(QWEN3_30B_A3B, nn::family::QWEN3, "qwen3", SPLITS, &[]);
 }
 
 /// Every rank of every split of Qwen3.6-35B-A3B profiles through the Qwen3.6 package: the tensor
@@ -663,10 +662,7 @@ fn the_built_in_packages_profile_every_causal_family() {
         (QWEN3_30B_A3B, nn::family::QWEN3),
         (QWEN3_30B_A3B_NVFP4, nn::family::QWEN3),
         (QWEN3_6_35B_A3B, nn::family::QWEN3_5_MOE),
-        (
-            QWEN3_8_FLASH_NEXT_NVFP4,
-            nn::family::QWEN4_EXP,
-        ),
+        (QWEN3_8_FLASH_NEXT_NVFP4, nn::family::QWEN4_EXP),
     ];
     for (release, family) in releases {
         let model = model(release, family, None, &TextPlacement::WHOLE);

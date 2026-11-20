@@ -297,7 +297,7 @@ impl Reencode for Rewriter<'_> {
 
 impl Module {
     /// The module's bytes, shared by every copy made of them.
-    pub(crate) fn bytes(&self) -> &Arc<[u8]> {
+    pub fn bytes(&self) -> &Arc<[u8]> {
         &self.bytes
     }
 }

@@ -15,7 +15,7 @@ use crate::batch::cache::ContextPolicy;
 use crate::batch::{Batch, BatchId, Columns, Shape};
 use proto::config::{KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{Event, FinishReason, GenerationLimits, GenerationRequest, RequestId};
-use storage::runtime::{self, Class, Completion, GroupId, OwnerId, Region, Medium};
+use storage::runtime::{self, Class, Completion, GroupId, Medium, OwnerId, Region};
 use storage::{Key, QueuePair};
 
 /// The event window a test's consumer states in its welcome.

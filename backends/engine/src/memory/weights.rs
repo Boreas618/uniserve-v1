@@ -60,6 +60,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nn::{RetainedWeights, Shape, Tensor, WeightKey};
@@ -234,6 +235,11 @@ pub struct WeightStore {
     /// Whom a publication the GPU's quota refuses asks for room: a starting rank's start, which
     /// the epoch serving beside it responds. `None` for a store whose refused publication fails.
     room: Option<Arc<dyn RoomAsk>>,
+    /// Upper bound on device bytes still to be published by the active load, initialized in
+    /// [`Self::ask_room`] and decremented on each successful [`Self::put`]. Used when a
+    /// concurrent KV-cache regrow consumes free quota mid-load so the first refusal asks for the
+    /// remaining load in one round rather than once per tensor.
+    planned_remaining: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -260,6 +266,7 @@ impl WeightStore {
             granularity,
             stream: Stream::new(device)?,
             room: None,
+            planned_remaining: AtomicU64::new(0),
             state: Mutex::new(State::default()),
         })
     }
@@ -272,7 +279,8 @@ impl WeightStore {
     }
 
     /// Publishes a storage of `bytes` device bytes by `put`, the server's request doing `what`.
-    /// A refusal for want of quota asks the store's [`RoomAsk`] for room for the bytes, and the
+    /// A refusal for want of quota asks the store's [`RoomAsk`] for room for the remaining
+    /// planned load (falling back to `bytes` if the bulk upper bound cannot be met), and the
     /// storage is published again once it is made.
     ///
     /// # Errors
@@ -285,25 +293,49 @@ impl WeightStore {
         bytes: u64,
         put: impl Fn(&mut storage::Client) -> storage::Result<()>,
     ) -> Result<()> {
+        let consume = || {
+            let _ =
+                self.planned_remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
+                        Some(rem.saturating_sub(bytes))
+                    });
+        };
         let Some(room) = &self.room else {
-            return self.client.call(what, &put);
+            self.client.call(what, &put)?;
+            consume();
+            return Ok(());
         };
         let Err(refused) = self.client.call_within_quota(what, &put)? else {
+            consume();
             return Ok(());
         };
 
-        room.ask(&[(self.gpu, bytes)]).map_err(|reason| {
-            Error::Unsupported(format!(
-                "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room was made                  for them: {reason}"
-            ))
-        })?;
+        let ask = bytes.max(self.planned_remaining.load(Ordering::Relaxed));
+        if let Err(reason) = room.ask(&[(self.gpu, ask)]) {
+            if ask > bytes {
+                room.ask(&[(self.gpu, bytes)]).map_err(|exact_reason| {
+                    Error::Unsupported(format!(
+                        "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room \
+                         was made for them: {exact_reason}"
+                    ))
+                })?;
+            } else {
+                return Err(Error::Unsupported(format!(
+                    "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room was \
+                     made for them: {reason}"
+                )));
+            }
+        }
         self.client
             .call_within_quota(what, &put)?
             .map_err(|refused| {
                 Error::Unsupported(format!(
-                    "{what}: the GPU's quota refused {bytes} bytes again once room was made for                      them: {refused}"
+                    "{what}: the GPU's quota refused {bytes} bytes again once room was made for \
+                     them: {refused}"
                 ))
-            })
+            })?;
+        consume();
+        Ok(())
     }
 
     /// The device this store's weights are mapped on.
@@ -318,11 +350,7 @@ impl WeightStore {
             .serving_tables
             .as_ref()
             .map_or(0u64, |tables| tables.iter().map(|s| s.bytes() as u64).sum());
-        let loading: u64 = state
-            .loading_tables
-            .iter()
-            .map(|s| s.bytes() as u64)
-            .sum();
+        let loading: u64 = state.loading_tables.iter().map(|s| s.bytes() as u64).sum();
         let staged = state
             .staged_tables
             .as_ref()
@@ -369,6 +397,7 @@ impl WeightStore {
             state.staged_tables = Some(loaded_tables);
         }
 
+        self.planned_remaining.store(0, Ordering::Relaxed);
         Ok(std::mem::take(&mut state.order))
     }
 
@@ -376,6 +405,7 @@ impl WeightStore {
     /// caller to [`forget`](Self::forget). The shared allocations it packed stay unpublished and
     /// any writable tables allocated during the load are released immediately.
     pub(crate) fn abandon(&self) -> Vec<(WeightKey, bool)> {
+        self.planned_remaining.store(0, Ordering::Relaxed);
         let mut state = lock(&self.state);
         state.loading_tables.clear();
         std::mem::take(&mut state.order)
@@ -646,6 +676,9 @@ impl WeightStore {
 
         let added = unretained(weights, &retained, |key| self.key(key));
         let bytes = self.added_bytes(&added);
+        // Retain the remaining-load upper bound even when `available` covers it now, so a
+        // mid-load quota refusal after a concurrent KV regrow asks for the rest of the load once.
+        self.planned_remaining.store(bytes, Ordering::Relaxed);
         if bytes <= available {
             return Ok(0);
         }

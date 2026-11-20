@@ -58,8 +58,8 @@ pub(crate) fn feature_bytes(model: &PackageModel) -> u32 {
         return 0;
     };
     let element = ops::abi::bytes(model.dtype()).unwrap_or(0);
-    let bytes = u64::from(model.hidden()) * element
-        + u64::from(vision.position_axes()) * COORDINATE_BYTES;
+    let bytes =
+        u64::from(model.hidden()) * element + u64::from(vision.position_axes()) * COORDINATE_BYTES;
     u32::try_from(bytes).unwrap_or(u32::MAX)
 }
 
@@ -163,9 +163,8 @@ impl VisionState {
         let device = graphs.device();
 
         // SAFETY: the tower writes every element of `features` before anything reads them.
-        let features = unsafe {
-            Tensor::empty((rows, model.hidden() as usize), model.dtype(), &device)
-        }?;
+        let features =
+            unsafe { Tensor::empty((rows, model.hidden() as usize), model.dtype(), &device) }?;
         model.encode_image(grid, &pixels, &features)?;
 
         let coordinates = vision
@@ -263,7 +262,9 @@ impl VisionState {
                         self.grid.set(*grid);
                         graphs.prepare_inputs(runner, &bucket, |block| {
                             let out = block.get_mut(..patches).ok_or_else(|| {
-                                Error::Invariant("an image's patch rows exceed the input block".into())
+                                Error::Invariant(
+                                    "an image's patch rows exceed the input block".into(),
+                                )
                             })?;
                             pack_block(&format, &rgb, (*height, *width), *grid, out, self.threads)
                         })?;
@@ -327,7 +328,9 @@ fn tower(model: &PackageModel) -> Result<&Images> {
 fn bound(vision: &Images, rows: u32) -> Result<u32> {
     let rows = rows.min(vision.max_image_rows());
     if rows == 0 {
-        return Err(Error::Invalid("an image runner encodes at least one row".into()));
+        return Err(Error::Invalid(
+            "an image runner encodes at least one row".into(),
+        ));
     }
     Ok(rows)
 }
@@ -394,9 +397,16 @@ fn pack_block(
         media::resample::bicubic_antialias_u8(&planes, 3, height, width, rows, columns)?
     };
     let [time, g_rows, g_cols] = grid;
-    let (patch, merge, temporal) = (format.side as usize, format.merge as usize, format.temporal as usize);
+    let (patch, merge, temporal) = (
+        format.side as usize,
+        format.merge as usize,
+        format.temporal as usize,
+    );
     let channels = format.channels as usize;
-    let (h, w) = ((g_rows * format.side) as usize, (g_cols * format.side) as usize);
+    let (h, w) = (
+        (g_rows * format.side) as usize,
+        (g_cols * format.side) as usize,
+    );
     let r_area = h * w;
     let element = element_bytes(format.dtype)? as usize;
     let mean = format.norm.mean.map(|v| v * 255.0);
@@ -434,8 +444,12 @@ fn pack_block(
                                         for y in 0..patch {
                                             let line = plane + (top + y) * w + left;
                                             for x in 0..patch {
-                                                let entry = (c * 256 + usize::from(planes[line + x])) * element;
-                                                out[at..at + element].copy_from_slice(&table[entry..entry + element]);
+                                                let entry = (c * 256
+                                                    + usize::from(planes[line + x]))
+                                                    * element;
+                                                out[at..at + element].copy_from_slice(
+                                                    &table[entry..entry + element],
+                                                );
                                                 at += element;
                                             }
                                         }

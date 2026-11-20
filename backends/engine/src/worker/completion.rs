@@ -216,10 +216,7 @@ fn join_requests(requests: &mut [Request], other: Vec<Request>) -> Result<()> {
 /// `Finish`) their `ok` flag — avoiding per-request cloning on the hot completion path.
 fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
     match (lhs, rhs) {
-        (
-            Request::Detach { owner: a, .. },
-            Request::Detach { owner: b, .. },
-        ) => a == b,
+        (Request::Detach { owner: a, .. }, Request::Detach { owner: b, .. }) => a == b,
         (
             Request::Release {
                 owner: a_o,
@@ -284,10 +281,7 @@ fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
                 ..
             },
         ) => a_o == b_o && a_c == b_c && a_at == b_at && a_f == b_f && a_g == b_g,
-        (
-            Request::Finish { copy: a, .. },
-            Request::Finish { copy: b, .. },
-        ) => a == b,
+        (Request::Finish { copy: a, .. }, Request::Finish { copy: b, .. }) => a == b,
         _ => lhs == rhs,
     }
 }

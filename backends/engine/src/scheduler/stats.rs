@@ -640,10 +640,7 @@ mod tests {
         // Row 0 verifies drafts 21, 22, 23 after token 20 and commits 21 and a correction; row 1
         // ends on a finish token among its drafts, 32, which it commits with 31; row 2 is a
         // decode, which carries no drafts.
-        let batch = token_batch(
-            "verify",
-            &[&[20, 21, 22, 23], &[30, 31, 32, 33], &[40]],
-        );
+        let batch = token_batch("verify", &[&[20, 21, 22, 23], &[30, 31, 32, 33], &[40]]);
         scheduler.count_speculation(&batch, 0, &output(CallStatus::Ok, None, &[21, 99]));
         scheduler.count_speculation(&batch, 1, &output(CallStatus::Ok, None, &[31, 32]));
         scheduler.count_speculation(&batch, 2, &output(CallStatus::Ok, None, &[41]));

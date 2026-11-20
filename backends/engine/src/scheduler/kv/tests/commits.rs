@@ -35,9 +35,7 @@ fn the_pages_it_commits_and_loses_are_recorded_as_kv_events() {
         end: 3,
         asked: 3,
     };
-    session
-        .scheduler
-        .commit_filled(id, &batch("prefill", 0), 0);
+    session.scheduler.commit_filled(id, &batch("prefill", 0), 0);
     let commits: Vec<runtime::Request> = session
         .stamped()
         .into_iter()
@@ -66,7 +64,11 @@ fn the_pages_it_commits_and_loses_are_recorded_as_kv_events() {
     session.scheduler.step();
 
     let batches = session.scheduler.kv.drain_kv_event_batches();
-    assert_eq!(batches.len(), 3, "clear, store batch, removal batch: {batches:?}");
+    assert_eq!(
+        batches.len(),
+        3,
+        "clear, store batch, removal batch: {batches:?}"
+    );
     assert_eq!(batches[0], [KvEventRecord::Cleared]);
     assert_eq!(
         batches[1],
@@ -115,9 +117,7 @@ fn filled_blocks_are_committed_in_order_and_a_migrating_tail_under_its_tail_key(
         tokens,
         after: Vec::new(),
     };
-    session
-        .scheduler
-        .commit_filled(id, &batch("prefill", 0), 0);
+    session.scheduler.commit_filled(id, &batch("prefill", 0), 0);
     assert_eq!(
         session.stamped(),
         [commit(0, keys[0], 4), commit(1, keys[1], 4)]
@@ -275,9 +275,7 @@ fn a_sliding_window_gives_up_what_lies_behind_it() {
     };
 
     // Later calls read from token 12 on: blocks 0 to 2 go, the full-attention class keeps all.
-    session
-        .scheduler
-        .give_up_behind(id, &batch("decode", 0), 0);
+    session.scheduler.give_up_behind(id, &batch("decode", 0), 0);
     assert_eq!(session.stamped(), [release(1, 1, 0, 3)]);
     assert_eq!(
         session.row(id).blocks[1],
@@ -310,14 +308,8 @@ fn a_prompt_that_transfers_keeps_its_last_boundary_and_its_end() {
         end: 4,
         asked: 4,
     };
-    let chunk = |session: &Session| {
-        fit_chunk(
-            session.row(id),
-            "prefill",
-            10,
-            &session.scheduler.groups,
-        )
-    };
+    let chunk =
+        |session: &Session| fit_chunk(session.row(id), "prefill", 10, &session.scheduler.groups);
     let kept = |session: &Session| kept_for(session.row(id), "prefill", (16, 18), 4, 4);
     assert_eq!(chunk(&session), 10);
     assert_eq!(kept(&session), None);
@@ -375,6 +367,164 @@ fn a_continuation_from_inside_a_block_is_settled_on_its_imported_state() {
     assert_eq!(restored(session.row(id), 17, 4), None);
 }
 
+/// A multimodal PD handoff imports the prompt's KV pages and recurrent state checkpoint for both
+/// unaligned and block-aligned multimodal prompt lengths, without resetting the hit or leaving
+/// out the encoder class slot.
+#[test]
+fn a_multimodal_handoff_imports_state_and_settles_without_reencoding() {
+    use proto::request::{ImageEncoder, ImageEncoderInput, ImageInput};
+    use storage::runtime::Lender;
+    use uniserve::kv::{Path, Transport};
+
+    let state = (ContextPolicy::overwrite(), 4);
+    for (prompt_text_len, image_rows) in [(6usize, 12u32), (4usize, 12u32)] {
+        // Total original multimodal prompt length is 18 (unaligned) or 16 (aligned to block 4).
+        let lend_tokens = prompt_text_len as u32 + image_rows;
+        let mut session = layout(&[full(4), state], KvCacheConfig::default(), 1);
+        let id = RequestId(1);
+        let mut input = GenerationRequest {
+            trace: 0,
+            request_id: id,
+            prompt_token_ids: (1..=prompt_text_len as u32).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: Default::default(),
+            max_und_tokens: 16,
+            stop_strings: Vec::new(),
+            stop_token_ids: Vec::new(),
+            priority: 0,
+            cache: Default::default(),
+            include_stop_token: false,
+            generated_token_ids: vec![99],
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 1,
+                owner: 7,
+                tokens: lend_tokens,
+                stored: 0,
+            }),
+        };
+        input.multimodal_inputs.images.push(ImageInput {
+            digest: [5; 32],
+            encoded: Vec::new(),
+            position: 2,
+            num_positions: image_rows,
+            encoders: vec![ImageEncoderInput {
+                encoder: ImageEncoder::Vision,
+                num_cache_tokens: Some(image_rows),
+                max_cache_tokens: Some(image_rows),
+                height: None,
+                width: None,
+            }],
+        });
+        let mut request = Request::new(
+            proto::request::Request::Generation(Box::new(input)),
+            1,
+            Instant::now(),
+            WINDOW,
+            0,
+        );
+        assert_eq!(request.num_prompt_tokens, lend_tokens + 1);
+        request.placement.insert("prefill".to_owned(), A);
+        request.placement.insert("decode".to_owned(), A);
+        request.placement.insert("encode_image".to_owned(), A);
+        request.attachments.push((A, OwnerId(1), 0, false));
+        request.encodings = vec![(Key([5; 32]), None)];
+        request.path = Some(Path::Push(Transport::Nixl));
+        request.keys = session
+            .scheduler
+            .kv
+            .keys_of(&request, &session.scheduler.groups);
+        session.scheduler.owners.insert(OwnerId(1), id);
+        session.scheduler.requests.insert(id, request);
+
+        let lender = Lender {
+            endpoint: None,
+            session: 1,
+            owner: OwnerId(7),
+        };
+        let mut request = session.scheduler.requests.remove(&id).unwrap();
+        let asks = {
+            let step = Step {
+                groups: &session.scheduler.groups,
+                config: &session.scheduler.config,
+                budget: &session.scheduler.budget,
+                prefetch_min_tokens: 0,
+            };
+            session
+                .scheduler
+                .kv
+                .handoff_requests(&mut request, Some(lender), &step)
+        };
+        // `request.blocks` covers all session classes (KV, state, encoder, trajectory), not just KV shapes.
+        assert_eq!(request.blocks.len(), session.scheduler.kv.class_count());
+        let [runtime::Request::Import { tables, .. }] = &asks[..] else {
+            panic!("expected one Import, got {asks:?}");
+        };
+        // Both the attention pages and the recurrent state checkpoint at `lend_tokens` are imported.
+        let expected_state_pos = state_position(lend_tokens, 4);
+        assert!(
+            tables.contains(&(1, expected_state_pos, 1)),
+            "missing state checkpoint for lend_tokens={lend_tokens}: {tables:?}"
+        );
+
+        let follow = {
+            let step = Step {
+                groups: &session.scheduler.groups,
+                config: &session.scheduler.config,
+                budget: &session.scheduler.budget,
+                prefetch_min_tokens: 0,
+            };
+            session.scheduler.kv.filled(
+                &mut request,
+                (
+                    &asks[0],
+                    &Completion::Imported {
+                        runs: Vec::new(),
+                        evicted: Vec::new(),
+                    },
+                ),
+                &step,
+            )
+        };
+        session.scheduler.owners.insert(OwnerId(1), id);
+        session.scheduler.requests.insert(id, request);
+        // No encoder allocation is issued because the image lies before `reached == lend_tokens`.
+        assert!(
+            !follow.iter().any(|req| matches!(
+                req,
+                runtime::Request::Allocate { class: 2, .. }
+                    | runtime::Request::Pin { class: 2, .. }
+                    | runtime::Request::Load { class: 2, .. }
+            )),
+            "unexpected encoder ask after full multimodal handoff: {follow:?}"
+        );
+        // Respond to each follow-up allocation (live state block + first chunk/watermark).
+        for req in &follow {
+            let completion = match req {
+                runtime::Request::Allocate { count, .. } => allocated(*count),
+                _ => Completion::Committed,
+            };
+            session.respond(std::slice::from_ref(req), &[completion]);
+        }
+        assert_eq!(session.row(id).num_cached_tokens, lend_tokens);
+        assert!(
+            settled(
+                session.row(id),
+                &session.scheduler.groups,
+                &session.scheduler.budget
+            ),
+            "multimodal handoff with lend_tokens={lend_tokens} did not settle: {:?}",
+            session.row(id).blocks
+        );
+        assert_eq!(
+            restored(session.row(id), lend_tokens, 4),
+            Some(expected_state_pos)
+        );
+    }
+}
+
 #[test]
 fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
     let state = (ContextPolicy::overwrite(), 4);
@@ -430,21 +580,11 @@ fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
         &session.scheduler.config
     ));
     assert_eq!(
-        fit_chunk(
-            session.row(id),
-            "prefill",
-            12,
-            &session.scheduler.groups
-        ),
+        fit_chunk(session.row(id), "prefill", 12, &session.scheduler.groups),
         11
     );
     assert_eq!(
-        fit_chunk(
-            session.row(id),
-            "prefill",
-            5,
-            &session.scheduler.groups
-        ),
+        fit_chunk(session.row(id), "prefill", 5, &session.scheduler.groups),
         3
     );
 
