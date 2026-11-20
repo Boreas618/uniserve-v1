@@ -15,6 +15,7 @@ use std::rc::Rc;
 use storage::protocol::{
     BlockCount, BlockState, BufferPoolListing, CopyListing, GroupListing, Key, Waiting,
 };
+use storage::runtime::{GroupId, OwnerId, Tier};
 
 use super::{Block, BufferPool, Capacity, ClientId, Copy, Deferred, Held, QueueId, Target};
 
@@ -37,6 +38,124 @@ fn counted(block: &Block, references: usize) -> Capacity {
 }
 
 impl BufferPool {
+    /// The epoch of a session, while it is open.
+    pub fn epoch(&self, client: ClientId) -> Option<u64> {
+        self.sessions.get(&client).copied()
+    }
+
+    /// The name of a region, by a number the pool gave it: a region keeps its place among the
+    /// pool's regions for the pool's life, so every number a run or a completion states names
+    /// one.
+    pub fn region_name(&self, region: u8) -> &str {
+        &self.regions[usize::from(region)].name
+    }
+
+    /// The host and the part index of the host part numbered `memory`; `None` for a memory.
+    pub(super) fn host_part(&self, memory: u8) -> Option<(&str, u32)> {
+        match self.memories.get(usize::from(memory))? {
+            (host, Some(part)) => Some((host, *part)),
+            (_, None) => None,
+        }
+    }
+
+    /// Evicts the copies an epoch made whose update was rolled back, as far
+    /// as nothing else holds them: no epoch can use them.
+    pub(super) fn sweep(&mut self) {
+        let rolled =
+            |maker: &Option<u64>| maker.is_some_and(|epoch| !self.trial.contains_key(&epoch));
+        let mut copies = Vec::new();
+        for (key, entry) in &self.cache {
+            copies.extend(
+                entry
+                    .copies()
+                    .filter(|(_, maker)| rolled(maker))
+                    .map(|(block, _)| (*key, block.region())),
+            );
+        }
+        for (key, region) in copies {
+            self.evict_in(&key, region);
+        }
+    }
+
+    /// Whether a crossing of the owner waits for its stamps or for a copy
+    /// to end, or runs: any of its crossings, or with `entry` the one of its
+    /// position of a class into a group.
+    pub(super) fn replicating(
+        &self,
+        client: ClientId,
+        owner: OwnerId,
+        entry: Option<(u8, u32, GroupId)>,
+    ) -> bool {
+        let named = |class: u8, at: u32, group: GroupId| {
+            entry.is_none_or(|entry| entry == (class, at, group))
+        };
+        let deferred = self
+            .groups
+            .iter()
+            .filter(|((of, _), _)| *of == client)
+            .flat_map(|(_, group)| &group.deferred);
+        let waits = deferred.into_iter().any(|(_, work)| {
+            matches!(work, Deferred::Replicate { owner: other, class, at, to, .. }
+                if *other == owner && named(*class, *at, *to))
+        });
+        let runs = self.copies_of(client).any(|copy| {
+            matches!(copy.to, Target::Memory { owner: other, class, at, group, .. }
+                if other == owner && named(class, at, group))
+        });
+        waits || runs
+    }
+
+    /// What the pool holds on each of its tiers, for the deployment's KV program's directory
+    /// (`scheduling::kv::Directory`): per tier, the device's then the host's, the keys of the
+    /// committed copies on it, those its schedulers would evict first first (their installed
+    /// orders, a key at its earliest place in any of them) and the others after them by key, and
+    /// the units of the tier's open regions that hold blocks of a class: the device regions the
+    /// groups take blocks from, which leaves out their slot rows, and every host region. A copy
+    /// an epoch on trial made is no epoch's to share yet and is left out.
+    pub fn holdings(&self) -> Vec<(Tier, Vec<Key>, u64)> {
+        let blocks: HashSet<u8> = self
+            .groups
+            .values()
+            .flat_map(|group| group.regions.iter().flatten().copied())
+            .collect();
+        [Tier::Device, Tier::Host]
+            .into_iter()
+            .map(|tier| {
+                let regions = self.regions.iter().enumerate().filter(|(number, region)| {
+                    let holds = tier == Tier::Host || blocks.contains(&(*number as u8));
+                    region.tier == tier && !region.is_closed() && holds
+                });
+                let capacity = regions
+                    .clone()
+                    .map(|(_, region)| u64::from(region.units()))
+                    .sum();
+                let regions = regions.map(|(_, region)| region);
+
+                let mut place: HashMap<Key, usize> = HashMap::new();
+                for region in regions {
+                    region.record_eviction_order(&mut place);
+                }
+                let mut keys: Vec<Key> = self
+                    .cache
+                    .iter()
+                    .filter(|(_, entry)| match tier {
+                        Tier::Device => entry.device.iter().any(|(_, maker)| maker.is_none()),
+                        Tier::Host => entry
+                            .host
+                            .as_ref()
+                            .is_some_and(|(_, maker, _)| maker.is_none()),
+                        Tier::Remote => false,
+                    })
+                    .map(|(key, _)| *key)
+                    .collect();
+                keys.sort_unstable_by_key(|key| {
+                    (place.get(key).copied().unwrap_or(usize::MAX), *key)
+                });
+                (tier, keys, capacity)
+            })
+            .collect()
+    }
+
     /// Notes that the holders of a block changed: it is counted again once
     /// the handler running now is done ([`Self::settle_counts`]).
     pub(super) fn touch(&self, block: &Rc<Block>) {
@@ -309,19 +428,22 @@ impl BufferPool {
         (found.available(queue), found.retiring, found.evictable)
     }
 
-    /// The capacity words of every region and queue pair, by a scan of
-    /// every holder (`blocks`, as [`Self::blocks`] finds them): what the
-    /// counts must equal. Per region: its free units, evictable and
-    /// retiring units, and per queue pair with an order there its installed
-    /// units.
+    #[cfg(test)]
+    pub(super) fn free_units(&self, region: u8) -> u32 {
+        self.regions[usize::from(region)].free_units()
+    }
+
+    /// The capacity words of every region and the set of evictable blocks, by a scan of every
+    /// holder (`blocks`, as [`Self::blocks`] finds them): per region its free, evictable and
+    /// retiring units.
     fn scanned_words(
         &self,
         blocks: &[(&Rc<Block>, BlockState, usize)],
-    ) -> Vec<(u32, u32, u32, BTreeMap<QueueId, u32>)> {
+    ) -> (Vec<(u32, u32, u32)>, HashSet<*const Block>) {
         let mut words: Vec<_> = self
             .regions
             .iter()
-            .map(|region| (region.free_scanned(), 0, 0, BTreeMap::new()))
+            .map(|region| (region.free_scanned(), 0, 0))
             .collect();
         let mut evictable: HashSet<*const Block> = HashSet::new();
         for (block, observed, _) in blocks {
@@ -338,19 +460,7 @@ impl BufferPool {
                 }
             }
         }
-        for (id, region) in self.regions.iter().enumerate() {
-            for (queue, order) in &region.orders {
-                let distinct: HashSet<&Key> = order.iter().collect();
-                let installed = distinct
-                    .into_iter()
-                    .filter_map(|key| self.cache.get(key)?.copy_in(id as u8))
-                    .filter(|block| evictable.contains(&Rc::as_ptr(block)))
-                    .map(|block| block.units())
-                    .sum();
-                words[id].3.insert(*queue, installed);
-            }
-        }
-        words
+        (words, evictable)
     }
 
     /// Checks the counts the capacity words are made of against a scan of
@@ -386,9 +496,9 @@ impl BufferPool {
                 ));
             }
         }
-        let scanned = self.scanned_words(blocks);
+        let (scanned, evictable_blocks) = self.scanned_words(blocks);
         for (id, (region, words)) in self.regions.iter().zip(scanned).enumerate() {
-            let (free, evictable, retiring, installed) = words;
+            let (free, evictable, retiring) = words;
             let counts = (region.free_units(), region.evictable, region.retiring);
             if counts != (free, evictable, retiring) {
                 return Err(format!(
@@ -397,21 +507,13 @@ impl BufferPool {
                     (free, evictable, retiring)
                 ));
             }
-            let kept: BTreeMap<QueueId, u32> = region
-                .installed
-                .iter()
-                .map(|(queue, (_, units))| (*queue, *units))
-                .collect();
-            let named = region.installed.iter().all(|(queue, (keys, _))| {
-                let order = region.orders.get(queue).map_or(&[][..], Vec::as_slice);
-                *keys == order.iter().copied().collect::<HashSet<Key>>()
-            });
-            if kept != installed || !named {
-                return Err(format!(
-                    "region {id} counts {kept:?} units in the queue pairs' orders, a scan \
-                     {installed:?}"
-                ));
-            }
+            region.check_orders(id, |key| {
+                self.cache
+                    .get(key)
+                    .and_then(|entry| entry.copy_in(id as u8))
+                    .filter(|block| evictable_blocks.contains(&Rc::as_ptr(block)))
+                    .map_or(0, |block| block.units())
+            })?;
         }
         Ok(())
     }

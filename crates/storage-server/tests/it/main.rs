@@ -8,6 +8,7 @@ mod exec;
 mod handoff;
 mod hosts;
 mod programs;
+mod quotas;
 mod remote;
 mod server;
 mod sessions;

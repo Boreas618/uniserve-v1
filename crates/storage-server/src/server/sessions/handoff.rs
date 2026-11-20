@@ -28,25 +28,25 @@ use storage::protocol::{PageLayout, Region, Span, UnitLayout, UnitRun, planes};
 /// units lay out the pages of each class, when it states that. A side of a handoff is the ranks
 /// of its region, by part.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Rank {
-    pub(crate) endpoint: Option<String>,
-    pub(crate) runs: Vec<UnitRun>,
-    pub(crate) layout: Option<UnitLayout>,
+pub(super) struct Rank {
+    pub(super) endpoint: Option<String>,
+    pub(super) runs: Vec<UnitRun>,
+    pub(super) layout: Option<UnitLayout>,
 }
 
 /// One page a handoff copies: its class and the units its block takes on each side, in page
 /// order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Page {
-    pub(crate) class: u8,
-    pub(crate) source: Vec<u32>,
-    pub(crate) destination: Vec<u32>,
+pub(super) struct Page {
+    pub(super) class: u8,
+    pub(super) source: Vec<u32>,
+    pub(super) destination: Vec<u32>,
 }
 
 /// `region` of the rank whose Storage Server is `endpoint`, as a span names it: a region of
 /// another host is that host's ([`Region::Remote`], reached over `transport`), one of this host
 /// (`None`) is named as it is.
-pub(crate) fn region_at(endpoint: Option<&str>, region: Region, transport: Transport) -> Region {
+pub(super) fn region_at(endpoint: Option<&str>, region: Region, transport: Transport) -> Region {
     match endpoint {
         Some(endpoint) => Region::Remote {
             endpoint: endpoint.to_owned(),
@@ -66,12 +66,12 @@ struct Cell {
 
 /// Runs of one rank indexed by field name and sorted by starting unit so multi-thousand-segment
 /// lookups resolve in O(log segments) instead of scanning every run per page.
-pub(crate) struct RunIndex<'a> {
+pub(super) struct RunIndex<'a> {
     by_field: HashMap<&'a str, Vec<&'a UnitRun>>,
 }
 
 impl<'a> RunIndex<'a> {
-    pub(crate) fn new(runs: &'a [UnitRun]) -> Self {
+    pub(super) fn new(runs: &'a [UnitRun]) -> Self {
         let mut by_field: HashMap<&'a str, Vec<&'a UnitRun>> = HashMap::new();
         for run in runs {
             by_field.entry(run.field.as_str()).or_default().push(run);
@@ -82,13 +82,13 @@ impl<'a> RunIndex<'a> {
         Self { by_field }
     }
 
-    pub(crate) fn fields(&self) -> Vec<&'a str> {
+    pub(super) fn fields(&self) -> Vec<&'a str> {
         let mut fields: Vec<&'a str> = self.by_field.keys().copied().collect();
         fields.sort_unstable();
         fields
     }
 
-    pub(crate) fn find(&self, field: &str, unit: u32) -> Option<&'a UnitRun> {
+    pub(super) fn find(&self, field: &str, unit: u32) -> Option<&'a UnitRun> {
         let runs = self.by_field.get(field)?;
         let pos = runs.partition_point(|run| run.first <= unit);
         let run = runs.get(pos.checked_sub(1)?)?;
@@ -149,7 +149,7 @@ fn layer_at(page: &PageLayout, columns: u32, layer: u32) -> Option<(usize, u32)>
 /// When the two layouts do not hold one content (another page size, head size, head count, a
 /// layer or an FP8 representation only one side has), a destination head no source rank
 /// holds, an FP8 destination cell whose heads two source cells hold, or a unit no run holds.
-pub(crate) fn spans(
+pub(super) fn spans(
     source: &BTreeMap<u32, Rank>,
     destination: &BTreeMap<u32, Rank>,
     pages: &[Page],

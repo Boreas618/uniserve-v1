@@ -627,11 +627,11 @@ pub struct BufferPool {
     /// The host's monotonic clock as last told, in nanoseconds.
     now: u64,
     /// The completions produced and not yet written to their queue pairs.
-    completions: Vec<(QueueId, RequestId, Completion)>,
+    completions: VecDeque<(QueueId, RequestId, Completion)>,
     /// The tasks to start and the tasks to stop, not yet passed to the
     /// Transfer Server or the connector.
-    started: Vec<(QueueId, RequestId)>,
-    stopped: Vec<(QueueId, RequestId)>,
+    started: VecDeque<(QueueId, RequestId)>,
+    stopped: VecDeque<(QueueId, RequestId)>,
     /// The host copies each move of the KV program holds while it reads them, by the move's
     /// holder number: holders like any other.
     holds: HashMap<u64, Vec<Rc<Block>>>,
@@ -687,9 +687,9 @@ impl BufferPool {
             numbers: HashMap::new(),
             limits,
             now: 0,
-            completions: Vec::new(),
-            started: Vec::new(),
-            stopped: Vec::new(),
+            completions: VecDeque::new(),
+            started: VecDeque::new(),
+            stopped: VecDeque::new(),
             holds: HashMap::new(),
             lends: BTreeMap::new(),
             imports: HashMap::new(),
@@ -699,13 +699,12 @@ impl BufferPool {
         }
     }
 
-    /// Bounds every task that starts from now on by `limits`, how long a transfer and a put to
-    /// the remote store may take, in nanoseconds; a task that runs keeps its deadline.
-    ///
-    /// The limits are part of the pool's state, which a trace records only in an image: the
-    /// server changes them while no trace records, or before the image a trace starts from.
-    pub fn set_limits(&mut self, limits: (u64, u64)) {
-        self.limits = limits;
+    /// Bounds every task that starts from now on by the `transfer` and `put` deadlines; a task
+    /// that is already running keeps its deadline.
+    pub fn set_deadlines(&mut self, transfer: Duration, put: Duration) {
+        let nanoseconds =
+            |deadline: Duration| u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX);
+        self.limits = (nanoseconds(transfer), nanoseconds(put));
     }
 
     /// Whether deferred work waits for a group's `completed` word: the
@@ -714,15 +713,25 @@ impl BufferPool {
         self.groups.values().any(|group| !group.deferred.is_empty())
     }
 
-    /// The completions produced since the last call, for their queue pairs.
-    pub fn completions(&mut self) -> Vec<(QueueId, RequestId, Completion)> {
-        std::mem::take(&mut self.completions)
+    /// The next completion produced for a queue pair, in order.
+    pub fn next_completion(&mut self) -> Option<(QueueId, RequestId, Completion)> {
+        self.completions.pop_front()
+    }
+
+    /// The next task to start, in order.
+    pub fn next_started(&mut self) -> Option<(QueueId, RequestId)> {
+        self.started.pop_front()
+    }
+
+    /// The next task to stop (past its deadline, or of a closed session), in order.
+    pub fn next_stopped(&mut self) -> Option<(QueueId, RequestId)> {
+        self.stopped.pop_front()
     }
 
     fn complete(&mut self, queue: QueueId, request: RequestId, completion: Completion) {
         // A transfer refused or failed before its task started has no span to end.
         self.traces.remove(&(queue, request));
-        self.completions.push((queue, request, completion));
+        self.completions.push_back((queue, request, completion));
     }
 
     /// R2: runs return to a region only here, and only with the last
@@ -813,6 +822,17 @@ impl BufferPool {
                 at,
                 keys,
             } => self.load(queue, id, owner, class, at, &keys),
+            Request::Store {
+                group,
+                keys,
+                tier: Tier::Remote,
+            } => {
+                if !self.groups.contains_key(&(queue.0, group)) {
+                    Err(Cause::Group)
+                } else {
+                    self.put(queue, id, &keys)
+                }
+            }
             Request::Store { group, keys, tier } => self.store(queue, id, group, &keys, tier),
             Request::Save { owner, key, units } => self.save(queue, id, owner, key, units),
             Request::Restore { owner, key } => self.restore(queue, id, owner, key),
@@ -958,7 +978,7 @@ impl BufferPool {
     /// group's when they exist in every memory that maps the region.
     fn lies_in(&self, region: u8, own: Memories) -> Memories {
         let found = self.regions.get(usize::from(region));
-        match found.and_then(|region| region.memory) {
+        match found.and_then(|region| region.memory()) {
             Some(memory) => Memories::one(memory),
             None => own,
         }
@@ -1115,7 +1135,7 @@ impl BufferPool {
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
 
-        for key in found.orders.get(&queue).into_iter().flatten() {
+        for key in found.order_for(queue) {
             if holds >= u64::from(blocks) {
                 break;
             }
@@ -1201,7 +1221,7 @@ impl BufferPool {
         if fits(&runs) {
             return Some(keys);
         }
-        for key in found.orders.get(&queue).into_iter().flatten() {
+        for key in found.order_for(queue) {
             let Some(block) = self.cache.get(key).and_then(|entry| entry.copy_in(region)) else {
                 continue;
             };
@@ -1751,74 +1771,15 @@ impl BufferPool {
         // order from the listing, so that its allocations evict what the
         // serving schedulers would evict rather than the blocks they read
         // again.
-        let mut place: HashMap<&Key, usize> = HashMap::new();
+        let mut place: HashMap<Key, usize> = HashMap::new();
         for region in &self.regions {
-            for order in region.orders.values() {
-                for (index, key) in order.iter().enumerate() {
-                    let earliest = place.entry(key).or_insert(index);
-                    *earliest = (*earliest).min(index);
-                }
-            }
+            region.record_eviction_order(&mut place);
         }
         keys.sort_unstable_by_key(|listed| {
             let at = place.get(&listed.0).copied().unwrap_or(usize::MAX);
             (at, listed.0)
         });
         Completion::Listing { keys }
-    }
-
-    /// What the pool holds on each of its tiers, for the deployment's KV program's directory
-    /// (`scheduling::kv::Directory`): per tier, the device's then the host's, the keys of the
-    /// committed copies on it, those its schedulers would evict first first (their installed
-    /// orders, a key at its earliest place in any of them) and the others after them by key, and
-    /// the units of the tier's open regions that hold blocks of a class: the device regions the
-    /// groups take blocks from, which leaves out their slot rows, and every host region. A copy
-    /// an epoch on trial made is no epoch's to share yet and is left out.
-    pub fn holdings(&self) -> Vec<(Tier, Vec<Key>, u64)> {
-        let blocks: HashSet<u8> = self
-            .groups
-            .values()
-            .flat_map(|group| group.regions.iter().flatten().copied())
-            .collect();
-        [Tier::Device, Tier::Host]
-            .into_iter()
-            .map(|tier| {
-                let regions = self.regions.iter().enumerate().filter(|(number, region)| {
-                    let holds = tier == Tier::Host || blocks.contains(&(*number as u8));
-                    region.tier == tier && !region.closed && holds
-                });
-                let capacity = regions
-                    .clone()
-                    .map(|(_, region)| u64::from(region.units()))
-                    .sum();
-                let regions = regions.map(|(_, region)| region);
-
-                let mut place: HashMap<&Key, usize> = HashMap::new();
-                for order in regions.flat_map(|region| region.orders.values()) {
-                    for (index, key) in order.iter().enumerate() {
-                        let earliest = place.entry(key).or_insert(index);
-                        *earliest = (*earliest).min(index);
-                    }
-                }
-                let mut keys: Vec<Key> = self
-                    .cache
-                    .iter()
-                    .filter(|(_, entry)| match tier {
-                        Tier::Device => entry.device.iter().any(|(_, maker)| maker.is_none()),
-                        Tier::Host => entry
-                            .host
-                            .as_ref()
-                            .is_some_and(|(_, maker, _)| maker.is_none()),
-                        Tier::Remote => false,
-                    })
-                    .map(|(key, _)| *key)
-                    .collect();
-                keys.sort_unstable_by_key(|key| {
-                    (place.get(key).copied().unwrap_or(usize::MAX), *key)
-                });
-                (tier, keys, capacity)
-            })
-            .collect()
     }
 
     /// `Request::Tail`: the keys of the cached blocks in region `region` that lie past its
@@ -1859,7 +1820,7 @@ impl BufferPool {
             // the memory a region gives back is released by its tail segments, which a free
             // unit below them would not empty.
             let end = found.tail_of(units);
-            let order = found.orders.get(&queue).map_or(&[][..], Vec::as_slice);
+            let order = found.order_for(queue);
             let past: Vec<Key> = order
                 .iter()
                 .filter(|key| self.lies_past(key, region, end))

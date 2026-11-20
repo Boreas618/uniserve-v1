@@ -325,12 +325,7 @@ impl BufferPool {
             for (position, run) in (at..at + count).zip(runs) {
                 // Valid in the owner's group's memory once the task wrote it; the copy that
                 // writes it makes it private until it enters the owner's table.
-                let block = Block::new(
-                    Some(class),
-                    vec![run],
-                    Validity::In(memory),
-                    0,
-                );
+                let block = Block::new(Some(class), vec![run], Validity::In(memory), 0);
                 copies.push(Copy {
                     memory,
                     reads: reads
@@ -380,7 +375,7 @@ impl BufferPool {
             },
         );
         self.responses.insert(task, Vec::new());
-        self.started.push(task);
+        self.started.push_back(task);
         Ok(None)
     }
 

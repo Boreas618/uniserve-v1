@@ -44,13 +44,3 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 /// as UCX registers it for NIXL, since the server's device storage is CUDA VMM allocations,
 /// which the engine's default, a registration of the address through nvidia-peermem, refuses.
 pub(crate) const ENVIRONMENT: [(&str, &str); 1] = [("WITH_NVIDIA_PEERMEM", "0")];
-
-/// The name of a return code of the C API, as `include/error.h` names it.
-pub(crate) fn code_name(code: i32) -> &'static str {
-    capi::code_name(code)
-}
-
-/// The name of a transfer's status, as `transfer_engine_c.h` names it.
-pub(crate) fn status_name(status: i32) -> &'static str {
-    capi::status_name(status)
-}

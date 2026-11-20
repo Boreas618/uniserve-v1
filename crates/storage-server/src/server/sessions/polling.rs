@@ -64,62 +64,93 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use service::{Wake, Waker};
-use storage::protocol::{BufferPoolListing, Key, Segment};
+use storage::protocol::{BufferPoolListing, Key, Lent, Segment};
 use storage::runtime::{Cause, Completion, GroupId, Open, Opened, Registers, Request, RequestId};
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
-use crate::Server;
+use super::{PoolTask, Session};
 use crate::buffer_pool::trace::{Input, Trace};
-use crate::buffer_pool::{BufferPool, ClientId, QueueId, Validity};
+use crate::buffer_pool::{BufferPool, ClientId, ImportWork, QueueId, Validity};
+use crate::timer::monotonic;
 
 /// The bytes of each ring of a queue pair. The largest record a ring takes
 /// is a little less; a scheduler keeps room for everything outstanding.
 const RING_BYTES: usize = 4 << 20;
 
 /// Work the main loop sends the thread, run with the thread's state.
-pub(crate) type Work = Box<dyn FnOnce(&mut Pools) + Send>;
+pub(super) type Work = Box<dyn FnOnce(&mut Pools) + Send>;
 
-/// A notice the thread sends the main loop, run with the server.
-pub(crate) type Notice = Box<dyn FnOnce(&mut Server) + Send>;
+/// A typed notice sent from the buffer pool's thread or a remote helper thread to the main loop.
+pub(super) enum Notice {
+    StartTask {
+        session: Session,
+        task: PoolTask,
+        copies: Vec<Copy>,
+    },
+    StartImport {
+        session: Session,
+        task: PoolTask,
+        work: ImportWork,
+    },
+    StopTask {
+        deployment: String,
+        task: PoolTask,
+    },
+    TaskEnded {
+        number: u64,
+        ok: bool,
+    },
+    PagesMoved {
+        number: u64,
+        parts: Vec<(Vec<usize>, Vec<bool>)>,
+    },
+    Borrowed {
+        number: u64,
+        endpoint: String,
+        work: ImportWork,
+        lent: Result<Lent, String>,
+    },
+}
 
 /// A run of units as a task names it: its region's name, its first unit and
 /// its count.
-pub(crate) type NamedRun = (String, u32, u32);
+pub(super) type NamedRun = (String, u32, u32);
 
 /// A host part as a task names it: the host, as the session's layout names
 /// it (`storage::runtime::Group::parts`), and the part index.
-pub(crate) type HostPart = (String, u32);
+pub(super) type HostPart = (String, u32);
 
 /// A host copy the pool holds for a move of the KV program's ([`Pools::hold`]): its key and the
 /// units of the host region `region` that hold it, `count` from `first`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HeldCopy {
-    pub(crate) key: Key,
-    pub(crate) region: String,
-    pub(crate) first: u32,
-    pub(crate) count: u32,
+pub(super) struct HeldCopy {
+    pub(super) key: Key,
+    pub(super) region: String,
+    pub(super) first: u32,
+    pub(super) count: u32,
 }
 
 /// Memories as a task names them: device memories and main processes'
 /// memories by name, and host parts.
-pub(crate) type Memories = (Vec<String>, Vec<HostPart>);
+pub(super) type Memories = (Vec<String>, Vec<HostPart>);
 
 /// One copy of a task, as the pool's thread hands it to the main loop, which runs it
 /// ([`BufferPool::work`]). A copy of a slot row, whose units exist once, names no memory.
-pub(crate) struct Copy {
+pub(super) struct Copy {
     /// The key it is for, if any.
-    pub(crate) key: Option<Key>,
+    pub(super) key: Option<Key>,
     /// The runs it reads.
-    pub(crate) reads: Vec<NamedRun>,
+    pub(super) reads: Vec<NamedRun>,
     /// The runs it writes.
-    pub(crate) writes: Vec<NamedRun>,
+    pub(super) writes: Vec<NamedRun>,
     /// The memories that hold the content it reads.
-    pub(crate) from: Memories,
+    pub(super) from: Memories,
     /// The memories it writes into.
-    pub(crate) to: Memories,
+    pub(super) to: Memories,
 }
 
 /// The three capacity words of a region for a queue pair: `available`,
@@ -129,7 +160,7 @@ type Capacity = (u32, u32, u32);
 /// What sends the main loop notices and wakes it: the buffer pool's
 /// thread, and the helpers that talk to other hosts for its tasks.
 #[derive(Clone)]
-pub(crate) struct Notifier {
+pub(super) struct Notifier {
     notices: mpsc::Sender<Notice>,
     /// The write end of the main loop's wake pipe.
     wake: Arc<OwnedFd>,
@@ -137,7 +168,7 @@ pub(crate) struct Notifier {
 
 impl Notifier {
     /// Sends the main loop a notice and wakes it.
-    pub(crate) fn send(&self, notice: Notice) {
+    pub(super) fn send(&self, notice: Notice) {
         if self.notices.send(notice).is_ok() {
             let _ = rustix::io::write(&*self.wake, b"n");
         }
@@ -145,7 +176,7 @@ impl Notifier {
 }
 
 /// The main loop's end of the thread.
-pub(crate) struct Thread {
+pub(super) struct Thread {
     work: Option<mpsc::Sender<Work>>,
     /// Ends the thread's sleep once work was sent.
     awake: Wake,
@@ -167,7 +198,7 @@ impl Thread {
     ///
     /// Fails when the pipe or the thread cannot be made, or the state
     /// passed on cannot be made again.
-    pub(crate) fn start(
+    pub(super) fn start(
         limits: (u64, u64),
         image: Option<(Vec<u8>, Vec<OwnedFd>)>,
     ) -> io::Result<Self> {
@@ -224,12 +255,12 @@ impl Thread {
     }
 
     /// What a helper sends the main loop its notices with.
-    pub(crate) fn notifier(&self) -> Notifier {
+    pub(super) fn notifier(&self) -> Notifier {
         self.notifier.clone()
     }
 
     /// Runs `work` on the thread, at its next turn.
-    pub(crate) fn send(&self, work: impl FnOnce(&mut Pools) + Send + 'static) {
+    pub(super) fn send(&self, work: impl FnOnce(&mut Pools) + Send + 'static) {
         if let Some(sender) = &self.work {
             let _ = sender.send(Box::new(work));
         }
@@ -238,7 +269,7 @@ impl Thread {
 
     /// Runs `work` on the thread and returns its result; `None` when the
     /// thread has ended. The thread responds within one of its turns.
-    pub(crate) fn call<T: Send + 'static>(
+    pub(super) fn call<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Pools) -> T + Send + 'static,
     ) -> io::Result<T> {
@@ -253,12 +284,12 @@ impl Thread {
     }
 
     /// The descriptor that is readable when notices wait.
-    pub(crate) fn wake(&self) -> BorrowedFd<'_> {
+    pub(super) fn wake(&self) -> BorrowedFd<'_> {
         self.wake.as_fd()
     }
 
     /// The notices that wait, in the order the thread sent them.
-    pub(crate) fn notices(&self) -> Vec<Notice> {
+    pub(super) fn notices(&self) -> Vec<Notice> {
         let mut buffer = [0_u8; 64];
         while matches!(rustix::io::read(&self.wake, &mut buffer), Ok(count) if count > 0) {}
         self.notices.try_iter().collect()
@@ -294,18 +325,9 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
     }
 }
 
-/// The host's monotonic clock in nanoseconds, the clock of the tasks'
-/// deadlines.
-pub(crate) fn monotonic() -> u64 {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    (now.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(now.tv_nsec as u64)
-}
-
 /// The thread's state: the buffer pool of each deployment with its queue
 /// pairs.
-pub(crate) struct Pools {
+pub(super) struct Pools {
     deployments: BTreeMap<String, Deployment>,
     /// An exec of the process is under way: no request is taken and no
     /// `completed` word read.
@@ -467,7 +489,10 @@ impl Deployment {
     /// pending records, in order; the trace keeps them. Returns whether
     /// there were any.
     fn deliver(&mut self, deployment: &str) -> bool {
-        let completions = self.pool.completions();
+        let mut completions = Vec::new();
+        while let Some(item) = self.pool.next_completion() {
+            completions.push(item);
+        }
         self.watch.completed(deployment, &completions);
         let any = !completions.is_empty();
         for (queue, request, completion) in completions {
@@ -579,16 +604,15 @@ impl Deployment {
         }
 
         let mut notices = Vec::new();
-        for task in self.pool.started() {
+        while let Some(task) = self.pool.next_started() {
             self.watch.started(deployment, task);
             notices.extend(self.start(deployment, task));
         }
-        for task in self.pool.stopped() {
-            let deployment = deployment.to_owned();
-            let stop: Notice = Box::new(move |server: &mut Server| {
-                server.stop_pool_task(&deployment, task);
+        while let Some(task) = self.pool.next_stopped() {
+            notices.push(Notice::StopTask {
+                deployment: deployment.to_owned(),
+                task,
             });
-            notices.push(stop);
         }
         (busy, notices)
     }
@@ -600,10 +624,11 @@ impl Deployment {
         let pool = &self.pool;
         let epoch = pool.epoch(task.0.0)?;
         if let Some(work) = pool.import_work(task) {
-            let deployment = deployment.to_owned();
-            return Some(Box::new(move |server: &mut Server| {
-                server.start_import((deployment, epoch), task, work);
-            }));
+            return Some(Notice::StartImport {
+                session: (deployment.to_owned(), epoch),
+                task,
+                work,
+            });
         }
         let named = |runs: Vec<storage::runtime::Run>| -> Vec<NamedRun> {
             runs.into_iter()
@@ -633,10 +658,11 @@ impl Deployment {
                 to: memories(Validity::In(to)),
             })
             .collect();
-        let deployment = deployment.to_owned();
-        Some(Box::new(move |server: &mut Server| {
-            server.start_pool_task((deployment, epoch), task, copies);
-        }))
+        Some(Notice::StartTask {
+            session: (deployment.to_owned(), epoch),
+            task,
+            copies,
+        })
     }
 }
 
@@ -706,18 +732,22 @@ impl Pools {
         busy
     }
 
-    /// Bounds the tasks every pool starts from now on by `limits` (`BufferPool::set_limits`),
+    /// Bounds the tasks every pool starts from now on by `limits` (`BufferPool::set_deadlines`),
     /// asked while no trace records, which would hold the pools' limits only from an image.
-    pub(crate) fn limit(&mut self, limits: (u64, u64)) {
+    pub(super) fn limit(&mut self, limits: (u64, u64)) {
         self.limits = limits;
+        let (transfer, put) = (
+            Duration::from_nanos(limits.0),
+            Duration::from_nanos(limits.1),
+        );
         for hosted in self.deployments.values_mut() {
-            hosted.pool.set_limits(limits);
+            hosted.pool.set_deadlines(transfer, put);
         }
     }
 
     /// From now on, records each pool's trace in `trace`; a pool's trace starts again from its
     /// image.
-    pub(crate) fn watch(&mut self, trace: Option<PathBuf>) {
+    pub(super) fn watch(&mut self, trace: Option<PathBuf>) {
         for (deployment, hosted) in &mut self.deployments {
             hosted.watch = Watch::new(deployment, &hosted.pool, trace.as_deref());
         }
@@ -809,7 +839,7 @@ impl Pools {
 
     /// See [`BufferPool::grant_segment`], for the region `region` of the
     /// pool of `deployment`.
-    pub(crate) fn grant(
+    pub(super) fn grant(
         &mut self,
         deployment: &str,
         region: &str,
@@ -834,7 +864,7 @@ impl Pools {
 
     /// See [`BufferPool::withdraw_segment`], for the region `region` of the
     /// pool of `deployment`.
-    pub(crate) fn withdraw(
+    pub(super) fn withdraw(
         &mut self,
         deployment: &str,
         region: &str,
@@ -868,7 +898,7 @@ impl Pools {
     ///
     /// Refuses, opening nothing, a layout the pool refuses, or queue pairs
     /// that cannot be made.
-    pub(crate) fn open(
+    pub(super) fn open(
         &mut self,
         deployment: &str,
         open: &Open,
@@ -984,7 +1014,7 @@ impl Pools {
 
     /// Ends the session `client` of the pool of `deployment` and drops its
     /// queue pairs ([`BufferPool::end`]). Returns whether it was open.
-    pub(crate) fn close(&mut self, deployment: &str, client: ClientId) -> bool {
+    pub(super) fn close(&mut self, deployment: &str, client: ClientId) -> bool {
         let Some(hosted) = self.deployments.get_mut(deployment) else {
             return false;
         };
@@ -1009,7 +1039,7 @@ impl Pools {
 
     /// The update of an epoch on trial is committed
     /// ([`BufferPool::commit_update`]).
-    pub(crate) fn commit_update(&mut self, deployment: &str, epoch: u64) {
+    pub(super) fn commit_update(&mut self, deployment: &str, epoch: u64) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
             hosted.pool.commit_update(epoch);
             hosted.watch.acted(deployment, || Input::Publish(epoch));
@@ -1019,7 +1049,7 @@ impl Pools {
 
     /// The update of an epoch on trial is rolled back, its session closed
     /// ([`BufferPool::roll_back`]).
-    pub(crate) fn roll_back(&mut self, deployment: &str, epoch: u64) {
+    pub(super) fn roll_back(&mut self, deployment: &str, epoch: u64) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
             hosted.pool.roll_back(epoch);
             hosted.watch.acted(deployment, || Input::RollBack(epoch));
@@ -1028,7 +1058,7 @@ impl Pools {
     }
 
     /// The next key of a task is done ([`BufferPool::done`]).
-    pub(crate) fn done(&mut self, deployment: &str, task: (QueueId, RequestId), tokens: u16) {
+    pub(super) fn done(&mut self, deployment: &str, task: (QueueId, RequestId), tokens: u16) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
             hosted.pool.done(task, tokens);
             hosted.watch.acted(deployment, || Input::Done(task, tokens));
@@ -1037,7 +1067,7 @@ impl Pools {
     }
 
     /// A task ended and touches its blocks no more ([`BufferPool::ended`]).
-    pub(crate) fn ended(&mut self, deployment: &str, task: (QueueId, RequestId), ok: bool) {
+    pub(super) fn ended(&mut self, deployment: &str, task: (QueueId, RequestId), ok: bool) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
             hosted.pool.ended(task, ok);
             hosted.watch.acted(deployment, || Input::Ended(task, ok));
@@ -1049,7 +1079,7 @@ impl Pools {
     /// ([`BufferPool::hold`]). Returns the copies held, by the name of their region, each with the
     /// host parts that hold it: none for a copy of groups that state no host parts, which every
     /// part of its region holds.
-    pub(crate) fn hold(
+    pub(super) fn hold(
         &mut self,
         deployment: &str,
         holder: u64,
@@ -1082,7 +1112,7 @@ impl Pools {
     }
 
     /// Ends the holds of `holder` in `deployment`'s pool ([`BufferPool::release_holds`]).
-    pub(crate) fn release_holds(&mut self, deployment: &str, holder: u64) {
+    pub(super) fn release_holds(&mut self, deployment: &str, holder: u64) {
         let Some(hosted) = self.deployments.get_mut(deployment) else {
             return;
         };
@@ -1092,7 +1122,7 @@ impl Pools {
     }
 
     /// The peer's connection closed: its borrows in every pool end.
-    pub(crate) fn peer_gone(&mut self, peer: u64) {
+    pub(super) fn peer_gone(&mut self, peer: u64) {
         for (deployment, hosted) in &mut self.deployments {
             hosted.dirty |= hosted.pool.release_borrows(peer, None);
             let input = || Input::ReleaseBorrows(peer, None);
@@ -1102,7 +1132,7 @@ impl Pools {
 
     /// The blocks of the lend of `session`'s owner `owner` in `deployment`'s pool, held for
     /// `peer` ([`BufferPool::borrow`]).
-    pub(crate) fn borrow(
+    pub(super) fn borrow(
         &mut self,
         deployment: &str,
         peer: u64,
@@ -1120,7 +1150,7 @@ impl Pools {
 
     /// The borrows of `peer` in `deployment`'s pool end: of one lend, or every one
     /// ([`BufferPool::release_borrows`]).
-    pub(crate) fn release_borrows(
+    pub(super) fn release_borrows(
         &mut self,
         deployment: &str,
         peer: u64,
@@ -1136,7 +1166,7 @@ impl Pools {
 
     /// The lend of `session`'s owner `owner` in `deployment`'s pool ends
     /// ([`BufferPool::give_back`]).
-    pub(crate) fn give_back(
+    pub(super) fn give_back(
         &mut self,
         deployment: &str,
         session: ClientId,
@@ -1152,7 +1182,7 @@ impl Pools {
 
     /// What every deployment's pool holds on each tier ([`BufferPool::holdings`]), as this
     /// node reports it to the cluster directory.
-    pub(crate) fn holdings(&mut self) -> Vec<(String, Vec<storage::protocol::Holding>)> {
+    pub(super) fn holdings(&mut self) -> Vec<(String, Vec<storage::protocol::Holding>)> {
         self.deployments
             .iter_mut()
             .map(|(deployment, hosted)| {
@@ -1173,7 +1203,7 @@ impl Pools {
     }
 
     /// Every pool as an operator's listing states it.
-    pub(crate) fn listing(&self) -> Vec<BufferPoolListing> {
+    pub(super) fn listing(&self) -> Vec<BufferPoolListing> {
         let listed = |(deployment, hosted): (&String, &Deployment)| BufferPoolListing {
             ..hosted.pool.listing(deployment)
         };
@@ -1182,13 +1212,13 @@ impl Pools {
 
     /// An exec of the process is under way: no request is taken and no
     /// `completed` word read from now on.
-    pub(crate) fn freeze(&mut self) {
+    pub(super) fn freeze(&mut self) {
         self.frozen = true;
     }
 
     /// Whether the thread is frozen and no task of any pool is outstanding:
     /// its state may pass to the process's next image.
-    pub(crate) fn quiet(&self) -> bool {
+    pub(super) fn quiet(&self) -> bool {
         self.frozen && self.deployments.values().all(|hosted| !hosted.pool.tasks())
     }
 
@@ -1200,7 +1230,7 @@ impl Pools {
     /// # Errors
     ///
     /// Fails when a pool cannot be written or a descriptor duplicated.
-    pub(crate) fn hand_over(&mut self) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+    pub(super) fn hand_over(&mut self) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
         self.frozen = true;
         // The completions the pools produced go into the queue pairs'
         // pending records, which travel in order, and the traces keep them.
@@ -1258,7 +1288,10 @@ impl Pools {
             // The settings the server serves with after the exec bound the tasks that start from
             // now on, and the trace its options start once it runs records them in the pool's
             // image.
-            pool.set_limits(limits);
+            pool.set_deadlines(
+                Duration::from_nanos(limits.0),
+                Duration::from_nanos(limits.1),
+            );
             // The server's options start a watch of the pool once it runs.
             let mut hosted = Deployment::new(&deployment, limits, None);
             hosted.pool = pool;

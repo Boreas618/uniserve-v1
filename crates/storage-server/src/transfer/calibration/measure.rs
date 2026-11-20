@@ -417,8 +417,8 @@ impl Timing {
     /// another agent of this process registered; both agents take RDMA alone.
     fn reads(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<RemoteCost>, Error> {
         let backend = nixl::Backend::of_host(Transports::Rdma)?;
-        let source = nixl::Agent::new(&crate::transfer::network::agent_name()?, &backend)?;
-        let reader = nixl::Agent::new(&crate::transfer::network::agent_name()?, &backend)?;
+        let source = nixl::Agent::new(&crate::transfer::nixl::agent_name()?, &backend)?;
+        let reader = nixl::Agent::new(&crate::transfer::nixl::agent_name()?, &backend)?;
 
         let source_storage = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
         let source_region = nixl::Region {

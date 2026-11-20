@@ -330,7 +330,7 @@ impl Drop for Registration {
         if code != 0 {
             tracing::warn!(
                 code,
-                name = capi::code_name(code),
+                name = crate::error::mooncake_code_name(code),
                 "unregistering storage from the Transfer Engine failed"
             );
         }

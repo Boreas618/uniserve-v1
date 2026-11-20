@@ -30,9 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ::storage::protocol::LinkEnd;
-use platform::{DeviceId, PeerMapping, ShareableHandle};
+use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
 
-use super::contexts::Contexts;
 use super::devices::Gpus;
 use super::mooncake;
 use super::nixl;
@@ -56,15 +55,15 @@ static IDS: AtomicU64 = AtomicU64::new(1);
 /// One allocation the server gave.
 pub(super) struct Mapping {
     id: u64,
-    pub(super) end: LinkEnd,
-    pub(super) bytes: u64,
+    end: LinkEnd,
+    bytes: u64,
     writable: bool,
     /// For a device allocation: its GPU, as this process numbers it, and
     /// every GPU that can address it; `None` when this process does not
     /// see the GPU.
     device: Option<(DeviceId, Vec<DeviceId>)>,
-    /// The sessions that may hold what they made for the allocation.
-    contexts: Arc<Contexts>,
+    /// Drops what live GPU sessions made for this allocation once no copy holds it.
+    on_drop: Arc<dyn Fn(u64) + Send + Sync>,
     /// A host allocation's registration with the process's NIXL agent, made
     /// at its first READ or exposure. It is undone before the mapping it
     /// registers is unmapped: fields drop in declaration order.
@@ -89,7 +88,7 @@ impl Mapping {
         writable: bool,
         descriptor: OwnedFd,
         gpus: &Gpus,
-        contexts: Arc<Contexts>,
+        on_drop: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Self {
         let device = match &end {
             LinkEnd::Device { gpu } => gpus
@@ -103,7 +102,7 @@ impl Mapping {
             bytes,
             writable,
             device,
-            contexts,
+            on_drop,
             nixl: OnceLock::new(),
             mooncake: OnceLock::new(),
             host: OnceLock::new(),
@@ -116,12 +115,46 @@ impl Mapping {
         self.id
     }
 
+    pub(super) fn link_end(&self) -> LinkEnd {
+        self.end.clone()
+    }
+
+    pub(super) fn is_device(&self) -> bool {
+        matches!(self.end, LinkEnd::Device { .. })
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     pub(super) fn writable(&self) -> bool {
         self.writable
     }
 
-    pub(super) fn descriptor(&self) -> &OwnedFd {
-        &self.descriptor
+    /// Imports this device allocation onto `device` with access for every reader GPU.
+    pub(super) fn import_device(&self, device: DeviceId) -> Result<PeerMapping, String> {
+        let protection = if self.writable {
+            Protection::ReadWrite
+        } else {
+            Protection::ReadOnly
+        };
+        PeerMapping::import_retained(
+            device,
+            &self.descriptor,
+            self.length()?,
+            self.readers(),
+            protection,
+        )
+        .map_err(|error| format!("mapping a device allocation: {error}"))
+    }
+
+    /// Maps this host allocation into the process for a GPU's host-memory registration,
+    /// returning the mapping together with its byte length.
+    pub(super) fn map_host(&self) -> Result<(HostMap, usize), String> {
+        let length = self.length()?;
+        let map = HostMap::new(&self.descriptor, length, self.writable)
+            .map_err(|error| format!("mapping host storage: {error}"))?;
+        Ok((map, length))
     }
 
     /// The device this device allocation lies on; an error names a GPU this
@@ -287,7 +320,7 @@ impl Drop for Mapping {
         // The server took the allocation back and no copy holds it: the
         // sessions drop its mappings and registrations, which hold its
         // physical storage.
-        self.contexts.forget(self.id);
+        (self.on_drop)(self.id);
     }
 }
 

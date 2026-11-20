@@ -9,13 +9,14 @@
 //! requests that waited for it fail.
 //!
 //! The same evidence closes the session of an engine that is gone
-//! ([`crate::sessions`]): the server follows its processes without killing
+//! ([`super::sessions`]): the server follows its processes without killing
 //! them ([`ShootDowns::follow`]), and a process is out once it has exited
 //! and no GPU lists it. The deadline then runs from its exit.
 //!
 //! Processes are identified by their pidfd, never by a process id alone, so
 //! a reused id is never mistaken for a process that was shot down.
 
+use std::collections::BTreeSet;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,6 +43,12 @@ struct ShootDown {
     /// Whether the server killed the process, or only follows it.
     killed: bool,
 }
+
+/// A followed process carried across an exec handover: its pid, pidfd index, and GPU UUIDs.
+pub(super) type FollowedProcess = (i32, usize, Vec<[u8; 16]>);
+
+/// Finished, failed, and followed shoot-downs indexed for an exec handover.
+pub(super) type FrozenShootDowns = (Vec<usize>, Vec<usize>, Vec<FollowedProcess>);
 
 /// The shoot-downs in progress and their results.
 pub(super) struct ShootDowns {
@@ -79,10 +86,11 @@ impl ShootDowns {
         })
     }
 
-    /// Allows every shoot-down `deadline` to leave its GPUs from now on, counted from when its
-    /// process was killed or seen to exit: the next check of one that runs reads it too.
-    pub(super) fn set_deadline(&mut self, deadline: Duration) {
-        self.deadline = deadline;
+    /// Applies the shoot-down deadline from `settings` to every shoot-down from now on, counted
+    /// from when its process was killed or seen to exit: the next check of one that runs reads it
+    /// too.
+    pub(super) fn configure(&mut self, settings: &::storage::ServerSettings) {
+        self.deadline = settings.shoot_down();
     }
 
     /// Kill the process behind `pidfd` and follow it until it left `gpus`.
@@ -147,14 +155,20 @@ impl ShootDowns {
         });
     }
 
-    /// The processes followed that have not left, with their GPUs, as an
-    /// exec of the process passes them over.
-    pub(super) fn followed(&self) -> Vec<(i32, Arc<OwnedFd>, Vec<[u8; 16]>)> {
-        self.running
+    /// Indexes the finished, failed, and followed processes through `index` for an exec handover.
+    pub(super) fn freeze_pidfds(
+        &self,
+        index: &mut impl FnMut(&Arc<OwnedFd>) -> usize,
+    ) -> FrozenShootDowns {
+        let finished = self.finished.iter().map(&mut *index).collect();
+        let failed = self.failed.iter().map(&mut *index).collect();
+        let followed = self
+            .running
             .iter()
             .filter(|shot| !shot.killed)
-            .map(|shot| (shot.pid, Arc::clone(&shot.pidfd), shot.gpus.clone()))
-            .collect()
+            .map(|shot| (shot.pid, index(&shot.pidfd), shot.gpus.clone()))
+            .collect();
+        (finished, failed, followed)
     }
 
     /// Whether a process the server killed has not left yet: a restart in
@@ -254,14 +268,36 @@ impl ShootDowns {
             .collect()
     }
 
-    /// The processes shot down that left every GPU.
-    pub(super) fn finished_pidfds(&self) -> &[Arc<OwnedFd>] {
-        &self.finished
+    /// The running and failed shoot-downs named through `name`, for the server's trace state.
+    pub(super) fn trace_state(
+        &self,
+        name: impl Fn(&Arc<OwnedFd>) -> String,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let killing = self.running.iter().map(|shot| name(&shot.pidfd)).collect();
+        let failed = self.failed.iter().map(&name).collect();
+        (killing, failed)
     }
 
-    /// The processes shot down that did not leave a GPU in time.
-    pub(super) fn failed_pidfds(&self) -> &[Arc<OwnedFd>] {
-        &self.failed
+    /// Of the processes in `before` (running before an advance), those that left every GPU and
+    /// all currently failed shoot-downs, named through `name` for the server's trace.
+    pub(super) fn trace_ended(
+        &self,
+        before: &[Arc<OwnedFd>],
+        name: impl Fn(&Arc<OwnedFd>) -> String,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let out = before
+            .iter()
+            .filter(|pidfd| {
+                !self
+                    .running
+                    .iter()
+                    .any(|still| Arc::ptr_eq(&still.pidfd, pidfd))
+            })
+            .filter(|pidfd| !self.failed.iter().any(|failed| Arc::ptr_eq(failed, pidfd)))
+            .map(&name)
+            .collect();
+        let failed = self.failed.iter().map(&name).collect();
+        (out, failed)
     }
 
     /// Records, for a server that goes on after an exec, that the process behind

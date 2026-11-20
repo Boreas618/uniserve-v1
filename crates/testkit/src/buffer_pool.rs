@@ -284,22 +284,16 @@ impl InProcessPool {
         }
 
         // 3. The tasks, each to its end; a task's end may let a waiting transfer start.
-        loop {
-            let started = self.pool.started();
-            if started.is_empty() {
-                break;
-            }
-            for task in started {
-                self.run(task);
-            }
+        while let Some(task) = self.pool.next_started() {
+            self.run(task);
         }
-        for task in self.pool.stopped() {
+        while let Some(task) = self.pool.next_stopped() {
             self.pool.ended(task, false);
         }
 
         // 4. The clock, and 5. the completions that are due.
         self.pool.tick(runtime::monotonic_nanos());
-        for (queue, id, completion) in self.pool.completions() {
+        while let Some((queue, id, completion)) = self.pool.next_completion() {
             self.produced(queue, id, completion);
         }
         self.write();

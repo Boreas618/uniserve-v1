@@ -19,21 +19,6 @@ pub(crate) type Status = c_int;
 pub(crate) const SUCCESS: Status = 0;
 pub(crate) const IN_PROG: Status = 1;
 
-/// The name of a status, as `nixl_capi_status_t` names it.
-pub(crate) fn status_name(status: Status) -> &'static str {
-    match status {
-        SUCCESS => "SUCCESS",
-        IN_PROG => "IN_PROG",
-        -1 => "ERROR_INVALID_PARAM",
-        -2 => "ERROR_BACKEND",
-        -3 => "ERROR_INVALID_STATE",
-        -4 => "ERROR_EXCEPTION",
-        -5 => "ERROR_NO_TELEMETRY",
-        -6 => "ERROR_NOT_FOUND",
-        _ => "unknown status",
-    }
-}
-
 /// `nixl_capi_mem_type_t`.
 pub(crate) type MemType = c_int;
 pub(crate) const MEM_DRAM: MemType = 0;

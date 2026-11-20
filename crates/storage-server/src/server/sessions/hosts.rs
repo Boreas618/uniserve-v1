@@ -31,14 +31,13 @@ use storage::protocol::{Priority, Region, Request, Role, Span, TaskStatus};
 use storage::{Client, Error, Result};
 
 use super::Pages;
-use super::polling::Notifier;
-use crate::Server;
+use super::polling::{Notice, Notifier};
 
 /// Which end of a span that runs on another host is storage of this host, which that host
 /// reaches as a region of another host ([`Region::Remote`]) at the address the connection leaves
 /// this host from, over the transport stated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Here {
+pub(super) enum Here {
     /// Neither: both lie on the running host or on a host the span names.
     Neither,
     /// The source, which the running host READs.
@@ -98,9 +97,7 @@ pub(super) fn transfer_at(
                 tracing::warn!(endpoint, %error, "a transfer into a rank of another host failed");
                 false
             });
-            notifier.send(Box::new(move |server: &mut Server| {
-                server.end_pool_task(number, ok);
-            }));
+            notifier.send(Notice::TaskEnded { number, ok });
         })?;
     Ok(())
 }
@@ -237,12 +234,18 @@ pub(super) fn pages_at(
                     tracing::warn!(endpoint, %error, "pages of a rank of another host failed");
                     Vec::new()
                 });
-            notifier.send(Box::new(move |server: &mut Server| {
-                for (index, (.., (_, keys))) in parts.iter().enumerate() {
+            let moved_parts = parts
+                .into_iter()
+                .enumerate()
+                .map(|(index, (.., (_, keys)))| {
                     let moved = results.get(index).cloned().flatten().unwrap_or_default();
-                    server.pool_pages_moved(number, keys, &moved);
-                }
-            }));
+                    (keys, moved)
+                })
+                .collect();
+            notifier.send(Notice::PagesMoved {
+                number,
+                parts: moved_parts,
+            });
         })?;
     Ok(())
 }
@@ -320,9 +323,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    use storage::protocol::{
-        ClientMessage, Event, Key, Response, ServerMessage, Welcome,
-    };
+    use storage::protocol::{ClientMessage, Event, Key, Response, ServerMessage, Welcome};
 
     use super::*;
 
@@ -423,9 +424,7 @@ mod tests {
         // Wait more than 3x `limit` while the remote task is still live: `transfer` must NOT
         // return early.
         assert!(
-            done_rx
-                .recv_timeout(Duration::from_millis(300))
-                .is_err(),
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
             "transfer returned before remote TaskEnded (A5 violation)"
         );
 

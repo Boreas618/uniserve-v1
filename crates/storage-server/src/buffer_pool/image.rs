@@ -297,7 +297,7 @@ impl BufferPool {
         for (queue, record) in image.completions {
             let (request, completion) =
                 Completion::decode(&record).map_err(|error| error.to_string())?;
-            pool.completions.push((queue, request, completion));
+            pool.completions.push_back((queue, request, completion));
         }
         pool.started = image
             .started

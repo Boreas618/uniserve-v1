@@ -26,7 +26,8 @@ use ::storage::protocol::{
     Access, Allocation, ErrorKind, Event, Location, Response, StorageRecord, TaskStatus,
 };
 
-use crate::{ClientId, Handling, Server, StorageEntry, StorageId, invalid};
+use super::{Handling, Server, StorageEntry, StorageId, TensorId, invalid};
+use crate::ClientId;
 
 /// The moves under way and the Transfer Server's allocations they wait
 /// for.
@@ -72,7 +73,7 @@ impl Server {
     ///
     /// [`Request::Offload`]: ::storage::protocol::Request::Offload
     /// [`Request::Restore`]: ::storage::protocol::Request::Restore
-    pub(crate) fn check_move(
+    pub(super) fn check_move(
         &self,
         id: ClientId,
         deployment: &str,
@@ -129,7 +130,7 @@ impl Server {
             ));
         }
         if self.transfers.client.is_none() {
-            return Err(crate::transfers::unavailable());
+            return Err(super::transfers::unavailable());
         }
         if to_host {
             self.admit_host(items.iter().map(|item| item.bytes).sum())?;
@@ -153,7 +154,7 @@ impl Server {
     /// `client`, whose `request` gets its response when it ends: an offload creates each host
     /// copy and has the Transfer Server copy into it; a restore has the
     /// Transfer Server create each device copy first ([`Self::allocated`]).
-    pub(crate) fn begin_move(
+    pub(super) fn begin_move(
         &mut self,
         client: ClientId,
         request: u64,
@@ -203,7 +204,7 @@ impl Server {
                 }
             } else {
                 let Some(transfer_server) = self.transfers.client else {
-                    self.item_ended(number, index, Some(crate::transfers::unavailable().1));
+                    self.item_ended(number, index, Some(super::transfers::unavailable().1));
                     continue;
                 };
                 let allocation = self.moves.next_allocation;
@@ -226,7 +227,7 @@ impl Server {
     /// The Transfer Server created the device storage of allocation
     /// `request` (`descriptor`, `bytes` long), or `failure` says why it did
     /// not: the restore's item copies into it.
-    pub(crate) fn allocated(
+    pub(super) fn allocated(
         &mut self,
         request: u64,
         bytes: u64,
@@ -267,7 +268,7 @@ impl Server {
 
     /// The copy of a move's item ended, as the Transfer Server reported
     /// (`end`).
-    pub(crate) fn moved(&mut self, number: u64, index: usize, end: &TaskStatus) {
+    pub(super) fn moved(&mut self, number: u64, index: usize, end: &TaskStatus) {
         let failure = match end {
             TaskStatus::Complete => None,
             TaskStatus::Cancelled => Some("the copy was cancelled".to_owned()),
@@ -277,7 +278,7 @@ impl Server {
     }
 
     /// The Transfer Server ended: the allocations it owed fail their moves.
-    pub(crate) fn moves_lost_allocations(&mut self) {
+    pub(super) fn moves_lost_allocations(&mut self) {
         for (_, (number, index)) in std::mem::take(&mut self.moves.allocating) {
             self.item_ended(number, index, Some("the Transfer Server ended".to_owned()));
         }
@@ -414,7 +415,7 @@ impl Server {
         else {
             return (0, 0);
         };
-        let moved: Vec<crate::TensorId> = self
+        let moved: Vec<TensorId> = self
             .tensors
             .iter()
             .filter(|(_, tensor)| tensor.storage == source)

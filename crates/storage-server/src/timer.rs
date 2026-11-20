@@ -87,3 +87,11 @@ impl AsFd for Timer {
         self.0.as_fd()
     }
 }
+
+/// The host's monotonic clock in nanoseconds, the clock of the buffer pool tasks' deadlines.
+pub(crate) fn monotonic() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    (now.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.tv_nsec as u64)
+}

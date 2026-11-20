@@ -162,8 +162,7 @@ impl ClaimHolder {
         let Some(storage) = &self.storage else {
             return Ok(());
         };
-        let serving = &storage.record().settings;
-        if serving.restarts(&self.settings) {
+        if storage.restarts(&self.settings) {
             tracing::info!(
                 deployment = %self.deployment,
                 "the storage server takes its new settings across the daemon's next exec"
