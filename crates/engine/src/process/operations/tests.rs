@@ -286,3 +286,51 @@ fn a_boundary_resumes_every_scheduler_after_its_work_failed() {
     // The scheduler resumed: it steps again.
     assert!(node.steps_in_a_second() > 0);
 }
+
+#[test]
+fn peer_modules_stage_load_cancel_and_close_cleanly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let modules = Arc::new(super::PeerModules::default());
+    let ran = Arc::new(AtomicBool::new(false));
+
+    // Generation 2 stages work and waits until `run_load` executes it.
+    let worker_modules = Arc::clone(&modules);
+    let worker_ran = Arc::clone(&ran);
+    let stager = std::thread::spawn(move || {
+        worker_modules.stage_and_wait(
+            2,
+            Box::new(move || {
+                worker_ran.store(true, Ordering::Release);
+                Ok(())
+            }),
+        )
+    });
+
+    assert!(modules.await_staged(2, Duration::from_secs(5)).unwrap());
+    assert!(!ran.load(Ordering::Acquire));
+    modules.run_load(2).unwrap();
+    assert!(ran.load(Ordering::Acquire));
+    stager.join().unwrap().unwrap();
+
+    // Generation 3 finishes without needing CUDA loads.
+    modules.finish_early(3, Ok(()));
+    assert!(!modules.await_staged(3, Duration::from_secs(5)).unwrap());
+
+    // Generation 4 is cancelled while waiting, waking the stager with an error.
+    let cancel_modules = Arc::clone(&modules);
+    let cancelled_stager = std::thread::spawn(move || {
+        cancel_modules.stage_and_wait(4, Box::new(|| Ok(())))
+    });
+    assert!(modules.await_staged(4, Duration::from_secs(5)).unwrap());
+    modules.cancel(4);
+    assert!(cancelled_stager.join().unwrap().is_err());
+
+    // Closing wakes a blocked `await_staged` with an error.
+    let close_modules = Arc::clone(&modules);
+    let waiter = std::thread::spawn(move || close_modules.await_staged(5, Duration::from_secs(30)));
+    std::thread::sleep(Duration::from_millis(20));
+    modules.close();
+    assert!(waiter.join().unwrap().is_err());
+}

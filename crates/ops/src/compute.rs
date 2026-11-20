@@ -66,6 +66,74 @@ pub const LAUNCH_ENTRY: &str = "uniserve_launch";
 /// with the directory of its files.
 pub const LOAD_ENTRY: &str = "uniserve_load";
 
+/// A compiled module read from disk on the host, ready to load into a CUDA context with
+/// [`load_staged`].
+///
+/// Splitting disk I/O and metadata parsing ([`stage`]) from the CUDA driver load
+/// ([`load_staged`]) lets a live generation update stage new modules alongside serving traffic and
+/// run only the brief driver load (`cuLibraryLoadData` / `cuKernelGetFunction`) at a batch
+/// boundary when no collective is in flight.
+pub enum StagedModule {
+    /// A cubin image and its parsed launch metadata (`module.cubin`, `metadata.json`).
+    Cubin {
+        bytes: Vec<u8>,
+        metadata: crate::kernel::CubinMetadata,
+    },
+    /// A native shared library (`module.so`) and its directory (passed to [`LOAD_ENTRY`] if
+    /// exported).
+    Native {
+        directory: std::path::PathBuf,
+        library: std::path::PathBuf,
+    },
+}
+
+/// Reads the module published in `directory` into host memory without touching CUDA.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] for an unreadable file or invalid `metadata.json`.
+pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
+    let library = directory.join("module.so");
+    if library.is_file() {
+        return Ok(StagedModule::Native {
+            directory: directory.to_path_buf(),
+            library,
+        });
+    }
+    let read = |name: &str| {
+        std::fs::read(directory.join(name)).map_err(|error| {
+            Error::Metadata(format!("{}: {error}", directory.join(name).display()))
+        })
+    };
+    let metadata = crate::kernel::CubinMetadata::parse(&read("metadata.json")?)?;
+    let bytes = read("module.cubin")?;
+    Ok(StagedModule::Cubin { bytes, metadata })
+}
+
+/// Loads a [`StagedModule`] onto `device`: a cubin via `cuLibraryLoadData` / `cuKernelGetFunction`,
+/// or a native library via `dlopen` and its optional [`LOAD_ENTRY`].
+///
+/// # Errors
+///
+/// A driver or native-library refusal.
+pub fn load_staged(device: &platform::Device, staged: &StagedModule) -> Result<Image> {
+    match staged {
+        StagedModule::Native { directory, library } => {
+            let opened = platform::NativeLibrary::open(library)?;
+            let image = Image::load_native(opened, LAUNCH_ENTRY)?;
+            // SAFETY: a native module's load entry has the signature every load entry has; probing
+            // for it reads the library's symbol table and calls nothing.
+            if unsafe { image.native_symbol::<crate::kernel::Entry>(LOAD_ENTRY) }.is_ok() {
+                image.load_directory(LOAD_ENTRY, directory)?;
+            }
+            Ok(image)
+        }
+        StagedModule::Cubin { bytes, metadata } => {
+            Image::load_cubin(device, bytes, metadata.clone())
+        }
+    }
+}
+
 /// Loads the module a compile job published in `directory` on `device`: a cubin with the launch
 /// metadata written beside it (`module.cubin`, `metadata.json`), or a native library
 /// (`module.so`) with its [`LAUNCH_ENTRY`], passed its directory through its [`LOAD_ENTRY`] when it
@@ -76,25 +144,8 @@ pub const LOAD_ENTRY: &str = "uniserve_load";
 /// [`Error::Metadata`] for a directory that holds neither form or an unreadable file; a driver's
 /// or the library's refusal.
 pub fn load(device: &platform::Device, directory: &std::path::Path) -> Result<Image> {
-    let read = |name: &str| {
-        std::fs::read(directory.join(name)).map_err(|error| {
-            Error::Metadata(format!("{}: {error}", directory.join(name).display()))
-        })
-    };
-
-    let library = directory.join("module.so");
-    if library.is_file() {
-        let opened = platform::NativeLibrary::open(&library)?;
-        let image = Image::load_native(opened, LAUNCH_ENTRY)?;
-        // SAFETY: a native module's load entry has the signature every load entry has; probing
-        // for it reads the library's symbol table and calls nothing.
-        if unsafe { image.native_symbol::<crate::kernel::Entry>(LOAD_ENTRY) }.is_ok() {
-            image.load_directory(LOAD_ENTRY, directory)?;
-        }
-        return Ok(image);
-    }
-    let metadata = crate::kernel::CubinMetadata::parse(&read("metadata.json")?)?;
-    Image::load_cubin(device, &read("module.cubin")?, metadata)
+    let staged = stage(directory)?;
+    load_staged(device, &staged)
 }
 
 /// One argument of a launch, in the kernel's parameter order.

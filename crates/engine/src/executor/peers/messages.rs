@@ -263,6 +263,12 @@ pub enum DataOperation {
     /// Responds to the names of the weights every rank serves, in rank order and each rank's load
     /// order: what the identity of the deployment's weights is the digest of.
     ServingOrder,
+    /// Responds once the peer finished compiling and reading generation `generation`'s modules
+    /// from disk (`bool`: whether any device of the peer needs a CUDA driver load at a boundary).
+    AwaitModules { generation: u64 },
+    /// Loads the modules previously staged by [`Self::AwaitModules`] for generation `generation`
+    /// into the peer's devices; invoked only while the scheduler node holds a batch boundary.
+    LoadModules { generation: u64 },
     /// Responds once the process's own preparation of generation `generation` ended, or the
     /// preparation's failure: no shadow batch of the generation reaches its ranks before.
     Prepared { generation: u64 },

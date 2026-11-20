@@ -982,6 +982,13 @@ impl MainProcess {
         let shaped = match self.shaped(prepare.graphs.clone()) {
             Ok(shaped) => shaped,
             Err(reason) => {
+                if let Some(peer_modules) = self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.peer_modules.as_ref())
+                {
+                    peer_modules.finish_early(generation, Err(reason.clone()));
+                }
                 lifecycle::prepare_ended(&mut self.update, generation);
                 return self.report(lifecycle::prepare_failed(reason));
             }
@@ -1002,6 +1009,23 @@ impl MainProcess {
         let shadows = engine.shadows();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
+        let peer_modules = engine.peer_modules.clone();
+        let control = self.inbox.0.clone();
+        // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
+        // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
+        // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
+        // `Drain` and refuses to pause if the engine began draining or discarded the update.
+        let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            control
+                .send(done(move |main| {
+                    main.load_modules(generation, job, reply);
+                }))
+                .map_err(|_| anyhow::anyhow!("the control thread ended before loading modules"))?;
+            replied
+                .recv()
+                .map_err(|_| anyhow::anyhow!("the engine ended before loading modules"))?
+        };
         // A preparation whose shadow pass no running request reaches within the epoch's
         // comparison bound is abandoned, naming the operators it could not compare.
         let bound = self.launch.engine_config.worker.compare_timeout;
@@ -1040,24 +1064,65 @@ impl MainProcess {
             bounds,
         });
         self.work(Box::new(move || {
-            let prepared =
-                generation::kernels(&workers, (generation, options.as_ref()), &binding, &room)
-                    .and_then(|()| {
-                        let schedule = generation::schedule(package.as_ref())?;
-                        // The functions a generation of another deployment module changes are compared
-                        // with what serves them now; every peer prepares the generation from its own
-                        // daemon's command.
-                        let changed = options
-                            .as_ref()
-                            .map(|options| options.compared.0.clone())
-                            .unwrap_or_default();
-                        let uncompared = generation::compare(
-                            &shadows, &workers, &binding, generation, &changed, bound,
-                        )?;
-                        let prepared = Prepared { schedule, shaped };
-                        Ok((prepared, uncompared))
-                    });
+            let prepared = generation::kernels(
+                &workers,
+                (generation, options.as_ref()),
+                &binding,
+                peer_modules.as_ref(),
+                &boundary,
+                &room,
+            )
+            .and_then(|()| {
+                let schedule = generation::schedule(package.as_ref())?;
+                // The functions a generation of another deployment module changes are compared
+                // with what serves them now; every peer prepares the generation from its own
+                // daemon's command.
+                let changed = options
+                    .as_ref()
+                    .map(|options| options.compared.0.clone())
+                    .unwrap_or_default();
+                let uncompared = generation::compare(
+                    &shadows, &workers, &binding, generation, &changed, bound,
+                )?;
+                let prepared = Prepared { schedule, shaped };
+                Ok((prepared, uncompared))
+            });
             done(move |main| main.prepared(generation, prepared))
+        }));
+    }
+
+    /// Runs `job` (CUDA module loading for generation `generation`) on the operations thread at
+    /// one batch boundary of every scheduler, provided the engine is still preparing `generation`
+    /// and is not draining.
+    fn load_modules(
+        &mut self,
+        generation: u64,
+        job: Box<dyn FnOnce() -> Result<()> + Send>,
+        reply: Sender<Result<()>>,
+    ) {
+        if let Some(reason) = self.lifecycle.boundary_refusal() {
+            let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
+            return;
+        }
+        if self.update != Update::Preparing(generation) {
+            let _ = reply.send(Err(anyhow::anyhow!(
+                "generation {generation} is no longer being prepared"
+            )));
+            return;
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            let _ = reply.send(Err(anyhow::anyhow!("the engine has not started")));
+            return;
+        };
+        let schedulers = engine.inboxes();
+        if schedulers.is_empty() {
+            let _ = reply.send(job());
+            return;
+        }
+        self.serial(Box::new(move || {
+            let result = operations::at_boundary(&schedulers, job);
+            let _ = reply.send(result);
+            done(|_| {})
         }));
     }
 
@@ -1150,6 +1215,9 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
+        if let Some(peer_modules) = &engine.peer_modules {
+            peer_modules.cancel(generation);
+        }
         let shadows = engine.shadows();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
