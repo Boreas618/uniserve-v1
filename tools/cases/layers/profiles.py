@@ -14,11 +14,15 @@ paths name (serve.sh runs that tree's `uniserve`). Points:
   after.
 - `slice`: the same deployment and load with the option change rolled back and
   committed, the mesh committed and the engine killed: a short point that
-  probes the run's setup.
+  probes the run's setup;
+- `survey`: `layers` going on past a change that fails (each command's status
+  in its output), a development point that shows which changes the tree
+  under test serves.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -56,7 +60,7 @@ SLICE = [
 ]
 
 
-def changes(point: str, layers, tree: Path) -> list[str]:
+def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
     serve = f"{tree}/tools/cases/layers/serve.sh"
     packages = f"{tree}/tools/cases/layers/packages"
     raised = f"{tree}/target/raised/release/uniserve"
@@ -74,7 +78,14 @@ def changes(point: str, layers, tree: Path) -> list[str]:
             out.append("delay_s = 60.0")
         if configuration:
             out.append(f'configuration = "{configuration}"')
-        out.append("command = [" + ", ".join(f'"{c}"' for c in command) + "]")
+        if through:
+            # A development point goes on past a change that fails: the
+            # command's status is in its output, and it ends with status 0.
+            joined = " ".join(f"'{c}'" for c in command)
+            command = ["bash", "-c", f'{joined}; echo "status=$?"']
+        out.append(
+            "command = [" + ", ".join(json.dumps(c) for c in command) + "]"
+        )
         out.append("")
         previous = name
 
@@ -120,7 +131,9 @@ def changes(point: str, layers, tree: Path) -> list[str]:
     return out
 
 
-def benchmark(point: str, layers, tree: Path) -> list[str]:
+def benchmark(
+    point: str, layers, tree: Path, through: bool = False
+) -> list[str]:
     return [
         f"[benchmarks.{point}]",
         'server = "layers"',
@@ -160,7 +173,7 @@ def benchmark(point: str, layers, tree: Path) -> list[str]:
         f"[benchmarks.{point}.provenance]",
         f'tree = "{tree.name}"',
         "",
-    ] + changes(point, layers, tree)
+    ] + changes(point, layers, tree, through)
 
 
 def main() -> None:
@@ -184,6 +197,7 @@ def main() -> None:
     ]
     lines += benchmark("slice", SLICE, tree)
     lines += benchmark("layers", LAYERS, tree)
+    lines += benchmark("survey", LAYERS, tree, through=True)
     (HERE / "profiles.toml").write_text("\n".join(lines))
 
 
