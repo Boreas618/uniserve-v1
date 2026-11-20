@@ -37,3 +37,92 @@ Each entry is written before the run it names and is not edited afterwards; the 
 - **Model:** as entry 5, with `seen` naming the request of a move and of positions kept over a lost step (as the strings `"moved" \o r` and `"faultKept" \o r`, beside the other strings of the history). A first launch of this suite, with the names as pairs, was stopped before any result: TLC cannot compare a pair with the history's strings. The suite: the six configurations of the design (`MC_Groups` added), the eleven hazards, every witness (`NoMovedCommit` on `MC_Groups` added).
 - **Prediction:** every line of the suite is `ok`: the configurations complete with no violation and the distinct states of entries 2 to 4 within a factor of two (the history by request separates states that differ only in which request moved); each hazard violates the property stated for it with the behaviour of entry 3; `NoMovedCommit` on `MC_Groups` is violated by the moved request's own commit, within twelve states.
 - **Outcome:** as predicted: every one of the suite's 31 lines is `ok`. The configurations complete with no violation: `MC_Text` 1,340,658 distinct states (7,473,612 generated) in 3 min 15 s, `MC_Hybrid` 729,773 in 2 min 30 s, `MC_Window` 41,125 in 20 s, `MC_Handoff` 9,636 in 3 s, `MC_Content` 622 in 1 s, `MC_Groups` 58,727 in 10 min 18 s (most of it before the first state: the symmetry's 40,320 permutations of eight blocks), each within a factor of two of entries 2 to 4. Each hazard violates the property stated for it; `MoveAppended` now in 3 states (the first admission's move, which drops the request's value at once). `NoMovedCommit` on `MC_Groups` is violated in 9 states by the moved request's own commit: it commits its first block, moves to the other group, and computes and commits a step there.
+
+## 7. Unbounded TLAPS proof, TLC regression suite, and unbounded Verus code proof, 2026-11-25
+
+- **Scope:**
+  1. Unbounded TLAPS safety proof of `Contexts.tla` across all 5 proof modules (`ContextProof`, `ContextStep1`, `ContextStep2`, `ContextStep3`, `ContextStep`) covering `Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded`, `HandoffKeeps`, and `FaultKeeps` under `Assumptions == Design /\ Sizes`.
+  2. Full TLC suite regression check (`design` + `hazards` + `witnesses`, 31 checks) after rewriting `Contexts.tla` set comprehensions for TLAPS compatibility.
+  3. Unbounded pure-Rust Verus proof in `verus/contexts.rs` (`#![forbid(unsafe_code)]`, `RequestState::{Waiting, Running, Done}` with zero `Phase` identifiers per `specs/core.md` §1/§9) aligned 1:1 with `Contexts.tla` across all 11 operations (`new`, `add_request`, `admit`, `pick`, `forward`, `commit`, `preempt`, `reclaim`, `replace`, `fault`, `move_group`).
+- **Commands:**
+  - TLAPS: `TLAPS_THREADS=8 tools/verification/context-layer/scripts/prove.sh`
+  - TLC: `TLC_WORKERS=12 TLC_HEAP=24g tools/verification/context-layer/scripts/suite.sh design` and `TLC_WORKERS=12 TLC_HEAP=24g tools/verification/context-layer/scripts/suite.sh hazards witnesses`
+  - Verus: `tools/verification/context-layer/scripts/verus.sh`
+- **Outcome:**
+  - **TLAPS — 5/5 modules passed, 5,672/5,672 obligations proved, 0 failed (`PROVE_RC=0`):**
+    - `ContextProof`: `All 641 obligations proved.` (`tools/verification/context-layer/proof/ContextProof.log`)
+    - `ContextStep1` (`StepAdmit`, `StepPick`, `StepForward`): `All 1678 obligations proved.` (`tools/verification/context-layer/proof/ContextStep1.log`)
+    - `ContextStep2` (`StepCommit`): `All 1534 obligations proved.` (`tools/verification/context-layer/proof/ContextStep2.log`)
+    - `ContextStep3` (`ReleaseAllPreserves`, `StepPreempt`, `StepReplace`, `StepReclaim`, `StepFault`, `StepMove`): `All 1628 obligations proved.` (`tools/verification/context-layer/proof/ContextStep3.log`)
+    - `ContextStep` (`Stutter`, `Step`, `Invariant`, `Safe`, `HandoffSafe`, `FaultSafe`): `All 191 obligations proved.` (`tools/verification/context-layer/proof/ContextStep.log`)
+  - **TLC — 31/31 checks `ok` (0 violations on design, 11/11 hazards caught, 14/14 witnesses reached):**
+    - Design (`artifacts/verification/context-layer/suite/suite.txt`): `MC_Content` 2,254 generated / 622 distinct; `MC_Handoff` 31,518 / 9,636; `MC_Window` 361,449 / 41,125; `MC_Hybrid` 3,443,699 / 729,773; `MC_Text` 7,473,612 / 1,340,658; `MC_Groups` 321,535 / 58,727 (exact match with entry 6 distinct counts).
+    - Hazards & witnesses (`artifacts/verification/context-layer/suite-hw.txt`): all 25/25 `ok`.
+  - **Verus — `verification results:: 267 verified, 0 errors` (`VERUS_RC=0`):**
+    - Source: `tools/verification/context-layer/verus/contexts.rs` (12,127 lines, 0 matches for `grep -ni "phase"`).
+    - Log: `artifacts/verification/context-layer/verus-contexts.log`.
+    - Establishes `wf()` preservation across all 11 operations, C1–C6 safety (`lemma_wf_implies_safety`), C7 `HandoffKeeps` on `move_group`, and C8 `FaultKeeps` on `fault`.
+
+## 8. Implementation trace alignment (`trace.py`) and `contexts.rs` divergence fixes, 2026-11-25
+
+- **Scope:** End-to-end trace alignment of `crates/core/src/contexts.rs` (`Contexts`) against `model/Contexts.tla` via `model/ContextsTrace.tla` and `scripts/trace.py`, driven by `crates/core/tests/trace_alignment.rs` (`export_contexts_traces` and `shared_harness_replay_and_mutation_across_core_machines`), plus Verus re-verification (`scripts/verus.sh`).
+- **Divergences found and fixed in `crates/core/src/contexts.rs`:**
+  1. `Contexts::commit` previously truncated `r2` to `self.max_len` (`if r2.len() > self.max_len { r2.truncate(self.max_len); }`), dropping the newly sampled token when a speculative step accepted drafts up to `m == max_len`; this diverged from both `Contexts.tla` (`Prefix(s.inputs, m) \o <<NextToken(Prefix(s.inputs, m))>>`) and `verus/contexts.rs` (`r2_buf.push(next_token)`). Removed the truncation so `r2` retains the sampled token while `done = r2.len() >= self.max_len`.
+  2. `Contexts::commit` previously mutated `self.blocks[b].state = BlockState::Shared` inside the append-publishing loop before completing `lookup` checks for later indices; refactored to plan clears, deduplications, and publications against pre-commit shared blocks before applying them atomically (matching `Contexts.tla` `dropped`/`dup`/`published` and `verus/contexts.rs` `commit_plan`).
+  3. Added public read-only accessor `Contexts::committed_prefixes(&self)` so trace export reads `ever` directly from the machine without mirroring.
+- **Decisions:**
+  - Named trace-harness symbols `TraceStart` and `TraceAccepted` in `ContextsTrace.tla` to avoid clashing with `Contexts.tla`'s `Start(r, g)` and `Accepted(s, L)`; encoded `Requests`, `Groups`, and `Blocks` as string model identifiers (`"r0"`, `"g0"`, `"b0"`, ...) so TLC compares them homogeneously with `None == "none"` and concatenates `("moved" \o r)` / `("faultKept" \o r)`.
+  - Aligned deterministic `NextToken(s) == ((Len(s) + last) % 4) + 1` over `Vocab = {1, 2, 3, 4}` in both Rust and `TraceRun.tla`, letting unmodified `Contexts.tla` actions independently verify draft acceptance, sampled tokens, and ghost `bval` coherence (`Coherent`, `Keyed`) at every step.
+- **Commands:**
+  - `.venv/bin/python tools/verification/context-layer/scripts/trace.py`
+  - `VERUS_THREADS=8 tools/verification/context-layer/scripts/verus.sh`
+- **Outcome:**
+  - **Positive traces (4/4 accepted, 76 steps total, checking `TypeOK`, `Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded`, `HandoffKeeps`, `FaultKeeps`, and `TraceAccepted`):**
+    - `pos_text_drafts_preempt_replace_fault`: ACCEPTED (26 steps, depth 27) — includes `m == max_len` speculative completion with `len(r2) = 7`.
+    - `pos_hybrid_snapshots_fault`: ACCEPTED (20 steps, depth 21) — `Append` + `Overwrite` snapshots, copy-on-write, `Fault` before vs after `Forward`, rejected draft live rollback.
+    - `pos_window_and_content`: ACCEPTED (15 steps, depth 16) — sliding-window eviction + `Reclaim` + `by_content` cross-prefix deduplication.
+    - `pos_multi_group_handoff`: ACCEPTED (15 steps, depth 16) — waiting and running `Move` across two groups with shared dedup, private copy, and post-move commit.
+  - **Negative tampered traces (5/5 explicitly rejected by TLC at exact violated step):**
+    - `neg_window_early_drop`: REJECTED at step 4 (`Commit`).
+    - `neg_reclaim_held`: REJECTED at step 9 (`Reclaim`).
+    - `neg_fault_keep_overwritten`: REJECTED at step 10 (`Fault`).
+    - `neg_commit_rejected_draft`: REJECTED at step 12 (`Commit`).
+    - `neg_move_drops_progress`: REJECTED at step 12 (`Move`).
+  - **Verus (`scripts/verus.sh`):** `verification results:: 267 verified, 0 errors` (`artifacts/verification/context-layer/verus-contexts.log`).
+  - **Artifacts:** `artifacts/verification/context-layer/trace-alignment/summary.json` and per-scenario TLC logs under `artifacts/verification/context-layer/trace-alignment/runs/*/TraceRun.log`.
+
+## 9. In-place Verus verification, bidirectional TLC → Rust replay (`tlc_drive.py`), and dual-side Rust hazards (`rust_hazards.py`), 2026-11-26
+
+- **Scope:**
+  1. **In-place Verus proof:** `tools/verification/context-layer/verus/` was deleted; shipped `crates/core/src/contexts.rs` (`Contexts` implementing `Machine`) is now verified directly in place via `scripts/verus.sh` (**549 verified, 0 errors**, zero `assume`/`admit`/`external_body`/`unsafe`/`serde`, 1-to-1 TLA+ action `spec fn`s matching `model/Contexts.tla`, unbounded C1–C8 safety proved).
+  2. **Bidirectional TLC → Rust replay (`scripts/tlc_drive.py`):** generates genuine TLC `-simulate` behaviours (`30 traces × depth 35` per config, `SYMMETRY` stripped for simulation startup while preserving `Spec`, all `CONSTANTS`, all `INVARIANTS`, and both `PROPERTIES`) across all 6 design configs (`MC_Text`, `MC_Hybrid`, `MC_Window`, `MC_Content`, `MC_Handoff`, `MC_Groups`), compiles an isolated minimal `uniserve_core` crate (`collections`, `machine`, `contexts`) in a temp dir with `rustc --edition=2024 -C panic=abort` against cached `vstd`/`verus_builtin`/`verus_builtin_macros` rlibs, drives shipped `Contexts` step-by-step via `Machine::take` / `drain`, and asserts item-for-item `Vec<Output>` agreement, full post-state agreement (including live block-ID bijection and exact slot-by-slot `bval`), `Contexts::check().is_ok()`, and C1–C8 at every step.
+  3. **Dual-side Rust hazards (`scripts/rust_hazards.py`):** tests the unmutated baseline (all C1–C8 workloads + Verus single-function baseline on `Contexts::commit_install_running`) and all 11 hazards from `suite.sh` via exact verbatim guard mutations (`count == 1`) in a temporary copy of shipped `crates/core/src/contexts.rs` (10 direct `rustc` runtime exec-guard mutations plus `KeepLive` verified via both Verus falsification of `Contexts::commit_install_running`, verbatim sibling guard check in `crates/engine/src/runner/step/speculation.rs`, and coupled runtime counterexample).
+  4. **Suite integration (`scripts/suite.sh`):** added `verus`, `trace`, `bidirectional`, and `rust-hazards` targets to default `parts` alongside `design`, `hazards`, and `witnesses`.
+- **Commands:**
+  - `tools/verification/context-layer/scripts/suite.sh bidirectional rust-hazards`
+  - `.venv/bin/python -m ruff check --ignore E501 tools/verification/context-layer/scripts/tlc_drive.py tools/verification/context-layer/scripts/rust_hazards.py`
+  - `git diff --check tools/verification/context-layer/`
+- **Outcome:**
+  - **Bidirectional TLC → Rust (`tlc_drive.py` — 6/6 configs `ok`, 180 traces, 3,908 steps, all 9/9 `Contexts.tla` actions covered, 0 mismatches):**
+    - `MC_Content`: 30 traces, 527 steps, 5 actions (`Admit,Commit,Forward,Pick,Reclaim`), 0 mismatches
+    - `MC_Groups`: 30 traces, 675 steps, 6 actions (`Admit,Commit,Forward,Move,Pick,Reclaim`), 0 mismatches
+    - `MC_Handoff`: 30 traces, 372 steps, 7 actions (`Admit,Commit,Fault,Forward,Move,Pick,Reclaim`), 0 mismatches
+    - `MC_Hybrid`: 30 traces, 710 steps, 7 actions (`Admit,Commit,Fault,Forward,Pick,Preempt,Reclaim`), 0 mismatches
+    - `MC_Text`: 30 traces, 695 steps, 8 actions (`Admit,Commit,Fault,Forward,Pick,Preempt,Reclaim,Replace`), 0 mismatches
+    - `MC_Window`: 30 traces, 929 steps, 7 actions (`Admit,Commit,Fault,Forward,Pick,Preempt,Reclaim`), 0 mismatches
+  - **Dual-side Rust hazards (`rust_hazards.py` — baseline + Verus baseline + sibling guard + 11/11 hazards `ok`):**
+    - `ok    engine-guards context-layer: 1 sibling speculation.rs guard verified verbatim`
+    - `ok    rust-baseline context-layer-verus(Contexts::commit_install_running): verified (0 errors)`
+    - `ok    rust-baseline context-layer: all safety properties hold`
+    - `ok    rust-hazard context-layer CommitAll: Coherent`
+    - ``ok    rust-hazard context-layer KeepLive: Coherent (runtime + Verus Contexts::commit_install_running rejected; crates/engine/src/runner/step/speculation.rs (`place_rows_` settle-to-`last`))``
+    - `ok    rust-hazard context-layer SnapshotDraft: Snapshotted`
+    - `ok    rust-hazard context-layer ReclaimHeld: Retained`
+    - `ok    rust-hazard context-layer WindowEarly: Retained`
+    - `ok    rust-hazard context-layer MapDeepest: Coherent`
+    - `ok    rust-hazard context-layer FaultKeep: Coherent`
+    - `ok    rust-hazard context-layer Versionless: Keyed`
+    - `ok    rust-hazard context-layer PreemptStep: Isolated`
+    - `ok    rust-hazard context-layer MoveAppended: HandoffKeeps`
+    - `ok    rust-hazard context-layer FaultReleases: FaultKeeps`
+  - **Total elapsed (`suite.sh bidirectional rust-hazards`):** `SUITE_RC=0` in 45s (`ruff check` passed with 0 diagnostics).

@@ -1,25 +1,32 @@
 #!/bin/bash
 # The suite of the scheduler's model: every configuration of the design
 # completes with no violation, every hazard violates the property stated for
-# it, every witness of reachability is violated, and S6 holds in every
-# configuration under `FairSpec`. Prints one line per run
-# and exits non-zero when a run differs from what is stated here.
-#   suite.sh [design|hazards|witnesses|finality|executor]...      (all by default)
+# it, every witness of reachability is violated, S6 holds in every
+# configuration under `FairSpec` (with the watchdog), plus in-place Verus
+# proof, Rust->TLC traces, TLC->Rust bidirectional replay, and Rust-side
+# hazards. Prints one line per run and exits non-zero when a run differs from
+# what is stated here.
+#   suite.sh [design|hazards|witnesses|finality|executor|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
-export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/scheduler/suite}
-parts=${*:-design hazards witnesses finality executor}
-mkdir -p "$TLC_LOGS"
+root=$(cd ../../../.. && pwd)
+PYTHON=${PYTHON:-$root/.venv/bin/python}
+export TLC_LOGS=${TLC_LOGS:-$root/artifacts/verification/scheduler/suite}
+export TLC_STATES=${TLC_STATES:-$TLC_LOGS}
+parts=${*:-design hazards witnesses finality executor verus trace bidirectional rust-hazards}
+mkdir -p "$TLC_LOGS" "$TLC_STATES"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
 # workers each takes.
-design="MC_Step:16 MC_Stale:32 MC_Short:8 MC_Host:16 MC_Starve:8"
+design="MC_Step:16 MC_Stale:24 MC_Short:8 MC_Host:16 MC_Starve:8"
 
 # configuration, hazard switched on, the invariants one of which is reported.
 hazards="
 MC_Starve ViewUnheld Batched
+MC_Starve NoWatchdog Batched
 MC_Step PastEnd Reads|Writes|NoDefect
+MC_Step NoCheck Reads|Writes|NoDefect
 MC_Step Unstamped Stamps
 MC_Stale NoResync NoFullLoop
 MC_Stale TrustView Reads
@@ -28,10 +35,11 @@ MC_Host StoreLoop NoStoreLoop
 
 # configuration and the witnesses it must violate.
 witnesses="
-MC_Step NoDone NoDuplicate
+MC_Step NoDone NoDuplicate NoRefused NoStalled NoTakeoverDone NoCustomBatch
 MC_Stale NoStaleFull NoShortPin NoListing
 MC_Short NoPreempt
 MC_Host NoHostCopy
+MC_Starve NoStalled NoTakeoverDone
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for
@@ -62,36 +70,69 @@ for part in $parts; do
         design)
             for entry in $design; do
                 config=${entry%:*}; workers=${entry#*:}
-                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g run "$config" "$config" none &
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g run "$config" "$config" none
             done ;;
         hazards)
             while read -r config hazard expected; do
                 [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard run "$config $hazard" "$config" "$expected" &
-            done <<< "$hazards" ;;
+            done <<< "$hazards"
+            wait ;;
         witnesses)
             while read -r config names; do
                 [ -z "$config" ] && continue
                 for name in $names; do
                     TLC_WORKERS=4 TLC_HEAP=8g ONLY="$name" run "$config $name" "$config" "$name" &
                 done
-            done <<< "$witnesses" ;;
+            done <<< "$witnesses"
+            wait ;;
         finality)
-            # S6 in every configuration of the design, under `FairSpec`.
+            # S6 in every configuration of the design, under `FairSpec` and the watchdog.
             for entry in $design; do
                 config=${entry%:*}; workers=${entry#*:}
-                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g LIVE=1 run "$config FairSpec" "$config" none &
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g LIVE=1 run "$config FairSpec" "$config" none
             done
-            # With `Reads` alone among the invariants, so that the stall reports as itself.
-            TLC_WORKERS=8 TLC_HEAP=16g LIVE=1 HAZARDS=ViewUnheld ONLY=Reads run "MC_Starve FairSpec ViewUnheld" MC_Starve Progress & ;;
+            # With `Reads` alone among the invariants, so that the stall reports as `Progress`.
+            TLC_WORKERS=8 TLC_HEAP=16g LIVE=1 HAZARDS=ViewUnheld ONLY=Reads run "MC_Starve FairSpec ViewUnheld" MC_Starve Progress &
+            TLC_WORKERS=8 TLC_HEAP=16g LIVE=1 HAZARDS=NoWatchdog ONLY=Reads run "MC_Starve FairSpec NoWatchdog" MC_Starve Progress &
+            wait ;;
         executor)
             # The executor (`KvExecutor`): the design, each hazard with the guarantee
             # it breaks, and with that guarantee left out, the isolation it gives.
-            TLC_WORKERS=32 TLC_HEAP=32g run "MC_Executor" MC_Executor none &
+            TLC_WORKERS=24 TLC_HEAP=32g run "MC_Executor" MC_Executor none
             for entry in LargestWord:Completed LaunchReport:Completed EndedStamp:Stamped; do
                 hazard=${entry%:*}; expected=${entry#*:}
-                TLC_WORKERS=8 TLC_HEAP=16g HAZARDS=$hazard run "MC_Executor $hazard" MC_Executor "$expected" &
-                TLC_WORKERS=8 TLC_HEAP=16g HAZARDS=$hazard ONLY=Isolated run "MC_Executor $hazard Isolated" MC_Executor Isolated &
-            done ;;
+                TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard run "MC_Executor $hazard" MC_Executor "$expected" &
+                TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY=Isolated run "MC_Executor $hazard Isolated" MC_Executor Isolated &
+            done
+            wait ;;
+        verus)
+            out=$(./verus.sh 2>&1)
+            if echo "$out" | grep -q "0 errors"; then
+                echo "ok    Verus crates/core/src/scheduler.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+            else
+                echo "FAIL  Verus crates/core/src/scheduler.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        trace)
+            if out=$("$PYTHON" ./trace.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust->tlc scheduler+executor: see lines above" >> "$results"
+            fi ;;
+        bidirectional)
+            if out=$("$PYTHON" ./tlc_drive.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  tlc->rust scheduler+executor: see lines above" >> "$results"
+            fi ;;
+        rust-hazards)
+            if out=$("$PYTHON" ./rust_hazards.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust-hazards scheduler+executor: see lines above" >> "$results"
+            fi ;;
     esac
 done
 wait

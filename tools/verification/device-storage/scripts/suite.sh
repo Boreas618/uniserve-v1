@@ -1,13 +1,17 @@
 #!/bin/bash
 # The suite of the device storage model: every configuration of the design
 # completes with no violation, every hazard violates the property stated for
-# it, and every witness of reachability is violated. Prints one line per run
-# and exits non-zero when a run differs from what is stated here.
-#   suite.sh [design|hazards|witnesses|finality]...      (all by default)
+# it, and every witness of reachability is violated; plus in-place Verus proof,
+# Rust->TLC traces, TLC->Rust bidirectional replay, and Rust-side hazards.
+# Prints one line per run and exits non-zero when a run differs from what is
+# stated here.
+#   suite.sh [design|hazards|witnesses|finality|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
-export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/device-storage/suite}
-parts=${*:-design hazards witnesses finality}
+ROOT=$(cd ../../../.. && pwd)
+PYTHON=${PYTHON:-$ROOT/.venv/bin/python}
+export TLC_LOGS=${TLC_LOGS:-$ROOT/artifacts/verification/device-storage/suite}
+parts=${*:-design hazards witnesses finality verus trace bidirectional rust-hazards}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -91,6 +95,33 @@ for part in $parts; do
             for config in MC_Tasks MC_Restart; do
                 TLC_WORKERS=16 TLC_HEAP=64g LIVE=1 run "$config FairSpec" "$config" none &
             done ;;
+        verus)
+            out=$(./verus.sh 2>&1)
+            if echo "$out" | grep -q "0 errors"; then
+                echo "ok    Verus crates/core/src/device_storage.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+            else
+                echo "FAIL  Verus crates/core/src/device_storage.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        trace)
+            if out=$(./tests.sh 2>&1); then
+                echo "ok    rust->tlc device-storage: $(echo "$out" | tail -1)" >> "$results"
+            else
+                echo "FAIL  rust->tlc device-storage: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        bidirectional)
+            if out=$("$PYTHON" ./tlc_drive.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  tlc->rust device-storage: see lines above" >> "$results"
+            fi ;;
+        rust-hazards)
+            if out=$("$PYTHON" ./rust_hazards.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust-hazards device-storage: see lines above" >> "$results"
+            fi ;;
     esac
 done
 wait

@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+# ruff: noqa: E501
+"""Rust-side hazard verification runner for `Connections`.
+
+Copies the shipped `crates/core/src/{collections,handles,fault,machine,
+connections}.rs` into a temporary directory, verifies the unmutated baseline
+satisfies C1, C2, and C3, then applies each of the 11 surgical 1-guard
+mutations matching `Connections.tla` hazards to fresh temp copies and asserts
+every mutated build fails with the expected `VIOLATED:<Property>` marker.
+
+Usage:
+    rust_hazards.py [--deps-dir DIR] [--workers N]
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+VERIF_DIR = HERE.parents[1]
+sys.path = [str(VERIF_DIR)] + [
+    p for p in sys.path if Path(p or ".").resolve() != HERE
+]
+
+import rust_hazards as shared_rust_hazards  # noqa: E402
+
+CONNECTIONS_HARNESS_RS = r"""
+use std::collections::{BTreeMap, BTreeSet};
+use uniserve_core::connections::{
+    ConnId, ConnState, ConnectionFault, Connections, Input, ListenerId, Output,
+};
+use uniserve_core::machine::{Machine, drain};
+
+fn fail(prop: &str, msg: &str) -> ! {
+    println!("VIOLATED:{prop}: {msg}");
+    std::process::exit(1);
+}
+
+struct ConnSnap {
+    state: ConnState,
+    rx_buf: Vec<u8>,
+    rx_off: usize,
+    tx_buf: Vec<u8>,
+    tx_off: usize,
+}
+
+fn snap_conns(m: &Connections, conns: &[ConnId]) -> Vec<(ConnId, ConnSnap)> {
+    conns
+        .iter()
+        .map(|&c| {
+            (
+                c,
+                ConnSnap {
+                    state: m.state(c),
+                    rx_buf: m.rx_buf(c).to_vec(),
+                    rx_off: m.rx_off(c),
+                    tx_buf: m.tx_buf(c).to_vec(),
+                    tx_off: m.tx_off(c),
+                },
+            )
+        })
+        .collect()
+}
+
+fn step_and_check(
+    m: &mut Connections,
+    input: Input,
+    init_listeners: &BTreeSet<ListenerId>,
+    conns: &[ConnId],
+    obs_delivered: &mut BTreeMap<ConnId, Vec<u8>>,
+    obs_written: &mut BTreeMap<ConnId, Vec<u8>>,
+) -> Vec<Output> {
+    let pre_execing = m.execing();
+    let pre_alive = m.engine_alive();
+    let pre_listeners = m.listeners();
+    let pre_conns = snap_conns(m, conns);
+
+    m.take(input);
+    let outs = drain(m);
+
+    for out in &outs {
+        match out {
+            Output::Delivered {
+                connection, bytes, ..
+            } => {
+                obs_delivered
+                    .entry(*connection)
+                    .or_default()
+                    .extend_from_slice(bytes);
+            }
+            Output::Flushed {
+                connection, bytes, ..
+            } => {
+                obs_written
+                    .entry(*connection)
+                    .or_default()
+                    .extend_from_slice(bytes);
+            }
+            _ => {}
+        }
+    }
+
+    // C3_ListenersKept: listeners are never dropped.
+    if m.listeners() != *init_listeners {
+        fail("C3_ListenersKept", "active listeners changed");
+    }
+
+    // C3_Survival (SurvivalAction): exec and engine loss/restart preserve listeners,
+    // connection states, and rx/tx buffers & offsets; rx_buf and tx_buf never shrink.
+    let recovery_edge = m.execing() != pre_execing || m.engine_alive() != pre_alive;
+    if recovery_edge && m.listeners() != pre_listeners {
+        fail("C3_Survival", "listeners changed across exec/engine-loss edge");
+    }
+    for (cid, pre) in &pre_conns {
+        let rx_now = m.rx_buf(*cid);
+        let tx_now = m.tx_buf(*cid);
+        if !rx_now.starts_with(&pre.rx_buf) {
+            fail("C3_Survival", "rx_buf shrank or mutated existing prefix");
+        }
+        if !tx_now.starts_with(&pre.tx_buf) {
+            fail("C3_Survival", "tx_buf shrank or mutated existing prefix");
+        }
+        if recovery_edge {
+            if m.state(*cid) != pre.state {
+                fail("C3_Survival", "connection state changed across exec/engine-loss");
+            }
+            if rx_now != pre.rx_buf.as_slice() {
+                fail("C3_Survival", "rx_buf changed across exec/engine-loss");
+            }
+            if m.rx_off(*cid) != pre.rx_off {
+                fail("C3_Survival", "rx_off changed across exec/engine-loss");
+            }
+            if tx_now != pre.tx_buf.as_slice() {
+                fail("C3_Survival", "tx_buf changed across exec/engine-loss");
+            }
+            if m.tx_off(*cid) != pre.tx_off {
+                fail("C3_Survival", "tx_off changed across exec/engine-loss");
+            }
+        }
+    }
+
+    // C1_InboundOrder: rx_off <= rx_buf.len() and obs_delivered == rx_buf[..rx_off].
+    for &cid in conns {
+        let rx_buf = m.rx_buf(cid);
+        let rx_off = m.rx_off(cid);
+        if rx_off > rx_buf.len() {
+            fail("C1_InboundOrder", "rx_off exceeded rx_buf.len()");
+        }
+        let del = obs_delivered.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+        if del.len() != rx_off || del != &rx_buf[..rx_off] {
+            fail(
+                "C1_InboundOrder",
+                "observed delivered stream diverged from rx_buf[..rx_off]",
+            );
+        }
+    }
+
+    // C2_OutboundOrder: tx_off <= tx_buf.len() and obs_written == tx_buf[..tx_off].
+    for &cid in conns {
+        let tx_buf = m.tx_buf(cid);
+        let tx_off = m.tx_off(cid);
+        if tx_off > tx_buf.len() {
+            fail("C2_OutboundOrder", "tx_off exceeded tx_buf.len()");
+        }
+        let wr = obs_written.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+        if wr.len() != tx_off || wr != &tx_buf[..tx_off] {
+            fail(
+                "C2_OutboundOrder",
+                "observed written stream diverged from tx_buf[..tx_off]",
+            );
+        }
+    }
+
+    if !m.invariants_hold() {
+        fail("C1_InboundOrder", "Connections::invariants_hold returned false");
+    }
+
+    outs
+}
+
+fn main() {
+    let init_listeners = BTreeSet::from([1u32, 2u32]);
+    let conns = [1u64, 2u64];
+    let mut m = Connections::new(init_listeners.iter().copied());
+    let mut obs_delivered: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
+    let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
+
+    // Accept conn 1 and dial conn 2.
+    step_and_check(
+        &mut m,
+        Input::Accept {
+            listener: 1,
+            connection: 1,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::Connect {
+            connection: 2,
+            address: "127.0.0.1:2379".to_owned(),
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+
+    // Inbound read + partial AcceptNeedMore + AcceptCommit (covers SkipReadByte, DuplicateConsume).
+    step_and_check(
+        &mut m,
+        Input::Read {
+            connection: 1,
+            bytes: b"abcdef".to_vec(),
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::AcceptStart {
+            connection: 1,
+            len: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::AcceptNeedMore {
+            connection: 1,
+            generation: 0,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::AcceptStart {
+            connection: 1,
+            len: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::AcceptCommit {
+            connection: 1,
+            generation: 0,
+            consumed: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+
+    // Outbound respond + partial Written (covers SkipWriteByte, DuplicateWrite).
+    step_and_check(
+        &mut m,
+        Input::Respond {
+            connection: 1,
+            generation: 0,
+            bytes: b"hello".to_vec(),
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::Written {
+            connection: 1,
+            count: 2,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+
+    // Daemon exec with open connections, non-empty rx_buf/tx_buf, and rx_off > 0, tx_off > 0
+    // (covers DropConnOnExec, DropBufOnExec, ResetTxOffOnExec).
+    step_and_check(
+        &mut m,
+        Input::DaemonExecStart,
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::DaemonExecFinish,
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+
+    // Start in-flight accept on unread "def", then lose engine
+    // (covers DropBufOnLoss, ResetRxOffOnLoss).
+    step_and_check(
+        &mut m,
+        Input::AcceptStart {
+            connection: 1,
+            len: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::LoseEngine,
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::RestartEngine,
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+
+    // New engine (gen 1) starts accept on unread "def", then a stale commit from lost gen 0
+    // arrives and MUST be refused without delivering or advancing rx_off (covers StaleAcceptCommit).
+    step_and_check(
+        &mut m,
+        Input::AcceptStart {
+            connection: 1,
+            len: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    let rx_off_before_stale = m.rx_off(1);
+    let stale_outs = step_and_check(
+        &mut m,
+        Input::AcceptCommit {
+            connection: 1,
+            generation: 0,
+            consumed: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    if !matches!(
+        stale_outs.as_slice(),
+        [Output::Fault(ConnectionFault::StaleGeneration {
+            connection: 1,
+            expected: 1,
+            found: 0,
+        })]
+    ) || m.rx_off(1) != rx_off_before_stale
+    {
+        fail(
+            "C1_InboundOrder",
+            "stale generation AcceptCommit was accepted instead of refused",
+        );
+    }
+
+    // Current engine (gen 1) commits remaining "def" cleanly.
+    step_and_check(
+        &mut m,
+        Input::AcceptCommit {
+            connection: 1,
+            generation: 1,
+            consumed: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+
+    // WriteError on conn 2 with pending outbound bytes must close conn 2 without silently
+    // advancing tx_off (covers SilentWriteDrop).
+    step_and_check(
+        &mut m,
+        Input::Respond {
+            connection: 2,
+            generation: 1,
+            bytes: b"resp".to_vec(),
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    let we_outs = step_and_check(
+        &mut m,
+        Input::WriteError { connection: 2 },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    if we_outs != vec![Output::Close { connection: 2 }] || m.state(2) != ConnState::Closed {
+        fail(
+            "C2_OutboundOrder",
+            "WriteError failed to close connection with pending outbound bytes",
+        );
+    }
+
+    // Flush remaining outbound bytes on conn 1 and close cleanly.
+    step_and_check(
+        &mut m,
+        Input::Written {
+            connection: 1,
+            count: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::Close { connection: 1 },
+        &init_listeners,
+        &conns,
+        &mut obs_delivered,
+        &mut obs_written,
+    );
+}
+"""
+
+CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
+    name="connections",
+    core_modules=("collections", "handles", "fault", "machine", "connections"),
+    core_dirs=(),
+    harness_rs=CONNECTIONS_HARNESS_RS,
+    hazards=(
+        shared_rust_hazards.HazardSpec(
+            name="SkipReadByte",
+            expected_prop="C1_InboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        self.outputs.push_back(Output::Delivered {
+            connection,
+            offset: flight.off,
+            bytes: chunk,
+        });""",
+                    new="        let _ = chunk;",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="DuplicateConsume",
+            expected_prop="C1_InboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="        entry.1.rx_off = flight.off + consumed;",
+                    new="        let _ = consumed;",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="SkipWriteByte",
+            expected_prop="C2_OutboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        self.outputs.push_back(Output::Flushed {
+            connection,
+            offset,
+            bytes: chunk,
+        });""",
+                    new="        let _ = (offset, chunk);",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="DuplicateWrite",
+            expected_prop="C2_OutboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="        entry.1.tx_off = offset + count;",
+                    new="        let _ = count;",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="SilentWriteDrop",
+            expected_prop="C2_OutboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        // C2: never silently drop unwritten outbound bytes; close the connection instead.
+        let ghost old_rec = self.connections@[c_idx as int].1;
+        let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
+        entry.1.state = ConnState::Closed;
+        let ghost new_rec = entry.1;
+        self.connections.set(c_idx, entry);
+        flight_remove(&mut self.accept_flight, connection);
+        self.outputs.push_back(Output::Close { connection });""",
+                    new="""        // C2: mutated (SilentWriteDrop) — silently advance tx_off instead of closing.
+        let ghost old_rec = self.connections@[c_idx as int].1;
+        let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
+        entry.1.tx_off = entry.1.tx_buf.len();
+        let ghost new_rec = entry.1;
+        self.connections.set(c_idx, entry);
+        let _ = connection;""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="DropConnOnExec",
+            expected_prop="C3_Survival",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
+        self.execing = true;
+        self.exec_count = self.exec_count.saturating_add(1);""",
+                    new="""        // C3: mutated (DropConnOnExec) — close open connections on daemon exec.
+        self.execing = true;
+        self.exec_count = self.exec_count.saturating_add(1);
+        let mut i: usize = 0;
+        while i < self.connections.len() {
+            if matches!(self.connections[i].1.state, ConnState::Open) {
+                self.connections[i].1.state = ConnState::Closed;
+            }
+            i += 1;
+        }""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="DropBufOnExec",
+            expected_prop="C3_Survival|C1_InboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
+        self.execing = true;
+        self.exec_count = self.exec_count.saturating_add(1);""",
+                    new="""        // C3: mutated (DropBufOnExec) — drop rx_buf on daemon exec.
+        self.execing = true;
+        self.exec_count = self.exec_count.saturating_add(1);
+        let mut i: usize = 0;
+        while i < self.connections.len() {
+            self.connections[i].1.rx_buf.clear();
+            self.connections[i].1.rx_off = 0;
+            i += 1;
+        }""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="ResetTxOffOnExec",
+            expected_prop="C3_Survival|C2_OutboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
+        self.execing = true;
+        self.exec_count = self.exec_count.saturating_add(1);""",
+                    new="""        // C3: mutated (ResetTxOffOnExec) — reset tx_off on daemon exec.
+        self.execing = true;
+        self.exec_count = self.exec_count.saturating_add(1);
+        let mut i: usize = 0;
+        while i < self.connections.len() {
+            self.connections[i].1.tx_off = 0;
+            i += 1;
+        }""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="DropBufOnLoss",
+            expected_prop="C3_Survival|C1_InboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        // C3: drop all engine in-flight accept state, preserve every daemon-held buffer and offset.
+        self.engine_alive = false;
+        self.loss_count = self.loss_count.saturating_add(1);
+        self.accept_flight.clear();""",
+                    new="""        // C3: mutated (DropBufOnLoss) — drop rx_buf on engine loss.
+        self.engine_alive = false;
+        self.loss_count = self.loss_count.saturating_add(1);
+        self.accept_flight.clear();
+        let mut i: usize = 0;
+        while i < self.connections.len() {
+            self.connections[i].1.rx_buf.clear();
+            self.connections[i].1.rx_off = 0;
+            i += 1;
+        }""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="ResetRxOffOnLoss",
+            expected_prop="C3_Survival|C1_InboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        // C3: drop all engine in-flight accept state, preserve every daemon-held buffer and offset.
+        self.engine_alive = false;
+        self.loss_count = self.loss_count.saturating_add(1);
+        self.accept_flight.clear();""",
+                    new="""        // C3: mutated (ResetRxOffOnLoss) — reset rx_off on engine loss.
+        self.engine_alive = false;
+        self.loss_count = self.loss_count.saturating_add(1);
+        self.accept_flight.clear();
+        let mut i: usize = 0;
+        while i < self.connections.len() {
+            self.connections[i].1.rx_off = 0;
+            i += 1;
+        }""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="StaleAcceptCommit",
+            expected_prop="C1_InboundOrder",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="crates/core/src/connections.rs",
+                    old="""        if generation != self.engine_gen {
+            self.fault(ConnectionFault::StaleGeneration {
+                connection,
+                expected: self.engine_gen,
+                found: generation,
+            });
+            return;
+        }
+        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {""",
+                    new="""        if false && generation != self.engine_gen {
+            self.fault(ConnectionFault::StaleGeneration {
+                connection,
+                expected: self.engine_gen,
+                found: generation,
+            });
+            return;
+        }
+        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {""",
+                ),
+            ),
+        ),
+    ),
+)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Run Rust-side hazard checks for uniserve_core::connections."
+    )
+    ap.add_argument("--deps-dir", type=Path, default=None)
+    ap.add_argument("--workers", type=int, default=8)
+    args = ap.parse_args()
+
+    deps_tuple = shared_rust_hazards.find_compatible_verus_deps(args.deps_dir)
+    return shared_rust_hazards.run_model(
+        CONNECTIONS_MODEL, deps_tuple, args.workers
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

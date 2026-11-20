@@ -1,0 +1,620 @@
+---------------------------- MODULE StorageProof ----------------------------
+(***************************************************************************)
+(* The proof base for DeviceStorage: assumptions Design and WellFormed,    *)
+(* guard equivalences, quota arithmetic helpers, frame lemmas, initiation  *)
+(* (Init => IndInv), and safety from IndInv (IndInv => TypeOK /\ Safety).  *)
+(***************************************************************************)
+EXTENDS StorageArith
+
+ASSUME Assumptions == Design /\ WellFormed
+
+-----------------------------------------------------------------------------
+(* Under Design, every hazard is off and the guarded views match the       *)
+(* design predicates of StorageSafety.                                     *)
+LEMMA DesignOff ==
+  /\ ~EarlyEnd /\ ~ShrinkingLimit /\ ~UnadmittedReplace /\ ~StaleAccess
+  /\ ~ForeignRead /\ ~KeptChildReservation /\ ~UnheldEpoch /\ ~BlindPromote
+  /\ ~NoAdmission /\ ~UnfencedWriter /\ ~PriorityBlind /\ ~TrialVisible /\ ~BusyHandover
+  BY Assumptions DEF Design, H, EarlyEnd, ShrinkingLimit, UnadmittedReplace, StaleAccess,
+                     ForeignRead, KeptChildReservation, UnheldEpoch, BlindPromote,
+                     NoAdmission, UnfencedWriter, PriorityBlind, TrialVisible, BusyHandover
+
+LEMMA HeldIffHolds == \A p \in Procs : Held(p) <=> Holds(p)
+  BY DesignOff DEF Held, Holds
+
+LEMMA AdmittedIff == \A p \in Procs : Admitted(p) <=> Connected(p) /\ Current(p)
+  BY DesignOff DEF Admitted
+
+LEMMA TensorAdmittedIff == \A p \in Procs : TensorAdmitted(p) <=> Connected(p) /\ Holds(p)
+  BY DesignOff, HeldIffHolds DEF TensorAdmitted
+
+LEMMA SeesIffReads ==
+  \A p \in Procs : \A t : Sees(p, t) <=> Reads(p, t)
+  <1> SUFFICES ASSUME NEW p \in Procs, NEW t PROVE Sees(p, t) <=> Reads(p, t)
+    OBVIOUS
+  <1>1. (t.pub = <<Dep(p), proc[p].e>>) => t.pub[1] = Dep(p)
+    OBVIOUS
+  <1> QED
+    BY <1>1, DesignOff DEF Sees, Reads
+
+LEMMA OverrunIff == \A u0, u1, l1 : Overrun(u0, u1, l1) <=> u1 > l1
+  BY DesignOff DEF Overrun
+
+-----------------------------------------------------------------------------
+(* Basic typing facts on constants and sentinel records.                    *)
+LEMMA ProcOfTypes ==
+  \A p \in Procs : Dep(p) \in Deployments /\ Scope(p) \in Scopes /\ ProcOf[p].gen \in Nat
+  BY Assumptions DEF WellFormed, Dep, Scope
+
+LEMMA RetainerType ==
+  ASSUME ProcInv, NEW p \in Procs, proc[p].st # "idle"
+  PROVE  /\ proc[p].e \in Epochs
+         /\ Retainer(p) \in Deployments \X Scopes \X Epochs
+         /\ Retainer(p)[1] = Dep(p) /\ Retainer(p)[2] = Scope(p) /\ Retainer(p)[3] = proc[p].e
+  BY ProcOfTypes DEF ProcInv, Retainer
+
+LEMMA NoTensorType == NoTensor \in TenRec
+  BY DEF NoTensor, TenRec
+
+LEMMA NoStorageType == NoStorage \in StoRec
+  BY DEF NoStorage, StoRec
+
+LEMMA NoTaskType == NoTask \in TaskRec
+  BY DEF NoTask, TaskRec
+
+-----------------------------------------------------------------------------
+(* Quota finiteness, typing, equality and monotonicity.                     *)
+LEMMA QuotaFiniteness ==
+  /\ IsFiniteSet(Scopes \X Epochs \X Items)
+  /\ \A d \in Deployments, g \in Gpus : IsFiniteSet(StoragesOf(d, g))
+  <1>1. IsFiniteSet(Scopes \X Epochs \X Items)
+    <2> DEFINE Op(x) == <<x[1][1], x[1][2], x[2]>>
+               Dom == (Scopes \X Epochs) \X Items
+    <2>1. IsFiniteSet(Dom)
+      <3>1. IsFiniteSet(Scopes \X Epochs)
+        BY Assumptions, FS_Product DEF WellFormed
+      <3> QED
+        BY <3>1, Assumptions, FS_Product DEF WellFormed, Dom
+    <2>2. IsFiniteSet({Op(x) : x \in Dom})
+      <3> HIDE DEF Op
+      <3> QED
+        BY <2>1, FS_Image, Isa
+    <2>3. {Op(x) : x \in Dom} = Scopes \X Epochs \X Items
+      <3>1. \A y : y \in {Op(x) : x \in Dom} <=> y \in Scopes \X Epochs \X Items
+        <4> SUFFICES ASSUME NEW y PROVE y \in {Op(x) : x \in Dom} <=> y \in Scopes \X Epochs \X Items
+          OBVIOUS
+        <4>1. y \in {Op(x) : x \in Dom} => y \in Scopes \X Epochs \X Items
+          BY DEF Op, Dom
+        <4>2. ASSUME y \in Scopes \X Epochs \X Items PROVE y \in {Op(x) : x \in Dom}
+          <5>1. << <<y[1], y[2]>>, y[3] >> \in Dom /\ y = Op(<< <<y[1], y[2]>>, y[3] >>)
+            BY <4>2 DEF Op, Dom
+          <5> QED
+            BY <5>1
+        <4> QED
+          BY <4>1, <4>2
+      <3> QED
+        BY <3>1, SetExtensionality
+    <2> QED
+      BY <2>2, <2>3
+  <1>2. \A d \in Deployments, g \in Gpus : IsFiniteSet(StoragesOf(d, g))
+    <2> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus PROVE IsFiniteSet(StoragesOf(d, g))
+      OBVIOUS
+    <2>1. StoragesOf(d, g) \in SUBSET Storages
+      BY DEF StoragesOf
+    <2> QED
+      BY <2>1, Assumptions, FS_Subset DEF WellFormed
+  <1> QED
+    BY <1>1, <1>2
+
+LEMMA QuotaFinitenessP ==
+  \A d \in Deployments, g \in Gpus : IsFiniteSet(StoragesOf(d, g)')
+  <1> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus PROVE IsFiniteSet(StoragesOf(d, g)')
+    OBVIOUS
+  <1>1. StoragesOf(d, g)' \in SUBSET Storages
+    BY DEF StoragesOf
+  <1> QED
+    BY <1>1, Assumptions, FS_Subset DEF WellFormed
+
+LEMMA WorkerResSetProps ==
+  ASSUME NEW d \in Deployments, NEW s \in Scopes, NEW e \in Epochs, NEW x \in Slots,
+         NEW res1 \in [Procs -> [Slots -> Nat]],
+         NEW lost1 \in [Deployments \X Scopes \X Epochs -> [Slots -> Nat]]
+  PROVE  LET P == {y \in Procs : Connected(y) /\ Dep(y) = d /\ Scope(y) = s /\ proc[y].e = e}
+             S == {res1[q][x] : q \in P} \cup {lost1[<<d, s, e>>][x]}
+         IN  /\ IsFiniteSet(S) /\ S \in SUBSET Nat /\ S # {}
+             /\ WorkerRes(d, s, e, x, res1, lost1) \in Nat
+  <1> DEFINE P == {y \in Procs : Connected(y) /\ Dep(y) = d /\ Scope(y) = s /\ proc[y].e = e}
+             A == {res1[q][x] : q \in P}
+             S == A \cup {lost1[<<d, s, e>>][x]}
+  <1>1. IsFiniteSet(P)
+    BY Assumptions, FS_Subset DEF WellFormed
+  <1>2. IsFiniteSet(A)
+    <2> DEFINE Op(q) == res1[q][x]
+    <2>1. A = {Op(q) : q \in P}
+      OBVIOUS
+    <2>2. HIDE DEF Op
+    <2> QED
+      BY <1>1, <2>1, FS_Image, Isa
+  <1>3. IsFiniteSet(S)
+    BY <1>2, FS_AddElement
+  <1>4. S \in SUBSET Nat /\ S # {}
+    OBVIOUS
+  <1>5. Max(S) \in Nat
+    BY <1>3, <1>4, MaxProps
+  <1> QED
+    BY <1>3, <1>4, <1>5 DEF WorkerRes
+
+LEMMA WorkerResSetPropsP ==
+  ASSUME NEW d \in Deployments, NEW s \in Scopes, NEW e \in Epochs, NEW x \in Slots,
+         ResType', LostType'
+  PROVE  LET P == {y \in Procs : Connected(y)' /\ Dep(y) = d /\ Scope(y) = s /\ proc'[y].e = e}
+             S == {res'[q][x] : q \in P} \cup {lost'[<<d, s, e>>][x]}
+         IN  /\ IsFiniteSet(S) /\ S \in SUBSET Nat /\ S # {}
+             /\ WorkerRes(d, s, e, x, res, lost)' \in Nat
+  <1> DEFINE P == {y \in Procs : Connected(y)' /\ Dep(y) = d /\ Scope(y) = s /\ proc'[y].e = e}
+             A == {res'[q][x] : q \in P}
+             S == A \cup {lost'[<<d, s, e>>][x]}
+  <1>1. IsFiniteSet(P)
+    BY Assumptions, FS_Subset DEF WellFormed
+  <1>2. IsFiniteSet(A)
+    <2> DEFINE Op(q) == res'[q][x]
+    <2>1. A = {Op(q) : q \in P}
+      OBVIOUS
+    <2>2. HIDE DEF Op
+    <2> QED
+      BY <1>1, <2>1, FS_Image, Isa
+  <1>3. IsFiniteSet(S)
+    BY <1>2, FS_AddElement
+  <1>4. S \in SUBSET Nat /\ S # {}
+    BY DEF ResType, LostType
+  <1>5. Max(S) \in Nat
+    BY <1>3, <1>4, MaxProps
+  <1> QED
+    BY <1>3, <1>4, <1>5 DEF WorkerRes
+
+LEMMA UsageOfNat ==
+  ASSUME StoType, NEW d \in Deployments, NEW g \in Gpus,
+         NEW res1 \in [Procs -> [Slots -> Nat]],
+         NEW lost1 \in [Deployments \X Scopes \X Epochs -> [Slots -> Nat]],
+         NEW tsres \in [Slots -> Nat]
+  PROVE  /\ SumOf(StoragesOf(d, g), [s \in Storages |-> sto[s].size]) \in Nat
+         /\ SumOf(Scopes \X Epochs \X Items,
+                  [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1)]) \in Nat
+         /\ SumOf(Items, [i \in Items |-> tsres[<<g, i>>]]) \in Nat
+         /\ UsageOf(d, g, res1, lost1, tsres) \in Nat
+  <1>1. SumOf(StoragesOf(d, g), [s \in Storages |-> sto[s].size]) \in Nat
+    <2>1. \A s \in StoragesOf(d, g) : [s0 \in Storages |-> sto[s0].size][s] \in Nat
+      BY DEF StoType, StoRec, StoragesOf
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfNat
+  <1>2. SumOf(Scopes \X Epochs \X Items,
+              [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1)]) \in Nat
+    <2>1. \A y \in Scopes \X Epochs \X Items :
+            [z \in Scopes \X Epochs \X Items |-> WorkerRes(d, z[1], z[2], <<g, z[3]>>, res1, lost1)][y] \in Nat
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items
+                   PROVE  WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1) \in Nat
+        OBVIOUS
+      <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ <<g, y[3]>> \in Slots
+        BY DEF Slots
+      <3> QED
+        BY <3>1, WorkerResSetProps
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfNat
+  <1>3. SumOf(Items, [i \in Items |-> tsres[<<g, i>>]]) \in Nat
+    <2>1. \A i \in Items : [j \in Items |-> tsres[<<g, j>>]][i] \in Nat
+      BY DEF Slots
+    <2> QED
+      BY <2>1, Assumptions, SumOfNat DEF WellFormed
+  <1> QED
+    BY <1>1, <1>2, <1>3 DEF UsageOf
+
+LEMMA UsageNat ==
+  ASSUME TypeInv, NEW d \in Deployments, NEW g \in Gpus
+  PROVE  Usage(d, g) \in Nat
+  BY UsageOfNat DEF TypeInv, ResType, LostType, TsType, TsRec, Usage
+
+LEMMA UsageNatP ==
+  ASSUME TypeInv', NEW d \in Deployments, NEW g \in Gpus
+  PROVE  /\ SumOf(StoragesOf(d, g)', [s \in Storages |-> sto'[s].size]) \in Nat
+         /\ SumOf(Scopes \X Epochs \X Items,
+                  [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']) \in Nat
+         /\ SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) \in Nat
+         /\ Usage(d, g)' \in Nat
+  <1>1. SumOf(StoragesOf(d, g)', [s \in Storages |-> sto'[s].size]) \in Nat
+    <2>1. \A s \in StoragesOf(d, g)' : [s0 \in Storages |-> sto'[s0].size][s] \in Nat
+      BY DEF TypeInv, StoType, StoRec, StoragesOf
+    <2> QED
+      BY <2>1, QuotaFinitenessP, SumOfNat
+  <1>2. SumOf(Scopes \X Epochs \X Items,
+              [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']) \in Nat
+    <2>1. \A y \in Scopes \X Epochs \X Items :
+            [z \in Scopes \X Epochs \X Items |-> WorkerRes(d, z[1], z[2], <<g, z[3]>>, res, lost)'][y] \in Nat
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items
+                   PROVE  WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)' \in Nat
+        OBVIOUS
+      <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ <<g, y[3]>> \in Slots
+        BY DEF Slots
+      <3> QED
+        BY <3>1, WorkerResSetPropsP DEF TypeInv
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfNat
+  <1>3. SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) \in Nat
+    <2>1. \A i \in Items : [j \in Items |-> ts'.res[<<g, j>>]][i] \in Nat
+      BY DEF TypeInv, TsType, TsRec, Slots
+    <2> QED
+      BY <2>1, Assumptions, SumOfNat DEF WellFormed
+  <1> QED
+    BY <1>1, <1>2, <1>3 DEF Usage, UsageOf
+
+LEMMA StatedSubsetNat ==
+  ASSUME NEW d \in Deployments, NEW g \in Gpus,
+         NEW lims \in [Deployments \X Gpus \X Epochs -> Nat]
+  PROVE  Stated(d, g, lims) \in SUBSET Nat
+  BY DEF Stated
+
+LEMMA LimitNat ==
+  ASSUME LimitsType, NEW d \in Deployments, NEW g \in Gpus, HasLimit(d, g)
+  PROVE  Limit(d, g) \in Nat
+  <1>1. Stated(d, g, limits) \in SUBSET Nat /\ Stated(d, g, limits) # {}
+    BY StatedSubsetNat DEF LimitsType, HasLimit
+  <1> QED
+    BY <1>1, MinProps DEF Limit
+
+LEMMA LimitNatP ==
+  ASSUME LimitsType', NEW d \in Deployments, NEW g \in Gpus, HasLimit(d, g)'
+  PROVE  Limit(d, g)' \in Nat
+  <1>1. Stated(d, g, limits') \in SUBSET Nat /\ Stated(d, g, limits') # {}
+    BY StatedSubsetNat DEF LimitsType, HasLimit
+  <1> QED
+    BY <1>1, MinProps DEF Limit
+
+(* Usage equality when all three summands agree.                            *)
+LEMMA UsageEq ==
+  ASSUME TypeInv, TypeInv', NEW d \in Deployments, NEW g \in Gpus,
+         StoragesOf(d, g)' = StoragesOf(d, g),
+         \A s \in StoragesOf(d, g) : sto'[s].size = sto[s].size,
+         \A s \in Scopes, e \in Epochs, i \in Items :
+            WorkerRes(d, s, e, <<g, i>>, res, lost)' = WorkerRes(d, s, e, <<g, i>>, res, lost),
+         \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
+  PROVE  Usage(d, g)' = Usage(d, g)
+  <1> DEFINE fSto == [s \in Storages |-> sto[s].size]
+             fStoP == [s \in Storages |-> sto'[s].size]
+             fW == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fWP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
+             fTs == [i \in Items |-> ts.res[<<g, i>>]]
+             fTsP == [i \in Items |-> ts'.res[<<g, i>>]]
+  <1>1. SumOf(StoragesOf(d, g)', fStoP) = SumOf(StoragesOf(d, g), fSto)
+    <2>1. \A s \in StoragesOf(d, g) : fStoP[s] \in Nat /\ fStoP[s] = fSto[s]
+      BY DEF TypeInv, StoType, StoRec, StoragesOf
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfEq
+  <1>2. SumOf(Scopes \X Epochs \X Items, fWP) = SumOf(Scopes \X Epochs \X Items, fW)
+    <2>1. \A y \in Scopes \X Epochs \X Items : fWP[y] \in Nat /\ fWP[y] = fW[y]
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items PROVE fWP[y] \in Nat /\ fWP[y] = fW[y]
+        OBVIOUS
+      <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ y[3] \in Items /\ <<g, y[3]>> \in Slots
+        BY DEF Slots
+      <3>2. fWP[y] \in Nat
+        BY <3>1, WorkerResSetPropsP DEF TypeInv
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfEq
+  <1>3. SumOf(Items, fTsP) = SumOf(Items, fTs)
+    <2>1. \A i \in Items : fTsP[i] \in Nat /\ fTsP[i] = fTs[i]
+      BY DEF TypeInv, TsType, TsRec, Slots
+    <2> QED
+      BY <2>1, Assumptions, SumOfEq DEF WellFormed
+  <1> QED
+    BY <1>1, <1>2, <1>3 DEF Usage, UsageOf
+
+(* Usage monotonicity across a step.                                        *)
+LEMMA UsageLe ==
+  ASSUME TypeInv, TypeInv', NEW d \in Deployments, NEW g \in Gpus,
+         StoragesOf(d, g)' \subseteq StoragesOf(d, g),
+         \A s \in StoragesOf(d, g)' : sto'[s].size <= sto[s].size,
+         \A s \in Scopes, e \in Epochs, i \in Items :
+            WorkerRes(d, s, e, <<g, i>>, res, lost)' <= WorkerRes(d, s, e, <<g, i>>, res, lost),
+         \A i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
+  PROVE  Usage(d, g)' <= Usage(d, g)
+  <1> DEFINE fSto == [s \in Storages |-> sto[s].size]
+             fStoP == [s \in Storages |-> sto'[s].size]
+             fW == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fWP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
+             fTs == [i \in Items |-> ts.res[<<g, i>>]]
+             fTsP == [i \in Items |-> ts'.res[<<g, i>>]]
+  <1>1. SumOf(StoragesOf(d, g)', fStoP) <= SumOf(StoragesOf(d, g), fSto)
+    <2>1. IsFiniteSet(StoragesOf(d, g)) /\ IsFiniteSet(StoragesOf(d, g)')
+      BY QuotaFiniteness, QuotaFinitenessP
+    <2>2. \A s \in StoragesOf(d, g)' : fStoP[s] \in Nat /\ fSto[s] \in Nat /\ fStoP[s] <= fSto[s]
+      BY DEF TypeInv, StoType, StoRec, StoragesOf
+    <2>3. SumOf(StoragesOf(d, g)', fStoP) <= SumOf(StoragesOf(d, g)', fSto)
+      BY <2>1, <2>2, SumOfLe
+    <2>4. \A s \in StoragesOf(d, g) : fSto[s] \in Nat
+      BY DEF TypeInv, StoType, StoRec, StoragesOf
+    <2>5. SumOf(StoragesOf(d, g)', fSto) <= SumOf(StoragesOf(d, g), fSto)
+      BY <2>1, <2>4, SumOfSubset
+    <2>6. SumOf(StoragesOf(d, g)', fStoP) \in Nat /\ SumOf(StoragesOf(d, g)', fSto) \in Nat
+          /\ SumOf(StoragesOf(d, g), fSto) \in Nat
+      BY <2>1, <2>2, <2>4, SumOfNat
+    <2> QED
+      BY <2>3, <2>5, <2>6
+  <1>2. SumOf(Scopes \X Epochs \X Items, fWP) <= SumOf(Scopes \X Epochs \X Items, fW)
+    <2>1. \A y \in Scopes \X Epochs \X Items : fWP[y] \in Nat /\ fW[y] \in Nat /\ fWP[y] <= fW[y]
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items
+                   PROVE  fWP[y] \in Nat /\ fW[y] \in Nat /\ fWP[y] <= fW[y]
+        OBVIOUS
+      <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ y[3] \in Items /\ <<g, y[3]>> \in Slots
+        BY DEF Slots
+      <3>2. fW[y] \in Nat /\ fWP[y] \in Nat
+        BY <3>1, WorkerResSetProps, WorkerResSetPropsP DEF TypeInv, ResType, LostType
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfLe
+  <1>3. SumOf(Items, fTsP) <= SumOf(Items, fTs)
+    <2>1. \A i \in Items : fTsP[i] \in Nat /\ fTs[i] \in Nat /\ fTsP[i] <= fTs[i]
+      BY DEF TypeInv, TsType, TsRec, Slots
+    <2> QED
+      BY <2>1, Assumptions, SumOfLe DEF WellFormed
+  <1>4. /\ SumOf(StoragesOf(d, g)', fStoP) \in Nat /\ SumOf(StoragesOf(d, g), fSto) \in Nat
+        /\ SumOf(Scopes \X Epochs \X Items, fWP) \in Nat /\ SumOf(Scopes \X Epochs \X Items, fW) \in Nat
+        /\ SumOf(Items, fTsP) \in Nat /\ SumOf(Items, fTs) \in Nat
+    BY UsageOfNat, UsageNatP DEF TypeInv, ResType, LostType, TsType, TsRec
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4 DEF Usage, UsageOf
+
+LEMMA QuotaMonotone ==
+  ASSUME TypeInv, TypeInv', QuotaBound,
+         \A d \in Deployments, g \in Gpus :
+            /\ Usage(d, g)' <= Usage(d, g)
+            /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+  PROVE  QuotaBound'
+  <1> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus, HasLimit(d, g)'
+               PROVE  Usage(d, g)' <= Limit(d, g)'
+    BY DEF QuotaBound, Fits
+  <1>1. Stated(d, g, limits) \in SUBSET Nat /\ Stated(d, g, limits') # {}
+    BY StatedSubsetNat DEF TypeInv, LimitsType, HasLimit
+  <1>2. Stated(d, g, limits) # {} /\ Limit(d, g) \in Nat /\ Limit(d, g)' \in Nat
+        /\ Limit(d, g) <= Limit(d, g)'
+    BY <1>1, MinSubset DEF Limit
+  <1>3. Usage(d, g) \in Nat /\ Usage(d, g)' \in Nat /\ Usage(d, g) <= Limit(d, g)
+    BY <1>2, UsageNat, UsageNatP DEF QuotaBound, Fits, HasLimit
+  <1> QED
+    BY <1>2, <1>3
+
+(* If proc and res are unchanged and lost does not grow, WorkerRes does not *)
+(* grow.                                                                    *)
+LEMMA WorkerResDrop ==
+  ASSUME TypeInv, TypeInv', UNCHANGED <<proc, res>>,
+         \A k \in Deployments \X Scopes \X Epochs, x \in Slots : lost'[k][x] <= lost[k][x]
+  PROVE  \A d \in Deployments, s \in Scopes, e \in Epochs, x \in Slots :
+            WorkerRes(d, s, e, x, res, lost)' <= WorkerRes(d, s, e, x, res, lost)
+  <1> SUFFICES ASSUME NEW d \in Deployments, NEW s \in Scopes, NEW e \in Epochs, NEW x \in Slots
+               PROVE  WorkerRes(d, s, e, x, res, lost)' <= WorkerRes(d, s, e, x, res, lost)
+    OBVIOUS
+  <1> DEFINE P == {y \in Procs : Connected(y) /\ Dep(y) = d /\ Scope(y) = s /\ proc[y].e = e}
+             S0 == {res[q][x] : q \in P} \cup {lost[<<d, s, e>>][x]}
+             S1 == {res'[q][x] : q \in P} \cup {lost'[<<d, s, e>>][x]}
+  <1>1. {y \in Procs : Connected(y)' /\ Dep(y) = d /\ Scope(y) = s /\ proc'[y].e = e} = P
+    BY DEF Connected
+  <1>2. IsFiniteSet(S0) /\ S0 \in SUBSET Nat /\ IsFiniteSet(S1) /\ S1 \in SUBSET Nat
+    BY <1>1, WorkerResSetProps, WorkerResSetPropsP DEF TypeInv, ResType, LostType
+  <1>3. \A v \in S1 : \E w \in S0 : v <= w
+    <2> SUFFICES ASSUME NEW v \in S1 PROVE \E w \in S0 : v <= w
+      OBVIOUS
+    <2>1. CASE v \in {res'[q][x] : q \in P}
+      <3>1. PICK q \in P : v = res'[q][x]
+        BY <2>1
+      <3>2. q \in Procs /\ v = res[q][x] /\ v \in Nat /\ v \in S0
+        BY <3>1 DEF TypeInv, ResType
+      <3> QED
+        BY <3>2
+    <2>2. CASE v = lost'[<<d, s, e>>][x]
+      <3>1. lost'[<<d, s, e>>][x] <= lost[<<d, s, e>>][x] /\ lost[<<d, s, e>>][x] \in S0
+        OBVIOUS
+      <3> QED
+        BY <2>2, <3>1
+    <2> QED
+      BY <2>1, <2>2
+  <1> QED
+    BY <1>1, <1>2, <1>3, MaxLe DEF WorkerRes
+
+(* Shared lemma for Settle when every surviving tensor keeps its identity   *)
+(* and storage and only holds retainers of its publisher's deployment.      *)
+LEMMA SettleSameDep ==
+  ASSUME TenType, StoType, TensorInv, UNCHANGED proc,
+         ten' = [id \in Ids |-> ten'[id]],
+         \A id \in Ids :
+            \/ ten'[id] = NoTensor
+            \/ \E ret1 \in SUBSET (Deployments \X Scopes \X Epochs) :
+                  /\ ten[id].on /\ ret1 # {}
+                  /\ \A r \in ret1 : r[1] = ten[id].pub[1]
+                  /\ ten'[id] = [ten[id] EXCEPT !.ret = ret1],
+         sto' = [s \in Storages |-> IF \E id \in Ids : ten'[id].on /\ ten'[id].sto = s THEN sto[s] ELSE NoStorage]
+  PROVE  /\ TenType'
+         /\ StoType'
+         /\ TensorInv'
+         /\ \A d \in Deployments, g \in Gpus :
+               /\ StoragesOf(d, g)' \subseteq StoragesOf(d, g)
+               /\ \A s \in StoragesOf(d, g)' : sto'[s].size = sto[s].size
+  <1>1. TenType'
+    <2> SUFFICES ASSUME NEW id \in Ids PROVE ten'[id] \in TenRec
+      BY DEF TenType
+    <2>1. CASE ten'[id] = NoTensor
+      BY <2>1, NoTensorType
+    <2>2. CASE ten'[id] # NoTensor
+      <3>1. PICK ret1 \in SUBSET (Deployments \X Scopes \X Epochs) :
+              ten'[id] = [ten[id] EXCEPT !.ret = ret1]
+        BY <2>2
+      <3>2. ten[id] \in TenRec
+        BY DEF TenType
+      <3> QED
+        BY <3>1, <3>2 DEF TenRec
+    <2> QED
+      BY <2>1, <2>2
+  <1>2. StoType'
+    BY NoStorageType DEF StoType
+  <1>3. TensorInv'
+    <2> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                 PROVE  /\ ten'[id].ret # {}
+                        /\ ten'[id].pub[1] \in Deployments
+                        /\ \A r \in ten'[id].ret : r[1] = ten'[id].pub[1]
+                        /\ ten'[id].sto \in Storages /\ sto'[ten'[id].sto].on
+                        /\ ten'[id].writer # None => proc'[ten'[id].writer].st # "idle"
+                        /\ \A q \in ten'[id].standby : proc'[q].st # "idle"
+                        /\ \A q \in ten'[id].wrote : proc'[q].st # "idle" /\ (proc'[q].alive => ten'[id].writer = q)
+      BY DEF TensorInv
+    <2>1. ten'[id] # NoTensor
+      BY DEF NoTensor
+    <2>2. PICK ret1 \in SUBSET (Deployments \X Scopes \X Epochs) :
+            /\ ten[id].on /\ ret1 # {}
+            /\ \A r \in ret1 : r[1] = ten[id].pub[1]
+            /\ ten'[id] = [ten[id] EXCEPT !.ret = ret1]
+      BY <2>1
+    <2>3. ten[id] \in TenRec
+      BY DEF TenType
+    <2>4. /\ ten'[id].ret = ret1 /\ ten'[id].pub = ten[id].pub /\ ten'[id].sto = ten[id].sto
+          /\ ten'[id].writer = ten[id].writer /\ ten'[id].standby = ten[id].standby
+          /\ ten'[id].wrote = ten[id].wrote
+      BY <2>2, <2>3 DEF TenRec
+    <2>5. ten[id].sto \in Storages /\ sto[ten[id].sto].on
+      BY <2>2 DEF TensorInv
+    <2>6. sto'[ten'[id].sto] = sto[ten[id].sto]
+      BY <2>4, <2>5
+    <2> QED
+      BY <2>2, <2>4, <2>5, <2>6 DEF TensorInv
+  <1>4. \A d \in Deployments, g \in Gpus :
+          /\ StoragesOf(d, g)' \subseteq StoragesOf(d, g)
+          /\ \A s \in StoragesOf(d, g)' : sto'[s].size = sto[s].size
+    <2> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus, NEW s \in StoragesOf(d, g)'
+                 PROVE  s \in StoragesOf(d, g) /\ sto'[s].size = sto[s].size
+      OBVIOUS
+    <2>1. s \in Storages /\ sto'[s].on /\ sto'[s].loc = g
+          /\ \E id \in Ids : ten'[id].on /\ ten'[id].sto = s /\ \E r \in ten'[id].ret : r[1] = d
+      BY DEF StoragesOf
+    <2>2. PICK id \in Ids : ten'[id].on /\ ten'[id].sto = s /\ \E r \in ten'[id].ret : r[1] = d
+      BY <2>1
+    <2>3. sto'[s] = sto[s]
+      BY <2>1, <2>2
+    <2>4. ten'[id] # NoTensor
+      BY <2>2 DEF NoTensor
+    <2>5. PICK ret1 \in SUBSET (Deployments \X Scopes \X Epochs) :
+            /\ ten[id].on /\ ret1 # {}
+            /\ \A r \in ret1 : r[1] = ten[id].pub[1]
+            /\ ten'[id] = [ten[id] EXCEPT !.ret = ret1]
+      BY <2>4
+    <2>6. ten[id] \in TenRec
+      BY DEF TenType
+    <2>7. ten'[id].sto = ten[id].sto /\ ten'[id].ret = ret1
+      BY <2>5, <2>6 DEF TenRec
+    <2>8. ten[id].sto = s /\ ten[id].pub[1] = d
+      BY <2>2, <2>5, <2>7
+    <2>9. \E r0 \in ten[id].ret : r0[1] = d
+      <3>1. ten[id].ret # {} /\ \A r0 \in ten[id].ret : r0[1] = ten[id].pub[1]
+        BY <2>5 DEF TensorInv
+      <3> QED
+        BY <2>8, <3>1
+    <2> QED
+      BY <2>1, <2>3, <2>5, <2>8, <2>9 DEF StoragesOf
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4
+
+-----------------------------------------------------------------------------
+(* Frame lemmas: each clause of IndInv is kept when its variables are.      *)
+LEMMA TypeKept ==
+  ASSUME TypeInv,
+         UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+  PROVE  TypeInv'
+  BY DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
+         LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
+
+LEMMA ProcKept ==
+  ASSUME ProcInv, UNCHANGED <<proc, shot>>
+  PROVE  ProcInv'
+  BY DEF ProcInv
+
+LEMMA TensorKept ==
+  ASSUME TensorInv, UNCHANGED <<ten, sto, proc>>
+  PROVE  TensorInv'
+  BY DEF TensorInv
+
+LEMMA TaskKept ==
+  ASSUME TaskInv, UNCHANGED <<ts, task>>
+  PROVE  TaskInv'
+  BY DEF TaskInv
+
+LEMMA ReservedKept ==
+  ASSUME ReservedLive, UNCHANGED <<ts, res, proc>>
+  PROVE  ReservedLive'
+  BY DEF ReservedLive, Connected
+
+LEMMA QuotaKept ==
+  ASSUME QuotaBound, UNCHANGED <<ten, sto, proc, res, lost, ts, limits>>
+  PROVE  QuotaBound'
+  BY DEF QuotaBound, Fits, HasLimit, Stated, Limit, Usage, UsageOf, StoragesOf, WorkerRes, Connected
+
+-----------------------------------------------------------------------------
+(* Initiation: Init implies IndInv.                                         *)
+THEOREM InitInv == Init => IndInv
+  <1> SUFFICES ASSUME Init PROVE IndInv
+    OBVIOUS
+  <1> USE Assumptions DEF Init, WellFormed, Design
+  <1>1. TypeInv
+    <2>1. DepType /\ HconnType /\ ProcType /\ ShotType
+      BY DEF DepType, DepRec, HconnType, ProcType, ProcRec, ShotType
+    <2>2. TenType /\ StoType
+      BY NoTensorType, NoStorageType DEF TenType, StoType
+    <2>3. LimitsType /\ ResType /\ LostType /\ WonlyType
+      BY DEF LimitsType, ResType, LostType, WonlyType
+    <2>4. TsType /\ TaskType /\ RsType
+      BY NoTaskType DEF TsType, TsRec, TaskType, RsType, RsRec
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4 DEF TypeInv
+  <1>2. ProcInv
+    BY DEF ProcInv
+  <1>3. TensorInv
+    BY DEF TensorInv, NoTensor
+  <1>4. TaskInv
+    BY DEF TaskInv, NoTask
+  <1>5. ReservedLive
+    BY DEF ReservedLive
+  <1>6. QuotaBound
+    BY DEF QuotaBound, Fits, HasLimit, Stated
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv
+
+-----------------------------------------------------------------------------
+(* Safety from IndInv: TypeOK and S1-S4 invariants (QuotaBound, OneWriter,  *)
+(* ReservedLive, TaskEnd).                                                  *)
+THEOREM InvSafe == IndInv => TypeOK /\ Safety
+  <1> SUFFICES ASSUME IndInv PROVE TypeOK /\ Safety
+    OBVIOUS
+  <1>1. TypeOK
+    <2>1. rs.st \in {"none", "pending", "agreed"}
+      BY DEF IndInv, TypeInv, RsType, RsRec
+    <2>2. ts.st \in {"down", "up"}
+      BY DEF IndInv, TypeInv, TsType, TsRec
+    <2>3. \A p \in Procs : proc[p].st \in {"idle", "launched", "connected", "closed"}
+      BY DEF IndInv, TypeInv, ProcType, ProcRec
+    <2>4. \A p \in Procs : shot[p] \in {"none", "killing", "done"}
+      BY DEF IndInv, TypeInv, ShotType
+    <2>5. \A t \in Tasks : task[t].st \in {"free", "run", "lost", "done", "orphan"}
+      BY DEF IndInv, TypeInv, TaskType, TaskRec
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4, <2>5 DEF TypeOK
+  <1>2. QuotaBound /\ ReservedLive
+    BY DEF IndInv
+  <1>3. TaskEnd
+    BY DEF IndInv, TaskInv, TaskEnd
+  <1>4. OneWriter
+    <2> SUFFICES ASSUME NEW id \in Ids, Exists(id)
+                 PROVE  Cardinality({q \in ten[id].wrote : proc[q].alive}) <= 1
+      BY DEF OneWriter
+    <2>1. \A q1, q2 \in {q \in ten[id].wrote : proc[q].alive} : q1 = q2
+      BY DEF IndInv, TensorInv, Exists
+    <2> QED
+      BY <2>1, AtMostOne
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4 DEF Safety
+=============================================================================

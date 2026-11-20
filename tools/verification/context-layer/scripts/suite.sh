@@ -1,13 +1,17 @@
 #!/bin/bash
 # The suite of the context layer's model: every configuration of the design
 # completes with no violation, every hazard violates the property stated for
-# it, and every witness of reachability is violated. Prints one line per run
-# and exits non-zero when a run differs from what is stated here.
-#   suite.sh [design|hazards|witnesses]...      (all by default)
+# it, and every witness of reachability is violated; plus in-place Verus proof,
+# Rust->TLC traces, TLC->Rust bidirectional replay, and Rust-side hazards.
+# Prints one line per run and exits non-zero when a run differs from what is
+# stated here.
+#   suite.sh [design|hazards|witnesses|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
-export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/context-layer/suite}
-parts=${*:-design hazards witnesses}
+ROOT=$(cd ../../../.. && pwd)
+PYTHON=${PYTHON:-$ROOT/.venv/bin/python}
+export TLC_LOGS=${TLC_LOGS:-$ROOT/artifacts/verification/context-layer/suite}
+parts=${*:-design hazards witnesses verus trace bidirectional rust-hazards}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -76,6 +80,33 @@ for part in $parts; do
                     TLC_WORKERS=4 TLC_HEAP=8g ONLY="$name" run "$config $name" "$config" "$name" &
                 done
             done <<< "$witnesses" ;;
+        verus)
+            out=$(./verus.sh 2>&1)
+            if echo "$out" | grep -q "0 errors"; then
+                echo "ok    Verus crates/core/src/contexts.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+            else
+                echo "FAIL  Verus crates/core/src/contexts.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        trace)
+            if out=$("$PYTHON" ./trace.py 2>&1); then
+                echo "ok    rust->tlc context-layer: $(echo "$out" | tail -1)" >> "$results"
+            else
+                echo "FAIL  rust->tlc context-layer: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        bidirectional)
+            if out=$("$PYTHON" ./tlc_drive.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  tlc->rust context-layer: see lines above" >> "$results"
+            fi ;;
+        rust-hazards)
+            if out=$("$PYTHON" ./rust_hazards.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust-hazards context-layer: see lines above" >> "$results"
+            fi ;;
     esac
 done
 wait

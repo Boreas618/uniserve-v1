@@ -1,15 +1,18 @@
 #!/bin/bash
 # The suite of the convergence model: every configuration of the design completes with no
-# violation, every hazard violates the property stated for it, and every witness of reachability
-# is violated. Prints one line per run and exits non-zero when a run differs from what is stated
-# here.
-#   suite.sh [design|hazards|validation|witnesses]...      (all by default)
+# violation, every hazard violates the property stated for it, every witness of reachability
+# is violated, plus in-place Verus proof, Rust->TLC trace alignment (`steps.py`), TLC->Rust
+# bidirectional replay (`tlc_drive.py`), and Rust-side hazards (`rust_hazards.py`).
+# Prints one line per run and exits non-zero when a run differs from what is stated here.
+#   suite.sh [design|hazards|validation|witnesses|verus|trace|bidirectional|rust-hazards]...
 # TLC_SCALE multiplies the workers and heap of the design's configurations (1 by default: about
 # 70 workers and 140 GB together).
 set -u
 cd "$(dirname "$0")"
-export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/convergence/suite}
-parts=${*:-design hazards validation witnesses}
+ROOT=$(cd ../../../.. && pwd)
+PYTHON=${PYTHON:-$ROOT/.venv/bin/python}
+export TLC_LOGS=${TLC_LOGS:-$ROOT/artifacts/verification/convergence/suite}
+parts=${*:-design hazards validation witnesses verus trace bidirectional rust-hazards}
 scale=${TLC_SCALE:-1}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
@@ -98,6 +101,42 @@ for part in $parts; do
                     TLC_WORKERS=4 TLC_HEAP=8g ONLY=$name run "$config $name" "$config" "$name" &
                 done
             done <<< "$witnesses" ;;
+        verus)
+            out=$(./verus.sh 2>&1)
+            if echo "$out" | grep -q "0 errors"; then
+                echo "ok    Verus crates/core/src/updater/mod.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+            else
+                echo "FAIL  Verus crates/core/src/updater/mod.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+            fi ;;
+        trace)
+            enum_dir="${CONVERGENCE_TRANSITIONS:-$TLC_LOGS/enumeration}"
+            mkdir -p "$enum_dir"
+            if ! ls "$enum_dir"/*.jsonl >/dev/null 2>&1; then
+                if ! CONVERGENCE_TRANSITIONS="$enum_dir" cargo test --manifest-path "$ROOT/Cargo.toml" -p daemon --lib -- updates::enumeration >/dev/null 2>&1; then
+                    echo "FAIL  rust->tlc convergence: updates::enumeration failed" >> "$results"
+                    continue
+                fi
+            fi
+            if out=$("$PYTHON" ./steps.py enumeration "$enum_dir" 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust->tlc convergence: see lines above" >> "$results"
+            fi ;;
+        bidirectional)
+            if out=$("$PYTHON" ./tlc_drive.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  tlc->rust convergence: see lines above" >> "$results"
+            fi ;;
+        rust-hazards)
+            if out=$("$PYTHON" ./rust_hazards.py 2>&1); then
+                echo "$out" >> "$results"
+            else
+                echo "$out" >> "$results"
+                echo "FAIL  rust-hazards convergence: see lines above" >> "$results"
+            fi ;;
     esac
     wait
 done

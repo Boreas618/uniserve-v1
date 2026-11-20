@@ -145,7 +145,7 @@ Holds(r, b) ==
 
 HoldersOf(b) == {r \in Requests : Holds(r, b)}
 
-Held(r) == ({tab[r][c][k] : c \in Contexts, k \in Indices}
+Held(r) == ({tab[r][x[1]][x[2]] : x \in Contexts \X Indices}
                 \cup {live[r][c] : c \in Contexts}) \ {None}
 
 FreeBlocks == {b \in Blocks : bstate[b] = "free"}
@@ -263,7 +263,7 @@ Pick(r) ==
     /\ ~step[r].on
     /\ \E k \in 1 .. (MaxLen - n[r]), d \in 0 .. MaxDrafts :
         LET top == n[r] + k
-            need == {<<c, i>> \in Appended \X StepIndices(n[r], top) : tab[r][c][i] = None}
+            need == {x \in Appended \X StepIndices(n[r], top) : tab[r][x[1]][x[2]] = None}
         IN
         \* Positions past the record are drafts: a prefill chunk carries none.
         /\ IF d = 0 THEN top <= L ELSE top = L + d
@@ -288,8 +288,8 @@ Pick(r) ==
 \* blocks the step was given, and each overwritten context's value in place.
 Forward(r) ==
     LET s == step[r]
-        writes == {<<s.blk[c][BlockOf(i)], SlotOf(i), PosContent(ver, c, s.inputs, i)>> :
-                     c \in Appended, i \in (s.base + 1) .. s.top}
+        writes == {<<s.blk[x[1]][BlockOf(x[2])], SlotOf(x[2]), PosContent(ver, x[1], s.inputs, x[2])>> :
+                     x \in Appended \X ((s.base + 1) .. s.top)}
                   \cup {<<live[r][c], 1, StateAt(ver, c, s.inputs, s.top)>> :
                           c \in {c \in Overwritten : live[r][c] # None}}
         target(b, j) == {w \in writes : w[1] = b /\ w[2] = j}
@@ -342,10 +342,10 @@ Commit(r) ==
         \* A filled block whose key a shared block of the group holds already
         \* maps that block, and its own is freed.
         dup(c, k) == full(c, k) /\ Found(g, pubKey(c, k))
-        freed == {tab[r][c][k] : c \in Appended, k \in Indices}
+        freed == {tab[r][x[1]][x[2]] : x \in Appended \X Indices}
                     \cap {b \in Blocks : \E c \in Appended, k \in Indices :
                               tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))}
-        published == {tab[r][c][k] : c \in Appended, k \in Indices}
+        published == {tab[r][x[1]][x[2]] : x \in Appended \X Indices}
                     \cap {b \in Blocks : \E c \in Appended, k \in Indices :
                               tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)}
         keyOf(b) == LET x == CHOOSE x \in Appended \X Indices : tab[r][x[1]][x[2]] = b
@@ -467,8 +467,7 @@ Fault ==
                        IF "FaultReleases" \in Hazards THEN TRUE
                        ELSE step[r].fwd /\ Overwritten # {} /\ "FaultKeep" \notin Hazards}
         kept == lost \ invalid
-        stepBlocks(r) == {tab[r][c][k] : c \in Appended,
-                              k \in {k \in Indices : (k - 1) * B >= step[r].base}} \ {None}
+        stepBlocks(r) == {tab[r][x[1]][x[2]] : x \in Appended \X {k \in Indices : (k - 1) * B >= step[r].base}} \ {None}
         S == (UNION {PrivateOf(r) : r \in invalid}) \cup (UNION {stepBlocks(r) : r \in kept})
         clear(b, j) == \E r \in kept, c \in Appended, k \in Indices :
                            tab[r][c][k] = b /\ (k - 1) * B + j > step[r].base

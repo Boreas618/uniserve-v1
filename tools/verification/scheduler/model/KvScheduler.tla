@@ -1,15 +1,19 @@
 ----------------------------- MODULE KvScheduler -----------------------------
 (***************************************************************************)
 (* The design model of the scheduler's side of the buffer pool             *)
-(* (specs/scheduler-design.md §3.4 to §3.6, §4.4, §4.5): what the          *)
-(* scheduler believes of the cache (`Kv::cache`, the eviction order and    *)
-(* its installed head), its capacity view (`available`), admission, the    *)
-(* running requests' asks ahead (`allocate_ahead`), a shortage and its     *)
-(* victims (`preempt`), the policy's choice of a step's work over its view *)
-(* of each request (the `arrival` schedule's two passes), the             *)
-(* step's batch, the requests it submits through the queue pair with the   *)
-(* completion queue's room (`post`), `Victims`, `List`, and what it offers *)
-(* the host tier (the write policy and its offers again).                  *)
+(* (specs/scheduler-design.md §3.4 to §3.6, §4.4, §4.5; specs/core.md      *)
+(* §4.1 to §4.3, §6.2, §6.3): what the scheduler believes of the cache     *)
+(* (`Kv::cache`, the eviction order and its installed head), its capacity  *)
+(* view (`available`), admission, the asks ahead (`allocate_ahead`), a     *)
+(* shortage and its victims (`preempt`), the schedule's choice of a step's *)
+(* work (an arbitrary untrusted schedule answer validated by `Check`, with *)
+(* illegal answers refused whole and leaving state unchanged, and a        *)
+(* watchdog that counts consecutive passes over ready requests while the   *)
+(* group is free, raising `Stalled` and unregistering to the built-in fair *)
+(* `arrival` schedule beyond `Stall`), the step's batch, the requests it   *)
+(* submits through the queue pair with the completion queue's room         *)
+(* (`post`), `Victims`, `List`, and what it offers the host tier (the      *)
+(* write policy and its offers again).                                     *)
 (*                                                                         *)
 (* Its neighbours: the buffer pool of specs/buffer-pool.md §11, which      *)
 (* answers each request from its own cache in the order taken and defers a *)
@@ -23,11 +27,14 @@
 (*                                                                         *)
 (* The scheduler's loop is one action, `Step`, as `Scheduler::step` is one *)
 (* pass of one thread: the outputs and completions read, the capacity      *)
-(* words read, the step's batch, the asks ahead, admissions, the head      *)
-(* installed, and the requests posted. Each hazard of the system as built  *)
-(* is switched on by its name in `Hazards`.                                *)
+(* words read, the schedule's checked answer and watchdog, the step's      *)
+(* batch, the asks ahead, admissions, the head installed, and the requests *)
+(* posted. An illegal schedule answer is `PickRefused`: refused whole by   *)
+(* `Check` without changing request, cache, executor or queue state,       *)
+(* emitting a fault and unregistering to `arrival`. Each hazard is         *)
+(* switched on by its name in `Hazards`.                                   *)
 (***************************************************************************)
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS Naturals, Sequences, FiniteSets, SeqOps
 
 CONSTANTS
     Order,      \* the scheduler's requests in the order they arrived: a sequence
@@ -41,12 +48,14 @@ CONSTANTS
     Reserve,    \* the units the installed head covers beyond what a step takes
     MaxOther,   \* the most actions the other queue pair takes
     MaxPreempt, \* the most requests a shortage ends as migratable
+    Stall,      \* consecutive steps a ready request may be passed over while the group is free
     Hazards     \* the hazards switched on, by name
 
 Req == {Order[i] : i \in 1..Len(Order)}
 MaxT == CHOOSE t \in {Total[r] : r \in Req} : \A r \in Req : Total[r] <= t
 Pos == 0..(MaxT - 1)
 Other == "other"
+BadReq == "bad"         \* a missing request id, for illegal schedule answers
 LW == 1                 \* the low watermark: blocks asked beyond the next call
 None == "-"
 Priv == "p"
@@ -54,31 +63,14 @@ Priv == "p"
 \* The key of block `i` of request `r`'s prompt.
 KeyAt(r, i) == Prefix[r][i + 1]
 
-Min(a, b) == IF a < b THEN a ELSE b
-Max(a, b) == IF a > b THEN a ELSE b
-Range(q) == {q[i] : i \in 1..Len(q)}
-
 \* The leading blocks of `r`'s prompt, at most `n`, whose keys lie in `set`.
-RECURSIVE LeadFrom(_, _, _, _)
-LeadFrom(r, n, set, i) ==
-    IF i >= n \/ KeyAt(r, i) \notin set THEN i ELSE LeadFrom(r, n, set, i + 1)
-Lead(r, n, set) == LeadFrom(r, n, set, 0)
+Lead(r, n, set) ==
+    CHOOSE m \in 0..n :
+        /\ \A i \in 0..(m - 1) : KeyAt(r, i) \in set
+        /\ (m < n => KeyAt(r, m) \notin set)
 
 \* The hit a request's prefix may reach: never its prompt's last block.
 Reach(r) == Prompt[r] - 1
-
-RECURSIVE SumNat(_)
-SumNat(q) == IF q = <<>> THEN 0 ELSE Head(q) + SumNat(Tail(q))
-SumSeq(q, F(_)) == SumNat([i \in 1..Len(q) |-> F(q[i])])
-
-Drop(q, x) == SelectSeq(q, LAMBDA y : y # x)
-DropAll(q, set) == SelectSeq(q, LAMBDA y : y \notin set)
-
-\* The first occurrence of `x` in `q` removed.
-RECURSIVE RemoveFirst(_, _)
-RemoveFirst(q, x) ==
-    IF q = <<>> THEN <<>>
-    ELSE IF Head(q) = x THEN Tail(q) ELSE <<Head(q)>> \o RemoveFirst(Tail(q), x)
 
 (***************************************************************************)
 (* Requests of the queue pair, as records with a kind `t`.                 *)
@@ -101,7 +93,7 @@ Stamped == {"commit", "release", "detach"}
 Cost(q) == IF q.t = "list" THEN Ring ELSE 1
 
 VARIABLES
-    s,      \* the scheduler: its requests, its view of the cache, its held and outstanding requests
+    s,      \* the scheduler: its requests, its view of the cache, its schedule/watchdog, queues
     p,      \* the buffer pool: free units, each owner's positions, the cache, the installed order
     x,      \* the executor: the batch in flight, its table, the requests it stamps
     sq,     \* the submission queue: requests posted, in order
@@ -115,7 +107,7 @@ vars == <<s, p, x, sq, cq, h>>
 (***************************************************************************)
 Evictable(pp) == {k \in pp.cached : pp.pins[k] = {}}
 \* `available`: free units and those of unpinned blocks of the order this queue pair installed.
-WordAvailable(pp) == pp.free + Cardinality(Range(pp.inst) \cap Evictable(pp))
+WordAvailable(pp) == pp.free + Cardinality(Elems(pp.inst) \cap Evictable(pp))
 \* `evictable`: every unpinned shared block, in any order or none.
 WordEvictable(pp) == Cardinality(Evictable(pp))
 
@@ -146,7 +138,9 @@ Init ==
             held |-> <<>>,                  \* requests not yet posted
             out |-> <<>>,                   \* requests posted and not answered
             preempts |-> 0,
-            det |-> [r \in Req |-> FALSE]]  \* a `Detach` of its owner not yet answered
+            det |-> [r \in Req |-> FALSE],  \* a `Detach` of its owner not yet answered
+            sched |-> "custom",             \* active schedule: "custom" until unregistered to "arrival"
+            idle |-> [r \in Req |-> 0]]     \* consecutive ready skips under the custom schedule
     /\ p = [free |-> Units,
             pos |-> [r \in Req |-> [i \in Pos |-> None]],
             cached |-> {},
@@ -161,19 +155,20 @@ Init ==
             table |-> [r \in Req |-> {}], stamping |-> <<>>]
     /\ sq = <<>>
     /\ cq = <<>>
-    /\ h = [ready |-> FALSE, formed |-> FALSE, defect |-> FALSE,
+    /\ h = [ready |-> FALSE, formed |-> FALSE, answered |-> TRUE, defect |-> FALSE,
             env |-> 0, fullAt |-> [r \in Req |-> 0], loop |-> FALSE, staleFulls |-> 0,
             storeAt |-> [k \in Keys |-> <<>>], storeLoop |-> FALSE,
             shortPins |-> 0, lists |-> 0, duplicates |-> 0,
-            fulls |-> 0]
+            fulls |-> 0, fault |-> "none", spin |-> FALSE]
 
 (***************************************************************************)
 (* The scheduler's view, computed from `s`.                                *)
 (***************************************************************************)
 \* The positions of `r` the answers gave, contiguous from 0: where its calls may write up to.
-RECURSIVE EndFrom(_, _, _)
-EndFrom(ss, r, i) == IF i \in ss.know[r] THEN EndFrom(ss, r, i + 1) ELSE i
-End(ss, r) == EndFrom(ss, r, 0)
+End(ss, r) ==
+    CHOOSE m \in 0..MaxT :
+        /\ \A i \in 0..(m - 1) : i \in ss.know[r]
+        /\ m \notin ss.know[r]
 
 Running(ss) == {r \in Req : ss.st[r] = "run"}
 
@@ -187,9 +182,9 @@ Ready(ss, xx, r) ==
     /\ ss.comp[r] >= ss.shr[r]
     /\ xx.batch = {}
 
-\* The phase the policy's view of a request states (`package::pending`): the call it is ready for.
+\* The phase the built-in `arrival` schedule's view of a request states (`package::pending`).
 \* By the design, a prompt chunk is stated only when the block it writes is held
-\* (`Request::callable`); a decode is stated whatever it holds, since the policy's token pass
+\* (`Request::callable`); a decode is stated whatever it holds, since `arrival`'s token pass
 \* names every token call. The hazard `ViewUnheld` states a prompt chunk whatever it holds.
 Callable(ss, r) ==
     /\ ss.st[r] = "run"
@@ -203,19 +198,19 @@ Prefilling(ss, r) == ss.comp[r] < Prompt[r]
 
 \* The units of the eviction order beyond the installed head, which the pool evicts for this
 \* queue pair once a later `Victims` names them.
-BeyondHead(ss) == Cardinality(Range(ss.vOrd) \ Range(ss.vInst))
+BeyondHead(ss) == Cardinality(Elems(ss.vOrd) \ Elems(ss.vInst))
 
 \* The units of the installed head the order no longer holds (pinned since, evicted, or gone
 \* from the view): the pool's word counts those it can still evict, and a `Victims` ahead of the
 \* step's requests takes them out of the head. The head the pool holds is the last `Victims` it
 \* took: the one last sent, or, while that one is unanswered, the last answered.
-LeftHead(ss) == Cardinality((Range(ss.vInst) \cup Range(ss.vLive)) \ Range(ss.vOrd))
+LeftHead(ss) == Cardinality((Elems(ss.vInst) \cup Elems(ss.vLive)) \ Elems(ss.vOrd))
 
 \* The units the requests not yet answered take, which the pool's word may not show yet.
 Taking(ss) ==
     LET q == ss.held \o ss.out
         F(r) == IF r.t = "alloc" THEN r.n
-                ELSE IF r.t = "pin" THEN Cardinality({i \in 0..(r.n - 1) : KeyAt(r.r, i) \in Range(ss.vInst)})
+                ELSE IF r.t = "pin" THEN Cardinality({i \in 0..(r.n - 1) : KeyAt(r.r, i) \in Elems(ss.vInst)})
                 ELSE 0
     IN SumSeq(q, F)
 
@@ -250,49 +245,59 @@ HandDetach(ss, xx, r) ==
 
 \* The keys `r` pins, and the order they rejoin when it gives them up: a key whose last
 \* holder of this scheduler gave it up joins the order last (`Kv::unpin`).
+JoinOrder(q, r, freed) ==
+    Fold(Prompt[r], q,
+         LAMBDA acc, i :
+             IF KeyAt(r, i - 1) \in freed /\ KeyAt(r, i - 1) \notin Elems(acc)
+             THEN Append(acc, KeyAt(r, i - 1))
+             ELSE acc)
+
 Unpin(ss, r) ==
     LET mine == {k \in Keys : r \in ss.vPin[k]}
         freed == {k \in mine : ss.vPin[k] = {r} /\ k \in ss.vC}
-        \* The keys freed in a fixed order: the keys' order in `Prefix[r]`.
-        RECURSIVE Join(_, _)
-        Join(q, i) == IF i >= Prompt[r] THEN q
-                      ELSE IF KeyAt(r, i) \in freed /\ KeyAt(r, i) \notin Range(q)
-                           THEN Join(Append(q, KeyAt(r, i)), i + 1)
-                           ELSE Join(q, i + 1)
     IN [ss EXCEPT !.vPin = [k \in Keys |-> ss.vPin[k] \ {r}],
-                  !.vOrd = Join(@, 0)]
+                  !.vOrd = JoinOrder(@, r, freed)]
 
 \* A request leaves its admission or its life: its owner's `Detach` is handed to the executor
 \* and everything it held is forgotten.
-Forget(ss, r) ==
-    [Unpin(ss, r) EXCEPT !.comp[r] = 0, !.asked[r] = 0, !.exp[r] = 0, !.hit[r] = 0,
-                         !.shr[r] = 0, !.know[r] = {}, !.infl[r] = FALSE, !.short[r] = 0,
-                         !.pend[r] = 0, !.adm = Drop(@, r)]
+ForgetFields(u, r) ==
+    [u EXCEPT !.comp  = [u.comp  EXCEPT ![r] = 0],
+              !.asked = [u.asked EXCEPT ![r] = 0],
+              !.exp   = [u.exp   EXCEPT ![r] = 0],
+              !.hit   = [u.hit   EXCEPT ![r] = 0],
+              !.shr   = [u.shr   EXCEPT ![r] = 0],
+              !.know  = [u.know  EXCEPT ![r] = {}],
+              !.infl  = [u.infl  EXCEPT ![r] = FALSE],
+              !.short = [u.short EXCEPT ![r] = 0],
+              !.pend  = [u.pend  EXCEPT ![r] = 0],
+              !.idle  = [u.idle  EXCEPT ![r] = 0],
+              !.adm   = Drop(u.adm, r)]
+
+Forget(ss, r) == ForgetFields(Unpin(ss, r), r)
 
 (***************************************************************************)
 (* The outputs of the batch that ended (`update`): each row's block is     *)
-(* computed; a full prompt block is committed through the executor; a     *)
+(* computed; a full prompt block is committed through the executor; a      *)
 (* request that computed its last block ends and is detached; one a        *)
 (* shortage ended while its call was in flight is detached and waits again *)
 (* (its resubmission).                                                     *)
 (***************************************************************************)
-RECURSIVE ApplyRows(_, _, _)
+ApplyRow(ss, xx, r) ==
+    LET b == ss.comp[r] - 1
+        s1 == [ss EXCEPT !.infl[r] = FALSE]
+    IN IF s1.st[r] = "drop"
+       THEN HandDetach([Forget(s1, r) EXCEPT !.st[r] = "wait"], xx, r)
+       ELSE LET committing == b < Prompt[r]
+                c == IF committing
+                     THEN Hand([s1 EXCEPT !.shr[r] = b + 1], xx, Commit(r, b, KeyAt(r, b)))
+                     ELSE <<s1, xx>>
+            IN IF c[1].comp[r] = Total[r]
+               THEN HandDetach([Forget(c[1], r) EXCEPT !.st[r] = "done"], c[2], r)
+               ELSE c
+
 ApplyRows(ss, xx, rows) ==
-    IF rows = {} THEN <<ss, xx>>
-    ELSE LET r == CHOOSE r \in rows : TRUE
-             b == ss.comp[r] - 1
-             s1 == [ss EXCEPT !.infl[r] = FALSE]
-         IN IF s1.st[r] = "drop"
-            THEN LET d == HandDetach([Forget(s1, r) EXCEPT !.st[r] = "wait"], xx, r)
-                 IN ApplyRows(d[1], d[2], rows \ {r})
-            ELSE LET committing == b < Prompt[r]
-                     c == IF committing
-                          THEN Hand([s1 EXCEPT !.shr[r] = b + 1], xx, Commit(r, b, KeyAt(r, b)))
-                          ELSE <<s1, xx>>
-                 IN IF c[1].comp[r] = Total[r]
-                    THEN LET d == HandDetach([Forget(c[1], r) EXCEPT !.st[r] = "done"], c[2], r)
-                         IN ApplyRows(d[1], d[2], rows \ {r})
-                    ELSE ApplyRows(c[1], c[2], rows \ {r})
+    Fold(Len(Order), <<ss, xx>>,
+         LAMBDA acc, i : IF Order[i] \in rows THEN ApplyRow(acc[1], acc[2], Order[i]) ELSE acc)
 
 ApplyOutputs(ss, xx) ==
     IF xx.finished
@@ -307,28 +312,42 @@ ApplyOutputs(ss, xx) ==
 (***************************************************************************)
 Needed(ss, r) == IF ss.asked[r] > ss.comp[r] THEN 0 ELSE ss.comp[r] + 1 - ss.asked[r]
 
+PreemptNeed(ss, r) == Needed(ss, r) - ss.avail
+
+PreemptPages(ss, r) ==
+    SubSeq(ss.vOrd, 1, Min(Max(PreemptNeed(ss, r), 0), Len(ss.vOrd)))
+
+PreemptEvict(ss, r) ==
+    IF PreemptNeed(ss, r) > 0 /\ PreemptPages(ss, r) # <<>>
+    THEN [ss EXCEPT !.held = Append(@, EvictReq(Elems(PreemptPages(ss, r))))]
+    ELSE ss
+
+PreemptCands(s1) == {i \in 1..Len(s1.adm) : s1.st[s1.adm[i]] = "run"}
+
+\* The policy's request victim: the running request admitted last, but not the short
+\* request while it runs alone (`preempt`).
+PreemptVictim(s1, r) ==
+    IF PreemptCands(s1) = {} THEN r
+    ELSE s1.adm[CHOOSE i \in PreemptCands(s1) : \A j \in PreemptCands(s1) : j <= i]
+
+PreemptDropAt(s1, xx, r, rest, v) ==
+    IF ~(rest > 0 /\ PreemptCands(s1) # {} /\ s1.preempts < MaxPreempt
+         /\ ~(v = r /\ Running(s1) = {r}))
+    THEN <<s1, xx>>
+    ELSE IF s1.infl[v]
+    \* A call in flight: it is detached once the call's output is applied.
+    THEN <<[s1 EXCEPT !.st[v] = "drop", !.preempts = @ + 1, !.adm = Drop(@, v)], xx>>
+    ELSE HandDetach([Forget(s1, v) EXCEPT !.st[v] = "wait", !.preempts = @ + 1], xx, v)
+
+PreemptMark(s3, x2, r) ==
+    IF s3.st[r] = "run"
+    THEN <<[s3 EXCEPT !.short[r] = Max(1, Needed(s3, r))], x2>>
+    ELSE <<s3, x2>>
+
 Preempt(ss, xx, r) ==
-    LET need == Needed(ss, r) - ss.avail
-        pages == SubSeq(ss.vOrd, 1, Min(Max(need, 0), Len(ss.vOrd)))
-        s1 == IF need > 0 /\ pages # <<>>
-              THEN [ss EXCEPT !.held = Append(@, EvictReq(Range(pages)))] ELSE ss
-        rest == need - Len(pages)
-        \* The policy's request victim: the running request admitted last, but not the short
-        \* request while it runs alone (`preempt`).
-        cands == {i \in 1..Len(s1.adm) : s1.st[s1.adm[i]] = "run"}
-        v == IF cands = {} THEN r ELSE s1.adm[CHOOSE i \in cands : \A j \in cands : j <= i]
-        ends == rest > 0 /\ cands # {} /\ s1.preempts < MaxPreempt
-                /\ ~(v = r /\ Running(s1) = {r})
-        s2 == IF ~ends THEN s1
-              ELSE IF s1.infl[v]
-              \* A call in flight: it is detached once the call's output is applied.
-              THEN [s1 EXCEPT !.st[v] = "drop", !.preempts = @ + 1, !.adm = Drop(@, v)]
-              ELSE [Forget(s1, v) EXCEPT !.st[v] = "wait", !.preempts = @ + 1]
-        d == IF ends /\ ~s1.infl[v] THEN HandDetach(s2, xx, v) ELSE <<s2, xx>>
-        s3 == d[1]
-        x2 == d[2]
-        s4 == IF s3.st[r] = "run" THEN [s3 EXCEPT !.short[r] = Max(1, Needed(s3, r))] ELSE s3
-    IN <<s4, x2>>
+    LET s1 == PreemptEvict(ss, r)
+        d == PreemptDropAt(s1, xx, r, PreemptNeed(ss, r) - Len(PreemptPages(ss, r)), PreemptVictim(s1, r))
+    IN PreemptMark(d[1], d[2], r)
 
 (***************************************************************************)
 (* One completion applied (`answered`, `Kv::learn`). A completion of a     *)
@@ -340,110 +359,163 @@ Forgotten(ss, r) == ss.st[r] \in {"wait", "done"}
 
 Positions(at, n) == {i \in at..(at + n - 1) : TRUE}
 
+PrependKeys(acc, ks) ==
+    Fold(Cardinality(ks), <<acc, ks>>,
+         LAMBDA st, i :
+             LET k == CHOOSE y \in st[2] : TRUE
+             IN << <<k>> \o st[1], st[2] \ {k} >>)[1]
+
+ApplyAllocated(s0, xx, hh, c) ==
+    LET q == c.q
+        s1 == [s0 EXCEPT !.vC = @ \ c.ev, !.vOrd = DropAll(@, c.ev)]
+        r == q.r
+    IN IF Forgotten(s1, r) THEN <<s1, xx, hh>>
+       ELSE <<[s1 EXCEPT !.know[r] = @ \cup Positions(q.at, q.n),
+                         !.pend[r] = IF s1.st[r] = "adm" THEN @ - 1 ELSE @],
+              [xx EXCEPT !.table[r] = @ \cup Positions(q.at, q.n)],
+              [hh EXCEPT !.fullAt[r] = 0]>>
+
+\* Every `Full` shows the view stale for the rest of the session: the scheduler asked
+\* within its `available`, and no later answer shows the blocks it could not take gone.
+ApplyFull(s0, xx, hh, c) ==
+    LET r == c.q.r
+        sf == [s0 EXCEPT !.stale = IF "NoResync" \in Hazards THEN @ ELSE TRUE]
+        hf == [hh EXCEPT !.fulls = IF "NoResync" \in Hazards THEN @ ELSE @ + 1]
+    IN IF Forgotten(s0, r) THEN <<sf, xx, hf>>
+       ELSE IF s0.st[r] = "adm"
+       \* An admission's `Full`: the request waits again at its place, detached.
+       THEN LET d == HandDetach([Forget(sf, r) EXCEPT !.st[r] = "wait"], xx, r)
+            IN <<d[1], d[2], hf>>
+       \* A running request's `Allocate`: asked falls back to what it holds, and the view that
+       \* counted the units is stale.
+       ELSE LET pr == Preempt([sf EXCEPT !.asked[r] = End(sf, r)], xx, r)
+            IN <<pr[1], pr[2],
+                 [hf EXCEPT !.loop = @ \/ hh.fullAt[r] = hh.env + 1,
+                            !.fullAt[r] = hh.env + 1,
+                            !.staleFulls = @ + 1]>>
+
+ApplyPinned(s0, xx, hh, c) ==
+    LET q == c.q
+        r == q.r
+        lost == {KeyAt(r, i) : i \in c.m..(q.n - 1)}
+        s1 == [s0 EXCEPT !.vC = @ \ lost]
+        hh1 == IF c.m < q.n THEN [hh EXCEPT !.shortPins = @ + 1] ELSE hh
+    IN IF Forgotten(s1, r) THEN <<s1, xx, hh1>>
+       ELSE <<[s1 EXCEPT !.know[r] = @ \cup Positions(0, c.m),
+                         !.hit[r] = c.m,
+                         !.pend[r] = @ - 1,
+                         !.vPin = [k \in Keys |-> IF k \in lost THEN @[k] \ {r} ELSE @[k]]],
+              [xx EXCEPT !.table[r] = @ \cup Positions(0, c.m)], hh1>>
+
+ApplyCommitted(s0, xx, hh, c) ==
+    LET q == c.q
+        r == q.r
+        k == q.k
+        mine == s0.st[r] = "run"
+        s1 == IF c.t = "committed"
+              THEN [s0 EXCEPT !.vC = @ \cup {k},
+                              !.vPin[k] = IF mine THEN @ \cup {r} ELSE @,
+                              !.vOrd = IF ~mine /\ s0.vPin[k] = {} /\ k \notin Elems(@)
+                                       THEN Append(@, k) ELSE @]
+              ELSE s0
+        \* The write policy: a committed block is offered to the host.
+        s2 == IF c.t = "committed" /\ HostUnits > 0 /\ k \notin s1.vH
+              THEN [s1 EXCEPT !.held = Append(@, StoreReq(k, FALSE))] ELSE s1
+    IN <<s2, xx, IF c.t = "duplicate" THEN [hh EXCEPT !.duplicates = @ + 1] ELSE hh>>
+
+ApplyListing(s0, xx, hh, c) ==
+    \* The listing states the whole cache: keys it does not state leave the view, and
+    \* keys this scheduler never used enter the order ahead of every key it used.
+    LET gone == s0.vC \ c.keys
+        new == {k \in c.keys \ s0.vC : s0.vPin[k] = {}}
+    IN <<[s0 EXCEPT !.vC = c.keys,
+                    !.vOrd = PrependKeys(DropAll(@, gone), new)], xx,
+         [hh EXCEPT !.lists = @ + 1]>>
+
+ApplyStored(s0, xx, hh, c) ==
+    LET q == c.q
+        k == q.k
+    IN IF c.ok THEN <<[s0 EXCEPT !.vH = @ \cup {k}, !.stores = @ + 1, !.refused[k] = <<>>], xx, hh>>
+       \* A store that stored nothing for its key: offered again only once a store into the host
+       \* region stored a block, or, after a `Full`, once the region's `available` word rose
+       \* above its value when the `Full` was read (`Kv::store_refused`). A store that found no
+       \* device copy, or the key on the host already, waits for a store alone.
+       ELSE <<[s0 EXCEPT !.refused[k] = <<s0.stores, IF c.full THEN s0.wH ELSE HostUnits + 1>>], xx,
+              \* A loop: an offer again refused with the host region as the refusal before it.
+              [hh EXCEPT !.storeLoop = @ \/ (q.again /\ hh.storeAt[k] = c.host),
+                         !.storeAt[k] = c.host]>>
+
 ApplyAnswer(ss, xx, hh, c) ==
     LET q == c.q
         s0 == [ss EXCEPT !.out = RemoveFirst(@, q)]
     IN
-    CASE c.t = "allocated" ->
-        LET s1 == [s0 EXCEPT !.vC = @ \ c.ev, !.vOrd = DropAll(@, c.ev)]
-            r == q.r
-        IN IF Forgotten(s1, r) THEN <<s1, xx, hh>>
-           ELSE LET s2 == [s1 EXCEPT !.know[r] = @ \cup Positions(q.at, q.n),
-                                     !.pend[r] = IF s1.st[r] = "adm" THEN @ - 1 ELSE @]
-                IN <<s2, [xx EXCEPT !.table[r] = @ \cup Positions(q.at, q.n)],
-                     [hh EXCEPT !.fullAt[r] = 0]>>
-      [] c.t = "full" ->
-        \* Every `Full` shows the view stale for the rest of the session: the scheduler asked
-        \* within its `available`, and no later answer shows the blocks it could not take gone.
-        LET r == q.r
-            sf == [s0 EXCEPT !.stale = IF "NoResync" \in Hazards THEN @ ELSE TRUE]
-            hf == [hh EXCEPT !.fulls = IF "NoResync" \in Hazards THEN @ ELSE @ + 1]
-        IN
-        IF Forgotten(s0, r) THEN <<sf, xx, hf>>
-        ELSE IF s0.st[r] = "adm"
-        \* An admission's `Full`: the request waits again at its place, detached.
-        THEN LET d == HandDetach([Forget(sf, r) EXCEPT !.st[r] = "wait"], xx, r)
-             IN <<d[1], d[2], hf>>
-        \* A running request's `Allocate`: asked falls back to what it holds, and the view that
-        \* counted the units is stale.
-        ELSE LET s1 == [sf EXCEPT !.asked[r] = End(sf, r)]
-                 pr == Preempt(s1, xx, r)
-             IN <<pr[1], pr[2],
-                  [hf EXCEPT !.loop = @ \/ hh.fullAt[r] = hh.env + 1,
-                             !.fullAt[r] = hh.env + 1,
-                             !.staleFulls = @ + 1]>>
-      [] c.t = "pinned" ->
-        LET r == q.r
-            lost == {KeyAt(r, i) : i \in c.m..(q.n - 1)}
-            s1 == [s0 EXCEPT !.vC = @ \ lost]
-            hh1 == IF c.m < q.n THEN [hh EXCEPT !.shortPins = @ + 1] ELSE hh
-        IN IF Forgotten(s1, r) THEN <<s1, xx, hh1>>
-           ELSE <<[s1 EXCEPT !.know[r] = @ \cup Positions(0, c.m),
-                             !.hit[r] = c.m,
-                             !.pend[r] = @ - 1,
-                             !.vPin = [k \in Keys |-> IF k \in lost THEN @[k] \ {r} ELSE @[k]]],
-                  [xx EXCEPT !.table[r] = @ \cup Positions(0, c.m)], hh1>>
-      [] c.t \in {"committed", "duplicate"} ->
-        LET r == q.r
-            k == q.k
-            mine == s0.st[r] = "run"
-            s1 == IF c.t = "committed"
-                  THEN [s0 EXCEPT !.vC = @ \cup {k},
-                                  !.vPin[k] = IF mine THEN @ \cup {r} ELSE @,
-                                  !.vOrd = IF ~mine /\ s0.vPin[k] = {} /\ k \notin Range(@)
-                                           THEN Append(@, k) ELSE @]
-                  ELSE s0
-            \* The write policy: a committed block is offered to the host.
-            s2 == IF c.t = "committed" /\ HostUnits > 0 /\ k \notin s1.vH
-                  THEN [s1 EXCEPT !.held = Append(@, StoreReq(k, FALSE))] ELSE s1
-        IN <<s2, xx, IF c.t = "duplicate" THEN [hh EXCEPT !.duplicates = @ + 1] ELSE hh>>
+    CASE c.t = "allocated" -> ApplyAllocated(s0, xx, hh, c)
+      [] c.t = "full" -> ApplyFull(s0, xx, hh, c)
+      [] c.t = "pinned" -> ApplyPinned(s0, xx, hh, c)
+      [] c.t \in {"committed", "duplicate"} -> ApplyCommitted(s0, xx, hh, c)
       [] c.t = "evicted" ->
         <<[s0 EXCEPT !.vC = @ \ c.keys, !.vOrd = DropAll(@, c.keys)], xx, hh>>
-      [] c.t = "listing" ->
-        \* The listing states the whole cache: keys it does not state leave the view, and
-        \* keys this scheduler never used enter the order ahead of every key it used.
-        LET known == s0.vC
-            gone == known \ c.keys
-            new == {k \in c.keys \ known : s0.vPin[k] = {}}
-            RECURSIVE Front(_, _)
-            Front(acc, ks) == IF ks = {} THEN acc
-                              ELSE LET k == CHOOSE k \in ks : TRUE
-                                   IN Front(<<k>> \o acc, ks \ {k})
-        IN <<[s0 EXCEPT !.vC = c.keys,
-                        !.vOrd = Front(DropAll(@, gone), new)], xx, [hh EXCEPT !.lists = @ + 1]>>
-      [] c.t = "stored" ->
-        LET k == q.k IN
-        IF c.ok THEN <<[s0 EXCEPT !.vH = @ \cup {k}, !.stores = @ + 1, !.refused[k] = <<>>], xx, hh>>
-        \* A store that stored nothing for its key: offered again only once a store into the host
-        \* region stored a block, or, after a `Full`, once the region's `available` word rose
-        \* above its value when the `Full` was read (`Kv::store_refused`). A store that found no
-        \* device copy, or the key on the host already, waits for a store alone.
-        ELSE <<[s0 EXCEPT !.refused[k] = <<s0.stores, IF c.full THEN s0.wH ELSE HostUnits + 1>>], xx,
-               \* A loop: an offer again refused with the host region as the refusal before it.
-               [hh EXCEPT !.storeLoop = @ \/ (q.again /\ hh.storeAt[k] = c.host),
-                          !.storeAt[k] = c.host]>>
+      [] c.t = "listing" -> ApplyListing(s0, xx, hh, c)
+      [] c.t = "stored" -> ApplyStored(s0, xx, hh, c)
       [] c.t = "done" /\ q.t = "detach" -> <<[s0 EXCEPT !.det[q.r] = FALSE], xx, hh>>
       [] c.t = "done" /\ q.t = "victims" -> <<[s0 EXCEPT !.vLive = q.keys], xx, hh>>
       [] OTHER -> <<s0, xx, hh>>
 
-RECURSIVE ApplyAnswers(_, _, _, _)
 ApplyAnswers(ss, xx, hh, q) ==
-    IF q = <<>> THEN <<ss, xx, hh>>
-    ELSE LET res == ApplyAnswer(ss, xx, hh, Head(q))
-         IN ApplyAnswers(res[1], res[2], res[3], Tail(q))
+    Fold(Len(q), <<ss, xx, hh>>,
+         LAMBDA acc, i : ApplyAnswer(acc[1], acc[2], acc[3], q[i]))
 
 (***************************************************************************)
-(* The step's batch (`schedule`, `schedule_call`): the policy's passes     *)
-(* over its view, then the mechanism's checks.                             *)
+(* Schedule validation (`Scheduler::check`), watchdog (`judge_stall`), and *)
+(* the built-in fair `arrival` schedule (`specs/core.md` §4.1 to §4.3).    *)
 (***************************************************************************)
-Batch(ss, xx) ==
+\* What `Scheduler::check` accepts of a schedule's answer `ans`:
+\*   - every named request belongs to `Req` (no missing request, each once, 1 block each),
+\*   - if non-empty, the group has no batch in flight (`NoGroup`),
+\*   - every named request is running, has no call in flight (`NoRequest`), has a block waiting
+\*     (`BeyondPending`), whose block is held (omitted under `PastEnd`) and writable.
+\* Hazard `NoCheck`: accepts any subset of `Req` whose requests still have a block in `Pos`,
+\* bypassing `NoGroup`, `NoRequest`, held and writable checks.
+Check(ss, xx, ans) ==
+    /\ ans \subseteq Req
+    /\ IF "NoCheck" \in Hazards
+       THEN \A r \in ans : ss.comp[r] < Total[r]
+       ELSE /\ ans # {} => xx.batch = {}
+            /\ \A r \in ans :
+                  /\ ss.st[r] = "run"
+                  /\ ~ss.infl[r]
+                  /\ ss.comp[r] < Total[r]
+                  /\ ("PastEnd" \in Hazards \/ ss.comp[r] \in ss.know[r])
+                  /\ ss.comp[r] >= ss.shr[r]
+
+\* The built-in fair `arrival` schedule: its prefill pass, or, when no prompt chunk is
+\* callable, its token pass, filtered to ready requests unless `PastEnd` is switched on.
+ArrivalBatch(ss, xx) ==
     LET open == xx.batch = {}
         pass == IF \E r \in Req : Callable(ss, r) /\ Prefilling(ss, r) THEN "prefill" ELSE "token"
         named == {r \in Req : Callable(ss, r) /\ (Prefilling(ss, r) <=> pass = "prefill")}
-        rows == IF ~open THEN {}
-                ELSE IF "PastEnd" \in Hazards THEN named
-                ELSE {r \in named : Ready(ss, xx, r)}
-    IN rows
+    IN IF ~open THEN {}
+       ELSE IF "PastEnd" \in Hazards THEN named
+       ELSE {r \in named : Ready(ss, xx, r)}
+
+\* Watchdog counter step, capped at `Stall + 1` so `NoWatchdog` stays finite-state.
+IncIdle(n) == IF n <= Stall THEN n + 1 ELSE n
+
+\* The watchdog (`Scheduler::judge_stall`): while the custom schedule is active and the group
+\* is free, every ready request given a block starts over, and every ready request passed over
+\* moves one step closer to `Stall`. Exceeding `Stall` raises `Stalled` and unregisters the
+\* custom schedule so built-in `arrival` takes over. Hazard `NoWatchdog` never unregisters it.
+JudgeStall(ss, xx, rows) ==
+    IF ss.sched # "custom" \/ xx.batch # {}
+    THEN <<ss, FALSE>>
+    ELSE LET nextIdle == [r \in Req |->
+                            IF Ready(ss, xx, r)
+                            THEN IF r \in rows THEN 0 ELSE IncIdle(ss.idle[r])
+                            ELSE ss.idle[r]]
+             stalled == \E r \in Req : Ready(ss, xx, r) /\ r \notin rows /\ nextIdle[r] > Stall
+         IN IF stalled /\ "NoWatchdog" \notin Hazards
+            THEN <<[ss EXCEPT !.sched = "arrival", !.idle = [r \in Req |-> 0]], TRUE>>
+            ELSE <<[ss EXCEPT !.idle = nextIdle], stalled>>
 
 (***************************************************************************)
 (* The asks ahead of the running requests (`allocate_ahead`): the blocks   *)
@@ -469,10 +541,9 @@ AheadOne(ss, xx, pp, r) ==
                  ELSE IF needed > 0 THEN Preempt(s0, xx, r)
                  ELSE <<s0, xx>>
 
-RECURSIVE AheadAll(_, _, _, _)
-AheadAll(ss, xx, pp, i) ==
-    IF i > Len(Order) THEN <<ss, xx>>
-    ELSE LET res == AheadOne(ss, xx, pp, Order[i]) IN AheadAll(res[1], res[2], pp, i + 1)
+AheadAll(ss, xx, pp) ==
+    Fold(Len(Order), <<ss, xx>>,
+         LAMBDA acc, i : AheadOne(acc[1], acc[2], pp, Order[i]))
 
 (***************************************************************************)
 (* Admission (`admit`, `allocate_admission`): from the hit `cache`         *)
@@ -485,49 +556,53 @@ Admitted(ss, r) ==
     /\ ss.st[r] = "adm" /\ ss.pend[r] = 0
     /\ \A i \in 0..(ss.asked[r] - 1) : i \in ss.know[r]
 
-RECURSIVE AdmitFrom(_, _, _)
-AdmitFrom(ss, xx, i) ==
-    IF i > Len(Order) THEN ss
-    ELSE LET r == Order[i] IN
-    CASE ss.st[r] = "wait" /\ ss.det[r] -> AdmitFrom(ss, xx, i + 1)
-      [] ss.st[r] = "wait" ->
-        LET e == Lead(r, Reach(r), ss.vC)
-            c == Min(Total[r], e + 1 + LW) - e
-            ordered == {KeyAt(r, j) : j \in 0..(e - 1)} \cap {k \in Keys : ss.vPin[k] = {}}
-            fits == ss.avail >= c + Cardinality(ordered)
-            pins == {KeyAt(r, j) : j \in 0..(e - 1)}
-            s1 == [ss EXCEPT !.st[r] = "adm", !.exp[r] = e, !.asked[r] = e + c,
-                             !.pend[r] = IF e > 0 THEN 2 ELSE 1,
-                             !.held = IF e > 0 THEN @ \o <<PinReq(r, e), Alloc(r, e, c)>>
-                                      ELSE Append(@, Alloc(r, e, c)),
-                             !.avail = @ - c - Cardinality(ordered),
-                             !.vPin = [k \in Keys |-> IF k \in pins THEN @[k] \cup {r} ELSE @[k]],
-                             !.vOrd = DropAll(@, pins)]
-        IN IF fits THEN AdmitFrom(s1, xx, i + 1) ELSE ss
+AdmitRound1Apply(ss, r, e, c, pins, ordCard) ==
+    [ss EXCEPT !.st = [ss.st EXCEPT ![r] = "adm"],
+               !.exp = [ss.exp EXCEPT ![r] = e],
+               !.asked = [ss.asked EXCEPT ![r] = e + c],
+               !.pend = [ss.pend EXCEPT ![r] = IF e > 0 THEN 2 ELSE 1],
+               !.held = IF e > 0 THEN ss.held \o <<PinReq(r, e), Alloc(r, e, c)>>
+                        ELSE Append(ss.held, Alloc(r, e, c)),
+               !.avail = ss.avail - c - ordCard,
+               !.vPin = [k \in Keys |-> IF k \in pins THEN ss.vPin[k] \cup {r} ELSE ss.vPin[k]],
+               !.vOrd = DropAll(ss.vOrd, pins)]
+
+AdmitRound1(ss, r, e) ==
+    LET c == Min(Total[r], e + 1 + LW) - e
+        pins == {KeyAt(r, j) : j \in 0..(e - 1)}
+        ordCard == Cardinality(pins \cap {k \in Keys : ss.vPin[k] = {}})
+    IN IF ss.avail >= c + ordCard
+       THEN <<AdmitRound1Apply(ss, r, e, c, pins, ordCard), FALSE>>
+       ELSE <<ss, TRUE>>
+
+AdmitOne(ss, r) ==
+    CASE ss.st[r] = "wait" /\ ss.det[r] -> <<ss, FALSE>>
+      [] ss.st[r] = "wait" /\ ~ss.det[r] -> AdmitRound1(ss, r, Lead(r, Reach(r), ss.vC))
       [] ss.st[r] = "adm" /\ ss.pend[r] = 0 /\ ~Admitted(ss, r) ->
         \* One more round: the positions the answers left empty, from the hit on.
         LET gap == ss.exp[r] - ss.hit[r]
             fits == ss.avail >= gap
         IN IF fits
-           THEN AdmitFrom([ss EXCEPT !.held = Append(@, Alloc(r, ss.hit[r], gap)),
-                                     !.pend[r] = 1, !.exp[r] = ss.hit[r],
-                                     !.avail = @ - gap], xx, i + 1)
-           ELSE ss
-      [] OTHER -> AdmitFrom(ss, xx, i + 1)
+           THEN <<[ss EXCEPT !.held = Append(@, Alloc(r, ss.hit[r], gap)),
+                             !.pend[r] = 1, !.exp[r] = ss.hit[r],
+                             !.avail = @ - gap], FALSE>>
+           ELSE <<ss, TRUE>>
+      [] OTHER -> <<ss, FALSE>>
+
+AdmitAll(ss) ==
+    Fold(Len(Order), <<ss, FALSE>>,
+         LAMBDA acc, i : IF acc[2] THEN acc ELSE AdmitOne(acc[1], Order[i]))[1]
 
 \* Admissions whose answers all arrived with their positions held start running from their hit.
 \* By `TrustView`, a request starts from the hit `cache` expected instead of the one the
 \* answers stated.
 Start(ss) ==
     LET done == {r \in Req : Admitted(ss, r) \/ ("TrustView" \in Hazards /\ ss.st[r] = "adm" /\ ss.pend[r] = 0)}
-        RECURSIVE AppendAll(_, _)
-        AppendAll(q, i) == IF i > Len(Order) THEN q
-                           ELSE AppendAll(IF Order[i] \in done THEN Append(q, Order[i]) ELSE q, i + 1)
         from(r) == IF "TrustView" \in Hazards THEN ss.exp[r] ELSE ss.hit[r]
     IN [ss EXCEPT !.st = [r \in Req |-> IF r \in done THEN "run" ELSE @[r]],
                   !.comp = [r \in Req |-> IF r \in done THEN from(r) ELSE @[r]],
                   !.shr = [r \in Req |-> IF r \in done THEN from(r) ELSE @[r]],
-                  !.adm = AppendAll(@, 1)]
+                  !.adm = @ \o FilterSeq(Order, LAMBDA r : r \in done)]
 
 (***************************************************************************)
 (* The head installed (`install_victims`, `Kv::victims`), ahead of every   *)
@@ -540,7 +615,7 @@ Install(ss) ==
         cover == IF ss.stale THEN Len(ss.vOrd) ELSE Max(Reserve, taking)
         head == SubSeq(ss.vOrd, 1, Min(cover, Len(ss.vOrd)))
         held1 == IF head # ss.vInst
-                 THEN <<VictimsReq(head)>> \o SelectSeq(ss.held, LAMBDA q : q.t # "victims")
+                 THEN <<VictimsReq(head)>> \o FilterSeq(ss.held, LAMBDA q : q.t # "victims")
                  ELSE ss.held
         pending == SumSeq(ss.out, LAMBDA q : IF q.t = "commit" THEN 1 ELSE 0)
         asked == \E i \in 1..Len(held1 \o ss.out) : (held1 \o ss.out)[i].t = "list"
@@ -553,6 +628,12 @@ Install(ss) ==
 (* `available` word rose, while no request holds it, it has a device copy  *)
 (* and no host copy. By `StoreLoop`, offered again at every step.          *)
 (***************************************************************************)
+OfferKeys(q, ks) ==
+    Fold(Cardinality(ks), <<q, ks>>,
+         LAMBDA st, i :
+             LET k == CHOOSE y \in st[2] : TRUE
+             IN << Append(st[1], StoreReq(k, TRUE)), st[2] \ {k} >>)[1]
+
 Reoffer(ss) ==
     LET storing == {k \in Keys : \E i \in 1..Len(ss.held \o ss.out) :
                                     (ss.held \o ss.out)[i].t = "store" /\ (ss.held \o ss.out)[i].k = k}
@@ -560,58 +641,87 @@ Reoffer(ss) ==
                     /\ k \in ss.vC /\ k \notin ss.vH /\ ss.vPin[k] = {} /\ k \notin storing
                     /\ ("StoreLoop" \in Hazards \/ ss.stores > ss.refused[k][1] \/ ss.wH > ss.refused[k][2])
         ks == {k \in Keys : again(k)}
-        RECURSIVE Offer(_, _)
-        Offer(q, set) == IF set = {} THEN q
-                         ELSE LET k == CHOOSE k \in set : TRUE IN Offer(Append(q, StoreReq(k, TRUE)), set \ {k})
-    IN [ss EXCEPT !.held = Offer(@, ks)]
+    IN [ss EXCEPT !.held = OfferKeys(@, ks)]
 
 (***************************************************************************)
-(* `post`: the held requests written in order while the completion queue  *)
+(* `post`: the held requests written in order while the completion queue   *)
 (* has room for every answer outstanding and the one written; the first    *)
 (* that does not fit holds every one behind it.                            *)
 (***************************************************************************)
-RECURSIVE PostFrom(_, _, _, _, _)
-PostFrom(held, out, posted, rest, waiting) ==
-    IF held = <<>> THEN <<rest, out, posted>>
-    ELSE LET q == Head(held)
-             owed == SumSeq(out, Cost)
-         IN IF waiting \/ owed + Cost(q) > Ring
-            THEN PostFrom(Tail(held), out, posted, Append(rest, q), TRUE)
-            ELSE PostFrom(Tail(held), Append(out, q), Append(posted, q), rest, FALSE)
+PostStep(acc, q) ==
+    LET rest == acc[1]
+        curOut == acc[2]
+        posted == acc[3]
+        waiting == acc[4]
+        owed == SumSeq(curOut, Cost)
+    IN IF waiting \/ owed + Cost(q) > Ring
+       THEN <<Append(rest, q), curOut, posted, TRUE>>
+       ELSE <<rest, Append(curOut, q), Append(posted, q), FALSE>>
+
+PostAll(held, out) ==
+    Fold(Len(held), << <<>>, out, <<>>, FALSE >>,
+         LAMBDA acc, i : PostStep(acc, held[i]))
 
 (***************************************************************************)
 (* One pass of the scheduler's loop (`Scheduler::step`).                   *)
 (***************************************************************************)
+ReadCapWords(s1, pp) ==
+    [s1 EXCEPT !.wA = WordAvailable(pp), !.wE = WordEvictable(pp), !.wH = pp.hfree]
+
+\* The capacity words, read after the completions (`read_capacity`).
+ReadCap(s1, pp) ==
+    LET s2 == ReadCapWords(s1, pp)
+        read == Max(0, s2.wA + (IF s2.stale THEN 0 ELSE BeyondHead(s2)) - LeftHead(s2) - Taking(s2))
+    IN [s2 EXCEPT !.avail = read, !.seen = read]
+
+StepChoices(s4, x1) ==
+    IF s4.sched = "custom"
+    THEN {ans \in SUBSET Req : Check(s4, x1, ans)}
+    ELSE {ArrivalBatch(s4, x1)}
+
+StepLaunchS(s4w, rows) ==
+    [s4w EXCEPT !.comp = [r \in Req |-> IF r \in rows THEN @[r] + 1 ELSE @[r]],
+                !.infl = [r \in Req |-> IF r \in rows THEN TRUE ELSE @[r]]]
+
+StepLaunchX(x1, rows) ==
+    IF rows = {} THEN x1 ELSE [x1 EXCEPT !.batch = rows, !.launched = @ + 1]
+
+StepHist(s4, x1, h1, rows, stalled) ==
+    [h1 EXCEPT !.ready = x1.batch = {} /\ \E r \in Req : Ready(s4, x1, r),
+               !.formed = rows # {},
+               !.answered = s4.sched # "custom" \/ rows # {},
+               !.fault = IF stalled /\ "NoWatchdog" \notin Hazards THEN "stalled" ELSE @,
+               !.spin = IF "NoWatchdog" \in Hazards /\ stalled /\ rows = {} THEN ~@ ELSE @,
+               !.defect = @ \/ \E r \in rows : s4.comp[r] \notin x1.table[r]]
+
+StepApplyChoice(s4, x1, h1, pp, rows) ==
+    LET wd == JudgeStall(s4, x1, rows)
+        ah == AheadAll(StepLaunchS(wd[1], rows), StepLaunchX(x1, rows), pp)
+    IN <<Reoffer(Install(AdmitAll(ah[1]))), ah[2], StepHist(s4, x1, h1, rows, wd[2])>>
+
 Step ==
     LET o == ApplyOutputs(s, x)
         a == ApplyAnswers(o[1], o[2], [h EXCEPT !.fulls = 0], cq)
-        s1 == a[1]
-        x1 == a[2]
-        h1 == a[3]
-        \* The capacity words, read after the completions (`read_capacity`).
-        wA == WordAvailable(p)
-        wE == WordEvictable(p)
-        s2 == [s1 EXCEPT !.wA = wA, !.wE = wE, !.wH = p.hfree]
-        read == Max(0, wA + (IF s2.stale THEN 0 ELSE BeyondHead(s2)) - LeftHead(s2) - Taking(s2))
-        s3 == [s2 EXCEPT !.avail = read, !.seen = read]
-        s4 == Start(s3)
-        rows == Batch(s4, x1)
-        ready == x1.batch = {} /\ \E r \in Req : Ready(s4, x1, r)
-        s5 == [s4 EXCEPT !.comp = [r \in Req |-> IF r \in rows THEN @[r] + 1 ELSE @[r]],
-                         !.infl = [r \in Req |-> IF r \in rows THEN TRUE ELSE @[r]]]
-        x2 == IF rows = {} THEN x1 ELSE [x1 EXCEPT !.batch = rows, !.launched = @ + 1]
-        writes == {<<r, s4.comp[r]>> : r \in rows}
-        ah == AheadAll(s5, x2, p, 1)
-        s6 == AdmitFrom(ah[1], ah[2], 1)
-        s7 == Reoffer(Install(s6))
-        post == PostFrom(s7.held, s7.out, <<>>, <<>>, FALSE)
-    IN /\ s' = [s7 EXCEPT !.held = post[1], !.out = post[2]]
-       /\ x' = ah[2]
-       /\ sq' = sq \o post[3]
-       /\ cq' = <<>>
-       /\ h' = [h1 EXCEPT !.ready = ready, !.formed = rows # {},
-                          !.defect = @ \/ \E w \in writes : w[2] \notin x1.table[w[1]]]
-       /\ UNCHANGED p
+        s4 == Start(ReadCap(a[1], p))
+    IN \E rows \in StepChoices(s4, a[2]) :
+       LET res == StepApplyChoice(s4, a[2], a[3], p, rows)
+           post == PostAll(res[1].held, res[1].out)
+       IN /\ s' = [res[1] EXCEPT !.held = post[1], !.out = post[2]]
+          /\ x' = res[2]
+          /\ sq' = sq \o post[3]
+          /\ cq' = <<>>
+          /\ h' = res[3]
+          /\ UNCHANGED p
+
+\* The custom schedule returns an illegal answer (`~Check`): refused whole, leaving all
+\* request, cache, executor and queue state unchanged, emitting a fault, and unregistering
+\* to the built-in fair `arrival` schedule (`specs/core.md` §4.1, §4.3).
+PickRefused ==
+    /\ s.sched = "custom"
+    /\ \E ans \in SUBSET (Req \cup {BadReq}) : ~Check(s, x, ans)
+    /\ s' = [s EXCEPT !.sched = "arrival", !.idle = [r \in Req |-> 0]]
+    /\ h' = [h EXCEPT !.fault = "refused"]
+    /\ UNCHANGED <<p, x, sq, cq>>
 
 (***************************************************************************)
 (* The buffer pool takes the next request of the submission queue (§11).   *)
@@ -621,7 +731,7 @@ Answer(c) == cq' = Append(cq, c)
 
 TakeAlloc(q) ==
     LET r == q.r
-        evictable == SelectSeq(p.inst, LAMBDA k : k \in Evictable(p))
+        evictable == FilterSeq(p.inst, LAMBDA k : k \in Evictable(p))
         obtain == p.free + Len(evictable)
         occupied == \E i \in Positions(q.at, q.n) : i \notin Pos \/ p.pos[r][i] # None
     IN IF occupied
@@ -632,7 +742,7 @@ TakeAlloc(q) ==
        THEN /\ Answer([t |-> "full", q |-> q])
             /\ UNCHANGED <<p, h>>
        ELSE LET f == Min(p.free, q.n)
-                ev == Range(SubSeq(evictable, 1, q.n - f))
+                ev == Elems(SubSeq(evictable, 1, q.n - f))
             IN /\ p' = [p EXCEPT !.free = @ - f,
                                  !.cached = @ \ ev,
                                  !.pos[r] = [i \in Pos |-> IF i \in Positions(q.at, q.n) THEN Priv ELSE @[i]]]
@@ -720,7 +830,7 @@ PoolDue ==
 
 (***************************************************************************)
 (* The executor: the batch in flight ends (A3), and a request handed to it *)
-(* is stamped with the last batch it launched and returned (A2).          *)
+(* is stamped with the last batch it launched and returned (A2).           *)
 (***************************************************************************)
 Finish ==
     /\ x.batch # {} /\ ~x.finished
@@ -764,13 +874,15 @@ HostEvict == \E k \in p.hcached : EnvStep([p EXCEPT !.hcached = @ \ {k}, !.hfree
 
 Environment == OtherCache \/ OtherPin \/ OtherUnpin \/ OtherEvict \/ OtherTake \/ OtherGive \/ HostEvict
 
-Next == Step \/ PoolTake \/ PoolDue \/ Finish \/ Stamp \/ Environment
+Next == Step \/ PickRefused \/ PoolTake \/ PoolDue \/ Finish \/ Stamp \/ Environment
 
 Spec == Init /\ [][Next]_vars
 
 \* Every neighbour of the scheduler and the scheduler's own loop go on, and the other queue
 \* pair gives back in the end what it holds (its own requests end, S6 of its scheduler); its
-\* other steps have no fairness and are bounded in number.
+\* other steps have no fairness and are bounded in number. `PickRefused` has no fairness: a
+\* custom schedule that never returns an illegal answer still finishes or is unregistered by
+\* the watchdog (`Stalled`).
 FairSpec == Spec /\ WF_vars(Step) /\ WF_vars(PoolTake) /\ WF_vars(PoolDue)
                  /\ WF_vars(Finish) /\ WF_vars(Stamp)
                  /\ WF_vars(OtherUnpin) /\ WF_vars(OtherGive)

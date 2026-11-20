@@ -54,3 +54,58 @@ Every run of `DeviceStorage` with the prediction written before it and its outco
 - **Prediction:** S7 holds, with S1 to S6, in `MC_Tasks` (24,643,274 distinct states, as entry 6) and `MC_Restart` (7,430,990), each liveness check within an hour of its search. Risk named: two starts of the Transfer Server in `MC_Tasks`, where `MC_Finality` has one, leave a task of the first start's that neither the reaping nor the second start ends.
 - **Run, moved:** `MC_Restart` completed on rank-1; `MC_Tasks` was stopped there after 38 minutes, when rank-1's TLC heaps were capped for two tracks, and run again from its start on rank-0 (16 workers, 48 GB heap), its states in rank-0's RAM file system (the stopped log in `e8/superseded/`).
 - **Outcome:** as predicted. S7 holds, with S1 to S6: `MC_Tasks` complete with no violation, 249,202,229 states generated, 24,643,274 distinct (as entry 6), depth 33, the liveness check over its 49,286,548 graph nodes in 7 min 49 s (48 min 21 s in all); `MC_Restart` 99,636,403 generated, 7,430,990 distinct (as entry 6), depth 32, its liveness check in 3 min 22 s (37 min 36 s in all) (`artifacts/verification/device-storage/e8/`). S7 is checked in every configuration with a task.
+
+
+## 9. TLAPS safety proof of S1 to S6 and TLC regression check (`prove.sh`, `tlc.sh`, `suite.sh`), 2026-11-25
+
+- **Model and proof:** `SumOf(S, f)` in `model/DeviceStorage.tla` was rewritten from a `RECURSIVE` operator to function recursion (`LET sum[T \in SUBSET S] == ... IN sum[S]`) so TLAPS can discharge finite-sum induction via `WellFoundedInduction` (`StorageArith.tla`) without changing TLC semantics. The safety proof lives in `proof/` across nine modules: `StorageInductive.tla` (`Design`, `WellFormed`, per-variable type invariants `DepType`..`RsType` / `DepRec`..`RsRec`, `ProcInv`, `TensorInv`, `TaskInv`, `IndInv`), `StorageArith.tla`, `StorageProof.tla`, `StorageStep1.tla` to `StorageStep4.tla`, `StorageAction.tla`, and `StorageStep.tla`.
+- **Proof design adjustments made to close all obligations:**
+  - Renamed the configuration assumption operator in `StorageInductive.tla` from `Sizes` to `WellFormed`, removing shadowing of `DeviceStorage`'s constant `Sizes` (which had bound `size \in Sizes` in `StepPut`, `StorageAction`, and `StorageStep` to the assumption predicate instead of the byte-size set).
+  - Kept `TypeInv` split by variable (`DepType`..`RsType`, `DepRec`..`RsRec`) and added primed helpers (`QuotaFinitenessP`, `WorkerResSetPropsP`, `UsageNatP`, `LimitNatP`, `UsageEq`) so each step expands only the record domains it modifies, keeping Z3 obligations small and avoiding Isabelle/PolyML multi-threaded GC crashes.
+  - Strengthened `TaskInv` in `StorageInductive.tla` with `\A t \in Tasks : task[t].st = "run" => ~task[t].reaped`: `StartChunk` enables copying on `task[t].st = "run"` without checking `reaped`, so `IndInv` was not inductive for `StepStartChunk` without this clause; `Init` and `Submit` establish it and every transition preserves it.
+  - Added `res'[p][x] \in Nat` to `ScopedNoGrants`, expanded `Reads` where `ten'` preserves `pub`, explicitly parenthesized the `Submit` task-frame quantifier in `StorageAction.tla`, and exposed `{src} \in SUBSET Ids /\ {dst} \in SUBSET Ids` for `StepSubmit` in `StorageStep.tla`.
+- **TLAPS outcome (`TLAPS_THREADS=8 Z3_MEMORY_MB=8000 tools/verification/device-storage/scripts/prove.sh`):** exit 0; **4,256 / 4,256 obligations proved**, 0 failed, 0 omitted, single `ASSUME Assumptions == Design /\ WellFormed` in `StorageProof.tla`:
+  - `StorageArith`: 427 obligations proved (`proof/StorageArith.log`)
+  - `StorageProof`: 401 obligations proved (`proof/StorageProof.log`)
+  - `StorageStep1`: 429 obligations proved (`proof/StorageStep1.log`)
+  - `StorageStep2`: 554 obligations proved (`proof/StorageStep2.log`)
+  - `StorageStep3`: 1,001 obligations proved (`proof/StorageStep3.log`)
+  - `StorageStep4`: 757 obligations proved (`proof/StorageStep4.log`)
+  - `StorageAction`: 538 obligations proved (`proof/StorageAction.log`)
+  - `StorageStep`: 149 obligations proved (`proof/StorageStep.log`), exporting `Invariant`, `Safe` (`TypeOK /\ Safety`), `SafeQuota` (S1), `SafeOneWriter` (S2), `SafeScoped` (S2), `SafeHandsOver` (S3), `SafeReservedLive` (S3), `SafeTaskEnd` (S4), `SafeRetired` (S5), and `SafePriority` (S6).
+- **TLC regression outcome on modified `DeviceStorage.tla` (`artifacts/verification/device-storage/tlaps-check/`):**
+  - `MC_Foreign` (`tlc.sh MC_Foreign`, 8 workers, 16 GB): complete, no error; 14,487,681 states generated, 1,147,588 distinct, depth 30, 55 s (identical to entry 6).
+  - `MC_Restart` (`tlc.sh MC_Restart`, 8 workers, 16 GB): complete, no error; 99,636,403 states generated, 7,430,990 distinct, depth 32, 4 min 24 s (identical to entry 6).
+  - `suite.sh hazards`: all 13/13 hazards violated their stated properties (`EarlyEnd` `TaskEnd`, `ShrinkingLimit`/`UnadmittedReplace`/`NoAdmission` `QuotaBound`, `StaleAccess`/`ForeignRead`/`TrialVisible`/`UnheldEpoch`/`BlindPromote` `Scoped`, `UnfencedWriter` `OneWriter`, `KeptChildReservation` `ReservedLive`, `PriorityBlind` `PriorityOrder`, `BusyHandover` `TaskFinality`).
+  - `suite.sh witnesses`: all 7/7 witnesses violated (`NoClaimAnew`, `NoPromotion`, `NoFullQuota`, `NoLostTask`, `NoCancelledEnd`, `NoOvertaking`, `NoHandover`).
+
+## 10. In-place Verus proof, bidirectional TLC → Rust replay, and dual-side Rust hazards (`verus.sh`, `tlc_drive.py`, `rust_hazards.py`, `suite.sh`), 2026-11-25
+
+- **In-place Verus proof (`scripts/verus.sh`, `crates/core/src/device_storage.rs`):**
+  - The shipped `DeviceStorage` state machine in `crates/core/src/device_storage.rs` verifies in place under Verus with **227 verified, 0 errors**, zero `assume` / `admit` / `external_body`, zero `unsafe`, and zero `serde`.
+  - Contains 1-to-1 TLA+ action `spec fn`s matching `model/DeviceStorage.tla` (`spec_head_connect`, `spec_head_disconnect`, `spec_claim_wait`, `spec_claim`, `spec_unclaim`, `spec_publish`, `spec_keep_weights`, `spec_launch_proc`, `spec_connect_proc`, `spec_disconnect_proc`, `spec_proc_died`, `spec_shoot_done`, `spec_put`, `spec_get_wait`, `spec_get`, `spec_promote_wait`, `spec_promote`, `spec_release_write`, `spec_reserve`, `spec_ts_reserve`, `spec_ts_reset`, `spec_submit_task`, `spec_start_chunk`, `spec_end_chunk`, `spec_ts_report`, `spec_handover`, `spec_next`) and proves initiation (`lemma_spec_init_implies_inv`), safety implication (`lemma_spec_inv_implies_safety`), unbounded induction and action-property preservation (`lemma_spec_next_preserves_inv_and_safety`), and `Machine::take` refinement of `spec_next` for S1–S6 (`QuotaBound`, `Scoped`, `OneWriter`, `HandsOver`, `ReservedLive`, `TaskEnd`, `Retired`, `PriorityOrder`).
+- **Bidirectional TLC → Rust replay (`scripts/tlc_drive.py`, `suite.sh bidirectional`):**
+  - Generates genuine TLC `-simulate` behaviours (`--num 100 --depth 60 --seed 12345`, using `SimForceEval == TLCEval(vars) = vars` first in `INVARIANTS` to materialize lazy `FcnLambdaValue` closures without altering `DeviceStorage!Next` semantics) across all 5 design configurations, compiles an isolated minimal `uniserve_core` crate (`collections`, `machine`, `device_storage`) with `rustc --edition=2024 -C panic=abort`, and drives the shipped `DeviceStorage` step-by-step via `Machine::take` / `drain`, asserting item-for-item `Vec<Output>` agreement, full field-by-field post-state equality (public getters + full `Debug` snapshot across heads, deployments, procs, tensors, storages, limits, lost reservations, `weights_only`, and Transfer Server reservations), Transfer Server / task / restart controller coupling (`S3 HandsOver`), `DeviceStorage::check().is_ok()`, and S1–S6 invariants at every step.
+  - **Outcome (500 traces, 27,253 steps, 34 distinct actions covering all 18/18 `DeviceStorage::Input` variants, 0 mismatches):**
+    - `MC_Tasks`: 100 traces, 5,619 steps, 23 actions (`SimCancel`, `SimClaim`, `SimClaimWait`, `SimConnect`, `SimDie`, `SimDisconnect`, `SimGet`, `SimHeadConnect`, `SimHeadDisconnect`, `SimKeepWeights`, `SimLaunch`, `SimPublish`, `SimPut`, `SimReleaseWrite`, `SimShootDone`, `SimSubmit`, `SimTsClose`, `SimTsDie`, `SimTsReap`, `SimTsReport`, `SimTsSettle`, `SimTsStart`, `SimUnclaim`), 0 mismatches.
+    - `MC_Quota`: 100 traces, 5,438 steps, 20 actions (`SimClaim`, `SimClaimWait`, `SimConnect`, `SimDie`, `SimDisconnect`, `SimHeadConnect`, `SimHeadDisconnect`, `SimKeepWeights`, `SimKill`, `SimLaunch`, `SimPublish`, `SimPut`, `SimReserve`, `SimShootDone`, `SimTsClose`, `SimTsDie`, `SimTsReap`, `SimTsReserve`, `SimTsStart`, `SimUnclaim`), 0 mismatches.
+    - `MC_Restart`: 100 traces, 5,466 steps, 30 actions (`SimAgree`, `SimBeginRestart`, `SimClaim`, `SimClaimWait`, `SimConnect`, `SimDie`, `SimDisconnect`, `SimEndChunk`, `SimExpire`, `SimGet`, `SimGiveUp`, `SimHandover`, `SimHeadConnect`, `SimHeadDisconnect`, `SimKeepWeights`, `SimKill`, `SimLaunch`, `SimPublish`, `SimPut`, `SimReleaseWrite`, `SimReserve`, `SimShootDone`, `SimStartChunk`, `SimSubmit`, `SimTsClose`, `SimTsDie`, `SimTsReap`, `SimTsReserve`, `SimTsStart`, `SimUnclaim`), 0 mismatches.
+    - `MC_Foreign`: 100 traces, 5,476 steps, 15 actions (`SimClaim`, `SimClaimWait`, `SimConnect`, `SimDie`, `SimDisconnect`, `SimHeadConnect`, `SimHeadDisconnect`, `SimKeepWeights`, `SimKill`, `SimLaunch`, `SimPublish`, `SimPut`, `SimReserve`, `SimShootDone`, `SimUnclaim`), 0 mismatches.
+    - `MC_Claims`: 100 traces, 5,254 steps, 17 actions (`SimClaim`, `SimClaimWait`, `SimConnect`, `SimDie`, `SimDisconnect`, `SimGet`, `SimHeadConnect`, `SimHeadDisconnect`, `SimKeepWeights`, `SimKill`, `SimLaunch`, `SimPromote`, `SimPublish`, `SimPut`, `SimReleaseWrite`, `SimShootDone`, `SimUnclaim`), 0 mismatches.
+- **Dual-side Rust hazards (`scripts/rust_hazards.py`, `suite.sh rust-hazards`):**
+  - Verified unmutated baselines (`rust-baseline device-storage`: all safety properties hold; `rust-baseline device-storage-verus(lemma_step_misc_preserves)`: verified, 0 errors; `server-guards`: 4/4 sibling executable guards verified verbatim in `crates/storage-server/src/`).
+  - Verified all **13/13 hazards** by mutating the exact verbatim guard (`count == 1`) in a temporary copy of shipped `crates/core/src/device_storage.rs`, compiling with `rustc --edition=2024 -C panic=abort`, and running the concrete counterexample workload (plus Verus falsification of `lemma_step_misc_preserves` for the 3 Transfer-Server / handover spec guards):
+    - `ShrinkingLimit` → `QuotaBound` (S1)
+    - `UnadmittedReplace` → `QuotaBound` (S1)
+    - `NoAdmission` → `QuotaBound` (S1)
+    - `StaleAccess` → `Scoped` (S2)
+    - `ForeignRead` → `Scoped` (S2)
+    - `TrialVisible` → `Scoped` (S2)
+    - `UnheldEpoch` → `Scoped` (S2)
+    - `BlindPromote` → `Scoped` (S2)
+    - `UnfencedWriter` → `OneWriter` (S2)
+    - `KeptChildReservation` → `ReservedLive` (S3)
+    - `EarlyEnd` → `TaskEnd` (S4; runtime + Verus `lemma_step_misc_preserves` rejected; verbatim sibling guards in `crates/storage-server/src/server/transfers.rs`)
+    - `PriorityBlind` → `PriorityOrder` (S6; runtime + Verus `lemma_step_misc_preserves` rejected; verbatim sibling guard in `crates/storage-server/src/transfer/threads.rs`)
+    - `BusyHandover` → `TaskFinality` (S7; runtime + Verus `lemma_step_misc_preserves` rejected; verbatim sibling guard in `crates/storage-server/src/server/exec.rs`)
+- **Suite integration (`scripts/suite.sh`):** added `verus`, `trace`, `bidirectional`, and `rust-hazards` to default `parts` beside `design hazards witnesses finality`. Validated `suite.sh bidirectional rust-hazards`: exit 0, all 5 bidirectional configs + baselines + 4 server guards + all 13/13 hazards `ok`.

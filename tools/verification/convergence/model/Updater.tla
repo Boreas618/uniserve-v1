@@ -33,11 +33,22 @@ CONSTANT Hazards
 
 Ended(phase) == phase \in {"committed", "rolled_back", "abandoned"}
 
-RECURSIVE Sorted(_)
+\* Left fold over a sequence `s` and over indices `1..n` (written as recursive functions
+\* rather than `RECURSIVE` operators so TLAPS checks the same module TLC searches).
+Fold(s, base, Op(_, _)) ==
+    LET f[i \in 0..Len(s)] == IF i = 0 THEN base ELSE Op(f[i - 1], s[i])
+    IN f[Len(s)]
+
+FoldRange(n, base, Op(_, _)) ==
+    LET f[i \in 0..n] == IF i = 0 THEN base ELSE Op(f[i - 1], i)
+    IN f[n]
+
 \* The elements of a finite set of numbers in ascending order.
-Sorted(S) == IF S = {} THEN << >>
-             ELSE LET m == CHOOSE x \in S : \A y \in S : x <= y
-                  IN <<m>> \o Sorted(S \ {m})
+Sorted(S) ==
+    FoldRange(Cardinality(S), [seq |-> << >>, rem |-> S],
+              LAMBDA st, i :
+                LET m == CHOOSE x \in st.rem : \A y \in st.rem : x <= y
+                IN [seq |-> Append(st.seq, m), rem |-> st.rem \ {m}]).seq
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -91,16 +102,13 @@ RolledBackRec(w, e) ==
     IN Record(w, e, [r EXCEPT !.mods = IF r.prev # "none" THEN r.prev ELSE r.mods,
                               !.prev = "none", !.status = "serving"])
 
-RECURSIVE OnRecords(_, _, _)
 \* `op` ("switched", "committed" or "rolled_back") applied to the record of each epoch of `es`
 \* in turn.
 OnRecords(w, es, op) ==
-    IF es = << >> THEN w
-    ELSE LET e == Head(es)
-             w1 == CASE op = "switched" -> Switched(w, e)
-                     [] op = "committed" -> CommittedRec(w, e)
-                     [] op = "rolled_back" -> RolledBackRec(w, e)
-         IN OnRecords(w1, Tail(es), op)
+    Fold(es, w, LAMBDA x, e :
+           CASE op = "switched" -> Switched(x, e)
+             [] op = "committed" -> CommittedRec(x, e)
+             [] op = "rolled_back" -> RolledBackRec(x, e))
 
 \* The epochs the update's serving engines execute, each once, ascending.
 PreviousEpochs(u) == {u.nodes[i].epoch : i \in DOMAIN u.nodes}
@@ -126,20 +134,18 @@ GrowsAcross(u, t) == ~\E i \in DOMAIN u.nodes : SharesRegions(u.nodes[i], t, u.t
 
 \* `grow_on`: `Grow` to the scheduler node of each world of `engines` with an engine on one of
 \* `hosts`, once per world, in the order the engines are listed.
-RECURSIVE Heads(_, _, _)
 Heads(engines, hosts, acc) ==
-    IF engines = << >> THEN acc
-    ELSE LET e == Head(engines)
-         IN Heads(Tail(engines), hosts,
-                  IF e.host \in hosts /\ e.head \notin Range(acc) THEN Append(acc, e.head) ELSE acc)
-RECURSIVE GrowHeads(_, _, _)
+    Fold(engines, acc, LAMBDA a, e :
+           IF e.host \in hosts /\ e.head \notin Range(a) THEN Append(a, e.head) ELSE a)
+
 GrowHeads(w, heads, engines) ==
-    IF heads = << >> THEN w
-    ELSE LET k == FirstIndex(engines, LAMBDA x : x.launch = Head(heads))
-         IN GrowHeads(IF k = 0 THEN w ELSE Cmd(w, engines[k], "grow"), Tail(heads), engines)
+    Fold(heads, w, LAMBDA x, h :
+           LET k == FirstIndex(engines, LAMBDA e : e.launch = h)
+           IN IF k = 0 THEN x ELSE Cmd(x, engines[k], "grow"))
+
 GrowOn(w, hosts, engines) == GrowHeads(w, Heads(engines, hosts, << >>), engines)
 
-Filter(s, P(_)) == SelectSeq(s, P)
+Filter(s, P(_)) == Fold(s, << >>, LAMBDA acc, x : IF P(x) THEN Append(acc, x) ELSE acc)
 
 (***************************************************************************)
 (* Claims (`claim_everywhere`, `claim_releasing`): one per host either    *)
@@ -149,15 +155,13 @@ Filter(s, P(_)) == SelectSeq(s, P)
 Hosts(u) == {u.nodes[i].host : i \in DOMAIN u.nodes} \cup {u.targets[j].host : j \in DOMAIN u.targets}
 ScopesOn(engines, host) == UNION {engines[i].scopes : i \in {j \in DOMAIN engines : engines[j].host = host}}
 
-RECURSIVE ClaimHosts(_, _, _, _, _, _)
 ClaimHosts(w, hosts, epoch, keeping, retire, releasing) ==
-    IF hosts = << >> THEN [w |-> w, err |-> FALSE]
-    ELSE LET h == Head(hosts)
-             scopes == ScopesOn(keeping, h)
-             released == ScopesOn(releasing, h) \ scopes
-             w1 == ClaimReq(w, h, epoch, scopes, retire, released)
-         IN IF ClaimRefused(w, h, epoch) THEN [w |-> w1, err |-> TRUE]
-            ELSE ClaimHosts(w1, Tail(hosts), epoch, keeping, retire, releasing)
+    Fold(hosts, [w |-> w, err |-> FALSE], LAMBDA st, h :
+           IF st.err THEN st
+           ELSE LET scopes == ScopesOn(keeping, h)
+                    released == ScopesOn(releasing, h) \ scopes
+                    w1 == ClaimReq(st.w, h, epoch, scopes, retire, released)
+                IN [w |-> w1, err |-> ClaimRefused(st.w, h, epoch)])
 ClaimEverywhere(w, epoch, keeping, retire) ==
     ClaimHosts(w, Sorted(Hosts(U(w))), epoch, keeping, retire, << >>)
 ClaimReleasing(w, epoch, keeping, retire, releasing) ==
@@ -168,31 +172,24 @@ NodesOf(u, e) == Filter(u.nodes, LAMBDA n : n.epoch = e)
 
 \* `retire_everywhere`: each previous epoch, ascending, claimed keeping every scope it
 \* executes, retiring `retire`; the first refusal is the result's.
-RECURSIVE RetireEach(_, _, _, _)
 RetireEach(w, previous, retire, err) ==
-    IF previous = << >> THEN [w |-> w, err |-> err]
-    ELSE LET e == Head(previous)
-             c == ClaimEverywhere(w, e, NodesOf(U(w), e) \o BystandersOf(U(w), e), retire)
-         IN RetireEach(c.w, Tail(previous), retire, err \/ c.err)
+    Fold(previous, [w |-> w, err |-> err], LAMBDA st, e :
+           LET c == ClaimEverywhere(st.w, e, NodesOf(U(st.w), e) \o BystandersOf(U(st.w), e), retire)
+           IN [w |-> c.w, err |-> st.err \/ c.err])
 RetireEverywhere(w, retire) == RetireEach(w, Sorted(PreviousEpochs(U(w))), retire, FALSE)
 
-RECURSIVE PublishHosts(_, _, _)
 PublishHosts(w, hosts, epoch) ==
-    IF hosts = << >> THEN w
-    ELSE PublishHosts(Send(w, [k |-> "publish", host |-> Head(hosts), epoch |-> epoch,
-                               refused |-> [k |-> "publish", host |-> Head(hosts), epoch |-> epoch] \in w.refuse]),
-                      Tail(hosts), epoch)
+    Fold(hosts, w, LAMBDA x, h :
+           Send(x, [k |-> "publish", host |-> h, epoch |-> epoch,
+                    refused |-> [k |-> "publish", host |-> h, epoch |-> epoch] \in x.refuse]))
 
-RECURSIVE StopAll(_, _)
-StopAll(w, engines) == IF engines = << >> THEN w ELSE StopAll(Stop(w, Head(engines).launch), Tail(engines))
+StopAll(w, engines) == Fold(engines, w, LAMBDA x, e : Stop(x, e.launch))
 
 \* Each previous epoch some bystander still executes: its moved engines' scopes released.
-RECURSIVE ReleaseShared(_, _, _)
 ReleaseShared(w, shared, err) ==
-    IF shared = << >> THEN [w |-> w, err |-> err]
-    ELSE LET e == Head(shared)
-             c == ClaimReleasing(w, e, BystandersOf(U(w), e), {}, NodesOf(U(w), e))
-         IN ReleaseShared(c.w, Tail(shared), err \/ c.err)
+    Fold(shared, [w |-> w, err |-> err], LAMBDA st, e :
+           LET c == ClaimReleasing(st.w, e, BystandersOf(U(st.w), e), {}, NodesOf(U(st.w), e))
+           IN [w |-> c.w, err |-> st.err \/ c.err])
 
 (***************************************************************************)
 (* `enter`: the phase the update enters; the acknowledgements it waits    *)
@@ -206,9 +203,7 @@ Enter(w, phase) == [w EXCEPT !.d.u.phase = phase, !.d.u.acked = {}]
 Abandon(w) ==
     LET w0 == SetU(w, "failed", TRUE)
     IN IF U(w).form = "generation"
-       THEN LET RECURSIVE Back(_, _)
-                Back(x, ns) == IF ns = << >> THEN x ELSE Back(Cmd(x, Head(ns), "rollback"), Tail(ns))
-            IN Enter(Back(w0, U(w).nodes), "abandoned")
+       THEN Enter(Fold(U(w).nodes, w0, LAMBDA x, n : Cmd(x, n, "rollback")), "abandoned")
        ELSE LET u == U(w)
                 w1 == StopAll(SetRec(w0, u.te, "status", "released"), u.targets)
                 w2 == Enter(w1, "abandoned")
@@ -238,12 +233,9 @@ Prepared(u) ==
     IF u.form = "generation" THEN u.acked = DOMAIN u.nodes
     ELSE u.targets # << >> /\ u.parked = DOMAIN u.targets
 
-RECURSIVE SwitchEach(_, _)
-SwitchEach(w, ns) == IF ns = << >> THEN w ELSE SwitchEach(SwitchCmd(w, Head(ns), Head(ns).gen), Tail(ns))
-RECURSIVE PromoteTargets(_, _)
+SwitchEach(w, ns) == Fold(ns, w, LAMBDA x, n : SwitchCmd(x, n, n.gen))
 PromoteTargets(w, ts) ==
-    IF ts = << >> THEN w
-    ELSE PromoteTargets(PromoteCmd(w, Head(ts), U(w).recompute, GrowsAcross(U(w), Head(ts))), Tail(ts))
+    Fold(ts, w, LAMBDA x, t : PromoteCmd(x, t, U(x).recompute, GrowsAcross(U(x), t)))
 
 Switch(w) ==
     LET w1 == SetU(Enter(w, "switching"), "switchBegan", TRUE)
@@ -253,10 +245,7 @@ Switch(w) ==
 (***************************************************************************)
 (* `committed`: the decision is recorded, then the kept side released.    *)
 (***************************************************************************)
-CommitEach(w, ns) ==
-    LET RECURSIVE C(_, _)
-        C(x, s) == IF s = << >> THEN x ELSE C(Cmd(x, Head(s), "commit"), Tail(s))
-    IN C(w, ns)
+CommitEach(w, ns) == Fold(ns, w, LAMBDA x, n : Cmd(x, n, "commit"))
 
 Committed(w) ==
     LET u == U(w)
@@ -273,66 +262,75 @@ Committed(w) ==
             IN GrowOn(s.w, {u.nodes[i].host : i \in DOMAIN u.nodes}, u.targets)
 
 (***************************************************************************)
-(* `roll_back`: the switch run back, `failed` the index of the engine that *)
-(* is the failure (0 for none).                                            *)
+(* `progress_rollback`, `roll_back`, `progress_switch`, `progress`.        *)
+(* `RollBack` enters `switching` with `back = TRUE` and finishes with      *)
+(* `ProgressRollback`, so the progression has no mutual recursion.         *)
 (***************************************************************************)
-RECURSIVE Progress(_)
+DrainNodes(w) ==
+    FoldRange(Len(U(w).nodes), w, LAMBDA x, i :
+                IF i \in U(x).drained THEN x
+                ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch, DrainsAcross(U(x), U(x).nodes[i])))
 
+DrainTargets(w) ==
+    FoldRange(Len(U(w).targets), w, LAMBDA x, j :
+                IF j \in U(x).tleft THEN x
+                ELSE DrainCmd(x, U(x).targets[j], U(x).te, GrowsAcross(U(x), U(x).targets[j])))
+
+ProgressRollback(w) ==
+    LET u == U(w)
+        allServe == u.acked = DOMAIN u.nodes
+        early == "EarlyRolledBack" \in Hazards
+    \* Hazard `EarlyRolledBack`: the rollback ends once it is decided, whatever the engines
+    \* acknowledged and whichever targets still run.
+    IN IF ~allServe /\ ~early THEN w
+       ELSE IF u.form = "generation"
+            THEN Enter(IF u.trialBegan THEN OnRecords(w, PreviousRecords(w), "rolled_back") ELSE w,
+                       "rolled_back")
+            ELSE LET w1 == IF ~u.tdraining THEN DrainTargets(SetU(w, "tdraining", TRUE)) ELSE w
+                 IN IF U(w1).tleft # DOMAIN u.targets THEN (IF early THEN Enter(w1, "rolled_back") ELSE w1)
+                    ELSE LET w2 == StopAll(w1, u.targets)
+                             retire == U(w2).retire \cup {u.te}
+                             r == RetireEverywhere(SetU(w2, "retire", {}), retire)
+                             hosts == {u.targets[j].host : j \in DOMAIN u.targets}
+                         IN Enter(GrowOn(r.w, hosts, u.nodes), "rolled_back")
+
+\* `roll_back`: the switch run back, `failed` the index of the engine that is the failure
+\* (0 for none).
 RollBack(w, failed) ==
     IF U(w).phase = "switching" /\ U(w).back THEN w
     ELSE
     LET w1 == Enter(SetU(SetU(w, "failed", TRUE), "back", TRUE), "switching")
         u == U(w1)
     IN IF u.form = "generation"
-       THEN LET RECURSIVE G(_, _)
-                G(x, i) == IF i > Len(u.nodes) THEN x
-                           ELSE G(IF i = failed THEN SetU(x, "acked", U(x).acked \cup {i})
-                                  ELSE Cmd(x, u.nodes[i], "rollback"), i + 1)
-            IN Progress(G(w1, 1))
+       THEN LET w2 == FoldRange(Len(u.nodes), w1, LAMBDA x, i :
+                                  IF i = failed THEN SetU(x, "acked", U(x).acked \cup {i})
+                                  ELSE Cmd(x, u.nodes[i], "rollback"))
+            IN ProgressRollback(w2)
        ELSE LET w2 == SetRec(w1, u.te, "status", "released")
                 w3 == IF failed # 0 /\ failed \notin u.tleft
                       THEN Stop(SetU(w2, "tleft", u.tleft \cup {failed}), u.targets[failed].launch)
                       ELSE w2
                 \* The previous epoch first: one never drained serves on, one drained is
                 \* promoted again, one stopped or gone is started again by its owner.
-                RECURSIVE P(_, _, _)
-                P(x, i, still) ==
-                    IF i > Len(u.nodes) THEN [w |-> x, still |-> still]
-                    ELSE IF U(x).prevStopped \/ i \in U(x).prevExited
-                         THEN P(SetU(x, "relaunchDue", U(x).relaunchDue \cup {i}), i + 1, still)
-                         ELSE IF ~U(x).draining THEN P(x, i + 1, Append(still, i))
-                         ELSE IF i \in U(x).drained THEN P(PromotePrevious(x, i), i + 1, still)
-                         ELSE P(x, i + 1, still)
-                p == P(w3, 1, << >>)
-                RECURSIVE S(_, _)
-                S(x, is) == IF is = << >> THEN x ELSE S(PreviousServes(x, Head(is)), Tail(is))
-                w4 == S(p.w, p.still)
+                p == FoldRange(Len(u.nodes), [w |-> w3, still |-> << >>], LAMBDA st, i :
+                                 IF U(st.w).prevStopped \/ i \in U(st.w).prevExited
+                                 THEN [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i})]
+                                 ELSE IF ~U(st.w).draining
+                                 THEN [st EXCEPT !.still = Append(@, i)]
+                                 ELSE IF i \in U(st.w).drained
+                                 THEN [st EXCEPT !.w = PromotePrevious(@, i)]
+                                 ELSE st)
+                w4 == Fold(p.still, p.w, LAMBDA x, i : PreviousServes(x, i))
                 \* Hazard: the target's storage retired as soon as the rollback is decided.
                 w5 == IF "RetireEarly" \in Hazards
                       THEN LET r == RetireEverywhere(w4, {u.te}) IN r.w
                       ELSE w4
-            IN Progress(w5)
-
-(***************************************************************************)
-(* `progress_switch`, `progress_rollback`, `progress`.                     *)
-(***************************************************************************)
-RECURSIVE DrainNodes(_, _)
-DrainNodes(w, i) ==
-    IF i > Len(U(w).nodes) THEN w
-    ELSE DrainNodes(IF i \in U(w).drained THEN w
-                    ELSE DrainCmd(w, U(w).nodes[i], U(w).nodes[i].epoch, DrainsAcross(U(w), U(w).nodes[i])),
-                    i + 1)
-RECURSIVE DrainTargets(_, _)
-DrainTargets(w, j) ==
-    IF j > Len(U(w).targets) THEN w
-    ELSE DrainTargets(IF j \in U(w).tleft THEN w
-                      ELSE DrainCmd(w, U(w).targets[j], U(w).te, GrowsAcross(U(w), U(w).targets[j])),
-                      j + 1)
+            IN ProgressRollback(w5)
 
 ProgressSwitch(w) ==
     LET u == U(w)
         w1 == IF u.form = "epoch" /\ ~u.draining /\ u.tserving = DOMAIN u.targets
-              THEN DrainNodes(SetU(w, "draining", TRUE), 1) ELSE w
+              THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
         u1 == U(w1)
         done == IF u.form = "epoch" THEN u1.draining /\ u1.drained = DOMAIN u1.nodes
                 ELSE u1.acked = DOMAIN u1.nodes
@@ -345,24 +343,6 @@ ProgressSwitch(w) ==
                               THEN StopAll(SetU(w3, "prevStopped", TRUE), U(w3).nodes)
                               ELSE w3
                     IN IF U(w4).commitAsked THEN Committed(SetU(w4, "commitAsked", FALSE)) ELSE w4
-
-ProgressRollback(w) ==
-    LET u == U(w)
-        allServe == u.acked = DOMAIN u.nodes
-        early == "EarlyRolledBack" \in Hazards
-    \* Hazard `EarlyRolledBack`: the rollback ends once it is decided, whatever the engines
-    \* acknowledged and whichever targets still run.
-    IN IF ~allServe /\ ~early THEN w
-       ELSE IF u.form = "generation"
-            THEN Enter(IF u.trialBegan THEN OnRecords(w, PreviousRecords(w), "rolled_back") ELSE w,
-                       "rolled_back")
-            ELSE LET w1 == IF ~u.tdraining THEN DrainTargets(SetU(w, "tdraining", TRUE), 1) ELSE w
-                 IN IF U(w1).tleft # DOMAIN u.targets THEN (IF early THEN Enter(w1, "rolled_back") ELSE w1)
-                    ELSE LET w2 == StopAll(w1, u.targets)
-                             retire == U(w2).retire \cup {u.te}
-                             r == RetireEverywhere(SetU(w2, "retire", {}), retire)
-                             hosts == {u.targets[j].host : j \in DOMAIN u.targets}
-                         IN Enter(GrowOn(r.w, hosts, u.nodes), "rolled_back")
 
 Progress(w) ==
     LET u == U(w)
@@ -485,16 +465,13 @@ Exit(w, host, launch) ==
                ELSE IF u.phase = "trial" /\ u.prevStopped THEN KeepWeights(w1, i)
                ELSE w1
 
-RECURSIVE Events(_, _)
 \* `Update::advance`: each event while the update has not ended, then `progress`.
 Events(w, es) ==
-    IF es = << >> THEN w
-    ELSE IF Ended(U(w).phase) THEN w
-    ELSE LET e == Head(es)
-             w1 == CASE e.k = "hello" -> Hello(w, e.host, e.launch, e.build)
-                     [] e.k = "report" -> ReportArrived(w, e.host, e.launch, e.r)
-                     [] e.k = "exit" -> Exit(w, e.host, e.launch)
-         IN Events(w1, Tail(es))
+    Fold(es, w, LAMBDA x, e :
+           IF Ended(U(x).phase) THEN x
+           ELSE CASE e.k = "hello" -> Hello(x, e.host, e.launch, e.build)
+                  [] e.k = "report" -> ReportArrived(x, e.host, e.launch, e.r)
+                  [] e.k = "exit" -> Exit(x, e.host, e.launch))
 
 Advance(w, es) ==
     IF Ended(U(Events(w, es)).phase) THEN Events(w, es) ELSE Progress(Events(w, es))
@@ -502,23 +479,21 @@ Advance(w, es) ==
 (***************************************************************************)
 (* Starting an update (`Update::start`).                                  *)
 (***************************************************************************)
-RECURSIVE PrepareEach(_, _)
-PrepareEach(w, ns) == IF ns = << >> THEN w ELSE PrepareEach(Cmd(w, Head(ns), "prepare"), Tail(ns))
+PrepareEach(w, ns) == Fold(ns, w, LAMBDA x, n : Cmd(x, n, "prepare"))
 
-RECURSIVE SpawnTargets(_, _)
 \* Each target spawned in turn; a refused spawn abandons the update.
 SpawnTargets(w, ls) ==
-    IF ls = << >> THEN [w |-> w, err |-> FALSE]
-    ELSE LET l == Head(ls)
-             refused == [k |-> "spawn", launch |-> l.launch] \in w.refuse
-             w1 == Send(w, [k |-> "spawn", launch |-> l.launch, refused |-> refused])
-         IN IF refused THEN [w |-> w1, err |-> TRUE]
-            ELSE SpawnTargets(SetU(w1, "targets",
-                                   Append(U(w1).targets,
-                                          [launch |-> l.launch, host |-> l.host, head |-> l.head,
-                                           layout |-> l.layout, epoch |-> l.epoch, scopes |-> l.scopes,
-                                           gen |-> 0, shares |-> "none"])),
-                              Tail(ls))
+    Fold(ls, [w |-> w, err |-> FALSE], LAMBDA st, l :
+           IF st.err THEN st
+           ELSE LET refused == [k |-> "spawn", launch |-> l.launch] \in st.w.refuse
+                    w1 == Send(st.w, [k |-> "spawn", launch |-> l.launch, refused |-> refused])
+                IN IF refused THEN [w |-> w1, err |-> TRUE]
+                   ELSE [w |-> SetU(w1, "targets",
+                                    Append(U(w1).targets,
+                                           [launch |-> l.launch, host |-> l.host, head |-> l.head,
+                                            layout |-> l.layout, epoch |-> l.epoch, scopes |-> l.scopes,
+                                            gen |-> 0, shares |-> "none"])),
+                         err |-> FALSE])
 
 PrepareEpoch(w) ==
     LET u == U(w)
@@ -617,10 +592,7 @@ ApplyUpdate(w, input) ==
 
 AdvanceUpdater(w, es) ==
     IF w.d.active THEN Settle(Advance(w, es))
-    ELSE LET RECURSIVE R(_, _)
-             R(x, s) == IF s = << >> THEN x
-                        ELSE R(IF Head(s).k = "report" THEN RefuseRoom(x, Head(s).launch, Head(s).r) ELSE x, Tail(s))
-         IN R(w, es)
+    ELSE Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x)
 
 OnUpdate(w, Op(_)) == IF w.d.active THEN Settle(Op(w)) ELSE w
 

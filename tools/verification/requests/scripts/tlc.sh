@@ -5,8 +5,9 @@ T=${TLA_TOOLS:-/workspace/dev/tools/tla}
 config=$1; shift; [ "${1:-}" = "--" ] && shift
 here=$(cd "$(dirname "$0")/.." && pwd)
 logs=${TLC_LOGS:-$(cd "$here/../../.." && pwd)/artifacts/verification/requests}; mkdir -p "$logs"
-cd "$here/configs"
-cfg="$here/configs/$config.cfg"; name="$config"; spec="$config.tla"; live=()
+configs=${TLC_CONFIGS:-$here/configs}
+cd "$configs"
+cfg="$configs/$config.cfg"; name="$config"; spec="$config.tla"; live=()
 if [ -n "${LIVE:-}" ]; then
     name="${config}Live"; spec="$logs/$name.tla"; live=(-lncheck final)
     printf -- '---- MODULE %s ----\nEXTENDS %s, RequestsLiveness\n====\n' "$name" "$config" > "$spec"
