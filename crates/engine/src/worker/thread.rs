@@ -704,9 +704,29 @@ impl Thread {
     /// applies V1 read-only/read-write VMM protection transitions for published/private blocks.
     fn write_tables(&mut self) -> Result<()> {
         let changes = self.tables.take_changes();
-        let protections = self.tables.take_protections();
+        let mut protections = self.tables.take_protections();
+        for change in &changes {
+            if change.reset
+                && let Some(run) = change.run
+            {
+                protections.push((run, true));
+            }
+        }
         if changes.is_empty() && protections.is_empty() {
             return Ok(());
+        }
+
+        // `cuMemSetAccess` modifies GPU MMU page-table entries synchronously without stream
+        // ordering in both directions (`ReadWrite -> ReadOnly` and `ReadOnly -> ReadWrite`). When
+        // any mapped segment will flip protection, drain all in-flight pipelined batches and
+        // copies first so no running kernel accesses a segment during TLB invalidation.
+        if !protections.is_empty()
+            && self
+                .runners
+                .iter_mut()
+                .any(|runner| runner.will_change_protection(&protections))
+        {
+            self.settle()?;
         }
 
         for runner in &mut self.runners {
@@ -765,6 +785,29 @@ impl Thread {
                     routes.push((request, None, false));
                 }
             }
+        }
+
+        // If any copy destination requires flipping a `ReadOnly` VMM segment back to `ReadWrite`,
+        // settle all in-flight pipelined batches and copies across the device first so
+        // `cuMemSetAccess` never invalidates TLBs under a concurrent kernel.
+        let dest_protections: Vec<(storage::runtime::Run, bool)> = given
+            .values()
+            .flat_map(|copies| copies.iter())
+            .flat_map(|copy| copy.runs.iter())
+            .map(|&(_, to)| (to, true))
+            .collect();
+        if !dest_protections.is_empty()
+            && self
+                .runners
+                .iter_mut()
+                .any(|runner| runner.will_change_protection(&dest_protections))
+            && let Err(error) = self.settle()
+        {
+            tracing::warn!(
+                device = ?self.device,
+                %error,
+                "settling in-flight work before copy V1 protection update failed"
+            );
         }
 
         // Each runner issues its copies in one call, in the order they were queued.

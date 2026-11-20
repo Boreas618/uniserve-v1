@@ -80,10 +80,25 @@ pub fn execute(sql: &str, snapshot: &Snapshot) -> Result<Vec<Value>, String> {
     execute_at(sql, snapshot, now_nanos())
 }
 
+/// Executes a pre-parsed read-only SQL [`Statement`] over `snapshot`.
+pub fn execute_statement(stmt: &Statement, snapshot: &Snapshot) -> Result<Vec<Value>, String> {
+    execute_statement_at(stmt, snapshot, now_nanos())
+}
+
 /// Executes a read-only SQL query over `snapshot` with `now()` pinned to `now_ns` (nanoseconds
 /// since the Unix epoch).
 pub fn execute_at(sql: &str, snapshot: &Snapshot, now_ns: i64) -> Result<Vec<Value>, String> {
-    match parse(sql)? {
+    let stmt = parse(sql)?;
+    execute_statement_at(&stmt, snapshot, now_ns)
+}
+
+/// Executes a pre-parsed read-only SQL [`Statement`] with `now()` pinned to `now_ns`.
+pub fn execute_statement_at(
+    stmt: &Statement,
+    snapshot: &Snapshot,
+    now_ns: i64,
+) -> Result<Vec<Value>, String> {
+    match stmt {
         Statement::ShowTables => Ok(vec![json!({"table": "stats"}), json!({"table": "events"})]),
         Statement::ShowColumns(table) => match table.to_ascii_lowercase().as_str() {
             "stats" => Ok(vec![
@@ -101,9 +116,11 @@ pub fn execute_at(sql: &str, snapshot: &Snapshot, now_ns: i64) -> Result<Vec<Val
                 json!({"column": "fields", "type": "Map<Utf8, Utf8>"}),
                 json!({"column": "revision", "type": "UInt64"}),
             ]),
-            other => Err(format!("unknown table `{other}` (expected `stats` or `events`)")),
+            other => Err(format!(
+                "unknown table `{other}` (expected `stats` or `events`)"
+            )),
         },
-        Statement::Select(select) => exec_select(&select, snapshot, now_ns),
+        Statement::Select(select) => exec_select(select, snapshot, now_ns),
     }
 }
 

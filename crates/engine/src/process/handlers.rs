@@ -50,28 +50,84 @@ impl HandlerHostObject for SharedContext {
 }
 
 impl ObservationObject for SharedContext {
-    fn stats_snapshot(&self, _names: &[String]) -> uniserve::Result<Vec<u8>> {
+    fn stats_snapshot(&self, names: &[String]) -> uniserve::Result<Vec<u8>> {
         let data = lock(&self.0).stats_json.clone();
         if data.is_empty() {
-            Ok(b"[]".to_vec())
-        } else {
-            Ok(data)
+            return Ok(b"[]".to_vec());
         }
+        if names.is_empty() {
+            return Ok(data);
+        }
+        Ok(filter_stats_json(&data, names))
     }
 
     fn events_snapshot(
         &self,
-        _kinds: &[String],
-        _after_id: u64,
-        _limit: u32,
+        kinds: &[String],
+        after_id: u64,
+        limit: u32,
     ) -> uniserve::Result<Vec<u8>> {
         let data = lock(&self.0).events_json.clone();
         if data.is_empty() {
-            Ok(b"[]".to_vec())
-        } else {
-            Ok(data)
+            return Ok(b"[]".to_vec());
         }
+        if kinds.is_empty() && after_id == 0 && limit == 0 {
+            return Ok(data);
+        }
+        Ok(filter_events_json(&data, kinds, after_id, limit))
     }
+}
+
+/// Filters a serialized `stats` JSON array in native Rust before crossing into wasm linear memory,
+/// keeping only rows whose `"name"` appears in `names`.
+fn filter_stats_json(data: &[u8], names: &[String]) -> Vec<u8> {
+    let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else {
+        return data.to_vec();
+    };
+    let filtered: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|row| {
+            row.get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| names.iter().any(|want| want == name))
+        })
+        .collect();
+    serde_json::to_vec(&filtered).unwrap_or_else(|_| b"[]".to_vec())
+}
+
+/// Filters a serialized `events` JSON array in native Rust by `after_id`, `kinds`, and `limit`
+/// before crossing into wasm linear memory.
+fn filter_events_json(data: &[u8], kinds: &[String], after_id: u64, limit: u32) -> Vec<u8> {
+    let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else {
+        return data.to_vec();
+    };
+    let iter = rows.into_iter().filter(|row| {
+        if after_id > 0 {
+            let id = row
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if id <= after_id {
+                return false;
+            }
+        }
+        if !kinds.is_empty() {
+            let matches_kind = row
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| kinds.iter().any(|want| want == kind));
+            if !matches_kind {
+                return false;
+            }
+        }
+        true
+    });
+    let filtered: Vec<serde_json::Value> = if limit > 0 {
+        iter.take(limit as usize).collect()
+    } else {
+        iter.collect()
+    };
+    serde_json::to_vec(&filtered).unwrap_or_else(|_| b"[]".to_vec())
 }
 
 /// Outcome of passing raw connection bytes through [`HandlerHost::accept`].
@@ -365,5 +421,33 @@ mod tests {
             }
             other => panic!("expected Compute frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn observation_snapshot_filters_stats_by_name_and_events_by_kind_id_limit() {
+        let stats = br#"[
+            {"time":1,"name":"uniserve_requests_admitted_total","labels":{},"value":1.0,"revision":1},
+            {"time":2,"name":"uniserve_requests_running","labels":{},"value":0.0,"revision":1},
+            {"time":3,"name":"uniserve_requests_admitted_total","labels":{},"value":2.0,"revision":2}
+        ]"#;
+        let filtered_stats = filter_stats_json(stats, &["uniserve_requests_admitted_total".into()]);
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&filtered_stats).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(
+            parsed
+                .iter()
+                .all(|r| r["name"] == "uniserve_requests_admitted_total")
+        );
+
+        let events = br#"[
+            {"id":1,"time":10,"kind":"request","labels":{},"fields":{},"revision":1},
+            {"id":2,"time":20,"kind":"log","labels":{},"fields":{},"revision":1},
+            {"id":3,"time":30,"kind":"request","labels":{},"fields":{},"revision":1},
+            {"id":4,"time":40,"kind":"request","labels":{},"fields":{},"revision":1}
+        ]"#;
+        let filtered_events = filter_events_json(events, &["request".into()], 1, 1);
+        let parsed_ev: Vec<serde_json::Value> = serde_json::from_slice(&filtered_events).unwrap();
+        assert_eq!(parsed_ev.len(), 1);
+        assert_eq!(parsed_ev[0]["id"], 3);
     }
 }

@@ -171,21 +171,45 @@ fn hf_hub_offline() -> bool {
         .is_some_and(|value| matches!(value.as_str(), "1" | "ON" | "YES" | "TRUE"))
 }
 
+/// Candidate Hugging Face Hub cache directories in lookup order: explicit `HF_HUB_CACHE` /
+/// `HF_HOME` / `XDG_CACHE_HOME` first, then `$HOME/.cache/huggingface/hub` as fallback when
+/// `XDG_CACHE_HOME` is redirected per-worker.
+fn hf_hub_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(primary) = hf_hub_cache() {
+        dirs.push(primary);
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let fallback = Path::new(&home).join(".cache").join("huggingface").join("hub");
+        if !dirs.contains(&fallback) {
+            dirs.push(fallback);
+        }
+    }
+    dirs
+}
+
 /// Resolves a Hugging Face repository spec against the local Hub cache without invoking network
 /// code.
 fn resolve_cached_hub(spec: &HubAssetSpec) -> Option<PathBuf> {
-    let cache = hf_hub_cache()?;
-    let repo_dir = cache.join(spec.folder_name());
-    let commit = if is_commit_sha(&spec.revision) {
-        spec.revision.clone()
-    } else {
-        std::fs::read_to_string(repo_dir.join("refs").join(&spec.revision))
-            .ok()?
-            .trim()
-            .to_owned()
-    };
-    let snapshot = spec.within(repo_dir.join("snapshots").join(commit));
-    snapshot.is_dir().then_some(snapshot)
+    for cache in hf_hub_cache_dirs() {
+        let repo_dir = cache.join(spec.folder_name());
+        let commit = if is_commit_sha(&spec.revision) {
+            spec.revision.clone()
+        } else {
+            let Ok(text) = std::fs::read_to_string(repo_dir.join("refs").join(&spec.revision))
+            else {
+                continue;
+            };
+            text.trim().to_owned()
+        };
+        let snapshot = spec.within(repo_dir.join("snapshots").join(commit));
+        if snapshot.is_dir() {
+            return Some(snapshot);
+        }
+    }
+    None
 }
 
 /// Resolves a checkpoint from local disk or the local Hugging Face cache only (no subprocess).

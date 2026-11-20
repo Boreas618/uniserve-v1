@@ -7,14 +7,17 @@
 pub mod engine;
 pub mod parser;
 
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use uniserve::handler::{Handler, Output, http};
 use uniserve::request::{Action, Request};
 
 pub use engine::{
     EventRow, HistogramBucket, HistogramValue, Snapshot, StatRow, execute, execute_at,
+    execute_statement,
 };
+use parser::{BinaryOp, Expr, SelectItem, SelectStmt, Statement};
 
 /// The `/admin/query` SQL handler.
 pub struct SqlQuery;
@@ -22,15 +25,6 @@ pub struct SqlQuery;
 /// Registers the `/admin/query` SQL handler.
 pub fn register() {
     uniserve::register::handler("/admin/query", SqlQuery);
-}
-
-/// Wire JSON schema returned by `ObservationObject::stats_snapshot` and `events_snapshot`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct TablesPayload {
-    #[serde(default)]
-    stats: Vec<StatRow>,
-    #[serde(default)]
-    events: Vec<EventRow>,
 }
 
 fn error_response(status: u16, code: &str, message: impl Into<String>) -> http::Response {
@@ -131,6 +125,28 @@ pub fn extract_sql(req: &http::Request) -> Result<String, http::Response> {
     }
 }
 
+fn format_rows_response(req: &http::Request, rows: Vec<Value>) -> http::Response {
+    let wants_sse = req
+        .header("accept")
+        .is_some_and(|accept| accept.contains("text/event-stream"));
+    if wants_sse {
+        let mut body = Vec::new();
+        let payload = Value::Array(rows).to_string();
+        body.extend_from_slice(b"data: ");
+        body.extend_from_slice(payload.as_bytes());
+        body.extend_from_slice(b"\n\n");
+        http::Response::new(200)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .body(body)
+    } else {
+        let body = Value::Array(rows).to_string().into_bytes();
+        http::Response::new(200)
+            .header("content-type", "application/json")
+            .body(body)
+    }
+}
+
 impl SqlQuery {
     /// Executes `/admin/query` against `snapshot` and formats an HTTP response (JSON or SSE).
     pub fn handle_http(&self, req: &http::Request, snapshot: &Snapshot) -> http::Response {
@@ -142,42 +158,198 @@ impl SqlQuery {
             Ok(rows) => rows,
             Err(error) => return error_response(400, "sql_error", error),
         };
-        let wants_sse = req
-            .header("accept")
-            .is_some_and(|accept| accept.contains("text/event-stream"));
-        if wants_sse {
-            let mut body = Vec::new();
-            let payload = Value::Array(rows).to_string();
-            body.extend_from_slice(b"data: ");
-            body.extend_from_slice(payload.as_bytes());
-            body.extend_from_slice(b"\n\n");
-            http::Response::new(200)
-                .header("content-type", "text/event-stream")
-                .header("cache-control", "no-cache")
-                .body(body)
-        } else {
-            let body = Value::Array(rows).to_string().into_bytes();
-            http::Response::new(200)
-                .header("content-type", "application/json")
-                .body(body)
+        format_rows_response(req, rows)
+    }
+}
+
+/// Which observation tables and pushed-down filter literals a parsed SQL statement needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TableDemand {
+    stats: bool,
+    stats_names: Option<BTreeSet<String>>,
+    events: bool,
+    event_kinds: Option<BTreeSet<String>>,
+}
+
+impl Default for TableDemand {
+    fn default() -> Self {
+        Self {
+            stats: false,
+            stats_names: Some(BTreeSet::new()),
+            events: false,
+            event_kinds: Some(BTreeSet::new()),
         }
     }
 }
 
-fn load_snapshot() -> Snapshot {
-    let stats = uniserve::base::observation_stats(&[])
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<StatRow>>(&bytes).ok())
-        .unwrap_or_default();
-    let events = uniserve::base::observation_events(&[], 0, 65_536)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<EventRow>>(&bytes).ok())
-        .unwrap_or_default();
-    let payload = TablesPayload { stats, events };
-    Snapshot {
-        stats: payload.stats,
-        events: payload.events,
+impl TableDemand {
+    fn for_statement(stmt: &Statement) -> Self {
+        let mut demand = Self::default();
+        if let Statement::Select(select) = stmt {
+            demand.visit_select(select);
+        }
+        demand
     }
+
+    fn visit_select(&mut self, select: &SelectStmt) {
+        match select.from.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("stats") => {
+                self.stats = true;
+                match extract_column_literals(select.filter.as_ref(), "name") {
+                    Some(names) => {
+                        if let Some(acc) = &mut self.stats_names {
+                            acc.extend(names);
+                        }
+                    }
+                    None => self.stats_names = None,
+                }
+            }
+            Some("events") => {
+                self.events = true;
+                match extract_column_literals(select.filter.as_ref(), "kind") {
+                    Some(kinds) => {
+                        if let Some(acc) = &mut self.event_kinds {
+                            acc.extend(kinds);
+                        }
+                    }
+                    None => self.event_kinds = None,
+                }
+            }
+            _ => {}
+        }
+        for item in &select.projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.visit_expr(expr);
+            }
+        }
+        if let Some(filter) = &select.filter {
+            self.visit_expr(filter);
+        }
+        for expr in &select.group_by {
+            self.visit_expr(expr);
+        }
+        for item in &select.order_by {
+            self.visit_expr(&item.expr);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::ScalarSubquery(sub) => self.visit_select(sub),
+            Expr::MapIndex { map, key } => {
+                self.visit_expr(map);
+                self.visit_expr(key);
+            }
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. } => self.visit_expr(expr),
+            Expr::Binary { left, right, .. } => {
+                self.visit_expr(left);
+                self.visit_expr(right);
+            }
+            Expr::InList { expr, list, .. } => {
+                self.visit_expr(expr);
+                for item in list {
+                    self.visit_expr(item);
+                }
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    self.visit_expr(arg);
+                }
+            }
+            Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String(_) | Expr::Ident(_) => {}
+        }
+    }
+}
+
+fn is_ident(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Ident(ident) if ident.eq_ignore_ascii_case(name))
+}
+
+/// Extracts a sound finite superset of string literal values that `column` must equal for `filter`
+/// to hold, or `None` when the predicate does not constrain `column` to string literals.
+fn extract_column_literals(filter: Option<&Expr>, column: &str) -> Option<BTreeSet<String>> {
+    let expr = filter?;
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => extract_column_literals(Some(left), column)
+            .or_else(|| extract_column_literals(Some(right), column)),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => {
+            let mut lhs = extract_column_literals(Some(left), column)?;
+            let rhs = extract_column_literals(Some(right), column)?;
+            lhs.extend(rhs);
+            Some(lhs)
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => {
+            if is_ident(left, column)
+                && let Expr::String(lit) = right.as_ref()
+            {
+                return Some(BTreeSet::from([lit.clone()]));
+            }
+            if is_ident(right, column)
+                && let Expr::String(lit) = left.as_ref()
+            {
+                return Some(BTreeSet::from([lit.clone()]));
+            }
+            None
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if is_ident(expr, column) && !list.is_empty() => {
+            let mut out = BTreeSet::new();
+            for item in list {
+                let Expr::String(lit) = item else {
+                    return None;
+                };
+                out.insert(lit.clone());
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn load_snapshot_for(stmt: &Statement) -> Snapshot {
+    let demand = TableDemand::for_statement(stmt);
+    let stats = if demand.stats {
+        let names: Vec<String> = demand
+            .stats_names
+            .map(|set| set.into_iter().collect())
+            .unwrap_or_default();
+        uniserve::base::observation_stats(&names)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<StatRow>>(&bytes).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let events = if demand.events {
+        let kinds: Vec<String> = demand
+            .event_kinds
+            .map(|set| set.into_iter().collect())
+            .unwrap_or_default();
+        uniserve::base::observation_events(&kinds, 0, 65_536)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<EventRow>>(&bytes).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Snapshot { stats, events }
 }
 
 impl Handler for SqlQuery {
@@ -185,8 +357,19 @@ impl Handler for SqlQuery {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
-        let snapshot = load_snapshot();
-        let response = self.handle_http(&req, &snapshot);
+        let response = match extract_sql(&req) {
+            Err(resp) => resp,
+            Ok(sql) => match parser::parse(&sql) {
+                Err(error) => error_response(400, "sql_error", error),
+                Ok(stmt) => {
+                    let snapshot = load_snapshot_for(&stmt);
+                    match execute_statement(&stmt, &snapshot) {
+                        Ok(rows) => format_rows_response(&req, rows),
+                        Err(error) => error_response(400, "sql_error", error),
+                    }
+                }
+            },
+        };
         Ok(Some((consumed, Request::reply(response.to_http1_bytes()))))
     }
 
@@ -524,5 +707,40 @@ mod tests {
                 json!({"time": t_second, "labels": {"replica": "0"}, "fields": {"seq": "2"}}),
             ]
         );
+    }
+
+    #[test]
+    fn table_demand_pushes_down_table_and_literal_filters_soundly() {
+        let demand = |sql: &str| TableDemand::for_statement(&parser::parse(sql).unwrap());
+
+        let show = demand("SHOW TABLES");
+        assert!(!show.stats && !show.events);
+
+        let clock = demand("SELECT CAST(now() AS BIGINT) AS now");
+        assert!(!clock.stats && !clock.events);
+
+        let gauge = demand(
+            "SELECT labels, value FROM stats \
+             WHERE name = 'uniserve_requests_admitted_total' \
+             AND time = (SELECT MAX(time) FROM stats WHERE name = 'uniserve_requests_admitted_total')",
+        );
+        assert!(gauge.stats && !gauge.events);
+        assert_eq!(
+            gauge.stats_names,
+            Some(BTreeSet::from(["uniserve_requests_admitted_total".to_owned()]))
+        );
+
+        let ev = demand(
+            "SELECT kind FROM events WHERE kind IN ('request', 'process') AND revision > 0",
+        );
+        assert!(!ev.stats && ev.events);
+        assert_eq!(
+            ev.event_kinds,
+            Some(BTreeSet::from(["process".to_owned(), "request".to_owned()]))
+        );
+
+        // Unconstrained OR must fall back to loading all stats rows.
+        let wide = demand("SELECT value FROM stats WHERE name = 'a' OR value > 1");
+        assert!(wide.stats && wide.stats_names.is_none());
     }
 }

@@ -87,6 +87,13 @@ pub enum EngineOp {
         capabilities: Vec<u8>,
         stats_json: Vec<u8>,
         events_json: Vec<u8>,
+        slots: Vec<wire::ReplicaSlot>,
+    },
+    /// Formats one or more timestamped scheduler events for a compute request through the engine's
+    /// `ChatEngine`, `Handler::respond` probes, and wasm protocol `Handler`.
+    FormatEvents {
+        session: Vec<u8>,
+        events: Vec<wire::TimedEvent>,
     },
 }
 
@@ -107,6 +114,16 @@ pub enum EngineReply {
         consumed: usize,
         response: Vec<u8>,
         close_after: bool,
+        compute: Option<wire::ComputeTask>,
+    },
+    FormattedEvents {
+        session: Vec<u8>,
+        response: Vec<u8>,
+        stop_matched: bool,
+        ack_tokens: Option<u32>,
+        finished: bool,
+        failed: bool,
+        samples: Vec<proto::report::Sample>,
     },
 }
 
@@ -904,6 +921,7 @@ impl EngineClient {
                 capabilities,
                 stats_json,
                 events_json,
+                slots,
             } => {
                 self.handle_bytes(
                     connection,
@@ -912,12 +930,20 @@ impl EngineClient {
                     capabilities,
                     stats_json,
                     events_json,
+                    slots,
                 )
                 .await
+            }
+            EngineOp::FormatEvents { session, events } => {
+                self.format_events(session, events).await
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the wire HandleBytes request fields"
+    )]
     async fn handle_bytes(
         &self,
         connection: u64,
@@ -926,6 +952,7 @@ impl EngineClient {
         capabilities: Vec<u8>,
         stats_json: Vec<u8>,
         events_json: Vec<u8>,
+        slots: Vec<wire::ReplicaSlot>,
     ) -> Result<EngineReply, String> {
         match self
             .ask(move |id| {
@@ -937,6 +964,7 @@ impl EngineClient {
                     capabilities,
                     stats_json,
                     events_json,
+                    slots,
                 })
             })
             .await?
@@ -946,8 +974,49 @@ impl EngineClient {
                 consumed: usize::try_from(handled.consumed).unwrap_or(0),
                 response: handled.response,
                 close_after: handled.close_after,
+                compute: handled.compute,
             }),
             other => Err(unexpected("handle_bytes", other)),
+        }
+    }
+
+    async fn format_events(
+        &self,
+        session: Vec<u8>,
+        events: Vec<wire::TimedEvent>,
+    ) -> Result<EngineReply, String> {
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::FormatEvents(wire::FormatEvents {
+                    id,
+                    session,
+                    events,
+                })
+            })
+            .await?
+        {
+            Some(wire::operated::Reports::FormattedEvents(formatted)) => {
+                let samples = formatted
+                    .samples
+                    .into_iter()
+                    .map(|sample| proto::report::Sample {
+                        kind: sample.kind,
+                        name: sample.name,
+                        labels: sample.labels.into_iter().collect(),
+                        value: sample.value,
+                    })
+                    .collect();
+                Ok(EngineReply::FormattedEvents {
+                    session: formatted.session,
+                    response: formatted.response,
+                    stop_matched: formatted.stop_matched,
+                    ack_tokens: formatted.ack_tokens,
+                    finished: formatted.finished,
+                    failed: formatted.failed,
+                    samples,
+                })
+            }
+            other => Err(unexpected("format_events", other)),
         }
     }
 

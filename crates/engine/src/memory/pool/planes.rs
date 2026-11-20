@@ -703,11 +703,48 @@ impl Planes {
         if runs.is_empty() {
             return Ok(());
         }
+        let ordered: Vec<(u32, u32, bool)> = runs
+            .iter()
+            .map(|&(first, count)| (first, count, private))
+            .collect();
+        self.apply_unit_protections(&ordered)
+    }
+
+    /// Reports whether applying ordered `(first, count, private)` transitions would change the
+    /// hardware VMM protection (`cuMemSetAccess`) of at least one currently-mapped segment in
+    /// either direction (`ReadWrite -> ReadOnly` or `ReadOnly -> ReadWrite`), so the caller can
+    /// drain in-flight device work before mutating GPU page-table entries.
+    pub(crate) fn will_change_protections(&self, transitions: &[(u32, u32, bool)]) -> bool {
+        let Some(device) = self.device.as_ref() else {
+            return false;
+        };
+        let Some(segments) = device.segments.as_ref() else {
+            return false;
+        };
+        let seg_units: Vec<u32> = segments.segments.iter().map(|s| s.units).collect();
+        segment_protection_changes(
+            &device.unit_private,
+            &device.segment_readonly,
+            &seg_units,
+            segments.released_from as usize,
+            transitions,
+        )
+    }
+
+    /// Applies ordered `(first, count, private)` writability transitions to `unit_private` and
+    /// reconciles each mapped VMM segment's hardware protection in a single pass.
+    pub(crate) fn apply_unit_protections(
+        &mut self,
+        transitions: &[(u32, u32, bool)],
+    ) -> Result<()> {
+        if transitions.is_empty() {
+            return Ok(());
+        }
         let Some(device) = self.device.as_mut() else {
             return Ok(());
         };
         let total = device.unit_private.len();
-        for &(first, count) in runs {
+        for &(first, count, private) in transitions {
             let start = first as usize;
             let end = start.saturating_add(count as usize).min(total);
             for slot in &mut device.unit_private[start..end] {
@@ -727,6 +764,13 @@ impl Planes {
                 let any_private = device.unit_private[cursor..seg_end].iter().any(|&p| p);
                 let want_readonly = !any_private;
                 if device.segment_readonly[seg] != want_readonly {
+                    tracing::debug!(
+                        seg,
+                        units_start = cursor,
+                        units_end = seg_end,
+                        want_readonly,
+                        "V1 segment protection transition"
+                    );
                     let protection = if want_readonly {
                         Protection::ReadOnly
                     } else {
@@ -1034,16 +1078,72 @@ impl Planes {
         }))
     }
 
-    /// Updates `released_from` once a [`SplitRestore`] completed successfully.
+    /// Updates `released_from` once a [`SplitRestore`] completed successfully, resetting host
+    /// protection tracking for the newly restored `ReadWrite` segments.
     pub(crate) fn commit_restore(&mut self, held: u32) {
-        if let Some(segments) = self
-            .device
-            .as_mut()
-            .and_then(|device| device.segments.as_mut())
+        if let Some(device) = self.device.as_mut()
+            && let Some(segments) = device.segments.as_mut()
         {
+            let old_held = segments.released_from as usize;
+            let new_held = held as usize;
+            if new_held > old_held {
+                let mut cursor = 0usize;
+                for (seg, info) in segments.segments.iter().enumerate() {
+                    let seg_end = cursor
+                        .saturating_add(info.units as usize)
+                        .min(device.unit_private.len());
+                    if seg >= old_held && seg < new_held {
+                        device.segment_readonly[seg] = false;
+                        for slot in &mut device.unit_private[cursor..seg_end] {
+                            *slot = true;
+                        }
+                    }
+                    cursor = seg_end;
+                }
+            }
             segments.released_from = held;
         }
     }
+}
+
+/// Computes whether applying `transitions` in chronological order to `unit_private` would change
+/// the hardware VMM protection (`ReadWrite <-> ReadOnly`) of any mapped (`seg < held`) segment.
+///
+/// CUDA `cuMemSetAccess` modifies GPU MMU page-table entries and performs synchronous TLB
+/// invalidation without stream ordering in both directions, so any transition requires draining
+/// in-flight device kernels first.
+fn segment_protection_changes(
+    unit_private: &[bool],
+    segment_readonly: &[bool],
+    segment_units: &[u32],
+    held: usize,
+    transitions: &[(u32, u32, bool)],
+) -> bool {
+    if transitions.is_empty() || held == 0 {
+        return false;
+    }
+    let total = unit_private.len();
+    let mut updated = unit_private.to_vec();
+    for &(first, count, private) in transitions {
+        let start = first as usize;
+        let end = start.saturating_add(count as usize).min(total);
+        for slot in &mut updated[start..end] {
+            *slot = private;
+        }
+    }
+    let mut cursor = 0usize;
+    for (seg, &units) in segment_units.iter().enumerate() {
+        let seg_end = cursor.saturating_add(units as usize).min(total);
+        if seg < held {
+            let any_private = updated[cursor..seg_end].iter().any(|&p| p);
+            let want_readonly = !any_private;
+            if segment_readonly[seg] != want_readonly {
+                return true;
+            }
+        }
+        cursor = seg_end;
+    }
+    false
 }
 
 /// Detached segment-release work returned by [`Planes::detach_release`] to run outside the cache
@@ -1587,5 +1687,73 @@ mod tests {
     fn a_pool_of_one_unit_is_refused() {
         let layout = CacheLayout::dense(16, 2, 1, 8, PrefixCacheDtype::BFloat16);
         assert!(Planes::meta(Arc::new(layout), 1).is_err());
+    }
+
+    /// Chronological transitions (`commit` followed by private reallocation of the same unit)
+    /// must not report a segment protection change, whereas flipping a mapped segment in either
+    /// direction (`ReadWrite -> ReadOnly` or `ReadOnly -> ReadWrite`) must report a change so the
+    /// worker settles in-flight batches before calling `cuMemSetAccess`.
+    #[test]
+    fn segment_protection_changes_respects_chronological_order() {
+        // Two segments of 4 units each: segment 0 holds padding unit 0 (stays private),
+        // segment 1 holds units 4..8.
+        let mut unit_private = vec![true; 8];
+        let segment_readonly = vec![false, false];
+        let seg_units = [4, 4];
+
+        // Committing units 4..7 leaves unit 7 private: no hardware protection change.
+        assert!(!segment_protection_changes(
+            &unit_private,
+            &segment_readonly,
+            &seg_units,
+            2,
+            &[(4, 3, false)],
+        ));
+
+        // Committing unit 7 then reallocating unit 7 in the same batch keeps segment 1 writable.
+        unit_private[4..7].fill(false);
+        assert!(!segment_protection_changes(
+            &unit_private,
+            &segment_readonly,
+            &seg_units,
+            2,
+            &[(7, 1, false), (7, 1, true)],
+        ));
+
+        // Committing unit 7 without reallocating downgrades mapped segment 1 to ReadOnly.
+        assert!(segment_protection_changes(
+            &unit_private,
+            &segment_readonly,
+            &seg_units,
+            2,
+            &[(7, 1, false)],
+        ));
+
+        // Reallocating any unit in a mapped ReadOnly segment upgrades it back to ReadWrite.
+        unit_private[7] = false;
+        assert!(segment_protection_changes(
+            &unit_private,
+            &[false, true],
+            &seg_units,
+            2,
+            &[(5, 1, true)],
+        ));
+
+        // If segment 1 already matches the target protection or is withdrawn (`held == 1`), no
+        // hardware protection change occurs.
+        assert!(!segment_protection_changes(
+            &unit_private,
+            &[false, true],
+            &seg_units,
+            2,
+            &[(7, 1, false)],
+        ));
+        assert!(!segment_protection_changes(
+            &unit_private,
+            &[false, true],
+            &seg_units,
+            1,
+            &[(5, 1, true)],
+        ));
     }
 }

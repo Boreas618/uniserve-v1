@@ -303,3 +303,62 @@ fn load_format_safetensors_opens_real_qwen3_moe_fixture_through_builtins() {
     assert_eq!(model.vocabulary(), 32);
     assert!(model.experts().is_some());
 }
+
+#[test]
+fn reload_under_meta_context_preserves_opened_device_tensors() {
+    // Regression guard: `OpsDevice::same_device` considers meta compatible with CUDA, so
+    // `is_meta_device` / `is_cuda_device` must inspect `Device::location()`.
+    assert!(super::host::is_meta_device(&ops::meta()));
+    assert!(!super::host::is_cuda_device(&ops::meta()));
+    assert!(!super::host::is_meta_device(&ops::cuda(0)));
+    assert!(super::host::is_cuda_device(&ops::cuda(0)));
+    assert!(!super::host::is_meta_device(&tensor::Device::Cpu));
+    assert!(!super::host::is_cuda_device(&tensor::Device::Cpu));
+
+    let checkpoint =
+        nn::Checkpoint::open(&testkit::fixtures::qwen3_moe_bf16()).expect("open fixture");
+    let store = nn::CpuWeights::new();
+    let weight_loader = loader(&checkpoint, &store).expect("safetensors loader");
+
+    let model = load_with_format(
+        None,
+        ("Qwen3MoeForCausalLM", &processing::qwen::QWEN3),
+        (&checkpoint, DeviceMesh::WHOLE, &ExpertOrder::new()),
+        &weight_loader,
+        &[],
+        "safetensors",
+    )
+    .expect("open qwen3 on CpuWeights");
+
+    // Enter ops::Context::meta(None) with launch recording enabled (identical to capture `examine`)
+    // and reload; `Model::open` must not leak meta tensors or pollute the recorded launch table.
+    crate::modules::kernels::ensure_base();
+    let meta_ctx = ops::Context::meta(None);
+    meta_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
+    meta_ctx.record_launches();
+    let _guard = meta_ctx.enter();
+
+    let mut loaded = service::lock(&model.instance.0);
+    model.reload(&mut loaded).expect("reload under meta context");
+
+    let leaked_launches = meta_ctx.take_launches();
+    assert!(
+        leaked_launches.is_empty(),
+        "reload under recording meta context leaked {} open launches into caller profile",
+        leaked_launches.len()
+    );
+
+    let handles = loaded.registry.objects().handles();
+    let mut meta_handles = Vec::new();
+    for handle in 0..1024u32 {
+        if let Some(super::host::Slot::Bound(tensor)) = super::host::slot_ref(handles, handle)
+            && super::host::is_meta_device(tensor.device())
+        {
+            meta_handles.push((handle, tensor.dims().to_vec(), tensor.dtype()));
+        }
+    }
+    assert!(
+        meta_handles.is_empty(),
+        "reload under meta context left meta tensors bound: {meta_handles:?}"
+    );
+}

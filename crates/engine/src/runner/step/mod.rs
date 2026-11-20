@@ -275,6 +275,9 @@ pub enum PageWork<'a> {
     /// ([`BlockTables::take_changes`]): the units the buffer pool allocated are reset and the
     /// pooled page tables' rows that changed are written, before the next forward reads them.
     Tables(&'a [Change]),
+    /// Queries whether applying these V1 transitions would change the hardware VMM protection
+    /// (`ReadWrite <-> ReadOnly`) of any currently-mapped segment, without mutating protections.
+    WillChangeProtection(&'a [(storage::runtime::Run, bool)], &'a Cell<bool>),
     /// Per-run writability transitions `(run, writable)` for V1 read-only VMM enforcement on
     /// published shared blocks (`specs/core.md` §3.3).
     Protect(&'a [(storage::runtime::Run, bool)]),

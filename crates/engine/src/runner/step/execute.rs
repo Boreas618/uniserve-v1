@@ -1200,6 +1200,19 @@ impl Runner for StepRunner {
         }
     }
 
+    fn will_change_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
+        if transitions.is_empty() {
+            return false;
+        }
+        let changes = Cell::new(false);
+        if let Some(hook) = self.page_work.as_mut()
+            && let Err(error) = hook(PageWork::WillChangeProtection(transitions, &changes))
+        {
+            tracing::warn!(%error, "the page-work hook did not report V1 protection change");
+        }
+        changes.get()
+    }
+
     fn protect_blocks(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> Result<()> {
         if transitions.is_empty() {
             return Ok(());

@@ -109,6 +109,11 @@ impl Observer {
         self.records.send_modify(|records| *records += 1);
     }
 
+    /// The device pages free on `scheduler` in its latest report, or `None` before its first.
+    pub(crate) fn free_pages(&self, scheduler: u32) -> Option<u64> {
+        service::lock(&self.free).get(&scheduler).copied()
+    }
+
     /// `epoch`'s rates over the `window` before now, from `since` on; `None` without a batch in
     /// it.
     pub(crate) fn rates(&self, epoch: u64, since: Instant, window: Duration) -> Option<Rates> {

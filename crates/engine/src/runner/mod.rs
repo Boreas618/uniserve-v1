@@ -463,6 +463,14 @@ pub trait Runner: Forward {
         Ok(())
     }
 
+    /// Reports whether applying `transitions` would change the hardware VMM protection
+    /// (`ReadWrite <-> ReadOnly`) of any mapped segment (`cuMemSetAccess`), requiring the worker
+    /// to settle in-flight device batches before mutating GPU page tables.
+    fn will_change_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
+        let _ = transitions;
+        false
+    }
+
     /// Applies V1 device memory protection transitions (`(run, writable)`) produced by
     /// [`BlockTables::take_protections`]: read-only on shared publish (`Commit`, `Pin`, `Loaded`),
     /// read-write before private reuse (`Allocated`, `Cloned`, `Imported`).

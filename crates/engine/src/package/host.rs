@@ -315,6 +315,26 @@ pub(super) fn record_field(record: Option<&Record>, field: u32) -> u64 {
     }
 }
 
+/// Whether `device` is the ops meta device (`kind == "meta"`).
+///
+/// Note: `OpsDevice::same_device` treats `meta` as compatible with any CUDA device so meta
+/// profiling can mix with retained weights; callers distinguishing real device storage from meta
+/// tensors must inspect [`tensor::Device::location`].
+pub(super) fn is_meta_device(device: &tensor::Device) -> bool {
+    matches!(
+        device.location(),
+        tensor::DeviceLocation::Backend { kind: "meta", .. }
+    )
+}
+
+/// Whether `device` is a real CUDA device (`kind == "cuda"`).
+pub(super) fn is_cuda_device(device: &tensor::Device) -> bool {
+    matches!(
+        device.location(),
+        tensor::DeviceLocation::Backend { kind: "cuda", .. }
+    )
+}
+
 /// The CUDA device backend of a model's instance on a rank (`device = "cuda"`).
 pub(crate) struct TensorHost {
     files: Files,
@@ -325,7 +345,7 @@ pub(crate) struct TensorHost {
     holds: HashMap<String, bool>,
     opening: bool,
     open_tensors: u32,
-    open_tensor_handles: Vec<(String, u32)>,
+    open_tensor_handles: HashMap<u32, String>,
     launched: u64,
     batch: Option<*const TokenBatch>,
     pages: Option<(u32, *const Blocks)>,
@@ -365,7 +385,7 @@ impl TensorHost {
             holds: HashMap::new(),
             opening: false,
             open_tensors: 0,
-            open_tensor_handles: Vec::new(),
+            open_tensor_handles: HashMap::new(),
             launched: 0,
             batch: None,
             pages: None,
@@ -527,9 +547,11 @@ impl TensorHost {
     /// Ends all lent runtime references and lent handles for the completed call.
     pub(crate) fn end_lending(&mut self, handles: &mut Handles<ObjectEntry>) {
         if self.opening {
-            for (key, handle) in std::mem::take(&mut self.open_tensor_handles) {
-                if let Some(Slot::Bound(tensor)) = slot_ref(handles, handle) {
-                    self.opened.insert(key, tensor.clone());
+            for (handle, key) in std::mem::take(&mut self.open_tensor_handles) {
+                if let Some(Slot::Bound(tensor)) = slot_ref(handles, handle)
+                    && !is_meta_device(tensor.device())
+                {
+                    self.opened.entry(key).or_insert_with(|| tensor.clone());
                 }
             }
         }
@@ -666,6 +688,15 @@ impl TensorHost {
         handle: u32,
         tensor: Tensor,
     ) -> Result<(), String> {
+        // Cache real device tensors materialized for `Model::open` temporaries immediately on
+        // bind because nested kernel calls (such as `BuiltinInvFreq`) may move or release their
+        // local tensor handle before `Model::open` finishes and `end_lending` runs.
+        if self.opening
+            && !is_meta_device(tensor.device())
+            && let Some(key) = self.open_tensor_handles.remove(&handle)
+        {
+            self.opened.insert(key, tensor.clone());
+        }
         rebind_slot(handles, handle, Slot::Bound(tensor))
     }
 

@@ -834,19 +834,17 @@ impl Node {
             stated,
         })));
         // Bridge daemon OS sockets (`ConnectionManager`) to the serving engine's wasm `HandlerHost`
-        // over `EngineOp::HandleBytes` so the daemon never parses HTTP or executes package code.
+        // over `EngineOp::HandleBytes` + `Leader::submit_routed` + `EngineOp::FormatEvents` so the
+        // daemon never parses HTTP or executes package code while preserving live streaming,
+        // multi-replica routing, prefill/decode handoff, and transparent epoch migration.
         let installed_bridge = !self.connections.has_consumer();
         if installed_bridge {
             let bridge_leader = Arc::clone(&leader);
-            let bridge_store = self.recorder.store().clone();
+            let bridge_recorder = self.recorder.clone();
             let bridge_connections = Arc::downgrade(&self.connections);
             let handle = tokio::runtime::Handle::current();
             self.connections.set_consumer(Some(Arc::new(move |conn_id, _gen, bytes| {
-                let Some(client) = bridge_leader
-                    .replicas()
-                    .into_iter()
-                    .find_map(|replica| replica.client())
-                else {
+                let Some(client) = bridge_leader.any_client() else {
                     return crate::connections::ByteDecision::NeedMore;
                 };
                 let mut models = vec![bridge_leader.served_model_name().to_string()];
@@ -855,12 +853,15 @@ impl Node {
                     "models": &models,
                 }))
                 .unwrap_or_default();
-                let stats_json = bridge_store.stats_snapshot_json(&[]);
+                let stats_json = bridge_recorder.store().stats_snapshot_json(&[]);
+                let slots = bridge_leader.routing_slots();
                 let is_admin = bridge_connections
                     .upgrade()
                     .and_then(|conns| conns.listener_of(conn_id))
                     == Some(crate::connections::ADMIN_LISTENER);
                 let input = bytes.to_vec();
+                let wire_slots = slots.clone();
+                let bridge_store = bridge_recorder.store().clone();
                 let reply = tokio::task::block_in_place(|| {
                     handle.block_on(async {
                         // Only connections accepted on the admin Unix socket collect distributed
@@ -880,6 +881,7 @@ impl Node {
                                 capabilities,
                                 stats_json,
                                 events_json,
+                                slots: wire_slots,
                             })
                             .await
                     })
@@ -893,12 +895,61 @@ impl Node {
                         consumed,
                         response,
                         close_after,
+                        compute: None,
                     }) => crate::connections::ByteDecision::Commit {
                         consumed,
                         response,
                         close_after,
                     },
-                    Ok(_) | Err(_) => crate::connections::ByteDecision::NeedMore,
+                    Ok(crate::engine::client::EngineReply::HandledBytes {
+                        need_more: false,
+                        consumed,
+                        response,
+                        compute: Some(task),
+                        ..
+                    }) => {
+                        let prefill_target = task
+                            .prefill_slot
+                            .and_then(|idx| slots.get(idx as usize))
+                            .map(|slot| (slot.replica, slot.scheduler));
+                        let decode_target = task
+                            .decode_slot
+                            .and_then(|idx| slots.get(idx as usize))
+                            .map(|slot| (slot.replica, slot.scheduler));
+                        if let Some(conns) = bridge_connections.upgrade() {
+                            let task_leader = Arc::clone(&bridge_leader);
+                            let task_recorder = bridge_recorder.clone();
+                            handle.spawn(drive_compute_request(
+                                conn_id,
+                                task_leader,
+                                task_recorder,
+                                conns,
+                                task,
+                                prefill_target,
+                                decode_target,
+                            ));
+                        }
+                        crate::connections::ByteDecision::Stream {
+                            consumed,
+                            initial: response,
+                        }
+                    }
+                    Ok(other) => {
+                        warn!(?other, conn_id, "unexpected engine reply to HandleBytes");
+                        crate::connections::ByteDecision::Close {
+                            response: Vec::new(),
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, conn_id, "engine HandleBytes failed");
+                        if bridge_leader.any_client().is_some() {
+                            crate::connections::ByteDecision::Close {
+                                response: Vec::new(),
+                            }
+                        } else {
+                            crate::connections::ByteDecision::NeedMore
+                        }
+                    }
                 }
             })));
             self.connections.restart_engine();
@@ -1420,4 +1471,278 @@ async fn stop_daemon(daemon: Option<Daemon>) -> Result<()> {
     })
     .await
     .context("the daemon's stop did not complete")?
+}
+
+fn now_unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+struct FormatResult {
+    session: Vec<u8>,
+    stop_matched: bool,
+    ack_tokens: Option<u32>,
+    finished: bool,
+    failed: bool,
+    live: bool,
+}
+
+async fn send_format(
+    leader: &Arc<Leader>,
+    recorder: &Recorder,
+    conns: &Arc<ConnectionManager>,
+    conn_id: uniserve_core::connections::ConnId,
+    session: Vec<u8>,
+    events: Vec<proto::request::wire::TimedEvent>,
+) -> Option<FormatResult> {
+    // Retry once if the engine we picked ended mid-switch while a successor is promoting.
+    let mut attempt = 0;
+    let reply = loop {
+        let client = leader.wait_client().await.ok()?;
+        match client
+            .operate(crate::engine::client::EngineOp::FormatEvents {
+                session: session.clone(),
+                events: events.clone(),
+            })
+            .await
+        {
+            Ok(crate::engine::client::EngineReply::FormattedEvents {
+                session,
+                response,
+                stop_matched,
+                ack_tokens,
+                finished,
+                failed,
+                samples,
+            }) => {
+                break (
+                    session,
+                    response,
+                    stop_matched,
+                    ack_tokens,
+                    finished,
+                    failed,
+                    samples,
+                );
+            }
+            Err(_) if attempt == 0 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            _ => return None,
+        }
+    };
+    let (next_session, response, stop_matched, ack_tokens, finished, failed, samples) = reply;
+    if !samples.is_empty() {
+        recorder.samples(
+            &crate::observation::Labels::new(),
+            recorder.revision(),
+            &samples,
+        );
+    }
+    let live = if response.is_empty() {
+        conns.is_live(conn_id)
+    } else {
+        conns.send_response(conn_id, conns.engine_generation(), response)
+    };
+    Some(FormatResult {
+        session: next_session,
+        stop_matched,
+        ack_tokens,
+        finished,
+        failed,
+        live,
+    })
+}
+
+/// Executes one lowered compute request through `Leader::submit_routed` (preserving multi-replica
+/// routing, prefill/decode KV handoff, and mid-stream epoch migration) and streams formatted wire
+/// chunks back to `conn_id` via `EngineOp::FormatEvents`.
+async fn drive_compute_request(
+    conn_id: uniserve_core::connections::ConnId,
+    leader: Arc<Leader>,
+    recorder: Recorder,
+    conns: Arc<ConnectionManager>,
+    task: proto::request::wire::ComputeTask,
+    prefill_target: Option<(u32, u32)>,
+    decode_target: Option<(u32, u32)>,
+) {
+    use std::sync::atomic::Ordering;
+    use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
+
+    let mut session = task.session;
+    let wire_request: wire::Request = match prost::Message::decode(&task.request[..]) {
+        Ok(req) => req,
+        Err(error) => {
+            warn!(%error, "decoding ComputeTask wire request failed");
+            return;
+        }
+    };
+    let request = match EngineRequest::from_wire(wire_request) {
+        Ok(request) => request,
+        Err(error) => {
+            let (ev, _) = Event::Rejected {
+                kind: RejectionKind::Invalid,
+                message: error.to_string(),
+            }
+            .to_wire(RequestId(0));
+            let _ = send_format(
+                &leader,
+                &recorder,
+                &conns,
+                conn_id,
+                session,
+                vec![wire::TimedEvent {
+                    at_ns: now_unix_ns(),
+                    event: Some(ev),
+                }],
+            )
+            .await;
+            crate::observation::record::REQUESTS
+                .ended
+                .fetch_add(1, Ordering::Relaxed);
+            crate::observation::record::REQUESTS
+                .failed
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let mut events = match leader
+        .submit_routed(request, prefill_target, decode_target)
+        .await
+    {
+        Ok((events, _served)) => events,
+        Err(error) => {
+            let (ev, _) = Event::Rejected {
+                kind: RejectionKind::Overloaded,
+                message: error.to_string(),
+            }
+            .to_wire(RequestId(0));
+            let _ = send_format(
+                &leader,
+                &recorder,
+                &conns,
+                conn_id,
+                session,
+                vec![wire::TimedEvent {
+                    at_ns: now_unix_ns(),
+                    event: Some(ev),
+                }],
+            )
+            .await;
+            crate::observation::record::REQUESTS
+                .ended
+                .fetch_add(1, Ordering::Relaxed);
+            crate::observation::record::REQUESTS
+                .failed
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let incremental = task.streamed || task.has_stop_strings;
+    if incremental {
+        let mut lookahead: Option<(u64, Event)> = None;
+        loop {
+            if !conns.is_live(conn_id) {
+                events.cancel();
+                return;
+            }
+            let (at_ns, ev) = match lookahead.take() {
+                Some(pair) => pair,
+                None => match events.recv().await {
+                    Some(ev) => (now_unix_ns(), ev),
+                    None => return,
+                },
+            };
+            let mut batch = vec![(at_ns, ev)];
+            // Pair each `TextToken` with its immediately following `TokenLogprobs` so streamed
+            // OpenAI chunks include both `delta` and `logprobs` in one SSE event.
+            if task.return_logprobs
+                && let Event::TextToken { id, .. } = batch[0].1
+                && let Some(next_ev) = events.recv().await
+            {
+                let next_ns = now_unix_ns();
+                if matches!(&next_ev, Event::TokenLogprobs { id: lid, .. } if *lid == id) {
+                    batch.push((next_ns, next_ev));
+                } else {
+                    lookahead = Some((next_ns, next_ev));
+                }
+            }
+            let wire_events: Vec<wire::TimedEvent> = batch
+                .into_iter()
+                .map(|(at_ns, ev)| wire::TimedEvent {
+                    at_ns,
+                    event: Some(ev.to_wire(RequestId(0)).0),
+                })
+                .collect();
+            let Some(formatted) = send_format(
+                &leader,
+                &recorder,
+                &conns,
+                conn_id,
+                session,
+                wire_events,
+            )
+            .await
+            else {
+                events.cancel();
+                return;
+            };
+            session = formatted.session;
+            if formatted.stop_matched {
+                events.stop_at_consumed_prefix();
+            } else if formatted.ack_tokens.is_some() && task.has_stop_strings {
+                events.acknowledge_consumed_prefix();
+            }
+            if formatted.finished {
+                crate::observation::record::REQUESTS
+                    .ended
+                    .fetch_add(1, Ordering::Relaxed);
+                if formatted.failed {
+                    crate::observation::record::REQUESTS
+                        .failed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return;
+            }
+            if !formatted.live {
+                events.cancel();
+                return;
+            }
+        }
+    } else {
+        let mut collected = Vec::new();
+        while let Some(ev) = events.recv().await {
+            if !conns.is_live(conn_id) {
+                events.cancel();
+                return;
+            }
+            let terminal = ev.is_terminal();
+            collected.push(wire::TimedEvent {
+                at_ns: now_unix_ns(),
+                event: Some(ev.to_wire(RequestId(0)).0),
+            });
+            if terminal {
+                break;
+            }
+        }
+        if collected.is_empty() {
+            return;
+        }
+        if let Some(formatted) =
+            send_format(&leader, &recorder, &conns, conn_id, session, collected).await
+        {
+            crate::observation::record::REQUESTS
+                .ended
+                .fetch_add(1, Ordering::Relaxed);
+            if formatted.failed {
+                crate::observation::record::REQUESTS
+                    .failed
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }

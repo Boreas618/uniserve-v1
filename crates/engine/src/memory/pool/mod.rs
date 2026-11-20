@@ -533,33 +533,39 @@ impl KvCacheMemory {
         Ok(())
     }
 
+    /// Reports whether applying `transitions` would change the hardware VMM protection
+    /// (`ReadWrite <-> ReadOnly`) of any currently-mapped segment of this cache's device unit
+    /// region.
+    pub(crate) fn will_change_protections(&self, transitions: &[(Run, bool)]) -> bool {
+        let Some(regions) = self.regions.as_ref() else {
+            return false;
+        };
+        let unit_region = regions.units;
+        let ordered: Vec<(u32, u32, bool)> = transitions
+            .iter()
+            .filter_map(|&((region, first, count), writable)| {
+                (region == unit_region && count > 0).then_some((first, count, writable))
+            })
+            .collect();
+        self.planes.will_change_protections(&ordered)
+    }
+
     /// Applies V1 read-only / read-write hardware protection transitions from
     /// [`BlockTables::take_protections`] for runs belonging to this cache's device unit region
-    /// (`specs/core.md` §3.3).
+    /// (`specs/core.md` §3.3), preserving exact chronological order so a commit followed by a
+    /// private reallocation of the same unit leaves the unit writable.
     pub(crate) fn apply_protections(&mut self, transitions: &[(Run, bool)]) -> Result<()> {
         let Some(regions) = self.regions.as_ref() else {
             return Ok(());
         };
         let unit_region = regions.units;
-        let mut private_runs = Vec::new();
-        let mut shared_runs = Vec::new();
-        for &((region, first, count), writable) in transitions {
-            if region != unit_region || count == 0 {
-                continue;
-            }
-            if writable {
-                private_runs.push((first, count));
-            } else {
-                shared_runs.push((first, count));
-            }
-        }
-        if !private_runs.is_empty() {
-            self.planes.set_units_private(&private_runs, true)?;
-        }
-        if !shared_runs.is_empty() {
-            self.planes.set_units_private(&shared_runs, false)?;
-        }
-        Ok(())
+        let ordered: Vec<(u32, u32, bool)> = transitions
+            .iter()
+            .filter_map(|&((region, first, count), writable)| {
+                (region == unit_region && count > 0).then_some((first, count, writable))
+            })
+            .collect();
+        self.planes.apply_unit_protections(&ordered)
     }
 
     /// Maps the cache's host tier: part `part` (the rank's index in its worker group) of each
@@ -646,7 +652,7 @@ impl KvCacheMemory {
     /// or the padding unit; a host copy on a cache that maps no host tier; a stream stated for a
     /// cache that holds no device, or the reverse; the driver's refusal.
     pub(crate) fn copy(
-        &self,
+        &mut self,
         copies: &[(Run, Run)],
         stream: Option<&Stream>,
     ) -> Result<Vec<Event>> {
@@ -738,14 +744,36 @@ impl KvCacheMemory {
                 )));
             }
         }
+        if !paged.is_empty() {
+            let _ = self.host()?;
+        }
+
+        let Some(stream) = stream else {
+            return Ok(Vec::new());
+        };
+        // Any device destination run (device-to-device clone or host-to-device load) will be
+        // written before `Finish` inserts it into the page table; ensure its VMM segments are
+        // writable (`ReadWrite`) ahead of issuing the copy, settling `stream` first if any mapped
+        // segment must flip hardware protection via `cuMemSetAccess`.
+        let dest_runs: Vec<(u32, u32)> = copies
+            .iter()
+            .filter(|&&(_, to)| device(to.0) && to.2 > 0)
+            .map(|&(_, to)| (to.1, to.2))
+            .collect();
+        if !dest_runs.is_empty() {
+            let dest_transitions: Vec<(u32, u32, bool)> = dest_runs
+                .iter()
+                .map(|&(first, count)| (first, count, true))
+                .collect();
+            if self.planes.will_change_protections(&dest_transitions) {
+                stream.synchronize()?;
+            }
+            self.planes.set_units_private(&dest_runs, true)?;
+        }
         let host = if paged.is_empty() {
             None
         } else {
             Some(self.host()?)
-        };
-
-        let Some(stream) = stream else {
-            return Ok(Vec::new());
         };
         let mut events = Vec::with_capacity(2);
         if !units.is_empty() {
@@ -1310,26 +1338,32 @@ mod tests {
         assert!(cache.set_regions(regions(2)).is_err());
         cache.set_regions(regions(3))?;
 
-        let refused = |copy: (Run, Run)| {
+        let refused = |cache: &mut KvCacheMemory, copy: (Run, Run)| {
             cache
                 .copy(&[clone, copy], None)
                 .err()
                 .expect("the copy is refused")
                 .to_string()
         };
-        assert!(refused(((UNITS, 3, 1), (UNITS, 0, 1))).contains("padding unit"));
-        assert!(refused(((UNITS, 3, 1), (UNITS, 3, 1))).contains("the destination is the source"));
-        assert!(refused(((UNITS, 3, 1), (UNITS, 16, 1))).contains("outside the pool"));
-        assert!(refused(((UNITS, 3, 2), (UNITS, 6, 1))).contains("2 units into 1"));
-        assert!(refused(((9, 3, 1), (UNITS, 6, 1))).contains("region 9"));
-        assert!(refused(((UNITS, 3, 1), (9, 6, 1))).contains("region 9"));
-        assert!(refused(((HOST[0], 3, 1), (HOST[1], 6, 1))).contains("none of the cache's"));
-        assert!(refused(((HOST[0], 3, 2), (UNITS, 6, 1))).contains("one page"));
+        assert!(refused(&mut cache, ((UNITS, 3, 1), (UNITS, 0, 1))).contains("padding unit"));
+        assert!(
+            refused(&mut cache, ((UNITS, 3, 1), (UNITS, 3, 1)))
+                .contains("the destination is the source")
+        );
+        assert!(refused(&mut cache, ((UNITS, 3, 1), (UNITS, 16, 1))).contains("outside the pool"));
+        assert!(refused(&mut cache, ((UNITS, 3, 2), (UNITS, 6, 1))).contains("2 units into 1"));
+        assert!(refused(&mut cache, ((9, 3, 1), (UNITS, 6, 1))).contains("region 9"));
+        assert!(refused(&mut cache, ((UNITS, 3, 1), (9, 6, 1))).contains("region 9"));
+        assert!(
+            refused(&mut cache, ((HOST[0], 3, 1), (HOST[1], 6, 1)))
+                .contains("none of the cache's")
+        );
+        assert!(refused(&mut cache, ((HOST[0], 3, 2), (UNITS, 6, 1))).contains("one page"));
 
         // A clone moves blocks of the pool of any unit count, a state block of three units as
         // any; a block's host page lies inside the pool.
         cache.copy(&[clone, ((UNITS, 5, 3), (UNITS, 8, 3))], None)?;
-        assert!(refused(((HOST[2], 0, 1), (UNITS, 14, 3))).contains("units 14..17"));
+        assert!(refused(&mut cache, ((HOST[2], 0, 1), (UNITS, 14, 3))).contains("units 14..17"));
 
         // A copy through the host tier needs one, a state block's included.
         let load = cache

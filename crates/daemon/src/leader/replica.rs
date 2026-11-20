@@ -33,7 +33,10 @@ use crate::updates::observe::Observer;
 /// One scheduler's live load slot used when selecting a replica for a request.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Slot {
+    pub(super) replica: u32,
+    pub(super) scheduler: u32,
     pub(super) running: usize,
+    pub(super) free: Option<u64>,
 }
 
 /// Selected LoRA adapter identity passed on requests targeting a loaded adapter.
@@ -794,14 +797,23 @@ impl Replica {
         let Some(client) = self.hold.client() else {
             return Vec::new();
         };
+        let page = u64::from(service::lock(&self.config).kv_cache_config.block_tokens());
+        let replica = u32::try_from(self.ordinal).unwrap_or(u32::MAX);
         let running = client.in_flight_by_scheduler();
         let mut out = Vec::with_capacity(running.len());
         for (scheduler, running) in running.into_iter().enumerate() {
             let scheduler = u32::try_from(scheduler).unwrap_or(u32::MAX);
+            let free = self
+                .observer
+                .free_pages(scheduler)
+                .map(|pages| pages.saturating_mul(page));
             out.push((
                 scheduler,
                 Slot {
+                    replica,
+                    scheduler,
                     running: running as usize,
+                    free,
                 },
             ));
         }

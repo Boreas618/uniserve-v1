@@ -68,6 +68,11 @@ impl Request {
         }
     }
 
+    /// Prost-encodes [`Self::to_wire`] to bytes.
+    pub fn encode_wire(&self) -> Vec<u8> {
+        prost::Message::encode_to_vec(&self.to_wire())
+    }
+
     /// The request a message states.
     ///
     /// # Errors

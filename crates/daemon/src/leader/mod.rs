@@ -86,6 +86,50 @@ impl Leader {
         self.replicas.list()
     }
 
+    /// Returns an `EngineClient` for any currently serving replica (falling back to any replica).
+    pub(crate) fn any_client(&self) -> Option<Arc<EngineClient>> {
+        self.replicas
+            .serving_now()
+            .into_iter()
+            .find_map(|replica| replica.client())
+            .or_else(|| {
+                self.replicas()
+                    .into_iter()
+                    .find_map(|replica| replica.client())
+            })
+    }
+
+    /// Waits for a serving replica and returns its `EngineClient`.
+    pub(crate) async fn wait_client(&self) -> Result<Arc<EngineClient>, SubmitError> {
+        if let Some(client) = self.any_client() {
+            return Ok(client);
+        }
+        let replica = self.replicas.wait_ready().await?;
+        replica
+            .client()
+            .ok_or_else(|| SubmitError::Unavailable("serving replica has no engine client".to_owned()))
+    }
+
+    /// Snapshots all serving `(replica, scheduler)` slots for engine-hosted `Schedule::pick`
+    /// routing.
+    pub(crate) fn routing_slots(&self) -> Vec<proto::request::wire::ReplicaSlot> {
+        self.replicas
+            .serving_now()
+            .into_iter()
+            .flat_map(|replica| {
+                replica
+                    .scheduler_slots()
+                    .into_iter()
+                    .map(|(_, slot)| proto::request::wire::ReplicaSlot {
+                        replica: slot.replica,
+                        scheduler: slot.scheduler,
+                        running: u32::try_from(slot.running).unwrap_or(u32::MAX),
+                        free: slot.free,
+                    })
+            })
+            .collect()
+    }
+
     /// Current configuration snapshot of the serving deployment.
     pub(crate) fn serving_config(&self) -> Config {
         self.replicas()[0].config()
@@ -215,8 +259,13 @@ impl Leader {
         self.replicas.push(replica);
     }
 
-    /// Routes a new request to the least-loaded serving scheduler.
-    async fn route(&self) -> Result<(Arc<Replica>, Target), SubmitError> {
+    /// Routes a new request to the engine-chosen `(prefill, decode)` slot pair, falling back to
+    /// the least-loaded serving scheduler when no explicit slot matches.
+    async fn route_to(
+        &self,
+        prefill_slot: Option<(u32, u32)>,
+        decode_slot: Option<(u32, u32)>,
+    ) -> Result<(Arc<Replica>, Target), SubmitError> {
         let least = self.replicas.wait_ready().await?;
         let serving = self.replicas.serving_now();
         let candidates: Vec<Candidate> = serving
@@ -232,7 +281,16 @@ impl Leader {
                     })
             })
             .collect();
-        Ok(match least_loaded(&candidates) {
+        let find = |pair: (u32, u32)| {
+            candidates
+                .iter()
+                .position(|c| c.slot.replica == pair.0 && c.slot.scheduler == pair.1)
+        };
+        let chosen = prefill_slot.and_then(find).map(|prefill| {
+            let decode = decode_slot.and_then(find).unwrap_or(prefill);
+            (prefill, decode)
+        });
+        Ok(match chosen.or_else(|| least_loaded(&candidates)) {
             Some(route) => target(&candidates, route),
             None => {
                 let target = Target {
@@ -552,17 +610,19 @@ impl Leader {
         self.replicas.any_serving()
     }
 
-    /// Submits one engine request.
-    #[cfg_attr(not(test), expect(dead_code, reason = "engine request submission path"))]
-    pub(crate) async fn submit(
+    /// Submits one engine request using optional `(replica, scheduler)` prefill and decode targets
+    /// chosen by the deployment's `Schedule::pick`.
+    pub(crate) async fn submit_routed(
         &self,
         request: Request,
+        prefill_slot: Option<(u32, u32)>,
+        decode_slot: Option<(u32, u32)>,
     ) -> Result<(RequestEvents, (u32, Option<u32>)), SubmitError> {
         use service::span::{Stage, enter};
 
         let trace = request.trace();
         let route = (trace != 0).then(|| enter(Stage::Route, trace));
-        let (replica, target) = self.route().await?;
+        let (replica, target) = self.route_to(prefill_slot, decode_slot).await?;
         drop(route);
         let submit = (trace != 0).then(|| enter(Stage::Submit, trace));
         let (events, scheduler) = replica
@@ -573,6 +633,15 @@ impl Leader {
             replica_id(replica.ordinal(), scheduler)
         });
         Ok((events, (served, scheduler)))
+    }
+
+    /// Submits one engine request using default least-loaded routing.
+    #[cfg_attr(not(test), expect(dead_code, reason = "test convenience wrapper over submit_routed"))]
+    pub(crate) async fn submit(
+        &self,
+        request: Request,
+    ) -> Result<(RequestEvents, (u32, Option<u32>)), SubmitError> {
+        self.submit_routed(request, None, None).await
     }
 
     /// The spans every process of the deployment keeps in its rings within `span_window`.

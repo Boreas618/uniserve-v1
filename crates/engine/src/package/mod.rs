@@ -467,12 +467,17 @@ pub(crate) fn load_with_format(
     held.map_err(refused)?;
 
     let model = model.map_err(refused)?;
+    let message = if module.is_some() {
+        "the deployment's model package serves the checkpoint's architecture"
+    } else {
+        "the model package serves the checkpoint's architecture"
+    };
     tracing::info!(
         %architecture,
         ?mesh,
         %load_format,
         contexts = ?backings,
-        "the model package serves the checkpoint's architecture"
+        "{message}"
     );
 
     if context::pages(&backings).is_none() {
@@ -961,7 +966,7 @@ impl PackageModel {
             architecture = %self.architecture,
             %trap,
             launched,
-            "the model package trapped and was recovered"
+            "the model package trapped and was loaded again"
         );
         if launched > 0 {
             return first;
@@ -1021,9 +1026,16 @@ impl PackageModel {
             .into_objects();
         let mut registry =
             Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
+        // Isolate `Model::open` from any enclosing `examine` / `capture` context so reopening
+        // over cached tensors never records `open`'s weight-loading operator calls into the
+        // caller's launch table or touches a capture stream.
+        let open_ctx = ops::Context::meta(None);
+        open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
+        let open_guard = open_ctx.enter();
         let model = registry
             .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
             .map_err(refused);
+        drop(open_guard);
         lock(&host).end_lending(registry.objects_mut().handles_mut());
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
         let model = model?;

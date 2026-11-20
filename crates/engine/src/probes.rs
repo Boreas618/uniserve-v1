@@ -53,6 +53,9 @@ enum Message {
     /// The deployment's package changed: the runtime is loaded again from it.
     Load(Option<Package>),
     Close(Box<Closed>),
+    /// Closes one span synchronously (used for `Handler::respond` request spans) and returns the
+    /// exact samples that span produced so the daemon records them before responding to the client.
+    CloseSync(Box<Closed>, std::sync::mpsc::SyncSender<Vec<Sample>>),
 }
 
 static PROBING: OnceLock<Probing> = OnceLock::new();
@@ -107,6 +110,25 @@ pub(crate) fn close(closed: Closed) {
     }
 }
 
+/// Closes `closed` on the probe thread and returns the samples emitted by that span immediately.
+///
+/// Used for `Handler::respond` spans so request metrics (`time_to_first_token_seconds`,
+/// `request_success_total`, etc.) reach the daemon's observation store before the HTTP response
+/// completes. If the probe runtime has not been started yet (e.g. unit tests), returns empty.
+pub(crate) fn close_sync(closed: Closed) -> Vec<Sample> {
+    let Some(probing) = PROBING.get() else {
+        return Vec::new();
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if lock(&probing.sender)
+        .send(Message::CloseSync(Box::new(closed), tx))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    rx.recv().unwrap_or_default()
+}
+
 /// The metrics the probes wrote since the last take.
 pub(crate) fn take() -> Vec<Sample> {
     PROBING
@@ -158,6 +180,26 @@ fn run(receiver: &Receiver<Message>) {
                     tracing::warn!("a probe failed on a span: {error}");
                 }
             }
+            Message::CloseSync(closed, reply) => {
+                let mut produced = Vec::new();
+                if let Some(runtime) = runtime.as_mut() {
+                    // Flush any samples left by prior messages into the shared queue first so this
+                    // reply contains strictly the samples produced by `closed`.
+                    let mut prior = runtime.take();
+                    if !prior.is_empty()
+                        && let Some(probing) = PROBING.get()
+                    {
+                        lock(&probing.samples).append(&mut prior);
+                    }
+                    if let Err(error) = runtime.close(*closed) {
+                        tracing::warn!("a probe failed on a span: {error}");
+                    } else {
+                        produced = runtime.take();
+                    }
+                }
+                let _ = reply.send(produced);
+                continue;
+            }
         }
         if let Some(runtime) = runtime.as_mut() {
             let mut samples = runtime.take();
@@ -192,6 +234,7 @@ fn loaded(package: &Package) -> Option<Runtime> {
 /// Every function the engine knows: the functions of the interfaces the loop calls, every
 /// operator's kernel, the base's and `package`'s module's, and the functions of that module.
 fn functions(package: Option<&Package>) -> Vec<Function> {
+    use uniserve::handler::Handler;
     use uniserve::register::Architecture;
     use uniserve::runner::Runner;
     use uniserve::schedule::Schedule;
@@ -199,6 +242,7 @@ fn functions(package: Option<&Package>) -> Vec<Function> {
     let mut functions: Vec<Function> = registry::interface_functions::<dyn Schedule>()
         .chain(registry::interface_functions::<dyn Runner>())
         .chain(registry::interface_functions::<dyn Architecture>())
+        .chain(registry::interface_functions::<dyn Handler>())
         .collect();
 
     let mut operators: BTreeSet<String> = crate::modules::kernels::generation(0)
@@ -273,4 +317,26 @@ pub(crate) fn module_functions(package: Option<&Package>) -> Vec<String> {
         .filter(|function| !function.starts_with("kernel::"))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_probes_attach_to_handler_respond_without_device_stamps() {
+        let rt = builtin().expect("built-in probe runtime loads");
+        assert!(
+            rt.probes().attached("Handler::respond"),
+            "request-probes must attach to Handler::respond"
+        );
+        assert!(
+            rt.probes().attached("Schedule::pick"),
+            "step-probes must attach to Schedule::pick"
+        );
+        assert!(
+            device(None).is_empty(),
+            "built-in probes must not stamp device graphs"
+        );
+    }
 }

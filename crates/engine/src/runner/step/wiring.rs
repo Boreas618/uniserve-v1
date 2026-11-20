@@ -185,6 +185,9 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
 
         match work {
             PageWork::Tables(changes) => cache.apply(changes, stream.as_ref())?,
+            PageWork::WillChangeProtection(transitions, changes) => {
+                changes.set(cache.will_change_protections(transitions));
+            }
             PageWork::Protect(transitions) => cache.apply_protections(transitions)?,
             PageWork::Copies(copies) => {
                 // The cache copies a unit's bytes as its own layout holds them: a copy of another

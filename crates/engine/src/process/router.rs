@@ -1,0 +1,569 @@
+//! Engine-hosted wasm `Schedule::pick` replica router (`specs/core.md` C6).
+//!
+//! The leader daemon never links `wasmtime`. Instead, when a compute request is lowered on an
+//! engine process during `HandleBytes`, this module runs the deployment's `Schedule::pick`
+//! (defaulting to `uniserve-builtins`'s `arrival`, or overridden by `disaggregation`,
+//! `cache-aware`, etc.) over the serving `(replica, scheduler)` slots passed by the daemon:
+//!
+//! 1. As a waiting request with its prompt pending: the group of the batch it appears in is the
+//!    replica that computes its prompt (routing).
+//! 2. As a request running on that group that generated one token and has one pending: the group
+//!    of the batch it appears in then is the replica that generates its tokens. A different group
+//!    triggers prefill/decode KV handoff (`MigrationCause::Handoff`).
+//!
+//! Maintains an approximate per-scheduler prefix page table (`Prefixes`) so `cache-aware` routes
+//! repeated prompts to the replica whose prefix cache holds them.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use proto::config::{EngineConfig, Package};
+use proto::request::{GenerationRequest, wire};
+use registry::{Budget as Fuel, Module, Registry};
+use service::lock;
+use tracing::warn;
+use uniserve::options::Options;
+use uniserve::request::{Request as View, RequestId as ViewId};
+use uniserve::schedule::{Batch, Budget, Group, Queue};
+use uniserve::time::Instant as Moment;
+
+/// The interface and key the schedule is registered under, and `pick`'s method index.
+const INTERFACE: &str = "Schedule";
+const KEY: &str = "schedule";
+const PICK: u32 = 0;
+
+/// The prompt pages remembered per `(replica, scheduler)`, oldest evicted first.
+const PREFIX_PAGES: usize = 1 << 16;
+
+/// One serving scheduler slot passed from the leader daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Slot {
+    pub(super) key: (u32, u32),
+    pub(super) running: u32,
+    pub(super) free: Option<u64>,
+}
+
+impl From<&wire::ReplicaSlot> for Slot {
+    fn from(slot: &wire::ReplicaSlot) -> Self {
+        Self {
+            key: (slot.replica, slot.scheduler),
+            running: slot.running,
+            free: slot.free,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Fields {
+    priority: i32,
+    arrived_at: u64,
+    generated: u32,
+    pending: u32,
+}
+
+#[derive(Debug, Default)]
+struct Inputs {
+    fields: HashMap<u64, Fields>,
+    options: Vec<u8>,
+    hits: Vec<u32>,
+    request: u64,
+}
+
+#[derive(Clone, Default)]
+struct Host {
+    inputs: Arc<Mutex<Inputs>>,
+}
+
+impl Host {
+    fn set_inputs(&self, inputs: Inputs) {
+        *lock(&self.inputs) = inputs;
+    }
+}
+
+impl uniserve::objects::RequestStoreObject for Host {
+    fn field(&self, request: u64, field: u32) -> u64 {
+        let inputs = lock(&self.inputs);
+        let Some(fields) = inputs.fields.get(&request) else {
+            return 0;
+        };
+        match field {
+            0 => i64::from(fields.priority) as u64,
+            1 | 2 => fields.arrived_at,
+            3 => u64::from(fields.generated),
+            4 => u64::from(fields.pending),
+            _ => 0,
+        }
+    }
+
+    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
+        Vec::new()
+    }
+
+    fn extra(&self, _request: u64, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+impl uniserve::objects::QueueObject for Host {
+    fn options(&self) -> Vec<u8> {
+        lock(&self.inputs).options.clone()
+    }
+
+    fn group_hit(&self, group: u32, request: u64) -> u32 {
+        let inputs = lock(&self.inputs);
+        if inputs.request != request {
+            return 0;
+        }
+        inputs.hits.get(group as usize).copied().unwrap_or(0)
+    }
+}
+
+struct RouteStats;
+
+impl registry::InterfaceBackend for RouteStats {
+    fn interface(&self) -> &'static str {
+        <dyn uniserve::objects::StatsObject as uniserve::interface::Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> registry::Access {
+        <dyn uniserve::objects::StatsObject as uniserve::interface::Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(registry::Access::Write)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut registry::Handles<registry::ObjectEntry>,
+        _handle: registry::Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            0 => {
+                let (name,): (String,) = uniserve::abi::decode(input)?;
+                let handle = handles.adopt(
+                    <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::NAME,
+                    registry::ObjectEntry::Payload(Box::new(name)),
+                    registry::Access::Read,
+                );
+                registry::ok_reply(&handle)
+            }
+            1 => {
+                let (_kind, _message, _value): (u32, Vec<u8>, f64) = uniserve::abi::decode(input)?;
+                registry::ok_reply(&())
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct RouteSeries;
+
+impl registry::InterfaceBackend for RouteSeries {
+    fn interface(&self) -> &'static str {
+        <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> registry::Access {
+        <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(registry::Access::Read)
+    }
+
+    fn call(
+        &mut self,
+        _handles: &mut registry::Handles<registry::ObjectEntry>,
+        _handle: registry::Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            0 => {
+                let (_window_ns, _quantile): (u64, f64) = uniserve::abi::decode(input)?;
+                registry::ok_reply(&f64::NAN)
+            }
+            1 => {
+                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                registry::ok_reply(&f64::NAN)
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct Served {
+    digest: Option<String>,
+    registry: Registry,
+}
+
+/// Engine-hosted replica router running the deployment's `Schedule::pick` over serving slots.
+#[derive(Default)]
+pub(super) struct Router {
+    served: Option<Served>,
+    host: Host,
+    prefixes: HashMap<(u32, u32), Prefixes>,
+}
+
+impl Router {
+    /// Drops the loaded schedule registry so the next request reloads the active deployment module
+    /// (called on generation `Switch` / `Rollback`). Keeps approximate prefix records intact.
+    pub(super) fn clear(&mut self) {
+        self.served = None;
+    }
+
+    /// Ensures the registry for `package` is loaded, building the deployment module if needed.
+    fn ensure_loaded(&mut self, package: Option<&Package>) -> Result<&mut Served, String> {
+        let digest = package.map(|p| p.digest.clone());
+        let needs_load = self
+            .served
+            .as_ref()
+            .is_none_or(|served| served.digest != digest);
+        if needs_load {
+            let module: Option<Module> = match package {
+                None => None,
+                Some(pkg) => Some(crate::package::module(pkg).map_err(|err| err.to_string())?),
+            };
+            let host = self.host.clone();
+            let mut objects = registry::Objects::new();
+            objects.register_service::<dyn uniserve::objects::QueueObject>(
+                Box::new(host.clone()),
+                registry::Access::Read,
+            );
+            objects.register_service::<dyn uniserve::objects::RequestStoreObject>(
+                Box::new(host),
+                registry::Access::Read,
+            );
+            objects.register_backend_service(RouteStats, registry::Access::Write);
+            objects.register_backend(RouteSeries);
+            let registry = Registry::with_builtins(module.as_ref(), objects, Fuel::DAEMON)
+                .map_err(|err| err.to_string())?;
+            self.served = Some(Served { digest, registry });
+        }
+        self.served
+            .as_mut()
+            .ok_or_else(|| "router registry unavailable".to_owned())
+    }
+
+    /// Routes `request` over `slots`, returning `(prefill_slot_index, decode_slot_index)` into
+    /// `slots`, or `None` if `slots` is empty or the schedule faults / declines.
+    pub(super) fn route(
+        &mut self,
+        config: &EngineConfig,
+        package: Option<&Package>,
+        request: &GenerationRequest,
+        slots: &[Slot],
+    ) -> Option<(usize, usize)> {
+        if slots.is_empty() {
+            return None;
+        }
+        let page = config.kv_cache.block_tokens().max(1);
+        let chain = chain(&request.prompt_token_ids, page);
+        let hits: Vec<u32> = slots
+            .iter()
+            .map(|slot| {
+                self.prefixes
+                    .get(&slot.key)
+                    .map_or(0, |prefix| prefix.hit(&chain))
+                    .saturating_mul(page)
+            })
+            .collect();
+
+        if let Err(err) = self.ensure_loaded(package) {
+            warn!(%err, "loading deployment schedule for routing failed");
+            return None;
+        }
+        let id = request.request_id.0.max(1);
+        let continues = request.lend.is_some() || !request.generated_token_ids.is_empty();
+        let generated = u32::try_from(request.generated_token_ids.len()).unwrap_or(u32::MAX);
+        let prompt = u32::try_from(request.prompt_token_ids.len()).unwrap_or(u32::MAX);
+        let fields = Fields {
+            priority: request.priority,
+            arrived_at: now(),
+            generated,
+            pending: if continues { 1 } else { prompt.max(1) },
+        };
+
+        let first = match self.ask(config, slots, &hits, id, fields, None) {
+            Ok(group) => group?,
+            Err(fault) => {
+                warn!(%fault, "the deployment's schedule faulted on the request path");
+                self.served = None;
+                return None;
+            }
+        };
+
+        let decode = if continues {
+            first
+        } else {
+            let running = Fields {
+                generated: 1,
+                pending: 1,
+                ..fields
+            };
+            match self.ask(config, slots, &hits, id, running, Some(first)) {
+                Ok(group) => group.unwrap_or(first),
+                Err(fault) => {
+                    warn!(%fault, "the deployment's schedule faulted on the request path");
+                    self.served = None;
+                    first
+                }
+            }
+        };
+
+        for index in [first, decode] {
+            self.prefixes
+                .entry(slots[index].key)
+                .or_default()
+                .insert(&chain);
+        }
+        Some((first, decode))
+    }
+
+    fn ask(
+        &mut self,
+        config: &EngineConfig,
+        slots: &[Slot],
+        hits: &[u32],
+        id: u64,
+        fields: Fields,
+        held: Option<usize>,
+    ) -> Result<Option<usize>, String> {
+        let mut inputs = Inputs {
+            options: uniserve::abi::encode(&options(config))
+                .map_err(|error| format!("encoding schedule options: {error}"))?,
+            hits: hits.to_vec(),
+            request: id,
+            ..Inputs::default()
+        };
+        let mut placeholder = u64::MAX;
+        let mut running = Vec::new();
+        let mut groups = Vec::with_capacity(slots.len());
+        for (index, slot) in slots.iter().enumerate() {
+            let mut held_here = Vec::new();
+            for _ in 0..slot.running {
+                inputs.fields.insert(placeholder, Fields::default());
+                held_here.push(View::new(ViewId(placeholder), Some(index)));
+                running.push(View::new(ViewId(placeholder), Some(index)));
+                placeholder -= 1;
+            }
+            if held == Some(index) {
+                held_here.push(View::new(ViewId(id), Some(index)));
+            }
+            let free = slot
+                .free
+                .map_or(u32::MAX, |free| u32::try_from(free).unwrap_or(u32::MAX));
+            groups.push(Group::new(index, free, held_here));
+        }
+        inputs.fields.insert(id, fields);
+
+        let waiting = match held {
+            None => vec![View::new(ViewId(id), None)],
+            Some(group) => {
+                running.push(View::new(ViewId(id), Some(group)));
+                Vec::new()
+            }
+        };
+        let queue = Queue::new(running, waiting, groups, Moment::from_nanos(now()));
+        let budget = budget(config);
+        self.host.set_inputs(inputs);
+
+        let served = self
+            .served
+            .as_mut()
+            .ok_or_else(|| "router registry unavailable".to_owned())?;
+        let batches: Vec<Batch> = served
+            .registry
+            .call(INTERFACE, KEY, PICK, &(&queue, &budget))
+            .map_err(|error| error.to_string())?;
+        checked(&batches, slots.len(), id, fields.pending, &budget)
+    }
+}
+
+fn checked(
+    batches: &[Batch],
+    groups: usize,
+    id: u64,
+    pending: u32,
+    budget: &Budget,
+) -> Result<Option<usize>, String> {
+    let mut seen = HashSet::new();
+    let mut found = None;
+    let mut tokens = 0u64;
+    let mut computed = 0usize;
+
+    for batch in batches {
+        if batch.group >= groups {
+            return Err(format!(
+                "a batch of group {}, of {groups} groups",
+                batch.group
+            ));
+        }
+        for work in &batch.work {
+            if !seen.insert(work.request.0) {
+                return Err(format!("request {} twice in one step", work.request.0));
+            }
+            let allowed = if work.request.0 == id { pending } else { 0 };
+            if work.tokens == 0 || work.tokens > allowed {
+                return Err(format!(
+                    "{} tokens of request {}, which has {allowed} pending",
+                    work.tokens, work.request.0
+                ));
+            }
+            tokens += u64::from(work.tokens);
+            computed += 1;
+            found.get_or_insert(batch.group);
+        }
+    }
+    if tokens > u64::from(budget.tokens) || computed > budget.requests as usize {
+        return Err(format!(
+            "{tokens} tokens of {computed} requests in a step whose budget is {} of {}",
+            budget.tokens, budget.requests
+        ));
+    }
+    Ok(found)
+}
+
+fn options(config: &EngineConfig) -> Options {
+    let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+    Options {
+        model: config.model.model.clone(),
+        max_model_len: config.model.max_model_len,
+        max_num_batched_tokens: budget(config).tokens,
+        max_running_requests: count(config.max_running_requests.get()),
+        chunked_prefill_size: config
+            .scheduler
+            .chunked_prefill_size
+            .map_or(u32::MAX, |size| count(size.get())),
+        tensor_parallel_size: count(config.parallel.tensor_parallel_size.get()),
+        data_parallel_size: count(config.parallel.data_parallel_size.get()),
+    }
+}
+
+fn budget(config: &EngineConfig) -> Budget {
+    let tokens = config.max_num_batched_tokens.map_or(
+        config.scheduler.max_num_batched_tokens,
+        std::num::NonZeroUsize::get,
+    );
+    Budget {
+        tokens: u32::try_from(tokens.max(1)).unwrap_or(u32::MAX),
+        requests: u32::MAX,
+        buckets: Vec::new(),
+    }
+}
+
+fn now() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn chain(tokens: &[u32], page: u32) -> Vec<u64> {
+    let page = page as usize;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tokens
+        .chunks_exact(page)
+        .map(|chunk| {
+            chunk.hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect()
+}
+
+#[derive(Debug, Default)]
+struct Prefixes {
+    held: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl Prefixes {
+    fn hit(&self, chain: &[u64]) -> u32 {
+        let held = chain
+            .iter()
+            .take_while(|page| self.held.contains(page))
+            .count();
+        u32::try_from(held).unwrap_or(u32::MAX)
+    }
+
+    fn insert(&mut self, chain: &[u64]) {
+        for &page in chain {
+            if self.held.insert(page) {
+                self.order.push_back(page);
+            }
+        }
+        while self.order.len() > PREFIX_PAGES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.held.remove(&oldest);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: u64, prompt: u32) -> GenerationRequest {
+        GenerationRequest {
+            trace: 0,
+            request_id: proto::request::RequestId(id),
+            prompt_token_ids: (0..prompt).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: Default::default(),
+            max_und_tokens: 8,
+            include_stop_token: false,
+            stop_strings: Vec::new(),
+            stop_token_ids: Vec::new(),
+            priority: 0,
+            cache: Default::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        }
+    }
+
+    fn slots(running: &[u32]) -> Vec<Slot> {
+        running
+            .iter()
+            .zip(0u32..)
+            .map(|(&running, scheduler)| Slot {
+                key: (0, scheduler),
+                running,
+                free: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn builtin_arrival_rotates_equally_loaded_slots_and_prefers_least_loaded() {
+        let mut router = Router::default();
+        let config = testkit::serving::launch().engine_config;
+
+        let idle: Vec<Option<(usize, usize)>> = (1..=4)
+            .map(|id| router.route(&config, None, &request(id, 40), &slots(&[0, 0])))
+            .collect();
+        assert_eq!(
+            idle,
+            [Some((0, 0)), Some((1, 1)), Some((0, 0)), Some((1, 1))]
+        );
+
+        let busy = router.route(&config, None, &request(9, 40), &slots(&[3, 1, 2]));
+        assert_eq!(busy, Some((1, 1)));
+    }
+
+    #[test]
+    fn prefixes_track_leading_prompt_pages() {
+        let mut held = Prefixes::default();
+        held.insert(&chain(&(0..64).collect::<Vec<_>>(), 16));
+
+        let longer: Vec<u32> = (0..80).collect();
+        assert_eq!(held.hit(&chain(&longer, 16)), 4);
+        let shared: Vec<u32> = (0..40).chain(100..140).collect();
+        assert_eq!(held.hit(&chain(&shared, 16)), 2);
+        let other: Vec<u32> = (1..65).collect();
+        assert_eq!(held.hit(&chain(&other, 16)), 0);
+    }
+}
