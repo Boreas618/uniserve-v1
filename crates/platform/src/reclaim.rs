@@ -20,6 +20,7 @@
 //! [`flush`] waits for every release queued so far and reports failures; the
 //! worker calls it last during shutdown.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -33,6 +34,15 @@ type Release = Box<dyn FnOnce() -> Result<()> + Send>;
 enum Message {
     Release(Release),
     Flush(SyncSender<()>),
+}
+
+/// Set once the process enters [`crate::PrimaryContext::reset_all`]: no further
+/// deferred CUDA calls run before context destruction and process exit.
+static DISCARDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the process is discarding deferred CUDA releases for exit.
+pub(crate) fn discarding() -> bool {
+    DISCARDING.load(Ordering::Acquire)
 }
 
 /// Failures since the previous flush: their count and the first one.
@@ -67,7 +77,11 @@ fn reclaimer() -> Option<&'static Sender<Message>> {
                     }
                     for message in receiver {
                         match message {
-                            Message::Release(release) => run(release),
+                            Message::Release(release) => {
+                                if !discarding() {
+                                    run(release);
+                                }
+                            }
                             // Messages are handled in order, so every release
                             // queued before the flush has completed.
                             Message::Flush(done) => {
@@ -82,9 +96,38 @@ fn reclaimer() -> Option<&'static Sender<Message>> {
         .as_ref()
 }
 
+/// Runs `work` on the current thread with `CU_STREAM_CAPTURE_MODE_RELAXED` so
+/// CUDA driver calls (such as VMM segment creation or unmapping on a side
+/// thread) never interact with another thread's global graph capture.
+pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<sys::CUstreamCaptureMode>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(mut previous) = self.0.take()
+                && let Some(driver) = crate::driver::initialized()
+            {
+                // SAFETY: restores the capture interaction mode exchanged above.
+                let _ = unsafe { (driver.thread_exchange_capture_mode)(&mut previous) };
+            }
+        }
+    }
+
+    let previous = driver().ok().and_then(|driver| {
+        let mut mode = sys::CU_STREAM_CAPTURE_MODE_RELAXED;
+        // SAFETY: exchanges this thread's capture mode and returns the prior one.
+        let status = unsafe { (driver.thread_exchange_capture_mode)(&mut mode) };
+        (status == sys::CUDA_SUCCESS).then_some(mode)
+    });
+    let _restore = Restore(previous);
+    work()
+}
+
 /// Queues `release` on the reclaimer thread. If the thread could not be
 /// started, the release runs on the calling thread instead of leaking.
 pub(crate) fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
+    if discarding() {
+        return;
+    }
     let release: Release = Box::new(release);
     match reclaimer() {
         Some(sender) => {
@@ -96,6 +139,15 @@ pub(crate) fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
         }
         None => run(release),
     }
+}
+
+/// Stops running queued releases and waits for any in-flight release to finish
+/// so [`crate::PrimaryContext::reset_all`] can reset primary contexts without
+/// waiting through tens of thousands of per-segment driver frees right before
+/// process exit.
+pub(crate) fn discard() -> Result<()> {
+    DISCARDING.store(true, Ordering::Release);
+    flush()
 }
 
 /// Waits until every release queued before this call has run.

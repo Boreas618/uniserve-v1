@@ -315,25 +315,38 @@ impl Drop for VirtualRange {
         let (address, reserved) = (self.address, self.reserved);
         let mapped = std::mem::take(&mut self.mapped);
         let handles = std::mem::take(&mut self.handles);
-        if address == 0 && handles.is_empty() {
+        if (address == 0 && handles.is_empty()) || reclaim::discarding() {
             return;
         }
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
             in_context(context.raw(), |driver| {
                 // Every step runs even after a failure so that as much as
-                // possible is released; the first failure is reported.
+                // possible is released; the first failure is reported. Stop
+                // immediately if the process began context reset for exit.
                 let mut result = Ok(());
                 for (segment, bytes) in mapped {
+                    if reclaim::discarding() {
+                        return result;
+                    }
                     // SAFETY: each segment was mapped by this range.
                     let status = unsafe { (driver.mem_unmap)(segment, bytes) };
                     result = result.and(driver.check(status, "cuMemUnmap"));
                 }
                 if address != 0 {
+                    if reclaim::discarding() {
+                        return result;
+                    }
                     // SAFETY: the range was reserved by this owner.
                     let status = unsafe { (driver.mem_address_free)(address, reserved) };
                     result = result.and(driver.check(status, "cuMemAddressFree"));
                 }
                 for handle in handles {
+                    if reclaim::discarding() {
+                        return result;
+                    }
                     // SAFETY: each handle is one reference owned by this range.
                     let status = unsafe { (driver.mem_release)(handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
@@ -660,6 +673,14 @@ pub struct PhysicalAllocation {
     _handle: VirtualRange,
 }
 
+impl PhysicalAllocation {
+    /// Takes the creating handle out of this allocation so the caller can
+    /// release it directly without queueing a separate deferred reclaimer job.
+    fn take_handle(&mut self) -> Option<u64> {
+        self._handle.handles.pop()
+    }
+}
+
 impl Drop for PhysicalAllocation {
     fn drop(&mut self) {
         count_created(self.device, self.bytes, false);
@@ -952,35 +973,73 @@ impl SegmentedMapping {
 
     /// Unmaps segment `index` and releases this process's mapped reference to
     /// its storage; the caller has drained every device access to it. The
-    /// creating handle of a segment this mapping created ([`Self::create`])
-    /// goes to the reclaimer like any other released storage, so the physical
-    /// allocation is freed once the reclaimer has run
-    /// ([`crate::reclaim::flush`] waits for it) and no other process maps it
-    /// and no Storage Server holds its descriptor. A segment that is not
-    /// mapped is left as it is.
+    /// creating handle of a segment this mapping created ([`Self::create`]) is
+    /// released directly when no other owner holds a fabric export clone (and
+    /// goes to the reclaimer otherwise), so the physical allocation is freed
+    /// once no other process maps it and no Storage Server holds its
+    /// descriptor. A segment that is not mapped is left as it is.
     ///
     /// # Errors
     ///
     /// Fails when the driver refuses.
     pub fn release(&mut self, index: usize) -> Result<()> {
-        let Some((offset, bytes, handle, _)) = self.segments.get_mut(index) else {
-            return Err(Error::invalid(format!("segment {index} does not exist")));
-        };
-        let Some(handle) = handle.take() else {
+        self.release_many(&[index])
+    }
+
+    /// Unmaps every mapped segment in `indices` in one context entry and
+    /// releases its mapped handle and any unshared creating handle directly.
+    ///
+    /// # Errors
+    ///
+    /// Fails if any index is out of range or the driver refuses.
+    pub fn release_many(&mut self, indices: &[usize]) -> Result<()> {
+        for &index in indices {
+            if index >= self.segments.len() {
+                return Err(Error::invalid(format!("segment {index} does not exist")));
+            }
+        }
+        let mut to_release = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let (offset, bytes, handle, _) = &mut self.segments[index];
+            let Some(handle) = handle.take() else {
+                continue;
+            };
+            let address = self.address + *offset as u64;
+            let bytes = *bytes;
+            let created = self.created[index].take();
+            to_release.push((address, bytes, handle, created));
+        }
+        if to_release.is_empty() {
             return Ok(());
-        };
-        let address = self.address + *offset as u64;
-        let bytes = *bytes;
-        let created = self.created[index].take();
+        }
         let context = PrimaryContext::retain(self.device)?;
         in_context(context.raw(), |driver| {
-            // SAFETY: the segment was mapped by this mapping.
-            let unmapped =
-                driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
-            // SAFETY: the handle is this mapping's own reference.
-            let released = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
-            drop(created);
-            unmapped.and(released)
+            let mut result = Ok(());
+            for (address, bytes, handle, created) in to_release {
+                // SAFETY: the segment was mapped by this mapping.
+                let unmapped =
+                    driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
+                // SAFETY: the handle is this mapping's own reference.
+                let released =
+                    driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
+                result = result.and(unmapped).and(released);
+                if let Some(created) = created {
+                    // Release the creating handle synchronously when this mapping is its
+                    // last owner, avoiding a flood of per-segment reclaimer closures.
+                    if let Some(mut unique) = Arc::into_inner(created) {
+                        if let Some(creating) = unique.take_handle() {
+                            // SAFETY: `unique` was the sole owner of the creating handle.
+                            let creating_released = driver.check(
+                                unsafe { (driver.mem_release)(creating) },
+                                "cuMemRelease",
+                            );
+                            result = result.and(creating_released);
+                        }
+                        drop(unique);
+                    }
+                }
+            }
+            result
         })
     }
 
@@ -1064,7 +1123,9 @@ impl SegmentedMapping {
 impl Drop for SegmentedMapping {
     fn drop(&mut self) {
         // The range's teardown unmaps and releases what is still mapped,
-        // before it frees the addresses.
+        // before it frees the addresses. Fold unshared creating handles into
+        // the same range teardown so dropping a mapping of thousands of
+        // segments queues one reclaimer job rather than thousands.
         for (index, (offset, bytes, handle, _)) in self.segments.iter_mut().enumerate() {
             if let Some(handle) = handle.take() {
                 self.range
@@ -1073,7 +1134,12 @@ impl Drop for SegmentedMapping {
                 self.range.handles.push(handle);
             }
             // An allocation retained by another owner survives this mapping.
-            self.created[index].take();
+            if let Some(created) = self.created[index].take()
+                && let Some(mut unique) = Arc::into_inner(created)
+                && let Some(creating) = unique.take_handle()
+            {
+                self.range.handles.push(creating);
+            }
         }
     }
 }

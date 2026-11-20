@@ -688,6 +688,9 @@ impl VirtualPool {
 
 impl Drop for VirtualPool {
     fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
         let context = self.context.clone();
         let device = self.device;
         let release = self
@@ -709,6 +712,9 @@ impl Drop for VirtualPool {
         // The owner destroyed every graph that addresses the pool and
         // drained the streams they ran on.
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
             let result = in_context(context.raw(), |driver| {
                 let mut result = Ok(());
                 for (chunk, bytes, handle) in mapped {
