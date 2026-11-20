@@ -208,7 +208,9 @@ impl Engine {
     /// its worker groups `groups`, which sends to its channel `inbox`, and the shadow pass over
     /// its batches. `capacities` is what each worker group of the session serves, by its number;
     /// `schedule` the deployment's module, whose schedule every scheduler serves over the built-in
-    /// one (none for the built-in schedule alone); `session` what ends the session.
+    /// one (none for the built-in schedule alone), and `model` the checkpoint whose model the
+    /// executors compute, which a text deployment's schedulers ask what each request computes next
+    /// (none for executors that compute no model); `session` what ends the session.
     ///
     /// The generation batches are assembled for is [`FIRST_GENERATION`]. The ranks' side is empty: no worker, a weight binding of no
     /// rank, no head, kernel package or peer link.
@@ -229,7 +231,7 @@ impl Engine {
         opened: &Opened,
         pairs: Vec<QueuePair>,
         capacities: Vec<(GroupId, Capacity)>,
-        schedule: Option<registry::Module>,
+        (schedule, model): (Option<registry::Module>, Option<&Path>),
         mut executor_of: impl FnMut(
             usize,
             &[GroupId],
@@ -317,13 +319,14 @@ impl Engine {
             // Scheduler `index` of replica `launch.replica` is the deployment's scheduler
             // `replica + index` (`EngineArgs::replica`).
             scheduler.number(launch.replica + u32::try_from(index).unwrap_or(u32::MAX));
-            // A text deployment's scheduler asks its model what each request computes next.
-            if capacities
+            // A text deployment's scheduler asks the model its executors compute what each request
+            // computes next.
+            let text = capacities
                 .iter()
-                .all(|(_, capacity)| capacity.pipeline.is_none())
-            {
+                .all(|(_, capacity)| capacity.pipeline.is_none());
+            if let Some(model) = model.filter(|_| text) {
                 scheduler
-                    .serve_model(Path::new(&config.model.model))
+                    .serve_model(model)
                     .with_context(|| format!("opening scheduler {index}'s model"))?;
             }
             features |= scheduler.limits().features;
@@ -758,7 +761,7 @@ pub(crate) fn start(
         &opened,
         pairs,
         capacities,
-        schedule,
+        (schedule, Some(Path::new(&launch.engine_config.model.model))),
         |_, groups, inbox| {
             let shadow = Arc::new(Mutex::new(Shadow::default()));
             let groups =

@@ -181,7 +181,8 @@ fn start(launch: &EngineArgs, fixture: Fixture) -> Result<Engine> {
         &opened,
         pairs,
         capacities,
-        None,
+        // The fakes compute no model, which the schedulers would ask of.
+        (None, None),
         |index, _, inbox| {
             let fake = fakes
                 .get(index)
