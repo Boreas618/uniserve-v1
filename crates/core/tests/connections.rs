@@ -57,7 +57,7 @@ fn c1_inbound_bytes_delivered_in_order_once() {
             bytes: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
         }]
     );
-    assert_eq!(machine.delivered(10), b"GET /health HTTP/1.1\r\n\r\n");
+    assert_eq!(machine.rx_off(10), 24);
     assert_eq!(machine.unread(10), b"GET /v1");
     assert!(machine.invariants_hold());
 }
@@ -90,12 +90,14 @@ fn c2_outbound_order_and_write_error_closes_connection() {
             bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
         }]
     );
+    assert_eq!(machine.tx_off(7), 19);
+    assert_eq!(machine.pending_write(7), b"hello");
 
     machine.take(Input::WriteError { connection: 7 });
     assert_eq!(drain(&mut machine), vec![Output::Close { connection: 7 }]);
     assert_eq!(machine.state(7), ConnState::Closed);
-    assert_eq!(machine.written(7), b"HTTP/1.1 200 OK\r\n\r\n");
-    assert_eq!(machine.pending_write(7), b"hello");
+    assert_eq!(machine.live_count(), 0);
+    assert!(machine.pending_write(7).is_empty());
     assert!(machine.invariants_hold());
 }
 
@@ -125,13 +127,15 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     });
     let _ = drain(&mut machine);
 
-    // Daemon exec preserves listeners, open connections, and rx/tx buffers.
+    // Daemon exec preserves listeners, open connections, and unread/unwritten rx/tx buffers.
     machine.take(Input::DaemonExecStart);
     assert_eq!(
         drain(&mut machine),
         vec![Output::ExecStarted { exec_count: 1 }]
     );
     let snapshot = machine.snapshot();
+    assert_eq!(snapshot.connections[&9].rx_off, 3);
+    assert_eq!(snapshot.connections[&9].rx_buf, b"def");
     let mut resumed = Connections::restore(snapshot);
     resumed.take(Input::DaemonExecFinish);
     assert_eq!(
@@ -139,6 +143,7 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
         vec![Output::ExecFinished { exec_count: 1 }]
     );
     assert_eq!(resumed.listeners(), &BTreeSet::from([1, 2]));
+    assert_eq!(resumed.rx_off(9), 3);
     assert_eq!(resumed.unread(9), b"def");
 
     // Engine dies mid-flight; stale generation commits/responses are rejected.
@@ -198,7 +203,8 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
             bytes: b"def".to_vec(),
         }]
     );
-    assert_eq!(resumed.delivered(9), b"abcdef");
+    assert_eq!(resumed.rx_off(9), 6);
+    assert!(resumed.unread(9).is_empty());
     assert!(resumed.invariants_hold());
 }
 
@@ -206,7 +212,9 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
 fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
     let initial_listeners = BTreeSet::from([1, 2]);
     let mut machine = Connections::new(initial_listeners.iter().copied());
+    let mut obs_read: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_delivered: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
+    let mut obs_responded: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut trace = Vec::new();
 
@@ -251,6 +259,22 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
     for input in inputs {
         machine.take(input.clone());
         let outputs = drain(&mut machine);
+        let refused = outputs.iter().any(|o| matches!(o, Output::Fault(_)));
+        if !refused {
+            match &input {
+                Input::Read { connection, bytes } => obs_read
+                    .entry(*connection)
+                    .or_default()
+                    .extend_from_slice(bytes),
+                Input::Respond {
+                    connection, bytes, ..
+                } => obs_responded
+                    .entry(*connection)
+                    .or_default()
+                    .extend_from_slice(bytes),
+                _ => {}
+            }
+        }
         for out in &outputs {
             match out {
                 Output::Delivered {
@@ -270,17 +294,114 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
         }
         assert!(machine.invariants_hold());
         assert_eq!(machine.listeners(), &initial_listeners);
-        assert_eq!(
-            obs_delivered.get(&1).map(Vec::as_slice).unwrap_or(&[]),
-            machine.delivered(1)
-        );
-        assert_eq!(
-            obs_written.get(&1).map(Vec::as_slice).unwrap_or(&[]),
-            machine.written(1)
-        );
+        if machine.state(1) == ConnState::Open {
+            let del = obs_delivered.get(&1).map(Vec::as_slice).unwrap_or(&[]);
+            assert_eq!(machine.rx_off(1), del.len());
+            let mut rx_full = del.to_vec();
+            rx_full.extend_from_slice(machine.unread(1));
+            assert_eq!(rx_full, obs_read.get(&1).map(Vec::as_slice).unwrap_or(&[]));
+
+            let wr = obs_written.get(&1).map(Vec::as_slice).unwrap_or(&[]);
+            assert_eq!(machine.tx_off(1), wr.len());
+            let mut tx_full = wr.to_vec();
+            tx_full.extend_from_slice(machine.pending_write(1));
+            assert_eq!(
+                tx_full,
+                obs_responded.get(&1).map(Vec::as_slice).unwrap_or(&[])
+            );
+        }
         trace.push((input, outputs));
     }
 
+    assert_eq!(machine.live_count(), 0);
+    assert_eq!(machine.state(1), ConnState::Closed);
+
     let mut replayed = Connections::new(initial_listeners);
     assert_eq!(replay(&mut replayed, trace), Ok(()));
+}
+
+#[test]
+fn opening_transferring_and_closing_1000_connections_stays_bounded() {
+    let mut machine = Connections::new([1]);
+    let in_chunk = vec![0x5a_u8; 2048];
+    let out_chunk = vec![0xa5_u8; 2048];
+
+    // Interleave 10 live connections with 1,000 short-lived connections closed in varied orders.
+    for live_id in 1u64..=10 {
+        machine.take(Input::Accept {
+            listener: 1,
+            connection: live_id,
+        });
+        machine.take(Input::Read {
+            connection: live_id,
+            bytes: b"keepalive".to_vec(),
+        });
+        let _ = drain(&mut machine);
+    }
+
+    for cid in 11u64..=1010 {
+        machine.take(Input::Accept {
+            listener: 1,
+            connection: cid,
+        });
+        machine.take(Input::Read {
+            connection: cid,
+            bytes: in_chunk.clone(),
+        });
+        machine.take(Input::AcceptStart {
+            connection: cid,
+            len: in_chunk.len(),
+        });
+        machine.take(Input::AcceptCommit {
+            connection: cid,
+            generation: 0,
+            consumed: in_chunk.len() - 12,
+        });
+        // Unread buffer must hold only the unconsumed 12-byte tail.
+        assert_eq!(machine.rx_buf(cid).len(), 12);
+        assert_eq!(machine.unread(cid).len(), 12);
+
+        machine.take(Input::Respond {
+            connection: cid,
+            generation: 0,
+            bytes: out_chunk.clone(),
+        });
+        machine.take(Input::Written {
+            connection: cid,
+            count: out_chunk.len() - 7,
+        });
+        // Pending write buffer must hold only the unwritten 7-byte tail.
+        assert_eq!(machine.tx_buf(cid).len(), 7);
+        assert_eq!(machine.pending_write(cid).len(), 7);
+
+        machine.take(Input::Written {
+            connection: cid,
+            count: 7,
+        });
+        assert!(machine.tx_buf(cid).is_empty());
+
+        machine.take(Input::Close { connection: cid });
+        let _ = drain(&mut machine);
+    }
+
+    // Only the 10 live connections remain in runtime memory and in `HandoffSnapshot`.
+    assert_eq!(machine.live_count(), 10);
+    assert_eq!(machine.open_connections().len(), 10);
+    let snap = machine.snapshot();
+    assert_eq!(snap.connections.len(), 10);
+    for live_id in 1u64..=10 {
+        assert_eq!(snap.connections[&live_id].rx_buf, b"keepalive");
+    }
+
+    // Close the remaining 10 live connections; runtime table and snapshot become completely empty.
+    for live_id in 1u64..=10 {
+        machine.take(Input::Close {
+            connection: live_id,
+        });
+        let _ = drain(&mut machine);
+    }
+    assert_eq!(machine.live_count(), 0);
+    assert!(machine.open_connections().is_empty());
+    assert!(machine.snapshot().connections.is_empty());
+    assert!(machine.invariants_hold());
 }
