@@ -33,9 +33,10 @@ lease = "300s"
 # Each host's own calibration, measured there by tools/cases/shape/serve.sh.
 transfer_calibration = "/var/tmp/cases-shape/transfer-calibration.json"
 # Every input of each host's buffer pool, replayed with its check after the run
-# (tools/verification/buffer-pool/scripts/replay.sh); serve.sh links the path to a directory
-# of the run's own.
-buffer_pool_trace = "/workspace/dev/uniserve-v1/target/agents/cases/shape/trace"
+# (tools/verification/buffer-pool/scripts/replay.sh), on the host's own disk: the pool's
+# thread writes it as it serves. serve.sh links the path to a directory of the run's own
+# and moves the runs before to the shared file system.
+buffer_pool_trace = "/var/tmp/cases-shape/trace"
 
 [package.metadata.uniserve.moe_config]
 expert_parallel = true

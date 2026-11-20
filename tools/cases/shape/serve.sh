@@ -44,7 +44,7 @@ environment() {
 
 # Whether a daemon of the deployment serves on host $1.
 serving() {
-  ssh -n "$1" "pgrep -f '^$BIN serve .*/tools/cases/shape/packages/' > /dev/null"
+  ssh -n "$1" "pgrep -f '^$BIN serve .*/tools/cases/shape/packages' > /dev/null"
 }
 
 # Whether the package lists host $1.
@@ -85,21 +85,24 @@ for argument in "$@"; do
 done
 if [ $start = 1 ]; then
   for h in "$host" "$PEER"; do
-    ssh -n "$h" "pkill -TERM -f '^$BIN serve .*/tools/cases/shape/packages/'; sleep 5; \
+    ssh -n "$h" "pkill -TERM -f '^$BIN serve .*/tools/cases/shape/packages'; sleep 5; \
       pkill -KILL -f '/cases-shape/[^ ]*/.venv/bin/uniserve'; true"
   done
 fi
 
 if ! serving "$host"; then
   # A fresh deployment: nothing of an earlier point's state on either host, and a buffer pool
-  # trace of its own, traces/<start time>, which the packages' trace path links to.
+  # trace of its own on each host, /var/tmp/cases-shape/traces/<start time>, which the packages'
+  # trace path links to; the traces of the runs before go to traces/<start time>/<host> on the
+  # shared file system.
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
   for h in "$host" "$PEER"; do
-    ssh -n "$h" "rm -rf $WORK/state/$h /tmp/cases-shape-run/uniserve; mkdir -p $WORK/tmp/$h /tmp/cases-shape-run"
+    ssh -n "$h" "rm -rf $WORK/state/$h /tmp/cases-shape-run/uniserve; mkdir -p $WORK/tmp/$h /tmp/cases-shape-run; \
+      cd /var/tmp/cases-shape 2>/dev/null && for run in \$(ls traces 2>/dev/null); do \
+        mkdir -p $WORK/traces/\$run/$h && cp -r traces/\$run/. $WORK/traces/\$run/$h/ && rm -rf traces/\$run; done; \
+      mkdir -p /var/tmp/cases-shape/traces/$stamp && ln -sfn /var/tmp/cases-shape/traces/$stamp /var/tmp/cases-shape/trace"
   done
-  trace=$WORK/traces/$(date -u +%Y%m%dT%H%M%SZ)
-  mkdir -p "$trace"
-  ln -sfn "$trace" "$WORK/trace"
-  echo "serve.sh: buffer pool trace $trace" >&2
+  echo "serve.sh: buffer pool trace /var/tmp/cases-shape/traces/$stamp on each host" >&2
   calibrate "$host" "" || exit 1
   if lists "$PEER"; then
     calibrate "$PEER" 0,1 || exit 1
