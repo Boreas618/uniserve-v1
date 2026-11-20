@@ -246,7 +246,7 @@ impl NgramEmbedding {
             .where_cond(&scaled, &scaled.zeros_on(&shape, dtype)?)?
             .reshape(&[tokens, heads * self.head_dim])?
             .contiguous()?;
-        collective::all_reduce(&mut held)?;
+        collective::all_reduce(Axis::Tensor, &mut held)?;
         Ok(held)
     }
 }

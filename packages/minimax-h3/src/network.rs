@@ -107,8 +107,10 @@ impl Attention {
                 return Linear::new(weights, Parallel::None);
             }
             let first = sequence.index as usize * heads * head_dim;
-            let rows = [first..first + heads * head_dim];
-            let weight = weights.at("weight").select(&[(0, &rows)])?;
+            let rows = first..first + heads * head_dim;
+            let weight = weights
+                .at("weight")
+                .select(&[(0, std::slice::from_ref(&rows))])?;
             Ok(Linear::from_weight(weight, Parallel::None))
         };
 
@@ -262,7 +264,7 @@ pub(crate) fn gathered(rows: &Tensor, sequence: Split) -> Result<Tensor> {
     whole[0] *= sequence.parts as usize;
 
     let mut gathered = Tensor::temporary(&whole, rows.dtype());
-    collective::all_gather(rows, &mut gathered)?;
+    collective::all_gather(Axis::Sequence, rows, &mut gathered)?;
     Ok(gathered)
 }
 
@@ -278,8 +280,14 @@ fn returned(attended: &Tensor, sequence: Split) -> Result<Tensor> {
     let rows = total / parts;
 
     let mut received = Tensor::temporary(&[parts, rows, width], attended.dtype());
-    collective::all_to_all(&attended.reshape(&[parts, rows, width])?, &mut received)?;
-    received.permute(&[1, 0, 2])?.reshape(&[rows, parts * width])
+    collective::all_to_all(
+        Axis::Sequence,
+        &attended.reshape(&[parts, rows, width])?,
+        &mut received,
+    )?;
+    received
+        .permute(&[1, 0, 2])?
+        .reshape(&[rows, parts * width])
 }
 
 /// One block of the stack.

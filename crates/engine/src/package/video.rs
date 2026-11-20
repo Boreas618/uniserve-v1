@@ -14,11 +14,12 @@
 //! contexts: the prompt's features (`text`), the conditioning the network reads
 //! (`conditioning`) and the latents (`video`, `audio`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use nn::family::{
-    ConditionBounds, Description, LayoutCapacity, RequestKind, VideoModel, VisionTokens,
+    ConditionBounds, DenoiserSplit, Description, LayoutCapacity, RequestKind, VideoModel,
+    VisionTokens,
 };
 use nn::{
     ConditionPiece, ConditionRole, ConditionShape, Conditioning, DType, Decoder, Encoder,
@@ -27,7 +28,7 @@ use nn::{
 use proto::video::Layout;
 use registry::{Budget, Instance, Module};
 use service::lock;
-use uniserve::mesh::{DeviceMesh, Split};
+use uniserve::mesh::{Axis, DeviceMesh, Split};
 use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
 
@@ -40,6 +41,9 @@ const CONTEXTS: [&str; 4] = ["text", "conditioning", "video", "audio"];
 /// The networks of a pipeline: a rank that places one serves the package's model, which computes
 /// every stage of the pipeline the rank places.
 pub(crate) const NETWORKS: [&str; 2] = ["transformer", "transformer_ref"];
+
+/// The pipeline's text encoder component.
+const TEXT_ENCODER: &str = "text_encoder";
 
 /// What one call lends: each context's two halves by its place in [`CONTEXTS`], and the record
 /// of the call's request.
@@ -55,13 +59,25 @@ type Inputs<'a> = [Option<&'a Tensor>; 5];
 /// A call that lends no batch tensor.
 const NO_INPUTS: Inputs<'static> = [None; 5];
 
+/// The mesh axes of a denoiser's forward, in the order the rank states the groups of its
+/// partition (`nn::family::ULYSSES_AXIS` and after): the sequence split's Ulysses members, its
+/// all-gather intervals, the tensor split and the layer split.
+const DENOISER_AXES: [Axis; 4] = [Axis::Sequence, Axis::Gather, Axis::Tensor, Axis::Pipeline];
+
+/// The mesh axis of the text encoder's forward: its runner's one group is its tensor split.
+const ENCODER_AXES: &[Axis] = &[Axis::Tensor];
+
+/// A decoder's forward runs on its rank alone: a decode unit is whole on the rank that holds it.
+const DECODER_AXES: &[Axis] = &[];
+
 /// The model a deployment's module registers for `architecture`, opened on this rank over
 /// `loader`'s weights, as the rank's video pipeline.
 ///
 /// `rules` is the family's pipeline loaded over extents alone: what it states of requests and
 /// of their media is the pipeline's; `capacity` is the deployment's, which a request's record
-/// states with it; `sequence` is the rank's place in the denoiser's Ulysses group, which the
-/// model's mesh states as its sequence axis.
+/// states with it. `split` is the rank's place in the denoiser's partition, the mesh the model
+/// is opened at, and `text` the text encoder's tensor split: the mesh of the pipeline's text
+/// encoder component (`Checkpoint::mesh`).
 ///
 /// # Errors
 ///
@@ -71,25 +87,44 @@ pub(crate) fn load(
     (architecture, checkpoint): (&str, &nn::Checkpoint),
     loader: &WeightLoader<'_>,
     rules: Arc<dyn VideoModel>,
-    (capacity, sequence): (LayoutCapacity, nn::collective::Split),
+    (capacity, split, text): (LayoutCapacity, DenoiserSplit, nn::Split),
 ) -> nn::Result<Arc<dyn VideoModel>> {
+    let place = |split: nn::Split| Split {
+        parts: split.size(),
+        index: split.rank(),
+    };
+    let mesh = DeviceMesh {
+        tensor: place(split.tensor),
+        pipeline: place(split.layers),
+        sequence: place(split.ulysses.split),
+        gather: place(split.gather),
+        projection: super::projection(split.ulysses.projection),
+        ..WHOLE
+    };
+
+    // Each network is computed at the denoiser's place and the text encoder at its tensor split;
+    // the pipeline's other components are whole on every rank that computes them.
+    let mut components: BTreeMap<String, DeviceMesh> = NETWORKS
+        .iter()
+        .map(|network| ((*network).to_owned(), mesh))
+        .collect();
+    components.insert(
+        TEXT_ENCODER.to_owned(),
+        DeviceMesh {
+            tensor: place(text),
+            ..WHOLE
+        },
+    );
+
     let mut instance = Instance::new(
         module,
-        TensorHost::new(checkpoint.root().to_path_buf()),
+        TensorHost::new(checkpoint.root().to_path_buf()).components(components),
         Budget::MODEL,
     )
     .map_err(refused)?;
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { instance.host_mut().lend_loader(loader) };
-    // The rank's place in the denoiser's Ulysses group is the sequence axis of its mesh.
-    let mesh = DeviceMesh {
-        sequence: Split {
-            parts: sequence.size(),
-            index: sequence.rank(),
-        },
-        ..WHOLE
-    };
     let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, mesh));
     instance.host_mut().end_lending();
     let model = model.map_err(refused)?;
@@ -284,14 +319,20 @@ fn role(role: ConditionRole) -> &'static str {
 
 impl Opened {
     /// Calls the model's function `function`, lent `contexts` and `record`.
-    fn call(&self, function: &str, lent: Lent<'_>) -> nn::Result<()> {
-        self.call_with(function, NO_INPUTS, lent)
+    fn call(&self, function: &str, axes: &[Axis], lent: Lent<'_>) -> nn::Result<()> {
+        self.call_with(function, axes, NO_INPUTS, lent)
     }
 
     /// Calls the model's function `function`, lent the batch's `inputs`, `contexts` and
     /// `record`.
-    fn call_with(&self, function: &str, inputs: Inputs<'_>, lent: Lent<'_>) -> nn::Result<()> {
-        self.call_outputs(function, inputs, lent).map(drop)
+    fn call_with(
+        &self,
+        function: &str,
+        axes: &[Axis],
+        inputs: Inputs<'_>,
+        lent: Lent<'_>,
+    ) -> nn::Result<()> {
+        self.call_outputs(function, axes, inputs, lent).map(drop)
     }
 
     /// Calls the model's function `function` as [`Opened::call_with`] does, and returns the
@@ -299,6 +340,7 @@ impl Opened {
     fn call_outputs(
         &self,
         function: &str,
+        axes: &[Axis],
         inputs: Inputs<'_>,
         (contexts, record): Lent<'_>,
     ) -> nn::Result<Vec<(String, Tensor)>> {
@@ -307,6 +349,7 @@ impl Opened {
         let model = *model;
 
         let host = instance.host_mut();
+        host.set_axes(axes.to_vec());
         let inputs = inputs.map(|tensor| tensor.map_or(0, |tensor| host.lend(tensor.clone())));
         let lent: Vec<(String, u32, u32)> = CONTEXTS
             .iter()
@@ -399,6 +442,7 @@ impl Decoder for PackageVideoDecoder {
     ) -> nn::Result<()> {
         self.model.call(
             "gather_video",
+            DECODER_AXES,
             (
                 [
                     (None, None),
@@ -435,6 +479,7 @@ impl Decoder for PackageVideoDecoder {
         };
         self.model.call(
             "decode_video",
+            DECODER_AXES,
             (
                 [
                     (None, None),
@@ -478,6 +523,7 @@ impl Splicer for PackageSplicer {
     ) -> nn::Result<Vec<(Tensor, u32)>> {
         let outputs = self.model.call_outputs(
             "splice",
+            DECODER_AXES,
             NO_INPUTS,
             (
                 [
@@ -549,6 +595,7 @@ impl Encoder for PackageEncoder {
 
         self.model.call_with(
             "encode",
+            ENCODER_AXES,
             [Some(ids), None, Some(&batch.query_offsets), None, None],
             (
                 [
@@ -600,6 +647,7 @@ impl Decoder for PackageAudioDecoder {
         };
         self.model.call(
             "decode_audio",
+            DECODER_AXES,
             (
                 [
                     (None, None),
@@ -615,7 +663,7 @@ impl Decoder for PackageAudioDecoder {
 
 impl PackageDenoiser {
     fn call(&self, function: &str, lent: Lent<'_>) -> nn::Result<()> {
-        self.model.call(function, lent)
+        self.model.call(function, &DENOISER_AXES, lent)
     }
 
     /// The record of `request` served in `layout`: what the request states and the capacities

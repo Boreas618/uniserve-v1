@@ -376,7 +376,7 @@ impl ModelRunner {
                     (&architecture, &opened),
                     &loader,
                     rules,
-                    (placement.capacity, split.ulysses.split),
+                    (placement.capacity, split, placement.tensor),
                 )?);
             }
         }

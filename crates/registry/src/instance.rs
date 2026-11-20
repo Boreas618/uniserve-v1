@@ -6,7 +6,7 @@ use std::time::Instant as Clock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uniserve::abi::{self, ARG_ENTRY, ArgKind};
-use uniserve::mesh::Split;
+use uniserve::mesh::{Axis, Split};
 use wasmtime::{Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 use crate::table::{Entry, Table};
@@ -424,6 +424,11 @@ fn handle<H>(caller: &mut Caller<'_, State<H>>, result: std::result::Result<u32,
     }
 }
 
+/// The mesh axis of the boundary code `code`.
+fn mesh_axis(code: u32) -> std::result::Result<Axis, String> {
+    Axis::of(code).ok_or_else(|| format!("no axis of the mesh has the code {code}"))
+}
+
 /// A status as the boundary returns it.
 fn status<H>(caller: &mut Caller<'_, State<H>>, result: std::result::Result<(), String>) -> i32 {
     match result {
@@ -644,6 +649,23 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
                 .host
                 .checkpoint_tensor(checkpoint, &name, axis, split);
             Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "checkpoint_mesh",
+        |mut caller: Caller<'_, State<H>>, checkpoint: u32, component: u32, len: u32| {
+            let component = text(&mut caller, component, len)?;
+            let mesh = caller
+                .data_mut()
+                .host
+                .checkpoint_mesh(checkpoint, &component)
+                .and_then(|mesh| abi::encode(&mesh).map_err(|error| error.to_string()));
+            match mesh {
+                Ok(bytes) => Ok(give(&mut caller, &bytes)? as i64),
+                Err(error) => Ok(i64::from(failed(&mut caller, error))),
+            }
         },
     )?;
 
@@ -921,8 +943,9 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
     linker.func_wrap(
         M,
         "all_reduce",
-        |mut caller: Caller<'_, State<H>>, tensor: u32| {
-            let result = caller.data_mut().host.all_reduce(tensor);
+        |mut caller: Caller<'_, State<H>>, axis: u32, tensor: u32| {
+            let result =
+                mesh_axis(axis).and_then(|axis| caller.data_mut().host.all_reduce(axis, tensor));
             status(&mut caller, result)
         },
     )?;
@@ -930,8 +953,57 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
     linker.func_wrap(
         M,
         "all_gather",
-        |mut caller: Caller<'_, State<H>>, send: u32, receive: u32| {
-            let result = caller.data_mut().host.all_gather(send, receive);
+        |mut caller: Caller<'_, State<H>>, axis: u32, send: u32, receive: u32| {
+            let result = mesh_axis(axis)
+                .and_then(|axis| caller.data_mut().host.all_gather(axis, send, receive));
+            status(&mut caller, result)
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "all_to_all",
+        |mut caller: Caller<'_, State<H>>, axis: u32, send: u32, receive: u32| {
+            let result = mesh_axis(axis)
+                .and_then(|axis| caller.data_mut().host.all_to_all(axis, send, receive));
+            status(&mut caller, result)
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "start_all_to_all",
+        |mut caller: Caller<'_, State<H>>, axis: u32, send: u32, receive: u32| {
+            let result = mesh_axis(axis)
+                .and_then(|axis| caller.data_mut().host.start_all_to_all(axis, send, receive));
+            Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "start_gather_rows",
+        |mut caller: Caller<'_, State<H>>,
+         axis: u32,
+         gathered: u32,
+         own: u64,
+         first: u64,
+         count: u64| {
+            let result = mesh_axis(axis).and_then(|axis| {
+                caller
+                    .data_mut()
+                    .host
+                    .start_gather_rows(axis, gathered, own, (first, count))
+            });
+            Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "wait",
+        |mut caller: Caller<'_, State<H>>, axis: u32, work: u32| {
+            let result = mesh_axis(axis).and_then(|axis| caller.data_mut().host.wait(axis, work));
             status(&mut caller, result)
         },
     )?;
@@ -939,18 +1011,10 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
     linker.func_wrap(
         M,
         "broadcast",
-        |mut caller: Caller<'_, State<H>>, tensor: u32, root: u32| {
-            let result = caller.data_mut().host.broadcast(tensor, root);
+        |mut caller: Caller<'_, State<H>>, axis: u32, tensor: u32, root: u32| {
+            let result = mesh_axis(axis)
+                .and_then(|axis| caller.data_mut().host.broadcast(axis, tensor, root));
             Ok(handle(&mut caller, result))
-        },
-    )?;
-
-    linker.func_wrap(
-        M,
-        "all_to_all",
-        |mut caller: Caller<'_, State<H>>, send: u32, receive: u32| {
-            let result = caller.data_mut().host.all_to_all(send, receive);
-            status(&mut caller, result)
         },
     )?;
 

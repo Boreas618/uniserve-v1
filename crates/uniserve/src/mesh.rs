@@ -52,9 +52,16 @@ impl Split {
     }
 }
 
-/// The mesh the base hands a model in `open`: this rank's part of the tensor, pipeline, sequence
-/// and expert axes. Data parallelism is not an axis of it: it is several groups, which a
+/// The mesh the base hands a model in `open`: this rank's part of the tensor, pipeline, sequence,
+/// gather and expert axes. Data parallelism is not an axis of it: it is several groups, which a
 /// schedule chooses among.
+///
+/// A sequence is split along two axes. The gather axis cuts it into contiguous intervals, one a
+/// group of the sequence axis, whose queries attend the whole sequence's keys and values, which
+/// the groups gather (Megatron's context parallelism with its all-gather exchange). The
+/// sequence axis splits an interval further over members that trade their rows for their heads
+/// of every row around each attention (DeepSpeed-Ulysses), as [`DeviceMesh::projection`]
+/// states. A rank's interval of the sequence is [`DeviceMesh::rows`].
 ///
 /// The expert axis divides a model's routed experts into windows, one a rank. Its ranks are
 /// either the tensor axis's own (`experts == tensor`: each rank of the tensor group holds whole
@@ -70,7 +77,9 @@ pub struct DeviceMesh {
     pub tensor: Split,
     pub pipeline: Split,
     pub sequence: Split,
+    pub gather: Split,
     pub experts: Split,
+    /// How the members of the sequence axis reach their heads of every row.
     pub projection: Projection,
     /// Whether the rank is a member of an expert union: its routed layers exchange each token's
     /// routes with the members that hold its experts, as many as the expert axis's parts, beside
@@ -79,14 +88,54 @@ pub struct DeviceMesh {
     pub exchange: bool,
 }
 
-/// How a member of a sequence split reaches its heads of every row of the sequence around an
-/// attention. Both compute the same values.
+/// How the members of a Ulysses sequence split reach their heads of every row, which decides
+/// the weights a member holds and the communication its attention runs. Both compute the same
+/// values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Projection {
-    /// Every member gathers every member's rows and projects them onto its own heads.
+    /// Every member gathers every member's rows and projects its own heads of them: one
+    /// all-gather of the normalized rows per layer, each member holding its heads' rows of the
+    /// input projections.
     Gather,
-    /// Every member projects its own rows onto every head and sends each member its heads.
+    /// Every member projects its own rows for every member's heads and sends each member its
+    /// block: one all-to-all per projection, each member holding the whole input projections.
     Exchange,
+}
+
+/// An axis of the mesh, which a collective runs along: the group of the ranks that share this
+/// rank's place on every other axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Axis {
+    Tensor,
+    Pipeline,
+    Sequence,
+    Gather,
+    Experts,
+}
+
+impl Axis {
+    /// The axis's code at the module boundary.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Tensor => 0,
+            Self::Pipeline => 1,
+            Self::Sequence => 2,
+            Self::Gather => 3,
+            Self::Experts => 4,
+        }
+    }
+
+    /// The axis of the code `code`.
+    pub const fn of(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Tensor),
+            1 => Some(Self::Pipeline),
+            2 => Some(Self::Sequence),
+            3 => Some(Self::Gather),
+            4 => Some(Self::Experts),
+            _ => None,
+        }
+    }
 }
 
 impl DeviceMesh {
@@ -95,10 +144,32 @@ impl DeviceMesh {
         tensor: Split::WHOLE,
         pipeline: Split::WHOLE,
         sequence: Split::WHOLE,
+        gather: Split::WHOLE,
         experts: Split::WHOLE,
         projection: Projection::Gather,
         exchange: false,
     };
+
+    /// The places of the whole sequence split (the gather axis's intervals, each split over the
+    /// sequence axis) and this rank's, the sequence axis's place varying fastest: the interval of
+    /// a sequence's rows the rank holds is this split's [`Split::range`] of them.
+    pub fn rows(&self) -> Split {
+        Split {
+            parts: self.gather.parts * self.sequence.parts,
+            index: self.gather.index * self.sequence.parts + self.sequence.index,
+        }
+    }
+
+    /// The split of `axis`.
+    pub fn split(&self, axis: Axis) -> Split {
+        match axis {
+            Axis::Tensor => self.tensor,
+            Axis::Pipeline => self.pipeline,
+            Axis::Sequence => self.sequence,
+            Axis::Gather => self.gather,
+            Axis::Experts => self.experts,
+        }
+    }
 
     /// The split of each routed expert's intermediate width: the tensor axis, or whole when the
     /// expert axis divides the experts over the tensor group's own ranks.

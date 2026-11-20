@@ -115,7 +115,7 @@ impl Head {
             ranks => {
                 let width = projected.width();
                 let mut shards = Tensor::temporary(&[rows.len(), width * ranks], DType::F32);
-                collective::all_gather(&projected, &mut shards)?;
+                collective::all_gather(Axis::Tensor, &projected, &mut shards)?;
                 shards
             }
         };

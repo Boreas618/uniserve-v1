@@ -30,7 +30,7 @@ use uniserve::abi;
 use crate::memory::cache::Blocks;
 use crate::memory::context::{Extent, StateField};
 use crate::runner::model::{Buffers, StateBuffers};
-use uniserve::mesh::{DeviceMesh, Split};
+use uniserve::mesh::{Axis, DeviceMesh, Split};
 
 /// The batch's count of live tokens as a routed block of a rank at `mesh` reads it: a member of
 /// a sequence split routes every row of its share, which the whole batch's count does not bound.
@@ -172,6 +172,15 @@ pub(crate) struct TensorHost {
     /// The expert group's exchange, lent for one forward alone to a model whose routed experts
     /// are split over ranks that each hold a batch of their own ([`TensorHost::lend_step`]).
     exchange: Option<*const ExpertExchange>,
+    /// The mesh axes of the forward in progress, in the order its execution context states
+    /// their groups (`ops::Context::set_axes`): a collective along an axis runs over the
+    /// context's group at that axis's position ([`TensorHost::set_axes`]). None states a
+    /// forward of one group, a text runner's, which carries a collective along any axis its
+    /// mesh splits.
+    axes: Option<Vec<Axis>>,
+    /// The rank's place in the group of each pipeline component's block, by the component's
+    /// directory ([`TensorHost::components`]).
+    components: BTreeMap<String, DeviceMesh>,
 }
 
 /// One routed layer whose experts an expert group exchanges, as the model's forward computes it:
@@ -453,7 +462,38 @@ impl TensorHost {
             mesh: DeviceMesh::WHOLE,
             order: ExpertOrder::new(),
             exchange: None,
+            axes: None,
+            components: BTreeMap::new(),
         }
+    }
+
+    /// States the mesh axes of the forwards that follow, in the order their execution context
+    /// states the axes' groups: a video denoiser's are the axes of its partition.
+    pub(crate) fn set_axes(&mut self, axes: Vec<Axis>) {
+        self.axes = Some(axes);
+    }
+
+    /// This host for a pipeline whose components' blocks place the rank at `components`, by
+    /// the component's directory (`Checkpoint::mesh`).
+    pub(crate) fn components(mut self, components: BTreeMap<String, DeviceMesh>) -> Self {
+        self.components = components;
+        self
+    }
+
+    /// Runs `collective` along `axis` of the forward in progress.
+    fn along(&self, axis: Axis, collective: impl FnOnce() -> nn::Result<()>) -> Result<(), String> {
+        let Some(axes) = &self.axes else {
+            return collective().map_err(|error| error.to_string());
+        };
+        let position = axes
+            .iter()
+            .position(|stated| *stated == axis)
+            .ok_or_else(|| {
+                format!(
+                    "a collective along the {axis:?} axis of a forward partitioned along {axes:?}"
+                )
+            })?;
+        nn::collective::along(position, collective).map_err(|error| error.to_string())
     }
 
     /// This host for a model opened at `mesh`, its routed blocks' experts held in `order`.
@@ -1245,7 +1285,7 @@ impl TensorHost {
 
     /// The tensor a kernel writes at `handle`: a tensor the package declared takes its storage
     /// when a kernel writes it first.
-    fn storage(&mut self, handle: u32) -> Result<Tensor, String> {
+    pub(super) fn storage(&mut self, handle: u32) -> Result<Tensor, String> {
         if let Some(Slot::Declared { shape, dtype }) = self.tensors.get(handle) {
             let made = ops::empty(Shape::from(shape.clone()), *dtype)
                 .map_err(|error| error.to_string())?;
@@ -2319,35 +2359,94 @@ impl Host for TensorHost {
         }
     }
 
-    /// A sum over the forward's group, in place: the collective of the rank's context, whose
-    /// group execution set (`nn::collective`).
-    fn all_reduce(&mut self, tensor: u32) -> Result<(), String> {
+    /// A sum over the ranks of `axis`, in place: the collective of the rank's context, whose
+    /// groups execution set (`nn::collective`).
+    fn all_reduce(&mut self, axis: Axis, tensor: u32) -> Result<(), String> {
         let x = self.storage(tensor)?;
-        nn::collective::all_reduce(&x).map_err(|error| format!("all_reduce: {error}"))
+        self.along(axis, || nn::collective::all_reduce(&x))
+            .map_err(|error| format!("all_reduce: {error}"))
     }
 
-    /// Every rank's `send` into `receive` in rank order, over the forward's group.
-    fn all_gather(&mut self, send: u32, receive: u32) -> Result<(), String> {
+    /// Every rank's `send` into `receive` in rank order, over the ranks of `axis`.
+    fn all_gather(&mut self, axis: Axis, send: u32, receive: u32) -> Result<(), String> {
         let (send, receive) = (self.tensor(send)?.clone(), self.storage(receive)?);
-        nn::collective::all_gather(&send, &receive).map_err(|error| format!("all_gather: {error}"))
+        self.along(axis, || nn::collective::all_gather(&send, &receive))
+            .map_err(|error| format!("all_gather: {error}"))
     }
 
-    /// Equal blocks of `send` exchanged with every rank of the forward's group into `receive`.
-    fn all_to_all(&mut self, send: u32, receive: u32) -> Result<(), String> {
+    /// Equal blocks of `send` exchanged with every rank of `axis` into `receive`.
+    fn all_to_all(&mut self, axis: Axis, send: u32, receive: u32) -> Result<(), String> {
         let (send, receive) = (self.tensor(send)?.clone(), self.storage(receive)?);
-        nn::collective::all_to_all(&send, &receive).map_err(|error| format!("all_to_all: {error}"))
+        self.along(axis, || nn::collective::all_to_all(&send, &receive))
+            .map_err(|error| format!("all_to_all: {error}"))
     }
 
-    /// Rank `root`'s tensor on every rank of the forward's group: the collective of the
-    /// rank's context over a contiguous copy of `tensor`.
-    fn broadcast(&mut self, tensor: u32, root: u32) -> Result<u32, String> {
+    /// Rank `root`'s tensor on every rank of `axis`: the collective of the rank's context over
+    /// a contiguous copy of `tensor`, `root`'s elements in a tensor of its own on every rank.
+    fn broadcast(&mut self, axis: Axis, tensor: u32, root: u32) -> Result<u32, String> {
         let x = self
             .tensor(tensor)?
             .contiguous()
             .map_err(|error| format!("broadcast: {error}"))?;
-        let out =
-            nn::collective::broadcast(&x, root).map_err(|error| format!("broadcast: {error}"))?;
-        Ok(self.tensors.adopt(Slot::Bound(out)))
+        let mut received = None;
+        self.along(axis, || {
+            received = Some(nn::collective::broadcast(&x, root)?);
+            Ok(())
+        })
+        .map_err(|error| format!("broadcast: {error}"))?;
+
+        let received = received.ok_or("broadcast: the collective returned nothing")?;
+        Ok(self.tensors.adopt(Slot::Bound(received)))
+    }
+
+    /// Starts the exchange of `send` into `receive` along `axis`: the handle is the context's
+    /// number of the collective in flight, which [`Host::wait`] takes back.
+    fn start_all_to_all(&mut self, axis: Axis, send: u32, receive: u32) -> Result<u32, String> {
+        let (send, receive) = (self.tensor(send)?.clone(), self.storage(receive)?);
+        let mut started = 0;
+        self.along(axis, || {
+            started = nn::collective::start_all_to_all(&send, &receive)?;
+            Ok(())
+        })
+        .map_err(|error| format!("start_all_to_all: {error}"))?;
+        u32::try_from(started).map_err(|_| format!("collective {started} has no handle"))
+    }
+
+    /// Starts the delivery of rows of `gathered` along `axis`, as
+    /// [`Host::start_all_to_all`] starts its exchange.
+    fn start_gather_rows(
+        &mut self,
+        axis: Axis,
+        gathered: u32,
+        own: u64,
+        (first, count): (u64, u64),
+    ) -> Result<u32, String> {
+        let gathered = self.storage(gathered)?;
+        let mut started = 0;
+        self.along(axis, || {
+            started = nn::collective::start_gather_rows(&gathered, own, first, count)?;
+            Ok(())
+        })
+        .map_err(|error| format!("start_gather_rows: {error}"))?;
+        u32::try_from(started).map_err(|_| format!("collective {started} has no handle"))
+    }
+
+    /// Orders the forward after the collective `work` started along `axis`.
+    fn wait(&mut self, axis: Axis, work: u32) -> Result<(), String> {
+        self.along(axis, || nn::collective::finish(work as usize))
+            .map_err(|error| format!("wait: {error}"))
+    }
+
+    /// The rank's place in the block of `component`, as the deployment placed it: a component
+    /// of the checkpoint that no block splits is whole on the rank.
+    fn checkpoint_mesh(&mut self, _checkpoint: u32, component: &str) -> Result<DeviceMesh, String> {
+        if let Some(mesh) = self.components.get(component) {
+            return Ok(*mesh);
+        }
+        match self.root.join(component).is_dir() {
+            true => Ok(DeviceMesh::WHOLE),
+            false => Err(format!("the checkpoint has no component `{component}`")),
+        }
     }
 
     fn expert_order(&mut self, block: &str) -> Vec<u32> {
@@ -2747,21 +2846,27 @@ fn shard(
     ))
 }
 
-/// The part `split` of axis `axis` of the checkpoint's tensor `name`, as `loader` reads it.
+/// The part `split` of axis `axis` of the checkpoint's tensor `name`, as `loader` reads it: a
+/// tensor of the checkpoint's own shards, or of the pipeline component its name starts with
+/// ([`staged`]).
 fn read_shard(loader: &WeightLoader<'_>, name: &str, part: (u32, Split)) -> Result<Tensor, String> {
-    let dims = loader
-        .checkpoint()
-        .tensor(name)
+    let (stage, named) = staged(loader.checkpoint(), &[(name.to_owned(), Vec::new())])?;
+    let (tensor, _) = named.first().ok_or("a read of no parts")?;
+    let dims = stage
+        .tensor(tensor)
         .map(|stored| stored.shape.dims().to_vec())
         .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-    let parts = [shard(name, &dims, part)?];
+    let parts = [shard(tensor, &dims, part)?];
     let (shape, blocks) = concatenated(&parts, |_| Some(dims.clone()))?;
     let shape = Shape::from(shape);
+    let loader = loader
+        .reborrow(stage)
+        .map_err(|error| format!("reading a component's tensor: {error}"))?;
 
     loader
         .root()
         .load(
-            name,
+            tensor,
             &WeightSource::Blocks {
                 parts: blocks,
                 shape: shape.clone(),
@@ -3271,6 +3376,15 @@ impl Host for ShapeHost {
         checkpoint_file(self.checkpoint.root(), name)
     }
 
+    /// A pipeline's component over extents alone, as the scheduler's model and a profile run
+    /// open it: whole, since no rank's block places it here.
+    fn checkpoint_mesh(&mut self, _checkpoint: u32, component: &str) -> Result<DeviceMesh, String> {
+        match self.checkpoint.root().join(component).is_dir() {
+            true => Ok(DeviceMesh::WHOLE),
+            false => Err(format!("the checkpoint has no component `{component}`")),
+        }
+    }
+
     fn request_field(&mut self, request: u64, field: u32) -> u64 {
         let record = self.record.as_ref().filter(|_| request == 0);
         record_field(record, field)
@@ -3310,21 +3424,21 @@ impl Host for ShapeHost {
     }
 
     /// A collective over extents alone: its tensors keep their extents.
-    fn all_reduce(&mut self, tensor: u32) -> Result<(), String> {
+    fn all_reduce(&mut self, _axis: Axis, tensor: u32) -> Result<(), String> {
         self.shaped(tensor).map(drop)
     }
 
-    fn all_gather(&mut self, send: u32, receive: u32) -> Result<(), String> {
+    fn all_gather(&mut self, _axis: Axis, send: u32, receive: u32) -> Result<(), String> {
         self.shaped(send)?;
         self.shaped(receive).map(drop)
     }
 
-    fn all_to_all(&mut self, send: u32, receive: u32) -> Result<(), String> {
+    fn all_to_all(&mut self, _axis: Axis, send: u32, receive: u32) -> Result<(), String> {
         self.shaped(send)?;
         self.shaped(receive).map(drop)
     }
 
-    fn broadcast(&mut self, tensor: u32, _root: u32) -> Result<u32, String> {
+    fn broadcast(&mut self, _axis: Axis, tensor: u32, _root: u32) -> Result<u32, String> {
         let shaped = self.shaped(tensor)?.clone();
         Ok(self.tensors.adopt(shaped))
     }

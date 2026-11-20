@@ -74,7 +74,7 @@ impl BlockScaled {
             return Ok(out);
         }
 
-        collective::all_reduce(&mut out)?;
+        collective::all_reduce(Axis::Tensor, &mut out)?;
         match dtype {
             DType::F32 => Ok(out),
             other => out.to_dtype(other),

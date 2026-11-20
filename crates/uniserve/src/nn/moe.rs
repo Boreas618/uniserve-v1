@@ -21,7 +21,7 @@ use std::ops::Range;
 
 use crate::Result;
 use crate::compute::collective;
-use crate::mesh::DeviceMesh;
+use crate::mesh::{Axis, DeviceMesh};
 use crate::nn::Linear;
 use crate::ops::{
     ExpertExchange, ExpertExchangeArgs, GatherGemm, GatherGemmArgs, MoeSort, MoeSortArgs,
@@ -192,7 +192,7 @@ impl Moe {
         // Every rank routes the same tokens over its share of the experts: the group sums the
         // ranks' partial outputs.
         if self.reduces {
-            collective::all_reduce(&mut routed)?;
+            collective::all_reduce(Axis::Tensor, &mut routed)?;
         }
         Ok(routed)
     }

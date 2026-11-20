@@ -169,7 +169,7 @@ impl Engram {
             out: &mut rows,
         })?;
         if self.reduces {
-            collective::all_reduce(&mut rows)?;
+            collective::all_reduce(Axis::Tensor, &mut rows)?;
         }
 
         let kv = self.wkv.forward(&rows, DType::Bf16)?;
