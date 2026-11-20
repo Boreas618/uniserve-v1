@@ -22,9 +22,12 @@ use anyhow::Result;
 use serde_json::{Map, Value, json};
 
 /// Every counter's total and every histogram's observation count and sum, by
-/// series ([`series`]).
+/// series ([`series`]). A row without a histogram holds a null `histogram`
+/// whose fields read as zero, so a histogram's count and sum are taken from its
+/// rows that hold one, and a counter's are null.
 const TOTALS: &str = "SELECT name, labels, sum(value) AS total, \
-     sum(histogram['count']) AS count, sum(histogram['sum']) AS sum \
+     sum(CASE WHEN histogram IS NULL THEN NULL ELSE histogram['count'] END) AS count, \
+     sum(CASE WHEN histogram IS NULL THEN NULL ELSE histogram['sum'] END) AS sum \
      FROM stats WHERE ends_with(name, '_total') OR histogram IS NOT NULL \
      GROUP BY name, labels";
 
