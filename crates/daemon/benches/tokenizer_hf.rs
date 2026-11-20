@@ -13,7 +13,7 @@ use std::error::Error;
 
 use clap::Parser;
 use criterion::{Criterion, Throughput, black_box};
-use daemon::api::input::LoadedBinding;
+use daemon::api::input::FamilyBinding;
 use daemon::api::model::ModelConfig;
 use daemon::api::model::assets::{Hub, HubAsset, Source};
 use daemon::api::processing::Processors;
@@ -61,7 +61,7 @@ impl BenchFixture {
             &processors,
         )
         .await?;
-        let LoadedBinding::Chat(binding) = loaded.binding else {
+        let FamilyBinding::Chat(binding) = loaded.binding else {
             return Err(format!("{} is not a chat checkpoint", arguments.checkpoint).into());
         };
         let tokenizer = loaded.tokenizer;

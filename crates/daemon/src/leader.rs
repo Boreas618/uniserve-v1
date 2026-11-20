@@ -42,7 +42,7 @@ use tracing::{debug, info, warn};
 use crate::api::input::media::MediaConnector;
 use crate::api::input::video::{ProcessedVideo, VideoService};
 use crate::api::input::{
-    AdapterSelection, LoadedBinding, LoadedModel, Processor, ServeError, TokenizeError,
+    AdapterSelection, FamilyBinding, ModelFiles, Processor, ServeError, TokenizeError,
 };
 use crate::api::model::ModelConfig;
 use crate::api::output::RequestOutputStream;
@@ -54,7 +54,7 @@ use crate::engine::control::EngineControl;
 use crate::engine::hold::{HoldState, RequestHold};
 use crate::migration::{Migrator, Next, RequestEvents, Target};
 use crate::observation::log::StatsLogger;
-use crate::observation::record::{self, Recorded, Recorder};
+use crate::observation::record::{self, Recorder};
 
 /// One model served over its engine process.
 ///
@@ -245,7 +245,7 @@ pub(crate) struct EpochTarget {
     /// The target's model files as the leader processes requests with them, when they process
     /// requests otherwise than the served ones: the deployment's request processor is the
     /// target's from its switch on, and the previous one's again on a rollback.
-    pub(crate) processing: Option<Box<LoadedModel>>,
+    pub(crate) processing: Option<Box<ModelFiles>>,
 }
 
 /// The id of scheduler `scheduler` of engine `ordinal` among the deployment's replicas, which
@@ -896,7 +896,7 @@ impl Leader {
         processors: &Arc<Processors>,
         config: &Config,
         stated: &Stated,
-    ) -> anyhow::Result<(LoadedModel, proto::config::EngineConfig)> {
+    ) -> anyhow::Result<(ModelFiles, proto::config::EngineConfig)> {
         // The process's one view of the Hugging Face Hub, from the standard environment, through
         // which every repository the deployment states is resolved.
         let hub = crate::api::model::assets::Hub::from_env()?;
@@ -966,7 +966,7 @@ impl Leader {
     )]
     pub(crate) fn finish(
         config: &Config,
-        model: LoadedModel,
+        model: ModelFiles,
         control: Arc<EngineControl>,
         client: EngineClient,
         served: proto::config::EngineArgs,
@@ -999,11 +999,11 @@ impl Leader {
     /// Fails when the model cannot be bound to the capabilities the engine's workers report.
     pub(crate) fn processor_of(
         config: &Config,
-        model: LoadedModel,
+        model: ModelFiles,
         info: &crate::engine::client::EngineInfo,
         served: &proto::config::EngineArgs,
     ) -> anyhow::Result<Processor> {
-        let LoadedModel {
+        let ModelFiles {
             config: model_config,
             tokenizer,
             binding,
@@ -1014,8 +1014,8 @@ impl Leader {
         // its family binds to the description, and its requests are processed through the
         // binding's video service.
         let (binding, video) = match binding {
-            LoadedBinding::Chat(binding) => (binding, None),
-            LoadedBinding::Video { processors, bind } => {
+            FamilyBinding::Chat(binding) => (binding, None),
+            FamilyBinding::Video { processors, bind } => {
                 anyhow::ensure!(
                     !info.video_denoiser.is_empty(),
                     "the video worker reported no video denoiser"
@@ -1397,7 +1397,7 @@ impl Leader {
         let log = self.log_requests.then_some(request_id);
         let request =
             record::Request::new(self.recorder.clone(), served_at, started, log).traced(trace);
-        Box::pin(Recorded::new(output, request))
+        record::output(output, request)
     }
 
     /// Submits one tokenized request to the engine, which routes it to its

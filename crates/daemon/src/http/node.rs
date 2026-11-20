@@ -1622,7 +1622,7 @@ fn adopt_streams(adopted: Vec<crate::exec::streams::Takeover>, server: &super::c
         let server = server.clone();
         tokio::spawn(async move {
             let request_id = stream.request_id.clone();
-            let frozen_at_ns = stream.frozen_at_ns;
+            let stopped_ns = stream.stopped_ns;
             let adopted = request_id.clone();
             let ended = request_id.clone();
             // The adoption is recorded here and nowhere else: this process serves the response,
@@ -1634,7 +1634,7 @@ fn adopt_streams(adopted: Vec<crate::exec::streams::Takeover>, server: &super::c
                 stream.http,
                 stream.body,
                 server,
-                move || crate::exec::streams::adopted(&adopted, frozen_at_ns),
+                move || crate::exec::streams::adopted(&adopted, stopped_ns),
                 move || crate::exec::streams::finished(&ended),
             )
             .await

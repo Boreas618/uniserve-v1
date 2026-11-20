@@ -33,6 +33,10 @@ message Stream {
   Http http = 1;
   // The request's identity, as the deployment named it.
   string request_id = 2;
+  // When the image that stopped the response stopped its socket, as
+  // `CLOCK_MONOTONIC` nanoseconds; the next image records its first frame on
+  // the same clock, so the pause its client sees is one measurement.
+  uint64 stopped_ns = 7;
   // What the response is made of, as the route that began it.
   oneof application {
     // A video job's artifact, streamed from the job's retained media.

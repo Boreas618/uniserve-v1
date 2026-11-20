@@ -6,7 +6,7 @@ use std::fs;
 use std::sync::Arc;
 
 use crate::api::input::media::ImageInput;
-use crate::api::input::{LoadedBinding, ModelResolutionError, Processor};
+use crate::api::input::{FamilyBinding, ModelResolutionError, Processor};
 use crate::api::model::ModelConfig;
 use crate::api::model::assets::{Hub, HubSettings, Source};
 use crate::api::openai::ApiError;
@@ -151,7 +151,7 @@ fn bound(
             &serde_json::Map::new(),
             &crate::api::test_support::processors(),
         ))?;
-    let LoadedBinding::Chat(binding) = loaded.binding else {
+    let FamilyBinding::Chat(binding) = loaded.binding else {
         panic!("a chat checkpoint binds a chat family");
     };
     let tokenizer = loaded.tokenizer;

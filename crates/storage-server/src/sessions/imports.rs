@@ -21,7 +21,7 @@ use std::io;
 use std::sync::mpsc;
 
 use scheduling::kv::Transport;
-use storage::protocol::{Lent, LentRank, Region, Span, UnitRun};
+use storage::protocol::{Lent, LentRank, Region, Span};
 use storage::runtime::OwnerId;
 use storage::{Client, Result};
 
@@ -36,18 +36,10 @@ use crate::handoff::{self, Page, Rank};
 type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
 
 /// The lender's ranks of each region its lent blocks lie in, by part.
-type Sources = BTreeMap<String, BTreeMap<u32, Known>>;
+type Sources = BTreeMap<String, BTreeMap<u32, Rank>>;
 
 /// One page of an import: its class, the lender's runs and the importing owner's.
 type ImportPage = (u8, Vec<NamedRun>, Vec<NamedRun>);
-
-/// One rank of a side of an import as the server knows it: its host (`None` for this one), its
-/// runs and its layout.
-type Known = (
-    Option<String>,
-    Vec<UnitRun>,
-    Option<storage::protocol::UnitLayout>,
-);
 
 impl Server {
     /// An import of the pool task `task` of `session` starts ([`ImportWork`]).
@@ -176,10 +168,14 @@ impl Server {
             } in &lent.ranks
             {
                 let host = at.clone().or_else(|| Some(endpoint.to_owned()));
-                source
-                    .entry(region.clone())
-                    .or_default()
-                    .insert(*part, (host, runs.clone(), layout.clone()));
+                source.entry(region.clone()).or_default().insert(
+                    *part,
+                    Rank {
+                        endpoint: host,
+                        runs: runs.clone(),
+                        layout: layout.clone(),
+                    },
+                );
             }
             let tasks = self.import_tasks(&session, work, &source, &pages, Some(endpoint))?;
             self.run_import(&session, number, tasks)
@@ -226,17 +222,17 @@ impl Server {
             let from_ranks = source
                 .get(&from_region)
                 .ok_or_else(|| format!("the lender placed no unit of {from_region}"))?;
-            let to_ranks: BTreeMap<u32, Known> = self
+            let to_ranks: BTreeMap<u32, Rank> = self
                 .ranks(&session.0, &to_region, &work.memory)
                 .into_iter()
-                .map(|(part, placed)| (part, placed.clone()))
+                .map(|(part, rank)| (part, rank.clone()))
                 .collect();
             if from_ranks.is_empty() || to_ranks.is_empty() {
                 return Err("a side of the handoff placed no unit".into());
             }
             let laid_out = |class: u8| {
-                to_ranks.values().all(|(.., layout)| {
-                    layout
+                to_ranks.values().all(|rank| {
+                    rank.layout
                         .as_ref()
                         .is_some_and(|layout| layout.classes.iter().any(|page| page.class == class))
                 })
@@ -245,7 +241,6 @@ impl Server {
                 pages.into_iter().partition(|(class, ..)| laid_out(*class));
 
             if !resharded.is_empty() {
-                let (from, to) = (sides(from_ranks, "lender")?, sides(&to_ranks, "importer")?);
                 let resharded: Vec<Page> = resharded
                     .iter()
                     .map(|(class, source, destination)| Page {
@@ -254,7 +249,12 @@ impl Server {
                         destination: units(destination),
                     })
                     .collect();
-                placed.extend(handoff::spans(&from, &to, &resharded, work.transport)?);
+                placed.extend(handoff::spans(
+                    from_ranks,
+                    &to_ranks,
+                    &resharded,
+                    work.transport,
+                )?);
             }
             for (_, source, destination) in whole {
                 placed.extend(unit_spans(
@@ -349,12 +349,12 @@ impl Server {
             .flat_map(|region| {
                 self.ranks(deployment, region, &memory)
                     .into_iter()
-                    .map(|(part, (endpoint, runs, layout))| LentRank {
+                    .map(|(part, rank)| LentRank {
                         region: region.clone(),
                         part,
-                        endpoint: endpoint.clone(),
-                        runs: runs.clone(),
-                        layout: layout.clone(),
+                        endpoint: rank.endpoint.clone(),
+                        runs: rank.runs.clone(),
+                        layout: rank.layout.clone(),
                     })
                     .collect::<Vec<_>>()
             })
@@ -392,8 +392,8 @@ impl Server {
 /// reached over `transport`. Both sides must have the same parts and hold the page in the same
 /// number of units.
 fn unit_spans(
-    from: &BTreeMap<u32, Known>,
-    to: &BTreeMap<u32, Known>,
+    from: &BTreeMap<u32, Rank>,
+    to: &BTreeMap<u32, Rank>,
     source: &[NamedRun],
     destination: &[NamedRun],
     transport: Transport,
@@ -414,14 +414,18 @@ fn unit_spans(
         ));
     }
     let mut placed = Vec::new();
-    for (part, (to_host, to_runs, _)) in to {
-        let (from_host, from_runs, _) = &from[part];
+    for (part, to_rank) in to {
+        let from_rank = &from[part];
         for (read, write) in source.iter().zip(&destination) {
-            for span in super::spans(from_runs, to_runs, (*read, *write), 1)? {
+            for span in super::spans(&from_rank.runs, &to_rank.runs, (*read, *write), 1)? {
                 placed.push(Span {
-                    source: handoff::region_at(from_host.as_deref(), span.source, transport),
+                    source: handoff::region_at(
+                        from_rank.endpoint.as_deref(),
+                        span.source,
+                        transport,
+                    ),
                     destination: handoff::region_at(
-                        to_host.as_deref(),
+                        to_rank.endpoint.as_deref(),
                         span.destination,
                         transport,
                     ),
@@ -431,29 +435,6 @@ fn unit_spans(
         }
     }
     Ok(placed)
-}
-
-/// The ranks of one side of an import as [`handoff::spans`] takes them.
-fn sides<'a>(
-    ranks: &'a BTreeMap<u32, Known>,
-    side: &str,
-) -> std::result::Result<BTreeMap<u32, Rank<'a>>, String> {
-    ranks
-        .iter()
-        .map(|(part, (host, runs, layout))| {
-            let layout = layout.as_ref().ok_or_else(|| {
-                format!("rank {part} of the {side} placed no layout of its units")
-            })?;
-            Ok((
-                *part,
-                Rank {
-                    endpoint: host.as_deref(),
-                    runs,
-                    layout,
-                },
-            ))
-        })
-        .collect()
 }
 
 /// The one region the runs of `blocks` lie in.
