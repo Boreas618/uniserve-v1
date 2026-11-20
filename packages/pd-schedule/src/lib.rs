@@ -5,7 +5,9 @@
 //! request that produced its first token on a prefill group appears in the batch of the decode
 //! group computing the fewest requests, and the base moves its contexts there (a handoff). A
 //! prompt continues on the group it began on, so a change of the ratio moves no prompt half
-//! computed. With one group, that group computes both phases.
+//! computed. With one group, that group computes both phases. Running requests are served in
+//! the order they were last served, the one that waited longest for a token first, so that a
+//! group holding more requests than one step computes serves them in turn.
 //!
 //! How many groups prefill is the schedule's soft state, with no update of the deployment: every
 //! [`PERIOD`] it reads the p99 time to first token and the p99 time per output token over the
@@ -20,7 +22,9 @@
 //!
 //! A new prompt goes to the prefill group that holds most of what it reads (`group.hit`), the one
 //! computing the fewest requests among equals, unless the prefill groups' loads are out of
-//! balance, as SGLang's cache-aware router judges it: then to the least loaded one.
+//! balance, as SGLang's cache-aware router judges it: then to the least loaded one. A waiting
+//! continuation, which arrives with the tokens it generated, takes one token of the step's
+//! budget: its admission brings its contexts and computes nothing in that step.
 //!
 //! A decoding request verifies its certain token and the drafts whose survival the drafter rated
 //! at least `keep` (`request.output("survival")`, the probability that the first `i + 1` drafts
@@ -199,14 +203,26 @@ impl Schedule for Disaggregated {
         let mut requests = budget.requests;
         let mut load: Vec<usize> = groups.iter().map(|group| group.running().count()).collect();
 
-        // Decodes first: on a decode group they stay; on a prefill group they move to the decode
-        // group computing the fewest requests.
-        for request in queue.running().filter(|request| request.generated() > 0) {
+        // Running requests in the order they were last served, the one that waited longest for
+        // its last token (or, still in its prompt, since it arrived) first, so that no running
+        // request waits beyond the steps the budget makes others take. A decode stays on a
+        // decode group and moves from a prefill group to the decode group computing the fewest
+        // requests; a prompt in progress continues where it began, a chunk a step.
+        let mut running: Vec<&Request> = queue.running().collect();
+        running.sort_by_key(|request| (request.emitted_at(), request.arrived_at(), request.id().0));
+        for request in running {
             let Some(held) = request.group().filter(|&group| group < batches.len()) else {
                 continue;
             };
-            let available = request.pending().min(tokens);
+            let available = request.pending().min(chunk).min(tokens);
             if available == 0 || requests == 0 {
+                continue;
+            }
+
+            if request.generated() == 0 {
+                batches[held].push(request, available);
+                tokens -= available;
+                requests -= 1;
                 continue;
             }
 
@@ -227,21 +243,6 @@ impl Schedule for Disaggregated {
             requests -= 1;
         }
 
-        // Prompts in progress continue where they began, a chunk a step.
-        for request in queue.running().filter(|request| request.generated() == 0) {
-            let Some(group) = request.group().filter(|&group| group < batches.len()) else {
-                continue;
-            };
-            let take = request.pending().min(chunk).min(tokens);
-            if take == 0 || requests == 0 {
-                continue;
-            }
-
-            batches[group].push(request, take);
-            tokens -= take;
-            requests -= 1;
-        }
-
         // New prompts go to a prefill group, first come, first served. The base admits them in
         // this order until the first whose memory it cannot place.
         for request in queue.waiting().filter(|request| request.pending() > 0) {
@@ -252,7 +253,13 @@ impl Schedule for Disaggregated {
                 break;
             };
 
-            let take = request.pending().min(chunk).min(tokens);
+            // A continuation (a handoff's, or another migration's) arrives with tokens it
+            // generated: its admission brings its prompt's contexts and computes nothing in the
+            // step that admits it, so it takes one token of the budget, not its prompt's.
+            let take = match request.generated() {
+                0 => request.pending().min(chunk).min(tokens),
+                _ => 1,
+            };
             batches[group].push(request, take);
             load[group] += 1;
             tokens -= take;
@@ -447,6 +454,65 @@ mod tests {
         let queue = base.queue(&[1 << 20; 6]);
         let batches = base.run(|| schedule().pick(&queue, &budget(16384, 512)));
         assert_eq!(work(&batches), [(0, 1, 8192)]);
+    }
+
+    #[test]
+    fn a_waiting_continuation_takes_one_token_of_the_budget() {
+        let mut base = Base::default();
+        // Two continuations of 8,000-token prompts that generated a token elsewhere.
+        for id in 1..=2 {
+            base.record(
+                id,
+                Record {
+                    arrived_at: id,
+                    pending: 8001,
+                    generated: 1,
+                    ..Record::default()
+                },
+            );
+        }
+        let queue = base.queue(&[1 << 20]);
+
+        let batches =
+            base.run(|| Disaggregated::new(TARGETS, None).pick(&queue, &budget(8192, 256)));
+
+        assert_eq!(work(&batches), [(0, 1, 1), (0, 2, 1)]);
+    }
+
+    #[test]
+    fn running_requests_are_served_in_turn_the_longest_waiting_first() {
+        let mut base = Base::default();
+        // Request 1 emitted its last token at 30, request 2 at 10, request 3 arrived at 20 and
+        // is still in its prompt.
+        base.record(
+            1,
+            Record {
+                emitted_at: 30,
+                ..decoding(1, 0)
+            },
+        );
+        base.record(
+            2,
+            Record {
+                emitted_at: 10,
+                ..decoding(2, 0)
+            },
+        );
+        base.record(
+            3,
+            Record {
+                arrived_at: 20,
+                pending: 64,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        let queue = base.queue(&[4096]);
+
+        let batches = base.run(|| Disaggregated::new(TARGETS, None).pick(&queue, &budget(8192, 2)));
+
+        // Two requests a step: request 2, then request 3; request 1 waits for the next step.
+        assert_eq!(work(&batches), [(0, 2, 1), (0, 3, 64)]);
     }
 
     #[test]
