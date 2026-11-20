@@ -2671,7 +2671,7 @@ fn open_rank(
     let (segments, created) = match region {
         Some((_, table)) => {
             let granularity = match client {
-                Some(_) => granularity(device)?,
+                Some(_) => model_runner.segment_granularity(device)?,
                 None => layout.plane_bytes,
             };
             let held = if creates_past(table) { rank.first } else { 0 };

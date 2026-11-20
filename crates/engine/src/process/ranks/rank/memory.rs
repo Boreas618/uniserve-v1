@@ -102,6 +102,33 @@ impl ModelRunner {
         Storage::peers(device, &served).context("reading which served devices reach the rank's")
     }
 
+    /// The bytes of each allocation of the rank's cache planes on `device`, a segment's part of
+    /// one column: the device's allocation granularity, times the fewest power of two that keeps
+    /// the caches of every device the process serves within their share of the driver's mappings
+    /// ([`CACHE_MAPPINGS`]).
+    ///
+    /// Each allocation is mapped for `device` and every peer that reaches it
+    /// ([`Self::peers`]), and every device the process serves maps a cache of its own, so a
+    /// process of `d` devices that reach each other takes `d²` mappings for each allocation size
+    /// of cache: one granularity is the allocation of a process of one device, and four devices
+    /// of 186 GB each take allocations of eight granularities. A segment (`memory::cache::
+    /// segments`) is the fewest units whose part of each column fills one such allocation.
+    ///
+    /// # Errors
+    ///
+    /// When the driver cannot state the device's granularity, its bytes or its peers.
+    pub(crate) fn segment_granularity(&self, device: DeviceId) -> Result<u64> {
+        let granularity = granularity(device)?;
+        let served = self.launch().devices.len().max(1) as u64;
+        let reach = 1 + self.peers(device)?.len() as u64;
+        let total = device
+            .memory_info()
+            .with_context(|| format!("reading device {}'s bytes", device.0))?
+            .total;
+
+        Ok(segment_bytes(granularity, total, (served, reach)))
+    }
+
     /// The layout of the rank's cache for `model` (step 5): one attention group of the model's
     /// layers, the state group of a model that keeps a recurrent state, the index keys its
     /// attention reads when it states them, and the draft group of the drafter the checkpoint
@@ -301,7 +328,7 @@ impl ModelRunner {
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<(u32, (u32, u32))> {
-        let granularity = granularity(device)?;
+        let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
         let unreserved = unreserved(client, device, share)?;
 
@@ -327,7 +354,7 @@ impl ModelRunner {
         regions: &[(&'static str, u64)],
         room: &dyn RoomAsk,
     ) -> Result<()> {
-        let granularity = granularity(device)?;
+        let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
         let (now, alone) = unreserved(client, device, share)?;
         let fewest = self.fewest_bytes(alone, granularity, model, layout, regions)?;
@@ -744,6 +771,32 @@ pub(crate) fn pool_granularity(device: DeviceId) -> Result<u64> {
     Ok(granularity as u64)
 }
 
+/// The mappings of device storage the CUDA driver grants one process, an allocation mapped for
+/// `n` devices taking `n` of them: the mapping past the last is refused as out of memory
+/// (`cuMemSetAccess`) whatever the devices hold. Measured on GB200: a process mapped 130,703
+/// allocations of 2 MiB, each for four devices, and was refused the next.
+const PROCESS_MAPPINGS: u64 = 1 << 19;
+
+/// The share of [`PROCESS_MAPPINGS`] the KV caches of a process's devices take: the rest maps
+/// their weights, graph pools, buffers and the libraries' own storage.
+const CACHE_MAPPINGS: u64 = PROCESS_MAPPINGS / 2;
+
+/// The bytes of each allocation of a cache plane on a device of `total` bytes and an allocation
+/// granularity of `granularity` bytes, in a process whose `served` devices each map a cache whose
+/// every allocation is mapped for `reach` devices: the granularity times the fewest power of two
+/// whose allocations of every device's cache, a device's bytes each at the most, take at most
+/// [`CACHE_MAPPINGS`] mappings.
+fn segment_bytes(granularity: u64, total: u64, (served, reach): (u64, u64)) -> u64 {
+    let granularity = granularity.max(1);
+    let allocations = (CACHE_MAPPINGS / (served.max(1) * reach.max(1))).max(1);
+    let multiple = total
+        .div_ceil(allocations)
+        .div_ceil(granularity)
+        .next_power_of_two();
+
+    granularity * multiple
+}
+
 /// The size and alignment unit of the exportable allocations of `device`, which a pool's mapping
 /// and a segment's every part take whole.
 pub(crate) fn granularity(device: DeviceId) -> Result<u64> {
@@ -805,6 +858,25 @@ mod tests {
     /// The bytes one unit of the value planes takes, which its segment holds.
     fn values(layout: &CacheLayout) -> u64 {
         2 * u64::from(layout.columns) * layout.plane_bytes
+    }
+
+    /// A process of one device maps each cache allocation once and takes one granularity a
+    /// segment's column; a process of four GB200s that reach each other maps each four times on
+    /// each of four caches, and takes the fewest power of two of granularities whose mappings of
+    /// four whole devices stay within the caches' share of the driver's: eight, where one
+    /// granularity would take 1.5 million of the driver's 524,288.
+    #[test]
+    fn a_cache_allocation_keeps_the_process_s_caches_within_the_driver_s_mappings() {
+        const GB200: u64 = 197_897_748_480;
+        let mappings = |bytes: u64, devices: u64| devices * devices * GB200.div_ceil(bytes);
+
+        assert_eq!(segment_bytes(GRANULARITY, GB200, (1, 1)), GRANULARITY);
+        assert!(mappings(GRANULARITY, 4) > PROCESS_MAPPINGS);
+
+        let four = segment_bytes(GRANULARITY, GB200, (4, 4));
+        assert_eq!(four, 8 * GRANULARITY);
+        assert!(mappings(four, 4) <= CACHE_MAPPINGS);
+        assert!(mappings(four / 2, 4) > CACHE_MAPPINGS);
     }
 
     #[test]
