@@ -894,6 +894,25 @@ impl KvCacheMemory {
         self.scratch()?.table()
     }
 
+    /// The fields of the model's overwritten contexts over the scratch page set, as
+    /// [`Self::state_views`] lends them over the pool: the views a paired forward advances its
+    /// rows' states in, a block of the set being as many of its pages as a block of the state
+    /// group is units.
+    ///
+    /// # Errors
+    ///
+    /// A cache without a state group or whose scratch pages are not open, or fields that are not
+    /// the layout's.
+    pub(crate) fn scratch_state_views(
+        &self,
+        fields: &[Vec<crate::memory::context::StateField>],
+    ) -> Result<Vec<Vec<Tensor>>> {
+        if self.config.layout.state_group().is_none() {
+            return Err(Error::Invalid("the cache keeps no state group".into()));
+        }
+        self.scratch()?.state_views(fields)
+    }
+
     /// Copies what a batch's rows have cached in attention group `group` into their scratch
     /// pages on `stream`, before a shadow forward: `slots` are the rows' request slots
     /// (`nn::NO_SLOT` for a padding row), `lengths` the keys each row has cached and `first`

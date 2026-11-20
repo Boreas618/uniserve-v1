@@ -38,6 +38,7 @@
 //! | [`Column::StateBlocks`] | U32 `[R]` | each state row's live block, its first unit (`nn::TokenBatch::state_blocks`) | [`NO_SLOT`] |
 //! | [`Column::CheckpointBlocks`] | U32 `[R]` | the block each state row's checkpoint is kept in | [`NO_SLOT`] |
 //! | [`Column::StateFrames`] | U32 `[R, K]` | the frames of each state row's live block, from its first: the block and the `K − 1` after it | [`NO_SLOT`] |
+//! | [`Column::LiveFrames`], [`Column::AdvancedFrames`] | U32 `[R, K]` | in a paired forward, the frames of each state row's live block and of the block the forward advances in its place, which it copies the live block into first: a verification's block of its last token's state ([`paired_state`]), a decode's or a prompt's block of the scratch page set ([`scratch_state`]); no other step reads them | [`NO_SLOT`] |
 //!
 //! A runner that speculates lays out the columns of its verifications and of the drafter's
 //! forward behind them, which `speculation` states and fills. `D` is the drafts a verification
@@ -53,7 +54,6 @@
 //! | [`Column::StateSlots`] | U32 `[R]` | each sequence's request slot, as the slot state reads it | [`NO_SLOT`] |
 //! | [`Column::TokenBlocks`] | U32 `[T]` | the block each token of a verification keeps the state after it in (`nn::TokenBatch::token_blocks`) | [`NO_SLOT`] |
 //! | [`Column::TokenFrames`] | U32 `[T, K]` | the frames of each token's block, from its first | [`NO_SLOT`] |
-//! | [`Column::LiveFrames`], [`Column::AdvancedFrames`] | U32 `[R, K]` | in a paired forward of a verification, the frames of each state row's live block and of the block the forward advances in its place, which it copies the live block into first ([`paired_state`]); no other step reads them | [`NO_SLOT`] |
 //! | [`Column::Drafts`] | U32 `[T]` | the draft each token's sample is compared with: the next token of its row | [`NO_SLOT`] |
 //! | [`Column::Extras`] | U32 `[T, D]` | the drafts before each token in its row, which its penalties count | [`NO_SLOT`] |
 //! | [`Column::Windows`] | U32 `[R, D + 1]` | the token of each row at each offset, its last one past its end | [`NO_SLOT`] |
@@ -1041,6 +1041,66 @@ pub(crate) fn paired_state(
             crate::batch::cache::LIVE + 1 + ahead,
             "verification's block",
         )?;
+    }
+
+    let flat = |blocks: &[u32]| -> Vec<u32> {
+        blocks
+            .iter()
+            .flat_map(|&first| frames_of(first, frames))
+            .collect()
+    };
+    layout.put(block, Column::StateBlocks, &advanced)?;
+    layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; bucket_rows])?;
+    layout.put(block, Column::Checkpoints, &vec![0_u32; bucket_rows])?;
+    layout.put(
+        block,
+        Column::StateFrames,
+        &vec![NO_SLOT; bucket_rows * frames],
+    )?;
+    layout.put(block, Column::LiveFrames, &flat(&live))?;
+    layout.put(block, Column::AdvancedFrames, &flat(&advanced))
+}
+
+/// Writes into `block` the state columns of a paired forward of the decode or prompt `columns`
+/// (`crate::runner::causal_lm`, paired forwards), over those [`fill_state`] wrote: each state
+/// row advances its state in `blocks`' entry for it, a block of the scratch page set
+/// ([`Column::StateBlocks`]), which the forward copies the row's live block of the cache into
+/// first ([`Column::LiveFrames`] of the cache's views, [`Column::AdvancedFrames`] of the set's).
+/// It keeps no checkpoint, so no block a serving request reads is written.
+///
+/// # Errors
+///
+/// A row whose request slot holds no live block in its table of the state group, class `class`
+/// of `tables`, or a bucket of more state rows than `blocks` names.
+pub(crate) fn scratch_state(
+    layout: &Layout,
+    tables: &BlockTables,
+    (class, frames): (u8, usize),
+    columns: &Columns,
+    (bucket, blocks): (&Bucket, &[u32]),
+    block: &mut [u8],
+) -> Result<()> {
+    let bucket_rows = bucket.rows as usize;
+    if bucket_rows > blocks.len() {
+        return Err(Error::Invalid(format!(
+            "a paired forward of {bucket_rows} state rows over a scratch set of {} state blocks",
+            blocks.len()
+        )));
+    }
+
+    let mut live = vec![NO_SLOT; bucket_rows];
+    let mut advanced = vec![NO_SLOT; bucket_rows];
+    for row in 0..columns.rows.rows().min(bucket_rows) {
+        let Some(Ok(slot)) = columns.slots.get(row).copied().map(u32::try_from) else {
+            continue;
+        };
+        let Some((first, _)) = block_of(tables, slot, class, crate::batch::cache::LIVE) else {
+            return Err(Error::Invalid(format!(
+                "request slot {slot} holds no live block in its state table"
+            )));
+        };
+        live[row] = first;
+        advanced[row] = blocks[row];
     }
 
     let flat = |blocks: &[u32]| -> Vec<u32> {

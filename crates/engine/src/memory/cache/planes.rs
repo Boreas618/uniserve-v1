@@ -562,48 +562,14 @@ impl Planes {
         &self,
         fields: &[Vec<crate::memory::context::StateField>],
     ) -> Result<Vec<Vec<Tensor>>> {
-        let state = &self.layout.state;
-        if fields.len() != state.len()
-            || fields
-                .iter()
-                .zip(state)
-                .any(|(fields, cells)| fields.len() != cells.len())
-        {
-            return Err(Error::Invariant(format!(
-                "the state fields of {} layers lie over the cells of {} layers",
-                fields.len(),
-                state.len()
-            )));
-        }
-
-        let plane = self.layout.plane_bytes;
-        let mut views = Vec::with_capacity(state.len());
-        for (fields, cells) in fields.iter().zip(state) {
-            let mut layer = Vec::with_capacity(fields.len());
-            for (field, cells) in fields.iter().zip(cells) {
-                let element = ops::abi::bytes(field.dtype).unwrap_or(0);
-                if element == 0 || !plane.is_multiple_of(element) || field.bytes()? != cells.bytes {
-                    return Err(Error::Invariant(format!(
-                        "the state field {} of {} {:?} lies over {cells:?} of planes of {plane} \
-                         bytes",
-                        field.name,
-                        ops::abi::name(field.dtype),
-                        field.dims
-                    )));
-                }
-                let frames = self.units.saturating_sub(cells.unit) as usize;
-                let shape = [frames, (plane / element) as usize];
-                let offset = self.cell(cells.column, cells.unit) * plane;
-                layer.push(self.tensor(
-                    |device| &device.values[usize::from(cells.field)],
-                    offset,
-                    &shape,
-                    field.dtype,
-                )?);
-            }
-            views.push(layer);
-        }
-        Ok(views)
+        state_views(
+            &self.layout,
+            fields,
+            self.units,
+            |field, offset, shape, dtype| {
+                self.tensor(|device| &device.values[field], offset, &shape, dtype)
+            },
+        )
     }
 
     /// `group`'s layers, each over `span` consecutive columns from the first, as blocks of
@@ -1015,6 +981,69 @@ fn segmented_config<'a>(
         parts: &segments.parts,
         access: peers,
     }
+}
+
+/// The state group's fields over planes of `layout`'s columns that hold `units` units each, as a
+/// forward is lent them (`Planes::state_views`): per recurrent layer, per field of `fields` (the
+/// layout's [`CacheLayout::state`] order), the view `[frames, frame_elements]` of the field's
+/// column of its value plane from the field's unit on, which `lend` makes from the plane (0 for
+/// the key planes, 1 for the value planes), the byte offset of the view's first cell, its shape
+/// and its element type. A column's cells lie one after another, column after column, so the
+/// cell of unit `u` of column `c` is `c · units + u`: the cache's planes over its pool, and the
+/// scratch page set's over its pages.
+///
+/// # Errors
+///
+/// Fields that are not the layout's, an element type that does not divide a plane, or a view
+/// `lend` refuses.
+pub(super) fn state_views(
+    layout: &CacheLayout,
+    fields: &[Vec<crate::memory::context::StateField>],
+    units: u32,
+    mut lend: impl FnMut(usize, u64, [usize; 2], DType) -> Result<Tensor>,
+) -> Result<Vec<Vec<Tensor>>> {
+    let state = &layout.state;
+    if fields.len() != state.len()
+        || fields
+            .iter()
+            .zip(state)
+            .any(|(fields, cells)| fields.len() != cells.len())
+    {
+        return Err(Error::Invariant(format!(
+            "the state fields of {} layers lie over the cells of {} layers",
+            fields.len(),
+            state.len()
+        )));
+    }
+
+    let plane = layout.plane_bytes;
+    let mut views = Vec::with_capacity(state.len());
+    for (fields, cells) in fields.iter().zip(state) {
+        let mut layer = Vec::with_capacity(fields.len());
+        for (field, cells) in fields.iter().zip(cells) {
+            let element = ops::abi::bytes(field.dtype).unwrap_or(0);
+            if element == 0 || !plane.is_multiple_of(element) || field.bytes()? != cells.bytes {
+                return Err(Error::Invariant(format!(
+                    "the state field {} of {} {:?} lies over {cells:?} of planes of {plane} \
+                     bytes",
+                    field.name,
+                    ops::abi::name(field.dtype),
+                    field.dims
+                )));
+            }
+            let frames = units.saturating_sub(cells.unit) as usize;
+            let shape = [frames, (plane / element) as usize];
+            let cell = u64::from(cells.column) * u64::from(units) + u64::from(cells.unit);
+            layer.push(lend(
+                usize::from(cells.field),
+                cell * plane,
+                shape,
+                field.dtype,
+            )?);
+        }
+        views.push(layer);
+    }
+    Ok(views)
 }
 
 /// Gives back the storage of the segments of a split set from `first` on, every column's part of

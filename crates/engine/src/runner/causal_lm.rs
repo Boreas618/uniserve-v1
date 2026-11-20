@@ -107,8 +107,12 @@
 //! [`CausalLmRunner::prepare_shadow_inputs`] writes. A prompt's is the same forward over other
 //! pages: the rows write and read the scratch page set the cache lends
 //! ([`CausalLmRunner::set_scratch`]), the commit table is inert and no slot is started, so
-//! nothing a serving request reads is written. A prompt of a model that keeps a recurrent state
-//! has no scratch state to advance and has no paired forward: it is reported uncompared.
+//! nothing a serving request reads is written. A model that keeps a recurrent state advances
+//! each row's state in a block of the same set, after the pages of the rows' contexts: the
+//! forward first copies the row's live block into it, and keeps no checkpoint
+//! (`columns::scratch_state`). A decode is paired before the step it shadows and reads the
+//! state that step reads; a prompt is paired after it, so a row that continues a prompt reads
+//! the state the served chunk left, and a prompt's first chunk reads none.
 //!
 //! A verification's paired forward computes before the served step (`crate::executor`) over its
 //! requests' own blocks: it writes the positions and the per-token state blocks the served step
@@ -117,8 +121,8 @@
 //! live block is never written (`speculation`, paired verifications).
 //!
 //! The scratch page set is one set the rows of a batch share: `ceil(T / page) + R` pages for
-//! the `T` tokens and `R` rows of the runner's largest bucket
-//! ([`CausalLmRunner::scratch_pages`]). It hands its pages to the rows in order, each row the
+//! the `T` tokens and `R` rows of the runner's largest bucket, and for a model that keeps a
+//! recurrent state a state block for each of the `R` rows ([`CausalLmRunner::scratch_pages`]). It hands its pages to the rows in order, each row the
 //! pages of the context it reads, its history copied in before the forward
 //! ([`PageWork::BeforeShadow`]). A batch whose rows' contexts need no more than `T` tokens
 //! always fits, since a row wastes less than one page. A batch whose rows need more pages than
@@ -239,7 +243,9 @@ pub struct CausalLmConfig {
     pub candidates: u32,
     /// The pages of the scratch page set a paired forward's rows share
     /// ([`CausalLmRunner::scratch_pages`]), and zero for a runner that computes no paired
-    /// forward. A batch whose rows' contexts need more is not compared.
+    /// forward. A batch whose rows' contexts and states need more is not compared. For a model
+    /// that keeps a recurrent state, the set holds a state block of `state_units` pages for each
+    /// row of the largest bucket beside the pages of its contexts.
     pub scratch_pages: u32,
     /// The drafts a verification holds at most (`speculative_config.num_draft_tokens`), and
     /// zero for a runner that speculates nothing. A runner that states some serves its decode
@@ -254,6 +260,9 @@ pub struct CausalLmConfig {
     pub state_class: Option<u8>,
     /// The frames of the field of the most frames (`state_class`); zero without one.
     pub state_frames: u32,
+    /// The units of one block of the state group (`CacheLayout::state_units`); zero without
+    /// one.
+    pub state_units: u32,
 }
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
@@ -310,8 +319,11 @@ pub struct CausalLmRunner {
     /// The scratch page set of paired forwards, group for group as `cache`; empty for a
     /// runner that was lent none.
     scratch: Vec<Blocks>,
-    /// Whether the prepared inputs are a prompt's paired forward's: the forward then computes
-    /// over `scratch`. Set by [`CausalLmRunner::prepare_shadow_inputs`] and cleared by every
+    /// The views of the recurrent state's fields over the scratch page set, for a model that
+    /// keeps one: what a paired forward of a decode or a prompt advances its rows' states in.
+    scratch_state: Option<StateViews>,
+    /// Whether the prepared inputs are a decode's or a prompt's paired forward's: the forward
+    /// then computes over `scratch` and `scratch_state`. Set by [`CausalLmRunner::prepare_shadow_inputs`] and cleared by every
     /// other fill of the input block, so no capture and no replay computes over the scratch set.
     paired: Cell<bool>,
     /// Whether the prepared inputs are a verification's paired forward's: the forward then
@@ -510,16 +522,35 @@ impl CausalLmRunner {
     }
 
     /// The pages of the scratch page set paired forwards of a runner of `buckets` compute over,
-    /// for pages of `page_size` tokens: `ceil(T / page_size) + R` for the `T` tokens and `R`
-    /// rows of the largest bucket (`Buckets::bounds`).
+    /// for pages of `page_size` tokens and state blocks of `state_units` units:
+    /// `ceil(T / page_size) + R` for the `T` tokens and `R` rows of the largest bucket
+    /// (`Buckets::bounds`), then `R · state_units`, a state block for each row.
     ///
     /// The rows of a batch share the set and take its pages in order, each the pages of the
     /// context it reads, and a row wastes less than one page, so every batch whose rows' contexts
-    /// sum to at most `T` tokens fits: a prompt's chunks with no history always do.
-    pub(crate) fn scratch_pages(buckets: &Buckets, page_size: u32) -> u32 {
+    /// sum to at most `T` tokens fits: a prompt's chunks with no history always do. Each state
+    /// row advances its state in its own block of the pages after those
+    /// ([`CausalLmRunner::scratch_blocks`]).
+    pub(crate) fn scratch_pages(buckets: &Buckets, page_size: u32, state_units: u32) -> u32 {
         let (rows, tokens) = buckets.bounds();
 
-        tokens.div_ceil(page_size.max(1)).saturating_add(rows)
+        tokens
+            .div_ceil(page_size.max(1))
+            .saturating_add(rows)
+            .saturating_add(rows.saturating_mul(state_units))
+    }
+
+    /// The first page of each state block of the scratch page set a paired forward of `rows`
+    /// rows advances its rows' states in, after the `pages` pages its rows' contexts take: row
+    /// `r`'s block is the `state_units` pages from `pages + r · state_units` on. Empty for a
+    /// model that keeps no recurrent state.
+    fn scratch_blocks(&self, pages: u32, rows: u32) -> Vec<u32> {
+        let units = self.config.state_units;
+        if units == 0 {
+            return Vec::new();
+        }
+
+        (0..rows).map(|row| pages + row * units).collect()
     }
 
     /// The bytes a cache write of a paired forward of a runner under `config`, over a cache of
@@ -712,6 +743,7 @@ impl CausalLmRunner {
             state,
             page_work: None,
             scratch: Vec::new(),
+            scratch_state: None,
             paired: Cell::new(false),
             verification: Cell::new(false),
             union: None,
@@ -907,11 +939,21 @@ impl CausalLmRunner {
     /// the forward attends over the context the served batch attended over: the runner asks the
     /// page-work hook for it ([`PageWork::BeforeShadow`]).
     ///
+    /// A runner of a model that keeps a recurrent state is lent `state` too, the views of its
+    /// fields over the same set (`KvCacheMemory::scratch_state_views`): a paired forward copies
+    /// each row's live block into the row's block of the set, after the pages of the rows'
+    /// contexts, and advances it there ([`CausalLmRunner::scratch_blocks`]).
+    ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a config that states no scratch pages, or a set that is not the
-    /// cache's groups and layers over the config's page size and scratch pages.
-    pub(crate) fn set_scratch(&mut self, scratch: Vec<Blocks>) -> Result<()> {
+    /// [`Error::Invalid`] for a config that states no scratch pages, a set that is not the
+    /// cache's groups and layers over the config's page size and scratch pages, or state views
+    /// lent exactly when the runner keeps no recurrent state, or not of the model's fields.
+    pub(crate) fn set_scratch(
+        &mut self,
+        scratch: Vec<Blocks>,
+        state: Option<StateViews>,
+    ) -> Result<()> {
         let pages = self.config.scratch_pages as usize;
         let same_groups = scratch.len() == self.cache.len()
             && scratch
@@ -936,7 +978,17 @@ impl CausalLmRunner {
             )));
         }
 
+        if state.is_some() != self.state.is_some() {
+            return Err(Error::Invalid(
+                "a runner that keeps a recurrent state is lent its fields over the scratch set, \
+                 and one that keeps none is lent none"
+                    .into(),
+            ));
+        }
+        check_state(&*self.model, state.as_ref())?;
+
         self.scratch = scratch;
+        self.scratch_state = state;
         Ok(())
     }
 
@@ -1165,6 +1217,7 @@ impl CausalLmRunner {
             state: self.state.clone(),
             page_work: None,
             scratch: self.scratch.clone(),
+            scratch_state: self.scratch_state.clone(),
             paired: Cell::new(false),
             verification: Cell::new(false),
             buckets,
@@ -2042,7 +2095,18 @@ impl Forward for CausalLmRunner {
         };
         batch.check()?;
 
-        let state = self.state.as_ref();
+        // A paired forward advances each row's state in the row's block of the scratch set,
+        // which it copies the row's live block into first; any other reads and writes the
+        // requests' own blocks.
+        let state = match self.paired.get() {
+            true => {
+                if let (Some(live), Some(scratch)) = (&self.state, &self.scratch_state) {
+                    self.copy_paired_state((live, scratch), rows)?;
+                }
+                self.scratch_state.as_ref()
+            }
+            false => self.state.as_ref(),
+        };
 
         // ---- The selection of one token per row ----
 
@@ -2574,9 +2638,9 @@ impl Runner for CausalLmRunner {
     /// then asks of the bucket reports its operator uncompared.
     ///
     /// A verification computes over its requests' own blocks instead
-    /// ([`CausalLmRunner::prepare_paired_verification`]). A prompt of a model that keeps a
-    /// recurrent state has no scratch state to advance and prepares nothing, as an oversized
-    /// batch does.
+    /// ([`CausalLmRunner::prepare_paired_verification`]). A model that keeps a recurrent state
+    /// reads each row's state from its live block, which the forward copies into the row's
+    /// block of the set and advances there (`columns::scratch_state`), and keeps no checkpoint.
     ///
     /// # Errors
     ///
@@ -2595,18 +2659,6 @@ impl Runner for CausalLmRunner {
         if verifies(bucket.variant) {
             return self.prepare_paired_verification(batch, bucket, tables);
         }
-        if self.state.is_some() {
-            self.paired.set(false);
-            self.graphs.unpaired(
-                &bucket,
-                format!(
-                    "batch {}: a prompt's paired forward of a model that keeps a recurrent \
-                     state has no scratch state to advance",
-                    batch.id.0
-                ),
-            );
-            return Ok(bucket);
-        }
         if self.scratch.is_empty() {
             return Err(Error::Unsupported(
                 "the runner was lent no scratch page set to compute a paired forward over".into(),
@@ -2623,13 +2675,18 @@ impl Runner for CausalLmRunner {
         let rows = &batch.columns.rows;
         let spans = columns::scratch_spans(rows, self.config.page_size)?;
         let needed = spans.last().map_or(0, |span| span.end);
-        if needed > self.config.scratch_pages {
+
+        // A model that keeps a recurrent state advances each of the bucket's rows' states in a
+        // block of the set's pages after those the contexts take.
+        let blocks = self.scratch_blocks(needed, bucket.rows);
+        let taken = needed + bucket.rows * self.config.state_units;
+        if taken > self.config.scratch_pages {
             self.paired.set(false);
             self.graphs.unpaired(
                 &bucket,
                 format!(
-                    "batch {}: its {} rows' contexts take {needed} scratch pages of {} tokens and \
-                     the scratch page set holds {}",
+                    "batch {}: its {} rows' contexts and states take {taken} scratch pages of {} \
+                     tokens and the scratch page set holds {}",
                     batch.id.0,
                     spans.len(),
                     self.config.page_size,
@@ -2649,6 +2706,19 @@ impl Runner for CausalLmRunner {
         self.fill(batch, &bucket, tables, &mapping, Some(&spans))?;
         // No row an earlier batch's image marked stays marked.
         self.place_images(batch, &[])?;
+
+        // A recurrent state is read from each row's live block and advanced in the row's block
+        // of the set; no checkpoint is kept.
+        if let Some(class) = self.config.state_class {
+            columns::scratch_state(
+                &self.layout,
+                tables,
+                (class, self.config.state_frames as usize),
+                &batch.columns,
+                (&bucket, &blocks),
+                &mut self.inputs,
+            )?;
+        }
 
         // The rows' cached history reaches their scratch pages ahead of the forward.
         let first: Vec<u32> = spans.iter().map(|span| span.start).collect();

@@ -281,6 +281,7 @@ fn config(drafts: u32) -> CausalLmConfig {
         draft_pool: (drafts > 0).then_some(POOL),
         state_class: None,
         state_frames: 0,
+        state_units: 0,
     }
 }
 
