@@ -25,13 +25,174 @@
 //! [`crate::allocator::Block`]s, which the allocator's buffers export as POSIX
 //! descriptors.
 
+use std::fmt;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::allocator::{Block, Budget, PoolKind};
+use super::vmm::{HandleType, Protection, ShareableHandle};
 use crate::driver::{in_context, reserve_addresses};
 use crate::sys::cuda as sys;
-use crate::vmm::{HandleType, Protection};
 use crate::{DeviceId, Error, PinnedBuffer, PrimaryContext, Result, Stream, reclaim};
+
+pub(super) const POOLS: usize = 3;
+
+/// The three uses device storage is separated into, each with its own
+/// reserved range (design 4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PoolKind {
+    /// Activations a captured graph reads and writes. Their addresses must
+    /// stay fixed for the graph's life, and the generations of one stream's
+    /// graphs share the same range because the stream runs them in order.
+    Graph,
+    /// An operator's workspace, valid for one launch.
+    Scratch,
+    /// Storage that lives as long as the epoch: KV planes, latents, products
+    /// and request slots, named and retained by the Storage Server's rules.
+    Resident,
+}
+
+impl PoolKind {
+    /// Every pool kind, each at its [`Self::index`].
+    pub const ALL: [Self; POOLS] = [Self::Graph, Self::Scratch, Self::Resident];
+
+    /// The kind's place in [`Self::ALL`], by which a table of one entry per pool is indexed.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Graph => 0,
+            Self::Scratch => 1,
+            Self::Resident => 2,
+        }
+    }
+
+    /// The kind's name, as a usage report and an error name the pool.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Graph => "graph",
+            Self::Scratch => "scratch",
+            Self::Resident => "resident",
+        }
+    }
+}
+
+impl fmt::Display for PoolKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+/// A device's budget, reserved as the Storage Server's quota reserves it: `bytes`
+/// is the new cumulative total for `(device, pool)`, not a delta, so a
+/// reservation either fits and is recorded or is refused and changes nothing.
+///
+/// The worker implements this over the storage client's reservation request;
+/// `platform` never talks to the Storage Server itself.
+pub trait Budget: Send + Sync {
+    /// Reserves `bytes` as the total of `pool` on `device`, failing with no room.
+    ///
+    /// One call carries one pool's total, never the total over the device: the
+    /// allocator reserves each of its pools separately, so a budget that enforces
+    /// a device-wide or deployment-wide limit adds the kinds up itself. A
+    /// refused reservation must leave the allocator nothing to undo — the reservation
+    /// comes before the storage is created, and a refusal maps nothing.
+    ///
+    /// One budget instance serves one allocator. A device that holds several
+    /// allocators of the same pool — a rank's graph pools are several — cannot
+    /// hand them all the same instance and record `bytes` as that pool's
+    /// total: the second allocator's call would replace the first's total and
+    /// the quota would count less than the device holds. Give each allocator
+    /// an adapter that keeps that allocator's last total and passes the
+    /// difference on, so the quota behind all of them sums them.
+    fn reserve(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> Result<()>;
+}
+
+/// The physical storage behind a [`Buffer`]: the driver's allocation handle,
+/// how it is shared, and the context that owns it.
+///
+/// A block outlives the buffers that describe it inside its pool, which keeps
+/// it mapped and gives it out again after it is freed.
+pub(crate) struct Block {
+    /// The driver's handle of the storage mapped here, or 0 while the pool has
+    /// released it (a suspended pool). A buffer held across a suspension and a
+    /// restore keeps this block, so the handle is the block's own state rather
+    /// than a value copied when the buffer was given out: exporting a buffer
+    /// after a restore exports the storage the restore created, and exporting
+    /// one while suspended is refused instead of naming a released handle.
+    handle: AtomicU64,
+    bytes: usize,
+    handle_type: HandleType,
+    context: PrimaryContext,
+}
+
+impl Block {
+    pub(crate) fn new(
+        raw: u64,
+        bytes: usize,
+        handle_type: HandleType,
+        context: PrimaryContext,
+    ) -> Self {
+        Self {
+            handle: AtomicU64::new(raw),
+            bytes,
+            handle_type,
+            context,
+        }
+    }
+
+    /// The handle of the storage mapped here now; 0 while the pool released it.
+    pub(crate) fn raw(&self) -> u64 {
+        self.handle.load(Ordering::Acquire)
+    }
+
+    /// Whether the pool maps this block's storage now.
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.raw() != 0
+    }
+
+    /// Records the physical storage handle mapped at this block's address after a restore.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `raw` is zero or when the block already holds a mapped handle.
+    pub(crate) fn remap(&self, raw: u64) -> Result<()> {
+        if raw == 0 {
+            return Err(Error::invalid("a remapped block handle must be non-zero"));
+        }
+        self.handle
+            .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| Error::invalid("cannot remap a block that is already mapped"))
+    }
+
+    /// The pool released the block's storage; its address and contents stay
+    /// with the pool until the restore.
+    pub(crate) fn unmap(&self) {
+        self.handle.store(0, Ordering::Release);
+    }
+
+    /// The storage this block maps, rounded up to the allocation granularity.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Exports one reference to the block as a POSIX file descriptor, which a
+    /// Unix socket passes to the Storage Server or to another process.
+    pub(crate) fn export(&self) -> Result<OwnedFd> {
+        if !self.is_mapped() {
+            return Err(Error::invalid(format!(
+                "the block of {} has no storage to export while its pool is suspended",
+                self.context.device()
+            )));
+        }
+        match ShareableHandle::export(self.raw(), self.handle_type)? {
+            ShareableHandle::Descriptor(descriptor) => Ok(descriptor),
+            ShareableHandle::Fabric(_) => Err(Error::invalid(format!(
+                "{}'s allocator maps POSIX descriptor handles, not fabric handles",
+                self.context.device()
+            ))),
+        }
+    }
+}
 
 /// One chunk of the pool: `bytes` at `offset` of the reservation.
 struct Chunk {
@@ -600,7 +761,12 @@ impl VirtualPool {
             // before the suspension names the storage this restore created.
             self.chunks[index].protection = Protection::ReadWrite;
             match self.chunks[index].block.clone() {
-                Some(block) => block.remap(handle),
+                Some(block) => {
+                    if let Err(error) = block.remap(handle) {
+                        failure = Some(error);
+                        break;
+                    }
+                }
                 None => {
                     self.chunks[index].block = Some(Arc::new(Block::new(
                         handle,

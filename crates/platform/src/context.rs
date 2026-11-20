@@ -348,3 +348,20 @@ impl Drop for DeviceGuard {
         }
     }
 }
+
+/// Start the CUDA profiler's capture range for `device`'s primary context
+/// (`cuProfilerStart`), for external profilers launched with capture ranges.
+pub fn profiler_start(device: DeviceId) -> Result<()> {
+    let _guard = DeviceGuard::new(device)?;
+    let driver = driver()?;
+    // SAFETY: takes no arguments; applies to the current context.
+    driver.check(unsafe { (driver.profiler_start)() }, "cuProfilerStart")
+}
+
+/// End the CUDA profiler's capture range (`cuProfilerStop`).
+pub fn profiler_stop(device: DeviceId) -> Result<()> {
+    let _guard = DeviceGuard::new(device)?;
+    let driver = driver()?;
+    // SAFETY: takes no arguments; applies to the current context.
+    driver.check(unsafe { (driver.profiler_stop)() }, "cuProfilerStop")
+}

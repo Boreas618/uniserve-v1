@@ -36,31 +36,38 @@
 
 pub mod chat;
 mod family;
-mod frames;
 mod image;
-mod media;
 pub mod minimax_h3;
 pub mod output;
 pub mod processor;
 pub mod qwen;
 pub mod qwen_vl;
-mod resolution;
 mod serving;
 #[cfg(test)]
 mod testing;
 mod video;
 mod vocabulary;
 
-pub use family::{FAMILIES, Family, Registry, RegistryError, ResolveError, RootFile};
-pub use frames::{ClipSpan, FrameClips, requested_frames};
+/// The request-processing side of every model family this tree serves: the families the built-in
+/// processor binds (`crate::processor`) on the leader daemon. The engine executable registers the
+/// numerical side of the same families, each of which holds its value of this list.
+pub const FAMILIES: [Family; 4] = [
+    crate::qwen::QWEN3,
+    crate::qwen::QWEN3_5_MOE,
+    crate::qwen::QWEN4_EXP,
+    crate::minimax_h3::FAMILY,
+];
+
+pub use family::{Family, Registry, RegistryError, ResolveError, RootFile};
 pub use image::{ImageBlock, ImageFamily, ImagePatches, ImageProcessor};
-pub use media::{
-    AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata, resampled_len,
-};
-pub use resolution::{CoverCrop, ResolutionError, ResolutionRule, cover_crop};
 pub use serving::{
     ChatCheckpoint, ChatProfile, ChatTemplate, ReasoningFormat, Serving, ToolCallFormat,
 };
+pub use video::frames::{ClipSpan, FrameClips, requested_frames};
+pub use video::media::{
+    AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata, resampled_len,
+};
+pub use video::resolution::{CoverCrop, ResolutionError, ResolutionRule, cover_crop};
 pub use video::{
     BasePin, ConditionInput, InputError, Length, Reference, ReferenceKind, VideoBinding,
     VideoFamily, VideoInput, VideoProcessor, VideoSpec,

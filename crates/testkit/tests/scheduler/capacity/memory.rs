@@ -1061,7 +1061,7 @@ fn host_hits_beyond_what_the_device_has_free_are_admitted_in_turn_and_all_end() 
         harness.run_until(400, |harness| harness.terminal(id).is_some());
     }
     stored(&mut harness, Tier::Host);
-    crate::pause_flush_resize::flush(&mut harness);
+    crate::lifecycle::pause_flush_resize::flush(&mut harness);
     harness.run(5);
 
     let ids: Vec<RequestId> = (1..=4)

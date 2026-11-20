@@ -72,6 +72,25 @@ static ENABLED: Mutex<Option<Enabled>> = Mutex::new(None);
 /// Records CUPTI dropped for lack of buffer space since the last take.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Handler registered by collectors of driver API callbacks.
+type DriverCallback = unsafe fn(u32, *const sys::CUpti_CallbackData);
+
+/// Handler registered by collectors of completed CUPTI activity buffers.
+type ActivityBufferHandler = unsafe fn(*mut u8, usize);
+
+static DRIVER_HANDLER: OnceLock<DriverCallback> = OnceLock::new();
+static ACTIVITY_HANDLER: OnceLock<ActivityBufferHandler> = OnceLock::new();
+
+/// Register the collector callback invoked for enabled driver API callbacks.
+pub(super) fn register_driver_handler(handler: DriverCallback) {
+    let _ = DRIVER_HANDLER.set(handler);
+}
+
+/// Register the collector callback invoked with each completed activity buffer.
+pub(super) fn register_activity_handler(handler: ActivityBufferHandler) {
+    let _ = ACTIVITY_HANDLER.set(handler);
+}
+
 /// Subscribe the process to CUPTI, once: the callback API with the dispatch
 /// below, the activity buffer callbacks and CUPTI's delivery period. Later
 /// calls return the first one's result.
@@ -252,9 +271,11 @@ unsafe extern "C" fn dispatch(
     }
     // The driver API domain supplies `CUpti_CallbackData`; no other domain is enabled.
     let data = data.cast::<sys::CUpti_CallbackData>();
-    if domain == DRIVER_DOMAIN {
+    if domain == DRIVER_DOMAIN
+        && let Some(handler) = DRIVER_HANDLER.get()
+    {
         // SAFETY: CUPTI supplies CUpti_CallbackData for this API domain.
-        unsafe { super::blocking::on_driver_call(cbid, data) };
+        unsafe { handler(cbid, data) };
     }
 }
 
@@ -292,16 +313,10 @@ unsafe extern "C" fn on_buffer_completed(
         return;
     }
     if let Ok(cupti) = cupti() {
-        let mut accounting = super::activity::Delivery::begin();
-        let mut record = std::ptr::null_mut();
-        // SAFETY: CUPTI traverses the valid bytes of its own buffer and points
-        // `record` at each record, until it reports none left.
-        while unsafe { (cupti.next_record)(buffer, valid, &mut record) } == 0 {
-            // SAFETY: the record lies in the buffer and starts with its
-            // kind; its kind gives its layout.
-            unsafe { accounting.record(record) };
+        if let Some(handler) = ACTIVITY_HANDLER.get() {
+            // SAFETY: CUPTI hands over `valid` readable bytes of its completed activity buffer.
+            unsafe { handler(buffer, valid) };
         }
-        accounting.end();
         let mut dropped = 0;
         // SAFETY: the context and stream are those CUPTI passed; it writes
         // one count.

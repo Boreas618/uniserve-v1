@@ -1,0 +1,653 @@
+//! Device placement, execution, MoE, CUDA graph, compiler, and worker runtime sections.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::values;
+use crate::request::StandbyStorage;
+
+/// A positive count of a `u32` option's default; a zero count fails the constant's evaluation, so
+/// the build refuses it.
+pub(super) const fn nonzero(count: u32) -> NonZeroU32 {
+    match NonZeroU32::new(count) {
+        Some(count) => count,
+        None => panic!("the default of a positive option is zero"),
+    }
+}
+
+/// A positive count, for the defaults of non-zero options.
+pub const fn positive(count: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(count) {
+        Some(count) => count,
+        None => NonZeroUsize::MIN,
+    }
+}
+
+/// The kind of device the command line's shorthand places every rank on (`device_config.device`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    /// A CUDA GPU: each host numbers its ranks' GPUs from zero.
+    #[default]
+    Cuda,
+    /// The host's CPU, which every rank of a host shares.
+    Cpu,
+    /// PyTorch's meta device: the ranks build their modules' shapes and allocate no storage, so a
+    /// launch runs on a host without a GPU.
+    Meta,
+}
+
+impl DeviceKind {
+    /// The kind as the configuration and a rank's device string name it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Cpu => "cpu",
+            Self::Meta => "meta",
+        }
+    }
+
+    /// The kind [`Self::name`] names; `None` for a name of no kind.
+    pub fn of_name(name: &str) -> Option<Self> {
+        [Self::Cuda, Self::Cpu, Self::Meta]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+    }
+
+    /// The device of the rank with index `local` among its host's ranks of this kind: GPU
+    /// `local` of the host for a GPU, the kind alone for the devices a host's ranks share.
+    pub fn rank_device(self, local: u32) -> RankDevice {
+        match self {
+            Self::Cuda => RankDevice::cuda(local),
+            Self::Cpu | Self::Meta => RankDevice {
+                kind: self,
+                index: None,
+            },
+        }
+    }
+}
+
+impl fmt::Display for DeviceKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+/// The device one rank runs on: its kind and, for a device its host numbers, the device's index
+/// on the rank's host. A deployment file and a launch write it `KIND[:INDEX]`: `cuda:0`, `cpu`.
+///
+/// A CUDA device always states its ordinal on the host. The host's CPU and the meta device are
+/// shared by the host's ranks and state no index, or one that only tells the memories of ranks
+/// apart (a host of one scheduler's ranks per index, as a GPU per scheduler would).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RankDevice {
+    pub kind: DeviceKind,
+    pub index: Option<u32>,
+}
+
+impl RankDevice {
+    /// The CUDA device of ordinal `ordinal` on the rank's host.
+    pub const fn cuda(ordinal: u32) -> Self {
+        Self {
+            kind: DeviceKind::Cuda,
+            index: Some(ordinal),
+        }
+    }
+
+    /// The ordinal of a CUDA device on its host; `None` for a device of another kind.
+    pub fn cuda_ordinal(&self) -> Option<u32> {
+        match self.kind {
+            DeviceKind::Cuda => self.index,
+            DeviceKind::Cpu | DeviceKind::Meta => None,
+        }
+    }
+
+    /// Whether several ranks of a group may name this device on one host: the host's CPU, which
+    /// every rank of the host shares. Every other device is one rank's.
+    pub fn is_shared(&self) -> bool {
+        self.kind == DeviceKind::Cpu && self.index.is_none()
+    }
+}
+
+impl fmt::Display for RankDevice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.index {
+            Some(index) => write!(formatter, "{}:{index}", self.kind),
+            None => write!(formatter, "{}", self.kind),
+        }
+    }
+}
+
+impl FromStr for RankDevice {
+    type Err = anyhow::Error;
+
+    /// Parses `KIND[:INDEX]`, refusing an unknown kind, an index that is no integer, and a CUDA
+    /// device that states no ordinal.
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        let (name, index) = match text.split_once(':') {
+            Some((name, index)) => {
+                let index = index.parse::<u32>().map_err(|_| {
+                    anyhow::anyhow!("device {text:?}: the index after `:` is no integer")
+                })?;
+                (name, Some(index))
+            }
+            None => (text, None),
+        };
+        let kind = DeviceKind::of_name(name).ok_or_else(|| {
+            anyhow::anyhow!("device {text:?}: {name:?} is no device kind (cuda, cpu or meta)")
+        })?;
+        anyhow::ensure!(
+            kind != DeviceKind::Cuda || index.is_some(),
+            "device {text:?}: a CUDA device states its ordinal, `cuda:<ordinal>`"
+        );
+        Ok(Self { kind, index })
+    }
+}
+
+impl Serialize for RankDevice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RankDevice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Batches a rank keeps in flight when its deployment states no depth: one that the device
+/// executes and one that the host prepares meanwhile, so the host's preparation of a step
+/// overlaps the device's execution of the step before it, and no more, since a third would only
+/// hold its slot's storage idle.
+pub const DEFAULT_QUEUE_DEPTH: usize = 2;
+
+/// Rank layout without a deployment file, and product transport
+/// (`device_config`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceConfig {
+    /// Device kind of every rank; `cuda` numbers each host's GPUs from zero.
+    #[reload(epoch)]
+    pub device: DeviceKind,
+    /// Each rank's CUDA device index on its host, in rank order; empty
+    /// numbers each host's ranks from zero. A change of the parallel
+    /// configuration that does not state it takes the order that leaves
+    /// the most weights on the GPUs already holding them.
+    #[reload(epoch)]
+    pub devices: Vec<u32>,
+    /// Hosts after this one the ranks spread across, in equal blocks.
+    #[reload(epoch)]
+    pub worker_hosts: Vec<String>,
+    /// Batches in flight per rank; a deployment group states its own. It holds no storage: a
+    /// scheduler keeps this many of a group's batches in flight from its next step on, and one
+    /// that holds more lets them end first.
+    #[reload(step)]
+    pub queue_depth: NonZeroUsize,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            device: DeviceKind::Cuda,
+            devices: Vec::new(),
+            worker_hosts: Vec::new(),
+            queue_depth: positive(DEFAULT_QUEUE_DEPTH),
+        }
+    }
+}
+
+/// Mixture-of-experts parallelism (`moe_config`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct MoeConfig {
+    /// Shard routed experts across the deployment's expert workers, across
+    /// schedulers of one rank each, or otherwise over the tensor-parallel
+    /// ranks of each scheduler's worker group, each rank holding whole
+    /// experts ([`EngineConfig::expert_union`]).
+    #[reload(epoch)]
+    pub expert_parallel: bool,
+    /// Microbatches overlapping attention with dedicated expert workers. The microbatches shape
+    /// the graphs an expert union captures, so a change is a kernel generation: the serving
+    /// engines capture the buckets it changes in the background and switch bucket by bucket.
+    #[reload(generation)]
+    pub microbatches: NonZeroU32,
+    /// The rows per rank of the middle capture class of an expert union's steps: a step in which
+    /// another member prefills a few prompts while this one decodes, which neither the decode
+    /// class nor the class of the union's whole capacity fits well. Not captured when the decode
+    /// class reaches it or it is within a quarter of the whole capacity
+    /// ([`DEFAULT_BESIDE_ROWS`] unless stated).
+    #[reload(epoch)]
+    pub beside_rows: NonZeroU32,
+    /// The experts' order: for each routed expert layer, by its module path, the logical expert
+    /// ids in the order of the physical slots that hold them, across the layer's expert ranks; a
+    /// layer it does not name keeps the checkpoint's order. A change is prepared on the copy
+    /// stream beside the batches and committed at one computation boundary: the epoch, the
+    /// graphs' addresses and the requests stay. An epoch starts with the order stated.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[reload(order)]
+    pub expert_order: BTreeMap<String, Vec<u32>>,
+}
+
+impl Default for MoeConfig {
+    fn default() -> Self {
+        Self {
+            expert_parallel: false,
+            microbatches: NonZeroU32::MIN,
+            beside_rows: DEFAULT_BESIDE_ROWS,
+            expert_order: BTreeMap::new(),
+        }
+    }
+}
+
+/// The rows per rank of an expert union's middle capture class when the deployment states none
+/// (`moe_config.beside_rows`): 1024, the steps of a few prompts' prefill beside the other
+/// members' decodes.
+pub const DEFAULT_BESIDE_ROWS: NonZeroU32 = nonzero(1024);
+
+/// CUDA graph capture (`cuda_graph_config`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CudaGraphConfig {
+    /// Decode batch sizes captured, strictly increasing; the worker's
+    /// buckets when unset.
+    pub decode_batch_sizes: Option<Vec<NonZeroU32>>,
+    /// Prefill token counts captured, strictly increasing; the worker's
+    /// buckets when unset.
+    pub prefill_token_sizes: Option<Vec<NonZeroU32>>,
+}
+
+impl CudaGraphConfig {
+    /// The bounds the deployment's captured graphs put on a batch.
+    ///
+    /// These are the bounds the engine admits a batch under and the bounds a
+    /// scheduling policy's declared limits must fit inside
+    /// (`crate::buckets::largest_tier`, which both ends read). Absent when the
+    /// deployment states no buckets: the worker's own buckets then bound
+    /// the batch, and there is no stated figure to hold a policy against.
+    pub fn tiers(&self) -> crate::buckets::Tiers {
+        let sizes = |values: &Option<Vec<NonZeroU32>>| -> Vec<u32> {
+            values
+                .iter()
+                .flatten()
+                .map(|size| size.get())
+                .collect::<Vec<_>>()
+        };
+        crate::buckets::largest_tier(
+            &sizes(&self.decode_batch_sizes),
+            &sizes(&self.prefill_token_sizes),
+        )
+    }
+}
+
+/// The compile cache an engine process compiles and finds its kernels' modules through
+/// (`compile_config`, `crates/compile`): its roots and the bounds of its compile jobs.
+///
+/// Every engine process reads it once, at its start, so a change is a new epoch. The job bounds
+/// are the host's: every process of the host that compiles shares one set of job slots, and each
+/// job starts only when the host's available memory holds its toolchain's peak beside the
+/// reserve.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompileConfig {
+    /// Roots searched in this order before the writable root and never written: roots other
+    /// hosts share, or one a release ships prebuilt (`uniserve compile`).
+    pub read_only_roots: Vec<PathBuf>,
+    /// The root compile jobs publish into; the deployment's own directory of the user's cache
+    /// directory (`deployments/<name>/modules`) when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writable_root: Option<PathBuf>,
+    /// The compile jobs the host runs at once, and the compiler processes each job may run.
+    pub max_jobs: NonZeroUsize,
+    /// The host memory, in bytes, compile jobs leave free.
+    #[serde(with = "values::bytes")]
+    pub host_reserve: u64,
+    /// The host memory one compile job of each toolchain reserves before it starts.
+    pub peak_memory: PeakMemory,
+}
+
+impl Default for CompileConfig {
+    /// No read-only root, the deployment's writable root, four jobs at once and 8 GiB of the
+    /// host's memory left free.
+    fn default() -> Self {
+        Self {
+            read_only_roots: Vec::new(),
+            writable_root: None,
+            max_jobs: positive(4),
+            host_reserve: 8 << 30,
+            peak_memory: PeakMemory::default(),
+        }
+    }
+}
+
+/// The peak host memory of one compile job of each toolchain, in bytes
+/// (`compile_config.peak_memory`): what a job reserves before it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PeakMemory {
+    /// A Triton job: the kernel's IR, its LLVM module and ptxas at once.
+    #[serde(with = "values::bytes")]
+    pub triton: u64,
+    /// A CuTe DSL job: the kernel traced in its interpreter, ptxas and the host link.
+    #[serde(with = "values::bytes")]
+    pub cute_dsl: u64,
+    /// A CUDA job: nvcc, cicc and ptxas over one translation unit.
+    #[serde(with = "values::bytes")]
+    pub cuda: u64,
+}
+
+impl Default for PeakMemory {
+    /// 8 GiB for Triton, 10 GiB for the CuTe DSL, 4 GiB for CUDA.
+    fn default() -> Self {
+        const GIB: u64 = 1 << 30;
+        Self {
+            triton: 8 * GIB,
+            cute_dsl: 10 * GIB,
+            cuda: 4 * GIB,
+        }
+    }
+}
+
+/// The options a kernel generation captures the engines' CUDA graphs for: the buckets
+/// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
+/// (`max_logprobs`), the drafts a verification holds at most
+/// (`speculative_config.num_draft_tokens`), and the deployment's package, whose model and
+/// probes the graphs launch. A generation whose options differ from the serving one's captures
+/// every graph again, for the shapes they give the engines' runners
+/// ([`EngineConfig::graph_options`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphOptions {
+    pub cuda_graph: CudaGraphConfig,
+    pub max_logprobs: u32,
+    pub num_draft_tokens: u32,
+    /// The deployment's root package the model computes with ([`EngineConfig::package`]):
+    /// another source builds another module, which computes another forward and whose probes
+    /// may attach to other kernels, so every graph is captured again.
+    #[serde(default)]
+    pub package: Option<Package>,
+}
+
+/// The sizes of wire buckets: `sizes` when `stated`, every one nonzero, and the worker's own
+/// buckets otherwise.
+fn stated_sizes(
+    sizes: Vec<u32>,
+    stated: bool,
+    what: &str,
+) -> Result<Option<Vec<NonZeroU32>>, String> {
+    if !stated {
+        return Ok(None);
+    }
+    sizes
+        .into_iter()
+        .map(|size| NonZeroU32::new(size).ok_or_else(|| format!("a {what} of zero")))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// The wire buckets of `sizes`: the sizes, and whether the buckets state them.
+fn wire_sizes(sizes: Option<&Vec<NonZeroU32>>) -> (Vec<u32>, bool) {
+    match sizes {
+        Some(sizes) => (sizes.iter().map(|size| size.get()).collect(), true),
+        None => (Vec::new(), false),
+    }
+}
+
+impl From<&GraphOptions> for crate::process::GraphOptions {
+    fn from(options: &GraphOptions) -> Self {
+        let (decode_batch_sizes, decode_stated) =
+            wire_sizes(options.cuda_graph.decode_batch_sizes.as_ref());
+        let (prefill_token_sizes, prefill_stated) =
+            wire_sizes(options.cuda_graph.prefill_token_sizes.as_ref());
+        Self {
+            decode_batch_sizes,
+            decode_stated,
+            prefill_token_sizes,
+            prefill_stated,
+            max_logprobs: options.max_logprobs,
+            num_draft_tokens: options.num_draft_tokens,
+            package: options
+                .package
+                .as_ref()
+                .map(|package| package.directory.clone()),
+            package_digest: options
+                .package
+                .as_ref()
+                .map(|package| package.digest.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl TryFrom<crate::process::GraphOptions> for GraphOptions {
+    type Error = String;
+
+    /// The options a `Prepare` states; a bucket size of zero is refused.
+    fn try_from(wire: crate::process::GraphOptions) -> Result<Self, String> {
+        Ok(Self {
+            cuda_graph: CudaGraphConfig {
+                decode_batch_sizes: stated_sizes(
+                    wire.decode_batch_sizes,
+                    wire.decode_stated,
+                    "decode batch size",
+                )?,
+                prefill_token_sizes: stated_sizes(
+                    wire.prefill_token_sizes,
+                    wire.prefill_stated,
+                    "prefill token size",
+                )?,
+            },
+            max_logprobs: wire.max_logprobs,
+            num_draft_tokens: wire.num_draft_tokens,
+            package: wire.package.map(|directory| Package {
+                directory,
+                digest: wire.package_digest,
+            }),
+        })
+    }
+}
+
+impl From<&GraphOptions> for crate::request::wire::GraphOptions {
+    fn from(options: &GraphOptions) -> Self {
+        let process = crate::process::GraphOptions::from(options);
+        Self {
+            decode_batch_sizes: process.decode_batch_sizes,
+            decode_stated: process.decode_stated,
+            prefill_token_sizes: process.prefill_token_sizes,
+            prefill_stated: process.prefill_stated,
+            max_logprobs: process.max_logprobs,
+            num_draft_tokens: process.num_draft_tokens,
+            package: process.package,
+            package_digest: process.package_digest,
+        }
+    }
+}
+
+impl TryFrom<crate::request::wire::GraphOptions> for GraphOptions {
+    type Error = String;
+
+    /// The options a `MeasureRoom` states, as a `Prepare`'s are read.
+    fn try_from(wire: crate::request::wire::GraphOptions) -> Result<Self, String> {
+        Self::try_from(crate::process::GraphOptions {
+            decode_batch_sizes: wire.decode_batch_sizes,
+            decode_stated: wire.decode_stated,
+            prefill_token_sizes: wire.prefill_token_sizes,
+            prefill_stated: wire.prefill_stated,
+            max_logprobs: wire.max_logprobs,
+            num_draft_tokens: wire.num_draft_tokens,
+            package: wire.package,
+            package_digest: wire.package_digest,
+        })
+    }
+}
+
+/// The worker processes (`worker_config`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerConfig {
+    /// Time a job of a rank's worker may stay in flight before it is reported `Stalled`, which
+    /// fails the epoch: its worker group is replaced, and an update on trial rolls back. Every
+    /// main process's watchdog takes a change at its engine's next step values ([`Tuning`]).
+    #[serde(with = "values::duration")]
+    #[reload(step)]
+    pub watchdog_timeout: Duration,
+    /// How long the main processes of an epoch whose ranks span several hosts
+    /// wait for one another as they start: the scheduler node for every peer's
+    /// registration, a peer for the scheduler node's acceptance, and every
+    /// process for the others at the ranks' host-group rendezvous. A process
+    /// that is connected and then exits or loses its host fails the start at
+    /// once; the bound covers a process that never arrives. Only a start reads it, so a change
+    /// moves no running process: the next start of a process (a relaunch, a standby, another
+    /// epoch) waits as long as it states.
+    #[serde(with = "values::duration")]
+    #[reload(step)]
+    pub join_timeout: Duration,
+    /// Time a generation update's shadow pass waits for the running requests of every scheduler
+    /// to run a step its changed kernels are compared on, and for every peer's own preparation of
+    /// the generation to end, before the update is abandoned as uncompared. A change bounds the
+    /// next preparation ([`Tuning`]).
+    #[serde(with = "values::duration")]
+    #[reload(step)]
+    pub compare_timeout: Duration,
+    /// The largest difference an update's changed function may show against the function it
+    /// replaces when the two compute the same inputs (`specs/design.md` §5.4): each written
+    /// tensor's `max |candidate - reference|` over its largest `|reference|`. An update with a
+    /// call beyond it is refused while it prepares.
+    #[reload(epoch)]
+    pub compare_tolerance: f32,
+    /// `tower=gen:<device>` places the generation tower on another device
+    /// than the rank's.
+    #[reload(epoch)]
+    pub mesh: Option<String>,
+    /// Keep a standby beside every worker group: it maps the group's
+    /// retained weights and cache, captures its graphs and parks, and
+    /// replaces the group when it fails instead of a relaunch. A group whose
+    /// ranks all run on the engine's host and that shares no expert world
+    /// keeps a standby rank group of its own; the groups of an expert world,
+    /// or a group on several nodes, keep a standby epoch: a second launch of
+    /// every group of the failure domain, with communicators of its own,
+    /// promoted together when one of them fails. Each standby rank holds a
+    /// CUDA context, graph pools and workspaces of its own, which the storage
+    /// `mem_fraction_static` leaves must hold.
+    #[reload(epoch)]
+    pub standby: bool,
+    /// How a parked standby (a group's, a failure domain's epoch, or a hot
+    /// update's engine) keeps the device storage of its graph pools, scratch,
+    /// expert all-to-all workspaces and NCCL communicators: `auto` keeps it
+    /// resident while every device has the share a serving worker leaves
+    /// for graphs and activations to spare, and suspends it otherwise, every
+    /// rank of an epoch or group alike; `resident`; or `suspended`, released
+    /// on the device and restored at the promotion, the graph storage with
+    /// its contents at unchanged addresses; workspaces that cannot keep
+    /// their addresses (DeepEP's windows, colocated MegaMoE's NVSHMEM heap)
+    /// are created again at the promotion, which captures the graphs that
+    /// use them anew.
+    #[reload(epoch)]
+    pub standby_storage: StandbyStorage,
+    /// How often each main process states its metrics and each scheduler its statistics to the
+    /// daemon, each report covering the period since the last ([`DEFAULT_REPORT_PERIOD`] unless
+    /// stated). A change takes effect with the engine's next step values ([`Tuning`]).
+    #[serde(with = "values::duration")]
+    #[reload(step)]
+    pub report_period: Duration,
+    /// The bytes, summed over a worker group's ranks, that the copies started with one batch may
+    /// move together beside its forward; a larger copy starts alone ([`DEFAULT_COPY_BUDGET`]
+    /// unless stated). Each batch carries the budget of the step that assembled it, so every
+    /// rank of a group starts the same copies with it, from the next step on.
+    #[serde(with = "values::bytes")]
+    #[reload(step)]
+    pub copy_budget: u64,
+    /// The threads of a main process's host work: the width of its media pool, each with
+    /// `host_queue_depth` tasks of room, and the threads a conversion of a request's condition
+    /// media shares its work over. Half the CPUs the process may run on (its affinity mask within
+    /// its cgroup's quota) when unset, the other half left to its workers', schedulers' and
+    /// communicators' threads.
+    #[reload(epoch)]
+    pub host_threads: Option<NonZeroUsize>,
+    /// The tasks of host work one thread of a main process's media pool has room for: the
+    /// requests a host phase serves at once are the threads times it
+    /// ([`DEFAULT_HOST_QUEUE_DEPTH`] unless stated).
+    #[reload(epoch)]
+    pub host_queue_depth: NonZeroUsize,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
+            join_timeout: DEFAULT_JOIN_TIMEOUT,
+            compare_timeout: DEFAULT_COMPARE_TIMEOUT,
+            compare_tolerance: DEFAULT_COMPARE_TOLERANCE,
+            mesh: None,
+            standby: false,
+            standby_storage: StandbyStorage::Auto,
+            report_period: DEFAULT_REPORT_PERIOD,
+            copy_budget: DEFAULT_COPY_BUDGET,
+            host_threads: None,
+            host_queue_depth: positive(DEFAULT_HOST_QUEUE_DEPTH),
+        }
+    }
+}
+
+/// How often the engine's processes and schedulers report, when the deployment states no period
+/// (`worker_config.report_period`): a second, the interval of the daemon's metrics and of the
+/// step times the interference guard compares (`update_config.transfer_slowdown`).
+pub const DEFAULT_REPORT_PERIOD: Duration = Duration::from_secs(1);
+
+/// The bytes a batch's copies may move together, summed over a worker group's ranks, when the
+/// deployment states no budget (`worker_config.copy_budget`): 512 MiB. Host storage fed a GB200
+/// GPU at 209 GB/s in the Transfer Server's interference measurement (`docs/configuration.md`
+/// under `transfer_slowdown`), so the budget is at most 2.6 ms of copying on one device of that
+/// host, an eighth of the measurement's 20.5 ms decode step, in which copies from host storage at
+/// a quarter of the link's bandwidth slowed the steps by 2% and at a sixteenth by none. A host
+/// of another link bandwidth or step time states its own.
+pub const DEFAULT_COPY_BUDGET: u64 = 512 << 20;
+
+/// The tasks one thread of the media pool has room for when the deployment states none
+/// (`worker_config.host_queue_depth`): four, a pipelining depth that keeps tasks queued behind
+/// the one each thread runs, so a thread takes its next task without waiting for a step.
+pub const DEFAULT_HOST_QUEUE_DEPTH: usize = 4;
+
+/// How long a job may stay in flight before it is reported stalled and its worker group is
+/// replaced, when the deployment states no bound (`worker_config.watchdog_timeout`): two and a half
+/// minutes, a policy bound above the longest step a served model takes (a denoising step of the
+/// longest video, a prefill of the longest prompt) and below what an operator waits before
+/// replacing a stuck group by hand.
+pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// The difference an update's changed function may show against the one it replaces when a
+/// deployment states none (`worker_config.compare_tolerance`): 1.6e-2, the relative tolerance
+/// `torch.testing.assert_close` holds BF16 results to, here relative to the tensor's largest
+/// magnitude, which two correct implementations' roundings in BF16 stay within.
+pub const DEFAULT_COMPARE_TOLERANCE: f32 = 1.6e-2;
+
+/// How long a generation update's shadow pass waits for a step of the running requests, when the
+/// deployment states no bound (`worker_config.compare_timeout`): five minutes, long enough for an
+/// engine whose requests arrive at a low rate to run a step of each scheduler, and short enough
+/// that an update on an idle engine is abandoned within the time an operator waits for it.
+pub const DEFAULT_COMPARE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long the main processes of a multi-host epoch wait for one another as they start, when the
+/// deployment states no bound (`worker_config.join_timeout`): five minutes, a policy bound above
+/// the skew between the hosts' spawns of one epoch's processes (the daemons spawn them together
+/// once every host prepared the epoch's modules, and each process registers before it loads
+/// anything) and below what an operator waits before replacing a start by hand.
+pub const DEFAULT_JOIN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The deployment's root package as the engines build it: its directory, and the digest of what
+/// its module is built from (its lockfile and every path package it depends on), which a module
+/// built from it is kept under, so an edit of the source in the same directory builds again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub directory: String,
+    pub digest: String,
+}

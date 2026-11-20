@@ -219,7 +219,10 @@ impl Nvml {
             .map(|process| process.usedGpuMemory)
             .collect();
         if usage.is_empty() || usage.contains(&NVML_VALUE_NOT_AVAILABLE) {
-            return Err(Error::ProcessNotFound { pid, device });
+            return Err(Error::ProcessNotFound {
+                pid,
+                device: device.0,
+            });
         }
         Ok(usage.iter().sum())
     }

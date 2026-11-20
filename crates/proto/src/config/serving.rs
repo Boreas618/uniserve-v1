@@ -1,0 +1,433 @@
+//! Server, loader, KV cache, scheduler, speculative, logging, profiling, KV events, and migration sections.
+
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::device::nonzero;
+use super::values;
+use crate::request::PrefixCacheDtype;
+
+/// The largest request head the HTTP server reads when the deployment states none
+/// (`server_config.max_request_head`), in bytes: a head of the API's routes is a few hundred
+/// bytes, and 64 KiB bounds what one connection buffers before its head parses, as the default
+/// head limits of common HTTP servers do.
+pub const REQUEST_HEAD_BYTES: usize = 64 << 10;
+
+/// The largest request body the HTTP server reads when the deployment states none
+/// (`server_config.max_request_body`), in bytes: room for a chat request that carries its
+/// images inline as base64 data URIs.
+pub const REQUEST_BODY_BYTES: usize = 64 << 20;
+
+/// How long a server-sent-events response waits for its next event before a comment keeps its
+/// connection alive, when the deployment states none (`server_config.stream_keep_alive`): below
+/// the idle timeout of common proxies and load balancers (60 s), so a stream that waits through
+/// a long prefill is not cut by one.
+pub const STREAM_KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// The longest client `X-Request-Id` the server takes as a request's ID when the deployment
+/// states none (`server_config.max_request_id`), in bytes: a generated ID is 32 characters and
+/// correlation IDs are short, and the bound caps the client data that enters the logs and the
+/// echoed header.
+pub const REQUEST_ID_BYTES: usize = 128;
+
+/// The `Retry-After` a request shed by the concurrency limit is responded to with when the
+/// deployment states none (`server_config.retry_after`): a permit frees as soon as one response
+/// ends, so the header's resolution, one second.
+pub const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// How the HTTP server responds (`server_config`); where it listens is the daemon's
+/// `admin_config`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Bearer token every route but `/health` and `/metrics` requires; a
+    /// stated key is not empty. Never printed.
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    /// Time until a response head is sent, responded with 504 when it
+    /// expires; streamed bodies are not bounded.
+    #[serde(with = "values::optional_duration")]
+    pub request_timeout: Option<Duration>,
+    /// In-flight chat and synchronous video requests above
+    /// which requests are shed with 503.
+    pub max_concurrent_requests: Option<NonZeroU64>,
+    /// Longest drain of in-flight requests at shutdown; zero stops at once.
+    #[serde(with = "values::duration")]
+    pub shutdown_timeout: Duration,
+    /// Add an `X-Request-Id` response header with the ID the request ran
+    /// under.
+    pub request_id_headers: bool,
+    /// Largest request head (request line and headers), and largest trailer
+    /// section of a chunked request body; a larger head is responded to with 431.
+    #[serde(with = "values::byte_count")]
+    pub max_request_head: usize,
+    /// Largest request body of every route but the video submissions, which
+    /// take what `media_config.max_request_bytes` of base64 media needs and
+    /// never less; a larger body is responded to with 413.
+    #[serde(with = "values::byte_count")]
+    pub max_request_body: usize,
+    /// Time a server-sent-events response waits for its next event before a
+    /// comment keeps the connection alive.
+    #[serde(with = "values::duration")]
+    pub stream_keep_alive: Duration,
+    /// Longest client `X-Request-Id` taken as the request's ID; a longer one
+    /// is replaced by a generated ID.
+    #[serde(with = "values::byte_count")]
+    pub max_request_id: usize,
+    /// `Retry-After` of a request the concurrency limit sheds, in whole
+    /// seconds.
+    #[serde(with = "values::duration")]
+    pub retry_after: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            request_timeout: None,
+            max_concurrent_requests: None,
+            shutdown_timeout: Duration::from_secs(30),
+            request_id_headers: false,
+            max_request_head: REQUEST_HEAD_BYTES,
+            max_request_body: REQUEST_BODY_BYTES,
+            stream_keep_alive: STREAM_KEEP_ALIVE,
+            max_request_id: REQUEST_ID_BYTES,
+            retry_after: RETRY_AFTER,
+        }
+    }
+}
+
+/// Checkpoint loading (`load_config`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoadConfig {
+    /// A plugin's weight source (`scheme://...`) that streams the
+    /// checkpoint's tensors in place of its files; the files when unset.
+    pub weights: Option<String>,
+}
+
+/// Tokens per KV page when a deployment states no `kv_cache_config.block_size`: the largest page
+/// the paged-attention packages read, which keeps a request's page table narrowest. A block of the
+/// buffer pool's KV classes is one page (`specs/buffer-pool.md` §6).
+pub const DEFAULT_BLOCK_SIZE: u32 = 64;
+
+/// The host KV cache's tokens per device KV cache token when a deployment states neither
+/// `kv_cache_config.host_ratio` nor `host_gib`: a ratio, SGLang's `--hicache-ratio` default, so
+/// a prefix the device cache evicted is found on the host for as long again as the device held
+/// it.
+pub const DEFAULT_HOST_RATIO: f64 = 2.0;
+
+/// The KV cache (`kv_cache_config`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct KvCacheConfig {
+    /// Capacity in tokens; sized from storage when unset.
+    #[reload(epoch)]
+    pub max_tokens: Option<NonZeroU64>,
+    /// Tokens per page of the cache group with the widest token rows, a
+    /// power of two the attention kernels read; [`DEFAULT_BLOCK_SIZE`] when
+    /// unset ([`KvCacheConfig::block_tokens`]).
+    #[reload(epoch)]
+    pub block_size: Option<NonZeroU32>,
+    /// Element type (`float16`, `bfloat16`, `float32` or `float8_e4m3fn`);
+    /// each layer's compute type when unset.
+    #[reload(epoch)]
+    pub dtype: Option<PrefixCacheDtype>,
+    /// Reuse and retain cached prompt prefixes across requests. Switched off, the schedulers
+    /// neither read nor write cached prefixes from their next step on, and the cached pages
+    /// leave by eviction; switched on, a new epoch builds what an epoch that caches prefixes
+    /// lays out beside the device cache (the host tier's region) ([`switched_off`]).
+    #[reload(by = switched_off)]
+    pub prefix_caching: bool,
+    /// Offload full prompt pages to the host KV cache of each host's Storage
+    /// Server and load them back on a later prefix match the device cache
+    /// no longer holds: every published page of a full-attention group, and
+    /// a sliding-window group's window before each aligned boundary.
+    /// Applies with `prefix_caching`. Switched off, the schedulers offload no page from their
+    /// next step on; switched on, a new epoch opens the host region ([`switched_off`]).
+    #[reload(by = switched_off)]
+    pub host_tier: bool,
+    /// The host KV cache's token count over the device KV cache's, the
+    /// same on every rank of an epoch (as SGLang's `--hicache-ratio`); the
+    /// epoch's session lowers the host regions together to half of the host
+    /// memory available when it opens beside the graphs its warm-up captures.
+    /// [`DEFAULT_HOST_RATIO`] unless stated. The host region is created at its size when an epoch of the deployment first
+    /// opens it, under a name its size is no part of, and each later epoch's open keeps its
+    /// numbering, so a change of it is an epoch's.
+    #[reload(epoch)]
+    pub host_ratio: f64,
+    /// The deployment's host KV cache on each host, in GiB, over the ranks
+    /// there, in place of `host_ratio` (as SGLang's `--hicache-size`); sized as `host_ratio`
+    /// is, so a change of it is an epoch's.
+    #[reload(epoch)]
+    pub host_gib: Option<NonZeroU64>,
+    /// Keep every page of the host KV cache in Mooncake, the KV storage,
+    /// through the Mooncake connector of each host's Storage Server, and
+    /// prefetch long hits back. Applies with `host_tier`; none when unset.
+    #[reload(epoch)]
+    pub mooncake: Option<storage::connector::Settings>,
+    /// The pages of the largest block size between the aligned boundaries
+    /// a long prompt offloads its sliding windows before
+    /// ([`DEFAULT_BOUNDARY_INTERVAL`] unless stated).
+    #[reload(epoch)]
+    pub boundary_interval: NonZeroU32,
+    /// The decoded tokens between two checkpoints of the state a model
+    /// keeps per request slot, a recurrent state ([`DEFAULT_STATE_INTERVAL`]
+    /// unless stated).
+    #[reload(epoch)]
+    pub state_interval: NonZeroU32,
+    /// The time a copy of cached blocks the scheduler asks for may take
+    /// whatever its size, before it gives the copy up and the request
+    /// computes those tokens instead (as SGLang's `prefetch_timeout_base`):
+    /// a prefetch from the remote store, a copy between the
+    /// host and the device, and a stored trajectory's restore
+    /// ([`DEFAULT_PREFETCH_TIMEOUT_BASE`] unless stated).
+    #[serde(with = "values::duration")]
+    #[reload(epoch)]
+    pub prefetch_timeout_base: Duration,
+    /// The time such a copy may take beyond `prefetch_timeout_base` for
+    /// every 1024 tokens it moves (as SGLang's
+    /// `prefetch_timeout_per_ki_token`)
+    /// ([`DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN`] unless stated).
+    #[serde(with = "values::duration")]
+    #[reload(epoch)]
+    pub prefetch_timeout_per_ki_token: Duration,
+    /// How long a prefill replica keeps the KV of a request it transferred for the decode
+    /// replica to import, at most: the decode replica's import returns it earlier
+    /// ([`DEFAULT_LEASE`] unless stated).
+    #[serde(with = "values::duration")]
+    #[reload(epoch)]
+    pub lease: Duration,
+}
+
+/// How a switch of a capability the epoch lays out storage for takes effect: switched off at the
+/// schedulers' next step, which stop using it; switched on, or stated by a start, by a new epoch,
+/// which lays the storage out.
+pub fn switched_off(previous: Option<&bool>, next: &bool) -> crate::reload::Effect {
+    match previous {
+        Some(true) if !*next => crate::reload::Effect::Step,
+        Some(previous) if previous == next => crate::reload::Effect::Step,
+        _ => crate::reload::Effect::Epoch,
+    }
+}
+
+/// How long a prefill replica keeps a handoff's KV for its import when the deployment states no
+/// `kv_cache_config.lease`: thirty seconds, beyond the time a decode replica takes to admit a
+/// request whose prompt another replica computed.
+pub const DEFAULT_LEASE: Duration = Duration::from_secs(30);
+
+impl Default for KvCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: None,
+            block_size: None,
+            dtype: None,
+            prefix_caching: true,
+            host_tier: true,
+            host_ratio: DEFAULT_HOST_RATIO,
+            host_gib: None,
+            mooncake: None,
+            boundary_interval: DEFAULT_BOUNDARY_INTERVAL,
+            state_interval: DEFAULT_STATE_INTERVAL,
+            prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
+            prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
+            lease: DEFAULT_LEASE,
+        }
+    }
+}
+
+impl KvCacheConfig {
+    /// The tokens one KV page holds: the stated `block_size`, or [`DEFAULT_BLOCK_SIZE`].
+    pub fn block_tokens(&self) -> u32 {
+        self.block_size.map_or(DEFAULT_BLOCK_SIZE, NonZeroU32::get)
+    }
+}
+
+/// The pages of the largest block size between two aligned boundaries a long prompt offloads its
+/// sliding windows before, when the deployment states none (`kv_cache_config.boundary_interval`):
+/// 64, a policy between the windows a long prompt stores to the host (one per interval) and the
+/// part of an offloaded prompt a continuation of it reuses (whole intervals).
+pub const DEFAULT_BOUNDARY_INTERVAL: NonZeroU32 = nonzero(64);
+
+/// The decoded tokens between two checkpoints of a request's recurrent state, when the deployment
+/// states none (`kv_cache_config.state_interval`): 256, as SGLang's `--mamba-track-interval`, a
+/// policy between the checkpoints a decode stores (one per interval) and the decoded tokens a
+/// resumed request recomputes (at most one interval).
+pub const DEFAULT_STATE_INTERVAL: NonZeroU32 = nonzero(256);
+
+/// The time a copy may take whatever its size, when the deployment states none
+/// (`kv_cache_config.prefetch_timeout_base`): one second, SGLang's default.
+pub const DEFAULT_PREFETCH_TIMEOUT_BASE: Duration = Duration::from_secs(1);
+
+/// The time a copy may take for every 1024 tokens it moves, when the deployment states none
+/// (`kv_cache_config.prefetch_timeout_per_ki_token`): a quarter second, SGLang's default.
+pub const DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN: Duration = Duration::from_millis(250);
+
+/// Speculative decoding with the model's drafter (`speculative_config`).
+///
+/// A deployment that speculates verifies each running request's draft
+/// tokens, which the model's drafter proposes from its draft cache, in one
+/// forward. A request whose draft cache is missing, such as one an epoch
+/// change moved, verifies none while its draft cache is refilled with the
+/// idle prefill budget of the steps, when the refill policy finds it worth
+/// its cost.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpeculativeConfig {
+    /// The most draft tokens one verification carries per request; zero
+    /// does not speculate. A change is a kernel generation, whose graphs the
+    /// serving engines capture in the background: the verification buckets
+    /// hold the drafts, the generation loads or releases the drafter's
+    /// weights beside the serving ones, and a model that keeps a recurrent
+    /// state lays it out for the drafts beside the serving one. The draft
+    /// cache is laid out whatever the drafts.
+    #[reload(generation)]
+    pub num_draft_tokens: u32,
+}
+
+/// What the server logs about its serving (`logging_config`). A process's
+/// log levels are options of the binary that runs it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// Log a summary line for each completed request.
+    pub log_requests: bool,
+    /// Log engine statistics periodically.
+    pub log_stats: bool,
+    /// Interval of the statistics log line: the throughput it states is
+    /// averaged over it.
+    #[serde(with = "values::duration")]
+    pub stats_interval: Duration,
+}
+
+/// The interval of the statistics log line when the deployment states none
+/// (`logging_config.stats_interval`): an operator's reading cadence, long
+/// enough that each line averages many scheduler reports.
+pub const STATS_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            log_requests: false,
+            log_stats: true,
+            stats_interval: STATS_LOG_INTERVAL,
+        }
+    }
+}
+
+/// What the engine's host ranges and the request timelines show (`profiling_config`,
+/// `docs/profiling.md`). What a deployment measures of its own calls, kernels and functions is
+/// its probes' (`specs/design.md` §9), which its package registers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProfilingConfig {
+    /// Whether the engine's NVTX ranges (the `uniserve.worker` domain and the scheduler's and
+    /// control thread's ranges) are emitted, for a profiler that records them, such as Nsight
+    /// Systems. They are host ranges no graph captures: every main process switches them with
+    /// its engine's next step values ([`Tuning`]).
+    #[reload(step)]
+    pub nvtx_ranges: bool,
+    /// How far back a read of the `span` events reaches: the spans that ended longer ago are not
+    /// read, whatever the processes' rings still hold. Read by the leader at each query.
+    #[serde(with = "values::duration")]
+    #[reload(step)]
+    pub span_window: Duration,
+}
+
+/// How far back a read of the `span` events reaches by default: five minutes.
+pub const DEFAULT_SPAN_WINDOW: Duration = Duration::from_secs(300);
+
+impl Default for ProfilingConfig {
+    fn default() -> Self {
+        Self {
+            nvtx_ranges: false,
+            span_window: DEFAULT_SPAN_WINDOW,
+        }
+    }
+}
+
+/// The KV events every scheduler publishes (`kv_events_config`): which pages its cache holds
+/// on which medium, in SGLang's ZMQ format (`storage::events`), for KV-aware routers outside
+/// the deployment (Dynamo's, `sgl-router`, Mooncake's conductor). Each field takes effect at the
+/// schedulers' next step: a scheduler that starts publishing states the pages it commits from
+/// then on, after an `AllBlocksCleared`, and one whose endpoint changes publishes at the new one
+/// from its next step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct KvEventsConfig {
+    /// The `tcp://<host>:<port>` endpoint the schedulers' publishers bind, `*` for every
+    /// interface: the deployment's scheduler `n` (the schedulers numbered across its replicas
+    /// in order, [`EngineArgs::replica`]) binds the port plus `n`, as SGLang's data-parallel
+    /// rank `n` does. Unset, no scheduler publishes.
+    #[reload(step)]
+    pub endpoint: Option<String>,
+    /// The endpoint each publisher's replay socket binds, offset as `endpoint` is: a subscriber
+    /// that missed batches asks it for those from a sequence number on. Unset, there is none.
+    #[reload(step)]
+    pub replay_endpoint: Option<String>,
+    /// The topic every batch is published under; empty unless stated, as SGLang's.
+    #[reload(step)]
+    pub topic: String,
+    /// The batches a publisher keeps for its replay socket ([`DEFAULT_REPLAY_BATCHES`] unless
+    /// stated, as SGLang's `buffer_steps`).
+    #[reload(step)]
+    pub buffer_steps: NonZeroUsize,
+}
+
+/// The batches a KV event publisher keeps for replay when the deployment states none
+/// (`kv_events_config.buffer_steps`): SGLang's 10000.
+pub const DEFAULT_REPLAY_BATCHES: NonZeroUsize = match NonZeroUsize::new(10_000) {
+    Some(count) => count,
+    None => NonZeroUsize::MIN,
+};
+
+impl Default for KvEventsConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            replay_endpoint: None,
+            topic: String::new(),
+            buffer_steps: DEFAULT_REPLAY_BATCHES,
+        }
+    }
+}
+
+impl KvEventsConfig {
+    /// `endpoint` with its port offset by `ordinal` and `*` bound as every interface: what
+    /// scheduler `ordinal` of the deployment binds. `None` for an endpoint that is no
+    /// `tcp://<host>:<port>` or whose offset port leaves the port range.
+    pub fn offset(endpoint: &str, ordinal: u32) -> Option<String> {
+        let address = endpoint.strip_prefix("tcp://")?;
+        let (host, port) = address.rsplit_once(':')?;
+        let port = port.parse::<u16>().ok()?;
+        let port = u16::try_from(u32::from(port).checked_add(ordinal)?).ok()?;
+        let host = if host == "*" { "0.0.0.0" } else { host };
+        Some(format!("tcp://{host}:{port}"))
+    }
+}
+
+/// The migrations caused by losses a request survives when the deployment states none
+/// (`migration_config.max_migrations`): a policy bound, so that a request whose own content
+/// fails every engine it reaches fails after a few attempts instead of taking each engine down in
+/// turn.
+pub const DEFAULT_MAX_MIGRATIONS: u32 = 3;
+
+/// Moving token requests between engines (`migration_config`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MigrationConfig {
+    /// Migrations caused by lost workers, a lost engine process or a failed
+    /// epoch on trial that a request survives; it fails on the next.
+    /// Migrations of an epoch change or a rollback are not counted.
+    pub max_migrations: u32,
+}
+
+impl Default for MigrationConfig {
+    fn default() -> Self {
+        Self {
+            max_migrations: DEFAULT_MAX_MIGRATIONS,
+        }
+    }
+}

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use super::{DiffusionSamplingParams, RequestId, TokenLogprob};
-use crate::media::MappedMedia;
+use crate::media::{ArtifactMedia, MappedMedia};
 
 /// Terminal cause for one generation request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,20 +240,6 @@ pub enum MediaKind {
     Audio,
 }
 
-/// The bytes of one generated artifact, immutable once published.
-///
-/// The engine holds the worker's export and passes it on by descriptor
-/// (`descriptor`); the daemon holds the mapping of the descriptor it
-/// received. Either keeps the bytes readable for as long as it lives.
-pub trait ArtifactMedia: std::fmt::Debug + Send + Sync {
-    /// The artifact's bytes.
-    fn bytes(&self) -> &[u8];
-
-    /// The shared-memory object holding the bytes, which another process
-    /// maps; `None` for bytes held in this process alone.
-    fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>>;
-}
-
 /// One caller-visible artifact retaining its immutable shared-memory mapping.
 #[derive(Debug, Clone)]
 pub struct ArtifactEvent {
@@ -471,51 +457,4 @@ pub enum DiffusionRequestError {
     /// The task or the conditioning is missing.
     #[error("video conditions are invalid: {0}")]
     Conditions(&'static str),
-}
-
-/// Immutable request payload selected before it enters the engine.
-///
-/// The engine serves each kind on the workers whose capabilities cover it and
-/// refuses one they cannot serve.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Request {
-    /// Token generation: autoregressive text. Boxed, as each kind is hundreds of bytes and the
-    /// request moves through channels and queues.
-    Generation(Box<super::GenerationRequest>),
-    /// Video diffusion, boxed as a generation request is.
-    Diffusion(Box<DiffusionRequest>),
-}
-
-impl From<super::GenerationRequest> for Request {
-    /// Wraps a token generation request in the shared request enum.
-    fn from(request: super::GenerationRequest) -> Self {
-        Self::Generation(Box::new(request))
-    }
-}
-
-impl Request {
-    /// Returns the request's trace id, which its spans name; zero for a request nothing traces.
-    pub fn trace(&self) -> u64 {
-        match self {
-            Self::Generation(request) => request.trace,
-            Self::Diffusion(request) => request.trace,
-        }
-    }
-
-    /// Returns the request identifier.
-    pub fn request_id(&self) -> RequestId {
-        match self {
-            Self::Generation(request) => request.request_id,
-            Self::Diffusion(request) => request.request_id,
-        }
-    }
-
-    /// Returns the scheduling priority.
-    pub fn priority(&self) -> i32 {
-        match self {
-            Self::Generation(request) => request.priority,
-            Self::Diffusion(request) => request.priority,
-        }
-    }
 }

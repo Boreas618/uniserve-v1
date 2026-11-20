@@ -14,7 +14,19 @@
 use std::io::{self, Write as _};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
-use crate::request::ArtifactMedia;
+/// The bytes of one generated artifact, immutable once published.
+///
+/// The engine holds the worker's export and passes it on by descriptor
+/// (`descriptor`); the daemon holds the mapping of the descriptor it
+/// received. Either keeps the bytes readable for as long as it lives.
+pub trait ArtifactMedia: std::fmt::Debug + Send + Sync {
+    /// The artifact's bytes.
+    fn bytes(&self) -> &[u8];
+
+    /// The shared-memory object holding the bytes, which another process
+    /// maps; `None` for bytes held in this process alone.
+    fn descriptor(&self) -> Option<BorrowedFd<'_>>;
+}
 
 /// The most bytes of a medium one part carries to a process on another host: a part is written
 /// whole before the next is encoded, so it bounds what either side holds of a medium beside its

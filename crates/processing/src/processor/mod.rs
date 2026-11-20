@@ -287,9 +287,7 @@ fn bind_chat(
     // vocabulary; an `eos_token` the vocabulary lacks yields no primary rather than an error.
     let primary_eos = tokenizer
         .special_tokens
-        .eos_token
-        .as_ref()
-        .and_then(|token| vocabulary.token_id(token.as_str()));
+        .resolve_eos(|token| vocabulary.token_id(token));
     let mut eos: BTreeSet<u32> = generation
         .as_ref()
         .and_then(|config| config.eos_token_id.clone())

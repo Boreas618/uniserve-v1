@@ -8,8 +8,12 @@ pub use scheduling::processing::video::{
     ConditionInput, InputError, Length, Reference, ReferenceKind, VideoInput, VideoSpec,
 };
 
-use crate::media::MediaMetadata;
+pub(crate) mod frames;
+pub(crate) mod media;
+pub(crate) mod resolution;
+
 use crate::vocabulary::Vocabulary;
+use media::MediaMetadata;
 
 /// A video family's request processor, bound to one deployment.
 pub trait VideoProcessor: Send + Sync {

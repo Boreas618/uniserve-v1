@@ -11,8 +11,8 @@
 
 use std::ffi::CString;
 
+use super::launch::Function;
 use crate::driver::{self, Handle};
-use crate::launch::Function;
 use crate::{Device, Error, Result, reclaim};
 
 /// A module of one device loaded as a library (`CUlibrary`).

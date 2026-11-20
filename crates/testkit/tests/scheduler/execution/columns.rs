@@ -18,8 +18,8 @@ use proto::module::commit::{COMMIT_FIELDS, column, mode};
 use proto::request::{GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
 
+use super::speculation::with_a_gap;
 use crate::harness::{BLOCK, Deployment, Harness, chat_image, prompt, token};
-use crate::speculation::with_a_gap;
 
 /// The draws a request has made after its prompt's token: its sampling position after it.
 const PROMPT_DRAW: i64 = 1;

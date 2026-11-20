@@ -40,56 +40,44 @@
 //! Releasing storage never synchronizes on the dropping thread; see
 //! [`reclaim`].
 
-mod allocator;
 mod context;
-mod copy;
 pub mod cupti;
 mod device;
 mod driver;
 mod error;
-mod event;
 mod graph;
 pub mod host;
-mod launch;
-mod library;
+mod kernel;
 mod memory;
-mod native;
 pub mod nccl;
 mod nvml;
-mod pool;
 pub mod reclaim;
 mod stream;
 mod sys;
-mod tensormap;
-mod vmm;
 
-pub use allocator::{Allocator, Budget, Buffer, DevicePtr, DeviceRange, PoolKind};
-pub use context::{DeviceGuard, PrimaryContext};
-pub use copy::{
+pub use context::{DeviceGuard, PrimaryContext, profiler_start, profiler_stop};
+pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo};
+pub use error::{Error, Result};
+pub use graph::{Capture, CaptureMode, Graph, GraphExec, GraphNode, GraphNodeKind, open_captures};
+pub use kernel::launch::{
+    Cluster, ClusterScheduling, Function, FunctionAttribute, LaunchConfig, ParamInfo,
+};
+pub use kernel::library::Library;
+pub use kernel::native::NativeLibrary;
+pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap, TensorMapSpec};
+pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
+pub use memory::allocator::{Allocator, Buffer};
+pub use memory::copy::{
     CopyBatch, Pitched, PitchedBatch, SourceOrder, memcpy_async, memset_2d_d8, memset_2d_d32,
     memset_d8, memset_d16, memset_d32,
 };
-pub use device::{
-    Device, DeviceAttribute, DeviceId, DeviceUuid, MemoryInfo, profiler_start, profiler_stop,
+pub use memory::pool::{Budget, PoolKind, VirtualPool};
+pub use memory::vmm::{
+    HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
 };
-pub use error::{Error, Result};
-pub use event::{Event, EventFlags, IpcEventHandle};
-pub use graph::{Capture, CaptureMode, Graph, GraphExec, GraphNode, GraphNodeKind, open_captures};
-pub use launch::{
-    Cluster, ClusterScheduling, Function, FunctionAttribute, LaunchConfig, ParamInfo,
-};
-pub use library::Library;
-pub use memory::{DeviceAllocation, HostRegistration, PinnedBuffer};
-pub use native::NativeLibrary;
 pub use nccl::{Communicator, DataType, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};
-pub use pool::VirtualPool;
-pub use stream::{CaptureStatus, Stream, WaitValue};
-pub use tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap, TensorMapSpec};
-pub use vmm::{
-    HandleType, PeerMapping, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle,
-    created_bytes,
-};
+pub use stream::{CaptureStatus, Device, Event, EventFlags, IpcEventHandle, Stream, WaitValue};
 
 /// Lock `mutex`.
 ///

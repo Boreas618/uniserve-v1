@@ -85,6 +85,14 @@ impl SpecialTokens {
             && self.unk_token.is_none()
             && self.pad_token.is_none()
     }
+
+    /// Resolves the configured end-of-sequence token through `resolve`, returning `None` when
+    /// none is set or the vocabulary lacks it.
+    pub fn resolve_eos(&self, resolve: impl FnOnce(&str) -> Option<u32>) -> Option<u32> {
+        self.eos_token
+            .as_ref()
+            .and_then(|token| resolve(token.as_str()))
+    }
 }
 
 /// Generation defaults (`generation_config.json`).
