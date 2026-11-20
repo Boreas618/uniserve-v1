@@ -320,6 +320,76 @@ fn the_policys_victim_blocks_are_evicted_by_key() {
     );
 }
 
+/// A request short of units waits only for what was on its way back to its region when it was
+/// short: a give-back that comes later, the `Detach` of a request that ends meanwhile and is
+/// never responded to, does not keep it from asking again. Each time what it waited for is
+/// responded and the region still lacks the units, it takes the next victims its shortage
+/// names, here one cached block after another, rather than waiting until its starvation bound
+/// (SD §3.6). Under a steady load something is always being given back somewhere, so a wait for
+/// any give-back is a wait that never ends.
+#[test]
+fn a_shortage_waits_for_what_was_given_back_then_and_not_for_later_give_backs() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    // Three blocks of each prompt are committed while it decodes, and freed when it ends.
+    for id in 1..=3 {
+        harness.submit(token(id, 13, 2));
+    }
+    harness.settle(100);
+
+    let growing = harness.submit(token(10, 5, 30));
+    let mut ending = token(11, 6, 2);
+    ending.stop_strings = vec!["end".to_owned()];
+    let ending = harness.submit(ending);
+    harness.run_until(40, |harness| {
+        harness.tokens(growing).len() >= 2 && !harness.tokens(ending).is_empty()
+    });
+
+    // From now on a `Detach` is never responded to, and every other response comes 30 turns
+    // after its request: the first victim's `Evict` is still on its way back when the idle
+    // request ends.
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Detach { .. }));
+    harness.pool.delay(30);
+    harness.pool.set_capacity(kv, Some((0, 0, 0)));
+    harness.run_until(40, |harness| evicted(harness));
+    harness.run_until(40, |harness| {
+        let published = harness.tokens(ending).len() as u32;
+        harness.apply(Message::Acknowledge(ending, published));
+        harness.terminal(ending).is_some()
+    });
+    let detached = harness
+        .taken()
+        .iter()
+        .any(|request| matches!(request, Request::Detach { .. }));
+    assert!(detached, "the request that ended gives its units back");
+    let evicts = |harness: &Harness| {
+        harness
+            .taken()
+            .iter()
+            .filter(|request| matches!(request, Request::Evict { .. }))
+            .count()
+    };
+    assert_eq!(
+        evicts(&harness),
+        1,
+        "one victim while its `Evict` is on its way back"
+    );
+
+    // The `Evict` is responded to and the region still shows no unit: the request asks again
+    // and evicts the next cached block, though the `Detach` is still outstanding.
+    harness.pool.delay(0);
+    harness.run_until(200, |harness| evicts(harness) >= 2);
+    assert!(harness.terminal(growing).is_none());
+
+    harness.pool.set_capacity(kv, None);
+    harness.pool.release();
+    harness.settle(400);
+    assert!(harness.finished_with(growing, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(growing).len(), 30);
+}
+
 /// When no cached block is free, the policy's victim is a running request: the `arrival` policy
 /// names the one admitted last, which ends as `Migratable { Drain }` with its blocks committed,
 /// its partial last block under its tail key; resubmitted by the daemon with what it generated,

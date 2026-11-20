@@ -397,9 +397,12 @@ pub struct Scheduler {
     /// The counter owners are drawn from: the scheduler's data-parallel rank in the top 16 bits.
     next_owner: u64,
     /// Running requests whose next call waits for units of a region since their last shortage:
-    /// per request, the region (by index) and the units its `available` must show before the
-    /// request asks again (SD §3.6). A request listed here takes no further victims.
-    short: HashMap<RequestId, (usize, u32)>,
+    /// per request, the region (by index), the units its `available` must show before the
+    /// request asks again, and what was on its way back to the region when the request was short
+    /// ([`Scheduler::given_back`]), which the request waits for instead of taking further victims
+    /// (SD §3.6). What is given back to the region later, or to another region, is no reason to
+    /// wait: under a steady load something always is.
+    short: HashMap<RequestId, (usize, u32, Vec<runtime::Request>)>,
     /// The copies the groups' workers hold, by the number of the request responded to with `Copy` (a
     /// `Load`, a `Clone`, a `Store` to the host, a `Save` or a `Restore`): the group whose
     /// workers run it, and the moment the scheduler gives it up (SD §4.4 "The bound of a
