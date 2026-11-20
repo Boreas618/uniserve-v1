@@ -20,7 +20,7 @@
 //!
 //! Every product is a block of the buffer pool: one per declared result, allocated at admission
 //! for the owner on the group whose phase writes it, in the class of its product kind (the
-//! products the model family's pipeline declares, `nn::pipeline::Pipeline::products`, which the
+//! products the model family's pipeline declares, `uniserve::video::Pipeline::products`, which the
 //! groups state, [`pipeline`]). A request's declared results list each kind's results together,
 //! in kind order, and a result's position in the request's product table is its index in that
 //! list; a media row names the results its call reads and writes by these positions
@@ -38,11 +38,11 @@ use std::ops::Range;
 
 use crate::batch::{Extent, Phase, Shape};
 use crate::runner::decoder::RoundConfig;
-use nn::pipeline::{Extent as Blocks, Pipeline, Product, ProductSpec};
 use proto::request::{ConditionExtent, DiffusionRequest, Event, MigrationCause, RequestId};
 use storage::Key;
 use storage::key::latent_content;
 use storage::runtime::{self, Cause, Completion, GroupId, OwnerId};
+use uniserve::video::{Extent as Blocks, Pipeline, Product, ProductSpec};
 
 use super::kv::Kv;
 use super::update::migratable;
@@ -1247,7 +1247,7 @@ mod tests {
     use storage::{Key, QueuePair};
 
     use crossbeam_channel::Receiver;
-    use nn::pipeline::{Pipeline, Product};
+    use uniserve::video::{Pipeline, Product};
 
     use super::{phase_of, plan_fields};
     use crate::scheduler::Output;

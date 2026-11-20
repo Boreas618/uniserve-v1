@@ -86,7 +86,7 @@ pub(crate) const LATENT_SEED: u64 = 0x5eed;
 /// a video deployment of one group serves; its products are the classes a session states between
 /// the encoder outputs and the stored trajectories, which the scheduler finds as the classes just
 /// before the stored trajectories'.
-pub(crate) fn pipeline() -> nn::pipeline::Pipeline {
+pub(crate) fn pipeline() -> uniserve::video::Pipeline {
     models::minimax_h3::family::pipeline()
 }
 
@@ -774,7 +774,7 @@ impl Deployment {
 
     /// The products the deployment's session states classes of: the pipeline's for a video
     /// deployment, none for a token one.
-    fn products(&self) -> impl Iterator<Item = nn::pipeline::ProductSpec> {
+    fn products(&self) -> impl Iterator<Item = uniserve::video::ProductSpec> {
         let products = if self.media() {
             pipeline().products
         } else {

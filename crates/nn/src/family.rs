@@ -45,7 +45,11 @@ use crate::capability::{ConditionShape, Decoder, Denoiser, Encoder, MediaFormat,
 use crate::collective::Split;
 use crate::quantization::Declaration;
 use crate::vae::Tiling;
-use crate::{Checkpoint, ConditionRole, Result, Sources, WeightLoader};
+use crate::{Checkpoint, Result, Sources, WeightLoader};
+
+pub use uniserve::video::{
+    ConditionBounds, ConditionMedia, Description, LayoutCapacity, RequestKind, VisionTokens,
+};
 
 /// One model family a build serves: what execution loads of its checkpoints, beside how they
 /// declare it and what request processing serves ([`processing::Family`]).
@@ -236,9 +240,9 @@ pub trait VideoFamily: Send + Sync {
 pub trait VideoCheckpoint: Send + Sync {
     /// The checkpoint's pipeline as execution runs it: its phases, its products and the blocks
     /// a deployment may place, each block under the name a deployment file places it by
-    /// ([`crate::pipeline`]). A checkpoint may hold several networks that serve one phase, of
+    /// ([`uniserve::video::Pipeline`]). A checkpoint may hold several networks that serve one phase, of
     /// which a deployment places one.
-    fn pipeline(&self) -> crate::pipeline::Pipeline;
+    fn pipeline(&self) -> uniserve::video::Pipeline;
 
     /// The condition rows a layout of the denoiser a rank placing `stages` loads (`None` places
     /// the whole pipeline) holds when the deployment states no condition capacity: the rows of
@@ -297,65 +301,6 @@ pub struct VideoPlacement {
     /// and not the request's, so a condition encodes to the same latent whatever a request's
     /// seed draws.
     pub posterior_seed: u64,
-}
-
-/// The rows a deployment sizes its denoiser's layouts for, which execution chooses from what it
-/// serves: the denoiser allocates its prompt refiner, its tables and its attention's key bound
-/// for them, and lays every request out within them ([`Denoiser::layout`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LayoutCapacity {
-    /// The text rows every layout holds: the longest prompt the deployment admits.
-    pub text_rows: u32,
-    /// The condition rows a layout holds at most; a request rides a condition rung of at most
-    /// these rows ([`crate::VideoRequest::condition_rows`]).
-    pub condition_rows: u32,
-    /// The longest timeline, in frames, the attention's key bound is taken over, at every resolution
-    /// the checkpoint generates.
-    pub frames: u32,
-}
-
-/// A kind of request a placed denoiser serves, by the conditions it carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestKind {
-    /// The roles of the conditions a request of the kind states, in request order: none for a
-    /// request generated from its prompt alone.
-    pub roles: Vec<ConditionRole>,
-    /// How its conditions' extents are set.
-    pub media: ConditionMedia,
-    /// The most vision blocks one prompt of the kind presents to the text encoder.
-    pub vision_blocks: u32,
-}
-
-/// How the extents of a kind of request's conditions are set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConditionMedia {
-    /// The request carries no condition.
-    None,
-    /// One frame at the generated resolution per role: keyframes, of which a request anchors any
-    /// non-empty subset of the kind's roles, each at most once.
-    Resolution,
-    /// The client's media's own extents: references, bounded by the largest conditions a
-    /// layout's rows hold ([`VideoModel::largest_conditions`]).
-    Client,
-}
-
-/// How a prompt presents a vision block to the text encoder: one `placeholder` token per merged
-/// row, a merged row being `merge · merge` patches of one time step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VisionTokens {
-    /// The token id of each placeholder.
-    pub placeholder: u32,
-    /// The patches merged into one row along each spatial side.
-    pub merge: u32,
-}
-
-impl VisionTokens {
-    /// The merged rows, one placeholder each, a block of the `[time, rows, columns]` patch grid
-    /// `grid` presents: every time step's rows and columns merged in `merge · merge` squares.
-    pub const fn tokens(&self, grid: [u32; 3]) -> u32 {
-        let [time, rows, columns] = grid;
-        time * (rows * columns / (self.merge * self.merge))
-    }
 }
 
 /// The collective axes of a partitioned denoiser's forward, in the order execution states their
@@ -613,30 +558,6 @@ pub trait VideoModel: Send + Sync {
     /// Fails when this rank places no denoiser, or `sizes` states a size the pipeline does not
     /// generate.
     fn description(&self, sizes: &[(u32, u32)]) -> Result<Description>;
-}
-
-/// The extents one request's conditions may reach.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConditionBounds {
-    /// Denoiser rows its conditions may take; zero when this rank encodes no condition.
-    pub rows: u32,
-    /// Decoded pixels of its condition media.
-    pub pixels: u32,
-    /// Decoded samples of its condition tracks.
-    pub samples: u32,
-    /// Vision patches of one prompt token that presents vision content.
-    pub patches_per_token: u32,
-}
-
-/// What a placed denoiser serves.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Description {
-    /// Whether its requests may carry conditions.
-    pub takes_conditions: bool,
-    /// The denoiser evaluations of every request's fixed schedule.
-    pub denoise_steps: u32,
-    /// The rest, as the family's own request processing reads it; execution reads none of it.
-    pub details: Vec<u8>,
 }
 
 #[cfg(test)]

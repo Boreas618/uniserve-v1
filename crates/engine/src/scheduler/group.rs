@@ -494,7 +494,7 @@ mod tests {
 
     /// The media pipeline of the video groups of the cases: MiniMax-H3's, as its family declares
     /// it.
-    fn pipeline() -> nn::pipeline::Pipeline {
+    fn pipeline() -> uniserve::video::Pipeline {
         models::minimax_h3::family::pipeline()
     }
 
@@ -1003,7 +1003,7 @@ mod tests {
         let products = pipeline().products.len();
         *scheduler.kv.trajectory_mut() = u8::try_from(products).unwrap();
         let conditioning = pipeline()
-            .kind(nn::pipeline::Product::Conditioning)
+            .kind(uniserve::video::Product::Conditioning)
             .unwrap();
         for (index, region) in [(0, 10), (1, 11), (2, 10), (3, 11)] {
             let mut regions = vec![Vec::new(); products + 1];
@@ -1052,7 +1052,7 @@ mod tests {
         let products = pipeline().products.len();
         *scheduler.kv.trajectory_mut() = u8::try_from(products).unwrap();
         let conditioning = pipeline()
-            .kind(nn::pipeline::Product::Conditioning)
+            .kind(uniserve::video::Product::Conditioning)
             .unwrap();
         for (index, region, received) in [(0, 10, None), (1, 10, None), (2, 11, Some(12))] {
             let mut regions = vec![Vec::new(); products + 1];

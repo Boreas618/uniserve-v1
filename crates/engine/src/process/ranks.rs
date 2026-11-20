@@ -1827,7 +1827,7 @@ fn media_layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> {
         .trajectory
         .context("a denoising rank states its trajectory class")?;
     let conditioning = pipeline
-        .kind(nn::pipeline::Product::Conditioning)
+        .kind(uniserve::video::Product::Conditioning)
         .context("the pipeline holds no conditioning")?;
     let request_units = request_units(pipeline, sizing);
 
@@ -2113,16 +2113,16 @@ fn largest_block(sizing: &VideoRank, kind: usize) -> u64 {
 /// The product buffer units one request's blocks of each kind of `pipeline` take, in the order
 /// of its products, at the sizes the denoising rank `sizing` states: a block at the largest size,
 /// as many blocks as the request declares (one per unit of the longest timeline for a product of
-/// units, `nn::pipeline::Extent::Unit`).
-fn request_units(pipeline: &nn::pipeline::Pipeline, sizing: &VideoRank) -> Vec<u64> {
+/// units, `uniserve::video::Extent::Unit`).
+fn request_units(pipeline: &uniserve::video::Pipeline, sizing: &VideoRank) -> Vec<u64> {
     pipeline
         .products
         .iter()
         .enumerate()
         .map(|(kind, spec)| {
             let blocks = match spec.extent {
-                nn::pipeline::Extent::Unit => u64::from(sizing.units),
-                nn::pipeline::Extent::Request => 1,
+                uniserve::video::Extent::Unit => u64::from(sizing.units),
+                uniserve::video::Extent::Request => 1,
             };
             largest_block(sizing, kind).div_ceil(UNIT_BYTES).max(1) * blocks
         })
@@ -3290,7 +3290,7 @@ fn open_media_memory(
     // when its product buffer holds its group's conditioning, the stored trajectories' when it
     // denoises.
     let classes = Classes::new(model_runner.pipeline()?, 0);
-    let conditioning = usize::from(classes.of(nn::pipeline::Product::Conditioning)?);
+    let conditioning = usize::from(classes.of(uniserve::video::Product::Conditioning)?);
     let holds_conditioning = group.regions.get(conditioning) == Some(&vec![products]);
     let encoders = layout.classes[conditioning].host.map(|(region, _)| region);
     let latents = layout.classes[usize::from(layout.trajectory)]

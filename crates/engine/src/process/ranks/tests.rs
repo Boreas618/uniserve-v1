@@ -39,9 +39,9 @@ use crate::memory::client::StorageClient;
 use crate::process::ranks::rank::ModelRunner;
 use crate::process::ranks::rank::text::Keys;
 use crate::process::ranks::rank::video::MediaCollective;
-use nn::pipeline::{Pipeline, Product};
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, SLOTS, StorageServer, launch};
+use uniserve::video::{Pipeline, Product};
 
 /// The multiprocessors of the device each rank of the tests' starts stands in for, which a member
 /// of an expert union states in its exchange's key: the count the exchange's own tests state.

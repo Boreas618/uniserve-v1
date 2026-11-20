@@ -80,11 +80,11 @@ use crate::batch::{
     TimingCounters, Variant,
 };
 use nn::capability::MediaFormat;
-use nn::pipeline::Product;
 use ops::Generation;
 use platform::Stream;
 use storage::runtime::Run;
 use tensor::Tensor;
+use uniserve::video::Product;
 
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::tables::{BlockCopy, BlockTables};
