@@ -260,7 +260,11 @@ fn capture_bucket(
     }
     let rehearsed = began.elapsed();
 
+    // The capture runs the forward once, on this thread: the crossings of the module boundary it
+    // makes are its forward's (none for a model of the base's built-in packages).
+    registry::take_crossings();
     let graph = capture.graphs().capture(capture, bucket, &work.kernels)?;
+    let crossings = registry::take_crossings();
     let costs = graph.costs();
     tracing::info!(
         device = ?device,
@@ -274,6 +278,7 @@ fn capture_bucket(
         graph_bytes = costs.bytes,
         segments = costs.segments,
         kernel_nodes = costs.kernel_nodes,
+        crossings,
         "a bucket was captured beside the serving graphs"
     );
     Ok(Some(graph))

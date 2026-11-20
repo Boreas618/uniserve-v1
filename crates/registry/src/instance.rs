@@ -7,7 +7,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uniserve::abi::{self, ARG_ENTRY, ArgKind};
 use uniserve::mesh::{Axis, Split};
-use wasmtime::{Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
+use wasmtime::{
+    CallHook, Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+};
 
 use crate::table::{Entry, Table};
 use crate::{Error, Result};
@@ -108,6 +110,20 @@ struct State<H> {
     observer: Option<Observer>,
 }
 
+thread_local! {
+    /// The crossings of the module boundary on this thread since [`take_crossings`] last read
+    /// them, in every instance the thread called.
+    static CROSSINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The crossings of the module boundary the calling thread made since it last asked, which it
+/// now reads as none: each call of the base into an instance of a deployment's module, and each
+/// call of the base from the module's code, counted once with its return. A built-in package,
+/// linked natively, crosses nothing.
+pub fn take_crossings() -> u64 {
+    CROSSINGS.replace(0)
+}
+
 /// An instance of a deployment's module.
 ///
 /// Its calls run one at a time (`&mut self`). A trap, a call past its fuel and a breach of the
@@ -149,6 +165,14 @@ impl<H: Host> Instance<H> {
         };
         let mut store = Store::new(engine, state);
         store.limiter(|state| &mut state.limits);
+        store.call_hook(|_, hook| {
+            // A call into the module and a call of the base from it each cross the boundary
+            // once; their returns are the same crossings' ends.
+            if matches!(hook, CallHook::CallingWasm | CallHook::CallingHost) {
+                CROSSINGS.set(CROSSINGS.get() + 1);
+            }
+            Ok(())
+        });
         store
             .set_fuel(budget.fuel)
             .map_err(|error| Error::Load(format!("the engine meters no fuel: {error}")))?;

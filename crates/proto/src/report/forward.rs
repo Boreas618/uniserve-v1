@@ -122,6 +122,11 @@ pub struct ForwardStats {
     pub spec_verify_committed_tokens: u64,
     /// Speculative verification rows grouped by resolution path.
     pub spec_verify_path_counts: BTreeMap<String, u64>,
+    /// Crossings of the module boundary in the rank's forwards (`registry::take_crossings`):
+    /// each call of the base into the deployment's module and of the base from the module's
+    /// code. A forward replayed from a graph crosses nothing, and neither does a built-in
+    /// package's.
+    pub module_crossings: u64,
 }
 
 impl ForwardStats {
@@ -200,6 +205,7 @@ impl ForwardStats {
                 &mut self.spec_verify_committed_tokens,
                 other.spec_verify_committed_tokens,
             ),
+            (&mut self.module_crossings, other.module_crossings),
         ] {
             *target = target.saturating_add(value);
         }
@@ -252,6 +258,7 @@ impl ForwardStats {
             && self.spec_verify_rejected_tokens == 0
             && self.spec_verify_committed_tokens == 0
             && self.spec_verify_path_counts.is_empty()
+            && self.module_crossings == 0
     }
 }
 

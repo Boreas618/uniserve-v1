@@ -344,10 +344,12 @@ uuid = { version = "1.22.0", features = ["v4"] }
 validator = { version = "0.20.0", features = ["derive"] }
 # The runtime of the program modules: the program host (`crates/program`) configures it,
 # compiles the wasm32 modules a deployment's package builds, instantiates them and calls them. Only the
-# JIT, the runtime, `std` and parallel compilation: no WASI, no async. A module's functions
+# JIT, the runtime, `std`, parallel compilation and the call hook that counts the module
+# boundary's crossings (`registry::take_crossings`): no WASI, no async. A module's functions
 # compile in parallel, since a hot restart's successor and an epoch's target compile the
 # processing program, several megabytes of code, before they serve.
 wasmtime = { version = "50.0.1", default-features = false, features = [
+    "call-hook",
     "cranelift",
     "parallel-compilation",
     "runtime",

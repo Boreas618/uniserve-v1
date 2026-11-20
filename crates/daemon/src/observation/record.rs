@@ -485,6 +485,10 @@ impl Recorder {
                 "uniserve_spec_verify_committed_tokens_total",
                 worker.spec_verify_committed_tokens as f64,
             ),
+            (
+                "uniserve_module_crossings_total",
+                worker.module_crossings as f64,
+            ),
         ] {
             self.add(name, labels, revision, delta);
         }

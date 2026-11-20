@@ -839,6 +839,8 @@ message ForwardStats {
   repeated KernelLaunches kernel_launches = 30;
   // The tokens each routed layer's experts processed, by layer.
   repeated ExpertTokens expert_tokens = 31;
+  // Crossings of the module boundary in the rank's forwards.
+  uint64 module_crossings = 32;
 }
 
 // A distribution of observed values (`proto::histogram::Histogram`): their count, sum and
