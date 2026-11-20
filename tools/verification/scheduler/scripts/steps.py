@@ -22,6 +22,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import re
 import subprocess
 import sys
@@ -31,7 +38,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 PART = 2000  # the most steps one module states
-TOOLS = Path(os.environ.get("TLA_TOOLS", "/workspace/dev/tools/tla"))
+TOOLS = _tool_paths.find_tla_tools()
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 CASE = re.compile(r"^test (\S+) \.\.\. ")

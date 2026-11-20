@@ -5,7 +5,7 @@
 Generates genuine TLA+ behaviours from `Contexts.tla` via `tla2tools.jar
 -simulate` across all 6 design configurations (`MC_Text`, `MC_Hybrid`,
 `MC_Window`, `MC_Content`, `MC_Handoff`, `MC_Groups`), compiles a Rust replay
-driver directly against the shipped Verus-verified `core/src/contexts.rs`
+driver directly against the shipped Verus-verified `core/src/contexts/`
 (using an isolated minimal `uniserve_core` crate containing ONLY `collections`,
 `machine`, and `contexts`), feeds every TLC action step-by-step into `Contexts`
 via `Machine::take` / `drain(&mut m)`, and asserts at EVERY step:
@@ -35,6 +35,13 @@ import glob
 import importlib.util
 import json
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import subprocess
 import sys
 import tempfile
@@ -65,7 +72,7 @@ shared_hazards = _load_module("_ctx_shared_rust_hazards", VERIF_ROOT / "rust_haz
 shared_drive = _load_module("_ctx_shared_tlc_drive", VERIF_ROOT / "tlc_drive.py")
 tlc_sim = _load_module("_ctx_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
 
-CORE_MODULES = ("collections", "machine", "contexts")
+CORE_MODULES = ("collections", "machine")
 
 ALL_CONFIGS: tuple[str, ...] = (
     "MC_Text",
@@ -1421,12 +1428,12 @@ fn main() {
 def compile_driver(tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]) -> Path:
     """Compile isolated `uniserve_core` (`collections`, `machine`, `contexts`) + driver binary."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else "rustc"
+    rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
     model_stub = shared_hazards.ModelSpec(
         name="context-layer",
         core_modules=CORE_MODULES,
-        core_dirs=(),
+        core_dirs=("contexts",),
         harness_rs="",
         hazards=(),
     )

@@ -13,7 +13,8 @@
 # stopped.
 set -u
 ulimit -c 0
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
 export Z3_MEMORY_MB=${Z3_MEMORY_MB:-8000}
 export Z3_SECONDS=${Z3_SECONDS:-30}

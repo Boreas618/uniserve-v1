@@ -1152,7 +1152,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
         let found = match self.owners_remove(queue.0, owner) {""",
                     new="""        self.orphan(queue.0, owner);
         let mut drop_tasks: Vec<(QueueId, RequestId)> = Vec::new();
-        for &(task, ref list) in &self.copies {
+        for (&task, list) in self.copies.iter() {
             if task.0.0 == queue.0
                 && list.iter().any(|c| matches!(c.to, Target::Owner { owner: t, .. } if t.0 == owner.0))
             {
@@ -1191,8 +1191,13 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             mutations=(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/mod.rs",
-                    old="            if self.owners[i].0.0 == client && self.owners[i].0.1.0 == owner.0 {",
-                    new="            if self.owners[i].0.1.0 == owner.0 {",
+                    old="        self.owners.find(&(client, owner))",
+                    new="        let _ = client;\n        (0..self.owners.len()).find(|&i| self.owners.key_at(i).1.0 == owner.0)",
+                ),
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/mod.rs",
+                    old="        self.owners.remove(&(client, owner))",
+                    new="        let _ = client;\n        self.owners_find(client, owner).and_then(|i| { let k = *self.owners.key_at(i); self.owners.remove(&k) })",
                 ),
             ),
         ),
@@ -1203,9 +1208,9 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/mod.rs",
                     old="""            if let Some(gidx) = self.groups_find(client, group) {
-                if self.groups[gidx].1.completed < stamp {""",
+                if self.groups.val_at(gidx).completed < stamp {""",
                     new="""            if let Some(gidx) = self.groups_find(client, group) {
-                if false && self.groups[gidx].1.completed < stamp {""",
+                if false && self.groups.val_at(gidx).completed < stamp {""",
                 ),
             ),
         ),

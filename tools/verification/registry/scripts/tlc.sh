@@ -5,7 +5,8 @@
 # invariants with TypeOK and ONLY; with LIVE=1 checks RegistryLiveness under
 # FairSpec without symmetry.
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 config=$1; shift; [ "${1:-}" = "--" ] && shift
 here=$(cd "$(dirname "$0")/.." && pwd)
 logs=${TLC_LOGS:-$(cd "$here/../../.." && pwd)/artifacts/verification/registry}; mkdir -p "$logs"

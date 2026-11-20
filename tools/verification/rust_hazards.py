@@ -24,6 +24,8 @@ import concurrent.futures
 import dataclasses
 import glob
 import os
+import tool_paths as _tool_paths
+
 import re
 import shutil
 import subprocess
@@ -75,8 +77,7 @@ def find_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path, Path]:
     for sub in (
         "target/rust-hazards/debug/deps",
         "target/debug/deps",
-        "target/verus-sa6/debug/deps",
-        "target/verus-sa3/debug/deps",
+        "target/verus-hazards/debug/deps",
         "target/trace-align/debug/deps",
     ):
         p = REPO / sub
@@ -108,7 +109,7 @@ def find_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path, Path]:
     # Build once into target/rust-hazards if no pre-built Verus deps exist yet.
     target_dir = REPO / "target" / "rust-hazards"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
-    env["PATH"] = f"/root/.cargo/bin:{env.get('PATH', '')}"
+    env = _tool_paths.cargo_env()
     subprocess.run(
         ["cargo", "build", "-p", "vstd", "--offline"],
         cwd=REPO,
@@ -128,15 +129,14 @@ def find_compatible_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path,
     for sub in (
         "target/rust-hazards/debug/deps",
         "target/debug/deps",
-        "target/verus-sa6/debug/deps",
-        "target/verus-sa3/debug/deps",
+        "target/verus-hazards/debug/deps",
         "target/trace-align/debug/deps",
     ):
         p = REPO / sub
         if p.is_dir():
             candidates.append(p)
 
-    rustc = "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else "rustc"
+    rustc = _tool_paths.find_rustc()
     with tempfile.TemporaryDirectory(prefix="verus-dep-probe-") as tmp:
         probe = Path(tmp) / "probe.rs"
         probe.write_text("use vstd::prelude::*;\nverus! { pub fn f() -> u32 { 1 } }\n")
@@ -238,7 +238,7 @@ def build_and_run_case(
 ) -> tuple[bool, str]:
     """Compile and execute the harness on either baseline (`hazard=None`) or mutated copy."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else "rustc"
+    rustc = _tool_paths.find_rustc()
     label = "baseline" if hazard is None else f"{model.name} {hazard.name}"
     with tempfile.TemporaryDirectory(prefix=f"rust-haz-{model.name}-") as tmp:
         tmp_path = Path(tmp)

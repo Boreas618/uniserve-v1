@@ -76,6 +76,13 @@ import bisect
 import collections
 import multiprocessing
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import re
 import shutil
 import subprocess
@@ -85,7 +92,7 @@ import time
 
 # The modules a window's TLC run reads: the model, the pool alone and the trace.
 MODEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "model")
-TOOLS = os.environ.get("TLA_TOOLS", "/workspace/dev/tools/tla")
+TOOLS = str(_tool_paths.find_tla_tools())
 UNIT = re.compile(r"\b(\d+):(\d+)\b")
 
 

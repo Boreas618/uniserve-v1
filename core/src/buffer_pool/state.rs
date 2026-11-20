@@ -70,7 +70,7 @@ impl BufferPool {
             self.inv(),
     {
         match self.sessions_find(client) {
-            Some(idx) => Some(self.sessions[idx].1),
+            Some(idx) => Some(*self.sessions.val_at(idx)),
             None => None,
         }
     }
@@ -116,11 +116,11 @@ impl BufferPool {
         while i < self.cache.len()
             invariant
                 self.inv(),
-                0 <= i <= self.cache@.len(),
-            decreases self.cache@.len() - i,
+                0 <= i <= self.cache.keys_spec().len(),
+            decreases self.cache.keys_spec().len() - i,
         {
-            let key = self.cache[i].0;
-            let entry = &self.cache[i].1;
+            let key = *self.cache.key_at(i);
+            let entry = self.cache.val_at(i);
             let mut di: usize = 0;
             while di < entry.device.len()
                 invariant
@@ -171,11 +171,12 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            if self.groups[gi].0.0 == client {
-                let deferred = &self.groups[gi].1.deferred;
+            if self.groups.key_at(gi).0 == client {
+                let deferred = &self.groups.val_at(gi).deferred;
                 let mut di: usize = 0;
                 while di < deferred.len()
                     invariant
@@ -206,11 +207,12 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < self.copies.len()
             invariant
-                0 <= ci <= self.copies@.len(),
-            decreases self.copies@.len() - ci,
+                self.inv(),
+                0 <= ci <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - ci,
         {
-            if self.copies[ci].0.0.0 == client {
-                let list = &self.copies[ci].1;
+            if self.copies.key_at(ci).0.0 == client {
+                let list = self.copies.val_at(ci);
                 let mut cj: usize = 0;
                 while cj < list.len()
                     invariant
@@ -250,10 +252,11 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            let grp = &self.groups[gi].1;
+            let grp = self.groups.val_at(gi);
             let mut ci: usize = 0;
             while ci < grp.regions.len()
                 invariant
@@ -315,11 +318,11 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     super::util::key_pairs_strictly_sorted(place@),
-                    0 <= ki <= self.cache@.len(),
-                decreases self.cache@.len() - ki,
+                    0 <= ki <= self.cache.keys_spec().len(),
+                decreases self.cache.keys_spec().len() - ki,
             {
-                let key = self.cache[ki].0;
-                let entry = &self.cache[ki].1;
+                let key = *self.cache.key_at(ki);
+                let entry = self.cache.val_at(ki);
                 let include = if medium_eq(tier, Medium::Device) {
                     let mut any = false;
                     let mut d: usize = 0;
@@ -373,10 +376,10 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).blocks@ == old(self).blocks@,
-            final(self).cache@ == old(self).cache@,
+            final(self).cache == old(self).cache,
             final(self).quota@ == old(self).quota@,
             final(self).memories@ == old(self).memories@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         self.touched.push(block_id);
     }
@@ -433,7 +436,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).blocks@.len() == old(self).blocks@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         self.set_block_counted(block_id, Capacity::Nothing);
     }
@@ -484,12 +487,13 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < self.cache.len()
             invariant
+                self.inv(),
                 cached@.len() == n,
-                0 <= ci <= self.cache@.len(),
-            decreases self.cache@.len() - ci,
+                0 <= ci <= self.cache.keys_spec().len(),
+            decreases self.cache.keys_spec().len() - ci,
         {
-            let key = self.cache[ci].0;
-            let entry = &self.cache[ci].1;
+            let key = *self.cache.key_at(ci);
+            let entry = self.cache.val_at(ci);
             let mut di: usize = 0;
             while di < entry.device.len()
                 invariant
@@ -514,11 +518,12 @@ impl BufferPool {
         let mut oi: usize = 0;
         while oi < self.owners.len()
             invariant
+                self.inv(),
                 owned@.len() == n,
-                0 <= oi <= self.owners@.len(),
-            decreases self.owners@.len() - oi,
+                0 <= oi <= self.owners.keys_spec().len(),
+            decreases self.owners.keys_spec().len() - oi,
         {
-            let owner = &self.owners[oi].1;
+            let owner = self.owners.val_at(oi);
             if owner.slot < owned.len() {
                 owned[owner.slot] = sat_add_u32(owned[owner.slot], 1);
             }
@@ -552,11 +557,12 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
+                self.inv(),
                 owned@.len() == n,
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            let deferred = &self.groups[gi].1.deferred;
+            let deferred = &self.groups.val_at(gi).deferred;
             let mut di: usize = 0;
             while di < deferred.len()
                 invariant
@@ -580,11 +586,11 @@ impl BufferPool {
             invariant
                 self.inv(),
                 owned@.len() == n,
-                0 <= cpi <= self.copies@.len(),
-            decreases self.copies@.len() - cpi,
+                0 <= cpi <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - cpi,
         {
-            let client = self.copies[cpi].0.0.0;
-            let list = &self.copies[cpi].1;
+            let client = self.copies.key_at(cpi).0.0;
+            let list = self.copies.val_at(cpi);
             let mut cpj: usize = 0;
             while cpj < list.len()
                 invariant
@@ -665,11 +671,12 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < self.cache.len()
             invariant
+                self.inv(),
                 states@.len() == n,
-                0 <= ci <= self.cache@.len(),
-            decreases self.cache@.len() - ci,
+                0 <= ci <= self.cache.keys_spec().len(),
+            decreases self.cache.keys_spec().len() - ci,
         {
-            let entry = &self.cache[ci].1;
+            let entry = self.cache.val_at(ci);
             let mut di: usize = 0;
             while di < entry.device.len()
                 invariant
@@ -689,11 +696,12 @@ impl BufferPool {
         let mut oi: usize = 0;
         while oi < self.owners.len()
             invariant
+                self.inv(),
                 states@.len() == n,
-                0 <= oi <= self.owners@.len(),
-            decreases self.owners@.len() - oi,
+                0 <= oi <= self.owners.keys_spec().len(),
+            decreases self.owners.keys_spec().len() - oi,
         {
-            let owner = &self.owners[oi].1;
+            let owner = self.owners.val_at(oi);
             scan_record(&mut states, owner.slot, BlockState::Private);
             let mut ti: usize = 0;
             while ti < owner.tables.len()
@@ -724,11 +732,12 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
+                self.inv(),
                 states@.len() == n,
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            let deferred = &self.groups[gi].1.deferred;
+            let deferred = &self.groups.val_at(gi).deferred;
             let mut di: usize = 0;
             while di < deferred.len()
                 invariant
@@ -765,11 +774,12 @@ impl BufferPool {
         let mut hi: usize = 0;
         while hi < self.holds.len()
             invariant
+                self.inv(),
                 states@.len() == n,
-                0 <= hi <= self.holds@.len(),
-            decreases self.holds@.len() - hi,
+                0 <= hi <= self.holds.keys_spec().len(),
+            decreases self.holds.keys_spec().len() - hi,
         {
-            let blks = &self.holds[hi].1;
+            let blks = self.holds.val_at(hi);
             let mut hj: usize = 0;
             while hj < blks.len()
                 invariant
@@ -786,11 +796,12 @@ impl BufferPool {
         let mut bi: usize = 0;
         while bi < self.borrows.len()
             invariant
+                self.inv(),
                 states@.len() == n,
-                0 <= bi <= self.borrows@.len(),
-            decreases self.borrows@.len() - bi,
+                0 <= bi <= self.borrows.keys_spec().len(),
+            decreases self.borrows.keys_spec().len() - bi,
         {
-            let blks = &self.borrows[bi].1;
+            let blks = self.borrows.val_at(bi);
             let mut bj: usize = 0;
             while bj < blks.len()
                 invariant
@@ -809,11 +820,11 @@ impl BufferPool {
             invariant
                 self.inv(),
                 states@.len() == n,
-                0 <= cpi <= self.copies@.len(),
-            decreases self.copies@.len() - cpi,
+                0 <= cpi <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - cpi,
         {
-            let client = self.copies[cpi].0.0.0;
-            let list = &self.copies[cpi].1;
+            let client = self.copies.key_at(cpi).0.0;
+            let list = self.copies.val_at(cpi);
             let mut cpj: usize = 0;
             while cpj < list.len()
                 invariant
@@ -932,10 +943,11 @@ impl BufferPool {
         while gi < self.groups.len()
             invariant
                 self.inv(),
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            let ((client, group_id), ref found) = self.groups[gi];
+            let (client, group_id) = *self.groups.key_at(gi);
+            let found = self.groups.val_at(gi);
             let epoch = match self.epoch(client) {
                 Some(e) => e,
                 None => 0,
@@ -984,10 +996,11 @@ impl BufferPool {
         while ci < self.copies.len()
             invariant
                 self.inv(),
-                0 <= ci <= self.copies@.len(),
-            decreases self.copies@.len() - ci,
+                0 <= ci <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - ci,
         {
-            let ((queue, request), ref list) = self.copies[ci];
+            let (queue, request) = *self.copies.key_at(ci);
+            let list = self.copies.val_at(ci);
             let deadline = if list.len() > 0 {
                 match list[0].deadline {
                     Some(dl) => dl.at(),
@@ -1255,11 +1268,12 @@ impl BufferPool {
         let mut oi2: usize = 0;
         while oi2 < self.owners.len()
             invariant
+                self.inv(),
                 private_count@.len() == n_blocks,
-                0 <= oi2 <= self.owners@.len(),
-            decreases self.owners@.len() - oi2,
+                0 <= oi2 <= self.owners.keys_spec().len(),
+            decreases self.owners.keys_spec().len() - oi2,
         {
-            let owner = &self.owners[oi2].1;
+            let owner = self.owners.val_at(oi2);
             if owner.slot < private_count.len() {
                 private_count[owner.slot] = sat_add_u32(private_count[owner.slot], 1);
             }
@@ -1292,11 +1306,12 @@ impl BufferPool {
         let mut cpi: usize = 0;
         while cpi < self.copies.len()
             invariant
+                self.inv(),
                 private_count@.len() == n_blocks,
-                0 <= cpi <= self.copies@.len(),
-            decreases self.copies@.len() - cpi,
+                0 <= cpi <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - cpi,
         {
-            let list = &self.copies[cpi].1;
+            let list = self.copies.val_at(cpi);
             let mut cpj: usize = 0;
             while cpj < list.len()
                 invariant
@@ -1319,6 +1334,7 @@ impl BufferPool {
         let mut bi2: usize = 0;
         while bi2 < blocks.len()
             invariant
+                self.inv(),
                 private_count@.len() == n_blocks,
                 shared_flag@.len() == n_blocks,
                 0 <= bi2 <= blocks@.len(),
@@ -1338,11 +1354,12 @@ impl BufferPool {
         let mut hi2: usize = 0;
         while hi2 < self.holds.len()
             invariant
+                self.inv(),
                 shared_flag@.len() == n_blocks,
-                0 <= hi2 <= self.holds@.len(),
-            decreases self.holds@.len() - hi2,
+                0 <= hi2 <= self.holds.keys_spec().len(),
+            decreases self.holds.keys_spec().len() - hi2,
         {
-            let blks = &self.holds[hi2].1;
+            let blks = self.holds.val_at(hi2);
             let mut hj: usize = 0;
             while hj < blks.len()
                 invariant
@@ -1365,10 +1382,11 @@ impl BufferPool {
             invariant
                 self.inv(),
                 shared_flag@.len() == n_blocks,
-                0 <= oi3 <= self.owners@.len(),
-            decreases self.owners@.len() - oi3,
+                0 <= oi3 <= self.owners.keys_spec().len(),
+            decreases self.owners.keys_spec().len() - oi3,
         {
-            let ((client, _owner), ref found) = self.owners[oi3];
+            let (client, _owner) = *self.owners.key_at(oi3);
+            let found = self.owners.val_at(oi3);
             let memory = self.memory(client, found.group);
             let gidx = self.groups_find(client, found.group);
             let mut cls: usize = 0;
@@ -1380,8 +1398,10 @@ impl BufferPool {
                 decreases found.tables@.len() - cls,
             {
                 let spread = match gidx {
-                    Some(gi) if gi < self.groups.len() && cls < self.groups[gi].1.regions.len() => {
-                        self.spread(self.groups[gi].1.regions[cls].as_slice(), memory)
+                    Some(gi)
+                        if gi < self.groups.len() && cls < self.groups.val_at(gi).regions.len() =>
+                    {
+                        self.spread(self.groups.val_at(gi).regions[cls].as_slice(), memory)
                     }
                     _ => super::Memories::NONE,
                 };
@@ -1414,10 +1434,10 @@ impl BufferPool {
         while cpi2 < self.copies.len()
             invariant
                 self.inv(),
-                0 <= cpi2 <= self.copies@.len(),
-            decreases self.copies@.len() - cpi2,
+                0 <= cpi2 <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - cpi2,
         {
-            let list = &self.copies[cpi2].1;
+            let list = self.copies.val_at(cpi2);
             let mut cpj: usize = 0;
             while cpj < list.len()
                 invariant
@@ -1605,7 +1625,7 @@ impl BufferPool {
                         0 <= ki <= keys@.len(),
                     decreases keys@.len() - ki,
                 {
-                    if let Ok(cidx) = self.cache_find(&keys[ki]) {
+                    if let Some(cidx) = self.cache_find(&keys[ki]) {
                         if let Some(bid) = self.entry_copy_in_at(cidx, rid as u8) {
                             if bid < evictable_flag.len() && evictable_flag[bid] {
                                 scanned_units = sat_add_u32(scanned_units, self.block_units(bid));

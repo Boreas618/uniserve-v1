@@ -40,7 +40,7 @@ tools/verification/registry/scripts/tlc.sh MC_Handles            # one configura
 HAZARDS=DeriveOwned tools/verification/registry/scripts/tlc.sh MC_Handles
 ```
 
-TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (default `/workspace/dev/tools/tla`), and Verus uses `/workspace/dev/tools/verus/verus-arm64-linux/verus` (`0.2026.11.22`, Rust `1.100.0`). Logs and temporary state directories live under `artifacts/verification/registry/` and working state directories are removed on completion.
+TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${UNISERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`, Rust `1.100.0`). Logs and temporary state directories live under `artifacts/verification/registry/` and working state directories are removed on completion.
 
 ## What is established
 

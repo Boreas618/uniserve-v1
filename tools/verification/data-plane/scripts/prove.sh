@@ -11,7 +11,8 @@
 # that cap bound the memory a module takes, and the solvers a module leaves
 # when its tlapm ends are stopped.
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
 here=$(cd "$(dirname "$0")/.." && pwd)
 modules=${*:-PlaneProof PlaneStep1 PlaneStep2 PlaneStep3 PlaneStep4 PlaneStep5 PlaneStep6 PlaneStep}

@@ -1997,6 +1997,7 @@ impl Region {
     }
 
     /// Carves a single unit `unit` out of `self.free[idx]` and decrements `self.free_units`.
+    #[verifier::rlimit(25)]
     fn carve_free_unit(&mut self, idx: usize, unit: u32) -> (row: Run)
         requires
             old(self).wf(old(self).id),

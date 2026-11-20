@@ -1,4 +1,4 @@
-//! Content-addressed block and storage keys (`specs/core.md` §6.3, §7).
+//! Content-addressed block and storage keys.
 //!
 //! Key computation is a pure function in `uniserve-core` with zero external dependencies. Every
 //! part is length-prefixed under a domain tag so keys of distinct kinds never collide, and keys
@@ -12,6 +12,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
+use crate::collections::{TableKey, hash_bytes32};
+#[cfg(verus_keep_ghost)]
+use crate::collections::spec_hash_bytes32;
 use crate::sha256::Sha256;
 #[cfg(verus_keep_ghost)]
 use crate::sha256::{lemma_absorb_concat, spec_absorb, spec_initial_state, spec_sha256};
@@ -91,12 +94,44 @@ proof fn lemma_u64_le_roundtrip(x: u64)
             b5 == ((x >> 40) & 0xff) as u8,
             b6 == ((x >> 48) & 0xff) as u8,
             b7 == ((x >> 56) & 0xff) as u8,
-    ;
+;
 }
 
 /// A content address: the 32-byte digest of everything that determines a block's bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Key(pub [u8; 32]);
+
+impl TableKey for Key {
+    open spec fn spec_hash(self) -> u64 {
+        spec_hash_bytes32(self.0@)
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        hash_bytes32(&self.0)
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        let mut i: usize = 0;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+                forall|j: int| 0 <= j < i as int ==> self.0@[j] == other.0@[j],
+            decreases 32 - i,
+        {
+            if self.0[i] != other.0[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(self.0@ =~= other.0@);
+            assert(self.0 == other.0);
+        }
+        true
+    }
+}
 
 /// Lowercase hexadecimal ASCII character for a 4-bit nibble.
 pub open spec fn spec_hex_nibble(n: u8) -> char {
@@ -150,7 +185,7 @@ impl Key {
                     requires
                         hi == (byte >> 4) & 0x0f,
                         lo == byte & 0x0f,
-                ;
+;
             }
             out.push(hex_nibble(hi));
             out.push(hex_nibble(lo));
@@ -532,8 +567,8 @@ pub fn page_seed(identity: &Key) -> (res: Key)
     digest.key()
 }
 
-/// Computes a page seed that also carries the digest of the code writing the block
-/// (`specs/core.md` §5.2, §6.3), ensuring blocks written by distinct kernels (such as `mock`
+/// Computes a page seed that also carries the digest of the code writing the block,
+/// ensuring blocks written by distinct kernels (such as `mock`
 /// dummy weights vs real weights) never share a key.
 pub fn page_seed_with_writer(identity: &Key, writer_digest: &[u8]) -> (res: Key)
     ensures
@@ -688,7 +723,7 @@ pub fn page_key(parent: &Key, group: u32, channel: u8, tokens: &[u32]) -> (res: 
     Key(digest.finalize())
 }
 
-/// Binds any content key to the digest of the code that wrote it (`specs/core.md` §6.3).
+/// Binds any content key to the digest of the code that wrote it.
 pub fn keyed_by_writer(content: &Key, writer_digest: &[u8]) -> (res: Key)
     ensures
         res.0@ == spec_sha256(spec_keyed_by_writer_input(content.0@, writer_digest@)),
@@ -709,8 +744,8 @@ pub fn weight(canonical: &str) -> (res: Key)
     digest.key()
 }
 
-/// Computes a retained weight key that incorporates the digest of the `load` kernel that wrote it
-/// (`specs/core.md` §5.2, §6.3), separating dummy-filled weights from checkpoint-loaded weights.
+/// Computes a retained weight key that incorporates the digest of the `load` kernel that wrote it,
+/// separating dummy-filled weights from checkpoint-loaded weights.
 pub fn weight_with_writer(canonical: &str, writer_digest: &[u8]) -> (res: Key)
     ensures
         res.0@ == spec_sha256(spec_weight_with_writer_input(canonical.spec_bytes(), writer_digest@)),
@@ -863,12 +898,12 @@ mod tests {
     fn chain(seed: &Key, iso: Option<u64>, pages: &[&[u32]]) -> Vec<Key> {
         let mut parent = page_root(seed, iso);
         pages
-            .iter()
-            .map(|tokens| {
+.iter()
+.map(|tokens| {
                 parent = page_key(&parent, 0, 0, tokens);
                 parent
             })
-            .collect()
+.collect()
     }
 
     #[test]

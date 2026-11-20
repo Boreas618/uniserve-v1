@@ -1,0 +1,4782 @@
+//! Executable [`Updater`] transitions, [`Machine`] implementation, and concrete-to-abstract
+//! refinement proofs (`lemma_take_refines_spec_next`).
+
+use std::collections::BTreeSet;
+
+use vstd::prelude::*;
+
+use crate::collections::FifoQueue;
+use crate::machine::Machine;
+
+#[cfg(verus_keep_ghost)]
+use super::spec::*;
+use super::types::*;
+
+verus! {
+
+// =============================================================================
+// Concrete `Updater` specification view, concrete invariant, and implementation
+// =============================================================================
+
+impl Updater {
+    /// Abstract view of the current continuation.
+    pub closed spec fn spec_continuation(&self) -> SpecContinuation {
+        match &self.continuation {
+            None => SpecContinuation::None,
+            Some(Continuation::CopySources { .. }) => SpecContinuation::CopySources,
+            Some(Continuation::SpawnTargets { .. }) => SpecContinuation::SpawnTargets,
+            Some(Continuation::ClaimSeq { finish, .. }) => match finish {
+                ClaimFinish::Prepare { .. } => SpecContinuation::ClaimPrepare,
+                ClaimFinish::Abandon { .. } => SpecContinuation::ClaimAbandon,
+                ClaimFinish::Commit { .. } => SpecContinuation::ClaimCommit,
+                ClaimFinish::Rollback { .. } => SpecContinuation::ClaimRollback,
+            },
+        }
+    }
+
+    /// Abstract view of an active update.
+    closed spec fn spec_active_of(u: &ActiveUpdate) -> SpecActiveUpdate {
+        match &u.form {
+            ActiveForm::Generation => SpecActiveUpdate {
+                number: u.number,
+                is_epoch: false,
+                digest: u.digest@,
+                serving_epoch: u.serving_epoch,
+                stage: u.stage,
+                back: u.back,
+                failed: u.failure.is_some(),
+                commit_asked: u.commit_asked,
+                rollback_asked: u.rollback_asked.is_some(),
+                switch_began: u.switch_began_ns.is_some(),
+                trial_began: u.trial_began_ns.is_some(),
+                nodes_len: u.nodes@.len(),
+                acked: u.acknowledged@.to_set(),
+                target_epoch: u.serving_epoch,
+                launches_len: 0,
+                targets_len: 0,
+                parked: Set::empty(),
+                serving: Set::empty(),
+                draining: false,
+                drained: Set::empty(),
+                targets_draining: false,
+                target_left: Set::empty(),
+                previous_stopped: false,
+                previous_exited: Set::empty(),
+                weights_kept: Set::empty(),
+                relaunch_due: Set::empty(),
+                claimed: false,
+            },
+            ActiveForm::Epoch(t) => SpecActiveUpdate {
+                number: u.number,
+                is_epoch: true,
+                digest: u.digest@,
+                serving_epoch: u.serving_epoch,
+                stage: u.stage,
+                back: u.back,
+                failed: u.failure.is_some(),
+                commit_asked: u.commit_asked,
+                rollback_asked: u.rollback_asked.is_some(),
+                switch_began: u.switch_began_ns.is_some(),
+                trial_began: u.trial_began_ns.is_some(),
+                nodes_len: u.nodes@.len(),
+                acked: u.acknowledged@.to_set(),
+                target_epoch: t.plan.epoch,
+                launches_len: t.plan.launches@.len(),
+                targets_len: t.targets@.len(),
+                parked: t.parked@.to_set(),
+                serving: t.serving@.to_set(),
+                draining: t.draining,
+                drained: t.drained@.to_set(),
+                targets_draining: t.targets_draining,
+                target_left: t.target_left@.to_set(),
+                previous_stopped: t.previous_stopped,
+                previous_exited: t.previous_exited@.to_set(),
+                weights_kept: t.weights_kept@.to_set(),
+                relaunch_due: t.relaunch_due@.to_set(),
+                claimed: t.claimed,
+            },
+        }
+    }
+
+    /// Projection of the concrete [`Updater`] onto its TLA+ abstract view [`SpecUpdater`].
+    pub closed spec fn spec_view(&self) -> SpecUpdater {
+        SpecUpdater {
+            active: match &self.active {
+                Some(u) => Some(Self::spec_active_of(u)),
+                None => None,
+            },
+            continuation: self.spec_continuation(),
+            trial_observing: self.trial_observing,
+            records: records_map(self.records@),
+            unavailable: unavail_set(self.unavailable@),
+            retire: self.retire@.to_set(),
+            ended: self.ended@,
+        }
+    }
+
+    /// Structural and behavioral invariant of the concrete [`Updater`].
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.outputs.wf()
+        &&& records_wf(self.records@)
+        &&& unavail_wf(self.unavailable@)
+        &&& self.ended@.len() <= ENDED_KEPT
+        &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
+        &&& self.trial_observing ==> self.active.is_some()
+        &&& self.active.is_none() ==> self.continuation.is_none()
+        &&& match &self.continuation {
+            None => true,
+            Some(Continuation::CopySources { hosts, next_index, .. }) => *next_index <= hosts@.len(),
+            Some(Continuation::SpawnTargets { next_index, launches, .. }) => *next_index < launches@.len(),
+            Some(Continuation::ClaimSeq { steps, cursor, .. }) => *cursor < steps@.len(),
+        }
+        &&& match &self.active {
+            None => true,
+            Some(u) => {
+                &&& (!u.stage.spec_ended() || self.continuation.is_some())
+                &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
+                &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
+                &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
+                &&& (self.trial_observing ==> (
+                    u.stage == Stage::Trial
+                    || (u.stage == Stage::Switching && u.back)
+                    || u.stage.spec_ended()
+                ))
+                &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
+                &&& match &u.form {
+                    ActiveForm::Generation => match &self.continuation {
+                        None => true,
+                        Some(Continuation::CopySources { .. }) =>
+                            !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                        _ => false,
+                    },
+                    ActiveForm::Epoch(t) => {
+                        &&& t.targets@.len() <= t.plan.launches@.len()
+                        &&& idx_set_wf(t.parked@, t.targets@.len())
+                        &&& idx_set_wf(t.serving@, t.targets@.len())
+                        &&& idx_set_wf(t.target_left@, t.targets@.len())
+                        &&& idx_set_wf(t.drained@, u.nodes@.len())
+                        &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
+                        &&& idx_set_wf(t.weights_kept@, u.nodes@.len())
+                        &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                        &&& records_dom(self.records@).contains(t.plan.epoch)
+                        &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
+                        &&& match &self.continuation {
+                            None => true,
+                            Some(Continuation::SpawnTargets { next_index, launches, .. }) => {
+                                &&& !u.back
+                                &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
+                                &&& *next_index == t.targets@.len()
+                                &&& launches@.len() == t.plan.launches@.len()
+                            }
+                            Some(Continuation::ClaimSeq { finish, .. }) => match finish {
+                                ClaimFinish::Prepare { .. } =>
+                                    !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                                ClaimFinish::Abandon { .. } => !u.back && u.stage == Stage::Abandoned,
+                                ClaimFinish::Commit { .. } => !u.back && u.stage == Stage::Committed,
+                                ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
+                            },
+                            Some(Continuation::CopySources { .. }) => false,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    proof fn lemma_wf_implies_spec_inv(&self)
+        requires
+            self.wf(),
+        ensures
+            spec_updater_inv(self.spec_view()),
+    {
+        if let Some(u) = &self.active {
+            assert forall|x: usize| #[trigger] u.acknowledged@.to_set().contains(x) implies x < u.nodes@.len() by {
+                let i = choose|i: int| 0 <= i < u.acknowledged@.len() && u.acknowledged@[i] == x;
+                assert(u.acknowledged@[i] < u.nodes@.len());
+            };
+            if let ActiveForm::Epoch(t) = &u.form {
+                assert forall|x: usize| #[trigger] t.parked@.to_set().contains(x) implies x < t.targets@.len() by {
+                    let i = choose|i: int| 0 <= i < t.parked@.len() && t.parked@[i] == x;
+                    assert(t.parked@[i] < t.targets@.len());
+                };
+                assert forall|x: usize| #[trigger] t.serving@.to_set().contains(x) implies x < t.targets@.len() by {
+                    let i = choose|i: int| 0 <= i < t.serving@.len() && t.serving@[i] == x;
+                    assert(t.serving@[i] < t.targets@.len());
+                };
+                assert forall|x: usize| #[trigger] t.target_left@.to_set().contains(x) implies x < t.targets@.len() by {
+                    let i = choose|i: int| 0 <= i < t.target_left@.len() && t.target_left@[i] == x;
+                    assert(t.target_left@[i] < t.targets@.len());
+                };
+                assert forall|x: usize| #[trigger] t.drained@.to_set().contains(x) implies x < u.nodes@.len() by {
+                    let i = choose|i: int| 0 <= i < t.drained@.len() && t.drained@[i] == x;
+                    assert(t.drained@[i] < u.nodes@.len());
+                };
+                assert forall|x: usize| #[trigger] t.previous_exited@.to_set().contains(x) implies x < u.nodes@.len() by {
+                    let i = choose|i: int| 0 <= i < t.previous_exited@.len() && t.previous_exited@[i] == x;
+                    assert(t.previous_exited@[i] < u.nodes@.len());
+                };
+                assert forall|x: usize| #[trigger] t.weights_kept@.to_set().contains(x) implies x < u.nodes@.len() by {
+                    let i = choose|i: int| 0 <= i < t.weights_kept@.len() && t.weights_kept@[i] == x;
+                    assert(t.weights_kept@[i] < u.nodes@.len());
+                };
+                assert forall|x: usize| #[trigger] t.relaunch_due@.to_set().contains(x) implies x < u.nodes@.len() by {
+                    let i = choose|i: int| 0 <= i < t.relaunch_due@.len() && t.relaunch_due@[i] == x;
+                    assert(t.relaunch_due@[i] < u.nodes@.len());
+                };
+            }
+        }
+    }
+
+    /// Creates an idle updater with no recorded epochs or active update.
+    pub fn new() -> (res: Self)
+        ensures
+            res.wf(),
+            res.spec_view() == spec_updater_init(),
+    {
+        let res = Self {
+            records: Vec::new(),
+            active: None,
+            continuation: None,
+            trial_observing: false,
+            unavailable: Vec::new(),
+            retire: Vec::new(),
+            ended: Vec::new(),
+            outputs: FifoQueue::new(),
+        };
+        proof {
+            assert(records_dom(res.records@) =~= Set::empty());
+            assert(records_map(res.records@) =~= Map::empty());
+            assert(unavail_set(res.unavailable@) =~= Set::empty());
+            assert(res.retire@.to_set() =~= Set::empty());
+            assert(res.spec_view() == spec_updater_init());
+        }
+        res
+    }
+
+    /// Inserts or replaces an epoch record.
+    pub fn record_epoch(&mut self, epoch: u64, record: EpochRecord)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        records_insert(&mut self.records, epoch, record);
+    }
+
+    /// Seeds epochs dropped by earlier updates so the next epoch update's first claim retires them.
+    pub fn seed_retire(&mut self, epochs: &[u64])
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        u64_vec_extend(&mut self.retire, epochs);
+    }
+
+    /// Epochs queued for retirement by the next epoch update.
+    pub fn retiring(&self) -> &[u64] {
+        self.retire.as_slice()
+    }
+
+    /// Adopts unavailable target marks carried across daemon `exec`.
+    pub fn adopt_unavailable(&mut self, marks: Vec<UnavailableMark>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        let mut i: usize = 0;
+        while i < marks.len()
+            invariant
+                0 <= i <= marks@.len(),
+                self.wf(),
+            decreases marks@.len() - i,
+        {
+            let m = clone_unavailable_mark(&marks[i]);
+            unavail_insert(&mut self.unavailable, m);
+            i = i + 1;
+        }
+    }
+
+    /// Unavailable mark for `digest`, if any.
+    pub fn unavailable(&self, digest: &str) -> Option<&UnavailableMark> {
+        unavail_get(&self.unavailable, digest)
+    }
+
+    /// Whether an update is currently in flight.
+    pub fn is_active(&self) -> (res: bool)
+        ensures
+            res == self.spec_view().active.is_some(),
+    {
+        self.active.is_some()
+    }
+
+    /// Active `(number, stage)` when an update is in flight.
+    pub fn in_flight(&self) -> Option<(u64, Stage)> {
+        match &self.active {
+            Some(u) => Some((u.number, u.stage)),
+            None => None,
+        }
+    }
+
+    /// Whether trial threshold observation is currently armed.
+    pub fn trial_observing(&self) -> bool {
+        self.trial_observing
+    }
+
+    /// Stage of update `number` (in-flight or recently ended).
+    pub fn stage_of(&self, number: u64) -> Option<Stage> {
+        if let Some(u) = &self.active {
+            if u.number == number {
+                return Some(u.stage);
+            }
+        }
+        let mut i = self.ended.len();
+        while i > 0
+            invariant
+                0 <= i <= self.ended@.len(),
+            decreases i,
+        {
+            i = i - 1;
+            if self.ended[i].0 == number {
+                return Some(self.ended[i].1);
+            }
+        }
+        None
+    }
+
+    /// Recently completed `(number, stage)` pairs, oldest first.
+    pub fn ended_updates(&self) -> &[(u64, Stage)] {
+        self.ended.as_slice()
+    }
+
+    /// Monotonic deadline (`now_ns`) at which update `number`'s trial ends and auto-commits.
+    pub fn trial_ends_ns(&self, number: u64) -> Option<u64> {
+        let u = match &self.active {
+            Some(u) => u,
+            None => return None,
+        };
+        if u.number != number || !stage_eq(u.stage, Stage::Trial) {
+            return None;
+        }
+        match u.trial_began_ns {
+            Some(began) => Some(sat_add(began, u.trial_ns)),
+            None => None,
+        }
+    }
+
+    /// Whether a commit call would currently be accepted (`Preparing`, forward `Switching`, or `Trial`).
+    pub fn can_commit(&self) -> bool {
+        match &self.active {
+            Some(u) => match (u.stage, u.back) {
+                (Stage::Preparing, _) | (Stage::Switching, false) | (Stage::Trial, _) => true,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Monotonic time (`now_ns`) when the active update entered `Switching`, if it stands on `Trial`.
+    pub fn trial_switch_began_ns(&self) -> Option<u64> {
+        match &self.active {
+            Some(u) if stage_eq(u.stage, Stage::Trial) => u.switch_began_ns,
+            _ => None,
+        }
+    }
+
+    /// Snapshot of the currently active update for reports and diagnostics.
+    pub fn snapshot(&self) -> Option<UpdateSnapshot>
+        requires
+            self.wf(),
+    {
+        match &self.active {
+            Some(u) => Some(Self::snapshot_of(u)),
+            None => None,
+        }
+    }
+
+    fn snapshot_of(u: &ActiveUpdate) -> UpdateSnapshot
+        requires
+            match &u.form {
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(t) => idx_set_wf(t.relaunch_due@, u.nodes@.len()),
+            },
+    {
+        match &u.form {
+            ActiveForm::Generation => {
+                let mut max_gen: Option<u64> = None;
+                let mut i: usize = 0;
+                while i < u.nodes.len()
+                    invariant
+                        0 <= i <= u.nodes@.len(),
+                    decreases u.nodes@.len() - i,
+                {
+                    if let Some(g) = u.nodes[i].generation {
+                        max_gen = match max_gen {
+                            Some(cur) if cur >= g => Some(cur),
+                            _ => Some(g),
+                        };
+                    }
+                    i = i + 1;
+                }
+                UpdateSnapshot {
+                    number: u.number,
+                    digest: clone_string(&u.digest),
+                    serving_epoch: u.serving_epoch,
+                    target_epoch: u.serving_epoch,
+                    stage: u.stage,
+                    is_epoch: false,
+                    back: u.back,
+                    failure: clone_opt_failure(&u.failure),
+                    commit_asked: u.commit_asked,
+                    rollback_asked: u.rollback_asked.is_some(),
+                    switch_began_ns: u.switch_began_ns,
+                    switched_in_ns: u.switched_in_ns,
+                    trial_began_ns: u.trial_began_ns,
+                    trial_ns: u.trial_ns,
+                    uncompared: clone_string_vec(u.uncompared.as_slice()),
+                    claim_failed: clone_opt_string(&u.claim_failed),
+                    generation: max_gen,
+                    serving_count: u.nodes.len(),
+                    target_launch_count: 0,
+                    shrink: false,
+                    kept: None,
+                    host_refused: Vec::new(),
+                    moved_bytes: 0,
+                    drain_ms: 0,
+                    build: None,
+                    relaunch_due: BTreeSet::new(),
+                }
+            }
+            ActiveForm::Epoch(t) => {
+                let mut shrink = false;
+                let mut i: usize = 0;
+                while i < u.nodes.len()
+                    invariant
+                        0 <= i <= u.nodes@.len(),
+                    decreases u.nodes@.len() - i,
+                {
+                    if drains_across(&u.nodes[i], t.targets.as_slice(), t.plan.target_layouts.as_slice()) {
+                        shrink = true;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                let mut relaunch_due: BTreeSet<u64> = BTreeSet::new();
+                let mut r: usize = 0;
+                while r < t.relaunch_due.len()
+                    invariant
+                        0 <= r <= t.relaunch_due@.len(),
+                        idx_set_wf(t.relaunch_due@, u.nodes@.len()),
+                    decreases t.relaunch_due@.len() - r,
+                {
+                    let idx = t.relaunch_due[r];
+                    relaunch_due.insert(u.nodes[idx].launch);
+                    r = r + 1;
+                }
+                UpdateSnapshot {
+                    number: u.number,
+                    digest: clone_string(&u.digest),
+                    serving_epoch: u.serving_epoch,
+                    target_epoch: t.plan.epoch,
+                    stage: u.stage,
+                    is_epoch: true,
+                    back: u.back,
+                    failure: clone_opt_failure(&u.failure),
+                    commit_asked: u.commit_asked,
+                    rollback_asked: u.rollback_asked.is_some(),
+                    switch_began_ns: u.switch_began_ns,
+                    switched_in_ns: u.switched_in_ns,
+                    trial_began_ns: u.trial_began_ns,
+                    trial_ns: u.trial_ns,
+                    uncompared: clone_string_vec(u.uncompared.as_slice()),
+                    claim_failed: clone_opt_string(&u.claim_failed),
+                    generation: t.generation,
+                    serving_count: u.nodes.len(),
+                    target_launch_count: t.plan.launches.len(),
+                    shrink,
+                    kept: Some(t.kept),
+                    host_refused: clone_string_vec(t.host_refused.as_slice()),
+                    moved_bytes: t.moved_bytes,
+                    drain_ms: t.plan.drain_ms,
+                    build: clone_opt_string(&t.build),
+                    relaunch_due,
+                }
+            }
+        }
+    }
+
+    /// Structural invariant check verified by the shared [`crate::harness`] after every step.
+    ///
+    /// # Errors
+    ///
+    /// Describes the first invariant violation found.
+    pub fn check(&self) -> (res: Result<(), String>)
+        requires
+            self.wf(),
+        ensures
+            res is Ok,
+    {
+        if self.trial_observing && self.active.is_none() {
+            return Err("trial_observing is armed with no active update".to_owned());
+        }
+        if let Some(u) = &self.active {
+            if u.stage.ended() && self.continuation.is_none() {
+                return Err(fmt_ended_active(u.number));
+            }
+            let mut i: usize = 0;
+            while i < u.acknowledged.len()
+                invariant
+                    0 <= i <= u.acknowledged@.len(),
+                    idx_set_wf(u.acknowledged@, u.nodes@.len()),
+                decreases u.acknowledged@.len() - i,
+            {
+                if u.acknowledged[i] >= u.nodes.len() {
+                    return Err("acknowledged index out of range".to_owned());
+                }
+                i = i + 1;
+            }
+            if let ActiveForm::Epoch(t) = &u.form {
+                let mut k: usize = 0;
+                while k < t.parked.len()
+                    invariant
+                        0 <= k <= t.parked@.len(),
+                        idx_set_wf(t.parked@, t.targets@.len()),
+                    decreases t.parked@.len() - k,
+                {
+                    if t.parked[k] >= t.targets.len() {
+                        return Err("parked index out of range".to_owned());
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < t.serving.len()
+                    invariant
+                        0 <= k <= t.serving@.len(),
+                        idx_set_wf(t.serving@, t.targets@.len()),
+                    decreases t.serving@.len() - k,
+                {
+                    if t.serving[k] >= t.targets.len() {
+                        return Err("serving target index out of range".to_owned());
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < t.target_left.len()
+                    invariant
+                        0 <= k <= t.target_left@.len(),
+                        idx_set_wf(t.target_left@, t.targets@.len()),
+                    decreases t.target_left@.len() - k,
+                {
+                    if t.target_left[k] >= t.targets.len() {
+                        return Err("target_left index out of range".to_owned());
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < t.drained.len()
+                    invariant
+                        0 <= k <= t.drained@.len(),
+                        idx_set_wf(t.drained@, u.nodes@.len()),
+                    decreases t.drained@.len() - k,
+                {
+                    if t.drained[k] >= u.nodes.len() {
+                        return Err("drained index out of range".to_owned());
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < t.relaunch_due.len()
+                    invariant
+                        0 <= k <= t.relaunch_due@.len(),
+                        idx_set_wf(t.relaunch_due@, u.nodes@.len()),
+                    decreases t.relaunch_due@.len() - k,
+                {
+                    if t.relaunch_due[k] >= u.nodes.len() {
+                        return Err("relaunch_due index out of range".to_owned());
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal state-machine helpers
+    // -------------------------------------------------------------------------
+
+    fn emit(&mut self, output: Output)
+        requires
+            old(self).outputs.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).records == old(self).records,
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+    {
+        self.outputs.push_back(output);
+    }
+
+    fn active_is_ended(&self) -> (res: bool)
+        ensures
+            res <==> match &self.active {
+                Some(u) => u.stage.spec_ended(),
+                None => false,
+            },
+    {
+        match &self.active {
+            Some(u) => u.stage.ended(),
+            None => false,
+        }
+    }
+
+    fn finish_if_ended(&mut self, now_ns: u64)
+        requires
+            old(self).outputs.wf(),
+            records_wf(old(self).records@),
+            unavail_wf(old(self).unavailable@),
+            old(self).ended@.len() <= ENDED_KEPT,
+            forall|i: int| 0 <= i < old(self).ended@.len() ==> (#[trigger] old(self).ended@[i]).1.spec_ended(),
+            old(self).trial_observing ==> old(self).active.is_some(),
+            old(self).active.is_none() ==> old(self).continuation.is_none(),
+            match &old(self).continuation {
+                None => true,
+                Some(Continuation::CopySources { hosts, next_index, .. }) => *next_index <= hosts@.len(),
+                Some(Continuation::SpawnTargets { next_index, launches, .. }) => *next_index < launches@.len(),
+                Some(Continuation::ClaimSeq { steps, cursor, .. }) => *cursor < steps@.len(),
+            },
+            match &old(self).active {
+                None => true,
+                Some(u) => {
+                    &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
+                    &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
+                    &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
+                    &&& (old(self).trial_observing ==> (
+                        u.stage == Stage::Trial
+                        || (u.stage == Stage::Switching && u.back)
+                        || u.stage.spec_ended()
+                    ))
+                    &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
+                    &&& match &u.form {
+                        ActiveForm::Generation => match &old(self).continuation {
+                            None => true,
+                            Some(Continuation::CopySources { .. }) =>
+                                !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                            _ => false,
+                        },
+                        ActiveForm::Epoch(t) => {
+                            &&& t.targets@.len() <= t.plan.launches@.len()
+                            &&& idx_set_wf(t.parked@, t.targets@.len())
+                            &&& idx_set_wf(t.serving@, t.targets@.len())
+                            &&& idx_set_wf(t.target_left@, t.targets@.len())
+                            &&& idx_set_wf(t.drained@, u.nodes@.len())
+                            &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
+                            &&& idx_set_wf(t.weights_kept@, u.nodes@.len())
+                            &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                            &&& records_dom(old(self).records@).contains(t.plan.epoch)
+                            &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
+                            &&& match &old(self).continuation {
+                                None => true,
+                                Some(Continuation::SpawnTargets { next_index, launches, .. }) => {
+                                    &&& !u.back
+                                    &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
+                                    &&& *next_index == t.targets@.len()
+                                    &&& launches@.len() == t.plan.launches@.len()
+                                }
+                                Some(Continuation::ClaimSeq { finish, .. }) => match finish {
+                                    ClaimFinish::Prepare { .. } =>
+                                        !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                                    ClaimFinish::Abandon { .. } => !u.back && u.stage == Stage::Abandoned,
+                                    ClaimFinish::Commit { .. } => !u.back && u.stage == Stage::Committed,
+                                    ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
+                                },
+                                Some(Continuation::CopySources { .. }) => false,
+                            }
+                        }
+                    }
+                }
+            },
+        ensures
+            final(self).wf(),
+            final(self).records == old(self).records,
+            match &old(self).active {
+                Some(u) if old(self).continuation.is_none() && u.stage.spec_ended() => {
+                    &&& final(self).active.is_none()
+                    &&& !final(self).trial_observing
+                    &&& final(self).continuation.is_none()
+                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, u.stage))
+                }
+                _ => {
+                    &&& final(self).active == old(self).active
+                    &&& final(self).continuation == old(self).continuation
+                    &&& final(self).trial_observing == old(self).trial_observing
+                    &&& final(self).unavailable == old(self).unavailable
+                    &&& final(self).retire == old(self).retire
+                    &&& final(self).ended == old(self).ended
+                    &&& final(self).spec_view() == old(self).spec_view()
+                }
+            },
+    {
+        if self.continuation.is_some() {
+            return;
+        }
+        if !self.active_is_ended() {
+            return;
+        }
+        let u = match self.active.take() {
+            Some(u) => u,
+            None => return,
+        };
+        let snapshot = Box::new(Self::snapshot_of(&u));
+        let target_epoch = match &u.form {
+            ActiveForm::Generation => u.serving_epoch,
+            ActiveForm::Epoch(t) => t.plan.epoch,
+        };
+        let unavailable = if stage_eq(u.stage, Stage::RolledBack) {
+            match &u.failure {
+                Some(failure) => Some(UnavailableMark {
+                    digest: clone_string(&u.digest),
+                    epoch: target_epoch,
+                    reason: clone_string(&failure.reason),
+                    at_ns: now_ns,
+                }),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(mark) = &unavailable {
+            let m = clone_unavailable_mark(mark);
+            unavail_insert(&mut self.unavailable, m);
+        }
+        let retire = match u.form {
+            ActiveForm::Generation => Vec::new(),
+            ActiveForm::Epoch(t) => t.plan.retire,
+        };
+        u64_vec_extend(&mut self.retire, retire.as_slice());
+        let ghost old_ended = self.ended@;
+        if self.ended.len() == ENDED_KEPT {
+            let _ = self.ended.remove(0);
+            proof {
+                assert(self.ended@ =~= old_ended.subrange(1, old_ended.len() as int));
+            }
+        }
+        self.ended.push((u.number, u.stage));
+        proof {
+            assert(self.ended@ =~= spec_ended_append(old_ended, (u.number, u.stage)));
+        }
+        self.trial_observing = false;
+        self.emit(Output::UpdateEnded {
+            number: u.number,
+            stage: u.stage,
+            unavailable,
+            retire,
+            snapshot,
+        });
+    }
+
+    fn previous_epochs(u: &ActiveUpdate) -> Vec<u64> {
+        let mut epochs: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < u.nodes.len()
+            invariant
+                0 <= i <= u.nodes@.len(),
+            decreases u.nodes@.len() - i,
+        {
+            u64_set_insert_sorted(&mut epochs, u.nodes[i].epoch);
+            i = i + 1;
+        }
+        epochs
+    }
+
+    fn previous_records(&self, u: &ActiveUpdate) -> Vec<u64>
+        requires
+            records_wf(self.records@),
+    {
+        let prev = Self::previous_epochs(u);
+        let mut recorded: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < prev.len()
+            invariant
+                0 <= i <= prev@.len(),
+                records_wf(self.records@),
+            decreases prev@.len() - i,
+        {
+            if records_find(&self.records, prev[i]).is_some() {
+                recorded.push(prev[i]);
+            }
+            i = i + 1;
+        }
+        if recorded.is_empty() {
+            let mut single: Vec<u64> = Vec::new();
+            single.push(u.serving_epoch);
+            single
+        } else {
+            recorded
+        }
+    }
+
+    fn hosts(u: &ActiveUpdate) -> Vec<String> {
+        let mut hosts: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < u.nodes.len()
+            invariant
+                0 <= i <= u.nodes@.len(),
+            decreases u.nodes@.len() - i,
+        {
+            str_set_insert_sorted(&mut hosts, clone_string(&u.nodes[i].host));
+            i = i + 1;
+        }
+        if let ActiveForm::Epoch(t) = &u.form {
+            let mut j: usize = 0;
+            while j < t.targets.len()
+                invariant
+                    0 <= j <= t.targets@.len(),
+                decreases t.targets@.len() - j,
+            {
+                str_set_insert_sorted(&mut hosts, clone_string(&t.targets[j].host));
+                j = j + 1;
+            }
+        }
+        hosts
+    }
+
+    fn node_hosts(nodes: &[Node]) -> Vec<String> {
+        let mut hosts: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < nodes.len()
+            invariant
+                0 <= i <= nodes@.len(),
+            decreases nodes@.len() - i,
+        {
+            str_set_insert_sorted(&mut hosts, clone_string(&nodes[i].host));
+            i = i + 1;
+        }
+        hosts
+    }
+
+    fn node_of(u: &ActiveUpdate, host: &str, launch: u64) -> (res: Option<(usize, bool)>)
+        ensures
+            match res {
+                Some((idx, true)) => match &u.form {
+                    ActiveForm::Epoch(t) => idx < t.targets@.len(),
+                    ActiveForm::Generation => false,
+                },
+                Some((idx, false)) => idx < u.nodes@.len(),
+                None => true,
+            },
+    {
+        if let ActiveForm::Epoch(t) = &u.form {
+            let mut i: usize = 0;
+            while i < t.targets.len()
+                invariant
+                    0 <= i <= t.targets@.len(),
+                    match &u.form {
+                        ActiveForm::Epoch(t2) => t2.targets@.len() == t.targets@.len(),
+                        ActiveForm::Generation => false,
+                    },
+                decreases t.targets@.len() - i,
+            {
+                if t.targets[i].launch == launch && str_eq(t.targets[i].host.as_str(), host) {
+                    return Some((i, true));
+                }
+                i = i + 1;
+            }
+        }
+        let mut i: usize = 0;
+        while i < u.nodes.len()
+            invariant
+                0 <= i <= u.nodes@.len(),
+            decreases u.nodes@.len() - i,
+        {
+            if u.nodes[i].launch == launch && str_eq(u.nodes[i].host.as_str(), host) {
+                return Some((i, false));
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    fn bystanders_of(u: &ActiveUpdate, epoch: u64) -> Vec<Node> {
+        let mut out: Vec<Node> = Vec::new();
+        if let ActiveForm::Epoch(t) = &u.form {
+            let mut i: usize = 0;
+            while i < t.plan.bystanders.len()
+                invariant
+                    0 <= i <= t.plan.bystanders@.len(),
+                decreases t.plan.bystanders@.len() - i,
+            {
+                if t.plan.bystanders[i].epoch == epoch {
+                    out.push(clone_node(&t.plan.bystanders[i]));
+                }
+                i = i + 1;
+            }
+        }
+        out
+    }
+
+    fn emit_grow_on(&mut self, hosts: &[String], engines: &[Node])
+        requires
+            old(self).outputs.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).records == old(self).records,
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+    {
+        let mut heads: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < engines.len()
+            invariant
+                0 <= i <= engines@.len(),
+            decreases engines@.len() - i,
+        {
+            if str_vec_contains(hosts, engines[i].host.as_str()) {
+                let h = engines[i].head;
+                if !u64_vec_contains(heads.as_slice(), h) {
+                    heads.push(h);
+                }
+            }
+            i = i + 1;
+        }
+        let mut hi: usize = 0;
+        while hi < heads.len()
+            invariant
+                0 <= hi <= heads@.len(),
+                self.outputs.wf(),
+                self.records == old(self).records,
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+            decreases heads@.len() - hi,
+        {
+            let head = heads[hi];
+            let mut ej: usize = 0;
+            while ej < engines.len()
+                invariant
+                    0 <= ej <= engines@.len(),
+                    self.outputs.wf(),
+                    self.records == old(self).records,
+                    self.active == old(self).active,
+                    self.continuation == old(self).continuation,
+                    self.trial_observing == old(self).trial_observing,
+                    self.unavailable == old(self).unavailable,
+                    self.retire == old(self).retire,
+                    self.ended == old(self).ended,
+                decreases engines@.len() - ej,
+            {
+                if engines[ej].launch == head {
+                    self.emit(Output::Command {
+                        host: clone_string(&engines[ej].host),
+                        launch: head,
+                        command: EngineCommand::Grow,
+                    });
+                    break;
+                }
+                ej = ej + 1;
+            }
+            hi = hi + 1;
+        }
+    }
+
+    fn build_claim_steps(
+        hosts: &[String],
+        epoch: u64,
+        keeping: &[Node],
+        retire: &[u64],
+        releasing: &[Node],
+        batch: usize,
+    ) -> Vec<ClaimStep> {
+        let mut out: Vec<ClaimStep> = Vec::new();
+        let mut i: usize = 0;
+        while i < hosts.len()
+            invariant
+                0 <= i <= hosts@.len(),
+            decreases hosts@.len() - i,
+        {
+            let host = hosts[i].as_str();
+            let scopes = scopes_on(keeping, host);
+            let rel_all = scopes_on(releasing, host);
+            let mut release: Vec<Scope> = Vec::new();
+            let mut j: usize = 0;
+            while j < rel_all.len()
+                invariant
+                    0 <= j <= rel_all@.len(),
+                decreases rel_all@.len() - j,
+            {
+                if !scopes_contains(scopes.as_slice(), &rel_all[j]) {
+                    release.push(clone_scope(&rel_all[j]));
+                }
+                j = j + 1;
+            }
+            out.push(ClaimStep {
+                host: clone_string(&hosts[i]),
+                epoch,
+                scopes,
+                retire: clone_u64_vec(retire),
+                release,
+                stop_on_error: true,
+                batch,
+            });
+            i = i + 1;
+        }
+        out
+    }
+
+    fn append_claim_steps(dst: &mut Vec<ClaimStep>, mut src: Vec<ClaimStep>) {
+        let mut i: usize = 0;
+        while i < src.len()
+            invariant
+                0 <= i <= src@.len(),
+            decreases src@.len() - i,
+        {
+            dst.push(ClaimStep {
+                host: clone_string(&src[i].host),
+                epoch: src[i].epoch,
+                scopes: clone_scopes(src[i].scopes.as_slice()),
+                retire: clone_u64_vec(src[i].retire.as_slice()),
+                release: clone_scopes(src[i].release.as_slice()),
+                stop_on_error: src[i].stop_on_error,
+                batch: src[i].batch,
+            });
+            i = i + 1;
+        }
+        src.clear();
+    }
+
+    fn retire_everywhere_steps(&self, retire: &[u64]) -> Vec<ClaimStep> {
+        let u = match &self.active {
+            Some(u) => u,
+            None => return Vec::new(),
+        };
+        let hosts = Self::hosts(u);
+        let prev_epochs = Self::previous_epochs(u);
+        let mut all: Vec<ClaimStep> = Vec::new();
+        let mut batch: usize = 0;
+        while batch < prev_epochs.len()
+            invariant
+                0 <= batch <= prev_epochs@.len(),
+            decreases prev_epochs@.len() - batch,
+        {
+            let previous = prev_epochs[batch];
+            let mut keeping: Vec<Node> = Vec::new();
+            let mut ni: usize = 0;
+            while ni < u.nodes.len()
+                invariant
+                    0 <= ni <= u.nodes@.len(),
+                decreases u.nodes@.len() - ni,
+            {
+                if u.nodes[ni].epoch == previous {
+                    keeping.push(clone_node(&u.nodes[ni]));
+                }
+                ni = ni + 1;
+            }
+            let bys = Self::bystanders_of(u, previous);
+            let mut bi: usize = 0;
+            while bi < bys.len()
+                invariant
+                    0 <= bi <= bys@.len(),
+                decreases bys@.len() - bi,
+            {
+                keeping.push(clone_node(&bys[bi]));
+                bi = bi + 1;
+            }
+            let steps = Self::build_claim_steps(
+                hosts.as_slice(),
+                previous,
+                keeping.as_slice(),
+                retire,
+                &[],
+                batch,
+            );
+            Self::append_claim_steps(&mut all, steps);
+            batch = batch + 1;
+        }
+        all
+    }
+
+    /// Spec precondition for `start_claim_seq` / `complete_claim_seq`: `self` is well-formed
+    /// except possibly `u.stage.spec_ended()` while `continuation` is temporarily `None` before
+    /// installing the `ClaimSeq` or settling.
+    closed spec fn claim_ready_wf(&self, finish: &ClaimFinish) -> bool {
+        &&& self.outputs.wf()
+        &&& records_wf(self.records@)
+        &&& unavail_wf(self.unavailable@)
+        &&& self.ended@.len() <= ENDED_KEPT
+        &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
+        &&& self.trial_observing ==> self.active.is_some()
+        &&& self.continuation.is_none()
+        &&& match &self.active {
+            None => false,
+            Some(u) => {
+                &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
+                &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
+                &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
+                &&& (self.trial_observing ==> (
+                    u.stage == Stage::Trial
+                    || (u.stage == Stage::Switching && u.back)
+                    || u.stage.spec_ended()
+                ))
+                &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
+                &&& match &u.form {
+                    ActiveForm::Generation => false,
+                    ActiveForm::Epoch(t) => {
+                        &&& t.targets@.len() <= t.plan.launches@.len()
+                        &&& idx_set_wf(t.parked@, t.targets@.len())
+                        &&& idx_set_wf(t.serving@, t.targets@.len())
+                        &&& idx_set_wf(t.target_left@, t.targets@.len())
+                        &&& idx_set_wf(t.drained@, u.nodes@.len())
+                        &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
+                        &&& idx_set_wf(t.weights_kept@, u.nodes@.len())
+                        &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                        &&& records_dom(self.records@).contains(t.plan.epoch)
+                        &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
+                        &&& match finish {
+                            ClaimFinish::Prepare { .. } =>
+                                !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                            ClaimFinish::Abandon { .. } => !u.back && u.stage == Stage::Abandoned,
+                            ClaimFinish::Commit { .. } => !u.back && u.stage == Stage::Committed,
+                            ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_claim_seq(&mut self, steps: Vec<ClaimStep>, finish: ClaimFinish)
+        requires
+            old(self).claim_ready_wf(&finish),
+        ensures
+            final(self).wf(),
+            match (&old(self).active, &finish) {
+                (Some(u), ClaimFinish::Prepare { .. }) => {
+                    &&& final(self).records == old(self).records
+                    &&& {
+                        ||| (final(self).active.is_some()
+                            && final(self).active.unwrap().number == u.number
+                            && match (&u.form, &final(self).active.unwrap().form) {
+                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) =>
+                                    t2.plan.epoch == t1.plan.epoch && t2.targets@.len() == t1.targets@.len(),
+                                _ => false,
+                            }
+                            && final(self).active.unwrap().stage == u.stage
+                            && !final(self).active.unwrap().back
+                            && (final(self).continuation.is_none()
+                                || final(self).spec_view().continuation == SpecContinuation::ClaimPrepare)
+                            && final(self).trial_observing == old(self).trial_observing
+                            && final(self).ended == old(self).ended)
+                        ||| (u.stage == Stage::Abandoned
+                            && final(self).active.is_none()
+                            && !final(self).trial_observing
+                            && final(self).continuation.is_none()
+                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+                    }
+                }
+                (Some(u), ClaimFinish::Abandon { .. }) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().stage == Stage::Abandoned
+                        && !final(self).active.unwrap().back
+                        && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+                }
+                (Some(u), ClaimFinish::Commit { .. }) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().stage == Stage::Committed
+                        && !final(self).active.unwrap().back
+                        && final(self).spec_view().continuation == SpecContinuation::ClaimCommit
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed)))
+                }
+                (Some(u), ClaimFinish::Rollback { .. }) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().stage == Stage::Switching
+                        && final(self).active.unwrap().back
+                        && final(self).spec_view().continuation == SpecContinuation::ClaimRollback
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack)))
+                }
+                _ => true,
+            },
+    {
+        if !steps.is_empty() {
+            let output = Output::Claim {
+                host: clone_string(&steps[0].host),
+                epoch: steps[0].epoch,
+                scopes: clone_scopes(steps[0].scopes.as_slice()),
+                retire: clone_u64_vec(steps[0].retire.as_slice()),
+                release: clone_scopes(steps[0].release.as_slice()),
+            };
+            self.continuation = Some(Continuation::ClaimSeq {
+                steps,
+                cursor: 0,
+                first_error: None,
+                finish,
+            });
+            self.emit(output);
+        } else {
+            self.complete_claim_seq_ok(finish);
+        }
+    }
+
+    fn complete_claim_seq_ok(&mut self, finish: ClaimFinish)
+        requires
+            old(self).claim_ready_wf(&finish),
+        ensures
+            final(self).wf(),
+            match (&old(self).active, &finish) {
+                (Some(u), ClaimFinish::Prepare { .. }) => {
+                    &&& final(self).records == old(self).records
+                    &&& {
+                        ||| (final(self).active.is_some()
+                            && final(self).active.unwrap().number == u.number
+                            && match (&u.form, &final(self).active.unwrap().form) {
+                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) =>
+                                    t2.plan.epoch == t1.plan.epoch && t2.targets@.len() == t1.targets@.len(),
+                                _ => false,
+                            }
+                            && final(self).active.unwrap().stage == u.stage
+                            && !final(self).active.unwrap().back
+                            && final(self).continuation.is_none()
+                            && final(self).trial_observing == old(self).trial_observing
+                            && final(self).ended == old(self).ended)
+                        ||| (u.stage == Stage::Abandoned
+                            && final(self).active.is_none()
+                            && !final(self).trial_observing
+                            && final(self).continuation.is_none()
+                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+                    }
+                }
+                (Some(u), ClaimFinish::Abandon { .. }) => {
+                    &&& final(self).active.is_none()
+                    &&& !final(self).trial_observing
+                    &&& final(self).continuation.is_none()
+                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned))
+                }
+                (Some(u), ClaimFinish::Commit { .. }) => {
+                    &&& final(self).active.is_none()
+                    &&& !final(self).trial_observing
+                    &&& final(self).continuation.is_none()
+                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed))
+                }
+                (Some(u), ClaimFinish::Rollback { .. }) => {
+                    &&& final(self).active.is_none()
+                    &&& !final(self).trial_observing
+                    &&& final(self).continuation.is_none()
+                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack))
+                }
+                _ => true,
+            },
+    {
+        match finish {
+            ClaimFinish::Prepare {
+                retire,
+                serving,
+                hosts,
+                now_ns,
+            } => {
+                if self.active_is_ended() {
+                    self.finish_if_ended(now_ns);
+                    return;
+                }
+                if let Some(mut u) = self.active.take() {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        t.claimed = true;
+                        t.plan.retire.clear();
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    self.active = Some(u);
+                }
+                if !retire.is_empty() {
+                    self.emit_grow_on(hosts.as_slice(), serving.as_slice());
+                }
+            }
+            ClaimFinish::Abandon {
+                hosts,
+                now_ns,
+                ..
+            } => {
+                let nodes = match &self.active {
+                    Some(u) => clone_nodes(u.nodes.as_slice()),
+                    None => Vec::new(),
+                };
+                self.emit_grow_on(hosts.as_slice(), nodes.as_slice());
+                self.finish_if_ended(now_ns);
+            }
+            ClaimFinish::Commit {
+                released_hosts,
+                targets,
+                now_ns,
+            } => {
+                self.emit_grow_on(released_hosts.as_slice(), targets.as_slice());
+                self.finish_if_ended(now_ns);
+            }
+            ClaimFinish::Rollback {
+                released_hosts,
+                now_ns,
+            } => {
+                let nodes = match &self.active {
+                    Some(u) => clone_nodes(u.nodes.as_slice()),
+                    None => Vec::new(),
+                };
+                self.emit_grow_on(released_hosts.as_slice(), nodes.as_slice());
+                self.set_stage_and_emit(Stage::RolledBack);
+                self.finish_if_ended(now_ns);
+            }
+        }
+    }
+
+    fn complete_claim_seq(&mut self, first_error: Option<String>, finish: ClaimFinish)
+        requires
+            old(self).claim_ready_wf(&finish),
+        ensures
+            final(self).wf(),
+            spec_updater_inv(final(self).spec_view()),
+            match (&old(self).active, &finish) {
+                (Some(u), ClaimFinish::Prepare { .. }) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && !final(self).active.unwrap().back
+                        && final(self).ended@ == old(self).ended@
+                        && (
+                            (final(self).active.unwrap().stage == Stage::Preparing
+                                && final(self).continuation.is_none())
+                            || (final(self).active.unwrap().stage == Stage::Abandoned
+                                && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon)
+                        ))
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+                }
+                (Some(u), ClaimFinish::Abandon { .. }) => {
+                    &&& final(self).active.is_none()
+                    &&& !final(self).trial_observing
+                    &&& final(self).continuation.is_none()
+                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned))
+                }
+                (Some(u), ClaimFinish::Commit { .. }) => {
+                    &&& final(self).active.is_none()
+                    &&& !final(self).trial_observing
+                    &&& final(self).continuation.is_none()
+                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed))
+                }
+                (Some(u), ClaimFinish::Rollback { .. }) => {
+                    &&& final(self).active.is_none()
+                    &&& !final(self).trial_observing
+                    &&& final(self).continuation.is_none()
+                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack))
+                }
+                _ => true,
+            },
+    {
+        match finish {
+            ClaimFinish::Prepare {
+                retire,
+                serving,
+                hosts,
+                now_ns,
+            } => {
+                if self.active_is_ended() {
+                    self.finish_if_ended(now_ns);
+                    proof { self.lemma_wf_implies_spec_inv(); }
+                    return;
+                }
+                if let Some(reason) = first_error {
+                    self.abandon(Failure::new(FailureKind::ClaimFailed, reason), now_ns);
+                    proof { self.lemma_wf_implies_spec_inv(); }
+                    return;
+                }
+                if let Some(mut u) = self.active.take() {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        t.claimed = true;
+                        t.plan.retire.clear();
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    self.active = Some(u);
+                }
+                if !retire.is_empty() {
+                    self.emit_grow_on(hosts.as_slice(), serving.as_slice());
+                }
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+            ClaimFinish::Abandon {
+                epoch,
+                hosts,
+                now_ns,
+            } => {
+                if first_error.is_none() {
+                    let nodes = match &self.active {
+                        Some(u) => clone_nodes(u.nodes.as_slice()),
+                        None => Vec::new(),
+                    };
+                    self.emit_grow_on(hosts.as_slice(), nodes.as_slice());
+                } else if let Some(mut u) = self.active.take() {
+                    u.claim_failed = first_error;
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        t.plan.retire.push(epoch);
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    self.active = Some(u);
+                }
+                self.finish_if_ended(now_ns);
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+            ClaimFinish::Commit {
+                released_hosts,
+                targets,
+                now_ns,
+            } => {
+                if let Some(mut u) = self.active.take() {
+                    u.claim_failed = first_error;
+                    self.active = Some(u);
+                }
+                self.emit_grow_on(released_hosts.as_slice(), targets.as_slice());
+                self.finish_if_ended(now_ns);
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+            ClaimFinish::Rollback {
+                released_hosts,
+                now_ns,
+            } => {
+                let nodes = match &self.active {
+                    Some(u) => clone_nodes(u.nodes.as_slice()),
+                    None => Vec::new(),
+                };
+                if let Some(mut u) = self.active.take() {
+                    u.claim_failed = first_error;
+                    self.active = Some(u);
+                }
+                self.emit_grow_on(released_hosts.as_slice(), nodes.as_slice());
+                self.set_stage_and_emit(Stage::RolledBack);
+                self.finish_if_ended(now_ns);
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+        }
+    }
+
+    /// Transitions `u.stage` to `stage`, clears `u.acknowledged`, and emits `Output::StageEntered`.
+    fn set_stage_and_emit(&mut self, stage: Stage)
+        requires
+            old(self).outputs.wf(),
+            old(self).active.is_some(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).records == old(self).records,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+            final(self).active.is_some(),
+            final(self).active.unwrap().stage == stage,
+            final(self).active.unwrap().acknowledged@.len() == 0,
+            final(self).active.unwrap().number == old(self).active.unwrap().number,
+            final(self).active.unwrap().digest == old(self).active.unwrap().digest,
+            final(self).active.unwrap().serving_epoch == old(self).active.unwrap().serving_epoch,
+            final(self).active.unwrap().group == old(self).active.unwrap().group,
+            final(self).active.unwrap().target_modules == old(self).active.unwrap().target_modules,
+            final(self).active.unwrap().has_package_source == old(self).active.unwrap().has_package_source,
+            final(self).active.unwrap().form == old(self).active.unwrap().form,
+            final(self).active.unwrap().nodes == old(self).active.unwrap().nodes,
+            final(self).active.unwrap().back == old(self).active.unwrap().back,
+            final(self).active.unwrap().failure == old(self).active.unwrap().failure,
+            final(self).active.unwrap().commit_asked == old(self).active.unwrap().commit_asked,
+            final(self).active.unwrap().rollback_asked == old(self).active.unwrap().rollback_asked,
+            final(self).active.unwrap().trial_ns == old(self).active.unwrap().trial_ns,
+            final(self).active.unwrap().switch_began_ns == old(self).active.unwrap().switch_began_ns,
+            final(self).active.unwrap().switched_in_ns == old(self).active.unwrap().switched_in_ns,
+            final(self).active.unwrap().trial_began_ns == old(self).active.unwrap().trial_began_ns,
+            final(self).active.unwrap().uncompared == old(self).active.unwrap().uncompared,
+            final(self).active.unwrap().claim_failed == old(self).active.unwrap().claim_failed,
+    {
+        if let Some(mut u) = self.active.take() {
+            u.stage = stage;
+            u.acknowledged.clear();
+            let number = u.number;
+            self.active = Some(u);
+            self.emit(Output::StageEntered {
+                update: number,
+                stage,
+            });
+        }
+    }
+
+    fn apply_update(&mut self, spec: UpdateSpec, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            old(self).active.is_some() ==> final(self).spec_view() == old(self).spec_view(),
+            old(self).active.is_none() ==> match &spec.form {
+                UpdateForm::Generation => spec_updater_start_generation(
+                    old(self).spec_view(),
+                    final(self).spec_view(),
+                    spec.number,
+                ),
+                UpdateForm::Epoch(plan) => spec_updater_start_epoch(
+                    old(self).spec_view(),
+                    final(self).spec_view(),
+                    spec.number,
+                    plan.epoch,
+                ),
+            },
+    {
+        if self.active.is_some() {
+            self.emit(Output::RefusedInProgress);
+            return;
+        }
+        self.trial_observing = false;
+        let is_gen = match &spec.form {
+            UpdateForm::Generation => true,
+            UpdateForm::Epoch(_) => false,
+        };
+        let ghost spec_target_epoch: u64 = match &spec.form {
+            UpdateForm::Generation => spec.serving_epoch,
+            UpdateForm::Epoch(plan) => plan.epoch,
+        };
+        let form = match spec.form {
+            UpdateForm::Generation => ActiveForm::Generation,
+            UpdateForm::Epoch(mut plan) => {
+                u64_vec_extend(&mut plan.retire, self.retire.as_slice());
+                self.retire.clear();
+                let kept = plan.keeps;
+                ActiveForm::Epoch(Box::new(EpochTrial {
+                    plan: *plan,
+                    targets: Vec::new(),
+                    build: None,
+                    kept,
+                    host_refused: Vec::new(),
+                    moved_bytes: 0,
+                    generation: None,
+                    parked: Vec::new(),
+                    serving: Vec::new(),
+                    draining: false,
+                    drained: Vec::new(),
+                    targets_draining: false,
+                    target_left: Vec::new(),
+                    previous_stopped: false,
+                    previous_exited: Vec::new(),
+                    weights_kept: Vec::new(),
+                    relaunch_due: Vec::new(),
+                    claimed: false,
+                }))
+            }
+        };
+
+        let mut i: usize = 0;
+        while i < spec.nodes.len()
+            invariant
+                0 <= i <= spec.nodes@.len(),
+                self.outputs.wf(),
+                records_wf(self.records@),
+                unavail_wf(self.unavailable@),
+                self.ended@ == old(self).ended@,
+                self.active.is_none(),
+                self.continuation.is_none(),
+                !self.trial_observing,
+            decreases spec.nodes@.len() - i,
+        {
+            self.emit(Output::Adopt {
+                host: clone_string(&spec.nodes[i].host),
+                group: clone_string(&spec.group),
+                rank: spec.nodes[i].rank,
+                launch: spec.nodes[i].launch,
+            });
+            i = i + 1;
+        }
+
+        if let ActiveForm::Epoch(t) = &form {
+            let epoch = t.plan.epoch;
+            let modules = clone_string(&t.plan.modules);
+            records_insert(
+                &mut self.records,
+                epoch,
+                EpochRecord {
+                    status: EpochStatus::Preparing,
+                    modules,
+                    previous: None,
+                    generation: None,
+                },
+            );
+            self.emit(Output::EpochRecorded {
+                epoch,
+                status: EpochStatus::Preparing,
+                generation: None,
+                build: None,
+            });
+        }
+
+        let number = spec.number;
+        let active = ActiveUpdate {
+            number,
+            digest: spec.digest,
+            serving_epoch: spec.serving_epoch,
+            group: spec.group,
+            target_modules: spec.target_modules,
+            has_package_source: spec.has_package_source,
+            stage: Stage::Preparing,
+            form,
+            nodes: spec.nodes,
+            acknowledged: Vec::new(),
+            back: false,
+            failure: None,
+            commit_asked: false,
+            rollback_asked: None,
+            trial_ns: spec.trial_ns,
+            switch_began_ns: None,
+            switched_in_ns: None,
+            trial_began_ns: None,
+            uncompared: Vec::new(),
+            claim_failed: None,
+        };
+        self.active = Some(active);
+        self.emit(Output::StageEntered {
+            update: number,
+            stage: Stage::Preparing,
+        });
+
+        if is_gen {
+            self.prepare_generation(now_ns);
+        } else {
+            self.prepare_epoch(now_ns);
+        }
+        proof {
+            self.lemma_wf_implies_spec_inv();
+            if !is_gen {
+                assert(self.spec_view().records.contains_key(spec_target_epoch));
+            }
+        }
+    }
+
+    fn prepare_generation(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            final(self).active == old(self).active,
+            final(self).records == old(self).records,
+            final(self).ended == old(self).ended,
+            final(self).trial_observing == old(self).trial_observing,
+    {
+        let copy_hosts = match &self.active {
+            Some(u) if u.has_package_source => Self::node_hosts(u.nodes.as_slice()),
+            _ => Vec::new(),
+        };
+        if !copy_hosts.is_empty() {
+            let first = clone_string(&copy_hosts[0]);
+            self.continuation = Some(Continuation::CopySources {
+                hosts: copy_hosts,
+                next_index: 1,
+                now_ns,
+            });
+            self.emit(Output::CopySource { host: first });
+            return;
+        }
+        self.send_prepare_commands();
+    }
+
+    fn send_prepare_commands(&mut self)
+        requires
+            old(self).outputs.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).records == old(self).records,
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+    {
+        let nodes = match &self.active {
+            Some(u) => clone_nodes(u.nodes.as_slice()),
+            None => Vec::new(),
+        };
+        let mut i: usize = 0;
+        while i < nodes.len()
+            invariant
+                0 <= i <= nodes@.len(),
+                self.outputs.wf(),
+                self.records == old(self).records,
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+            decreases nodes@.len() - i,
+        {
+            self.emit(Output::Command {
+                host: clone_string(&nodes[i].host),
+                launch: nodes[i].launch,
+                command: EngineCommand::Prepare,
+            });
+            i = i + 1;
+        }
+    }
+
+    fn prepare_epoch(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form {
+                ActiveForm::Epoch(t) => t.targets@.len() == 0,
+                _ => false,
+            },
+        ensures
+            final(self).wf(),
+            final(self).active.is_some(),
+            final(self).active.unwrap().number == old(self).active.unwrap().number,
+            final(self).active.unwrap().stage == Stage::Preparing,
+            !final(self).active.unwrap().back,
+            match (&old(self).active.unwrap().form, &final(self).active.unwrap().form) {
+                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                _ => false,
+            },
+            final(self).records == old(self).records,
+            final(self).ended == old(self).ended,
+            final(self).trial_observing == old(self).trial_observing,
+    {
+        let (group, launches) = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => (
+                    clone_string(&u.group),
+                    clone_target_launches(t.plan.launches.as_slice()),
+                ),
+                ActiveForm::Generation => return,
+            },
+            None => return,
+        };
+        if !launches.is_empty() {
+            let host = clone_string(&launches[0].host);
+            let rank = launches[0].rank;
+            let launch = launches[0].launch;
+            self.continuation = Some(Continuation::SpawnTargets {
+                next_index: 0,
+                launches,
+                now_ns,
+            });
+            self.emit(Output::Spawn {
+                index: 0,
+                host,
+                group,
+                rank,
+                launch,
+            });
+        } else {
+            self.claim_prepared_epoch(now_ns);
+        }
+    }
+
+    fn claim_prepared_epoch(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Epoch(_) => true, _ => false },
+        ensures
+            final(self).wf(),
+            final(self).active.is_some(),
+            final(self).active.unwrap().number == old(self).active.unwrap().number,
+            final(self).active.unwrap().stage == Stage::Preparing,
+            !final(self).active.unwrap().back,
+            match (&old(self).active.unwrap().form, &final(self).active.unwrap().form) {
+                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) =>
+                    t2.plan.epoch == t1.plan.epoch && t2.targets@.len() == t1.targets@.len(),
+                _ => false,
+            },
+            final(self).continuation.is_none()
+                || final(self).spec_view().continuation == SpecContinuation::ClaimPrepare,
+            final(self).records == old(self).records,
+            final(self).ended == old(self).ended,
+            final(self).trial_observing == old(self).trial_observing,
+    {
+        let (hosts, epoch, targets, retire, serving) = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => {
+                    let mut srv = clone_nodes(u.nodes.as_slice());
+                    let bys = clone_nodes(t.plan.bystanders.as_slice());
+                    let mut bi: usize = 0;
+                    while bi < bys.len()
+                        invariant
+                            0 <= bi <= bys@.len(),
+                        decreases bys@.len() - bi,
+                    {
+                        srv.push(clone_node(&bys[bi]));
+                        bi = bi + 1;
+                    }
+                    (
+                        Self::hosts(u),
+                        t.plan.epoch,
+                        clone_nodes(t.targets.as_slice()),
+                        clone_u64_vec(t.plan.retire.as_slice()),
+                        srv,
+                    )
+                }
+                ActiveForm::Generation => return,
+            },
+            None => return,
+        };
+        let steps = Self::build_claim_steps(
+            hosts.as_slice(),
+            epoch,
+            targets.as_slice(),
+            retire.as_slice(),
+            &[],
+            0,
+        );
+        self.start_claim_seq(
+            steps,
+            ClaimFinish::Prepare {
+                retire,
+                serving,
+                hosts,
+                now_ns,
+            },
+        );
+    }
+
+    fn reply_source_copied(
+        &mut self,
+        hosts: Vec<String>,
+        next_index: usize,
+        now_ns: u64,
+        ok: bool,
+        reason: String,
+    )
+        requires
+            old(self).outputs.wf(),
+            records_wf(old(self).records@),
+            unavail_wf(old(self).unavailable@),
+            old(self).ended@.len() <= ENDED_KEPT,
+            forall|i: int| 0 <= i < old(self).ended@.len() ==> (#[trigger] old(self).ended@[i]).1.spec_ended(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            next_index <= hosts@.len(),
+            !old(self).active.unwrap().back,
+            old(self).active.unwrap().stage == Stage::Preparing || old(self).active.unwrap().stage == Stage::Abandoned,
+            old(self).trial_observing ==> old(self).active.unwrap().stage.spec_ended(),
+            idx_set_wf(old(self).active.unwrap().acknowledged@, old(self).active.unwrap().nodes@.len()),
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            spec_updater_inv(final(self).spec_view()),
+            ({
+                let u = old(self).spec_view().active.unwrap();
+                ||| (final(self).active.is_some()
+                    && final(self).spec_view().active.unwrap().number == u.number
+                    && !final(self).spec_view().active.unwrap().is_epoch
+                    && final(self).spec_view().active.unwrap().stage == Stage::Preparing
+                    && !final(self).spec_view().active.unwrap().back
+                    && (final(self).spec_view().continuation == SpecContinuation::CopySources
+                        || final(self).spec_view().continuation == SpecContinuation::None)
+                    && final(self).spec_view().ended == old(self).spec_view().ended)
+                ||| (final(self).active.is_none()
+                    && !final(self).trial_observing
+                    && final(self).continuation.is_none()
+                    && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+            }),
+    {
+        if self.active_is_ended() {
+            self.finish_if_ended(now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        if !ok {
+            if let Some(mut u) = self.active.take() {
+                u.failure = Some(Failure::new(FailureKind::PrepareFailed, reason));
+                self.active = Some(u);
+            }
+            self.set_stage_and_emit(Stage::Abandoned);
+            self.finish_if_ended(now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        if next_index < hosts.len() {
+            let next_host = clone_string(&hosts[next_index]);
+            self.continuation = Some(Continuation::CopySources {
+                hosts,
+                next_index: next_index + 1,
+                now_ns,
+            });
+            self.emit(Output::CopySource { host: next_host });
+        } else {
+            self.send_prepare_commands();
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn reply_spawned(
+        &mut self,
+        next_index: usize,
+        launches: Vec<TargetLaunch>,
+        now_ns: u64,
+        ok: bool,
+        reason: String,
+    )
+        requires
+            old(self).outputs.wf(),
+            records_wf(old(self).records@),
+            unavail_wf(old(self).unavailable@),
+            old(self).ended@.len() <= ENDED_KEPT,
+            forall|i: int| 0 <= i < old(self).ended@.len() ==> (#[trigger] old(self).ended@[i]).1.spec_ended(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            next_index < launches@.len(),
+            !old(self).active.unwrap().back,
+            old(self).active.unwrap().stage == Stage::Preparing || old(self).active.unwrap().stage == Stage::Abandoned,
+            old(self).trial_observing ==> old(self).active.unwrap().stage.spec_ended(),
+            idx_set_wf(old(self).active.unwrap().acknowledged@, old(self).active.unwrap().nodes@.len()),
+            match &old(self).active.unwrap().form {
+                ActiveForm::Epoch(t) => {
+                    &&& t.targets@.len() <= t.plan.launches@.len()
+                    &&& next_index == t.targets@.len()
+                    &&& launches@.len() == t.plan.launches@.len()
+                    &&& idx_set_wf(t.parked@, t.targets@.len())
+                    &&& idx_set_wf(t.serving@, t.targets@.len())
+                    &&& idx_set_wf(t.target_left@, t.targets@.len())
+                    &&& idx_set_wf(t.drained@, old(self).active.unwrap().nodes@.len())
+                    &&& idx_set_wf(t.previous_exited@, old(self).active.unwrap().nodes@.len())
+                    &&& idx_set_wf(t.weights_kept@, old(self).active.unwrap().nodes@.len())
+                    &&& idx_set_wf(t.relaunch_due@, old(self).active.unwrap().nodes@.len())
+                    &&& records_dom(old(self).records@).contains(t.plan.epoch)
+                }
+                ActiveForm::Generation => false,
+            },
+        ensures
+            final(self).wf(),
+            spec_updater_inv(final(self).spec_view()),
+            ({
+                let u = old(self).spec_view().active.unwrap();
+                ||| (final(self).active.is_some()
+                    && final(self).spec_view().active.unwrap().number == u.number
+                    && final(self).spec_view().active.unwrap().is_epoch
+                    && final(self).spec_view().active.unwrap().target_epoch == u.target_epoch
+                    && !final(self).spec_view().active.unwrap().back
+                    && final(self).spec_view().ended == old(self).spec_view().ended
+                    && (
+                        (final(self).spec_view().active.unwrap().stage == Stage::Preparing
+                            && final(self).spec_view().active.unwrap().targets_len >= u.targets_len
+                            && (final(self).spec_view().continuation == SpecContinuation::SpawnTargets
+                                || final(self).spec_view().continuation == SpecContinuation::ClaimPrepare
+                                || final(self).spec_view().continuation == SpecContinuation::None))
+                        || (final(self).spec_view().active.unwrap().stage == Stage::Abandoned
+                            && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon)
+                    ))
+                ||| (final(self).active.is_none()
+                    && !final(self).trial_observing
+                    && final(self).continuation.is_none()
+                    && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+            }),
+    {
+        if self.active_is_ended() {
+            self.finish_if_ended(now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        if !ok {
+            self.abandon(Failure::new(FailureKind::SpawnFailed, reason), now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        let l = &launches[next_index];
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                t.targets.push(Node::new(
+                    clone_string(&l.host),
+                    l.rank,
+                    l.launch,
+                    l.head,
+                    clone_scopes(l.scopes.as_slice()),
+                    clone_string(&l.layout),
+                    l.epoch,
+                ));
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        let launch_count = launches.len();
+        let next = next_index + 1;
+        if next < launch_count {
+            let host = clone_string(&launches[next].host);
+            let rank = launches[next].rank;
+            let launch = launches[next].launch;
+            let group = match &self.active {
+                Some(u) => clone_string(&u.group),
+                None => String::new(),
+            };
+            self.continuation = Some(Continuation::SpawnTargets {
+                next_index: next,
+                launches,
+                now_ns,
+            });
+            self.emit(Output::Spawn {
+                index: next,
+                host,
+                group,
+                rank,
+                launch,
+            });
+        } else {
+            self.claim_prepared_epoch(now_ns);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn reply_claimed(
+        &mut self,
+        steps: Vec<ClaimStep>,
+        mut cursor: usize,
+        mut first_error: Option<String>,
+        finish: ClaimFinish,
+        ok: bool,
+        reason: String,
+    )
+        requires
+            old(self).claim_ready_wf(&finish),
+            cursor < steps@.len(),
+        ensures
+            final(self).wf(),
+            spec_updater_inv(final(self).spec_view()),
+            ({
+                let u = old(self).spec_view().active.unwrap();
+                match &finish {
+                    ClaimFinish::Prepare { .. } => {
+                        ||| (final(self).spec_view() == (SpecUpdater {
+                            continuation: SpecContinuation::ClaimPrepare,
+                            ..old(self).spec_view()
+                        }))
+                        ||| (final(self).active.is_some()
+                            && final(self).spec_view().active.unwrap().number == u.number
+                            && final(self).spec_view().active.unwrap().is_epoch
+                            && final(self).spec_view().active.unwrap().target_epoch == u.target_epoch
+                            && !final(self).spec_view().active.unwrap().back
+                            && final(self).spec_view().ended == old(self).spec_view().ended
+                            && (
+                                (final(self).spec_view().active.unwrap().stage == Stage::Preparing
+                                    && (final(self).spec_view().continuation == SpecContinuation::ClaimPrepare
+                                        || final(self).spec_view().continuation == SpecContinuation::None))
+                                || (final(self).spec_view().active.unwrap().stage == Stage::Abandoned
+                                    && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon)
+                            ))
+                        ||| (final(self).active.is_none()
+                            && !final(self).trial_observing
+                            && final(self).continuation.is_none()
+                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+                    }
+                    ClaimFinish::Abandon { .. } => {
+                        ||| (final(self).active.is_some()
+                            && final(self).spec_view().active.unwrap().number == u.number
+                            && final(self).spec_view().active.unwrap().is_epoch
+                            && final(self).spec_view().active.unwrap().target_epoch == u.target_epoch
+                            && final(self).spec_view().active.unwrap().stage == Stage::Abandoned
+                            && !final(self).spec_view().active.unwrap().back
+                            && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
+                            && final(self).spec_view().ended == old(self).spec_view().ended)
+                        ||| (final(self).active.is_none()
+                            && !final(self).trial_observing
+                            && final(self).continuation.is_none()
+                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+                    }
+                    ClaimFinish::Commit { .. } => {
+                        ||| (final(self).active.is_some()
+                            && final(self).spec_view().active.unwrap().number == u.number
+                            && final(self).spec_view().active.unwrap().is_epoch
+                            && final(self).spec_view().active.unwrap().target_epoch == u.target_epoch
+                            && final(self).spec_view().active.unwrap().stage == Stage::Committed
+                            && !final(self).spec_view().active.unwrap().back
+                            && final(self).spec_view().continuation == SpecContinuation::ClaimCommit
+                            && final(self).spec_view().ended == old(self).spec_view().ended)
+                        ||| (final(self).active.is_none()
+                            && !final(self).trial_observing
+                            && final(self).continuation.is_none()
+                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed)))
+                    }
+                    ClaimFinish::Rollback { .. } => {
+                        ||| (final(self).active.is_some()
+                            && final(self).spec_view().active.unwrap().number == u.number
+                            && final(self).spec_view().active.unwrap().is_epoch
+                            && final(self).spec_view().active.unwrap().target_epoch == u.target_epoch
+                            && final(self).spec_view().active.unwrap().stage == Stage::Switching
+                            && final(self).spec_view().active.unwrap().back
+                            && final(self).spec_view().continuation == SpecContinuation::ClaimRollback
+                            && final(self).spec_view().ended == old(self).spec_view().ended)
+                        ||| (final(self).active.is_none()
+                            && !final(self).trial_observing
+                            && final(self).continuation.is_none()
+                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack)))
+                    }
+                }
+            }),
+    {
+        let n = steps.len();
+        let completed_stop = steps[cursor].stop_on_error;
+        let completed_batch = steps[cursor].batch;
+        cursor = cursor + 1;
+        if !ok {
+            if first_error.is_none() {
+                first_error = Some(reason);
+            }
+            if completed_stop {
+                while cursor < n && steps[cursor].batch == completed_batch
+                    invariant
+                        0 <= cursor <= n,
+                        n == steps@.len(),
+                    decreases n - cursor,
+                {
+                    cursor = cursor + 1;
+                }
+            }
+        }
+        if cursor < n {
+            let output = Output::Claim {
+                host: clone_string(&steps[cursor].host),
+                epoch: steps[cursor].epoch,
+                scopes: clone_scopes(steps[cursor].scopes.as_slice()),
+                retire: clone_u64_vec(steps[cursor].retire.as_slice()),
+                release: clone_scopes(steps[cursor].release.as_slice()),
+            };
+            self.continuation = Some(Continuation::ClaimSeq {
+                steps,
+                cursor,
+                first_error,
+                finish,
+            });
+            self.emit(output);
+            proof { self.lemma_wf_implies_spec_inv(); }
+        } else {
+            self.complete_claim_seq(first_error, finish);
+        }
+    }
+
+    fn reply_weights_kept(
+        &mut self,
+        host: String,
+        moved_bytes: u64,
+        refused: String,
+        error: Option<String>,
+    )
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                match error {
+                    None => {
+                        t.moved_bytes = sat_add(t.moved_bytes, moved_bytes);
+                        if !refused.is_empty() {
+                            t.kept = KeepPrevious::Weights;
+                            t.host_refused.push(fmt_host_msg(host.as_str(), refused.as_str()));
+                        }
+                    }
+                    Some(reason) => {
+                        if keep_previous_eq(t.plan.keeps, KeepPrevious::Host) {
+                            t.kept = KeepPrevious::Weights;
+                        }
+                        t.host_refused.push(fmt_host_msg(host.as_str(), reason.as_str()));
+                    }
+                }
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn handle_effect_reply(&mut self, reply: EffectReply)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_effect_reply(old(self).spec_view(), final(self).spec_view()),
+    {
+        let cont = self.continuation.take();
+        match (cont, reply) {
+            (
+                Some(Continuation::CopySources {
+                    hosts,
+                    next_index,
+                    now_ns,
+                }),
+                EffectReply::SourceCopied { ok, reason },
+            ) => {
+                self.reply_source_copied(hosts, next_index, now_ns, ok, reason);
+            }
+            (
+                Some(Continuation::SpawnTargets {
+                    next_index,
+                    launches,
+                    now_ns,
+                }),
+                EffectReply::Spawned { ok, reason },
+            ) => {
+                self.reply_spawned(next_index, launches, now_ns, ok, reason);
+            }
+            (
+                Some(Continuation::ClaimSeq {
+                    steps,
+                    cursor,
+                    first_error,
+                    finish,
+                }),
+                EffectReply::Claimed { ok, reason },
+            ) => {
+                self.reply_claimed(steps, cursor, first_error, finish, ok, reason);
+            }
+            (
+                other,
+                EffectReply::WeightsKept {
+                    host,
+                    moved_bytes,
+                    refused,
+                    error,
+                },
+            ) => {
+                self.continuation = other;
+                self.reply_weights_kept(host, moved_bytes, refused, error);
+            }
+            (other, _) => {
+                self.continuation = other;
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+        }
+    }
+
+    fn handle_events(&mut self, events: Vec<EngineEvent>, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_events(old(self).spec_view(), final(self).spec_view()),
+    {
+        if self.active.is_none() {
+            let mut i: usize = 0;
+            while i < events.len()
+                invariant
+                    0 <= i <= events@.len(),
+                    self.wf(),
+                    self.spec_view() == old(self).spec_view(),
+                decreases events@.len() - i,
+            {
+                if let EngineEvent::Report {
+                    host,
+                    launch,
+                    report: EngineReport::RoomWanted { id, .. },
+                } = &events[i]
+                {
+                    self.emit(Output::Command {
+                        host: clone_string(host),
+                        launch: *launch,
+                        command: EngineCommand::Room {
+                            id: *id,
+                            refused: "no epoch update prepares this engine".to_owned(),
+                        },
+                    });
+                }
+                i = i + 1;
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+
+        let ghost pre_view = self.spec_view();
+        let mut i: usize = 0;
+        while i < events.len()
+            invariant
+                0 <= i <= events@.len(),
+                self.wf(),
+                spec_updater_same_or_settled(pre_view, self.spec_view()),
+            decreases events@.len() - i,
+        {
+            if self.active.is_none() || self.active_is_ended() {
+                break;
+            }
+            match &events[i] {
+                EngineEvent::Hello {
+                    host,
+                    launch,
+                    build,
+                } => self.handle_hello(host.as_str(), *launch, clone_string(build), now_ns),
+                EngineEvent::Report {
+                    host,
+                    launch,
+                    report,
+                } => {
+                    let rep = Self::clone_engine_report(report);
+                    self.handle_report(host.as_str(), *launch, rep, now_ns);
+                }
+                EngineEvent::Exit {
+                    host,
+                    launch,
+                    status,
+                    reason,
+                } => self.handle_exit(host.as_str(), *launch, status.as_str(), reason.as_str(), now_ns),
+            }
+            i = i + 1;
+        }
+        self.progress(now_ns);
+        self.finish_if_ended(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn clone_engine_report(r: &EngineReport) -> EngineReport {
+        match r {
+            EngineReport::Prepared { generation, uncompared } => EngineReport::Prepared {
+                generation: *generation,
+                uncompared: clone_string_vec(uncompared.as_slice()),
+            },
+            EngineReport::PrepareFailed { reason } => EngineReport::PrepareFailed {
+                reason: clone_string(reason),
+            },
+            EngineReport::Switched { generation } => EngineReport::Switched {
+                generation: *generation,
+            },
+            EngineReport::RolledBack { reason } => EngineReport::RolledBack {
+                reason: clone_string(reason),
+            },
+            EngineReport::Parked { generation, shares_regions } => EngineReport::Parked {
+                generation: *generation,
+                shares_regions: *shares_regions,
+            },
+            EngineReport::Serving { generation } => EngineReport::Serving {
+                generation: *generation,
+            },
+            EngineReport::Drained { epoch } => EngineReport::Drained { epoch: *epoch },
+            EngineReport::Shrunk { host } => EngineReport::Shrunk {
+                host: clone_string(host),
+            },
+            EngineReport::RoomWanted { id, devices } => {
+                let mut devs: Vec<([u8; 16], u64)> = Vec::new();
+                let mut i: usize = 0;
+                while i < devices.len()
+                    invariant
+                        0 <= i <= devices@.len(),
+                    decreases devices@.len() - i,
+                {
+                    devs.push(devices[i]);
+                    i = i + 1;
+                }
+                EngineReport::RoomWanted {
+                    id: *id,
+                    devices: devs,
+                }
+            }
+            EngineReport::Fault(f) => EngineReport::Fault(clone_failure(f)),
+        }
+    }
+
+    fn handle_hello(&mut self, host: &str, launch: u64, build: String, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let valid_target = match &self.active {
+            Some(u) => {
+                stage_eq(u.stage, Stage::Preparing)
+                    && match Self::node_of(u, host, launch) {
+                        Some((_, true)) => true,
+                        _ => false,
+                    }
+            }
+            None => false,
+        };
+        if !valid_target {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        let mut mismatch_reason: Option<String> = None;
+        let mut recorded_out: Option<(u64, Option<u64>, String)> = None;
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                match &t.build {
+                    Some(expected) => {
+                        if !str_eq(expected.as_str(), build.as_str()) {
+                            mismatch_reason = Some(fmt_build_mismatch(host, build.as_str(), expected.as_str()));
+                        }
+                    }
+                    None => {
+                        let epoch = t.plan.epoch;
+                        let generation = t.generation;
+                        t.build = Some(clone_string(&build));
+                        recorded_out = Some((epoch, generation, build));
+                    }
+                }
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        if let Some(reason) = mismatch_reason {
+            self.abandon(Failure::new(FailureKind::BuildMismatch, reason), now_ns);
+        } else if let Some((epoch, generation, b)) = recorded_out {
+            self.emit(Output::EpochRecorded {
+                epoch,
+                status: EpochStatus::Preparing,
+                generation,
+                build: Some(b),
+            });
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn handle_report(&mut self, host: &str, launch: u64, report: EngineReport, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let lookup = match &self.active {
+            Some(u) => Self::node_of(u, host, launch),
+            None => None,
+        };
+        let (index, is_target) = match lookup {
+            Some(pair) => pair,
+            None => {
+                if let EngineReport::RoomWanted { id, .. } = report {
+                    self.emit(Output::Command {
+                        host: host.to_owned(),
+                        launch,
+                        command: EngineCommand::Room {
+                            id,
+                            refused: "the engine is no target of the update".to_owned(),
+                        },
+                    });
+                }
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        if !is_target {
+            if let EngineReport::RoomWanted { id, .. } = report {
+                self.emit(Output::Command {
+                    host: host.to_owned(),
+                    launch,
+                    command: EngineCommand::Room {
+                        id,
+                        refused: "a serving engine is given no room by its own update".to_owned(),
+                    },
+                });
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        }
+        let is_gen = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(_) => false,
+            },
+            None => false,
+        };
+        if is_gen {
+            self.generation_report(index, report, now_ns);
+        } else if is_target {
+            self.target_report(index, report, now_ns);
+        } else {
+            self.previous_report(index, report);
+        }
+    }
+
+    fn generation_report(&mut self, node: usize, report: EngineReport, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+            node < old(self).active.unwrap().nodes@.len(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let (stage, back) = match &self.active {
+            Some(u) => (u.stage, u.back),
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        match (stage, back, report) {
+            (
+                Stage::Preparing,
+                _,
+                EngineReport::Prepared {
+                    generation,
+                    uncompared,
+                },
+            ) => {
+                if let Some(mut u) = self.active.take() {
+                    let mut i: usize = 0;
+                    while i < uncompared.len()
+                        invariant
+                            0 <= i <= uncompared@.len(),
+                        decreases uncompared@.len() - i,
+                    {
+                        u.uncompared.push(clone_string(&uncompared[i]));
+                        i = i + 1;
+                    }
+                    let mut n = clone_node(&u.nodes[node]);
+                    n.generation = Some(generation);
+                    u.nodes.set(node, n);
+                    let ghost nlen = u.nodes@.len();
+                    let _ = idx_set_insert(&mut u.acknowledged, node, Ghost(nlen));
+                    self.active = Some(u);
+                }
+            }
+            (Stage::Preparing, _, EngineReport::PrepareFailed { reason }) => {
+                self.abandon(Failure::new(FailureKind::PrepareFailed, reason), now_ns);
+            }
+            (Stage::Preparing, _, EngineReport::Fault(failure)) => {
+                self.abandon(failure, now_ns);
+            }
+            (Stage::Switching, false, EngineReport::Switched { .. }) => {
+                if let Some(mut u) = self.active.take() {
+                    let ghost nlen = u.nodes@.len();
+                    let _ = idx_set_insert(&mut u.acknowledged, node, Ghost(nlen));
+                    self.active = Some(u);
+                }
+            }
+            (Stage::Switching, false, EngineReport::RolledBack { reason })
+            | (Stage::Trial, _, EngineReport::RolledBack { reason }) => {
+                self.roll_back(
+                    Failure::new(FailureKind::RolledBack, reason),
+                    Some(node),
+                    now_ns,
+                );
+            }
+            (Stage::Switching, true, EngineReport::RolledBack { .. }) => {
+                if let Some(mut u) = self.active.take() {
+                    let ghost nlen = u.nodes@.len();
+                    let _ = idx_set_insert(&mut u.acknowledged, node, Ghost(nlen));
+                    self.active = Some(u);
+                }
+            }
+            (Stage::Switching, false, EngineReport::Fault(failure))
+            | (Stage::Trial, _, EngineReport::Fault(failure)) => {
+                self.roll_back(failure, None, now_ns);
+            }
+            _ => {}
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn target_report(&mut self, target: usize, report: EngineReport, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            match &old(self).active.unwrap().form {
+                ActiveForm::Epoch(t) => target < t.targets@.len(),
+                ActiveForm::Generation => false,
+            },
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let (stage, back) = match &self.active {
+            Some(u) => (u.stage, u.back),
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        match (stage, back, report) {
+            (
+                Stage::Preparing,
+                _,
+                EngineReport::Parked {
+                    generation,
+                    shares_regions,
+                },
+            ) => {
+                let mut epoch_update: Option<(u64, Option<String>)> = None;
+                if let Some(mut u) = self.active.take() {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        let mut tgt = clone_node(&t.targets[target]);
+                        tgt.generation = Some(generation);
+                        tgt.shares = shares_regions;
+                        t.targets.set(target, tgt);
+                        t.generation = Some(generation);
+                        let ghost tlen = t.targets@.len();
+                        let _ = idx_set_insert(&mut t.parked, target, Ghost(tlen));
+                        epoch_update = Some((t.plan.epoch, clone_opt_string(&t.build)));
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    self.active = Some(u);
+                }
+                if let Some((epoch, build)) = epoch_update {
+                    if let Some(ridx) = records_find(&self.records, epoch) {
+                        let mut rec = clone_epoch_record(&self.records[ridx].1);
+                        rec.generation = Some(generation);
+                        records_insert(&mut self.records, epoch, rec);
+                    }
+                    self.emit(Output::EpochRecorded {
+                        epoch,
+                        status: EpochStatus::Preparing,
+                        generation: Some(generation),
+                        build,
+                    });
+                }
+            }
+            (s, _, EngineReport::RoomWanted { id, .. }) if !stage_eq(s, Stage::Preparing) => {
+                let info = match &self.active {
+                    Some(u) => match &u.form {
+                        ActiveForm::Epoch(t) => Some((clone_string(&t.targets[target].host), t.targets[target].launch)),
+                        ActiveForm::Generation => None,
+                    },
+                    None => None,
+                };
+                if let Some((host, launch)) = info {
+                    self.emit(Output::Command {
+                        host,
+                        launch,
+                        command: EngineCommand::Room {
+                            id,
+                            refused: "the update no longer prepares its targets".to_owned(),
+                        },
+                    });
+                }
+            }
+            (Stage::Preparing, _, EngineReport::RoomWanted { id, devices }) => {
+                let req = match &self.active {
+                    Some(u) => match &u.form {
+                        ActiveForm::Epoch(t) => Some(RoomRequest {
+                            update: u.number,
+                            host: clone_string(&t.targets[target].host),
+                            launch: t.targets[target].launch,
+                            id,
+                            devices,
+                        }),
+                        ActiveForm::Generation => None,
+                    },
+                    None => None,
+                };
+                if let Some(req) = req {
+                    self.emit(Output::AskRoom(req));
+                }
+            }
+            (Stage::Preparing, _, EngineReport::Fault(failure)) => {
+                self.abandon(
+                    Failure::new(FailureKind::PrepareFailed, failure.reason),
+                    now_ns,
+                );
+            }
+            (Stage::Preparing, _, EngineReport::PrepareFailed { reason }) => {
+                self.abandon(Failure::new(FailureKind::PrepareFailed, reason), now_ns);
+            }
+            (Stage::Switching, false, EngineReport::Serving { generation: held }) => {
+                let mismatch = match &self.active {
+                    Some(u) => match &u.form {
+                        ActiveForm::Epoch(t) => match t.generation {
+                            Some(expected) if expected != held => Some(fmt_stale_modules(
+                                t.targets[target].host.as_str(),
+                                held,
+                                expected,
+                            )),
+                            _ => None,
+                        },
+                        ActiveForm::Generation => None,
+                    },
+                    None => None,
+                };
+                if let Some(reason) = mismatch {
+                    self.roll_back(
+                        Failure::new(FailureKind::StaleModules, reason),
+                        Some(target),
+                        now_ns,
+                    );
+                } else {
+                    let mut serve_epoch: Option<u64> = None;
+                    if let Some(mut u) = self.active.take() {
+                        if let ActiveForm::Epoch(mut t) = u.form {
+                            let first = t.serving.is_empty();
+                            let ghost tlen = t.targets@.len();
+                            let _ = idx_set_insert(&mut t.serving, target, Ghost(tlen));
+                            if first {
+                                serve_epoch = Some(t.plan.epoch);
+                            }
+                            u.form = ActiveForm::Epoch(t);
+                        }
+                        self.active = Some(u);
+                    }
+                    if let Some(epoch) = serve_epoch {
+                        self.emit(Output::Serve { epoch });
+                    }
+                }
+            }
+            (Stage::Switching, true, EngineReport::Drained { .. }) => {
+                if let Some(mut u) = self.active.take() {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        let ghost tlen = t.targets@.len();
+                        let _ = idx_set_insert(&mut t.target_left, target, Ghost(tlen));
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    self.active = Some(u);
+                }
+            }
+            (Stage::Switching, true, EngineReport::Shrunk { host }) => {
+                let mut growing: Vec<Node> = Vec::new();
+                if let Some(u) = &self.active {
+                    if let ActiveForm::Epoch(t) = &u.form {
+                        let mut i: usize = 0;
+                        while i < u.nodes.len()
+                            invariant
+                                0 <= i <= u.nodes@.len(),
+                            decreases u.nodes@.len() - i,
+                        {
+                            if drains_across(&u.nodes[i], t.targets.as_slice(), t.plan.target_layouts.as_slice()) {
+                                growing.push(clone_node(&u.nodes[i]));
+                            }
+                            i = i + 1;
+                        }
+                    }
+                }
+                let mut hvec: Vec<String> = Vec::new();
+                hvec.push(host);
+                self.emit_grow_on(hvec.as_slice(), growing.as_slice());
+            }
+            (Stage::Switching, true, EngineReport::Fault(_)) => {
+                let mut stop: Option<(String, u64)> = None;
+                if let Some(mut u) = self.active.take() {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        let ghost tlen = t.targets@.len();
+                        if idx_set_insert(&mut t.target_left, target, Ghost(tlen)) {
+                            stop = Some((clone_string(&u.group), t.targets[target].launch));
+                        }
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    self.active = Some(u);
+                }
+                if let Some((group, launch)) = stop {
+                    self.emit(Output::Stop { group, launch });
+                }
+            }
+            (Stage::Switching, false, EngineReport::Fault(failure))
+            | (Stage::Trial, _, EngineReport::Fault(failure)) => {
+                self.roll_back(failure, Some(target), now_ns);
+            }
+            _ => {}
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn previous_report(&mut self, node: usize, report: EngineReport)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            node < old(self).active.unwrap().nodes@.len(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let (stage, back) = match &self.active {
+            Some(u) => (u.stage, u.back),
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        match (stage, back, report) {
+            (Stage::Switching, back, EngineReport::Drained { epoch }) => {
+                let mut should_promote = false;
+                if let Some(mut u) = self.active.take() {
+                    if u.nodes[node].epoch == epoch {
+                        if let ActiveForm::Epoch(mut t) = u.form {
+                            let ghost nlen = u.nodes@.len();
+                            let _ = idx_set_insert(&mut t.drained, node, Ghost(nlen));
+                            should_promote = back && !idx_set_contains(&t.relaunch_due, node);
+                            u.form = ActiveForm::Epoch(t);
+                        }
+                    }
+                    self.active = Some(u);
+                }
+                if should_promote {
+                    self.promote_previous(node);
+                }
+            }
+            (Stage::Switching, true, EngineReport::Serving { .. }) => {
+                self.previous_serves(node);
+            }
+            (Stage::Switching | Stage::Trial, false, EngineReport::Shrunk { host }) => {
+                let mut growing: Vec<Node> = Vec::new();
+                if let Some(u) = &self.active {
+                    if let ActiveForm::Epoch(t) = &u.form {
+                        let mut i: usize = 0;
+                        while i < t.targets.len()
+                            invariant
+                                0 <= i <= t.targets@.len(),
+                            decreases t.targets@.len() - i,
+                        {
+                            if grows_across(&t.targets[i], t.targets.as_slice(), u.nodes.as_slice()) {
+                                growing.push(clone_node(&t.targets[i]));
+                            }
+                            i = i + 1;
+                        }
+                    }
+                }
+                let mut hvec: Vec<String> = Vec::new();
+                hvec.push(host);
+                self.emit_grow_on(hvec.as_slice(), growing.as_slice());
+            }
+            _ => {}
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn previous_serves(&mut self, node: usize)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            node < old(self).active.unwrap().nodes@.len(),
+        ensures
+            final(self).wf(),
+            final(self).active.is_some(),
+            final(self).active.unwrap().number == old(self).active.unwrap().number,
+            final(self).active.unwrap().stage == old(self).active.unwrap().stage,
+            final(self).active.unwrap().back == old(self).active.unwrap().back,
+            final(self).active.unwrap().nodes@.len() == old(self).active.unwrap().nodes@.len(),
+            match (&old(self).active.unwrap().form, &final(self).active.unwrap().form) {
+                (ActiveForm::Generation, ActiveForm::Generation) => true,
+                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                _ => false,
+            },
+            final(self).continuation == old(self).continuation,
+            final(self).ended == old(self).ended,
+            final(self).records == old(self).records,
+            final(self).trial_observing == old(self).trial_observing,
+    {
+        let mut serve_epoch: Option<u64> = None;
+        if let Some(mut u) = self.active.take() {
+            let epoch = u.nodes[node].epoch;
+            let mut first = true;
+            let mut i: usize = 0;
+            while i < u.acknowledged.len()
+                invariant
+                    0 <= i <= u.acknowledged@.len(),
+                    idx_set_wf(u.acknowledged@, u.nodes@.len()),
+                decreases u.acknowledged@.len() - i,
+            {
+                let ack = u.acknowledged[i];
+                if u.nodes[ack].epoch == epoch {
+                    first = false;
+                    break;
+                }
+                i = i + 1;
+            }
+            let ghost nlen = u.nodes@.len();
+            let _ = idx_set_insert(&mut u.acknowledged, node, Ghost(nlen));
+            let is_epoch = match &u.form {
+                ActiveForm::Epoch(_) => true,
+                ActiveForm::Generation => false,
+            };
+            if first && is_epoch {
+                serve_epoch = Some(epoch);
+            }
+            self.active = Some(u);
+        }
+        if let Some(epoch) = serve_epoch {
+            self.emit(Output::Serve { epoch });
+        }
+    }
+
+    fn promote_previous(&mut self, node_idx: usize)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            node_idx < old(self).active.unwrap().nodes@.len(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let cmd = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => {
+                    let node = &u.nodes[node_idx];
+                    Some((
+                        clone_string(&node.host),
+                        node.launch,
+                        EngineCommand::Promote {
+                            recompute: t.plan.recompute,
+                            grow: drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice()),
+                        },
+                    ))
+                }
+                ActiveForm::Generation => None,
+            },
+            None => None,
+        };
+        if let Some((host, launch, command)) = cmd {
+            self.emit(Output::Command {
+                host,
+                launch,
+                command,
+            });
+        }
+    }
+
+    fn handle_exit(&mut self, host: &str, launch: u64, status: &str, reason: &str, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let lookup = match &self.active {
+            Some(u) => Self::node_of(u, host, launch),
+            None => None,
+        };
+        let (index, is_target) = match lookup {
+            Some(pair) => pair,
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        let failure = Failure::new(
+            FailureKind::ProcessExit,
+            fmt_process_exit(launch, host, status, reason),
+        );
+        let (stage, back, is_gen) = match &self.active {
+            Some(u) => (
+                u.stage,
+                u.back,
+                match &u.form {
+                    ActiveForm::Generation => true,
+                    ActiveForm::Epoch(_) => false,
+                },
+            ),
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        if is_gen {
+            match stage {
+                Stage::Preparing => self.abandon(failure, now_ns),
+                Stage::Switching | Stage::Trial => self.roll_back(failure, Some(index), now_ns),
+                _ => {}
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        if is_target {
+            if let Some(mut u) = self.active.take() {
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    let ghost tlen = t.targets@.len();
+                    let _ = idx_set_insert(&mut t.target_left, index, Ghost(tlen));
+                    u.form = ActiveForm::Epoch(t);
+                }
+                self.active = Some(u);
+            }
+            match (stage, back) {
+                (Stage::Preparing, _) => self.abandon(failure, now_ns),
+                (Stage::Switching, false) | (Stage::Trial, _) => {
+                    self.roll_back(failure, Some(index), now_ns);
+                }
+                _ => {}
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+
+        let mut prev_stopped = false;
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                let ghost nlen = u.nodes@.len();
+                let _ = idx_set_insert(&mut t.previous_exited, index, Ghost(nlen));
+                match (u.stage, u.back) {
+                    (Stage::Switching, false) => {
+                        let _ = idx_set_insert(&mut t.drained, index, Ghost(nlen));
+                    }
+                    (Stage::Switching, true) => {
+                        let _ = idx_set_remove(&mut t.drained, index, Ghost(nlen));
+                        if !idx_set_contains(&u.acknowledged, index) {
+                            let _ = idx_set_insert(&mut t.relaunch_due, index, Ghost(nlen));
+                        }
+                    }
+                    _ => {}
+                }
+                prev_stopped = t.previous_stopped;
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+
+        if stage_eq(stage, Stage::Preparing) {
+            self.abandon(failure, now_ns);
+        } else if stage_eq(stage, Stage::Trial) && prev_stopped {
+            self.keep_weights(index);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn keep_weights(&mut self, node_idx: usize)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            node_idx < old(self).active.unwrap().nodes@.len(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let mut emit_keep: Option<(String, u64, bool)> = None;
+        if let Some(mut u) = self.active.take() {
+            if stage_eq(u.stage, Stage::Trial) {
+                let serving = u.nodes[node_idx].epoch;
+                let host = clone_string(&u.nodes[node_idx].host);
+                let bystanders = Self::bystanders_of(&u, serving);
+                let mut shared = false;
+                let mut bi: usize = 0;
+                while bi < bystanders.len()
+                    invariant
+                        0 <= bi <= bystanders@.len(),
+                    decreases bystanders@.len() - bi,
+                {
+                    if str_eq(bystanders[bi].host.as_str(), host.as_str()) {
+                        shared = true;
+                        break;
+                    }
+                    bi = bi + 1;
+                }
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    if t.previous_stopped {
+                        let ghost nlen = u.nodes@.len();
+                        let _ = idx_set_insert(&mut t.previous_exited, node_idx, Ghost(nlen));
+                        let mut asked = false;
+                        let mut wi: usize = 0;
+                        while wi < t.weights_kept.len()
+                            invariant
+                                0 <= wi <= t.weights_kept@.len(),
+                                idx_set_wf(t.weights_kept@, u.nodes@.len()),
+                            decreases t.weights_kept@.len() - wi,
+                        {
+                            let kept_idx = t.weights_kept[wi];
+                            if str_eq(u.nodes[kept_idx].host.as_str(), host.as_str()) {
+                                asked = true;
+                                break;
+                            }
+                            wi = wi + 1;
+                        }
+                        let _ = idx_set_insert(&mut t.weights_kept, node_idx, Ghost(nlen));
+                        if !asked {
+                            if shared {
+                                t.kept = KeepPrevious::Parked;
+                                t.host_refused.push(fmt_shared_host(host.as_str(), serving));
+                            } else {
+                                let to_host = keep_previous_eq(t.plan.keeps, KeepPrevious::Host);
+                                emit_keep = Some((host, serving, to_host));
+                            }
+                        }
+                    }
+                    u.form = ActiveForm::Epoch(t);
+                }
+            }
+            self.active = Some(u);
+        }
+        if let Some((host, epoch, to_host)) = emit_keep {
+            self.emit(Output::KeepWeights {
+                host,
+                epoch,
+                to_host,
+            });
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn handle_room_made(
+        &mut self,
+        update_num: u64,
+        host: String,
+        launch: u64,
+        id: u64,
+        devices_desc: String,
+        made: Result<(), String>,
+        now_ns: u64,
+    )
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_room_made(old(self).spec_view(), final(self).spec_view()),
+    {
+        let valid = match &self.active {
+            Some(u) => {
+                u.number == update_num
+                    && stage_eq(u.stage, Stage::Preparing)
+                    && match Self::node_of(u, host.as_str(), launch) {
+                        Some((_, true)) => true,
+                        _ => false,
+                    }
+            }
+            None => false,
+        };
+        if !valid {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        let (is_err, refused) = match made {
+            Ok(()) => (false, String::new()),
+            Err(r) => (true, r),
+        };
+        self.emit(Output::Command {
+            host: clone_string(&host),
+            launch,
+            command: EngineCommand::Room {
+                id,
+                refused: clone_string(&refused),
+            },
+        });
+        if is_err {
+            let reason = fmt_room_refused(host.as_str(), devices_desc.as_str(), refused.as_str());
+            self.abandon(Failure::new(FailureKind::PrepareFailed, reason), now_ns);
+        }
+        self.finish_if_ended(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn handle_relaunched(&mut self, previous: u64, launch: u64, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_relaunched(old(self).spec_view(), final(self).spec_view()),
+    {
+        let mut adopt: Option<(usize, String, String, u32)> = None;
+        if let Some(mut u) = self.active.take() {
+            if stage_eq(u.stage, Stage::Switching) && u.back {
+                let mut found: Option<usize> = None;
+                let mut i: usize = 0;
+                while i < u.nodes.len()
+                    invariant
+                        0 <= i <= u.nodes@.len(),
+                        match found { Some(k) => k < u.nodes@.len(), None => true },
+                    decreases u.nodes@.len() - i,
+                {
+                    if u.nodes[i].launch == previous {
+                        found = Some(i);
+                        break;
+                    }
+                    i = i + 1;
+                }
+                if let Some(idx) = found {
+                    let mut n = clone_node(&u.nodes[idx]);
+                    n.launch = launch;
+                    u.nodes.set(idx, n);
+                    let mut j: usize = 0;
+                    while j < u.nodes.len()
+                        invariant
+                            0 <= j <= u.nodes@.len(),
+                            u.nodes@.len() == old(self).active.unwrap().nodes@.len(),
+                        decreases u.nodes@.len() - j,
+                    {
+                        if u.nodes[j].head == previous {
+                            let mut other = clone_node(&u.nodes[j]);
+                            other.head = launch;
+                            u.nodes.set(j, other);
+                        }
+                        j = j + 1;
+                    }
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        let ghost nlen = u.nodes@.len();
+                        let _ = idx_set_remove(&mut t.relaunch_due, idx, Ghost(nlen));
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    adopt = Some((
+                        idx,
+                        clone_string(&u.nodes[idx].host),
+                        clone_string(&u.group),
+                        u.nodes[idx].rank,
+                    ));
+                }
+            }
+            self.active = Some(u);
+        }
+        if let Some((idx, host, group, rank)) = adopt {
+            self.emit(Output::Adopt {
+                host,
+                group,
+                rank,
+                launch,
+            });
+            self.previous_serves(idx);
+            self.progress(now_ns);
+            self.finish_if_ended(now_ns);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn handle_commit(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_commit(old(self).spec_view(), final(self).spec_view()),
+    {
+        let mut do_commit = false;
+        if let Some(mut u) = self.active.take() {
+            match (u.stage, u.back) {
+                (Stage::Preparing, _) | (Stage::Switching, false) => {
+                    u.commit_asked = true;
+                }
+                (Stage::Trial, _) => {
+                    do_commit = true;
+                }
+                _ => {}
+            }
+            self.active = Some(u);
+        }
+        if do_commit {
+            self.committed(now_ns);
+            self.finish_if_ended(now_ns);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn handle_rollback(&mut self, failure: Failure, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_rollback(old(self).spec_view(), final(self).spec_view()),
+    {
+        let (stage, back) = match &self.active {
+            Some(u) => (u.stage, u.back),
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        match (stage, back) {
+            (Stage::Preparing, _) => {
+                self.abandon(failure, now_ns);
+                self.finish_if_ended(now_ns);
+            }
+            (Stage::Switching, false) => {
+                if let Some(mut u) = self.active.take() {
+                    if u.rollback_asked.is_none() {
+                        u.rollback_asked = Some(failure);
+                    }
+                    self.active = Some(u);
+                }
+                self.finish_if_ended(now_ns);
+                proof {
+                    assert(self.spec_view().active == Some(SpecActiveUpdate {
+                        rollback_asked: true,
+                        ..old(self).spec_view().active.unwrap()
+                    }));
+                }
+            }
+            (Stage::Trial, _) => {
+                self.roll_back(failure, None, now_ns);
+                self.finish_if_ended(now_ns);
+            }
+            _ => {}
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn abandon(&mut self, failure: Failure, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            !old(self).active.unwrap().back,
+            old(self).active.unwrap().stage == Stage::Preparing,
+        ensures
+            final(self).wf(),
+            spec_updater_abandon(old(self).spec_view(), final(self).spec_view()),
+    {
+        let is_gen = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(_) => false,
+            },
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        if let Some(mut u) = self.active.take() {
+            u.failure = Some(clone_failure(&failure));
+            self.active = Some(u);
+        }
+        if is_gen {
+            let nodes = match &self.active {
+                Some(u) => clone_nodes(u.nodes.as_slice()),
+                None => Vec::new(),
+            };
+            let mut i: usize = 0;
+            while i < nodes.len()
+                invariant
+                    0 <= i <= nodes@.len(),
+                    self.outputs.wf(),
+                    self.records == old(self).records,
+                    self.continuation == old(self).continuation,
+                    self.trial_observing == old(self).trial_observing,
+                    self.unavailable == old(self).unavailable,
+                    self.retire == old(self).retire,
+                    self.ended == old(self).ended,
+                    self.active.is_some(),
+                    self.active.unwrap().number == old(self).active.unwrap().number,
+                    self.active.unwrap().stage == Stage::Preparing,
+                    !self.active.unwrap().back,
+                    self.active.unwrap().nodes == old(self).active.unwrap().nodes,
+                    self.active.unwrap().acknowledged == old(self).active.unwrap().acknowledged,
+                    self.active.unwrap().form == old(self).active.unwrap().form,
+                decreases nodes@.len() - i,
+            {
+                self.emit(Output::Command {
+                    host: clone_string(&nodes[i].host),
+                    launch: nodes[i].launch,
+                    command: EngineCommand::Rollback {
+                        reason: clone_string(&failure.reason),
+                    },
+                });
+                i = i + 1;
+            }
+            self.set_stage_and_emit(Stage::Abandoned);
+            self.finish_if_ended(now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+
+        let (epoch, claimed, generation, build, group, target_launches, target_hosts) = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => {
+                    let mut tls: Vec<u64> = Vec::new();
+                    let mut ti: usize = 0;
+                    while ti < t.targets.len()
+                        invariant
+                            0 <= ti <= t.targets@.len(),
+                        decreases t.targets@.len() - ti,
+                    {
+                        tls.push(t.targets[ti].launch);
+                        ti = ti + 1;
+                    }
+                    let ths = Self::node_hosts(t.targets.as_slice());
+                    (
+                        t.plan.epoch,
+                        t.claimed,
+                        t.generation,
+                        clone_opt_string(&t.build),
+                        clone_string(&u.group),
+                        tls,
+                        ths,
+                    )
+                }
+                ActiveForm::Generation => {
+                    proof { self.lemma_wf_implies_spec_inv(); }
+                    return;
+                }
+            },
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        if let Some(ridx) = records_find(&self.records, epoch) {
+            let mut rec = clone_epoch_record(&self.records[ridx].1);
+            rec.status = EpochStatus::Released;
+            records_insert(&mut self.records, epoch, rec);
+        }
+        self.emit(Output::EpochRecorded {
+            epoch,
+            status: EpochStatus::Released,
+            generation,
+            build,
+        });
+        let mut li: usize = 0;
+        while li < target_launches.len()
+            invariant
+                0 <= li <= target_launches@.len(),
+                self.outputs.wf(),
+                records_wf(self.records@),
+                records_dom(self.records@).contains(epoch),
+                unavail_wf(self.unavailable@),
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.ended == old(self).ended,
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Preparing,
+                !self.active.unwrap().back,
+                self.active.unwrap().nodes == old(self).active.unwrap().nodes,
+                self.active.unwrap().acknowledged == old(self).active.unwrap().acknowledged,
+                self.active.unwrap().form == old(self).active.unwrap().form,
+            decreases target_launches@.len() - li,
+        {
+            self.emit(Output::Stop {
+                group: clone_string(&group),
+                launch: target_launches[li],
+            });
+            li = li + 1;
+        }
+        self.set_stage_and_emit(Stage::Abandoned);
+        if claimed && self.continuation.is_none() {
+            let mut ret: Vec<u64> = Vec::new();
+            ret.push(epoch);
+            let steps = self.retire_everywhere_steps(ret.as_slice());
+            self.start_claim_seq(
+                steps,
+                ClaimFinish::Abandon {
+                    epoch,
+                    hosts: target_hosts,
+                    now_ns,
+                },
+            );
+        } else {
+            if let Some(mut u) = self.active.take() {
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    t.plan.retire.push(epoch);
+                    u.form = ActiveForm::Epoch(t);
+                }
+                self.active = Some(u);
+            }
+            self.finish_if_ended(now_ns);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn roll_back(&mut self, failure: Failure, failed: Option<usize>, now_ns: u64)
+        requires
+            old(self).wf(),
+            match &old(self).active {
+                Some(u) => u.stage == Stage::Switching || u.stage == Stage::Trial,
+                None => true,
+            },
+            match (&old(self).active, failed) {
+                (Some(u), Some(idx)) => match &u.form {
+                    ActiveForm::Generation => idx < u.nodes@.len(),
+                    ActiveForm::Epoch(t) => idx < t.targets@.len(),
+                },
+                _ => true,
+            },
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+            match &old(self).active {
+                Some(u) if !(u.stage == Stage::Switching && u.back) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Generation, ActiveForm::Generation) => true,
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().back
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack)))
+                }
+                _ => final(self).spec_view() == old(self).spec_view(),
+            },
+    {
+        let already_rolling = match &self.active {
+            None => true,
+            Some(u) => stage_eq(u.stage, Stage::Switching) && u.back,
+        };
+        if already_rolling {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        let is_gen = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(_) => false,
+            },
+            None => return,
+        };
+        if let Some(mut u) = self.active.take() {
+            if u.failure.is_none() {
+                u.failure = Some(clone_failure(&failure));
+            }
+            u.back = true;
+            self.active = Some(u);
+        }
+        self.set_stage_and_emit(Stage::Switching);
+
+        if is_gen {
+            let nodes = match &self.active {
+                Some(u) => clone_nodes(u.nodes.as_slice()),
+                None => Vec::new(),
+            };
+            let mut index: usize = 0;
+            while index < nodes.len()
+                invariant
+                    0 <= index <= nodes@.len(),
+                    self.wf(),
+                    self.continuation.is_none(),
+                    self.active.is_some(),
+                    self.active.unwrap().number == old(self).active.unwrap().number,
+                    self.active.unwrap().stage == Stage::Switching,
+                    self.active.unwrap().back,
+                    self.active.unwrap().nodes@.len() == nodes@.len(),
+                    match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
+                    self.ended@ == old(self).ended@,
+                decreases nodes@.len() - index,
+            {
+                let is_failed = match failed {
+                    Some(fidx) => fidx == index,
+                    None => false,
+                };
+                if is_failed {
+                    if let Some(mut u) = self.active.take() {
+                        let ghost nlen = u.nodes@.len();
+                        let _ = idx_set_insert(&mut u.acknowledged, index, Ghost(nlen));
+                        self.active = Some(u);
+                    }
+                } else {
+                    self.emit(Output::Command {
+                        host: clone_string(&nodes[index].host),
+                        launch: nodes[index].launch,
+                        command: EngineCommand::Rollback {
+                            reason: clone_string(&failure.reason),
+                        },
+                    });
+                }
+                index = index + 1;
+            }
+        } else {
+            let mut still_serving: Vec<usize> = Vec::new();
+            let mut promotes: Vec<(String, u64, EngineCommand)> = Vec::new();
+            let mut stop_failed: Option<(String, u64)> = None;
+            let mut record_released: Option<(u64, Option<u64>, Option<String>)> = None;
+
+            if let Some(mut u) = self.active.take() {
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    let epoch = t.plan.epoch;
+                    record_released = Some((epoch, t.generation, clone_opt_string(&t.build)));
+                    if let Some(idx) = failed {
+                        let ghost tlen = t.targets@.len();
+                        if idx_set_insert(&mut t.target_left, idx, Ghost(tlen)) {
+                            stop_failed = Some((clone_string(&u.group), t.targets[idx].launch));
+                        }
+                    }
+                    let ghost old_targets = t.targets@;
+                    let ghost old_plan = t.plan;
+                    let ghost old_parked = t.parked@;
+                    let ghost old_serving = t.serving@;
+                    let ghost old_target_left = t.target_left@;
+                    let ghost old_drained = t.drained@;
+                    let ghost old_prev_exited = t.previous_exited@;
+                    let ghost old_weights_kept = t.weights_kept@;
+                    let mut index: usize = 0;
+                    while index < u.nodes.len()
+                        invariant
+                            0 <= index <= u.nodes@.len(),
+                            t.targets@ == old_targets,
+                            t.plan == old_plan,
+                            t.parked@ == old_parked,
+                            t.serving@ == old_serving,
+                            t.target_left@ == old_target_left,
+                            t.drained@ == old_drained,
+                            t.previous_exited@ == old_prev_exited,
+                            t.weights_kept@ == old_weights_kept,
+                            idx_set_wf(t.relaunch_due@, u.nodes@.len()),
+                            forall|k: int| 0 <= k < still_serving@.len() ==> still_serving@[k] < u.nodes@.len(),
+                        decreases u.nodes@.len() - index,
+                    {
+                        if t.previous_stopped || idx_set_contains(&t.previous_exited, index) {
+                            let ghost nlen = u.nodes@.len();
+                            let _ = idx_set_insert(&mut t.relaunch_due, index, Ghost(nlen));
+                        } else if !t.draining {
+                            still_serving.push(index);
+                        } else if idx_set_contains(&t.drained, index) {
+                            let node = &u.nodes[index];
+                            promotes.push((
+                                clone_string(&node.host),
+                                node.launch,
+                                EngineCommand::Promote {
+                                    recompute: t.plan.recompute,
+                                    grow: drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice()),
+                                },
+                            ));
+                        }
+                        index = index + 1;
+                    }
+                    u.form = ActiveForm::Epoch(t);
+                }
+                self.active = Some(u);
+            }
+            if let Some((epoch, generation, build)) = record_released {
+                if let Some(ridx) = records_find(&self.records, epoch) {
+                    let mut rec = clone_epoch_record(&self.records[ridx].1);
+                    rec.status = EpochStatus::Released;
+                    records_insert(&mut self.records, epoch, rec);
+                }
+                self.emit(Output::EpochRecorded {
+                    epoch,
+                    status: EpochStatus::Released,
+                    generation,
+                    build,
+                });
+            }
+            if let Some((group, launch)) = stop_failed {
+                self.emit(Output::Stop { group, launch });
+            }
+            let mut pi: usize = 0;
+            while pi < promotes.len()
+                invariant
+                    0 <= pi <= promotes@.len(),
+                    self.wf(),
+                    self.continuation.is_none(),
+                    self.active.is_some(),
+                    self.active.unwrap().number == old(self).active.unwrap().number,
+                    self.active.unwrap().stage == Stage::Switching,
+                    self.active.unwrap().back,
+                    self.active.unwrap().nodes@.len() == old(self).active.unwrap().nodes@.len(),
+                    match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    },
+                    self.ended@ == old(self).ended@,
+                decreases promotes@.len() - pi,
+            {
+                let (h, l, cmd) = match &promotes[pi] {
+                    (host, launch, EngineCommand::Promote { recompute, grow }) => (
+                        clone_string(host),
+                        *launch,
+                        EngineCommand::Promote {
+                            recompute: *recompute,
+                            grow: *grow,
+                        },
+                    ),
+                    (host, launch, _) => (clone_string(host), *launch, EngineCommand::Grow),
+                };
+                self.emit(Output::Command {
+                    host: h,
+                    launch: l,
+                    command: cmd,
+                });
+                pi = pi + 1;
+            }
+            let mut si: usize = 0;
+            while si < still_serving.len()
+                invariant
+                    0 <= si <= still_serving@.len(),
+                    self.wf(),
+                    self.continuation.is_none(),
+                    self.active.is_some(),
+                    self.active.unwrap().number == old(self).active.unwrap().number,
+                    self.active.unwrap().stage == Stage::Switching,
+                    self.active.unwrap().back,
+                    self.active.unwrap().nodes@.len() == old(self).active.unwrap().nodes@.len(),
+                    match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    },
+                    self.ended@ == old(self).ended@,
+                    forall|k: int| 0 <= k < still_serving@.len() ==> still_serving@[k] < self.active.unwrap().nodes@.len(),
+                decreases still_serving@.len() - si,
+            {
+                self.previous_serves(still_serving[si]);
+                si = si + 1;
+            }
+        }
+        self.progress_rollback(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn prepared(u: &ActiveUpdate) -> (res: bool)
+        ensures
+            res ==> match &u.form {
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(t) => t.targets@.len() > 0,
+            },
+    {
+        match &u.form {
+            ActiveForm::Generation => u.acknowledged.len() == u.nodes.len(),
+            ActiveForm::Epoch(t) => !t.targets.is_empty() && t.parked.len() == t.targets.len(),
+        }
+    }
+
+    fn progress(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        if self.continuation.is_some() {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        let (stage, back, is_prepared) = match &self.active {
+            Some(u) => (u.stage, u.back, Self::prepared(u)),
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
+        };
+        match (stage, back) {
+            (Stage::Preparing, _) if is_prepared => self.switch(now_ns),
+            (Stage::Switching, false) => self.progress_switch(now_ns),
+            (Stage::Switching, true) => self.progress_rollback(now_ns),
+            _ => {}
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn switch(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form {
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(t) => t.targets@.len() > 0,
+            },
+        ensures
+            final(self).wf(),
+            spec_updater_switch(old(self).spec_view(), final(self).spec_view()),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        if let Some(mut u) = self.active.take() {
+            u.switch_began_ns = Some(now_ns);
+            self.active = Some(u);
+        }
+        self.set_stage_and_emit(Stage::Switching);
+        let mut cmds: Vec<(String, u64, EngineCommand)> = Vec::new();
+        if let Some(u) = &self.active {
+            match &u.form {
+                ActiveForm::Generation => {
+                    let mut i: usize = 0;
+                    while i < u.nodes.len()
+                        invariant
+                            0 <= i <= u.nodes@.len(),
+                        decreases u.nodes@.len() - i,
+                    {
+                        let generation = match u.nodes[i].generation {
+                            Some(g) => g,
+                            None => 0,
+                        };
+                        cmds.push((
+                            clone_string(&u.nodes[i].host),
+                            u.nodes[i].launch,
+                            EngineCommand::Switch { generation },
+                        ));
+                        i = i + 1;
+                    }
+                }
+                ActiveForm::Epoch(t) => {
+                    let mut i: usize = 0;
+                    while i < t.targets.len()
+                        invariant
+                            0 <= i <= t.targets@.len(),
+                        decreases t.targets@.len() - i,
+                    {
+                        let grow = grows_across(&t.targets[i], t.targets.as_slice(), u.nodes.as_slice());
+                        cmds.push((
+                            clone_string(&t.targets[i].host),
+                            t.targets[i].launch,
+                            EngineCommand::Promote {
+                                recompute: t.plan.recompute,
+                                grow,
+                            },
+                        ));
+                        i = i + 1;
+                    }
+                }
+            }
+        }
+        let mut ci: usize = 0;
+        while ci < cmds.len()
+            invariant
+                0 <= ci <= cmds@.len(),
+                self.wf(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Switching,
+                self.active.unwrap().switch_began_ns.is_some(),
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                !self.active.unwrap().back,
+                self.ended@ == old(self).ended@,
+            decreases cmds@.len() - ci,
+        {
+            let (host, launch, command) = match &cmds[ci] {
+                (h, l, EngineCommand::Switch { generation }) => (
+                    clone_string(h),
+                    *l,
+                    EngineCommand::Switch { generation: *generation },
+                ),
+                (h, l, EngineCommand::Promote { recompute, grow }) => (
+                    clone_string(h),
+                    *l,
+                    EngineCommand::Promote {
+                        recompute: *recompute,
+                        grow: *grow,
+                    },
+                ),
+                (h, l, _) => (clone_string(h), *l, EngineCommand::Prepare),
+            };
+            self.emit(Output::Command {
+                host,
+                launch,
+                command,
+            });
+            ci = ci + 1;
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn progress_switch(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Switching,
+            !old(self).active.unwrap().back,
+        ensures
+            final(self).wf(),
+            spec_updater_switch(old(self).spec_view(), final(self).spec_view()),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut done = false;
+        if let Some(mut u) = self.active.take() {
+            match u.form {
+                ActiveForm::Epoch(mut t) => {
+                    if !t.draining && t.serving.len() == t.targets.len() {
+                        t.draining = true;
+                        let mut index: usize = 0;
+                        while index < u.nodes.len()
+                            invariant
+                                0 <= index <= u.nodes@.len(),
+                            decreases u.nodes@.len() - index,
+                        {
+                            if !idx_set_contains(&t.drained, index) {
+                                let node = &u.nodes[index];
+                                let shrink = drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice());
+                                drain_cmds.push((
+                                    clone_string(&node.host),
+                                    node.launch,
+                                    node.epoch,
+                                    t.plan.drain_ms,
+                                    shrink,
+                                    t.plan.complete,
+                                ));
+                            }
+                            index = index + 1;
+                        }
+                    }
+                    done = t.draining && t.drained.len() == u.nodes.len();
+                    u.form = ActiveForm::Epoch(t);
+                }
+                ActiveForm::Generation => {
+                    done = u.acknowledged.len() == u.nodes.len();
+                }
+            }
+            self.active = Some(u);
+        }
+        let mut di: usize = 0;
+        while di < drain_cmds.len()
+            invariant
+                0 <= di <= drain_cmds@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Switching,
+                !self.active.unwrap().back,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases drain_cmds@.len() - di,
+        {
+            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_cmds[di];
+            self.emit(Output::Command {
+                host: clone_string(host),
+                launch,
+                command: EngineCommand::Drain {
+                    epoch,
+                    deadline_ms,
+                    shrink,
+                    complete,
+                },
+            });
+            di = di + 1;
+        }
+        if !done {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+
+        let prev_recs = match &self.active {
+            Some(u) => self.previous_records(u),
+            None => Vec::new(),
+        };
+        let mut target_trial_record: Option<(u64, Option<u64>, Option<String>)> = None;
+        let mut switched_epochs: Vec<(u64, String)> = Vec::new();
+        let mut rollback_asked: Option<Failure> = None;
+        let mut stop_previous: Vec<(String, u64)> = Vec::new();
+        let mut commit_asked = false;
+
+        if let Some(mut u) = self.active.take() {
+            u.switched_in_ns = match u.switch_began_ns {
+                Some(began) => Some(sat_sub(now_ns, began)),
+                None => None,
+            };
+            u.trial_began_ns = Some(now_ns);
+            match u.form {
+                ActiveForm::Generation => {
+                    let mut ri: usize = 0;
+                    while ri < prev_recs.len()
+                        invariant
+                            0 <= ri <= prev_recs@.len(),
+                        decreases prev_recs@.len() - ri,
+                    {
+                        switched_epochs.push((prev_recs[ri], clone_string(&u.target_modules)));
+                        ri = ri + 1;
+                    }
+                }
+                ActiveForm::Epoch(mut t) => {
+                    target_trial_record = Some((t.plan.epoch, t.generation, clone_opt_string(&t.build)));
+                    if u.rollback_asked.is_none() && !keep_previous_eq(t.plan.keeps, KeepPrevious::Parked) {
+                        t.previous_stopped = true;
+                        let mut ni: usize = 0;
+                        while ni < u.nodes.len()
+                            invariant
+                                0 <= ni <= u.nodes@.len(),
+                            decreases u.nodes@.len() - ni,
+                        {
+                            stop_previous.push((clone_string(&u.group), u.nodes[ni].launch));
+                            ni = ni + 1;
+                        }
+                    }
+                    u.form = ActiveForm::Epoch(t);
+                }
+            }
+            rollback_asked = u.rollback_asked.take();
+            if rollback_asked.is_none() {
+                commit_asked = u.commit_asked;
+                u.commit_asked = false;
+            }
+            self.active = Some(u);
+        }
+
+        let mut si: usize = 0;
+        while si < switched_epochs.len()
+            invariant
+                0 <= si <= switched_epochs@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Switching,
+                !self.active.unwrap().back,
+                self.active.unwrap().switch_began_ns.is_some(),
+                self.active.unwrap().trial_began_ns.is_some(),
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases switched_epochs@.len() - si,
+        {
+            let epoch = switched_epochs[si].0;
+            let target_mods = clone_string(&switched_epochs[si].1);
+            if let Some(ridx) = records_find(&self.records, epoch) {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                let old_mods = rec.modules;
+                rec.modules = target_mods;
+                rec.previous = Some(old_mods);
+                if epoch_status_eq(rec.status, EpochStatus::Serving) {
+                    rec.status = EpochStatus::Trial;
+                }
+                records_insert(&mut self.records, epoch, rec);
+            }
+            self.emit(Output::EpochSwitched { epoch });
+            si = si + 1;
+        }
+        if let Some((epoch, generation, build)) = target_trial_record {
+            if let Some(ridx) = records_find(&self.records, epoch) {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                rec.status = EpochStatus::Trial;
+                records_insert(&mut self.records, epoch, rec);
+            }
+            self.emit(Output::EpochRecorded {
+                epoch,
+                status: EpochStatus::Trial,
+                generation,
+                build,
+            });
+        }
+
+        self.set_stage_and_emit(Stage::Trial);
+
+        if let Some(failure) = rollback_asked {
+            self.roll_back(failure, None, now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        let mut spi: usize = 0;
+        while spi < stop_previous.len()
+            invariant
+                0 <= spi <= stop_previous@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Trial,
+                !self.active.unwrap().back,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases stop_previous@.len() - spi,
+        {
+            self.emit(Output::Stop {
+                group: clone_string(&stop_previous[spi].0),
+                launch: stop_previous[spi].1,
+            });
+            spi = spi + 1;
+        }
+        if commit_asked {
+            self.committed(now_ns);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn committed(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Trial,
+            !old(self).active.unwrap().back,
+        ensures
+            final(self).wf(),
+            match &old(self).active {
+                Some(u) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Generation, ActiveForm::Generation) => true,
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().stage == Stage::Committed
+                        && !final(self).active.unwrap().back
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed)))
+                }
+                None => true,
+            },
+    {
+        let prev_recs = match &self.active {
+            Some(u) => self.previous_records(u),
+            None => Vec::new(),
+        };
+        let is_gen = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(_) => false,
+            },
+            None => return,
+        };
+        if is_gen {
+            let mut ri: usize = 0;
+            while ri < prev_recs.len()
+                invariant
+                    0 <= ri <= prev_recs@.len(),
+                    self.wf(),
+                    self.continuation.is_none(),
+                    self.active.is_some(),
+                    self.active.unwrap().number == old(self).active.unwrap().number,
+                    self.active.unwrap().stage == Stage::Trial,
+                    !self.active.unwrap().back,
+                    match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
+                    self.ended@ == old(self).ended@,
+                decreases prev_recs@.len() - ri,
+            {
+                let epoch = prev_recs[ri];
+                if let Some(ridx) = records_find(&self.records, epoch) {
+                    let mut rec = clone_epoch_record(&self.records[ridx].1);
+                    rec.previous = None;
+                    rec.status = EpochStatus::Serving;
+                    records_insert(&mut self.records, epoch, rec);
+                }
+                self.emit(Output::EpochCommitted { epoch });
+                ri = ri + 1;
+            }
+            self.set_stage_and_emit(Stage::Committed);
+            let nodes = match &self.active {
+                Some(u) => clone_nodes(u.nodes.as_slice()),
+                None => Vec::new(),
+            };
+            let mut ni: usize = 0;
+            while ni < nodes.len()
+                invariant
+                    0 <= ni <= nodes@.len(),
+                    self.outputs.wf(),
+                    records_wf(self.records@),
+                    unavail_wf(self.unavailable@),
+                    self.ended@ == old(self).ended@,
+                    self.ended@.len() <= ENDED_KEPT,
+                    forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended(),
+                    self.continuation.is_none(),
+                    self.active.is_some(),
+                    self.active.unwrap().number == old(self).active.unwrap().number,
+                    self.active.unwrap().stage == Stage::Committed,
+                    !self.active.unwrap().back,
+                    idx_set_wf(self.active.unwrap().acknowledged@, self.active.unwrap().nodes@.len()),
+                    match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
+                decreases nodes@.len() - ni,
+            {
+                self.emit(Output::Command {
+                    host: clone_string(&nodes[ni].host),
+                    launch: nodes[ni].launch,
+                    command: EngineCommand::Commit,
+                });
+                ni = ni + 1;
+            }
+            self.finish_if_ended(now_ns);
+            return;
+        }
+
+        let (epoch, generation, build, targets, hosts, group, stop_nodes, released_hosts, claim_steps) = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => {
+                    let epoch = t.plan.epoch;
+                    let generation = t.generation;
+                    let build = clone_opt_string(&t.build);
+                    let targets = clone_nodes(t.targets.as_slice());
+                    let hosts = Self::hosts(u);
+                    let group = clone_string(&u.group);
+                    let mut stop_nodes: Vec<u64> = Vec::new();
+                    let mut ni: usize = 0;
+                    while ni < u.nodes.len()
+                        invariant
+                            0 <= ni <= u.nodes@.len(),
+                        decreases u.nodes@.len() - ni,
+                    {
+                        stop_nodes.push(u.nodes[ni].launch);
+                        ni = ni + 1;
+                    }
+                    let released_hosts = Self::node_hosts(u.nodes.as_slice());
+                    let prev_epochs = Self::previous_epochs(u);
+                    let mut retired: Vec<u64> = Vec::new();
+                    let mut shared: Vec<u64> = Vec::new();
+                    let mut pi: usize = 0;
+                    while pi < prev_epochs.len()
+                        invariant
+                            0 <= pi <= prev_epochs@.len(),
+                        decreases prev_epochs@.len() - pi,
+                    {
+                        let pe = prev_epochs[pi];
+                        if Self::bystanders_of(u, pe).is_empty() {
+                            retired.push(pe);
+                        } else {
+                            shared.push(pe);
+                        }
+                        pi = pi + 1;
+                    }
+                    let mut steps = Self::build_claim_steps(
+                        hosts.as_slice(),
+                        epoch,
+                        targets.as_slice(),
+                        retired.as_slice(),
+                        &[],
+                        0,
+                    );
+                    let mut si: usize = 0;
+                    while si < shared.len()
+                        invariant
+                            0 <= si <= shared@.len(),
+                        decreases shared@.len() - si,
+                    {
+                        let prev = shared[si];
+                        let mut moved: Vec<Node> = Vec::new();
+                        let mut mi: usize = 0;
+                        while mi < u.nodes.len()
+                            invariant
+                                0 <= mi <= u.nodes@.len(),
+                            decreases u.nodes@.len() - mi,
+                        {
+                            if u.nodes[mi].epoch == prev {
+                                moved.push(clone_node(&u.nodes[mi]));
+                            }
+                            mi = mi + 1;
+                        }
+                        let staying = Self::bystanders_of(u, prev);
+                        let rel_steps = Self::build_claim_steps(
+                            hosts.as_slice(),
+                            prev,
+                            staying.as_slice(),
+                            &[],
+                            moved.as_slice(),
+                            si + 1,
+                        );
+                        Self::append_claim_steps(&mut steps, rel_steps);
+                        si = si + 1;
+                    }
+                    (
+                        epoch,
+                        generation,
+                        build,
+                        targets,
+                        hosts,
+                        group,
+                        stop_nodes,
+                        released_hosts,
+                        steps,
+                    )
+                }
+                ActiveForm::Generation => return,
+            },
+            None => return,
+        };
+
+        if let Some(ridx) = records_find(&self.records, epoch) {
+            let mut rec = clone_epoch_record(&self.records[ridx].1);
+            rec.status = EpochStatus::Serving;
+            records_insert(&mut self.records, epoch, rec);
+        }
+        self.emit(Output::EpochRecorded {
+            epoch,
+            status: EpochStatus::Serving,
+            generation,
+            build,
+        });
+        self.set_stage_and_emit(Stage::Committed);
+        let mut hi: usize = 0;
+        while hi < hosts.len()
+            invariant
+                0 <= hi <= hosts@.len(),
+                self.claim_ready_wf(&ClaimFinish::Commit {
+                    released_hosts,
+                    targets,
+                    now_ns,
+                }),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases hosts@.len() - hi,
+        {
+            self.emit(Output::Publish {
+                host: clone_string(&hosts[hi]),
+                epoch,
+            });
+            hi = hi + 1;
+        }
+        let mut sni: usize = 0;
+        while sni < stop_nodes.len()
+            invariant
+                0 <= sni <= stop_nodes@.len(),
+                self.claim_ready_wf(&ClaimFinish::Commit {
+                    released_hosts,
+                    targets,
+                    now_ns,
+                }),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases stop_nodes@.len() - sni,
+        {
+            self.emit(Output::Stop {
+                group: clone_string(&group),
+                launch: stop_nodes[sni],
+            });
+            sni = sni + 1;
+        }
+        self.start_claim_seq(
+            claim_steps,
+            ClaimFinish::Commit {
+                released_hosts,
+                targets,
+                now_ns,
+            },
+        );
+    }
+
+    fn progress_rollback(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Switching,
+            old(self).active.unwrap().back,
+        ensures
+            final(self).wf(),
+            match &old(self).active {
+                Some(u) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Generation, ActiveForm::Generation) => true,
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().back
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack)))
+                }
+                None => true,
+            },
+    {
+        let all_serve = match &self.active {
+            Some(u) => u.acknowledged.len() == u.nodes.len(),
+            None => false,
+        };
+        if !all_serve {
+            return;
+        }
+        let is_gen = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(_) => false,
+            },
+            None => return,
+        };
+        if is_gen {
+            let trial_began = match &self.active {
+                Some(u) => u.trial_began_ns.is_some(),
+                None => false,
+            };
+            if trial_began {
+                let prev_recs = match &self.active {
+                    Some(u) => self.previous_records(u),
+                    None => Vec::new(),
+                };
+                let mut ri: usize = 0;
+                while ri < prev_recs.len()
+                    invariant
+                        0 <= ri <= prev_recs@.len(),
+                        self.wf(),
+                        self.continuation.is_none(),
+                        self.active.is_some(),
+                        self.active.unwrap().number == old(self).active.unwrap().number,
+                        self.active.unwrap().stage == Stage::Switching,
+                        self.active.unwrap().back,
+                        match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
+                        self.ended@ == old(self).ended@,
+                    decreases prev_recs@.len() - ri,
+                {
+                    let epoch = prev_recs[ri];
+                    if let Some(ridx) = records_find(&self.records, epoch) {
+                        let mut rec = clone_epoch_record(&self.records[ridx].1);
+                        if let Some(prev) = rec.previous.take() {
+                            rec.modules = prev;
+                        }
+                        rec.status = EpochStatus::Serving;
+                        records_insert(&mut self.records, epoch, rec);
+                    }
+                    self.emit(Output::EpochRolledBack { epoch });
+                    ri = ri + 1;
+                }
+            }
+            self.set_stage_and_emit(Stage::RolledBack);
+            self.finish_if_ended(now_ns);
+            return;
+        }
+
+        let mut drain_targets: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut all_left = false;
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                if !t.targets_draining {
+                    t.targets_draining = true;
+                    let mut index: usize = 0;
+                    while index < t.targets.len()
+                        invariant
+                            0 <= index <= t.targets@.len(),
+                        decreases t.targets@.len() - index,
+                    {
+                        if !idx_set_contains(&t.target_left, index) {
+                            let target = &t.targets[index];
+                            let shrink = grows_across(target, t.targets.as_slice(), u.nodes.as_slice());
+                            drain_targets.push((
+                                clone_string(&target.host),
+                                target.launch,
+                                t.plan.epoch,
+                                t.plan.drain_ms,
+                                shrink,
+                                t.plan.complete,
+                            ));
+                        }
+                        index = index + 1;
+                    }
+                }
+                all_left = t.target_left.len() == t.targets.len();
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        let mut dti: usize = 0;
+        while dti < drain_targets.len()
+            invariant
+                0 <= dti <= drain_targets@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Switching,
+                self.active.unwrap().back,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases drain_targets@.len() - dti,
+        {
+            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_targets[dti];
+            self.emit(Output::Command {
+                host: clone_string(host),
+                launch,
+                command: EngineCommand::Drain {
+                    epoch,
+                    deadline_ms,
+                    shrink,
+                    complete,
+                },
+            });
+            dti = dti + 1;
+        }
+        if !all_left {
+            return;
+        }
+
+        let mut extracted: Option<(String, Vec<u64>, Vec<u64>, Vec<String>)> = None;
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                t.plan.retire.push(t.plan.epoch);
+                let retire = clone_u64_vec(t.plan.retire.as_slice());
+                t.plan.retire.clear();
+                let released = Self::node_hosts(t.targets.as_slice());
+                let mut stops: Vec<u64> = Vec::new();
+                let mut ti: usize = 0;
+                while ti < t.targets.len()
+                    invariant
+                        0 <= ti <= t.targets@.len(),
+                    decreases t.targets@.len() - ti,
+                {
+                    stops.push(t.targets[ti].launch);
+                    ti = ti + 1;
+                }
+                extracted = Some((clone_string(&u.group), stops, retire, released));
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        let (group, stop_launches, retire, released_hosts) = match extracted {
+            Some(v) => v,
+            None => return,
+        };
+        let mut sli: usize = 0;
+        while sli < stop_launches.len()
+            invariant
+                0 <= sli <= stop_launches@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Switching,
+                self.active.unwrap().back,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases stop_launches@.len() - sli,
+        {
+            self.emit(Output::Stop {
+                group: clone_string(&group),
+                launch: stop_launches[sli],
+            });
+            sli = sli + 1;
+        }
+        let steps = self.retire_everywhere_steps(retire.as_slice());
+        self.start_claim_seq(
+            steps,
+            ClaimFinish::Rollback {
+                released_hosts,
+                now_ns,
+            },
+        );
+    }
+}
+
+/// Concrete-to-abstract step relation connecting every [`Updater::take`] input directly to the
+/// corresponding TLA+ action (`Updater.tla` / `spec_next`).
+pub open spec fn spec_updater_step_for_input(pre: SpecUpdater, post: SpecUpdater, input: Input) -> bool {
+    match input {
+        Input::Apply { spec, .. } => {
+            if pre.active.is_some() {
+                post == pre
+            } else {
+                match spec.form {
+                    UpdateForm::Generation => spec_updater_start_generation(pre, post, spec.number),
+                    UpdateForm::Epoch(plan) => spec_updater_start_epoch(pre, post, spec.number, plan.epoch),
+                }
+            }
+        }
+        Input::Events { .. } => spec_updater_events(pre, post),
+        Input::Commit { .. } => spec_updater_commit(pre, post),
+        Input::Rollback { .. } => spec_updater_rollback(pre, post),
+        Input::RoomMade { .. } => spec_updater_room_made(pre, post),
+        Input::Relaunched { .. } => spec_updater_relaunched(pre, post),
+        Input::BeginTrial => spec_updater_begin_trial(pre, post),
+        Input::ThresholdFailed { update, .. } => spec_updater_threshold(pre, post, update),
+        Input::Tick { .. } => spec_updater_tick(pre, post),
+        Input::PromoteStandby { .. } => post == pre,
+        Input::EffectReply(_) => spec_updater_effect_reply(pre, post),
+    }
+}
+
+/// Refinement theorem: every concrete `Updater::take` step (with fresh update number w.r.t. `cur`)
+/// lifts to a valid transition of `spec_next` on `SpecState` and therefore preserves `spec_inv`
+/// and every safety property (C1, C2, C3, E1–E4).
+pub proof fn lemma_take_refines_spec_next(
+    pre: Updater,
+    post: Updater,
+    input: Input,
+    s: SpecState,
+) -> (post_s: SpecState)
+    requires
+        pre.inv(),
+        post.inv(),
+        Updater::spec_step(pre, post, input),
+        spec_inv(s),
+        s.daemon == pre.spec_view(),
+        match input {
+            Input::Apply { spec, .. } => s.cur != 0 ==> spec.number as nat != s.cur,
+            _ => true,
+        },
+    ensures
+        post_s.daemon == post.spec_view(),
+        spec_next(s, post_s),
+        spec_inv(post_s),
+{
+    let commit_decided_post = s.commit_decided
+        || (match post.spec_view().active { Some(u) => u.stage == Stage::Committed, None => false })
+        || (exists|k: int| 0 <= k < post.spec_view().ended.len() && (#[trigger] post.spec_view().ended[k]).1 == Stage::Committed);
+    let post_s = SpecState {
+        daemon: post.spec_view(),
+        commit_decided: commit_decided_post,
+        ..s
+    };
+    match input {
+        Input::Apply { spec, .. } => {
+            if pre.spec_view().active.is_some() {
+                assert(post_s == s);
+            } else {
+                match spec.form {
+                    UpdateForm::Generation => {
+                        assert(spec_start_generation(s, post_s));
+                    }
+                    UpdateForm::Epoch(_) => {
+                        assert(spec_start_epoch(s, post_s));
+                    }
+                }
+            }
+        }
+        Input::Events { .. } | Input::RoomMade { .. } | Input::Relaunched { .. } => {
+            assert(spec_engine_event(s, post_s));
+        }
+        Input::Commit { .. } => {
+            assert(spec_commit(s, post_s));
+        }
+        Input::Rollback { .. } => {
+            assert(spec_rollback(s, post_s));
+        }
+        Input::BeginTrial => {
+            assert(spec_begin_trial(s, post_s));
+        }
+        Input::ThresholdFailed { .. } => {
+            assert(spec_threshold(s, post_s));
+        }
+        Input::Tick { .. } => {
+            assert(spec_tick(s, post_s));
+        }
+        Input::PromoteStandby { .. } => {
+            assert(post_s == s);
+        }
+        Input::EffectReply(_) => {
+            assert(spec_node_reply(s, post_s));
+        }
+    }
+    lemma_spec_next_preserves_inv(s, post_s);
+    post_s
+}
+
+impl Machine for Updater {
+    type Input = Input;
+    type Output = Output;
+
+    open spec fn inv(&self) -> bool {
+        self.wf()
+    }
+
+    open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
+        spec_updater_step_for_input(pre.spec_view(), post.spec_view(), input)
+    }
+
+    fn take(&mut self, input: Input) {
+        match input {
+            Input::Apply { spec, now_ns } => self.apply_update(spec, now_ns),
+            Input::Events { events, now_ns } => self.handle_events(events, now_ns),
+            Input::Commit { now_ns } => self.handle_commit(now_ns),
+            Input::Rollback { failure, now_ns } => self.handle_rollback(failure, now_ns),
+            Input::RoomMade {
+                update,
+                host,
+                launch,
+                id,
+                devices_desc,
+                made,
+                now_ns,
+            } => self.handle_room_made(update, host, launch, id, devices_desc, made, now_ns),
+            Input::Relaunched {
+                previous,
+                launch,
+                now_ns,
+            } => self.handle_relaunched(previous, launch, now_ns),
+            Input::BeginTrial => {
+                let in_trial = match &self.active {
+                    Some(u) => stage_eq(u.stage, Stage::Trial),
+                    None => false,
+                };
+                if in_trial {
+                    self.trial_observing = true;
+                }
+            }
+            Input::ThresholdFailed {
+                update,
+                failure,
+                now_ns,
+            } => {
+                let should_rollback = self.trial_observing && match &self.active {
+                    Some(u) => u.number == update && stage_eq(u.stage, Stage::Trial),
+                    None => false,
+                };
+                if should_rollback {
+                    self.roll_back(failure, None, now_ns);
+                    self.finish_if_ended(now_ns);
+                }
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+            Input::Tick { now_ns } => {
+                let expired = match &self.active {
+                    Some(u) => {
+                        stage_eq(u.stage, Stage::Trial)
+                            && match u.trial_began_ns {
+                                Some(began) => sat_add(began, u.trial_ns) <= now_ns,
+                                None => false,
+                            }
+                    }
+                    None => false,
+                };
+                if expired {
+                    self.handle_commit(now_ns);
+                }
+            }
+            Input::PromoteStandby {
+                host,
+                group,
+                rank,
+                launch,
+            } => {
+                self.emit(Output::Adopt {
+                    host: clone_string(&host),
+                    group,
+                    rank,
+                    launch,
+                });
+                self.emit(Output::Command {
+                    host,
+                    launch,
+                    command: EngineCommand::Promote {
+                        recompute: false,
+                        grow: false,
+                    },
+                });
+            }
+            Input::EffectReply(reply) => self.handle_effect_reply(reply),
+        }
+    }
+
+    fn next(&mut self) -> Option<Output> {
+        self.outputs.pop_front()
+    }
+}
+
+
+} // verus!

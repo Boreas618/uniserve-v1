@@ -24,6 +24,7 @@ pub mod contexts;
 pub mod device_storage;
 pub mod fault;
 pub mod handles;
+#[cfg(any(test, feature = "verification"))]
 pub mod harness;
 pub mod key;
 pub mod machine;

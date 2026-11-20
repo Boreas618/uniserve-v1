@@ -1,5 +1,5 @@
 //! Handoffs between replicas: a lend of a prefill replica's owner, and the import of its blocks
-//! into a decode replica's owner (`specs/kv-cache.md` §4).
+//! into a decode replica's owner.
 //!
 //! - **`Lend`.** Once the stamps of the batches that may still write the owner's blocks are
 //!   reached, the owner is lent: it takes no other request, its blocks stay as they are, and an
@@ -120,7 +120,7 @@ impl BufferPool {
             return Err(Cause::Copy);
         }
         if let Some(idx) = self.owners_find(client, owner) {
-            self.owners[idx].1.moving = true;
+            self.owner_set_moving(idx, true);
         }
         self.defer(
             client,
@@ -144,12 +144,12 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let client = queue.0;
         if self.owners_find(client, owner).is_some() {
             let deadline = sat_add_u64(self.now, lease);
-            self.lends_insert_sorted(client, owner, deadline);
+            self.lends_insert(client, owner, deadline);
         }
         self.complete(queue, request, Completion::Done);
     }
@@ -205,13 +205,41 @@ impl BufferPool {
         while i < self.lends.len()
             invariant
                 self.inv(),
-                0 <= i <= self.lends@.len(),
-            decreases self.lends@.len() - i,
+                0 <= i <= self.lends.keys_spec().len(),
+            decreases self.lends.keys_spec().len() - i,
         {
-            if self.lends[i].1 <= now {
-                due.push(self.lends[i].0);
+            if *self.lends.val_at(i) <= now {
+                due.push(*self.lends.key_at(i));
             }
             i = i + 1;
+        }
+        // Sort `due` by ascending `(ClientId, OwnerId.0)` for deterministic lease expiration order.
+        let due_len = due.len();
+        let mut si: usize = 1;
+        while si < due_len
+            invariant
+                due@.len() == due_len,
+                1 <= si <= due_len || due_len == 0,
+            decreases if due_len > si { due_len - si } else { 0 },
+        {
+            let mut sj = si;
+            while sj > 0
+                invariant
+                    due@.len() == due_len,
+                    0 <= sj <= si < due_len,
+                decreases sj,
+            {
+                let a = due[sj - 1];
+                let b = due[sj];
+                if b.0 < a.0 || (b.0 == a.0 && b.1.0 < a.1.0) {
+                    due.set(sj - 1, b);
+                    due.set(sj, a);
+                    sj = sj - 1;
+                } else {
+                    break;
+                }
+            }
+            si = si + 1;
         }
         let mut j: usize = 0;
         while j < due.len()
@@ -239,10 +267,10 @@ impl BufferPool {
         while i < self.lends.len()
             invariant
                 self.inv(),
-                0 <= i <= self.lends@.len(),
-            decreases self.lends@.len() - i,
+                0 <= i <= self.lends.keys_spec().len(),
+            decreases self.lends.keys_spec().len() - i,
         {
-            let d = self.lends[i].1;
+            let d = *self.lends.val_at(i);
             best = match best {
                 Some(b) if b <= d => Some(b),
                 _ => Some(d),
@@ -265,14 +293,14 @@ impl BufferPool {
             Some(idx) => idx,
             None => return None,
         };
-        let group_id = self.owners[oidx].1.group;
+        let group_id = self.owners.val_at(oidx).group;
         let gidx = match self.groups_find(client, group_id) {
             Some(idx) => idx,
             None => return None,
         };
-        let memory = self.groups[gidx].1.memory;
+        let memory = self.groups.val_at(gidx).memory;
         let mut blocks: Vec<LentBlock> = Vec::new();
-        let tables = &self.owners[oidx].1.tables;
+        let tables = &self.owners.val_at(oidx).tables;
         let mut c: usize = 0;
         while c < tables.len()
             invariant
@@ -384,10 +412,10 @@ impl BufferPool {
         while i < self.borrows.len()
             invariant
                 self.inv(),
-                0 <= i <= self.borrows@.len(),
-            decreases self.borrows@.len() - i,
+                0 <= i <= self.borrows.keys_spec().len(),
+            decreases self.borrows.keys_spec().len() - i,
         {
-            let (of, client, owner) = self.borrows[i].0;
+            let (of, client, owner) = *self.borrows.key_at(i);
             let matches_lend = match lend {
                 None => true,
                 Some((lc, lo)) => lc == client && lo.0 == owner.0,
@@ -465,7 +493,7 @@ impl BufferPool {
     {
         let client = queue.0;
         let group = match self.settled(client, owner) {
-            Ok(idx) => self.owners[idx].1.group,
+            Ok(idx) => self.owners.val_at(idx).group,
             Err(c) => return Err(c),
         };
         let memory = self.memory(client, group);
@@ -872,14 +900,14 @@ impl BufferPool {
             Some(i) => i,
             None => return None,
         };
-        let importing = &self.imports[idx].1;
+        let importing = self.imports.val_at(idx);
         let client = task.0.0;
         let memory = match self.owners_find(client, importing.owner) {
             Some(oidx) => {
-                let grp = self.owners[oidx].1.group;
+                let grp = self.owners.val_at(oidx).group;
                 match self.groups_find(client, grp) {
                     Some(gidx) => {
-                        let m = self.groups[gidx].1.memory as usize;
+                        let m = self.groups.val_at(gidx).memory as usize;
                         if m < self.memories.len() {
                             self.memories[m].0.as_str().to_owned()
                         } else {
@@ -894,10 +922,10 @@ impl BufferPool {
         let lender_memory = if importing.lender.endpoint.is_none() {
             match self.owners_find(importing.lender.session, importing.lender.owner) {
                 Some(oidx) => {
-                    let grp = self.owners[oidx].1.group;
+                    let grp = self.owners.val_at(oidx).group;
                     match self.groups_find(importing.lender.session, grp) {
                         Some(gidx) => {
-                            let m = self.groups[gidx].1.memory as usize;
+                            let m = self.groups.val_at(gidx).memory as usize;
                             if m < self.memories.len() {
                                 Some(self.memories[m].0.as_str().to_owned())
                             } else {
@@ -914,7 +942,7 @@ impl BufferPool {
         };
         let mut pages: Vec<(u8, u32, Vec<NamedRun>, Vec<NamedRun>)> = Vec::new();
         if let Some(cidx) = self.copies_find(task) {
-            let copies = &self.copies[cidx].1;
+            let copies = self.copies.val_at(cidx);
             let mut ci: usize = 0;
             while ci < copies.len()
                 invariant
@@ -922,7 +950,7 @@ impl BufferPool {
                     0 <= ci <= copies@.len(),
                 decreases copies@.len() - ci,
             {
-                if let Target::Import { class, at, .. } = copies[ci].to {
+                if let Target::Import { class, at,.. } = copies[ci].to {
                     let write_runs = self.named_runs(copies[ci].write);
                     let read_runs = if copies[ci].reads.len() > 0 {
                         self.named_runs(copies[ci].reads[0])
@@ -969,7 +997,7 @@ impl BufferPool {
             Some(i) => i,
             None => return None,
         };
-        self.owners[oidx].1.moving = false;
+        self.owner_set_moving(oidx, false);
         if !ok {
             return Some(Completion::Failed);
         }
@@ -983,7 +1011,7 @@ impl BufferPool {
                 0 <= ci <= copies@.len(),
             decreases copies@.len() - ci,
         {
-            if let Target::Import { class, at, .. } = copies[ci].to {
+            if let Target::Import { class, at,.. } = copies[ci].to {
                 let write_id = copies[ci].write;
                 self.own_block(write_id);
                 self.retain_block(write_id);

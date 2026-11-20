@@ -1,4 +1,4 @@
-//! Daemon-owned request records state machine (`specs/core.md` §2.2, §6.2, §8 C3).
+//! Daemon-owned request records state machine.
 //!
 //! Aligned 1:1 with `tools/verification/requests/model/Requests.tla` and verified in place with
 //! Verus (zero `assume`, `admit`, `external_body`, or `unsafe`).
@@ -861,6 +861,7 @@ impl RecordMap {
         };
     }
 
+    #[verifier::rlimit(25)]
     proof fn lemma_insert_at_map(
         pre: &RecordMap,
         post: &RecordMap,
@@ -2803,7 +2804,7 @@ mod tests {
         reqs.take(Input::ContextCommit { request: 1 });
         assert!(matches!(
             drain(&mut reqs).as_slice(),
-            [Output::Rejected { .. }]
+            [Output::Rejected {.. }]
         ));
 
         reqs.take(Input::RankFinish {
@@ -2937,8 +2938,8 @@ mod tests {
                     r.ctx_committed,
                     s.engine_alive,
                     r.step
-                        .as_ref()
-                        .map(|st| (st.count, &st.ranks_done, st.context_committed))
+.as_ref()
+.map(|st| (st.count, &st.ranks_done, st.context_committed))
                 )
             },
             |_| alphabet.clone(),

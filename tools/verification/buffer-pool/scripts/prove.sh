@@ -8,7 +8,8 @@
 # on its include path, and its log is proof/<module>.log. TLAPS_THREADS sets the
 # threads of each (default 48).
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
 here=$(cd "$(dirname "$0")/.." && pwd)
 modules=${*:-KvProof KvFrame KvStep1 KvStep2 KvStep3 KvStep4 KvStep5 KvStep6 KvStep7 KvStep8 KvStep9 KvStep10 KvStep11 KvStep KvProofP7 KvSafeP7}

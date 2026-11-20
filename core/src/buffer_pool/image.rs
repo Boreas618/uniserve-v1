@@ -1,10 +1,9 @@
 //! The pool's whole state as a pure value image: what a restart in place hands to
-//! its successor (`specs/buffer-pool.md` §14.1), and what the enumeration
-//! of request sequences branches a state from.
+//! its successor, and what the enumeration of request sequences branches a state from.
 //!
-//! All serialization formats live outside `uniserve-core` (for example in
-//! `crates/storage-server/src/buffer_pool/serde_image.rs`); this module converts
-//! between [`BufferPool`] and plain data structures with zero external dependencies.
+//! Converts between [`BufferPool`] and plain data structures with zero mandatory external
+//! dependencies (optional `serde` derives activate only when the `serde` feature is enabled
+//! outside Verus verification).
 //!
 //! An image is in the newest format of the build that wrote it ([`FORMATS`]).
 
@@ -26,15 +25,26 @@ use super::{
 pub const FORMATS: crate::storage::Versions = crate::storage::Versions::one(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
 pub struct ImageKey(pub [u8; 32]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
 pub struct ImageGroupId(pub u8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
 pub struct ImageTransportCode(pub u8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum ImageMedium {
     Device,
     Host,
@@ -42,6 +52,8 @@ pub enum ImageMedium {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageClass {
     pub units: u32,
     pub host: Option<(u8, u32)>,
@@ -50,12 +62,16 @@ pub struct ImageClass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageSegment {
     pub epoch: u64,
     pub ordinal: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageLender {
     pub endpoint: Option<String>,
     pub session: u32,
@@ -63,6 +79,8 @@ pub struct ImageLender {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageRun {
     pub region: u8,
     pub first: u32,
@@ -70,6 +88,8 @@ pub struct ImageRun {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageRegion {
     pub id: u8,
     pub name: String,
@@ -88,15 +108,22 @@ pub struct ImageRegion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
 pub struct ImageMemories(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum ImageValidity {
     Everywhere,
     In(ImageMemories),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageBlock {
     pub class: Option<u8>,
     pub runs: Vec<ImageRun>,
@@ -104,12 +131,16 @@ pub struct ImageBlock {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum ImageHeld {
     Private(u32),
     Shared(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageOwner {
     pub group: ImageGroupId,
     pub slot: u32,
@@ -118,6 +149,8 @@ pub struct ImageOwner {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageEntry {
     pub class: u8,
     pub device: Vec<(u32, Option<u64>)>,
@@ -127,6 +160,8 @@ pub struct ImageEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum ImageDeferred {
     Release {
         blocks: Vec<u32>,
@@ -170,6 +205,8 @@ pub enum ImageDeferred {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageGroup {
     pub memory: u8,
     pub slots: u8,
@@ -181,6 +218,8 @@ pub struct ImageGroup {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum ImageTarget {
     Owner {
         owner: u64,
@@ -210,12 +249,16 @@ pub enum ImageTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum ImageDeadline {
     At(u64),
     Passed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageCopy {
     pub memory: ImageMemories,
     pub reads: Vec<u32>,
@@ -226,6 +269,8 @@ pub struct ImageCopy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageImport {
     pub owner: u64,
     pub lender: ImageLender,
@@ -237,6 +282,8 @@ pub struct ImageImport {
 /// Complete portable snapshot of a [`BufferPool`]. Maps keyed by more than a number are lists of
 /// pairs.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct PoolImage {
     pub classes: Vec<(ClientId, Vec<ImageClass>, u8)>,
     pub regions: Vec<ImageRegion>,
@@ -521,7 +568,7 @@ impl BufferPool {
         };
 
         let mut cache = Vec::with_capacity(self.cache.len());
-        for (key, entry) in &self.cache {
+        for (key, entry) in self.cache.iter() {
             let mut device = Vec::with_capacity(entry.device.len());
             for &(bid, maker) in &entry.device {
                 device.push((name(bid)?, maker));
@@ -541,9 +588,10 @@ impl BufferPool {
                 },
             ));
         }
+        cache.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
 
         let mut owners = Vec::with_capacity(self.owners.len());
-        for ((client, owner), found) in &self.owners {
+        for ((client, owner), found) in self.owners.iter() {
             let mut tables = Vec::with_capacity(found.tables.len());
             for table in &found.tables {
                 let mut mapped = BTreeMap::new();
@@ -569,7 +617,7 @@ impl BufferPool {
         }
 
         let mut groups = Vec::with_capacity(self.groups.len());
-        for ((client, group), found) in &self.groups {
+        for ((client, group), found) in self.groups.iter() {
             let mut deferred = Vec::with_capacity(found.deferred.len());
             for (stamp, work) in &found.deferred {
                 let sw = match work {
@@ -667,7 +715,7 @@ impl BufferPool {
         }
 
         let mut copies = Vec::with_capacity(self.copies.len());
-        for ((queue, request), found) in &self.copies {
+        for ((queue, request), found) in self.copies.iter() {
             let mut mapped = Vec::with_capacity(found.len());
             for cp in found {
                 let mut reads = Vec::with_capacity(cp.reads.len());
@@ -687,7 +735,7 @@ impl BufferPool {
         }
 
         let mut holds = Vec::with_capacity(self.holds.len());
-        for (holder, blks) in &self.holds {
+        for (holder, blks) in self.holds.iter() {
             let mut mapped = Vec::with_capacity(blks.len());
             for &bid in blks {
                 mapped.push(name(bid)?);
@@ -696,7 +744,7 @@ impl BufferPool {
         }
 
         let mut borrows = Vec::with_capacity(self.borrows.len());
-        for ((peer, client, owner), blks) in &self.borrows {
+        for ((peer, client, owner), blks) in self.borrows.iter() {
             let mut mapped = Vec::with_capacity(blks.len());
             for &bid in blks {
                 mapped.push(name(bid)?);
@@ -716,11 +764,18 @@ impl BufferPool {
             })
             .collect();
 
+        let mut lends: Vec<(ClientId, u64, u64)> = self
+            .lends
+            .iter()
+            .map(|((c, o), d)| (*c, o.0, *d))
+            .collect();
+        lends.sort_unstable_by_key(|&(c, o, _)| (c, o));
+
         Ok(PoolImage {
             classes: self
                 .classes
                 .iter()
-                .map(|(client, classes, traj)| {
+                .map(|(client, (classes, traj))| {
                     (
                         *client,
                         classes
@@ -772,9 +827,9 @@ impl BufferPool {
                 .iter()
                 .map(|((q, r), ks)| (*q, r.0, ks.iter().copied().map(to_image_key).collect()))
                 .collect(),
-            sessions: self.sessions.clone(),
-            trial: self.trial.clone(),
-            numbers: self.numbers.clone(),
+            sessions: self.sessions.iter().map(|(&c, &e)| (c, e)).collect(),
+            trial: self.trial.iter().map(|(&e, &t)| (e, t)).collect(),
+            numbers: self.numbers.iter().map(|(&q, &n)| (q, n)).collect(),
             limits: self.limits,
             now: self.now,
             completions,
@@ -793,11 +848,7 @@ impl BufferPool {
                 .map(|&(q, id)| (q, id.0))
                 .collect(),
             holds,
-            lends: self
-                .lends
-                .iter()
-                .map(|((c, o), d)| (*c, o.0, *d))
-                .collect(),
+            lends,
             imports: self
                 .imports
                 .iter()
@@ -858,25 +909,18 @@ impl BufferPool {
                 ))
             })
             .collect();
-        pool.classes = image
-            .classes
-            .into_iter()
-            .map(|(client, classes, traj)| {
-                (
-                    client,
-                    classes
-                        .into_iter()
-                        .map(|c| Class {
-                            units: c.units,
-                            host: c.host,
-                            tensors: c.tensors,
-                            encoding: c.encoding,
-                        })
-                        .collect(),
-                    traj,
-                )
-            })
-            .collect();
+        for (client, classes, traj) in image.classes {
+            let converted = classes
+                .into_iter()
+                .map(|c| Class {
+                    units: c.units,
+                    host: c.host,
+                    tensors: c.tensors,
+                    encoding: c.encoding,
+                })
+                .collect();
+            let _ = pool.classes.insert(client, (converted, traj));
+        }
         pool.regions = image.regions.into_iter().map(from_image_region).collect();
         pool.spaces = image.spaces;
         pool.memories = image.memories;
@@ -904,7 +948,6 @@ impl BufferPool {
             })
             .collect();
 
-        let mut cache: Vec<(Key, Entry)> = Vec::with_capacity(image.cache.len());
         for (key, se) in image.cache {
             let mut device = Vec::with_capacity(se.device.len());
             for (idx, maker) in se.device {
@@ -914,7 +957,7 @@ impl BufferPool {
                 Some((idx, maker, enc)) => Some((check_id(idx)?, maker, enc)),
                 None => None,
             };
-            cache.push((
+            let _ = pool.cache.insert(
                 from_image_key(key),
                 Entry {
                     class: se.class,
@@ -923,10 +966,8 @@ impl BufferPool {
                     tokens: se.tokens,
                     remote: se.remote,
                 },
-            ));
+            );
         }
-        cache.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        pool.cache = cache;
 
         for (client, owner, so) in image.owners {
             let mut tables = Vec::with_capacity(so.tables.len());
@@ -941,7 +982,7 @@ impl BufferPool {
                 }
                 tables.push(vec_table);
             }
-            pool.owners.push((
+            let _ = pool.owners.insert(
                 (client, OwnerId(owner)),
                 Owner {
                     group: GroupId(so.group.0),
@@ -949,7 +990,7 @@ impl BufferPool {
                     tables,
                     moving: so.moving,
                 },
-            ));
+            );
         }
 
         for (client, group, sg) in image.groups {
@@ -1034,7 +1075,7 @@ impl BufferPool {
                 };
                 deferred.push((stamp, w));
             }
-            pool.groups.push((
+            let _ = pool.groups.insert(
                 (client, GroupId(group.0)),
                 Group {
                     memory: sg.memory,
@@ -1045,7 +1086,7 @@ impl BufferPool {
                     completed: sg.completed,
                     deferred,
                 },
-            ));
+            );
         }
 
         for (queue, request, scs) in image.copies {
@@ -1064,7 +1105,7 @@ impl BufferPool {
                     deadline: sc.deadline.map(from_image_deadline),
                 });
             }
-            pool.copies.push(((queue, RequestId(request)), copies));
+            let _ = pool.copies.insert((queue, RequestId(request)), copies);
         }
 
         for (holder, held) in image.holds {
@@ -1072,59 +1113,53 @@ impl BufferPool {
             for i in held {
                 mapped.push(check_id(i)?);
             }
-            pool.holds.push((holder, mapped));
+            let _ = pool.holds.insert(holder, mapped);
         }
 
-        let mut lends: Vec<((ClientId, OwnerId), u64)> = image
-            .lends
-            .into_iter()
-            .map(|(c, o, d)| ((c, OwnerId(o)), d))
-            .collect();
-        lends.sort_unstable_by_key(|&((c, o), _)| (c, o.0));
-        pool.lends = lends;
+        for (c, o, d) in image.lends {
+            let _ = pool.lends.insert((c, OwnerId(o)), d);
+        }
 
-        pool.imports = image
-            .imports
-            .into_iter()
-            .map(|(q, r, si)| {
-                (
-                    (q, RequestId(r)),
-                    Import {
-                        owner: OwnerId(si.owner),
-                        lender: Lender {
-                            endpoint: si.lender.endpoint,
-                            session: si.lender.session,
-                            owner: OwnerId(si.lender.owner),
-                        },
-                        push: si.push,
-                        transport: TransportCode(si.transport.0),
-                        evicted: si.evicted.into_iter().map(from_image_key).collect(),
+        for (q, r, si) in image.imports {
+            let _ = pool.imports.insert(
+                (q, RequestId(r)),
+                Import {
+                    owner: OwnerId(si.owner),
+                    lender: Lender {
+                        endpoint: si.lender.endpoint,
+                        session: si.lender.session,
+                        owner: OwnerId(si.lender.owner),
                     },
-                )
-            })
-            .collect();
+                    push: si.push,
+                    transport: TransportCode(si.transport.0),
+                    evicted: si.evicted.into_iter().map(from_image_key).collect(),
+                },
+            );
+        }
 
         for (peer, client, owner, held) in image.borrows {
             let mut mapped = Vec::with_capacity(held.len());
             for i in held {
                 mapped.push(check_id(i)?);
             }
-            pool.borrows.push(((peer, client, OwnerId(owner)), mapped));
+            let _ = pool.borrows.insert((peer, client, OwnerId(owner)), mapped);
         }
 
-        pool.responses = image
-            .responses
-            .into_iter()
-            .map(|(q, r, ks)| {
-                (
-                    (q, RequestId(r)),
-                    ks.into_iter().map(from_image_key).collect(),
-                )
-            })
-            .collect();
-        pool.sessions = image.sessions;
-        pool.trial = image.trial;
-        pool.numbers = image.numbers;
+        for (q, r, ks) in image.responses {
+            let _ = pool.responses.insert(
+                (q, RequestId(r)),
+                ks.into_iter().map(from_image_key).collect(),
+            );
+        }
+        for (c, e) in image.sessions {
+            let _ = pool.sessions.insert(c, e);
+        }
+        for (e, t) in image.trial {
+            let _ = pool.trial.insert(e, t);
+        }
+        for (q, n) in image.numbers {
+            let _ = pool.numbers.insert(q, n);
+        }
         pool.now = image.now;
 
         for (queue, record) in image.completions {

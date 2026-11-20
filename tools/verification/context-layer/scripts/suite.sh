@@ -83,9 +83,9 @@ for part in $parts; do
         verus)
             out=$(./verus.sh 2>&1)
             if echo "$out" | grep -q "0 errors"; then
-                echo "ok    Verus core/src/contexts.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+                echo "ok    Verus core/src/contexts/: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
             else
-                echo "FAIL  Verus core/src/contexts.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+                echo "FAIL  Verus core/src/contexts/: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
             fi ;;
         trace)
             if out=$("$PYTHON" ./trace.py 2>&1); then

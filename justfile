@@ -61,5 +61,48 @@ test-python-sanitizer *pytest:
         --serve-config tests/python/sanitizer/options.toml \
         -m "e2e and gpu and missing_state" "$@"
 
+[doc("Verify the shipped uniserve-core crate in place with Verus (zero escapes, default-off serde)")]
+verus-core *verus:
+    tools/verification/scripts/verus_core.sh "$@"
+
+[doc("Verify workspace crate layering and dependency boundaries")]
+verify-arch:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Layer 1: default uniserve-core has zero serde and zero workspace crate edges.
+    ROOT=$(pwd)
+    if cargo tree -p uniserve-core --no-default-features -e normal --offline | grep -qw serde; then
+        echo "FAIL: default uniserve-core dependency tree contains serde" >&2
+        exit 1
+    fi
+    if cargo tree -p uniserve-core --no-default-features -e normal --offline --depth 1 | tail -n +2 | grep -Fq "($ROOT/"; then
+        echo "FAIL: uniserve-core depends on another workspace crate" >&2
+        exit 1
+    fi
+    # Layer 2: daemon never pulls engine, tensor/ops/nn, media, wasmtime, or protocol crates.
+    if cargo tree -p daemon -e normal --offline | grep -qE '\b(engine|tensor|ops|nn|media|wasmtime|axum|datafusion|arrow|hf-hub|reqwest|zeromq)\b'; then
+        echo "FAIL: daemon violates layer boundary" >&2
+        exit 1
+    fi
+    # Layer 2: engine never depends on daemon; storage-server never depends on daemon/engine/tensor/nn.
+    if cargo tree -p engine -e normal --offline | grep -qE '\bdaemon v'; then
+        echo "FAIL: engine depends on daemon" >&2
+        exit 1
+    fi
+    if cargo tree -p storage-server -e normal --offline | grep -qE '\b(daemon|engine|tensor|nn) v'; then
+        echo "FAIL: storage-server violates layer boundary" >&2
+        exit 1
+    fi
+    # Layer 2: tensor depends on zero workspace crates; nn has no direct platform edge.
+    if cargo tree -p tensor -e normal --offline --depth 1 | tail -n +2 | grep -Fq "($ROOT/"; then
+        echo "FAIL: tensor depends on a workspace crate" >&2
+        exit 1
+    fi
+    if cargo tree -p nn -e normal --offline --depth 1 | grep -qE '\bplatform v'; then
+        echo "FAIL: nn directly depends on platform" >&2
+        exit 1
+    fi
+    echo "ok    verify-arch: all crate layer boundaries hold"
+
 [doc("Run all checks")]
-test-all: fmt clippy test-rust bench-build test-python-fast
+test-all: fmt clippy test-rust bench-build test-python-fast verify-arch

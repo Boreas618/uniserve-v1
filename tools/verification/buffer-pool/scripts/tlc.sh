@@ -9,7 +9,8 @@
 # The full output is kept in $TLC_LOGS (default: a temporary directory); TLC's
 # states are removed when the run ends.
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 module=$1; config=${2:-$1}; shift; [ $# -gt 0 ] && shift; [ "${1:-}" = "--" ] && shift
 logs=${TLC_LOGS:-$(mktemp -d)}; mkdir -p "$logs"
 states=${TLC_STATES:-$logs}; mkdir -p "$states"

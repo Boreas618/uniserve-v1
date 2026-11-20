@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Rust-side hazard verification runner for `Contexts` (`core/src/contexts.rs`).
+"""Rust-side hazard verification runner for `Contexts` (`core/src/contexts/`).
 
 Covers the unmutated baseline (all 8 properties C1-C8 hold) PLUS ALL 11 hazards
 listed in `tools/verification/context-layer/scripts/suite.sh`:
 
   10 direct `Contexts` runtime exec-guard hazards (surgical verbatim 1-guard
-  mutations in a temp copy of shipped `core/src/contexts.rs`, compiled
+  mutations in a temp copy of shipped `core/src/contexts/`, compiled
   with `rustc --edition=2024 -C panic=abort`):
     1.  `CommitAll`     -> `Coherent`                     (C1)
     3.  `SnapshotDraft` -> `Snapshotted`                  (C4)
@@ -21,7 +21,7 @@ listed in `tools/verification/context-layer/scripts/suite.sh`:
 
   1 ghost-content + runner-speculation guard hazard (`KeepLive` -> `Coherent`, C1):
     2.  `KeepLive`      -> `Coherent`                     (C1)
-        In `core/src/contexts.rs`, `Block.val` is ghost-tracked by Verus
+        In `core/src/contexts/`, `Block.val` is ghost-tracked by Verus
         and rolled back to `m` via `self.commit_write_live(r, m, &r2);` in
         `commit_install_running`; the corresponding device-side settle copy lives
         in `backends/engine/src/runner/step/speculation.rs`. For `KeepLive`, this
@@ -29,7 +29,7 @@ listed in `tools/verification/context-layer/scripts/suite.sh`:
           a. Verifies the exact engine runner guard exists verbatim (`count == 1`)
              in `backends/engine/src/runner/step/speculation.rs`;
           b. Mutates `self.commit_write_live(r, m, &r2);` (`count == 1`) in a
-             temp copy of `core/src/contexts.rs`, compiles cleanly with
+             temp copy of `core/src/contexts/`, compiles cleanly with
              `rustc --edition=2024 -C panic=abort`, and runs Verus
              (`--verify-only-module contexts --verify-function Contexts::commit_install_running`)
              asserting Verus REJECTS the mutated code while the unmutated
@@ -52,6 +52,13 @@ import concurrent.futures
 import dataclasses
 import importlib.util
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import re
 import subprocess
 import sys
@@ -77,10 +84,8 @@ def _load_module(name: str, path: Path) -> Any:
 sys.path.insert(0, str(VERIF_DIR))
 shared_hazards = _load_module("_ctx_haz_shared", VERIF_DIR / "rust_hazards.py")
 
-CORE_MODULES = ("collections", "machine", "contexts")
-VERUS_BIN = Path(
-    os.environ.get("VERUS", "/workspace/dev/tools/verus/verus-arm64-linux/verus")
-)
+CORE_MODULES = ("collections", "machine")
+VERUS_BIN = _tool_paths.find_verus()
 
 # Verbatim engine-runner guard in `backends/engine/src/runner/step/speculation.rs`
 # corresponding to `KeepLive` (copying recurrent state frames of `last` into live).
@@ -931,7 +936,7 @@ fn main() {
 CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
     name="context-layer",
     core_modules=CORE_MODULES,
-    core_dirs=(),
+    core_dirs=("contexts",),
     harness_rs=CONTEXTS_HARNESS_RS,
     hazards=(
         shared_hazards.HazardSpec(
@@ -939,7 +944,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_commit.rs",
                     old="""            m = rec_len + accepted;
             let mut r2_buf = match &self.reqs[r].step {
                 Some(s) => slice_tokens(&s.inputs, 0, m),""",
@@ -955,7 +960,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Snapshotted",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_commit.rs",
                     old="        let q = m / bs;",
                     new="        let q = top / bs;",
                 ),
@@ -966,7 +971,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Retained|Isolated|Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_basic.rs",
                     old="""        if self.is_block_held(b) {
             return false;
         }""",
@@ -981,7 +986,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Retained",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_commit.rs",
                     old="                    let unheld = win > 0 && win <= m && end <= m - win;",
                     new="                    let unheld = win > 0 && win <= m + 1 && end <= m + 1 - win;",
                 ),
@@ -992,7 +997,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Retained|Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_step.rs",
                     old="""            if !self.context_reaches(r, g, c, d) {
                 return false;
             }
@@ -1013,7 +1018,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_fault_move.rs",
                     old="                    if is_fwd && has_ow {",
                     new="                    if false && is_fwd && has_ow {",
                 ),
@@ -1024,7 +1029,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Keyed|Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_basic.rs",
                     old="""        if self.decls[c].by_content {
             let start = k * bs;
             let toks = slice_tokens(rec, start, end);
@@ -1043,7 +1048,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
         }""",
                 ),
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_basic.rs",
                     old="        BlockKey { ver: self.ver, ctx: c, form: KeyForm::Snapshot, tokens: toks }",
                     new="        BlockKey { ver: 1, ctx: c, form: KeyForm::Snapshot, tokens: toks }",
                 ),
@@ -1054,7 +1059,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Isolated|Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_basic.rs",
                     old="""        if !matches!(self.reqs[r].state, RequestState::Running) || self.reqs[r].step.is_some() {
             return None;
         }
@@ -1073,7 +1078,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="HandoffKeeps",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_fault_move.rs",
                     old="""        if matches!(self.reqs[r].state, RequestState::Waiting) {
             self.move_group_waiting(r, g2);
             Some((from, Vec::new(), Vec::new()))
@@ -1104,7 +1109,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="FaultKeeps",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/contexts.rs",
+                    rel_path="core/src/contexts/ops_fault_move.rs",
                     old="                    if is_fwd && has_ow {",
                     new="                    if true || (is_fwd && has_ow) {",
                 ),
@@ -1131,7 +1136,7 @@ KEEP_LIVE_HAZARD = GhostRunnerHazard(
     verus_fn="Contexts::commit_install_running",
     sibling_note="backends/engine/src/runner/step/speculation.rs (`place_rows_` settle-to-`last`)",
     core_mutation=shared_hazards.Mutation(
-        rel_path="core/src/contexts.rs",
+        rel_path="core/src/contexts/ops_commit.rs",
         old="        self.commit_write_live(r, m, &r2);",
         new="        // KeepLive: self.commit_write_live(r, m, &r2);",
     ),
@@ -1159,7 +1164,7 @@ def verify_engine_sibling_guards() -> tuple[bool, str]:
 
 def run_verus_baseline() -> tuple[bool, str]:
     """Verify unmutated `Contexts::commit_install_running` passes Verus (`0 errors`)."""
-    env = dict(os.environ, PATH=f"/root/.cargo/bin:{os.environ.get('PATH', '')}")
+    env = _tool_paths.cargo_env()
     with tempfile.TemporaryDirectory(prefix="verus-ctx-base-") as tmp:
         src_dir = Path(tmp) / "src"
         shared_hazards.copy_core_subset(CORE_RUNTIME_MODEL, src_dir)
@@ -1171,7 +1176,7 @@ def run_verus_baseline() -> tuple[bool, str]:
                 "--triggers-mode",
                 "silent",
                 "--verify-only-module",
-                "contexts",
+                "contexts::ops_commit",
                 "--verify-function",
                 KEEP_LIVE_HAZARD.verus_fn,
                 str(src_dir / "lib.rs"),
@@ -1199,8 +1204,8 @@ def run_keep_live_hazard(
 ) -> tuple[bool, str]:
     """Verify `KeepLive` via BOTH Verus falsification on `commit_install_running` AND coupled runtime."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else "rustc"
-    env = dict(os.environ, PATH=f"/root/.cargo/bin:{os.environ.get('PATH', '')}")
+    rustc = _tool_paths.find_rustc()
+    env = _tool_paths.cargo_env()
     label = f"context-layer {haz.name}"
 
     with tempfile.TemporaryDirectory(prefix=f"rust-haz-ctx-{haz.name}-") as tmp:
@@ -1253,7 +1258,7 @@ def run_keep_live_hazard(
                 "--triggers-mode",
                 "silent",
                 "--verify-only-module",
-                "contexts",
+                "contexts::ops_commit",
                 "--verify-function",
                 haz.verus_fn,
                 str(src_dir / "lib.rs"),

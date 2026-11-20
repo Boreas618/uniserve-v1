@@ -7,7 +7,8 @@
 # TLC's states are kept in $TLC_LOGS (default: artifacts/verification/convergence under the
 # repository, on the shared disk).
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 config=$1; shift; [ "${1:-}" = "--" ] && shift
 here=$(cd "$(dirname "$0")/.." && pwd)
 logs=${TLC_LOGS:-$(cd "$here/../../.." && pwd)/artifacts/verification/convergence}; mkdir -p "$logs"

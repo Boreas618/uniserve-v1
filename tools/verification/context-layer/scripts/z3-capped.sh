@@ -4,4 +4,6 @@
 # $Z3_SECONDS (default 180), so that no obligation's search holds the host.
 #   z3-capped.sh FILE
 ulimit -v $(( ${Z3_MEMORY_MB:-8000} * 1024 + 1048576 ))
-exec "${TLA_TOOLS:-/workspace/dev/tools/tla}"/tlaps/lib/tlapm/backends/bin/z3 -T:${Z3_SECONDS:-180} memory_max_size=${Z3_MEMORY_MB:-8000} -smt2 -v:0 AUTO_CONFIG=false smt.MBQI=true "$1"
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
+exec "$T"/tlaps/lib/tlapm/backends/bin/z3 -T:${Z3_SECONDS:-180} memory_max_size=${Z3_MEMORY_MB:-8000} -smt2 -v:0 AUTO_CONFIG=false smt.MBQI=true "$1"

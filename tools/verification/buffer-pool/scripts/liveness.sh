@@ -10,7 +10,8 @@
 # and no readers: `MC_Core`, `MC_Trial`, `MC_Resize`) gives every formula of P4
 # nothing to speak of and is not run.
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 here=$(cd "$(dirname "$0")/.." && pwd)
 logs=${TLC_LOGS:-$(mktemp -d)}; mkdir -p "$logs"; logs=$(cd "$logs" && pwd)
 # TLC's states and behaviour graph: the liveness check reads the graph at random, so it

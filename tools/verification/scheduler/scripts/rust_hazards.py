@@ -41,6 +41,13 @@ import argparse
 import concurrent.futures
 import dataclasses
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import re
 import subprocess
 import sys
@@ -56,9 +63,7 @@ sys.path.insert(0, str(VERIF_DIR))
 import rust_hazards as shared_hazards  # noqa: E402
 
 CORE_MODULES = ("collections", "handles", "fault", "machine", "scheduler")
-VERUS_BIN = Path(
-    os.environ.get("VERUS", "/workspace/dev/tools/verus/verus-arm64-linux/verus")
-)
+VERUS_BIN = _tool_paths.find_verus()
 
 # Sibling engine-level guards documented alongside `core/src/scheduler.rs`.
 # Verified verbatim on baseline so drift in engine guards is caught immediately.
@@ -632,8 +637,8 @@ def run_verus_law_case(
     deps_tuple: tuple[Path, Path, Path, Path],
 ) -> tuple[bool, str]:
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else "rustc"
-    env = dict(os.environ, PATH=f"/root/.cargo/bin:{os.environ.get('PATH', '')}")
+    rustc = _tool_paths.find_rustc()
+    env = _tool_paths.cargo_env()
     label = f"scheduler {haz.name}"
 
     with tempfile.TemporaryDirectory(prefix=f"verus-haz-{haz.name}-") as tmp:

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Rust-side hazard verification runner for `DeviceStorage` (`core/src/device_storage.rs`).
+"""Rust-side hazard verification runner for `DeviceStorage` (`core/src/device_storage/`).
 
 Covers ALL 13 hazards listed in `tools/verification/device-storage/scripts/suite.sh`:
 
   10 direct `DeviceStorage` runtime exec-guard hazards (surgical 1-guard mutations
-  directly in a temp copy of shipped `core/src/device_storage.rs`):
+  directly in a temp copy of shipped `core/src/device_storage/`):
     - `ShrinkingLimit`       -> `QuotaBound`   (S1)
     - `UnadmittedReplace`    -> `QuotaBound`   (S1)
     - `NoAdmission`          -> `QuotaBound`   (S1)
@@ -18,7 +18,7 @@ Covers ALL 13 hazards listed in `tools/verification/device-storage/scripts/suite
     - `KeptChildReservation` -> `ReservedLive` (S3)
 
   3 Transfer-Server / handover hazards whose TLA+ action specs live in-place in
-  `core/src/device_storage.rs` (`spec_ts_report`, `spec_start_chunk`,
+  `core/src/device_storage/` (`spec_ts_report`, `spec_start_chunk`,
   `spec_handover`) AND whose executable server guards live in
   `backends/storage-server/src/`:
     - `EarlyEnd`             -> `TaskEnd`       (S4)
@@ -27,7 +27,7 @@ Covers ALL 13 hazards listed in `tools/verification/device-storage/scripts/suite
   For each of these 3 hazards, this runner:
     1. Verifies the exact server guard exists verbatim (`count == 1`) in
        `backends/storage-server/src/`;
-    2. Mutates the exact guard in a temp copy of `core/src/device_storage.rs`
+    2. Mutates the exact guard in a temp copy of `core/src/device_storage/`
        (asserting `count == 1`), compiles with `rustc --edition=2024 -C panic=abort`,
        and runs Verus (`--verify-only-module device_storage --verify-function
        lemma_step_misc_preserves`) to confirm Verus REJECTS the mutated spec
@@ -51,6 +51,13 @@ import concurrent.futures
 import dataclasses
 import importlib.util
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import re
 import subprocess
 import sys
@@ -76,10 +83,8 @@ def _load_module(name: str, path: Path) -> Any:
 sys.path.insert(0, str(VERIF_DIR))
 shared_hazards = _load_module("_ds_haz_shared", VERIF_DIR / "rust_hazards.py")
 
-CORE_MODULES = ("collections", "machine", "device_storage")
-VERUS_BIN = Path(
-    os.environ.get("VERUS", "/workspace/dev/tools/verus/verus-arm64-linux/verus")
-)
+CORE_MODULES = ("collections", "machine")
+VERUS_BIN = _tool_paths.find_verus()
 
 # Verbatim server-side executable guards in `backends/storage-server/src/` for the
 # 3 Transfer-Server / handover hazards (checked on baseline to catch drift).
@@ -859,13 +864,13 @@ fn main() {
 
 
 # ---------------------------------------------------------------------------
-# Group A: 10 direct runtime exec-guard mutations on `core/src/device_storage.rs`
+# Group A: 10 direct runtime exec-guard mutations on `core/src/device_storage/`
 # ---------------------------------------------------------------------------
 
 CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
     name="device-storage",
     core_modules=CORE_MODULES,
-    core_dirs=(),
+    core_dirs=("device_storage",),
     harness_rs=DEVICE_STORAGE_HARNESS_RS,
     hazards=(
         shared_hazards.HazardSpec(
@@ -873,7 +878,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="QuotaBound",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="""            match self.usage_checked_with(d, gpu, &procs1, &lost1, &self.ts_reservations, Ghost(cand_spec)) {
                 Some(u1) if u1 <= lim => {}""",
                     new="""            match self.usage_checked_with(d, gpu, &procs1, &lost1, &self.ts_reservations, Ghost(cand_spec)) {
@@ -886,7 +891,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="QuotaBound",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="if (creating || replacing) && set_u32_contains(&self.gpu_locations, location) {",
                     new="if creating && set_u32_contains(&self.gpu_locations, location) {",
                 ),
@@ -897,7 +902,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="QuotaBound",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="Some(next_u) if next_u <= lim => {}",
                     new="Some(_next_u) => {}",
                 ),
@@ -908,7 +913,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="if !self.is_current(proc_id) {",
                     new="if false && !self.is_current(proc_id) {",
                 ),
@@ -919,7 +924,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="""        if t.publisher.0 != d {
             return false;
         }""",
@@ -934,7 +939,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="!set_u64_contains(&priv_eps, t.publisher.1)",
                     new="true || !set_u64_contains(&priv_eps, t.publisher.1)",
                 ),
@@ -945,7 +950,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="&& set_u64_contains(&self.deployments[d_idx].1.epochs, epoch)",
                     new="&& (true || set_u64_contains(&self.deployments[d_idx].1.epochs, epoch))",
                 ),
@@ -956,7 +961,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="|| !self.sees(proc_id, &self.tensors[t_idx].1)",
                     new="|| (false && !self.sees(proc_id, &self.tensors[t_idx].1))",
                 ),
@@ -967,7 +972,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="OneWriter",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="""            if !victims.is_empty() {
                 proof {
                     assert(victims@.to_set().contains(victims@[0]));
@@ -988,7 +993,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="ReservedLive",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/device_storage.rs",
+                    rel_path="core/src/device_storage/ops.rs",
                     old="        self.ts_reservations.clear();",
                     new="        // KeptChildReservation: self.ts_reservations.clear();",
                 ),
@@ -1001,7 +1006,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
 # ---------------------------------------------------------------------------
 # Group B: 3 Transfer-Server / handover hazards (`EarlyEnd`, `PriorityBlind`,
 # `BusyHandover`) verified via BOTH Verus spec-guard falsification in
-# `core/src/device_storage.rs` AND coupled runtime counterexample!
+# `core/src/device_storage/` AND coupled runtime counterexample!
 # ---------------------------------------------------------------------------
 
 
@@ -1023,7 +1028,7 @@ TS_HANDOVER_HAZARDS: tuple[TsHandoverHazard, ...] = (
         verus_fn="lemma_step_misc_preserves",
         server_note="backends/storage-server/src/server/transfers.rs (`entry.lost = Some(pid)` / `settle_lost_tasks`)",
         core_mutation=shared_hazards.Mutation(
-            rel_path="core/src/device_storage.rs",
+            rel_path="core/src/device_storage/spec.rs",
             old="""    &&& pre.tasks[task_id].st == SpecTaskState::Run
     &&& !pre.tasks[task_id].inflight""",
             new="""    &&& pre.tasks[task_id].st == SpecTaskState::Run
@@ -1038,7 +1043,7 @@ TS_HANDOVER_HAZARDS: tuple[TsHandoverHazard, ...] = (
         verus_fn="lemma_step_misc_preserves",
         server_note="backends/storage-server/src/transfer/threads.rs (`State::take` highest-priority level)",
         core_mutation=shared_hazards.Mutation(
-            rel_path="core/src/device_storage.rs",
+            rel_path="core/src/device_storage/spec.rs",
             old="&&& forall|u: u64| pre.task_queued(u) ==> pre.tasks[u].prio <= pre.tasks[task_id].prio",
             new="&&& true",
         ),
@@ -1051,7 +1056,7 @@ TS_HANDOVER_HAZARDS: tuple[TsHandoverHazard, ...] = (
         verus_fn="lemma_step_misc_preserves",
         server_note="backends/storage-server/src/server/exec.rs (`Server::quiescent` `self.transfers.tasks.is_empty()`)",
         core_mutation=shared_hazards.Mutation(
-            rel_path="core/src/device_storage.rs",
+            rel_path="core/src/device_storage/spec.rs",
             old="""    &&& forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==>
         (pre.tasks[t].st == SpecTaskState::Free || pre.tasks[t].st == SpecTaskState::Done)""",
             new="    &&& true",
@@ -1082,7 +1087,7 @@ def verify_server_sibling_guards() -> tuple[bool, str]:
 def run_verus_baseline(deps_tuple: tuple[Path, Path, Path, Path]) -> tuple[bool, str]:
     """Verify unmutated `lemma_step_misc_preserves` passes Verus (`0 errors`)."""
     _ = deps_tuple
-    env = dict(os.environ, PATH=f"/root/.cargo/bin:{os.environ.get('PATH', '')}")
+    env = _tool_paths.cargo_env()
     with tempfile.TemporaryDirectory(prefix="verus-ds-base-") as tmp:
         src_dir = Path(tmp) / "src"
         shared_hazards.copy_core_subset(CORE_RUNTIME_MODEL, src_dir)
@@ -1094,7 +1099,7 @@ def run_verus_baseline(deps_tuple: tuple[Path, Path, Path, Path]) -> tuple[bool,
                 "--triggers-mode",
                 "silent",
                 "--verify-only-module",
-                "device_storage",
+                "device_storage::spec",
                 "--verify-function",
                 "lemma_step_misc_preserves",
                 str(src_dir / "lib.rs"),
@@ -1119,8 +1124,8 @@ def run_ts_handover_hazard(
 ) -> tuple[bool, str]:
     """Verify a TS/handover hazard BOTH via Verus spec falsification AND runtime counterexample."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else "rustc"
-    env = dict(os.environ, PATH=f"/root/.cargo/bin:{os.environ.get('PATH', '')}")
+    rustc = _tool_paths.find_rustc()
+    env = _tool_paths.cargo_env()
     label = f"device-storage {haz.name}"
 
     with tempfile.TemporaryDirectory(prefix=f"rust-haz-ds-{haz.name}-") as tmp:
@@ -1173,7 +1178,7 @@ def run_ts_handover_hazard(
                 "--triggers-mode",
                 "silent",
                 "--verify-only-module",
-                "device_storage",
+                "device_storage::spec",
                 "--verify-function",
                 haz.verus_fn,
                 str(src_dir / "lib.rs"),

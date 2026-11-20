@@ -1,4 +1,4 @@
-//! `Machine` implementation for [`BufferPool`] (`specs/core.md` §2.1, §8 C2).
+//! `Machine` implementation for [`BufferPool`].
 //!
 //! Every event reaching a buffer pool (a queue-pair request, a group's `completed` word, the
 //! monotonic clock, a task progress/end report, a session open/close, an update commit/rollback,
@@ -131,24 +131,24 @@ impl Machine for BufferPool {
             Input::Tick(now) => {
                 post.now_spec() == now && post.num_regions_spec() == pre.num_regions_spec()
             }
-            Input::Admit { .. } => {
+            Input::Admit {.. } => {
                 post.now_spec() == pre.now_spec()
                     && post.num_regions_spec() >= pre.num_regions_spec()
             }
             Input::Close(_)
-            | Input::Request { .. }
-            | Input::Advance { .. }
-            | Input::Done { .. }
-            | Input::Ended { .. }
+            | Input::Request {.. }
+            | Input::Advance {.. }
+            | Input::Done {.. }
+            | Input::Ended {.. }
             | Input::CommitUpdate(_)
             | Input::RollBack(_)
-            | Input::Hold { .. }
+            | Input::Hold {.. }
             | Input::ReleaseHolds(_)
-            | Input::GrantSegment { .. }
-            | Input::WithdrawSegment { .. }
-            | Input::Borrow { .. }
-            | Input::GiveBack { .. }
-            | Input::ReleaseBorrows { .. } => {
+            | Input::GrantSegment {.. }
+            | Input::WithdrawSegment {.. }
+            | Input::Borrow {.. }
+            | Input::GiveBack {.. }
+            | Input::ReleaseBorrows {.. } => {
                 post.now_spec() == pre.now_spec()
                     && post.num_regions_spec() == pre.num_regions_spec()
             }

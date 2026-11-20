@@ -1,5 +1,4 @@
-//! The `Connections` core state machine (`specs/core.md` §3.6, §6.2, §11;
-//! `tools/verification/connections/model/Connections.tla`).
+//! The `Connections` core state machine.
 //!
 //! `Connections` lives in the state-holding daemon: it tracks listening sockets, accepted and
 //! dialed connections, shared-memory receive/send buffers and committed byte offsets, daemon
@@ -42,6 +41,8 @@ pub type EngineGen = u64;
 
 /// Lifecycle state of one connection slot (`ConnStates` in `Connections.tla`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum ConnState {
     Unused,
     Open,
@@ -242,6 +243,8 @@ pub enum Output {
 /// Historical committed/flushed prefixes are drained from runtime memory on `AcceptCommit`
 /// and `Written`, and are tracked purely in Verus `Ghost` state for C1–C3 proofs.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ConnectionRecord {
     pub state: ConnState,
     pub rx_buf: Vec<u8>,
@@ -935,6 +938,7 @@ fn range_contains(ranges: &Vec<(ConnId, ConnId)>, id: ConnId) -> (res: Result<us
 }
 
 #[verifier::spinoff_prover]
+#[verifier::rlimit(25)]
 proof fn lemma_range_merge_both(
     old_r: Seq<(ConnId, ConnId)>,
     new_r: Seq<(ConnId, ConnId)>,
@@ -1495,7 +1499,7 @@ fn flight_remove(entries: &mut Vec<(ConnId, AcceptFlight)>, id: ConnId)
     }
 }
 
-/// O(1) verified element extraction/replacement in a `Vec<T>` without `index_mut` or `mem::swap`.
+/// O(1) in-place verified element extraction/replacement in a `Vec<T>` without reallocation.
 fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
     requires
         idx < old(v)@.len(),
@@ -1503,8 +1507,9 @@ fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
         old_val == old(v)@[idx as int],
         final(v)@ =~= old(v)@.update(idx as int, val),
 {
-    v.push(val);
-    v.swap_remove(idx)
+    let mut slot = val;
+    v.set_and_swap(idx, &mut slot);
+    slot
 }
 
 /// Helper: pushing an element onto a sequence inserts it into `to_set()`.
@@ -1614,7 +1619,7 @@ ghost struct GhostClosedRecord {
     tx_off: usize,
 }
 
-/// The `Connections` core state machine (`specs/core.md` §3.6, §6.2).
+/// The `Connections` core state machine.
 #[derive(Clone)]
 pub struct Connections {
     listeners: Vec<ListenerId>,
@@ -4168,10 +4173,10 @@ pub proof fn lemma_conn_step_c3_survival(pre: Connections, post: Connections, in
             assert(Connections::spec_conn_unchanged(pre, post, c));
         } else {
             match input {
-                Input::Accept { connection, .. }
-                | Input::Connect { connection, .. }
-                | Input::AcceptCommit { connection, .. }
-                | Input::Written { connection, .. }
+                Input::Accept { connection,.. }
+                | Input::Connect { connection,.. }
+                | Input::AcceptCommit { connection,.. }
+                | Input::Written { connection,.. }
                 | Input::WriteError { connection }
                 | Input::Close { connection } => {
                     if c != connection {
@@ -4185,7 +4190,7 @@ pub proof fn lemma_conn_step_c3_survival(pre: Connections, post: Connections, in
                         assert(Connections::spec_conn_unchanged(pre, post, c));
                     }
                 }
-                Input::Respond { connection, bytes, .. } => {
+                Input::Respond { connection, bytes,.. } => {
                     if bytes@.len() == 0 {
                         assert(Connections::spec_conn_unchanged(pre, post, c));
                     } else if c == connection {
@@ -4194,8 +4199,8 @@ pub proof fn lemma_conn_step_c3_survival(pre: Connections, post: Connections, in
                         assert(Connections::spec_conn_unchanged(pre, post, c));
                     }
                 }
-                Input::AcceptStart { .. }
-                | Input::AcceptNeedMore { .. }
+                Input::AcceptStart {.. }
+                | Input::AcceptNeedMore {.. }
                 | Input::DaemonExecStart
                 | Input::DaemonExecFinish
                 | Input::LoseEngine
@@ -4246,7 +4251,7 @@ pub proof fn lemma_conn_next_preserves_inv(
             assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
         } else {
             match input {
-                Input::AcceptCommit { connection, consumed, .. } => {
+                Input::AcceptCommit { connection, consumed,.. } => {
                     if c == connection {
                         let off = pre.state.spec_rx_off(c) as int;
                         let chunk = pre.state.spec_rx_buf(c).subrange(off, off + consumed as int);
@@ -4270,22 +4275,22 @@ pub proof fn lemma_conn_next_preserves_inv(
                         assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                     }
                 }
-                Input::Accept { connection, .. }
-                | Input::Connect { connection, .. }
-                | Input::Written { connection, .. }
+                Input::Accept { connection,.. }
+                | Input::Connect { connection,.. }
+                | Input::Written { connection,.. }
                 | Input::WriteError { connection }
                 | Input::Close { connection } => {
                     if c != connection {
                         assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                     }
                 }
-                Input::Respond { connection, bytes, .. } => {
+                Input::Respond { connection, bytes,.. } => {
                     if bytes@.len() == 0 || c != connection {
                         assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                     }
                 }
-                Input::AcceptStart { .. }
-                | Input::AcceptNeedMore { .. }
+                Input::AcceptStart {.. }
+                | Input::AcceptNeedMore {.. }
                 | Input::DaemonExecStart
                 | Input::DaemonExecFinish
                 | Input::LoseEngine
@@ -4317,7 +4322,7 @@ pub proof fn lemma_conn_next_preserves_inv(
                         assert(spec_stream(post.written, c) == spec_stream(pre.written, c));
                     }
                 }
-                Input::Respond { connection, bytes, .. } => {
+                Input::Respond { connection, bytes,.. } => {
                     if bytes@.len() == 0 {
                         assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                     } else if c == connection {
@@ -4328,18 +4333,18 @@ pub proof fn lemma_conn_next_preserves_inv(
                         assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                     }
                 }
-                Input::Accept { connection, .. }
-                | Input::Connect { connection, .. }
-                | Input::Read { connection, .. }
-                | Input::AcceptCommit { connection, .. }
+                Input::Accept { connection,.. }
+                | Input::Connect { connection,.. }
+                | Input::Read { connection,.. }
+                | Input::AcceptCommit { connection,.. }
                 | Input::WriteError { connection }
                 | Input::Close { connection } => {
                     if c != connection {
                         assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                     }
                 }
-                Input::AcceptStart { .. }
-                | Input::AcceptNeedMore { .. }
+                Input::AcceptStart {.. }
+                | Input::AcceptNeedMore {.. }
                 | Input::DaemonExecStart
                 | Input::DaemonExecFinish
                 | Input::LoseEngine
@@ -4378,17 +4383,17 @@ pub proof fn lemma_conn_write_error_closes_without_drop(
 impl fmt::Debug for Connections {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connections")
-            .field("listeners", &self.listeners)
-            .field("connections", &self.connections)
-            .field("closed_ranges", &self.closed_ranges)
-            .field("execing", &self.execing)
-            .field("exec_count", &self.exec_count)
-            .field("engine_alive", &self.engine_alive)
-            .field("engine_gen", &self.engine_gen)
-            .field("loss_count", &self.loss_count)
-            .field("accept_flight", &self.accept_flight)
-            .field("outputs", &self.outputs)
-            .finish()
+.field("listeners", &self.listeners)
+.field("connections", &self.connections)
+.field("closed_ranges", &self.closed_ranges)
+.field("execing", &self.execing)
+.field("exec_count", &self.exec_count)
+.field("engine_alive", &self.engine_alive)
+.field("engine_gen", &self.engine_gen)
+.field("loss_count", &self.loss_count)
+.field("accept_flight", &self.accept_flight)
+.field("outputs", &self.outputs)
+.finish()
     }
 }
 
@@ -4522,6 +4527,8 @@ impl IntoIterator for ListenerSet {
 
 /// Durable daemon state serialized across in-place `exec` handovers (C3).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct HandoffSnapshot {
     pub listeners: Vec<ListenerId>,
     pub connections: BTreeMap<ConnId, ConnectionRecord>,
@@ -4987,17 +4994,17 @@ mod tests {
                 match &input {
                     Input::Read { connection, bytes } => {
                         obs_read
-                            .entry(*connection)
-                            .or_default()
-                            .extend_from_slice(bytes);
+.entry(*connection)
+.or_default()
+.extend_from_slice(bytes);
                     }
                     Input::Respond {
-                        connection, bytes, ..
+                        connection, bytes,..
                     } => {
                         obs_responded
-                            .entry(*connection)
-                            .or_default()
-                            .extend_from_slice(bytes);
+.entry(*connection)
+.or_default()
+.extend_from_slice(bytes);
                     }
                     _ => {}
                 }
@@ -5006,20 +5013,20 @@ mod tests {
             for out in &outputs {
                 match out {
                     Output::Delivered {
-                        connection, bytes, ..
+                        connection, bytes,..
                     } => {
                         obs_delivered
-                            .entry(*connection)
-                            .or_default()
-                            .extend_from_slice(bytes);
+.entry(*connection)
+.or_default()
+.extend_from_slice(bytes);
                     }
                     Output::Flushed {
-                        connection, bytes, ..
+                        connection, bytes,..
                     } => {
                         obs_written
-                            .entry(*connection)
-                            .or_default()
-                            .extend_from_slice(bytes);
+.entry(*connection)
+.or_default()
+.extend_from_slice(bytes);
                     }
                     _ => {}
                 }

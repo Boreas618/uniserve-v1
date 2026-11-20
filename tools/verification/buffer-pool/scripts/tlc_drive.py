@@ -31,6 +31,13 @@ import argparse
 import concurrent.futures
 import json
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import subprocess
 import sys
 import tempfile
@@ -3688,7 +3695,7 @@ def compile_driver(
 ) -> Path:
     """Compile minimal `uniserve_core` (`--cfg feature="verification"`, NO `serde`) + driver binary."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else "rustc"
+    rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
     dummy_model = shared_hazards.ModelSpec(
         name="buffer-pool",
