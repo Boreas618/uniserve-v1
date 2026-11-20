@@ -17,11 +17,24 @@ sampling, on a fresh deployment:
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROMPTS = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl"
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+PROMPTS = str(ARTIFACTS / "cases/prompts/fixed-512.jsonl")
+
+_hosts = [
+    h.strip()
+    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    if h.strip()
+]
+PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
+LEADER_HOST = os.environ.get(
+    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
+)
 
 WRONG = ["wrong-schedule", "wrong-reclaim", "wrong-route", "wrong-all"]
 
@@ -32,14 +45,14 @@ FAULTS = {
     "cancel-decode": ("cancel", (8, "oldest")),
     "cancel-transfer": ("cancel", (8, "newest")),
     "cancel-host-load": ("cancel", (8, "newest")),
-    "peer-killed": ("signal", ("rank-4", "daemon", "KILL")),
-    "connector-killed": ("signal", ("rank-0", "connector", "KILL")),
-    "task-stopped": ("signal", ("rank-0", "transfer", "STOP", "70", "CONT")),
-    "daemon-stopped": ("signal", ("rank-0", "daemon", "STOP", "1", "CONT")),
+    "peer-killed": ("signal", (PRIMARY_HOST, "daemon", "KILL")),
+    "connector-killed": ("signal", (LEADER_HOST, "connector", "KILL")),
+    "task-stopped": ("signal", (LEADER_HOST, "transfer", "STOP", "70", "CONT")),
+    "daemon-stopped": ("signal", (LEADER_HOST, "daemon", "STOP", "1", "CONT")),
     "daemon-restarted": ("update", ("restart-1", "restart-2")),
-    "daemon-killed": ("signal", ("rank-0", "daemon", "KILL")),
-    "engine-stopped": ("signal", ("rank-0", "engine", "STOP", "1", "CONT")),
-    "engine-killed": ("signal", ("rank-0", "engine", "KILL")),
+    "daemon-killed": ("signal", (LEADER_HOST, "daemon", "KILL")),
+    "engine-stopped": ("signal", (LEADER_HOST, "engine", "STOP", "1", "CONT")),
+    "engine-killed": ("signal", (LEADER_HOST, "engine", "KILL")),
 }
 
 

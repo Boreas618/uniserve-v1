@@ -1,4 +1,4 @@
-# Case 2 of specs/design.md §13.2 (artifacts/cases/shape/protocol-2.md): TEP4 x DP1 on rank-4 plus TP2 x DP1 on rank-0, the deployment's experts held whole by each group's ranks.
+# Case 2 of the architecture documentation (artifacts/cases/shape/protocol-2.md): TEP4 x DP1 on rank-4 plus TP2 x DP1 on rank-0, the deployment's experts held whole by each group's ranks.
 [package]
 name = "shape"
 version = "0.1.0"

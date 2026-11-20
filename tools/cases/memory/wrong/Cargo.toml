@@ -1,4 +1,4 @@
-# Case 5 of specs/design.md §13.5 (artifacts/cases/memory/protocol.md), point 2: a schedule that wraps
+# Case 5 of the architecture documentation (artifacts/cases/memory/protocol.md), point 2: a schedule that wraps
 # another and, with a fixed probability per call, returns a value the interface does not allow.
 [package]
 name = "wrong"

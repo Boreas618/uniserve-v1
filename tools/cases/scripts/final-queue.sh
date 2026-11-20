@@ -7,10 +7,19 @@
 set -euo pipefail
 
 [ $# -ge 1 ] || { echo "usage: final-queue.sh <tree> [output_queue_file]" >&2; exit 2; }
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+ARTIFACTS=${UNISERVE_ARTIFACTS_DIR:-$REPO/artifacts}
+CASES=$ARTIFACTS/cases
 TREE=${1%/}
 [ -d "$TREE" ] && TREE=$(realpath "$TREE")
-OUT=${2:-/workspace/dev/uniserve-v1/artifacts/cases/queue-final-cases.txt}
-CASES=/workspace/dev/uniserve-v1/artifacts/cases
+OUT=${2:-$CASES/queue-final-cases.txt}
+if [ -n "${UNISERVE_HOSTS:-}" ]; then
+  IFS=',' read -r _primary _secondary <<< "$UNISERVE_HOSTS"
+  RANK4=${RANK4:-$_primary}
+  RANK0=${RANK0:-${_secondary:-$_primary}}
+fi
+RANK4=${RANK4:-rank-4}
+RANK0=${RANK0:-rank-0}
 
 cat > "$OUT" <<EOF
 # Counted UniServe points for cases 1 to 5 on tree $TREE.
@@ -19,50 +28,50 @@ cat > "$OUT" <<EOF
 #   tools/cases/scripts/serial.sh $OUT $CASES/queue-baselines.txt
 #
 # === Case 2: shape (protocol-2.md, 8 points, ~3.5 h) ===
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-pd|$CASES/shape/runs|--launch-timeout-s 1800
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-1p5d|$CASES/shape/runs|--launch-timeout-s 1800
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-2p4d|$CASES/shape/runs|--launch-timeout-s 1800
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-3p3d|$CASES/shape/runs|--launch-timeout-s 1800
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-4p2d|$CASES/shape/runs|--launch-timeout-s 1800
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-5p1d|$CASES/shape/runs|--launch-timeout-s 1800
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-layout|$CASES/shape/runs|--launch-timeout-s 1800
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-devices|$CASES/shape/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-pd|$CASES/shape/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-1p5d|$CASES/shape/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-2p4d|$CASES/shape/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-3p3d|$CASES/shape/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-4p2d|$CASES/shape/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-5p1d|$CASES/shape/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-layout|$CASES/shape/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/shape/profiles.toml|uniserve-devices|$CASES/shape/runs|--launch-timeout-s 1800
 #
 # === Case 3: layers (protocol.md, 1 continuous 14-change run, ~2.5 h) ===
-rank-4:0,1,2,3;rank-0:0,1|$TREE/tools/cases/layers/profiles.toml|layers|$CASES/layers/runs|--launch-timeout-s 2400 --request-timeout-s 10800
+$RANK4:0,1,2,3;$RANK0:0,1|$TREE/tools/cases/layers/profiles.toml|layers|$CASES/layers/runs|--launch-timeout-s 2400 --request-timeout-s 10800
 #
 # === Case 5: memory (protocol.md, 4 wrong-policy + 11 fault points, ~3.5 h) ===
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-schedule|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-reclaim|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-route|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-all|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-cancel-decode|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1|$TREE/tools/cases/memory/profiles.toml|fault-cancel-transfer|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-cancel-host-load|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-peer-killed|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-connector-killed|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1|$TREE/tools/cases/memory/profiles.toml|fault-task-stopped|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-daemon-stopped|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-daemon-restarted|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-daemon-killed|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-engine-stopped|$CASES/memory/runs|--launch-timeout-s 1200
-rank-0:0,1;rank-4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-engine-killed|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-schedule|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-reclaim|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-route|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-all|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-cancel-decode|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1|$TREE/tools/cases/memory/profiles.toml|fault-cancel-transfer|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-cancel-host-load|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-peer-killed|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-connector-killed|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1|$TREE/tools/cases/memory/profiles.toml|fault-task-stopped|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-daemon-stopped|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-daemon-restarted|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-daemon-killed|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-engine-stopped|$CASES/memory/runs|--launch-timeout-s 1200
+$RANK0:0,1;$RANK4:0,1|$TREE/tools/cases/memory/profiles.toml|fault-engine-killed|$CASES/memory/runs|--launch-timeout-s 1200
 #
 # === Case 4: bespoke (protocol.md, engines a/b/c, ~3.9 h; plus h3 inherited.sh ~0.25 h) ===
-rank-4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-tp1|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-rank-4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-mtp|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-rank-4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-tp4ep|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-rank-4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-tp1-module|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-rank-4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-mtp-module|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-rank-4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-f16|$CASES/bespoke/runs|--launch-timeout-s 1800
-rank-4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-chunked-delta|$CASES/bespoke/runs|--launch-timeout-s 1800
-rank-4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-h3-w1|$CASES/bespoke/runs|--launch-timeout-s 3600
-rank-4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-fasth3|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 3600
-rank-4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-dsv41-tp4|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 2400
-rank-4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-dsv41-tp4-c16|$CASES/bespoke/runs|--launch-timeout-s 2400
-rank-4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-dsv41-inherited|$CASES/bespoke/runs|--launch-timeout-s 2400
+$RANK4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-tp1|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
+$RANK4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-mtp|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
+$RANK4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-tp4ep|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
+$RANK4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-tp1-module|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
+$RANK4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-mtp-module|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
+$RANK4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-f16|$CASES/bespoke/runs|--launch-timeout-s 1800
+$RANK4:0|$TREE/tools/cases/bespoke/profiles.toml|uniserve-qwen-chunked-delta|$CASES/bespoke/runs|--launch-timeout-s 1800
+$RANK4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-h3-w1|$CASES/bespoke/runs|--launch-timeout-s 3600
+$RANK4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-fasth3|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 3600
+$RANK4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-dsv41-tp4|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 2400
+$RANK4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-dsv41-tp4-c16|$CASES/bespoke/runs|--launch-timeout-s 2400
+$RANK4:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|uniserve-dsv41-inherited|$CASES/bespoke/runs|--launch-timeout-s 2400
 #
 # === Case 1: iteration (protocol.md, 6-hour continuous run, ~6.2 h) ===
-rank-0:0|$TREE/tools/cases/iteration/profiles.toml|iteration|$CASES/iteration/runs|--launch-timeout-s 1800 --request-timeout-s 25200
+$RANK0:0|$TREE/tools/cases/iteration/profiles.toml|iteration|$CASES/iteration/runs|--launch-timeout-s 1800 --request-timeout-s 25200
 EOF
 echo "Wrote $OUT ($(grep -cv '^#' "$OUT") queue entries)"

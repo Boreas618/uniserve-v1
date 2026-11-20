@@ -11,8 +11,10 @@
 # second SIGNAL, the second is sent that many seconds after the first (a stop and its continue).
 # Prints the process signalled; fails when none matches.
 set -euo pipefail
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
 host=$1 kind=$2 first=$3 delay=${4:-} second=${5:-}
-WORK=/workspace/dev/uniserve-v1/target/agents/cases/memory
+WORK=$CASES_WORK/memory
 case $kind in
   daemon) pattern='uniserve serve ' ;;
   engine) pattern='^/proc/self/exe engine ' ;;

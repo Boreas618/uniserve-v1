@@ -40,6 +40,7 @@ artifacts/
 
 target/
 refs/
+# Local untracked design notes and working drafts; never link from tracked docs or source.
 specs/
 
 /profile/

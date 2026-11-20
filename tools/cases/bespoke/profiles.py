@@ -16,19 +16,19 @@ The protocol is artifacts/cases/bespoke/protocol.md. `python3 profiles.py
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BASELINES = Path(
-    "/workspace/dev/uniserve-v1/artifacts/cases/bespoke/baselines/profiles.toml"
-)
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+CASES_ARTIFACTS = ARTIFACTS / "cases"
+BASELINES = CASES_ARTIFACTS / "bespoke/baselines/profiles.toml"
 VIDEO = BASELINES.parent / "video" / "profiles.toml"
-FIXED_512 = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl"
-SHAREGPT_512 = (
-    "/workspace/dev/uniserve-v1/artifacts/cases/prompts/sharegpt-512.jsonl"
-)
+FIXED_512 = str(CASES_ARTIFACTS / "prompts/fixed-512.jsonl")
+SHAREGPT_512 = str(CASES_ARTIFACTS / "prompts/sharegpt-512.jsonl")
 
 VIDEO_POINTS = {
     "sglang-h3-w1": "minimax-h3-ulysses4",
@@ -85,8 +85,7 @@ def video_points(tree: Path, case: str) -> list[str]:
         )
         block = re.sub(
             r'media_dir = ".*/baselines/video/',
-            'media_dir = "/workspace/dev/uniserve-v1/artifacts/cases/bespoke/'
-            "uniserve/h3/points/",
+            f'media_dir = "{CASES_ARTIFACTS}/bespoke/uniserve/h3/points/',
             block,
         )
         lines.append(block.strip() + "\n")

@@ -22,13 +22,13 @@ import urllib.request
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
+REPO = Path(os.environ.get("UNISERVE_ROOT", SCRIPTS.parents[2]))
+CASES_WORK = Path(
+    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+)
 SITE = {
-    "vllm": Path(
-        "/workspace/dev/uniserve-v1/target/agents/cases/envs/vllm-0.34.0/lib/python3.12/site-packages"
-    ),
-    "sglang": Path(
-        "/workspace/dev/uniserve-v1/target/agents/cases/envs/sglang-0.5.23/lib/python3.12/site-packages"
-    ),
+    "vllm": CASES_WORK / "envs/vllm-0.34.0/lib/python3.12/site-packages",
+    "sglang": CASES_WORK / "envs/sglang-0.5.23/lib/python3.12/site-packages",
 }
 
 # The source edits: per system, the file a line is appended to.

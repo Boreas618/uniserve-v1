@@ -24,6 +24,7 @@ Run from anywhere: `python3 packages.py`.
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -32,6 +33,21 @@ PACKAGES = HERE / "packages"
 # The repository's root, as the packages' path dependencies name it from
 # packages/<name>/.
 ROOT = "../../../../.."
+MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
+
+_hosts = [
+    h.strip()
+    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    if h.strip()
+]
+PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
+LEADER_HOST = os.environ.get(
+    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
+)
+PRIMARY_ADDR = os.environ.get("RANK4_ADDR", "10.244.19.78")
+MOONCAKE_ADDR = os.environ.get(
+    "UNISERVE_MOONCAKE_MASTER_ADDR", f"{PRIMARY_ADDR}:50281"
+)
 
 TARGETS = (
     "pd_schedule::Targets { "
@@ -57,12 +73,17 @@ POINTS = {
 # option changed (update_config.baseline 60 -> 61 -> 62), the daemon's exec.
 RESTARTS = {"restart-1": 61, "restart-2": 62}
 
-# The groups of the two nodes, and of the handoff points on rank-0 alone: its
-# GPU 0 the prefill group, its GPU 1 the decode group.
-GROUPS = ["rank-0/cuda:0", "rank-0/cuda:1", "rank-4/cuda:0", "rank-4/cuda:1"]
-HANDOFF = ["rank-0/cuda:0", "rank-0/cuda:1"]
+# The groups of the two nodes, and of the handoff points on the leader alone:
+# its GPU 0 the prefill group, its GPU 1 the decode group.
+GROUPS = [
+    f"{LEADER_HOST}/cuda:0",
+    f"{LEADER_HOST}/cuda:1",
+    f"{PRIMARY_HOST}/cuda:0",
+    f"{PRIMARY_HOST}/cuda:1",
+]
+HANDOFF = [f"{LEADER_HOST}/cuda:0", f"{LEADER_HOST}/cuda:1"]
 MOONCAKE = (
-    '{ master = "10.244.19.78:50281", metadata = "P2PHANDSHAKE", '
+    f'{{ master = "{MOONCAKE_ADDR}", metadata = "P2PHANDSHAKE", '
     "segment_gib = 64 }"
 )
 
@@ -95,13 +116,13 @@ def cargo_toml(
     lines += [
         "",
         "[package.metadata.uniserve]",
-        'model_dir = "/workspace/models/Qwen3.6-35B-A3B"',
+        f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
         "mem_fraction_static = 0.85",
-        'hosts = ["rank-0", "rank-4"]'
+        f'hosts = ["{LEADER_HOST}", "{PRIMARY_HOST}"]'
         if inner == RECLAIM
-        else 'hosts = ["rank-0"]',
+        else f'hosts = ["{LEADER_HOST}"]',
         f"data_parallel_size = {len(groups)}",
         "",
         "[package.metadata.uniserve.admin_config]",

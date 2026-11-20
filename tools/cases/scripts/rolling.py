@@ -15,6 +15,7 @@ eval check-case --windows`.
 """
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -24,13 +25,14 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 CASES = SCRIPTS.parent
+REPO = Path(os.environ.get("UNISERVE_ROOT", SCRIPTS.parents[2]))
+CASES_WORK = Path(
+    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+)
+MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
 SITE = {
-    "vllm": Path(
-        "/workspace/dev/uniserve-v1/target/agents/cases/envs/vllm-0.34.0/lib/python3.12/site-packages"
-    ),
-    "sglang": Path(
-        "/workspace/dev/uniserve-v1/target/agents/cases/envs/sglang-0.5.23/lib/python3.12/site-packages"
-    ),
+    "vllm": CASES_WORK / "envs/vllm-0.34.0/lib/python3.12/site-packages",
+    "sglang": CASES_WORK / "envs/sglang-0.5.23/lib/python3.12/site-packages",
 }
 MODEL_FILE = {
     "vllm": "vllm/model_executor/models/qwen3_5.py",
@@ -40,19 +42,23 @@ MARKER = (
     "# case-3 baseline edit: a line that changes the file and not its "
     "behaviour\n"
 )
-RESAVED = (
-    "/workspace/dev/uniserve-v1/target/agents/cases/checkpoints/"
-    "Qwen3.6-35B-A3B-resaved"
-)
-NVFP4 = "/workspace/models/Qwen3.6-35B-A3B-NVFP4"
+RESAVED = str(CASES_WORK / "checkpoints/Qwen3.6-35B-A3B-resaved")
+NVFP4 = str(MODELS_DIR / "Qwen3.6-35B-A3B-NVFP4")
 BASE_PORT = 18600
 DRAIN_S = 300
 
 
+_hosts = [
+    h.strip()
+    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    if h.strip()
+]
 # The host of the serving replicas, nginx and this script; the host change adds
 # the other one.
-LOCAL = "rank-4"
-REMOTE = "rank-0"
+LOCAL = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
+REMOTE = os.environ.get(
+    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
+)
 
 
 def base_replicas():
@@ -149,7 +155,10 @@ http {{
 
 # The hosts' addresses: ssh reaches them by name, nginx and HTTP clients by
 # address.
-ADDRESS = {"rank-4": "127.0.0.1", "rank-0": "10.244.15.213"}
+ADDRESS = {
+    LOCAL: "127.0.0.1",
+    REMOTE: os.environ.get("RANK0_ADDR", "10.244.15.213"),
+}
 
 
 def replica_address(replica):

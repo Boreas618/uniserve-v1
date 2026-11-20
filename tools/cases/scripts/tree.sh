@@ -9,9 +9,10 @@
 # Builds are capped (cargo -j 48, MAX_JOBS=16) and their logs are <export>/build.log and
 # <export>-raised/build.log. A commit already exported and built is left as it is.
 set -euo pipefail
-REPO=/workspace/dev/uniserve-v1
-CASES=$REPO/target/agents/cases
-export PATH=/root/.cargo/bin:/workspace/tools/uv:/root/.local/bin:$PATH
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
+export PATH=$TOOLS_BIN:/root/.local/bin:$PATH
 export CARGO_BUILD_JOBS=48 MAX_JOBS=16 TMPDIR=$CASES/tmp/tree-$(hostname)
 mkdir -p "$TMPDIR"
 

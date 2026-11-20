@@ -3,7 +3,8 @@
 # Usage: vllm-serve.sh PORT [vllm options...]; GPUs from CUDA_VISIBLE_DEVICES.
 # MODEL and SERVED name another checkpoint (default Qwen3.6-35B-A3B); MODEL_ARGS replaces the
 # Qwen3.6 options (vision off, its tool-call and reasoning parsers).
-source /workspace/dev/uniserve-v1/artifacts/cases/scripts/env.sh
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "${UNISERVE_CASES_ENV:-$SCRIPT_DIR/env.sh}"
 port=$1; shift
 default_args=(--limit-mm-per-prompt '{"image":0,"video":0}' --enable-auto-tool-choice
   --tool-call-parser qwen3_coder --reasoning-parser qwen3)

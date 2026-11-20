@@ -27,21 +27,21 @@ import threading
 import time
 from pathlib import Path
 
-REPO = Path("/workspace/dev/uniserve-v1")
-WORK = REPO / "target" / "agents" / "cases" / "iteration"
-NODE = Path("/usr/local/bin/node")
-QWEN = (
-    REPO
-    / "target"
-    / "agents"
-    / "cases"
-    / "envs"
-    / "qwen-code-0.28.4"
-    / "node_modules"
-    / ".bin"
-    / "qwen"
+HERE = Path(__file__).resolve().parent
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+CASES_WORK = Path(
+    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
 )
-TASK_MD = REPO / "artifacts" / "cases" / "iteration" / "harness-task.md"
+TOOLS_BIN = os.environ.get(
+    "UNISERVE_TOOLS_BIN", "/root/.cargo/bin:/workspace/tools/uv"
+)
+WORK = CASES_WORK / "iteration"
+NODE = Path(os.environ.get("NODE_BIN", "/usr/local/bin/node"))
+QWEN = (
+    CASES_WORK / "envs" / "qwen-code-0.28.4" / "node_modules" / ".bin" / "qwen"
+)
+TASK_MD = ARTIFACTS / "cases" / "iteration" / "harness-task.md"
 
 
 def build_prompt(session: int, checkout: Path) -> str:
@@ -145,8 +145,7 @@ def main() -> int:
         {
             "HOME": str(qwen_home),
             "PATH": (
-                f"{WORK / 'bin'}:/usr/local/bin:/root/.cargo/bin:"
-                f"/workspace/tools/uv:/usr/bin:/bin"
+                f"{WORK / 'bin'}:/usr/local/bin:{TOOLS_BIN}:/usr/bin:/bin"
             ),
             "OPENAI_BASE_URL": args.base_url,
             "OPENAI_API_KEY": "uniserve-local",

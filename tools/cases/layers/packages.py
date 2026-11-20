@@ -13,6 +13,7 @@ rollback and the commit of a change apply the same package. Run from anywhere:
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -22,9 +23,24 @@ PACKAGES = HERE / "packages"
 # packages/<name>/.
 ROOT = "../../../../.."
 
-CHECKPOINTS = "/workspace/dev/uniserve-v1/target/agents/cases/checkpoints"
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+CASES_WORK = Path(
+    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+)
+MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
+CHECKPOINTS = str(CASES_WORK / "checkpoints")
 RESAVED = f"{CHECKPOINTS}/Qwen3.6-35B-A3B-resaved"
 NVFP4 = f"{CHECKPOINTS}/Qwen3.6-35B-A3B-NVFP4-served"
+
+_hosts = [
+    h.strip()
+    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    if h.strip()
+]
+PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
+PEER_HOST = os.environ.get(
+    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
+)
 
 
 def groups(ranks: list[tuple[str, int]]) -> list[dict]:
@@ -36,14 +52,18 @@ def groups(ranks: list[tuple[str, int]]) -> list[dict]:
 # the state before it.
 START = {
     "comment": (
-        "the deployment the run starts from: TP1 x DP3 on rank-4 GPUs 0 to 2, "
-        "the host tier on"
+        f"the deployment the run starts from: TP1 x DP3 on {PRIMARY_HOST} "
+        "GPUs 0 to 2, the host tier on"
     ),
-    "model_dir": "/workspace/models/Qwen3.6-35B-A3B",
+    "model_dir": str(MODELS_DIR / "Qwen3.6-35B-A3B"),
     "chunked_prefill_size": 2048,
-    "hosts": ["rank-4"],
+    "hosts": [PRIMARY_HOST],
     "groups": groups(
-        [("rank-4/cuda:0", 1), ("rank-4/cuda:1", 1), ("rank-4/cuda:2", 1)]
+        [
+            (f"{PRIMARY_HOST}/cuda:0", 1),
+            (f"{PRIMARY_HOST}/cuda:1", 1),
+            (f"{PRIMARY_HOST}/cuda:2", 1),
+        ]
     ),
     "baseline": None,
     "state_interval": None,
@@ -161,33 +181,41 @@ CHANGES = [
         "the device mesh: TP2 x DP1 plus TP1 x DP1 on GPUs 0 to 2",
         lambda s: {
             **s,
-            "groups": groups([("rank-4/cuda:0-1", 2), ("rank-4/cuda:2", 1)]),
+            "groups": groups(
+                [
+                    (f"{PRIMARY_HOST}/cuda:0-1", 2),
+                    (f"{PRIMARY_HOST}/cuda:2", 1),
+                ]
+            ),
         },
     ),
     (
         "11-gpu-added",
-        "GPU 3 of rank-4 added",
-        lambda s: {**s, "groups": s["groups"] + groups([("rank-4/cuda:3", 1)])},
+        f"GPU 3 of {PRIMARY_HOST} added",
+        lambda s: {
+            **s,
+            "groups": s["groups"] + groups([(f"{PRIMARY_HOST}/cuda:3", 1)]),
+        },
     ),
     (
         "12-gpu-removed",
-        "GPU 3 of rank-4 removed",
+        f"GPU 3 of {PRIMARY_HOST} removed",
         lambda s: {**s, "groups": s["groups"][:-1]},
     ),
     (
         "13-host-added",
-        "rank-0 GPUs 0 and 1 added",
+        f"{PEER_HOST} GPUs 0 and 1 added",
         lambda s: {
             **s,
-            "hosts": ["rank-4", "rank-0"],
+            "hosts": [PRIMARY_HOST, PEER_HOST],
             "groups": s["groups"]
-            + groups([("rank-0/cuda:0", 1), ("rank-0/cuda:1", 1)]),
+            + groups([(f"{PEER_HOST}/cuda:0", 1), (f"{PEER_HOST}/cuda:1", 1)]),
         },
     ),
     (
         "14-host-removed",
-        "rank-0 removed",
-        lambda s: {**s, "hosts": ["rank-4"], "groups": s["groups"][:-2]},
+        f"{PEER_HOST} removed",
+        lambda s: {**s, "hosts": [PRIMARY_HOST], "groups": s["groups"][:-2]},
     ),
     (
         "16-exec",

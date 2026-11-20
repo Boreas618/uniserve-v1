@@ -24,10 +24,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import statistics
 from datetime import datetime
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+CASES_WORK = Path(
+    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+)
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)\s+")
@@ -336,9 +343,7 @@ def main() -> None:
     artifacts = args.artifacts_dir or (
         bundle
         if (bundle / "harness").is_dir() or (bundle / "operator").is_dir()
-        else Path(
-            "/workspace/dev/uniserve-v1/target/agents/cases/iteration/run"
-        )
+        else CASES_WORK / "iteration/run"
     )
 
     case_path = bundle / "case.json"
