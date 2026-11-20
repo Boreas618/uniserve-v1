@@ -123,6 +123,20 @@ pub trait ExclusiveStorage {
         segments: &[usize],
     ) -> Result<()>;
 
+    /// Gives back the storage of the parts `segments` across all `(config, storage)` planes
+    /// together, allowing implementations backed by a Storage Server to release every plane's
+    /// keys in one retention update instead of one per plane.
+    fn release_many(
+        &self,
+        releases: &[(&SegmentedConfig<'_>, &Storage)],
+        segments: &[usize],
+    ) -> Result<()> {
+        for &(config, storage) in releases {
+            self.release_segments(config, storage, segments)?;
+        }
+        Ok(())
+    }
+
     /// Creates the parts `segments` of the storage taken for `config` again, at their
     /// addresses; their contents are uninitialized.
     fn restore_segments(
@@ -131,6 +145,20 @@ pub trait ExclusiveStorage {
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()>;
+
+    /// Creates the parts `segments` across all `(config, storage)` planes together, allowing
+    /// Storage-Server-backed implementations to publish every plane's parts in one atomic `put`
+    /// so a mid-grow crash cannot leave one plane published without the other.
+    fn restore_many(
+        &self,
+        restores: &[(&SegmentedConfig<'_>, &Storage)],
+        segments: &[usize],
+    ) -> Result<()> {
+        for &(config, storage) in restores {
+            self.restore_segments(config, storage, segments)?;
+        }
+        Ok(())
+    }
 }
 
 /// Exclusive storage a process allocates for itself, which ends with it.
@@ -183,10 +211,7 @@ impl ExclusiveStorage for LocalStorage {
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()> {
-        for index in segments {
-            storage.release_segment(*index)?;
-        }
-        Ok(())
+        storage.release_segments(segments)
     }
 
     fn restore_segments(

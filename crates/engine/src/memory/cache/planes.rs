@@ -26,8 +26,8 @@
 //! index keys are addressed by one page id.
 //!
 //! On a device whose cache splits ([`super::segments`]), each value storage is segmented alike:
-//! the last segments are given back ([`Planes::release_segments`]) and created again at their
-//! addresses ([`Planes::restore_segments`]). The flags, the scales and the index keys are not
+//! the last segments are given back ([`Planes::detach_release`]) and created again at their
+//! addresses ([`Planes::prepare_restore`]). The flags, the scales and the index keys are not
 //! segmented: they are one storage each that stays mapped, a fraction of a plane's bytes.
 //!
 //! A block of the state group is units of this pool too: each field of each recurrent layer lies
@@ -706,41 +706,15 @@ impl Planes {
         }
         self.require_unit(first + count - 1)?;
         let device = self.device()?;
-
-        let units = self.units as usize;
-        let columns = self.layout.columns as usize;
-        let plane = self.layout.plane_bytes as usize;
-        let (first, count) = (first as usize, count as usize);
-
-        if values {
-            for storage in &device.values {
-                let base = storage.address() + (first * plane) as u64;
-                let (rows, pitch) = (count * plane, units * plane);
-
-                for column in 0..columns {
-                    // SAFETY: the range lies inside a storage this value owns: units
-                    // `[first, first + count)` of one column. The caller has those units mapped
-                    // and orders the fills before their readers.
-                    unsafe { fill(stream, base + (column * pitch) as u64, 0, 1, rows) }?;
-                }
-            }
-        }
-
-        for field in 0..2 {
-            // SAFETY: every row lies inside a storage this value owns: units
-            // `[first, first + count)` of each column, a column's units apart. The caller has
-            // those units mapped and orders the fills before their readers.
-            unsafe {
-                let flags = device.initialized[field].address() + first as u64;
-                fill_rows(stream, flags, units, 0, 1, count, columns)?;
-
-                if let Some(scales) = &device.scales {
-                    let scales = scales[field].address() + (first * 4) as u64;
-                    fill_rows(stream, scales, units * 4, UNIT_SCALE, 4, count, columns)?;
-                }
-            }
-        }
-        Ok(())
+        reset_device_units(
+            &device.values,
+            &device.initialized,
+            device.scales.as_ref(),
+            (self.layout.columns, self.units, self.layout.plane_bytes),
+            (first, count),
+            values,
+            stream,
+        )
     }
 
     /// Raises both fields' initialization flags of `units` in every column on `stream`: the
@@ -883,24 +857,14 @@ impl Planes {
         Ok(())
     }
 
-    /// Gives back the storage of the segments of the value planes from `first` on, every
-    /// column's, through `owner`, which retained them. The buffer pool gives none of their units
-    /// to a block and no device work addresses them any more.
-    ///
-    /// # Errors
-    ///
-    /// For planes that are not split, or when `owner` fails.
-    pub(crate) fn release_segments(
-        &mut self,
-        first: u32,
-        owner: &dyn ExclusiveStorage,
-    ) -> Result<()> {
+    /// Marks the segments from `first` on as withdrawn and returns the unmap + Storage-Server
+    /// release work so the caller can execute it off the worker thread and outside the cache lock.
+    pub(crate) fn detach_release(&mut self, first: u32) -> Result<Option<SplitRelease>> {
         let Some(device) = &mut self.device else {
             return Err(Error::State(
                 "the cache holds no device: it has no segment to give back",
             ));
         };
-        let storages: Vec<Arc<Storage>> = device.values.to_vec();
         let Some(segments) = &mut device.segments else {
             return Err(Error::Invalid(format!(
                 "the cache planes of {} units are not split into segments, which is what \
@@ -909,78 +873,291 @@ impl Planes {
             )));
         };
 
-        release_split(
-            (device.device, &device.peers),
-            segments,
-            &storages,
+        let from = segments.released_from;
+        if first >= from {
+            tracing::info!(
+                first,
+                released_from = from,
+                "no segment is left to give back: these were given back already"
+            );
+            return Ok(None);
+        }
+
+        let indices = segments.parts_of(first..from);
+        let units = segments.first_unit(from) - segments.first_unit(first);
+        segments.released_from = first;
+
+        Ok(Some(SplitRelease {
+            device: device.device,
+            peers: device.peers.clone(),
+            names: segments.names.clone(),
+            parts: segments.parts.clone(),
+            storages: device.values.clone(),
+            indices,
             first,
-            owner,
-        )
+            from,
+            units,
+        }))
     }
 
-    /// Creates the segments given back again at their addresses, the first `limit` of them or
-    /// all, through `owner`, and resets their units on `stream`, which is synchronized before
-    /// returning: values and flags zero, scales one ([`restore_split`]).
-    ///
-    /// # Errors
-    ///
-    /// For planes that are not split, or when `owner` or the stream fails; an
-    /// [`Error::Invariant`] when undoing a failed wake failed too.
-    pub(crate) fn restore_segments(
-        &mut self,
-        owner: &dyn ExclusiveStorage,
-        stream: &Stream,
-        limit: Option<u32>,
-    ) -> Result<()> {
-        let units = self.units;
+    /// Reconciles `segments.released_from` against the storages' actual mapped segments after a
+    /// failed [`SplitRelease::run`].
+    pub(crate) fn reconcile_released(&mut self) -> Result<()> {
+        let Some(device) = &mut self.device else {
+            return Ok(());
+        };
+        let Some(segments) = &mut device.segments else {
+            return Ok(());
+        };
+        let count = segments.count();
+        let mut held = 0;
+        'segments: for segment in 0..count {
+            for column in 0..segments.columns {
+                let index = (column * count + segment) as usize;
+                for storage in &device.values {
+                    if !storage.segment_mapped(index)? {
+                        break 'segments;
+                    }
+                }
+            }
+            held = segment + 1;
+        }
+        segments.released_from = held;
+        Ok(())
+    }
+
+    /// Snapshots the given-back segments to restore (up to `limit`, or all) so the caller can
+    /// allocate, publish, and reset them outside the cache lock and worker thread, then call
+    /// [`Self::commit_restore`].
+    pub(crate) fn prepare_restore(&self, limit: Option<u32>) -> Result<Option<SplitRestore>> {
         let Some(device) = self.device.as_ref() else {
             return Err(Error::State("the cache holds no device: it has no segment"));
         };
-        let storages: Vec<Arc<Storage>> = device.values.to_vec();
-        let (device_id, peers) = (device.device, device.peers.clone());
-
-        // The segments are taken out of the planes for the call, so the reset reads the planes
-        // while the segments change, and are put back whatever the call returns.
-        let Some(mut segments) = self
-            .device
-            .as_mut()
-            .and_then(|device| device.segments.take())
-        else {
+        let Some(segments) = device.segments.as_ref() else {
             return Err(Error::Invalid(format!(
-                "the cache planes of {units} units are not split into segments, which is what \
-                 gives storage back"
+                "the cache planes of {} units are not split into segments, which is what \
+                 gives storage back",
+                self.units
             )));
         };
-        let restored = restore_split(
-            (device_id, &peers),
-            &mut segments,
-            &storages,
-            (owner, limit),
-            |first, count| {
-                self.reset_units(first, count, true, stream)?;
-                stream.synchronize().map_err(Error::from)
-            },
-        );
-        if let Some(device) = self.device.as_mut() {
-            device.segments = Some(segments);
+
+        let from = segments.released_from;
+        let count = limit.map_or(segments.count(), |limit| {
+            from.saturating_add(limit).min(segments.count())
+        });
+        if from == count {
+            return Ok(None);
         }
-        restored
+        let first_unit = segments.first_unit(from);
+        let units = segments.first_unit(count) - first_unit;
+        let indices = segments.parts_of(from..count);
+
+        Ok(Some(SplitRestore {
+            device: device.device,
+            peers: device.peers.clone(),
+            names: segments.names.clone(),
+            parts: segments.parts.clone(),
+            values: device.values.clone(),
+            initialized: device.initialized.clone(),
+            scales: device.scales.clone(),
+            columns: self.layout.columns,
+            pool_units: self.units,
+            plane_bytes: self.layout.plane_bytes,
+            indices,
+            from,
+            count,
+            first_unit,
+            units,
+        }))
+    }
+
+    /// Updates `released_from` once a [`SplitRestore`] completed successfully.
+    pub(crate) fn commit_restore(&mut self, held: u32) {
+        if let Some(segments) = self
+            .device
+            .as_mut()
+            .and_then(|device| device.segments.as_mut())
+        {
+            segments.released_from = held;
+        }
     }
 }
 
-/// The config the split storage `name` was taken with, over `segments`' parts, on `device`,
-/// which `peers` address.
-fn segmented_config<'a>(
-    (device, peers): (DeviceId, &'a [DeviceId]),
-    segments: &'a Segments,
-    name: &'a str,
-) -> SegmentedConfig<'a> {
-    SegmentedConfig {
-        name,
-        device,
-        parts: &segments.parts,
-        access: peers,
+/// Detached segment-release work returned by [`Planes::detach_release`] to run outside the cache
+/// mutex and worker thread.
+pub(crate) struct SplitRelease {
+    device: DeviceId,
+    peers: Vec<DeviceId>,
+    names: Vec<String>,
+    parts: Vec<SegmentPart>,
+    storages: [Arc<Storage>; 2],
+    indices: Vec<usize>,
+    first: u32,
+    from: u32,
+    units: u32,
+}
+
+impl SplitRelease {
+    /// Unmaps the detached segments across all split planes and drops their keys at `owner` in
+    /// one batched retention update.
+    pub(crate) fn run(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
+        let began = std::time::Instant::now();
+        let configs: Vec<SegmentedConfig<'_>> = self
+            .names
+            .iter()
+            .map(|name| SegmentedConfig {
+                name,
+                device: self.device,
+                parts: &self.parts,
+                access: &self.peers,
+            })
+            .collect();
+        let pairs: Vec<(&SegmentedConfig<'_>, &Storage)> = configs
+            .iter()
+            .zip(&self.storages)
+            .map(|(config, storage)| (config, storage.as_ref()))
+            .collect();
+        owner.release_many(&pairs, &self.indices)?;
+
+        tracing::info!(
+            names = ?self.names,
+            first = self.first,
+            segments = self.from - self.first,
+            units = self.units,
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "gave back segments"
+        );
+        Ok(())
     }
+}
+
+/// Detached segment-restore work returned by [`Planes::prepare_restore`] to run outside the cache
+/// mutex and worker thread.
+pub(crate) struct SplitRestore {
+    device: DeviceId,
+    peers: Vec<DeviceId>,
+    names: Vec<String>,
+    parts: Vec<SegmentPart>,
+    values: [Arc<Storage>; 2],
+    initialized: [Arc<Storage>; 2],
+    scales: Option<[Arc<Storage>; 2]>,
+    columns: u32,
+    pool_units: u32,
+    plane_bytes: u64,
+    indices: Vec<usize>,
+    from: u32,
+    count: u32,
+    first_unit: u32,
+    units: u32,
+}
+
+impl SplitRestore {
+    /// The held-segment count to commit once [`Self::run`] succeeds.
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Creates and publishes the segments across every split plane in one atomic batch, then
+    /// resets their units on `stream` and synchronizes `stream`. Any post-publish reset failure
+    /// gives the segments back across all planes.
+    pub(crate) fn run(&self, owner: &dyn ExclusiveStorage, stream: &Stream) -> Result<()> {
+        let began = std::time::Instant::now();
+        let configs: Vec<SegmentedConfig<'_>> = self
+            .names
+            .iter()
+            .map(|name| SegmentedConfig {
+                name,
+                device: self.device,
+                parts: &self.parts,
+                access: &self.peers,
+            })
+            .collect();
+        let pairs: Vec<(&SegmentedConfig<'_>, &Storage)> = configs
+            .iter()
+            .zip(&self.values)
+            .map(|(config, storage)| (config, storage.as_ref()))
+            .collect();
+
+        owner.restore_many(&pairs, &self.indices)?;
+
+        let reset = reset_device_units(
+            &self.values,
+            &self.initialized,
+            self.scales.as_ref(),
+            (self.columns, self.pool_units, self.plane_bytes),
+            (self.first_unit, self.units),
+            true,
+            stream,
+        )
+        .and_then(|()| stream.synchronize().map_err(Error::from));
+        if let Err(error) = reset {
+            owner.release_many(&pairs, &self.indices).map_err(|undo| {
+                Error::Invariant(format!(
+                    "a wake failed ({error}), and giving the {} storage(s) it restored back \
+                     failed too ({undo}): the set is half woken and its next wake would ask for \
+                     segments that exist",
+                    pairs.len()
+                ))
+            })?;
+            return Err(error);
+        }
+
+        tracing::info!(
+            names = ?self.names,
+            first = self.from,
+            segments = self.count - self.from,
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "created the segments again"
+        );
+        Ok(())
+    }
+}
+
+/// Resets units `[first, first + count)` across all `columns` of the given device plane storages.
+fn reset_device_units(
+    values: &[Arc<Storage>; 2],
+    initialized: &[Arc<Storage>; 2],
+    scales: Option<&[Arc<Storage>; 2]>,
+    (columns, pool_units, plane_bytes): (u32, u32, u64),
+    (first, count): (u32, u32),
+    clear_values: bool,
+    stream: &Stream,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let units = pool_units as usize;
+    let columns = columns as usize;
+    let plane = plane_bytes as usize;
+    let (first, count) = (first as usize, count as usize);
+
+    if clear_values {
+        for storage in values {
+            let base = storage.address() + (first * plane) as u64;
+            let (rows, pitch) = (count * plane, units * plane);
+
+            for column in 0..columns {
+                // SAFETY: the range lies inside a storage owned by the planes: units
+                // `[first, first + count)` of one column, mapped and ordered before readers.
+                unsafe { fill(stream, base + (column * pitch) as u64, 0, 1, rows) }?;
+            }
+        }
+    }
+
+    for field in 0..2 {
+        // SAFETY: every row lies inside a storage owned by the planes: units
+        // `[first, first + count)` of each column, a column's units apart.
+        unsafe {
+            let flags = initialized[field].address() + first as u64;
+            fill_rows(stream, flags, units, 0, 1, count, columns)?;
+
+            if let Some(scales) = scales {
+                let scales = scales[field].address() + (first * 4) as u64;
+                fill_rows(stream, scales, units * 4, UNIT_SCALE, 4, count, columns)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The state group's fields over planes of `layout`'s columns that hold `units` units each, as a
@@ -1044,126 +1221,6 @@ pub(super) fn state_views(
         views.push(layer);
     }
     Ok(views)
-}
-
-/// Gives back the storage of the segments of a split set from `first` on, every column's part of
-/// each of `storages` (named as `segments` names them), through `owner`, which retained them. The
-/// buffer pool gives none of their units to a block and no device work addresses them any more.
-/// Segments given back already are not given back twice.
-///
-/// # Errors
-///
-/// When `owner` fails.
-pub(super) fn release_split(
-    device: (DeviceId, &[DeviceId]),
-    segments: &mut Segments,
-    storages: &[Arc<Storage>],
-    first: u32,
-    owner: &dyn ExclusiveStorage,
-) -> Result<()> {
-    let from = segments.released_from;
-    if first >= from {
-        tracing::info!(
-            first,
-            released_from = from,
-            "no segment is left to give back: these were given back already"
-        );
-        return Ok(());
-    }
-
-    let began = std::time::Instant::now();
-    let indices = segments.parts_of(first..from);
-    for (name, storage) in segments.names.iter().zip(storages) {
-        owner.release_segments(&segmented_config(device, segments, name), storage, &indices)?;
-    }
-
-    let released = segments.first_unit(from) - segments.first_unit(first);
-    segments.released_from = first;
-    tracing::info!(
-        names = ?segments.names,
-        first,
-        segments = from - first,
-        units = released,
-        elapsed_ms = began.elapsed().as_millis() as u64,
-        "gave back segments"
-    );
-    Ok(())
-}
-
-/// Creates the segments of a split set given back again at their addresses, the first `limit`
-/// of them or all, through `owner`, every column's part of each of `storages`, then has `reset`
-/// prepare their units (`(first unit, units)`, the stream drained when it returns).
-///
-/// A wake brings back every asked segment of every split storage or none: a failure part way is
-/// undone here, so the count of held segments still agrees with the mappings and the next wake
-/// asks the server for segments that do not exist.
-///
-/// # Errors
-///
-/// When `owner` or `reset` fails; an [`Error::Invariant`] when undoing a failed wake failed too.
-pub(super) fn restore_split(
-    device: (DeviceId, &[DeviceId]),
-    segments: &mut Segments,
-    storages: &[Arc<Storage>],
-    (owner, limit): (&dyn ExclusiveStorage, Option<u32>),
-    reset: impl FnOnce(u32, u32) -> Result<()>,
-) -> Result<()> {
-    let from = segments.released_from;
-    let count = limit.map_or(segments.count(), |limit| {
-        from.saturating_add(limit).min(segments.count())
-    });
-    if from == count {
-        return Ok(());
-    }
-    let first_unit = segments.first_unit(from);
-    let units = segments.first_unit(count) - first_unit;
-    let indices = segments.parts_of(from..count);
-
-    let mut restored = 0;
-    let mut failure = None;
-    for (name, storage) in segments.names.iter().zip(storages) {
-        let config = segmented_config(device, segments, name);
-        if let Err(error) = owner.restore_segments(&config, storage, &indices) {
-            failure = Some(error);
-            break;
-        }
-        restored += 1;
-    }
-
-    // The new segments are mapped, so their units are prepared before anything reads them.
-    if failure.is_none() {
-        segments.released_from = count;
-        if let Err(error) = reset(first_unit, units) {
-            segments.released_from = from;
-            failure = Some(error);
-        }
-    }
-
-    if let Some(error) = failure {
-        // Put the set back as asleep as it was: the segments this call created go back through
-        // the owner that created them, so its reservation ends with them.
-        for (name, storage) in segments.names.iter().zip(storages).take(restored) {
-            let config = segmented_config(device, segments, name);
-            owner
-                .release_segments(&config, storage, &indices)
-                .map_err(|undo| {
-                    Error::Invariant(format!(
-                        "a wake failed ({error}), and giving the {restored} storage(s) it \
-                         restored back failed too ({undo}): the set is half woken and its next \
-                         wake would ask for segments that exist"
-                    ))
-                })?;
-        }
-        return Err(error);
-    }
-
-    tracing::info!(
-        names = ?segments.names,
-        first = from,
-        segments = count - from,
-        "created the segments again"
-    );
-    Ok(())
 }
 
 /// Checks a pool of `units` units of `layout`: the padding unit and one usable unit at least.
@@ -1500,11 +1557,7 @@ mod tests {
         assert!(planes.runs().is_empty());
         assert!(planes.plane_address(0, 0, 1).is_err());
         assert!(planes.index_address(0, 1).is_err());
-        assert!(
-            planes
-                .release_segments(0, &crate::memory::exclusive::LocalStorage)
-                .is_err()
-        );
+        assert!(planes.detach_release(0).is_err());
     }
 
     /// A pool needs the padding unit and one unit a page can take.

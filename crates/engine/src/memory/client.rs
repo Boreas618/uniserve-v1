@@ -431,31 +431,42 @@ impl StorageClient {
     }
 
     /// The Storage Server's half of taking the segmented storage of `config`, whose parts are
-    /// retained under `keys` in their order: the parts the server holds, taken as the memory of
-    /// a region (`Mode::Region`), with their descriptors, and the keys it does not hold. When one
-    /// of those is a part to create, what this storage's predecessor left under other keys is
-    /// released first, so the quota has its room for the part ([`Self::release_untaken`]). Parts
-    /// left unmapped (segments given back) create nothing, and the storages the rank has not
-    /// taken yet include its other segmented storages' parts, which their owners take next (the
-    /// value planes' after the key planes'): those stay.
+    /// retained under `keys` in their order: only the parts whose `create` is set (the segments
+    /// the buffer pool's table grants, or that a fresh start is about to grant) are requested from
+    /// the server as `Mode::Region`. Parts with `create == false` stay unmapped, and any leftover
+    /// retained storages of `config.name` in this epoch outside the taken set (such as orphan
+    /// segments left by a process killed mid-grow before `grant` or mid-release after `withdraw`)
+    /// are released so a relaunch opens cleanly and later grows do not collide with stale keys.
     fn take_parts(
         &self,
         state: &mut State,
         config: &SegmentedConfig<'_>,
         keys: &[Key],
     ) -> Result<(Tensors, Vec<OwnedFd>)> {
-        let (got, descriptors) = state
-            .client
-            .get(keys.to_vec(), Mode::Region, Vec::new())
-            .map_err(|error| storage_error("taking a segmented storage", error))?;
-
-        let creating: BTreeSet<&Key> = keys
+        let wanted: Vec<Key> = keys
             .iter()
             .zip(config.parts)
             .filter(|(_, part)| part.create)
-            .map(|(key, _)| key)
+            .map(|(key, _)| *key)
             .collect();
-        if got.missing.iter().any(|missing| creating.contains(missing)) {
+        let has_ungranted = wanted.len() < keys.len();
+        let (got, descriptors) = if wanted.is_empty() {
+            (
+                Tensors {
+                    tensors: Vec::new(),
+                    storages: Vec::new(),
+                    missing: Vec::new(),
+                },
+                Vec::new(),
+            )
+        } else {
+            state
+                .client
+                .get(wanted, Mode::Region, Vec::new())
+                .map_err(|error| storage_error("taking a segmented storage", error))?
+        };
+
+        if !got.missing.is_empty() || has_ungranted {
             let taking = got.tensors.iter().map(|tensor| tensor.key).collect();
             self.release_untaken(state, &taking, Some(config.name))?;
         }
@@ -1368,16 +1379,29 @@ impl ExclusiveStorage for StorageClient {
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()> {
+        self.release_many(&[(config, storage)], segments)
+    }
+
+    /// Unmaps the parts `segments` across every plane in `releases` and drops all of their keys
+    /// at the Storage Server in a single `list` + `retain` round trip.
+    fn release_many(
+        &self,
+        releases: &[(&SegmentedConfig<'_>, &Storage)],
+        segments: &[usize],
+    ) -> Result<()> {
+        if releases.is_empty() || segments.is_empty() {
+            return Ok(());
+        }
         let mut state = lock(&self.state);
-        let gpu = state.gpu(config.device)?;
-
         let mut given = BTreeSet::new();
-        for &index in segments {
-            storage.release_segment(index)?;
-
-            let key = self.part_key(config.name, &config.parts[index], &gpu)?;
-            state.taken.remove(&key);
-            given.insert(key);
+        for &(config, storage) in releases {
+            let gpu = state.gpu(config.device)?;
+            storage.release_segments(segments)?;
+            for &index in segments {
+                let key = self.part_key(config.name, &config.parts[index], &gpu)?;
+                state.taken.remove(&key);
+                given.insert(key);
+            }
         }
 
         self.release_keys(&mut state, &given, "giving back segments")
@@ -1390,35 +1414,87 @@ impl ExclusiveStorage for StorageClient {
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()> {
+        self.restore_many(&[(config, storage)], segments)
+    }
+
+    /// Creates the parts `segments` across every plane in `restores` and publishes all of them in
+    /// one atomic `put` so a mid-grow crash cannot leave one plane published without the other.
+    fn restore_many(
+        &self,
+        restores: &[(&SegmentedConfig<'_>, &Storage)],
+        segments: &[usize],
+    ) -> Result<()> {
+        if restores.is_empty() || segments.is_empty() {
+            return Ok(());
+        }
         let mut state = lock(&self.state);
-        let gpu = state.gpu(config.device)?;
+        let mut created: Vec<(&Storage, Vec<usize>)> = Vec::with_capacity(restores.len());
+        let mut tensors = Vec::with_capacity(restores.len() * segments.len());
+        let mut records_and_fds: Vec<(StorageRecord, OwnedFd)> =
+            Vec::with_capacity(restores.len() * segments.len());
+        let mut keys = Vec::with_capacity(restores.len() * segments.len());
 
-        // Created, then published together, as a cache's segments are admitted at once.
-        let mut made = Vec::with_capacity(segments.len());
-        let published = segments
-            .iter()
-            .try_for_each(|&index| {
-                let key = self.part_key(config.name, &config.parts[index], &gpu)?;
-                made.push((index, key, storage.create_segment(index)?));
-                Ok(())
-            })
-            .and_then(|()| Self::publish_segments(&mut state, config, &made, gpu));
+        let result: Result<()> = (|| {
+            for &(config, storage) in restores {
+                let gpu = state.gpu(config.device)?;
+                let mut plane_indices = Vec::with_capacity(segments.len());
+                for &index in segments {
+                    let part = &config.parts[index];
+                    let bytes = part.length as u64;
+                    let key = self.part_key(config.name, part, &gpu)?;
+                    let descriptor = storage.create_segment(index)?;
+                    plane_indices.push(index);
 
-        // A failure unmaps what this call created, which nothing retains: the parts are given
-        // back as they were, and a later call creates them again.
-        if let Err(error) = published {
-            for (index, _, _) in &made {
-                storage.release_segment(*index).map_err(|undo| {
+                    let record = StorageRecord {
+                        location: Location::Device { gpu },
+                        bytes,
+                        segment: Some(Segment {
+                            epoch: part.segment.epoch,
+                            ordinal: part.segment.ordinal,
+                        }),
+                        fabric: None,
+                    };
+                    let mut tensor = byte_tensor(
+                        key,
+                        segment_name(config.name, part),
+                        0,
+                        bytes,
+                        Access::Exclusive,
+                    );
+                    tensor.storage = u32::try_from(records_and_fds.len())
+                        .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
+                    tensors.push(tensor);
+                    records_and_fds.push((record, descriptor));
+                    keys.push(key);
+                }
+                created.push((storage, plane_indices));
+            }
+            let storages: Vec<(StorageRecord, std::os::fd::BorrowedFd<'_>)> = records_and_fds
+                .iter()
+                .map(|(record, descriptor)| (*record, descriptor.as_fd()))
+                .collect();
+            state
+                .client
+                .put(tensors, &storages)
+                .map_err(|error| storage_error("publishing a cache plane's segments", error))
+        })();
+
+        // A failure unmaps every part created across all planes, which nothing retains: the set
+        // stays given back as it was, and a later call creates them again.
+        if let Err(error) = result {
+            for (storage, undo_indices) in &created {
+                storage.release_segments(undo_indices).map_err(|undo| {
                     Error::Invariant(format!(
-                        "creating a cache plane's segments failed ({error}), and unmapping part \
-                         {index} it created failed too ({undo})"
+                        "creating a cache plane's segments failed ({error}), and unmapping the \
+                         {} part(s) it created failed too ({undo})",
+                        undo_indices.len()
                     ))
                 })?;
             }
             return Err(error);
         }
 
-        state.taken.extend(made.iter().map(|(_, key, _)| *key));
+        state.taken.extend(keys);
         Ok(())
     }
 }
@@ -1621,5 +1697,134 @@ mod tests {
             .map(|tensor| tensor.key)
             .collect();
         assert_eq!(retained, BTreeSet::from([found, next]));
+    }
+
+    /// A relaunch after a predecessor was killed mid-grow (having published ungranted segments of
+    /// one plane before `grant`) takes only the buffer pool's granted segments (`create == true`)
+    /// and releases the orphaned ungranted segments of that plane without touching the next plane.
+    #[test]
+    fn a_relaunch_releases_ungranted_orphan_segments_from_an_interrupted_grow() {
+        use crate::memory::cache::info::CacheSegment;
+        use storage::Claimant;
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        const EPOCH: u64 = 2;
+        const KEYS: &str = "prefix_cache.key.values";
+        const VALUES: &str = "prefix_cache.value.values";
+
+        let server = StorageServer::start();
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "model-0".into(),
+            rank: 0,
+        };
+        let mut head = Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: DEPLOYMENT.into(),
+                epoch: EPOCH,
+                generation: 6,
+            },
+        )
+        .unwrap();
+        let claim = head
+            .claim(Claimant::Head, EPOCH, vec![scope.clone()], Vec::new())
+            .unwrap();
+
+        // Predecessor had segment 0 granted on both planes, then published segment 1 of the key
+        // plane before being killed mid-grow (before publishing value segment 1 or calling grant).
+        let (key0, key1_orphan, val0) = (Key([11; 32]), Key([12; 32]), Key([13; 32]));
+        let parts = [
+            (key0, format!("{KEYS}#0/0"), 0_u32),
+            (key1_orphan, format!("{KEYS}#0/1"), 1_u32),
+            (val0, format!("{VALUES}#0/0"), 0_u32),
+        ];
+        let mut lost = Client::connect(
+            &server.socket,
+            Role::Worker {
+                scope: scope.clone(),
+                generation: 6,
+                claim,
+                epoch: EPOCH,
+            },
+        )
+        .unwrap();
+        let memfds: Vec<OwnedFd> = parts
+            .iter()
+            .map(|_| {
+                let memfd =
+                    rustix::fs::memfd_create("segment", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+                rustix::fs::ftruncate(&memfd, 4096).unwrap();
+                memfd
+            })
+            .collect();
+        let mut tensors = Vec::new();
+        let mut storages = Vec::new();
+        for (index, ((key, name, ordinal), memfd)) in parts.iter().zip(&memfds).enumerate() {
+            let mut tensor = byte_tensor(*key, name.clone(), 0, 4096, Access::Exclusive);
+            tensor.storage = index as u32;
+            tensors.push(tensor);
+            let record = StorageRecord {
+                location: Location::Host { numa_node: None },
+                bytes: 4096,
+                segment: Some(Segment {
+                    epoch: EPOCH,
+                    ordinal: *ordinal,
+                }),
+                fabric: None,
+            };
+            storages.push((record, memfd.as_fd()));
+        }
+        lost.put(tensors, &storages).unwrap();
+        drop(lost);
+
+        // Relaunch opens against the buffer pool's granted table: segment 0 granted (`create = true`),
+        // segment 1 ungranted (`create = false`).
+        let launch = StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: DEPLOYMENT.into(),
+            claim: claim.0,
+            tcp: None,
+            peers: Vec::new(),
+            epoch: EPOCH,
+            standby: false,
+            standby_storage: StandbyStorage::default(),
+        };
+        let relaunch = StorageClient::connect_rank(&launch, "model-0", 0, 7).unwrap();
+        let part = |ordinal, create| SegmentPart {
+            length: 4096,
+            column: 0,
+            segment: CacheSegment {
+                epoch: EPOCH,
+                ordinal,
+                units: 1,
+            },
+            create,
+        };
+        let key_parts = [part(0, true), part(1, false)];
+        let config = SegmentedConfig {
+            name: KEYS,
+            device: DeviceId(0),
+            parts: &key_parts,
+            access: &[],
+        };
+        let mut state = lock(&relaunch.state);
+        let (got, _descriptors) = relaunch
+            .take_parts(&mut state, &config, &[key0, key1_orphan])
+            .unwrap();
+        assert!(got.missing.is_empty());
+        let taken: Vec<Key> = got.tensors.iter().map(|tensor| tensor.key).collect();
+        assert_eq!(taken, [key0]);
+
+        // The orphaned key segment 1 was dropped so subsequent grows can republish it cleanly,
+        // while segment 0 of both planes stays retained.
+        let listing = state.client.list().unwrap();
+        let retained: BTreeSet<Key> = listing
+            .tensors
+            .iter()
+            .filter(|tensor| relaunch.retains(tensor))
+            .map(|tensor| tensor.key)
+            .collect();
+        assert_eq!(retained, BTreeSet::from([key0, val0]));
     }
 }

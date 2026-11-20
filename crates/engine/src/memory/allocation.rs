@@ -235,6 +235,12 @@ impl Storage {
         Ok(lock(self.segments()?).release(index)?)
     }
 
+    /// Unmaps every segment in `indices` in one context entry, as their storage is given back.
+    /// The caller has retired every device access to them.
+    pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {
+        Ok(lock(self.segments()?).release_many(indices)?)
+    }
+
     /// Whether segment `index` is mapped: one that is not was given back, or was never created.
     pub(crate) fn segment_mapped(&self, index: usize) -> Result<bool> {
         Ok(lock(self.segments()?).is_mapped(index))

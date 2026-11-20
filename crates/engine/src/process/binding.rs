@@ -1516,37 +1516,99 @@ impl WeightBinding {
         region: Option<u8>,
         first: u32,
     ) -> Result<Vec<Option<CacheTable>>> {
-        self.each_of(groups, "releasing the cache's segments", |index, rank| {
+        // Phase 1 (on each rank's worker): settle active work and mark the tail segments
+        // withdrawn under the cache lock (< 1 ms), releasing the worker immediately so serving
+        // batches do not stall behind CUDA VMM unmaps and Storage Server retention updates.
+        let detached = self.each_of(groups, "detaching the cache's segments", |index, rank| {
             let cache = rank.cache.as_ref().map(Arc::clone);
-            let client = Arc::clone(&rank.client);
             let gauge = self.kv_gauge(index);
 
             Box::new(move |_: &mut [Box<dyn Runner>]| {
                 let Some(cache) = cache else {
-                    return Ok(None);
+                    return Ok((index, None, Vec::new()));
                 };
                 let mut cache = lock(&cache);
                 let split = cache.split_regions();
                 let Some(&reported) = split.first() else {
-                    return Ok(None);
+                    return Ok((index, None, Vec::new()));
                 };
                 let released: Vec<u8> = match region {
                     Some(region) if split.contains(&region) => vec![region],
-                    Some(_) => return Ok(None),
+                    Some(_) => return Ok((index, None, Vec::new())),
                     None => split,
                 };
 
+                let mut works = Vec::with_capacity(released.len());
                 for region in &released {
-                    let releasing = cache.release_segments(*region, first, &*client);
-                    // What a release that stopped part of the way gave back is published too.
+                    if let Some(work) = cache.detach_release(*region, first)? {
+                        works.push(work);
+                    }
                     publish(gauge.as_deref(), &cache);
-                    releasing?;
                 }
-                // The graphs address the planes, whose tail was unmapped.
+                // The graphs address the planes, whose tail is being unmapped.
                 crate::profiling::storage_remapped();
-                Ok(segment_table(&cache, region.unwrap_or(reported)))
+                Ok((index, segment_table(&cache, region.unwrap_or(reported)), works))
             })
-        })
+        })?;
+
+        let mut tables = Vec::with_capacity(detached.len());
+        let mut pending = Vec::new();
+        for (index, table, works) in detached {
+            tables.push(table);
+            if !works.is_empty() {
+                let rank = lock(&self.ranks[index]);
+                let client = Arc::clone(&rank.client);
+                let cache = rank.cache.as_ref().map(Arc::clone);
+                let gauge = self.kv_gauge(index);
+                pending.push((client, cache, gauge, works));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(tables);
+        }
+
+        // Phase 2 (off worker threads and outside cache locks): unmap segments and drop keys at
+        // the Storage Server in parallel across ranks under relaxed capture mode so concurrent
+        // graph capture on worker threads is unaffected.
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pending
+                .into_iter()
+                .map(|(client, cache, gauge, works)| {
+                    scope.spawn(move || {
+                        let result = platform::reclaim::relaxed(|| {
+                            for work in &works {
+                                work.run(&*client)?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(error) = result {
+                            if let Some(cache) = cache {
+                                let mut cache = lock(&cache);
+                                let _ = cache.reconcile_released();
+                                publish(gauge.as_deref(), &cache);
+                            }
+                            return Err(error);
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Invariant("a segment release thread panicked".into())));
+                if let Err(error) = ended {
+                    failure.get_or_insert(error);
+                }
+            }
+        });
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(tables),
+        }
     }
 
     /// The CUDA ordinal of the device of each of this process's ranks of `groups`, in the order
@@ -1592,32 +1654,83 @@ impl WeightBinding {
     }
 
     /// [`Self::create_segments`] on the ranks of `groups`, or on every rank for `None`.
+    ///
+    /// Restored segments are not yet granted to the buffer pool, so allocation, publication, and
+    /// unit resets run on dedicated side threads off each rank's worker and outside the cache
+    /// mutex (using the rank's control stream under relaxed capture mode). Serving batches stay
+    /// unblocked and never trip the worker stall bound during large cache regrows.
     fn create_of(
         &self,
         groups: Option<&[GroupId]>,
         region: u8,
         limit: Option<u32>,
     ) -> Result<Vec<Option<CacheTable>>> {
-        self.each_of(groups, "creating the cache's segments", |index, rank| {
-            let cache = rank.cache.as_ref().map(Arc::clone);
-            let client = Arc::clone(&rank.client);
-            let stream = rank.stream.clone();
-            let gauge = self.kv_gauge(index);
+        let mut selected = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let rank = lock(rank);
+            if let Some(groups) = groups
+                && !rank.of(groups)
+            {
+                continue;
+            }
+            // Refuse ranks whose worker already closed, matching `each_of`.
+            let _worker = rank.worker()?;
+            selected.push((
+                rank.cache.as_ref().map(Arc::clone),
+                Arc::clone(&rank.client),
+                rank.stream.clone(),
+                self.kv_gauge(index),
+            ));
+        }
 
-            Box::new(move |_: &mut [Box<dyn Runner>]| {
-                let Some(cache) = cache else {
-                    return Ok(None);
-                };
-                let mut cache = lock(&cache);
+        let mut tables = Vec::with_capacity(selected.len());
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = selected
+                .into_iter()
+                .map(|(cache, client, stream, gauge)| {
+                    scope.spawn(move || -> Result<Option<CacheTable>> {
+                        let Some(cache) = cache else {
+                            return Ok(None);
+                        };
+                        let restore = {
+                            let cache = lock(&cache);
+                            cache.prepare_wake(region, limit)?
+                        };
+                        if let Some(restore) = restore {
+                            let held = restore.count();
+                            platform::reclaim::relaxed(|| restore.run(&*client, &stream))?;
+                            let mut cache = lock(&cache);
+                            cache.commit_wake(region, held);
+                            publish(gauge.as_deref(), &cache);
+                            crate::profiling::storage_remapped();
+                            return Ok(segment_table(&cache, region));
+                        }
+                        let cache = lock(&cache);
+                        publish(gauge.as_deref(), &cache);
+                        crate::profiling::storage_remapped();
+                        Ok(segment_table(&cache, region))
+                    })
+                })
+                .collect();
 
-                let waking = cache.wake(region, &*client, &stream, limit);
-                // What a wake that stopped part of the way created is published too.
-                publish(gauge.as_deref(), &cache);
-                waking?;
-                crate::profiling::storage_remapped();
-                Ok(segment_table(&cache, region))
-            })
-        })
+            for handle in handles {
+                let ended = handle
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Invariant("a segment create thread panicked".into())));
+                match ended {
+                    Ok(table) => tables.push(table),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(tables),
+        }
     }
 
     /// The segment table of device region `region` of every rank of the worker groups `groups`,

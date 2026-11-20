@@ -202,6 +202,11 @@ pub(crate) fn by_host(
 ///
 /// A rank's failure or refusal, the Storage Server's refusal of a grant, or a scheduler that
 /// stopped.
+/// Maximum segments per region created in one grow round: bounds each round's
+/// latency so a rollback regrow never stalls serving batches or approaches the
+/// worker control timeout.
+const MAX_GROW_ROUND: u32 = 16;
+
 pub(crate) fn grow(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
@@ -214,7 +219,7 @@ pub(crate) fn grow(
         if created == 0 {
             return Ok(reached);
         }
-        round = round.saturating_mul(2);
+        round = round.saturating_mul(2).min(MAX_GROW_ROUND);
     }
 }
 
