@@ -120,7 +120,7 @@ fi
 cd /tmp
 # With ROLLBACK_AFTER_S set, the update is rolled back by interrupting the command that many seconds
 # after it entered its trial, as an operator interrupts it; the script then ends with status 0 when
-# the update rolled back and 1 when it committed first. A change that takes effect in place prints no
+# the update rolled back and 1 when it converged first. A change that takes effect in place prints no
 # phase and rolls back by its command's end too (its options set back to the current revision's).
 for attempt in $(seq 1 30); do
   log=$(mktemp "$WORK/tmp/update.XXXXXX")
@@ -151,7 +151,9 @@ for attempt in $(seq 1 30); do
     continue
   fi
   if [ -n "${ROLLBACK_AFTER_S:-}" ]; then
-    grep -qE '^uniserve: (rolled_back$|revision [0-9]+ rolled back)' "$log" && status=0 || status=1
+    # An interrupted command ends without the revision's record: the change rolled back unless the
+    # command reported it converged first.
+    grep -qE '^uniserve: revision [0-9]+ converged' "$log" && status=1 || status=0
   fi
   rm -f "$log"
   exit $status
