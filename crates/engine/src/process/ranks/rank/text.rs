@@ -1,8 +1,8 @@
-//! The runner of a text rank: one causal language model over the rank's cache and recurrent state
-//! (`specs/engine-worker-port.md` §1.1, steps 7 and 21-22).
+//! The runner of a text rank: one causal language model over the rank's cache, its recurrent
+//! state's blocks included (`specs/engine-worker-port.md` §1.1, steps 7 and 21-22).
 //!
-//! A rank builds its runner twice from the same config. First over owners that hold no device
-//! (`KvCacheMemory::meta`, `StateMemory::meta`) and graphs that hold none (`Graphs::meta`): its
+//! A rank builds its runner twice from the same config. First over a cache that holds no device
+//! (`KvCacheMemory::meta`) and graphs that hold none (`Graphs::meta`): its
 //! profile run states the region, shadow region and input bytes the division sizes the rank's pools
 //! by, and every kernel the rank launches. Then over the device's owners, in the region of the
 //! graph pool the division mapped, as the runner the rank's worker serves with. Both runners
@@ -27,7 +27,6 @@ use crate::batch::Stage;
 use crate::memory::buffers::BufferMemory;
 use crate::memory::cache::{CacheLayout, KvCacheMemory};
 use crate::memory::context::state_layers;
-use crate::memory::state::StateMemory;
 use crate::runner::causal_lm::experts::Member;
 use crate::runner::causal_lm::speculation::DraftPool;
 use crate::runner::causal_lm::wiring::page_work;
@@ -79,6 +78,18 @@ impl ModelRunner {
             (0, None) => None,
             _ => Some(DraftPool::of(layout, units)?),
         };
+        // A state field's frames are the cells its bytes fill (`CacheLayout::state`).
+        let state_class = layout
+            .state_group()
+            .map(|group| u8::try_from(group).context("more cache groups than a session numbers"))
+            .transpose()?;
+        let state_frames = layout
+            .state
+            .iter()
+            .flatten()
+            .map(|cells| cells.bytes.div_ceil(layout.plane_bytes.max(1)) as u32)
+            .max()
+            .unwrap_or(0);
 
         Ok(CausalLmConfig {
             phases: CausalLmRunner::served_phases(&self.buckets, model),
@@ -90,10 +101,12 @@ impl ModelRunner {
             scratch_pages,
             drafts,
             draft_pool,
+            state_class,
+            state_frames,
         })
     }
 
-    /// The runner of `model` under `config`, over the rank's `cache` and `state` and computing
+    /// The runner of `model` under `config`, over the rank's `cache` and computing
     /// in `graphs`, which replay on `stream` (`None` for graphs that hold no device), profiled
     /// (steps 7 and 22).
     ///
@@ -109,8 +122,8 @@ impl ModelRunner {
     /// What the runner, the graphs, the union or a forward of the profile run refuse.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the runner is joined to six owners: the model, its graphs and stream, the cache, \
-                  the state, the worker group's communicator and the expert union"
+        reason = "the runner is joined to five owners: the model, its graphs and stream, the cache, \
+                  the worker group's communicator and the expert union"
     )]
     pub(crate) fn runner(
         &self,
@@ -119,33 +132,16 @@ impl ModelRunner {
         graphs: Graphs,
         stream: Option<Stream>,
         cache: &Arc<Mutex<KvCacheMemory>>,
-        state: Option<&Arc<Mutex<StateMemory>>>,
         group: Option<Arc<ops::Group>>,
         member: Option<Member>,
         kernels: &Generation,
     ) -> Result<CausalLmRunner> {
         let mut runner = {
             let cache = service::lock(cache);
-            let state = state.map(|state| service::lock(state));
-            CausalLmRunner::over(
-                model,
-                config,
-                graphs,
-                stream.clone(),
-                &cache,
-                state.as_deref(),
-            )
-            .context("building the rank's causal runner")?
+            CausalLmRunner::over(model, config, graphs, stream.clone(), &cache)
+                .context("building the rank's causal runner")?
         };
-        runner.set_page_work(page_work(
-            Arc::clone(cache),
-            state.map(Arc::clone),
-            stream.clone(),
-        ));
-        // A kernel generation of other drafts or buckets lays the state out anew through it.
-        if let Some(state) = state {
-            runner.set_state(Arc::clone(state));
-        }
+        runner.set_page_work(page_work(Arc::clone(cache), stream.clone()));
 
         // The group's one axis is its whole width: a rank's split is its position among the
         // group's ranks. The meta contexts take the split alone: a profile run issues no
@@ -298,16 +294,11 @@ pub(crate) fn profile(runner: &CausalLmRunner) -> Result<()> {
         .context("profiling the rank's causal runner")
 }
 
-/// Every kernel `runner` and the owners it reads launch: its graphs' profiled launches and the
-/// recurrent state's copies.
+/// Every kernel `runner` launches: its graphs' profiled launches.
 ///
 /// # Errors
 ///
-/// When an owner's descriptors refuse its tensors.
-pub(crate) fn keys(runner: &CausalLmRunner, state: Option<&Mutex<StateMemory>>) -> Result<Keys> {
-    let mut keys = crate::runner::Forward::graphs(runner).keys();
-    if let Some(state) = state {
-        keys.extend(service::lock(state).keys()?);
-    }
-    Ok(keys)
+/// None at present; the result keeps the callers' form.
+pub(crate) fn keys(runner: &CausalLmRunner) -> Result<Keys> {
+    Ok(crate::runner::Forward::graphs(runner).keys())
 }

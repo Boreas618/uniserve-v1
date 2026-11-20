@@ -471,11 +471,12 @@ pub struct Columns {
     pub max_kv_len: u32,
     /// `[rows]` the absolute token count after which each row's recurrent state is kept for the
     /// prefix cache, zero for a row that keeps none; empty for a model that keeps no recurrent
-    /// state. The model's recurrent layers write that state into the row's slot of the checkpoint
-    /// buffers, and the runner moves it into the block a [`StateCopy`] names.
+    /// state. The model's recurrent layers write that state into the block of the request's
+    /// state table at `(checkpoint − 1) / page_size`, the block that holds its last token, which the runner finds through its tables.
     pub checkpoints: Vec<i32>,
-    /// The recurrent-state copies between the request slots' buffers and their state tables' blocks
-    /// this batch needs: every restore before the forward, every checkpoint after it.
+    /// The restores of recurrent state this batch needs before its forward: each copies a
+    /// checkpoint of a request's state table into the request's live block
+    /// (`crate::batch::cache::LIVE`), from which its row continues.
     pub state_copies: Vec<StateCopy>,
     /// One per call, in call order: what the call does for its request's draft cache, which a
     /// runner that speculates with its model's drafter reads; empty for a batch whose calls draft
@@ -959,27 +960,15 @@ pub struct NewSlot {
     pub context: Vec<u32>,
 }
 
-/// One copy of a request slot's recurrent state between its buffers and a block of its state table.
+/// One restore of a request's recurrent state: the checkpoint at `position` of its state table
+/// copied into its live block before the forward, so a row that resumes from a cached prefix
+/// continues from the state its prefix's last token left.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateCopy {
-    /// The request slot whose buffers the copy reads or writes.
+    /// The request slot whose tables the runner finds both blocks through.
     pub slot: u32,
-    /// The checkpoint's position in the request's state table, whose block the runner finds
-    /// through its device block table.
+    /// The checkpoint's position in the request's state table.
     pub position: u32,
-    /// Which way the state moves.
-    pub direction: StateDirection,
-}
-
-/// Which way a [`StateCopy`] moves a slot's recurrent state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StateDirection {
-    /// The page's checkpoint into the slot's live buffers, before the forward: a row that resumes
-    /// from a cached prefix continues from the state its prefix's last token left.
-    Restore,
-    /// The slot's checkpoint buffers into the page, after the forward: the row's state at the page's
-    /// last token, which a later request reusing the prefix resumes from.
-    Keep,
 }
 
 /// One image block of a prefill batch: `rows` consecutive token rows from `token`, holding the
@@ -1294,10 +1283,8 @@ impl Columns {
         Ok(())
     }
 
-    /// Checks the recurrent-state copies against the calls of the batch: a copy runs on the slot
-    /// of one of the batch's calls, every restore precedes every checkpoint (the restores run
-    /// before the forward and the checkpoints after it), a slot restores at most once, and each
-    /// checkpoint responds to one row's non-zero `checkpoints` entry.
+    /// Checks the recurrent-state restores against the calls of the batch: a restore runs on the
+    /// slot of one of the batch's calls, and a slot restores at most once.
     fn check_state_copies(&self, slots: &HashSet<u32>) -> ValidationResult<()> {
         let mut restored = HashSet::with_capacity(self.state_copies.len());
         for copy in &self.state_copies {
@@ -1305,33 +1292,11 @@ impl Columns {
                 slots.contains(&copy.slot),
                 "a state copy names a slot no call of the batch runs on"
             );
-            if copy.direction == StateDirection::Restore {
-                ensure_valid!(
-                    restored.insert(copy.slot),
-                    "a batch restores one slot's state twice"
-                );
-            }
+            ensure_valid!(
+                restored.insert(copy.slot),
+                "a batch restores one slot's state twice"
+            );
         }
-        ensure_valid!(
-            self.state_copies
-                .is_sorted_by_key(|copy| copy.direction != StateDirection::Restore),
-            "a state checkpoint precedes a restore"
-        );
-
-        let keeps = self
-            .state_copies
-            .iter()
-            .filter(|copy| copy.direction == StateDirection::Keep)
-            .count();
-        let kept_rows = self
-            .checkpoints
-            .iter()
-            .filter(|tokens| **tokens != 0)
-            .count();
-        ensure_valid!(
-            keeps == kept_rows,
-            "the batch's state checkpoints do not respond to its rows' checkpoint tokens"
-        );
         Ok(())
     }
 }

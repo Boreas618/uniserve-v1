@@ -198,9 +198,8 @@ fn a_failed_import_falls_back_to_computing_the_prompt() {
 
 /// A model that keeps a recurrent state hands its snapshot off as it does its pages: the
 /// handoff shows no page on a tier a pull reads, the push or the read imports the attention
-/// pages and the state's checkpoint at the prompt's last block boundary, and the continuation
-/// runs from that boundary, computing only the prompt's tokens after it, then generates the
-/// rest of its tokens.
+/// pages and the state's checkpoint at the prompt's end, and the continuation computes none of
+/// the prompt and generates the rest of its tokens.
 #[test]
 fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_again() {
     for path in [Path::Read(Transport::Nixl), Path::Push(Transport::Nixl)] {
@@ -209,7 +208,6 @@ fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_a
                 (CacheGroupKind::Full, BLOCK),
                 (CacheGroupKind::State, BLOCK),
             ])
-            .state_units(8)
             .build();
         let request = transferring(1, 4);
         let (lend, generated) = prefill(&mut harness, request.clone());
@@ -240,15 +238,16 @@ fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_a
         else {
             panic!("{path:?} responded {:?}", imports(&harness));
         };
-        let boundary = PROMPT / BLOCK * BLOCK;
+        // The import brings the state the prompt's last chunk kept at its end, in the block
+        // that holds the prompt's last token, and the continuation computes none of the prompt.
         assert_eq!(
             tables,
-            &[(0, 0, PROMPT.div_ceil(BLOCK)), (1, boundary / BLOCK - 1, 1)]
+            &[(0, 0, PROMPT.div_ceil(BLOCK)), (1, (PROMPT - 1) / BLOCK, 1)]
         );
         assert_eq!(
             harness.first_written(id, before),
-            Some(boundary as i32),
-            "{path:?}: the continuation computes the prompt from its last block boundary"
+            Some(PROMPT as i32),
+            "{path:?}: the continuation computes from the prompt's end"
         );
         assert_eq!(harness.tokens(id).len(), 4, "{path:?}");
         assert!(harness.finished_with(id, proto::request::FinishReason::MaxTokens));

@@ -1,23 +1,24 @@
-//! A causal runner over the rank's owners: the KV cache and the recurrent state.
+//! A causal runner over the rank's owner: the KV cache, the recurrent state's blocks included.
 //!
-//! The cache and the state belong to the rank ([`KvCacheMemory`], [`StateMemory`]). This
-//! module is the one place their tensors and their per-batch work are joined to a runner, so
-//! an engine states neither the tensors a forward is lent nor the order of a batch's page
-//! work:
+//! The cache belongs to the rank ([`KvCacheMemory`]). This module is the one place its tensors
+//! and its per-batch work are joined to a runner, so an engine states neither the tensors a
+//! forward is lent nor the order of a batch's page work:
 //!
-//! - [`CausalLmRunner::over`] builds a runner from the owners: each attention group's planes,
-//!   pooled page table and workspace, the state's live and checkpoint buffers, and the scratch
-//!   page set when the cache opened one;
+//! - [`CausalLmRunner::over`] builds a runner from the cache: each attention group's planes,
+//!   pooled page table and workspace, the views of the recurrent state's fields over the pool
+//!   (`KvCacheMemory::state_views`), and the scratch page set when the cache opened one;
 //! - [`page_work`] builds the hook that issues a batch's page work on the runner's stream, in
 //!   the order the cache module documents.
 //!
-//! Both work over owners that hold no device (`KvCacheMemory::meta`, `StateMemory::meta`): the
-//! runner then computes over meta tensors, and the hook keeps the cache's host copy of the
-//! pooled tables and issues nothing.
+//! Both work over a cache that holds no device (`KvCacheMemory::meta`): the runner then computes
+//! over meta tensors, and the hook keeps the cache's host copy of the pooled tables and issues
+//! nothing.
 
 use std::sync::{Arc, Mutex};
 
-use crate::batch::{Batch, StateDirection};
+use crate::batch::Batch;
+use crate::batch::cache::LIVE;
+use crate::memory::context::state_layers;
 use crate::runner::model::TextModel;
 use nn::NO_SLOT;
 use platform::{Event, Stream};
@@ -26,17 +27,17 @@ use storage::runtime::Run;
 use super::speculation::DraftPool;
 use super::{CausalLmConfig, CausalLmRunner, PageWork, PageWorkHook};
 use crate::memory::cache::KvCacheMemory;
-use crate::memory::state::StateMemory;
 use crate::memory::tables::BlockTables;
 use crate::runner::graphs::Graphs;
 use crate::worker::{Error, Result};
 use service::lock;
 
 impl CausalLmRunner {
-    /// A runner of `model` under `config` over the rank's `cache` and recurrent `state`.
+    /// A runner of `model` under `config` over the rank's `cache`.
     ///
     /// The runner is lent every attention group of the cache in the cache's order, with the
-    /// group's pooled page table, and the state's live and checkpoint buffers; `graphs` and
+    /// group's pooled page table, and the views of the model's state fields over the pool for a
+    /// model that keeps a recurrent state; `graphs` and
     /// `stream` are as [`CausalLmRunner::new`] takes them. A cache whose scratch pages are
     /// open lends them for paired forwards, when the config states scratch pages
     /// ([`CausalLmRunner::lend_scratch`]).
@@ -46,14 +47,13 @@ impl CausalLmRunner {
     /// # Errors
     ///
     /// As [`CausalLmRunner::new`]: a cache of other request slots or pages than the config's,
-    /// or a state the model does not keep.
+    /// or one whose state cells are not the model's fields.
     pub(crate) fn over(
         model: Arc<dyn TextModel>,
         config: CausalLmConfig,
         graphs: Graphs,
         stream: Option<Stream>,
         cache: &KvCacheMemory,
-        state: Option<&StateMemory>,
     ) -> Result<Self> {
         if cache.config().slots != config.slots {
             return Err(Error::Invalid(format!(
@@ -67,39 +67,31 @@ impl CausalLmRunner {
         for group in attention_groups(cache) {
             groups.push(cache.lend(group, cache.page_table(group)?)?);
         }
-        let buffers = match state {
-            Some(state) => Some((state.live()?, state.checkpoint()?)),
-            None => None,
+        let fields = state_layers(&model.contexts());
+        let views = match fields.is_empty() {
+            true => None,
+            false => Some(cache.state_views(&fields)?),
         };
 
-        let mut runner = Self::new(model, config, graphs, stream, groups, buffers)?;
+        let mut runner = Self::new(model, config, graphs, stream, groups, views)?;
         if cache.scratch_capacity() > 0 && runner.config.scratch_pages > 0 {
             runner.lend_scratch(cache)?;
         }
         // A runner over a cache that lays the draft cache out keeps it, whether or not it
         // speculates now: a kernel generation of other drafts verifies over it.
         if runner.config.drafts > 0 || cache.layout().draft_group().is_some() {
-            runner.lend_draft(cache, state)?;
+            runner.lend_draft(cache)?;
         }
         Ok(runner)
     }
 
-    /// Lends the runner the draft cache of `cache`, and a runner that speculates the trail of
-    /// `state` for a model that keeps a recurrent state and the drafter's state that `state`
-    /// keeps ([`CausalLmRunner::set_draft_cache`]); a state whose requests own a slot per
-    /// verified token keeps no trail.
+    /// Lends the runner the draft cache of `cache` ([`CausalLmRunner::set_draft_cache`]).
     ///
     /// # Errors
     ///
     /// A cache that keeps no draft group or lies otherwise in the unit pool than the runner's
-    /// config states, or what [`CausalLmRunner::set_draft_cache`] refuses: a state opened
-    /// with no trail for a runner whose forwards lend no verify slots, or the reverse, or
-    /// without the drafter's state for a drafter that keeps one.
-    pub(crate) fn lend_draft(
-        &mut self,
-        cache: &KvCacheMemory,
-        state: Option<&StateMemory>,
-    ) -> Result<()> {
+    /// config states, or what [`CausalLmRunner::set_draft_cache`] refuses.
+    pub(crate) fn lend_draft(&mut self, cache: &KvCacheMemory) -> Result<()> {
         let pool = DraftPool::of(cache.layout(), cache.config().units)?;
         if self.config.draft_pool != Some(pool) {
             return Err(Error::Invalid(format!(
@@ -115,12 +107,7 @@ impl CausalLmRunner {
             .next()
             .ok_or_else(|| Error::Invalid("a draft cache beside no attention group".into()))?;
         let draft = cache.lend_draft(cache.page_table(unread)?)?;
-
-        let (trail, drafter) = match state {
-            Some(state) if self.config.drafts > 0 => (state.trail()?, state.drafter()?),
-            _ => (None, None),
-        };
-        self.set_draft_cache(draft, trail, drafter)
+        self.set_draft_cache(draft)
     }
 
     /// Lends the runner the scratch page set `cache` opened, for its paired forwards: each
@@ -149,38 +136,27 @@ fn attention_groups(cache: &KvCacheMemory) -> impl Iterator<Item = usize> + '_ {
     (0..groups.len()).filter(|group| groups[*group].attention())
 }
 
-/// The hook that issues a batch's page work for a runner over `cache` and `state`
-/// ([`CausalLmRunner::set_page_work`]), on `stream`, the runner's; `None` for owners that hold
-/// no device, whose work is checked, kept in the cache's host copy of the pooled tables and
-/// not issued.
+/// The hook that issues a batch's page work for a runner over `cache`
+/// ([`CausalLmRunner::set_page_work`]), on `stream`, the runner's; `None` for a cache that holds
+/// no device, whose work is checked, kept in the cache's host copy of the pooled tables and not
+/// issued.
 ///
 /// - [`PageWork::Tables`]: the cache applies the device block table's changes: the units the
 ///   buffer pool allocated are reset, and the pooled rows that changed are written.
 /// - [`PageWork::Copies`]: the cache issues the copies of the blocks the batch takes; their
 ///   events are kept for [`PageWork::Ended`].
-/// - [`PageWork::BeforeReplay`]: the batch's state copies are resolved through the tables,
-///   each checkpoint's position to the one unit of the state region its entry holds in the
-///   slot's table of the state group's class (the class of cache group `g` is class `g`), and
-///   refused unless every one names an entry of one unit and every keep a writable one; then
-///   every restore is issued.
-/// - [`PageWork::AfterReplay`]: the keeps resolved before the replay are issued.
+/// - [`PageWork::BeforeReplay`]: the batch's state copies are resolved through the tables
+///   ([`state_copies`]), each a checkpoint's block and the live block of the request that
+///   continues from it, and issued, ahead of the forward that reads the live blocks.
 /// - [`PageWork::Ended`]: the copies issued since the last end are waited for.
 /// - [`PageWork::Holds`]: the flag is set when the region is the cache's
 ///   (`KvCacheMemory::holds`).
 /// - [`PageWork::BeforeShadow`]: what the rows of a paired forward have cached is copied into
 ///   the scratch pages each row takes, from the first page the hook is given for it, for every
 ///   attention group.
-///
-/// The cache is locked before the state, for the time of one call.
-pub(crate) fn page_work(
-    cache: Arc<Mutex<KvCacheMemory>>,
-    state: Option<Arc<Mutex<StateMemory>>>,
-    stream: Option<Stream>,
-) -> PageWorkHook {
+pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>) -> PageWorkHook {
     // The events behind the copies issued for the batch being served.
     let mut copied: Vec<Event> = Vec::new();
-    // The keeps of the batch whose replay is issued, resolved before it.
-    let mut keeps: StateRuns = Vec::new();
 
     Box::new(move |work: PageWork<'_>| {
         let mut cache = lock(&cache);
@@ -204,21 +180,12 @@ pub(crate) fn page_work(
                 copied.extend(cache.copy(&runs, stream.as_ref())?);
             }
             PageWork::BeforeReplay(batch, tables) => {
-                let (restores, kept) = state_copies(&cache, batch, tables)?;
-                keeps = kept;
-
-                if let Some(state) = &state {
-                    lock(state).copy(&cache, &restores, StateDirection::Restore)?;
-                }
-            }
-            PageWork::AfterReplay => {
-                let kept = std::mem::take(&mut keeps);
-                if let Some(state) = &state {
-                    lock(state).copy(&cache, &kept, StateDirection::Keep)?;
+                let copies = state_copies(&cache, batch, tables)?;
+                if !copies.is_empty() {
+                    cache.copy_states(&copies, stream.as_ref())?;
                 }
             }
             PageWork::Ended => {
-                keeps.clear();
                 for event in copied.drain(..) {
                     event.synchronize()?;
                 }
@@ -254,27 +221,24 @@ pub(crate) fn page_work(
     })
 }
 
-/// State copies resolved through the device block table: each a request slot and the state unit
-/// of the block its checkpoint's position names.
-pub(crate) type StateRuns = Vec<(u32, u32)>;
-
-/// The state copies of `batch` resolved through `tables`: `(restores, keeps)`, each a request
-/// slot and the state unit of the block its checkpoint's position names in the slot's table of
-/// the state group's class, one unit of the state region (`specs/engine-worker-port.md` §1.6).
+/// The state copies of `batch` resolved through `tables`: each the first unit of the checkpoint
+/// block its position names in the request slot's table of the state group's class, and the
+/// first unit of the slot's live block, at [`LIVE`], which the copy writes before the forward
+/// reads it.
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`] for a batch that copies state over a cache without a state group, a
-/// checkpoint whose position holds no entry or an entry of other than one unit, and a keep into
-/// one a batch may not write: the batch is refused before anything of it is launched.
+/// checkpoint whose position holds no entry, or a live block that is missing or that a batch may
+/// not write: the batch is refused before anything of it is launched.
 pub(crate) fn state_copies(
     cache: &KvCacheMemory,
     batch: &Batch,
     tables: &BlockTables,
-) -> Result<(StateRuns, StateRuns)> {
+) -> Result<Vec<(u32, u32)>> {
     let copies = &batch.columns.state_copies;
     if copies.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
 
     let class = cache
@@ -288,39 +252,25 @@ pub(crate) fn state_copies(
             ))
         })?;
 
-    let (mut restores, mut keeps) = (Vec::new(), Vec::new());
+    let mut resolved = Vec::with_capacity(copies.len());
     for copy in copies {
-        let units = tables
-            .units(copy.slot, class, copy.position)
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "batch {} copies the state of slot {} at position {} of class {class}, \
-                     which holds no entry",
-                    batch.id.0, copy.slot, copy.position
-                ))
-            })?;
-        if units.len() != 1 {
+        let (_, from, _) = tables.run(copy.slot, class, copy.position).ok_or_else(|| {
+            Error::Invalid(format!(
+                "batch {} copies the state of slot {} at position {} of class {class}, which \
+                 holds no entry",
+                batch.id.0, copy.slot, copy.position
+            ))
+        })?;
+        let live = tables
+            .run(copy.slot, class, LIVE)
+            .filter(|_| tables.writable(copy.slot, class, LIVE));
+        let Some((_, to, _)) = live else {
             return Err(Error::Invalid(format!(
-                "batch {} copies the state of slot {} at position {} of class {class}, whose \
-                 entry holds units {}..{}, and a checkpoint is one unit of the state region",
-                batch.id.0, copy.slot, copy.position, units.start, units.end
+                "batch {} restores the state of slot {}, which holds no writable live block",
+                batch.id.0, copy.slot
             )));
-        }
-        let unit = units.start;
-
-        match copy.direction {
-            StateDirection::Restore => restores.push((copy.slot, unit)),
-            StateDirection::Keep if tables.writable(copy.slot, class, copy.position) => {
-                keeps.push((copy.slot, unit));
-            }
-            StateDirection::Keep => {
-                return Err(Error::Invalid(format!(
-                    "batch {} keeps the state of slot {} at position {} of class {class}, \
-                     which is read-only",
-                    batch.id.0, copy.slot, copy.position
-                )));
-            }
-        }
+        };
+        resolved.push((from, to));
     }
-    Ok((restores, keeps))
+    Ok(resolved)
 }

@@ -192,7 +192,6 @@ fn processes() -> Open {
         classes: vec![Class {
             units: 0,
             host: None,
-            state_in_slot: false,
             tensors: [1; 32],
             encoding: [0; 32],
         }],

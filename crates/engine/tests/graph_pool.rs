@@ -121,8 +121,8 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     assert_eq!(reported(&pool, "scratch"), shadow);
     assert_eq!(reserved(&client, device), graph + shadow);
 
-    // A state owner's live buffers come from the resident pool through the pool's allocator
-    // and join the reservation too.
+    // A resident owner's buffers come from the resident pool through the pool's allocator and
+    // join the reservation too.
     let live = pool
         .allocator()
         .allocate(PoolKind::Resident, MIB as usize)

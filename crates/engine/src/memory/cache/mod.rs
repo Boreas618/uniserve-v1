@@ -13,14 +13,17 @@
 //! - the **attention workspace**, which the paged-attention kernel uses during a forward;
 //! - the **host tier** ([`host`]): the rank's parts of the host regions of the cache groups'
 //!   pages, which pages are loaded from and stored to on the rank's copy stream;
-//! - the **scratch pages** ([`scratch`]) a shadow forward writes;
-//! - for a model that keeps a recurrent state, the **state units** ([`states`]): the memory of
-//!   the scheduler's state region, one checkpoint a unit, which the state copies and the host
-//!   tier read and write.
+//! - the **scratch pages** ([`scratch`]) a shadow forward writes.
+//!
+//! A model that keeps a recurrent state keeps it in the same pool: a block of the state group is
+//! units of it, over whose cells every field of every recurrent layer lies
+//! ([`CacheLayout::state`]). A request's live state is such a block and so is every checkpoint
+//! of it, one numbering with the pages ([`KvCacheMemory::state_views`]).
 //!
 //! A model reads and writes none of this directly: the runner that holds the cache lends it for
 //! a forward as the blocks of the model's appended context ([`Blocks`]): every layer's planes,
-//! external tensors over this memory, and the rows' block tables.
+//! external tensors over this memory, and the rows' block tables; and as the views of its
+//! overwritten contexts' fields, which the batch's state columns address by block.
 //!
 //! ## Two forms
 //!
@@ -41,19 +44,17 @@
 //!    changed are written;
 //! 2. [`KvCacheMemory::copy`]: the copies the batch takes, between runs of the units and of
 //!    the host tier, whose event the batch's end waits for;
-//! 3. the restores of recurrent state
-//!    ([`StateMemory::copy`](crate::memory::state::StateMemory::copy)), then the forward, then
-//!    the keeps.
+//! 3. the batch's state copies ([`KvCacheMemory::copy_states`]): a checkpoint block copied into
+//!    the live block of the request that continues from it, then the forward.
 //!
 //! The class of cache group `g` is class `g` of the buffer pool, and the classes past the
-//! cache groups are no cache's. The state group's class takes its blocks from the state region,
-//! whose runs name state units; every other cache group's from the pool.
+//! cache groups are no cache's. Every cache group's class takes its blocks from the pool.
 //!
 //! ## Two epochs of one region
 //!
 //! Every storage of the planes is keyed by the region's memory, so a cache that another epoch
 //! opens from the region's segment table ([`segments::of_table`]) addresses the same cells:
-//! values, flags, scales and index keys; and the state units likewise by the state region's. Nothing of the cache is copied or passed
+//! values, flags, scales and index keys. Nothing of the cache is copied or passed
 //! over at an epoch switch (`specs/updates.md` §3.4): the buffer pool keeps the two epochs'
 //! blocks apart, and the units it gives an epoch are reset by that epoch's
 //! [`KvCacheMemory::apply`] before a batch writes them.
@@ -72,7 +73,6 @@ pub(crate) mod layout;
 mod planes;
 pub(crate) mod scratch;
 pub mod segments;
-mod states;
 mod tables;
 
 use std::sync::Arc;
@@ -84,11 +84,10 @@ use tensor::{DType, Tensor};
 
 pub use self::blocks::Blocks;
 use self::host::{HostPage, HostTier};
-pub use self::layout::{CacheLayout, Checkpoint, GroupLayout};
+pub use self::layout::{CacheLayout, GroupLayout, StateCells};
 use self::planes::Planes;
 use self::scratch::ScratchPages;
 pub(crate) use self::segments::PlaneSegment;
-use self::states::StateUnits;
 use self::tables::PageTables;
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
@@ -118,10 +117,6 @@ pub struct KvCacheConfig {
     pub segments: Option<Vec<PlaneSegment>>,
     /// The bytes of the attention workspace a forward is lent.
     pub workspace_bytes: u64,
-    /// For a layout with a state group, the units of the state region (one checkpoint each) and
-    /// the segments they are made of on a device, `None` for units that are not split; zero
-    /// units and `None` for a layout without one.
-    pub states: (u32, Option<Vec<PlaneSegment>>),
 }
 
 impl KvCacheConfig {
@@ -132,21 +127,18 @@ impl KvCacheConfig {
     }
 
     /// Checks what the cache's tensors rely on: a workspace, at least one attention group, each
-    /// of pages of one unit that fill a plane, and state units exactly when the layout keeps a
-    /// state group.
+    /// of pages of one unit that fill a plane, and a pool that holds a state block when the
+    /// layout keeps a state group.
     fn check(&self) -> Result<()> {
         if self.layout.attention_groups() == 0 {
             return Err(Error::Invalid("a KV cache needs an attention group".into()));
         }
-        if self.layout.state_group().is_some() != (self.states.0 > 0) {
+        // A state block takes units past the padding unit.
+        if self.layout.state_units() >= self.units {
             return Err(Error::Invalid(format!(
-                "a cache {} a state group states {} state units",
-                if self.layout.state_group().is_some() {
-                    "with"
-                } else {
-                    "without"
-                },
-                self.states.0
+                "a pool of {} units holds no state block of {} units",
+                self.units,
+                self.layout.state_units()
             )));
         }
         if self.workspace_bytes == 0 {
@@ -185,15 +177,12 @@ impl KvCacheConfig {
 }
 
 /// The numbers the buffer pool gave the regions the cache's memory is (the response to `Open`):
-/// what tells a run a completion states, `(region, first unit, count)`, as units of the pool,
-/// state units or pages of the host tier.
+/// what tells a run a completion states, `(region, first unit, count)`, as units of the pool
+/// or pages of the host tier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CacheRegions {
     /// The region of the pool's units on the device: unit `u` of it is the pool's unit `u`.
     pub units: u8,
-    /// The state region, whose unit `u` is state unit `u`; `None` for a cache without a state
-    /// group.
-    pub states: Option<u8>,
     /// Per cache group, the host region of the group's pages: unit `u` of it is the group's host
     /// page `u`. `None` for a group whose pages have no host copy.
     pub host: Vec<Option<u8>>,
@@ -214,8 +203,11 @@ pub struct KvCacheMemory {
     host: Option<HostTier>,
     /// The scratch pages of shadow forwards, once opened ([`Self::open_scratch`]).
     scratch: Option<ScratchPages>,
-    /// The state units of a layout with a state group.
-    states: Option<StateUnits>,
+    /// Per unit, whether its values last held a recurrent state's block: bytes of any pattern,
+    /// which an attention kernel must never meet in a page's unwritten slots (it scales the
+    /// values it reads there by zero, and a state's bits read as keys or values may be NaN).
+    /// Such a unit's values are cleared when it is given to a page ([`Self::apply`]).
+    stated: Vec<bool>,
 }
 
 impl KvCacheMemory {
@@ -229,10 +221,6 @@ impl KvCacheMemory {
     pub(crate) fn meta(config: KvCacheConfig) -> Result<Self> {
         config.check()?;
 
-        let states = match config.layout.state_group() {
-            Some(_) => Some(StateUnits::meta(&config.layout, config.states.0)?),
-            None => None,
-        };
         Ok(Self {
             planes: Planes::meta(Arc::clone(&config.layout), config.units)?,
             tables: PageTables::meta(
@@ -245,12 +233,12 @@ impl KvCacheMemory {
             regions: None,
             host: None,
             scratch: None,
-            states,
+            stated: vec![false; config.units as usize],
             config,
         })
     }
 
-    /// Opens the cache of `config` on `device`: takes its planes and its state units from
+    /// Opens the cache of `config` on `device`: takes its planes from
     /// `owner` (the rank's Storage Server client, or storage local to the process), addressed by
     /// `device` and each of `peers` (`Storage::peers`), allocates its page tables and workspace,
     /// and resets what was created of the planes for this rank on `stream`, which is synchronized
@@ -285,17 +273,8 @@ impl KvCacheMemory {
             stream,
         )?;
         let workspace = Storage::linear(device, config.workspace_bytes as usize)?;
-        let states = match config.layout.state_group() {
-            Some(_) => Some(StateUnits::open(
-                &config.layout,
-                config.states.0,
-                config.states.1.as_deref(),
-                (device, peers),
-                owner,
-            )?),
-            None => None,
-        };
 
+        let stated = vec![false; config.units as usize];
         Ok(Self {
             config,
             planes,
@@ -304,7 +283,7 @@ impl KvCacheMemory {
             regions: None,
             host: None,
             scratch: None,
-            states,
+            stated,
         })
     }
 
@@ -430,17 +409,9 @@ impl KvCacheMemory {
         self.planes.segments()
     }
 
-    /// The bytes the planes and the state units map on the device; a sleeping rank's segments
-    /// are not in it.
+    /// The bytes the planes map on the device; a sleeping rank's segments are not in it.
     pub(crate) fn mapped_bytes(&self) -> u64 {
-        self.planes.mapped_bytes() + self.states.as_ref().map_or(0, StateUnits::mapped_bytes)
-    }
-
-    /// Whether `region` is the state region, as [`Self::set_regions`] stated it.
-    fn is_states(&self, region: u8) -> bool {
-        self.regions
-            .as_ref()
-            .is_some_and(|regions| regions.states == Some(region))
+        self.planes.mapped_bytes()
     }
 
     /// Whether `region` is the pool's region, as [`Self::set_regions`] stated it.
@@ -452,28 +423,20 @@ impl KvCacheMemory {
 
     /// The segment table of the device region `region` as this rank holds it, with the device
     /// bytes one unit of its split memory takes, which a segment gives back per unit: the pool's
-    /// value planes (`CacheLayout::split_bytes`) or the state units (`CacheLayout::state_bytes`).
-    /// `None` for a region that is none of the cache's or whose memory is not split.
+    /// value planes (`CacheLayout::split_bytes`). `None` for a region that is none of the
+    /// cache's or whose memory is not split.
     pub(crate) fn segment_table(
         &self,
         region: u8,
     ) -> Option<(crate::memory::cache::info::CacheTable, u64)> {
-        let (segments, held, unit_bytes) = if self.is_units(region) {
-            (
-                self.planes.segments()?,
-                self.planes.held_segments(),
-                self.planes.unit_bytes(),
-            )
-        } else if self.is_states(region) {
-            let states = self.states.as_ref()?;
-            (
-                states.segments()?,
-                states.held_segments(),
-                states.unit_bytes(),
-            )
-        } else {
+        if !self.is_units(region) {
             return None;
-        };
+        }
+        let (segments, held, unit_bytes) = (
+            self.planes.segments()?,
+            self.planes.held_segments(),
+            self.planes.unit_bytes(),
+        );
         let table = crate::memory::cache::info::CacheTable {
             segments: segments.to_vec(),
             held,
@@ -488,28 +451,12 @@ impl KvCacheMemory {
     }
 
     /// The device regions of the cache whose memory is split into segments, by number: the
-    /// pool's and the state region. Empty before [`Self::set_regions`].
+    /// pool's. Empty before [`Self::set_regions`].
     pub(crate) fn split_regions(&self) -> Vec<u8> {
-        let Some(regions) = &self.regions else {
-            return Vec::new();
-        };
-        let mut split = Vec::new();
-        if self.planes.segments().is_some() {
-            split.push(regions.units);
+        match &self.regions {
+            Some(regions) if self.planes.segments().is_some() => vec![regions.units],
+            _ => Vec::new(),
         }
-        if let (Some(states), Some(region)) = (&self.states, regions.states)
-            && states.segments().is_some()
-        {
-            split.push(region);
-        }
-        split
-    }
-
-    /// Where the Storage Server retains every state unit's bytes, run by run: what the rank
-    /// places for the state region (`storage::protocol::Request::Place`); empty for a cache
-    /// without a state group or whose units are local to its process.
-    pub(crate) fn state_plane_runs(&self) -> &[crate::memory::cache::info::CachePlaneRun] {
-        self.states.as_ref().map_or(&[], StateUnits::runs)
     }
 
     /// States the regions of the cache's memory, as the buffer pool numbered them in its
@@ -527,35 +474,16 @@ impl KvCacheMemory {
                 regions.host.len()
             )));
         }
-        if regions.states.is_some() != self.states.is_some() {
-            return Err(Error::Invalid(format!(
-                "a state region is {} for a cache {} a state group",
-                if regions.states.is_some() {
-                    "stated"
-                } else {
-                    "not stated"
-                },
-                if self.states.is_some() {
-                    "with"
-                } else {
-                    "without"
-                }
-            )));
-        }
-
         self.regions = Some(regions);
         Ok(())
     }
 
-    /// Whether `region` is memory of the cache, as [`Self::set_regions`] stated it: its units,
-    /// its state units, or a cache group's host pages. A cache whose regions are not stated
-    /// holds none.
+    /// Whether `region` is memory of the cache, as [`Self::set_regions`] stated it: its units
+    /// or a cache group's host pages. A cache whose regions are not stated holds none.
     pub(crate) fn holds(&self, region: u8) -> bool {
-        self.regions.as_ref().is_some_and(|regions| {
-            regions.units == region
-                || regions.states == Some(region)
-                || regions.host.contains(&Some(region))
-        })
+        self.regions
+            .as_ref()
+            .is_some_and(|regions| regions.units == region || regions.host.contains(&Some(region)))
     }
 
     /// Applies `changes`, the rank's device block table's changes since the last batch
@@ -564,7 +492,7 @@ impl KvCacheMemory {
     /// (flags cleared, scales set to one, values left: a block is written before it is read),
     /// and the attention groups' pooled rows that changed are written. A change of a class
     /// past the cache groups is no cache's and is skipped, and so is the reset of a state group's
-    /// entry, a unit of the state region, which a keep writes whole before a restore reads it.
+    /// block, whose fields a forward or a copy writes whole before one reads them.
     /// Every change is checked before anything is issued.
     ///
     /// The order is the one a batch needs: the forward that follows on `stream` reads the
@@ -585,10 +513,20 @@ impl KvCacheMemory {
         let state = self.config.layout.state_group();
         let mut resets = Vec::new();
         for change in changes {
+            // A state block's units, allocated, cloned or imported, hold a state: they are
+            // marked, so a page given them later clears what the state left there. The block
+            // itself is written whole by its first forward or copy before one reads it.
+            if Some(usize::from(change.class)) == state
+                && let Some((_, first, count)) = change.run
+            {
+                let end = (first as usize + count as usize).min(self.stated.len());
+                self.stated[(first as usize).min(end)..end].fill(true);
+                continue;
+            }
             let Some((_, first, count)) = change.run.filter(|_| change.reset) else {
                 continue;
             };
-            if usize::from(change.class) >= groups || Some(usize::from(change.class)) == state {
+            if usize::from(change.class) >= groups {
                 continue;
             }
             if first == 0 || u64::from(first) + u64::from(count) > u64::from(self.config.units) {
@@ -608,9 +546,14 @@ impl KvCacheMemory {
         // The pooled tables check every change before they write a row.
         self.tables.apply(changes, stream)?;
 
-        if let Some(stream) = stream {
-            for (first, count) in resets {
-                self.planes.reset_units(first, count, false, stream)?;
+        // A page's units are reset (flags and scales), and their values cleared where a state
+        // block last lay in them.
+        for (first, count) in resets {
+            let units = first as usize..first as usize + count as usize;
+            let stated = self.stated[units.clone()].iter().any(|held| *held);
+            self.stated[units].fill(false);
+            if let Some(stream) = stream {
+                self.planes.reset_units(first, count, stated, stream)?;
             }
         }
         Ok(())
@@ -685,8 +628,7 @@ impl KvCacheMemory {
     /// - units to units, a clone: every field of each unit is copied, in order, on `stream`
     ///   ([`Planes::copy_units`]);
     /// - a group's host page to units, a load, and units to a group's host page, a store: on
-    ///   the copy stream, through the host tier; the same for the state group's host page and a
-    ///   state unit, a checkpoint's load and store.
+    ///   the copy stream, through the host tier, a state block's as any page's.
     ///
     /// A copy writes only its destination, which no table entry names until the copy is
     /// reported done, and reads a source the buffer pool holds until then: nothing orders it
@@ -698,9 +640,8 @@ impl KvCacheMemory {
     ///
     /// A cache whose regions are not stated; a copy between regions that are no cache memory,
     /// of runs of different units or a host run of more than one page; units outside the pool
-    /// or the padding unit, or a state unit outside the state region; a copy between state
-    /// units; a host copy on a cache that maps no host tier; a stream stated for a cache that
-    /// holds no device, or the reverse; the driver's refusal.
+    /// or the padding unit; a host copy on a cache that maps no host tier; a stream stated for a
+    /// cache that holds no device, or the reverse; the driver's refusal.
     pub(crate) fn copy(
         &self,
         copies: &[(Run, Run)],
@@ -735,30 +676,11 @@ impl KvCacheMemory {
             }
         };
 
-        // A device run is the pool's units or the state units; the state units copy only to and
-        // from the state group's host pages, since a clone of a checkpoint is refused (its live
-        // state is the slot's).
-        let device = |region: u8| region == regions.units || regions.states == Some(region);
-        let state_group = self
-            .config
-            .layout
-            .state_group()
-            .and_then(|group| u32::try_from(group).ok());
-        // A page of the state group copies to and from state units alone, and every other
-        // group's to and from the pool's units.
-        let matches = |group: u32, region: u8| {
-            (Some(group) == state_group) == (regions.states == Some(region))
-        };
+        // A device run is the pool's units, of every cache group.
+        let device = |region: u8| region == regions.units;
         let (mut units, mut loads, mut stores) = (Vec::new(), Vec::new(), Vec::new());
         for &(from, to) in copies {
             let (source, destination) = (device(from.0), device(to.0));
-            if source && destination && (from.0 != regions.units || to.0 != regions.units) {
-                return Err(Error::Invalid(format!(
-                    "a copy from region {} to region {} copies state units, which only a host \
-                     page loads and stores",
-                    from.0, to.0
-                )));
-            }
 
             match (source, destination) {
                 (true, true) if from.2 == to.2 => {
@@ -773,13 +695,6 @@ impl KvCacheMemory {
                 (false, true) => {
                     let block = to.1..to.1 + to.2;
                     if let Some(group) = group_of(&regions.host, from.0) {
-                        if !matches(group, to.0) {
-                            return Err(Error::Invalid(format!(
-                                "a load of cache group {group}'s page writes region {}, which \
-                                 holds no page of the group",
-                                to.0
-                            )));
-                        }
                         loads.push((group, page(from)?, block));
                     } else {
                         return Err(Error::Invalid(format!(
@@ -797,13 +712,6 @@ impl KvCacheMemory {
                             to.0
                         ))
                     })?;
-                    if !matches(group, from.0) {
-                        return Err(Error::Invalid(format!(
-                            "a store of cache group {group}'s page reads region {}, which holds \
-                             no page of the group",
-                            from.0
-                        )));
-                    }
                     stores.push((group, page(to)?, from.1..from.1 + from.2));
                 }
                 (false, false) => {
@@ -815,23 +723,12 @@ impl KvCacheMemory {
             }
         }
 
-        // Every unit is checked before anything is issued: a page of the state group names state
-        // units, every other a block of the pool, which never holds the padding unit.
+        // Every unit is checked before anything is issued: a block of the pool never holds the
+        // padding unit.
         self.planes.check_copies(&units)?;
-        let state = state_group;
         let paged: Vec<&HostPage> = loads.iter().chain(&stores).collect();
-        for (group, _, block) in &paged {
-            if Some(*group) == state {
-                if block.len() != 1 || block.end > self.state_units() {
-                    return Err(Error::Invalid(format!(
-                        "a checkpoint's host copy names state units {}..{} of a state region of \
-                         units 0..{}, and a checkpoint is one unit",
-                        block.start,
-                        block.end,
-                        self.state_units()
-                    )));
-                }
-            } else if block.start == 0 || block.end > self.config.units {
+        for (_, _, block) in &paged {
+            if block.start == 0 || block.end > self.config.units {
                 return Err(Error::Invalid(format!(
                     "a host copy names units {}..{} of a pool of units 1..{}",
                     block.start, block.end, self.config.units
@@ -866,12 +763,7 @@ impl KvCacheMemory {
         }
 
         if let Some(host) = host {
-            match host.copy(
-                &self.config.layout,
-                (&self.planes, self.states.as_ref()),
-                &loads,
-                &stores,
-            ) {
+            match host.copy(&self.config.layout, &self.planes, &loads, &stores) {
                 Ok(copied) => events.extend(copied),
                 Err(error) => {
                     // The host copies settled their own stream; the clones end too before the
@@ -890,7 +782,7 @@ impl KvCacheMemory {
 
     /// Creates the segments of the device region `region` given back again at their addresses,
     /// the first `limit` of them or all, through `owner`: the pool's value planes, whose units
-    /// are reset on `stream`, which is synchronized before returning, or the state units. A wake
+    /// are reset on `stream`, which is synchronized before returning. A wake
     /// of a region that gave nothing back, whose memory is not split or that is none of the
     /// cache's, does nothing.
     ///
@@ -907,19 +799,11 @@ impl KvCacheMemory {
         if self.is_units(region) && self.planes.segments().is_some() {
             return self.planes.restore_segments(owner, stream, limit);
         }
-        if self.is_states(region)
-            && let Some(states) = self
-                .states
-                .as_mut()
-                .filter(|states| states.segments().is_some())
-        {
-            return states.restore_segments(owner, limit);
-        }
         Ok(())
     }
 
     /// Gives back the segments of the device region `region` from `first` on, through `owner`:
-    /// the pool's value planes or the state units. The buffer pool withdrew their units and no
+    /// the pool's value planes. The buffer pool withdrew their units and no
     /// device work addresses them.
     ///
     /// # Errors
@@ -934,13 +818,9 @@ impl KvCacheMemory {
         if self.is_units(region) {
             return self.planes.release_segments(first, owner);
         }
-        let states = self.is_states(region);
-        match self.states.as_mut().filter(|_| states) {
-            Some(states) => states.release_segments(first, owner),
-            None => Err(Error::Invalid(format!(
-                "region {region} is none of the cache's device regions"
-            ))),
-        }
+        Err(Error::Invalid(format!(
+            "region {region} is none of the cache's device regions"
+        )))
     }
 
     /// Opens the scratch page set of shadow forwards, `pages` pages, whose table rows are as
@@ -1070,64 +950,76 @@ impl KvCacheMemory {
         scratch.copy_history(&self.planes, layout, &history, stream)
     }
 
-    /// The state units as `[units · checkpoint_planes, plane_bytes]` U8, plane `p` of unit `u`
-    /// at row `u · checkpoint_planes + p` ([`Self::state_rows`]): what the copies of recurrent
-    /// state gather from and scatter into.
+    /// The fields of the model's overwritten contexts as a forward is lent them: per recurrent
+    /// layer, per field of `fields`, the view `[frames, frame_elements]` of the planes from the
+    /// field's cells on, in which the field of the state block whose first unit is `b` starts at
+    /// element `b · frame_elements` (`Planes::state_views`). `fields` are the model's
+    /// (`crate::memory::context::state_layers`), which the layout's cells were laid for.
     ///
     /// # Errors
     ///
-    /// A cache without a state group.
-    pub(crate) fn state_tensor(&self) -> Result<Tensor> {
-        self.states()?.tensor()
+    /// A cache without a state group, or fields that are not the layout's.
+    pub(crate) fn state_views(
+        &self,
+        fields: &[Vec<crate::memory::context::StateField>],
+    ) -> Result<Vec<Vec<Tensor>>> {
+        if self.config.layout.state_group().is_none() {
+            return Err(Error::Invalid("the cache keeps no state group".into()));
+        }
+        self.planes.state_views(fields)
     }
 
-    /// The rows of [`Self::state_tensor`] state unit `unit`'s planes lie in, in plane order.
+    /// Issues `copies`, a batch's state copies, each a state block's first unit and the first
+    /// unit of the block it is copied into: every unit of the block whole on `stream`, in stream
+    /// order, before the forward that reads the destination. A cache that holds no device checks
+    /// them and issues nothing.
     ///
     /// # Errors
     ///
-    /// A cache without a state group, or a unit outside the state region.
-    pub(crate) fn state_rows(&self, unit: u32) -> Result<std::ops::Range<i64>> {
-        self.states()?.rows(unit)
-    }
+    /// A cache without a state group, a block outside the pool or at the padding unit, a block
+    /// copied into itself, or the driver's refusal.
+    pub(crate) fn copy_states(&self, copies: &[(u32, u32)], stream: Option<&Stream>) -> Result<()> {
+        let units = self.config.layout.state_units();
+        if units == 0 {
+            return Err(Error::Invalid("the cache keeps no state group".into()));
+        }
 
-    /// The units of the state region; zero for a cache without a state group.
-    pub(crate) fn state_units(&self) -> u32 {
-        self.states.as_ref().map_or(0, StateUnits::units)
-    }
-
-    /// The state units, or the refusal of a cache without a state group.
-    fn states(&self) -> Result<&StateUnits> {
-        self.states
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("the cache keeps no state group".into()))
+        let mut pairs = Vec::with_capacity(copies.len() * units as usize);
+        for &(from, to) in copies {
+            for unit in 0..units {
+                pairs.push((from + unit, to + unit));
+            }
+        }
+        self.planes.check_copies(&pairs)?;
+        match stream {
+            // One copy per column and plane of each block's run of units.
+            Some(stream) => self.planes.copy_runs(copies, units, stream),
+            None => Ok(()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::memory::context::Extent;
     use crate::memory::context::StateField;
     use proto::request::PrefixCacheDtype;
 
     use super::*;
 
-    /// The regions the tests number the cache's memory by: its units, its state units, and the
-    /// host pages of each of up to three groups.
+    /// The regions the tests number the cache's memory by: its units and the host pages of each
+    /// of up to three groups.
     const UNITS: u8 = 0;
-    const STATES: u8 = 1;
     const HOST: [u8; 3] = [4, 5, 6];
 
     /// A model of two attention layers of 4-token pages of one 4-wide head, a recurrent state
-    /// of two layers and a drafter of one layer, over sixteen units, a state region of eight
-    /// checkpoints, two request slots and rows of four pages.
+    /// of two layers whose blocks are three units, and a drafter of one layer, over sixteen
+    /// units, two request slots and rows of four pages.
     fn config() -> KvCacheConfig {
         let state = vec![
             vec![StateField {
                 name: "state",
                 dtype: DType::U8,
                 dims: vec![40],
-                stepwise: false,
-                extent: Extent::Whole,
             }];
             2
         ];
@@ -1142,7 +1034,6 @@ mod tests {
             width: 4,
             segments: None,
             workspace_bytes: 1 << 10,
-            states: (8, None),
         }
     }
 
@@ -1162,7 +1053,6 @@ mod tests {
             width: 4,
             segments: None,
             workspace_bytes: 1 << 10,
-            states: (0, None),
         }
     }
 
@@ -1183,11 +1073,10 @@ mod tests {
     }
 
     /// The regions of a cache of `groups` cache groups whose pages have host copies: the hybrid
-    /// layout of [`config`] for three, with its state region, and [`two_groups`] for two.
+    /// layout of [`config`] for three and [`two_groups`] for two.
     fn regions(groups: usize) -> CacheRegions {
         CacheRegions {
             units: UNITS,
-            states: (groups == 3).then_some(STATES),
             host: HOST[..groups].iter().copied().map(Some).collect(),
         }
     }
@@ -1239,6 +1128,49 @@ mod tests {
         // The draft and state groups have no pooled table and no attention planes.
         assert!(cache.page_table(1).is_err());
         assert!(cache.lend(2, cache.page_table(0)?).is_err());
+        Ok(())
+    }
+
+    /// The recurrent fields are lent as views of the pool's planes, one frame a unit from each
+    /// field's cells on, so a state block's field starts at its first unit's frame; a state
+    /// copy moves every unit of a block, and a cache without a state group lends none.
+    #[test]
+    fn a_state_block_is_lent_as_frames_of_the_pool_planes() -> Result<()> {
+        let cache = KvCacheMemory::meta(config())?;
+        let fields = vec![
+            vec![StateField {
+                name: "state",
+                dtype: DType::U8,
+                dims: vec![40],
+            }];
+            2
+        ];
+
+        // Each field's 40 bytes fill three 16-byte cells of a column of its own, from the block's
+        // first unit: frames of a plane's 16 elements, one per unit of the pool.
+        assert_eq!(cache.config().layout.state_units(), 3);
+        let views = cache.state_views(&fields)?;
+        assert_eq!(views.len(), 2);
+        for layer in &views {
+            assert_eq!(layer.len(), 1);
+            assert_eq!(
+                (layer[0].dims(), layer[0].dtype()),
+                (&[16, 16][..], DType::U8)
+            );
+        }
+
+        // Fields the layout was not laid for are refused.
+        assert!(cache.state_views(&fields[..1]).is_err());
+
+        // A restore copies the block's three units; a block at the padding unit or past the
+        // pool is refused.
+        cache.copy_states(&[(3, 6)], None)?;
+        assert!(cache.copy_states(&[(0, 6)], None).is_err());
+        assert!(cache.copy_states(&[(3, 14)], None).is_err());
+
+        let stateless = KvCacheMemory::meta(two_groups())?;
+        assert!(stateless.state_views(&fields).is_err());
+        assert!(stateless.copy_states(&[(3, 6)], None).is_err());
         Ok(())
     }
 
@@ -1332,16 +1264,11 @@ mod tests {
         let mut cache = KvCacheMemory::meta(config())?;
         let clone = ((UNITS, 3, 1), (UNITS, 4, 1));
 
-        // Runs mean nothing before the regions are stated, which name a state region exactly
-        // for a cache with a state group.
+        // Runs mean nothing before the regions are stated, which name a host region for each
+        // cache group.
         let unstated = cache.copy(&[clone], None).err().expect("no regions");
         assert!(matches!(unstated, Error::State(_)), "{unstated}");
         assert!(cache.set_regions(regions(2)).is_err());
-        let stateless = CacheRegions {
-            states: None,
-            ..regions(3)
-        };
-        assert!(cache.set_regions(stateless).is_err());
         cache.set_regions(regions(3))?;
 
         let refused = |copy: (Run, Run)| {
@@ -1360,20 +1287,14 @@ mod tests {
         assert!(refused(((HOST[0], 3, 1), (HOST[1], 6, 1))).contains("none of the cache's"));
         assert!(refused(((HOST[0], 3, 2), (UNITS, 6, 1))).contains("one page"));
 
-        // A clone moves blocks of the pool of any unit count; a checkpoint is never cloned, and a
-        // checkpoint's host page is one state unit, and no unit of the pool.
-        cache.copy(&[clone, ((UNITS, 5, 2), (UNITS, 8, 2))], None)?;
-        assert!(refused(((STATES, 3, 1), (STATES, 4, 1))).contains("copies state units"));
-        assert!(refused(((UNITS, 3, 1), (STATES, 4, 1))).contains("copies state units"));
-        assert!(refused(((HOST[2], 0, 1), (UNITS, 6, 1))).contains("holds no page of the group"));
-        assert!(refused(((HOST[0], 0, 1), (STATES, 6, 1))).contains("holds no page of the group"));
-        assert!(refused(((STATES, 6, 1), (HOST[0], 0, 1))).contains("holds no page of the group"));
-        assert!(refused(((HOST[2], 0, 1), (STATES, 6, 2))).contains("one unit"));
-        assert!(refused(((HOST[2], 0, 1), (STATES, 8, 1))).contains("units 0..8"));
+        // A clone moves blocks of the pool of any unit count, a state block of three units as
+        // any; a block's host page lies inside the pool.
+        cache.copy(&[clone, ((UNITS, 5, 3), (UNITS, 8, 3))], None)?;
+        assert!(refused(((HOST[2], 0, 1), (UNITS, 14, 3))).contains("units 14..17"));
 
-        // A copy through the host tier needs one, the first checkpoint's included.
+        // A copy through the host tier needs one, a state block's included.
         let load = cache
-            .copy(&[((HOST[2], 0, 1), (STATES, 0, 1))], None)
+            .copy(&[((HOST[2], 0, 1), (UNITS, 6, 3))], None)
             .err()
             .expect("no host tier");
         assert!(load.to_string().contains("no host tier"), "{load}");
@@ -1428,14 +1349,12 @@ mod tests {
         Ok(())
     }
 
-    /// A runner is built on one thread and moved to the worker thread with the cache and the
-    /// recurrent state it holds.
+    /// A runner is built on one thread and moved to the worker thread with the cache it holds.
     #[test]
-    fn the_cache_and_the_state_move_to_the_worker_thread() {
+    fn the_cache_moves_to_the_worker_thread() {
         fn moves<T: Send>() {}
 
         moves::<KvCacheMemory>();
-        moves::<crate::memory::state::StateMemory>();
     }
 
     /// A layout the cache's tensors cannot state is refused when the cache is made.
@@ -1477,6 +1396,117 @@ mod tests {
     /// A cache on a device takes its planes from the owner, lends tensors on its GPU, copies a
     /// unit's bytes into the unit a clone names, mirrors a slot's row on the device and resets
     /// the units the buffer pool allocated: their flags read as empty.
+    /// On a device, a restore copies a state block whole into another: every field's frames,
+    /// as the views lend them, hold at the destination block what they held at the source, and
+    /// no unit outside the destination block changes.
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn a_state_block_is_restored_whole_through_its_views() -> Result<()> {
+        let device = DeviceId(0);
+        let stream = Stream::new(device)?;
+        let cache = KvCacheMemory::open(
+            config(),
+            (device, &[]),
+            &crate::memory::exclusive::LocalStorage,
+            &stream,
+        )?;
+        let fields = vec![
+            vec![StateField {
+                name: "state",
+                dtype: DType::U8,
+                dims: vec![40],
+            }];
+            2
+        ];
+        let views = cache.state_views(&fields)?;
+        let plane = cache.layout().plane_bytes as usize;
+
+        // The 40 bytes of each layer's field of the block at unit 3, from the view's frame 3 on.
+        let address = |layer: usize, block: u32| -> Result<u64> {
+            let operand = ops::operand(&views[layer][0])?;
+            Ok(operand.ptr.address() + u64::from(block) * plane as u64)
+        };
+        let patterns: Vec<Vec<u8>> = (0..2_u8)
+            .map(|layer| (0..40).map(|at| at * 3 + layer * 101 + 1).collect())
+            .collect();
+        for (layer, pattern) in patterns.iter().enumerate() {
+            // SAFETY: the field's bytes of a block of the pool the cache owns, which nothing
+            // else writes; the host pattern is read before the stream is synchronized.
+            unsafe {
+                platform::memcpy_async(address(layer, 3)?, pattern.as_ptr() as u64, 40, &stream)?
+            };
+        }
+        // Unit 9, past the destination block (units 6..9), is marked to show it is untouched.
+        let marker = vec![0xA5_u8; 40];
+        // SAFETY: as above, the field's bytes from unit 9.
+        unsafe { platform::memcpy_async(address(0, 9)?, marker.as_ptr() as u64, 40, &stream)? };
+        stream.synchronize()?;
+
+        cache.copy_states(&[(3, 6)], Some(&stream))?;
+        stream.synchronize()?;
+
+        let read = |layer: usize, block: u32| -> Result<Vec<u8>> {
+            let mut bytes = vec![0_u8; 40];
+            // SAFETY: the field's bytes of a block, read behind the copy into the host buffer.
+            unsafe {
+                platform::memcpy_async(
+                    bytes.as_mut_ptr() as u64,
+                    address(layer, block)?,
+                    40,
+                    &stream,
+                )?
+            };
+            stream.synchronize()?;
+            Ok(bytes)
+        };
+        for (layer, pattern) in patterns.iter().enumerate() {
+            assert_eq!(&read(layer, 6)?, pattern, "layer {layer}");
+            assert_eq!(
+                &read(layer, 3)?,
+                pattern,
+                "the source of layer {layer} stays"
+            );
+        }
+        assert_eq!(read(0, 9)?, marker);
+
+        // A clone of the block's three units, as the buffer pool's copies name it, moves the
+        // same bytes.
+        let mut cache = cache;
+        cache.set_regions(regions(3))?;
+        for cloned in cache.copy(&[((UNITS, 3, 3), (UNITS, 12, 3))], Some(&stream))? {
+            cloned.synchronize()?;
+        }
+        for (layer, pattern) in patterns.iter().enumerate() {
+            assert_eq!(&read(layer, 12)?, pattern, "the clone of layer {layer}");
+        }
+
+        // The block at unit 3 was a state block of slot 1; given to slot 2's page, unit 4's
+        // values hold zeros again, not the state's bytes.
+        let state_block = Change {
+            slot: 1,
+            class: cache.layout().state_group().expect("a state group") as u8,
+            position: 0,
+            run: Some((UNITS, 3, 3)),
+            reset: true,
+        };
+        cache.apply(&[state_block], Some(&stream))?;
+        cache.apply(&allocated(2, 0, &[4]), Some(&stream))?;
+        stream.synchronize()?;
+        let mut page = vec![0xFF_u8; plane];
+        // SAFETY: the key plane of unit 4 in column 0, read behind the reset.
+        unsafe {
+            platform::memcpy_async(
+                page.as_mut_ptr() as u64,
+                cache.planes.plane_address(0, 0, 4)?,
+                plane,
+                &stream,
+            )?
+        };
+        stream.synchronize()?;
+        assert!(page.iter().all(|byte| *byte == 0), "{page:?}");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a GPU"]
     fn a_cache_on_a_device_lends_its_planes_and_resets_what_it_is_given() -> Result<()> {
@@ -1597,7 +1627,6 @@ mod tests {
             width: PAGES + 8,
             segments: None,
             workspace_bytes: 1 << 20,
-            states: (0, None),
         };
         let mut cache = KvCacheMemory::open(
             config,
@@ -1607,7 +1636,6 @@ mod tests {
         )?;
         cache.set_regions(CacheRegions {
             units: UNITS,
-            states: None,
             host: vec![None],
         })?;
 
@@ -1696,12 +1724,10 @@ mod tests {
             slots: 2,
             width: 4,
             workspace_bytes: 1 << 20,
-            states: (0, None),
         };
         let mut cache = KvCacheMemory::open(config, (device, &[]), &local, &stream)?;
         cache.set_regions(CacheRegions {
             units: UNITS,
-            states: None,
             host: vec![None],
         })?;
         let held_of = |cache: &KvCacheMemory| {

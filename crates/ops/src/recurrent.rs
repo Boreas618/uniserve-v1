@@ -1,5 +1,5 @@
-//! The operators of a linear-attention layer that keeps a recurrent state per request slot: the
-//! short causal convolution and the gated delta rule.
+//! The operators of a linear-attention layer that keeps a recurrent state in a block of the cache's
+//! pool per request: the short causal convolution and the gated delta rule.
 //!
 //! A gated delta network (Yang et al., "Gated Delta Networks", 2024) mixes
 //! tokens through a depthwise causal convolution of a few taps and a matrix-valued state updated by
@@ -12,44 +12,36 @@
 //!                    S ← exp(g) · S;  S ← S + k̂ ⊗ β (v − k̂ᵀS);  o = q̂ᵀS
 //! ```
 //!
-//! ## Rows, slots and checkpoints
+//! ## Rows, blocks and checkpoints
 //!
 //! Both operators read a batch the way paged attention does: `query_offsets [rows + 1]` packs each
 //! row's new tokens and `seq_lens [rows]` counts every token the row has seen, so a row's new tokens
-//! sit at absolute positions `seq_lens[r] − (offsets[r + 1] − offsets[r]) ..  seq_lens[r]`. A row
-//! that starts at position zero begins from a zero state; any other row continues from the state its
-//! request slot holds, `slots[r]` naming the slot of the `[slots, …]` buffers. A row whose slot is
-//! `u32::MAX` is padding: it reads and writes no state and writes zeros into its output rows, so a
-//! captured bucket wider than its batch carries finite values.
+//! sit at absolute positions `seq_lens[r] − (offsets[r + 1] − offsets[r]) ..  seq_lens[r]`.
+//!
+//! A row's state is a **block** of the cache's pool: the operators read and write a field through
+//! `state`, `[frames, frame_elements]`, a view of the pool's memory from the field's first frame,
+//! in which block `b`'s field starts at element `b · frame_elements` (the **block stride**) and
+//! runs over as many elements as one state of the field holds. A block id is the block's first
+//! frame, so the blocks of one view never overlap. A row that starts at position zero begins from
+//! a zero state; any other row continues from the state its block `blocks[r]` holds, and leaves
+//! there the state after its last token. A row whose block is `u32::MAX` is padding: it reads and
+//! writes no state and writes zeros into its output rows, so a captured bucket wider than its batch
+//! carries finite values.
 //!
 //! A row also names `checkpoints[r]`, an absolute token count at which its state is kept for the
 //! prefix cache: when `start < checkpoints[r] ≤ end`, the state after the token at
-//! `checkpoints[r] − 1` is written into the row's slot of the checkpoint buffers, and zero names no
-//! checkpoint. The live buffers always end at the row's last token. The infrastructure that owns the
-//! buffers moves a checkpoint into the cache pool afterwards (`cache_block_snapshot`,
-//! `cache_block_scatter`); neither operator knows the pool.
+//! `checkpoints[r] − 1` is written into block `checkpoint_blocks[r]` of the same view, and zero
+//! names no checkpoint. Which blocks a row names is the infrastructure's; neither operator knows
+//! the pool's tables.
 //!
-//! ## Trails
+//! ## Verifications
 //!
 //! A batch whose rows' tokens may not all stand - a speculative verification, which learns how
-//! many of a row's drafted tokens it accepts only after the forward - asks either operator for a
-//! trail: the state after **every** token, row `t` of a `[tokens, …]` buffer for the batch's token
-//! `t`. The infrastructure then installs the state after the last accepted token into the
-//! slot. Only the recurrent form of the delta rule keeps one; the chunked form solves a chunk at
-//! once and holds no state between its tokens.
-//!
-//! ## Request slots
-//!
-//! A deployment whose verifications copy no state gives each request `Q` slots and a window of
-//! `Q − 1` more rows than a layer's history ([`RequestSlots`]; vLLM's `state_indices` and
-//! `num_accepted`). A row then reads the state its previous step left for the tokens that stand:
-//! the convolution from window row `num_accepted[r] − 1` of its first slot, the delta rule from slot
-//! `state_indices[r, num_accepted[r] − 1]`. What it leaves depends on the form: one that keeps
-//! every token ([`CausalConv1dArgs::stepwise`], [`Form::Recurrent`]) leaves the window
-//! holding the inputs after the first one read and the state after token `t` in slot
-//! `state_indices[r, t]`, every source read before any slot is written; any other leaves the
-//! state after the row's last token at window row zero and in the row's first slot. Such a batch
-//! keeps no trail.
+//! many of a row's drafted tokens it accepts only after the forward - names `token_blocks [tokens]`: the
+//! block that receives the state after each token, `u32::MAX` for a token whose state is not kept.
+//! The infrastructure then makes the state after the last accepted token the row's. Only the
+//! recurrent form of the delta rule keeps the state after each token; the chunked form solves a
+//! chunk at once and holds no state between its tokens.
 //!
 //! ## The two forms of the delta rule
 //!
@@ -71,27 +63,19 @@ pub struct RowColumns {
     pub query_offsets: Operand,
     /// `[rows]` u32: tokens each row has seen, its new ones included.
     pub seq_lens: Operand,
-    /// `[rows]` u32: each row's slot in the state buffers; `u32::MAX` for a padding row.
-    pub slots: Operand,
+    /// `[rows]` u32: each row's block, read for a row that continues and written with the state
+    /// after its last token; `u32::MAX` for a padding row.
+    pub blocks: Operand,
     /// `[rows]` u32: the absolute token count each row keeps a checkpoint at, zero for none.
     pub checkpoints: Operand,
-}
-
-/// The slots of a batch whose requests own several (the module's Request slots).
-#[derive(Clone)]
-pub struct RequestSlots {
-    /// `[rows, Q]` u32, contiguous: each row's slots, the first its entry of
-    /// [`RowColumns::slots`].
-    pub state_indices: Operand,
-    /// `[rows]` u32, in `1..=Q`: the tokens of each row's previous step that stand.
-    pub num_accepted: Operand,
+    /// `[rows]` u32: the block each row's checkpoint is written into.
+    pub checkpoint_blocks: Operand,
 }
 
 /// The arguments of `causal_conv1d`.
 ///
-/// Tap `j` reads the input `(K − 1 − j) · dilation` tokens back, so a token's history is
-/// `(K − 1) · dilation` inputs, and a slot's window is the history and one row more per slot a
-/// request owns beyond its first.
+/// Tap `j` reads the input `(K − 1 − j) · dilation` tokens back, so a token's history, the state
+/// a block holds of the convolution, is `(K − 1) · dilation` inputs of every channel, oldest first.
 #[derive(Clone, ops::Args)]
 pub struct CausalConv1dArgs {
     /// `[tokens, channels]`, unit-strided per channel, rows any stride apart: the projected inputs.
@@ -103,35 +87,24 @@ pub struct CausalConv1dArgs {
     pub out: Operand,
     /// The batch's rows.
     pub rows: RowColumns,
-    /// `[slots, window, channels]`, contiguous: each slot's last inputs, oldest first; read for a
-    /// row that continues and overwritten with the row's last inputs.
+    /// `[frames, frame_elements]` in `x`'s type, contiguous: the field's view of the pool (module
+    /// documentation), block `b`'s history `[(K − 1) · dilation, channels]` from element
+    /// `b · frame_elements`.
     #[written]
     pub state: Operand,
-    /// `[slots, window, channels]`, contiguous: receives a row's inputs before its checkpoint,
-    /// from window row zero.
-    #[written]
-    pub checkpoint: Operand,
-    /// `[tokens, (width − 1) · dilation, channels]`: receives, for each token, the history up to
-    /// and including it, when the batch keeps a trail.
-    #[written]
-    pub trail: Option<Operand>,
-    /// The requests' slots, when a request owns several: the window row a row's history begins
-    /// at follows from `num_accepted`.
-    pub slots: Option<RequestSlots>,
+    /// `[tokens]` u32: the block receiving each token's history, up to and including it, in a
+    /// verification; `u32::MAX` for none.
+    pub token_blocks: Option<Operand>,
     /// Inputs between consecutive taps.
     pub dilation: u32,
     /// Whether the FP32 sum passes through its SiLU before it rounds; without it the sum rounds
     /// once into the output type.
     pub activation: bool,
-    /// Whether the window is left for a step that chooses how many of the row's tokens stand
-    /// (the module's Request slots), which a decode-phase batch of such a deployment asks.
-    pub stepwise: bool,
 }
 
 /// The depthwise causal convolution of a linear-attention layer over a batch of rows that
-/// continue from their slots' last inputs. The taps and the sum are FP32 and the output rounds
-/// once. The state is written after every read of it, so a row's own state view may be its
-/// buffer's.
+/// continue from their blocks' last inputs. The taps and the sum are FP32 and the output rounds
+/// once. A block's state is written after every read of it.
 pub struct CausalConv1d;
 
 impl Op for CausalConv1d {
@@ -184,31 +157,24 @@ pub struct GatedDeltaRuleArgs {
     pub dt_bias: Operand,
     /// The batch's rows.
     pub rows: RowColumns,
-    /// `[slots, value_heads, key_dim, value_dim]` FP32 (the matrix axes in `axes`' order),
-    /// contiguous: each slot's state, read for a row that continues and overwritten with the state
-    /// after the row's last token.
+    /// `[frames, frame_elements]` FP32, contiguous: the field's view of the pool (module
+    /// documentation), block `b`'s state `[value_heads, key_dim, value_dim]` (the matrix axes in
+    /// `axes`' order) from element `b · frame_elements`.
     #[written]
     pub state: Operand,
-    /// Of `state`'s slot extents, FP32, contiguous: receives a row's checkpoint in its first slot,
-    /// of which it holds one per request when a request owns several.
-    #[written]
-    pub checkpoint: Operand,
-    /// `[tokens, …]` of `state`'s slot extents, FP32: receives the state after each token, when
-    /// the batch keeps a trail; only [`Form::Recurrent`] keeps one.
-    #[written]
-    pub trail: Option<Operand>,
+    /// `[tokens]` u32: the block receiving the state after each token, in a verification;
+    /// `u32::MAX` for none. Only [`Form::Recurrent`] keeps them.
+    pub token_blocks: Option<Operand>,
     /// `[tokens, value_heads, value_dim]`, contiguous: receives `q̂ᵀS` after each token.
     #[written]
     pub out: Operand,
-    /// The requests' slots, when a request owns several.
-    pub slots: Option<RequestSlots>,
     /// How the rows' tokens are traversed.
     pub form: Form,
     /// The order of a stored state's matrix axes.
     pub axes: StateAxes,
 }
 
-/// The gated delta rule over a batch of rows that continue from their slots' states; see the module
+/// The gated delta rule over a batch of rows that continue from their blocks' states; see the module
 /// documentation for the recurrence, the rows and the two forms.
 ///
 /// The decay and the step size are computed from `a`, `b`, `A_log` and `dt_bias` in FP32 (softplus

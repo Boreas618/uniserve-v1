@@ -10,10 +10,10 @@
 //! them.
 //!
 //! The scratch pool holds what no serving forward reads: the regions the shadow outputs of
-//! paired forwards are written in ([`GraphPool::shadow`]), and the state snapshots of a model
-//! that keeps recurrent state and the scratch page set of paired forwards, which their owners map
-//! through the pool's allocator ([`GraphPool::allocator`]). The resident pool holds the
-//! recurrent state's live buffers, mapped the same way.
+//! paired forwards are written in ([`GraphPool::shadow`]), and the scratch page set of paired
+//! forwards, which its owner maps through the pool's allocator ([`GraphPool::allocator`]). The
+//! resident pool holds a rank's region of encoder outputs and a media rank's buffers, mapped the
+//! same way.
 //!
 //! ## The quota
 //!
@@ -141,9 +141,9 @@ impl GraphPool {
     ///
     /// `regions` are each runner's bytes, the peak of its profile run; `scratch` is the bytes
     /// the scratch pool is divided ([`pool_bytes`](super::division::pool_bytes)), and zero
-    /// reserves none, for a rank that never shadows and keeps no state snapshot. `resident` is
-    /// the bytes of the recurrent state's live buffers (`StateConfig::bytes`), and zero reserves
-    /// no resident pool, for a model that keeps no state. `fraction` is the deployment's
+    /// reserves none, for a rank that never shadows. `resident` is the bytes of the rank's
+    /// resident buffers (a region of encoder outputs, a media rank's buffers), and zero reserves
+    /// no resident pool. `fraction` is the deployment's
     /// `mem_fraction_static`, whose limit the pools' reservation restates. Every block the pools
     /// map is addressed by `device` and each of `peers`, the other devices of the process that
     /// read it (`Storage::peers`).
@@ -355,9 +355,9 @@ impl GraphPool {
         Ok(self.allocator.allocate(PoolKind::Scratch, bytes)?)
     }
 
-    /// The device's allocator, for an owner that maps its buffers from the pools: the
-    /// recurrent state's live buffers from the resident pool (`StateMemory::open`) and the
-    /// scratch page set of paired forwards from the scratch pool
+    /// The device's allocator, for an owner that maps its buffers from the pools: the encoder
+    /// outputs and a media rank's buffers from the resident pool
+    /// (`crate::memory::buffers::BufferMemory`) and the scratch page set of paired forwards from the scratch pool
     /// (`KvCacheMemory::open_scratch`). What it maps stays mapped until the pool drops, and is
     /// suspended and restored with the pools.
     pub fn allocator(&mut self) -> &mut Allocator {

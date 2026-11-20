@@ -48,8 +48,8 @@ use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
 
 use crate::memory::cache::Blocks;
-use crate::memory::context::{self, Backing, Extent, IndexKeys, StateField};
-use crate::runner::model::{Buffers, CausalLm, Drafter, Images, TextModel};
+use crate::memory::context::{self, Backing, IndexKeys, StateField};
+use crate::runner::model::{CausalLm, Drafter, Images, StateViews, TextModel};
 use host::{ExchangedLayer, Files, Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
@@ -868,8 +868,6 @@ fn overwritten(
             name: "overwritten",
             dtype: DType::U8,
             dims: vec![bytes],
-            stepwise: false,
-            extent: Extent::Whole,
         }]]);
     };
     if layers.keys().copied().ne(0..layers.len()) {
@@ -964,7 +962,7 @@ type Over<'a> = (
     &'a TokenBatch,
     (&'a Tensor, &'a Tensor, &'a Tensor),
     (&'a Blocks, Option<&'a ExpertExchange>),
-    Option<Buffers<'a>>,
+    Option<&'a StateViews>,
     Option<&'a Tensor>,
 );
 
@@ -1108,8 +1106,8 @@ impl PackageModel {
         // written before and this step's, and the batch's slot mapping, the positions this step
         // writes; the base's kernels read and write it over the context's blocks lent to the
         // call, which they find by that present half; an
-        // overwritten context is its state rows' slots and the live buffers they index, written
-        // in place, whose snapshots the base keeps and restores around the step; a context of
+        // overwritten context is its state rows' blocks and the views of the pool they index,
+        // written in place, whose checkpoints the base restores before the step; a context of
         // rows is the rows a draft continues from, and what a forward keeps in it is the step's
         // last hidden states, which the runner keeps; a context keyed by content is a prefill's
         // image rows and their marks, and neither half for a step without them.
@@ -1154,15 +1152,17 @@ impl PackageModel {
                 Backing::State(layers) => {
                     let layer = first;
                     first += layers.len();
-                    match (state, &batch.state_slots) {
-                        (Some((live, _, _)), Some(slots)) => {
-                            let live = live
+                    // The context is lent as its first field's view of the pool, in which the
+                    // rows' blocks, its past, lie.
+                    match (state, &batch.state_blocks) {
+                        (Some(views), Some(slots)) => {
+                            let live = views
                                 .get(layer)
                                 .and_then(|fields| fields.first())
                                 .cloned()
                                 .ok_or_else(|| {
-                                refused(format!("no live state is lent for its context `{name}`"))
-                            })?;
+                                    refused(format!("no state is lent for its context `{name}`"))
+                                })?;
                             let present = host.lend(live);
                             overwritten.push(Overwritten {
                                 present,
@@ -1254,7 +1254,7 @@ impl CausalLm for PackageModel {
         &self,
         _batch: &TokenBatch,
         _pages: &Blocks,
-        _state: Option<Buffers<'_>>,
+        _state: Option<&StateViews>,
         _exchange: Option<&ExpertExchange>,
         _hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -1269,7 +1269,7 @@ impl CausalLm for PackageModel {
         &self,
         batch: &TokenBatch,
         inputs: (&Tensor, &Tensor, &Tensor),
-        (pages, state, exchange): (&Blocks, Option<Buffers<'_>>, Option<&ExpertExchange>),
+        (pages, state, exchange): (&Blocks, Option<&StateViews>, Option<&ExpertExchange>),
         select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
     ) -> Option<nn::Result<(Tensor, Tensor)>> {
         Some(self.call(
@@ -1302,16 +1302,10 @@ impl Drafter for PackageModel {
         &self,
         _batch: &TokenBatch,
         _pages: &Blocks,
-        _state: Option<Buffers<'_>>,
         _embedded: &Tensor,
         _hidden: &Tensor,
     ) -> nn::Result<Tensor> {
         Err(self.whole())
-    }
-
-    /// The draft function's layers attend over its context alone and keep no state.
-    fn state_layers(&self) -> Vec<Vec<StateField>> {
-        Vec::new()
     }
 
     fn step(
@@ -1410,15 +1404,11 @@ mod tests {
                 name: host::WINDOW,
                 dtype: DType::BF16,
                 dims: vec![3, 64],
-                stepwise: false,
-                extent: Extent::Window { history: 3 },
             },
             StateField {
                 name: host::MATRICES,
                 dtype: DType::F32,
                 dims: vec![4, 16, 16],
-                stepwise: false,
-                extent: Extent::Whole,
             },
         ];
         let written = (0..layers).map(|layer| (layer, fields.clone())).collect();

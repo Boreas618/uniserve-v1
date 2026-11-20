@@ -1,5 +1,5 @@
 //! What the layers of a step read of its tokens' places: each token's attention entry, its
-//! position, its request slot and its place in its request's entry, and each token's n-gram
+//! position, its request's state block and its place in its request's entry, and each token's n-gram
 //! context, as tensor expressions over the step's offsets, lengths and slots.
 
 use uniserve::ops::binary;
@@ -52,8 +52,9 @@ pub struct Columns {
     pub entry: Tensor,
     /// `[tokens]` I32: the token's position in its request's token order.
     pub position: Tensor,
-    /// `[tokens]` I32: the token's request slot, negative for a token of a padding entry.
-    pub slot: Tensor,
+    /// `[tokens]` I32: the state block of the token's request, its live block in the base's
+    /// pool, negative for a token of a padding entry.
+    pub block: Tensor,
     /// `[tokens]` I32: the tokens of the token's request entry before it, and after it.
     pub leading: Tensor,
     pub trailing: Tensor,
@@ -64,9 +65,9 @@ pub struct Columns {
 impl Columns {
     /// The columns of a step of `tokens` tokens in entries at `offsets` (`[entries + 1]`),
     /// whose entries have seen `lengths` tokens each (`[entries]`, the appended context's past
-    /// half) and continue the request slots `slots` (`[entries]`, an overwritten context's past
-    /// half).
-    pub fn new(offsets: &Tensor, lengths: &Tensor, slots: &Tensor, tokens: usize) -> Result<Self> {
+    /// half) and continue in the state blocks `blocks` (`[entries]`, an overwritten context's
+    /// past half).
+    pub fn new(offsets: &Tensor, lengths: &Tensor, blocks: &Tensor, tokens: usize) -> Result<Self> {
         use binary::{ADD, LT, MAXIMUM, SUB};
 
         let token = arange(tokens, offsets)?;
@@ -80,11 +81,11 @@ impl Columns {
             .scalar(MAXIMUM, 0.0)?;
         let index = token.binary(&first, SUB)?.scalar(MAXIMUM, 0.0)?;
 
-        // A token past the state's last entry is padding: it names no slot.
+        // A token past the state's last entry is padding: it names no block.
         let (state_entry, state_first, state_end) = entries_of(offsets, tokens)?;
-        let slot = slots.view_as(DType::I32)?.take(&state_entry, 0)?;
-        let none = int(-1, &slot)?.broadcast_as(&[tokens])?;
-        let slot = token.binary(&state_end, LT)?.where_cond(&slot, &none)?;
+        let block = blocks.view_as(DType::I32)?.take(&state_entry, 0)?;
+        let none = int(-1, &block)?.broadcast_as(&[tokens])?;
+        let block = token.binary(&state_end, LT)?.where_cond(&block, &none)?;
         let leading = token.binary(&state_first, SUB)?.scalar(MAXIMUM, 0.0)?;
         let trailing = state_end
             .binary(&token, SUB)?
@@ -93,7 +94,7 @@ impl Columns {
         Ok(Self {
             entry,
             position,
-            slot,
+            block,
             leading,
             trailing,
             index,

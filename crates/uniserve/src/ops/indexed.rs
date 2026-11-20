@@ -162,19 +162,21 @@ impl Op for IndexedAttention {
     }
 }
 
-/// The ring of layer `layer` of an overwritten context: `keys`, `[slots, capacity, width]` in
-/// the element type `dtype`, a request slot's most recent raw index keys at `position mod
-/// capacity`, and `positions`, `[slots, capacity, axes]` I32, the rotary coordinates of each.
-/// Both are written in place; a snapshot of the context keeps whole groups of `group` rows.
+/// The ring of layer `layer` of an overwritten context: `keys`, the most recent raw index keys of
+/// each request at `position mod capacity`, in the element type `dtype`, and `positions`, the
+/// rotary coordinates of each as I32 rows of the axes padded to a power of two. Both are lent over
+/// the base's frames, `[frames, rows a frame holds, row]`: the ring of a request whose block is
+/// `b`, the context's past half, starts at row `b · rows a frame holds` of the flattened rows.
+/// Both are written in place.
 pub struct Ring;
 
 pub struct RingArgs<'a> {
     pub past: &'a Tensor,
     pub present: &'a mut Tensor,
     pub layer: usize,
-    /// Rows a slot keeps.
+    /// Rows a request's ring keeps.
     pub capacity: usize,
-    /// Rows of one group, which a snapshot keeps whole.
+    /// Rows of one group of the ring.
     pub group: usize,
     /// Elements of one raw key.
     pub width: usize,

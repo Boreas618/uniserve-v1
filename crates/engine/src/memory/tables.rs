@@ -79,7 +79,7 @@
 //! of the group, so the group's workers agree on which queued copies start with a batch.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ops::{Range, RangeInclusive};
+use std::ops::RangeInclusive;
 
 use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Run};
 
@@ -284,15 +284,6 @@ impl BlockTables {
         self.entries
             .get(&(slot, class, position))
             .map_or(&[], |(runs, ..)| runs.as_slice())
-    }
-
-    /// The units of the block that `slot` holds at `position` of `class`: `first..first +
-    /// count` of its run, one unit for a block of one unit and the block's whole size
-    /// otherwise. `None` where the slot holds no entry.
-    pub(crate) fn units(&self, slot: u32, class: u8, position: u32) -> Option<Range<u32>> {
-        // A run enters the table only when `first + count` does not overflow (`check_run`).
-        self.run(slot, class, position)
-            .map(|(_, first, count)| first..first + count)
     }
 
     /// Whether a batch may write the block that `slot` holds at `position` of `class`: the
@@ -1166,7 +1157,6 @@ mod tests {
             [(5, (DEVICE, 7, 1)), (6, (DEVICE, 9, 1))]
         );
         assert_eq!(tables.run(3, 0, 6), Some((DEVICE, 9, 1)));
-        assert_eq!(tables.units(3, 0, 6), Some(9..10));
         assert_eq!(tables.run(3, 0, 4), None);
         assert_eq!(tables.run(3, 1, 5), None);
         assert_eq!(tables.run(2, 0, 5), None);
@@ -1869,7 +1859,7 @@ mod tests {
             entries(&tables, 1, 5),
             [(0, (PRODUCTS, 0, 3)), (1, (PRODUCTS, 3, 3))]
         );
-        assert_eq!(tables.units(1, 5, 1), Some(3..6));
+        assert_eq!(tables.run(1, 5, 1), Some((PRODUCTS, 3, 3)));
 
         // An import's blocks are the owner's to write, and their units, which its task wrote,
         // are not reset; a response of more or fewer runs than blocks is refused.

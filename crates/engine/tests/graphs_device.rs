@@ -16,7 +16,7 @@
 mod device;
 
 use engine::memory::cache::Blocks;
-use engine::runner::model::{Buffers, CausalLm};
+use engine::runner::model::{CausalLm, StateViews};
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -156,7 +156,7 @@ impl CausalLm for Tiny {
         &self,
         batch: &TokenBatch,
         _pages: &Blocks,
-        _state: Option<Buffers<'_>>,
+        _state: Option<&StateViews>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -196,10 +196,10 @@ fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
         live_tokens: None,
         state_offsets: None,
         state_lens: None,
-        state_slots: None,
+        state_blocks: None,
         checkpoints: None,
-        state_indices: None,
-        num_accepted: None,
+        checkpoint_blocks: None,
+        token_blocks: None,
     }
 }
 
@@ -458,7 +458,9 @@ fn capture_examined(
         return Ok(None);
     }
     if rehearse {
-        rehearsal.graphs().rehearse(rehearsal, bucket, kernels, false)?;
+        rehearsal
+            .graphs()
+            .rehearse(rehearsal, bucket, kernels, false)?;
     }
     let graph = capture.graphs().capture(capture, bucket, kernels)?;
     rehearsal.graphs().release_rehearsal();

@@ -50,10 +50,10 @@ The model of the context layer of `specs/design.md` §6.2 to §6.4: the operatio
 
 | Action | Where the tree performs it |
 | --- | --- |
-| `Admit` | The scheduler's admission: the deepest boundary every class accepts (`crates/engine/src/scheduler/kv/tables.rs`, `lookup`, `admission_requests`), a recurrent state restored from the checkpoint its prefix ends at (`restored`, `holds_state`) |
+| `Admit` | The scheduler's admission: the deepest boundary every class accepts (`crates/engine/src/scheduler/kv/tables.rs`, `lookup`, `admission_requests`), its live block of each overwritten context, a private block of the context's class at `LIVE` in its table, and a recurrent state restored from the checkpoint its prefix ends at into it (`first_call_asks`, `restored`, `holds_state`, the batch's `StateCopy`) |
 | `Pick` | The blocks of a call's positions (`first_call_asks`, `units_asked`), allocated by the buffer pool (`Allocate`) |
-| `Forward` | The runner's forward over the slot's tables and the live state (`crates/engine/src/runner/causal_lm.rs`) |
-| `Commit` | `commit_filled` and `give_up_behind` (`tables.rs`): full blocks and the checkpoint the call kept published under their keys, what left a window released; a verification's accepted tokens alone advance the recurrent state |
+| `Forward` | The runner's forward over the slot's tables, the live block of each overwritten context written in place (`crates/engine/src/runner/causal_lm.rs`, `columns::fill_state`) |
+| `Commit` | `commit_filled` and `give_up_behind` (`tables.rs`): full blocks and the checkpoint the call kept published under their keys, what left a window released; a verification's accepted tokens alone advance the recurrent state: the live block is settled on the block of the state after its last accepted token (`speculation.rs`) |
 | `Preempt` | `Victim::Request`: the request ends as migratable and is submitted again with its tokens (`crates/engine/src/scheduler/schedule.rs`, `preempt`) |
 | `Reclaim` | `Victim::Block`: a block of the shortage's blocks, evicted by key only while no request holds it (`Kv::blocks`, `Kv::victim`, `crates/engine/src/scheduler/kv/cache.rs`) |
 | `Fault` | A scheduling policy that traps is instantiated again and its requests keep their blocks (`policy_failed`); a lost engine ends its requests as migratable, which resume from what they committed |

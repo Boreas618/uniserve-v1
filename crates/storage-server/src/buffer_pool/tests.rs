@@ -69,7 +69,6 @@ fn laid_out(encoding: [u8; 32]) -> (Vec<Class>, u8) {
     let class = |index: u8, units, host| Class {
         units,
         host,
-        state_in_slot: false,
         tensors: [index + 1; 32],
         encoding,
     };
@@ -2175,7 +2174,6 @@ fn a_state_marks_the_units_an_owner_holds_in_another_class() {
     let class = |index: u8, units, host| Class {
         units,
         host,
-        state_in_slot: false,
         tensors: [index + 1; 32],
         encoding: [0; 32],
     };
@@ -2778,7 +2776,6 @@ fn processes_layout(groups: Vec<storage::runtime::Group>) -> storage::runtime::O
     let class = |units, host| Class {
         units,
         host,
-        state_in_slot: false,
         tensors: [units as u8; 32],
         encoding: [0; 32],
     };

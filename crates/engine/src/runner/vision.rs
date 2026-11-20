@@ -664,7 +664,7 @@ pub(crate) mod tests {
     use crate::runner::Forward;
     use crate::runner::buckets::Bucket;
     use crate::runner::graphs::Graphs;
-    use crate::runner::model::{Buffers, CausalLm, Drafter, Images, TextModel};
+    use crate::runner::model::{CausalLm, Drafter, Images, StateViews, TextModel};
     use processing::{ImageBlock, ImagePatches, ImageProcessor};
 
     /// The width of a hidden row, the rows of the largest image and the patch rows' side.
@@ -693,7 +693,7 @@ pub(crate) mod tests {
             &self,
             _: &TokenBatch,
             _: &Blocks,
-            _: Option<Buffers<'_>>,
+            _: Option<&StateViews>,
             _: Option<&ExpertExchange>,
             _: &Tensor,
         ) -> nn::Result<Tensor> {

@@ -9,8 +9,8 @@
 //! | --- | --- |
 //! | Weights | The checkpoint's, less what the server retains of them already |
 //! | Graph pool: one region per runner | Each runner's profile-run peak (`Graphs::peak`) |
-//! | Scratch pool | Each runner's shadow region, the scratch page set of a causal runner, and the state snapshots of a model that keeps recurrent state |
-//! | Request slots | What one request holds on the rank (a causal runner's slot state with its page-table and recurrent-state rows, a denoising rank's trajectory row and the products a request takes in its buffer), times the request slots |
+//! | Scratch pool | Each runner's shadow region and the scratch page set of a causal runner |
+//! | Request slots | What one request holds on the rank (a causal runner's slot state with its page-table rows, a denoising rank's trajectory row and the products a request takes in its buffer), times the request slots |
 //! | Cache planes | What remains, in whole units |
 //!
 //! The functions are the steps of one computation, in this order:
@@ -260,15 +260,9 @@ pub(crate) fn held_elsewhere(quota: &Quota, epoch: u64) -> u64 {
 ///
 /// `regions` are the runners' profile-run peaks, each mapped as a region of its own;
 /// `shadows` are the runners' shadow regions (the module documentation states their bound),
-/// zero for a runner that is never shadowed; `snapshots` is the bytes of the state snapshots
-/// a model with recurrent state copies units through, zero without one. Every mapping takes
-/// multiples of the allocation granularity `granularity`.
-pub(crate) fn pool_bytes(
-    granularity: u64,
-    regions: &[u64],
-    shadows: &[u64],
-    snapshots: u64,
-) -> (u64, u64) {
+/// zero for a runner that is never shadowed. Every mapping takes multiples of the allocation
+/// granularity `granularity`.
+pub(crate) fn pool_bytes(granularity: u64, regions: &[u64], shadows: &[u64]) -> (u64, u64) {
     let graph = regions
         .iter()
         .map(|bytes| allocation_bytes(*bytes, granularity))
@@ -276,7 +270,6 @@ pub(crate) fn pool_bytes(
 
     let scratch = shadows
         .iter()
-        .chain(std::iter::once(&snapshots))
         .filter(|bytes| **bytes > 0)
         .map(|bytes| allocation_bytes(*bytes, granularity))
         .sum();
@@ -420,75 +413,6 @@ pub(crate) fn cache_units(
         .map_err(|_| Error::Invalid("the cache exceeds the unit index range".into()))
 }
 
-/// The units of a rank's state region, each one checkpoint of `state_bytes` bytes on the rank,
-/// from `remainder`, the bytes its share leaves once its fixed regions and the storages of its
-/// `slots` request slots are taken out, for a model that keeps a recurrent state
-/// (`specs/engine-worker-port.md` §1.6):
-///
-/// - one checkpoint per request slot, the latest its running request keeps (the floor, which
-///   [`request_slots`] counted as part of a slot's cost);
-/// - and `ratio` times the bytes the KV planes take (`kv_cache_config.state_ratio`): of what the
-///   floor leaves of `remainder`, the share `ratio / (1 + ratio)`, or, with `capacity` stated
-///   (the bytes of a stated token capacity's KV units), `ratio` times those bytes, as far as
-///   `remainder` holds them beside the capacity and the floor. SGLang sizes its Mamba pool the
-///   same way against its KV pool (`mamba_full_memory_ratio`);
-/// - rounded down to whole segments of `segment` units, and up to at least the segments that hold
-///   the floor.
-///
-/// The KV planes take what the returned units leave of `remainder` ([`cache_units`]).
-///
-/// # Errors
-///
-/// [`Error::Invalid`] for a checkpoint of no bytes, a segment of no unit or a ratio that is not
-/// positive and finite; [`Error::Unsupported`] with the shortfall when `remainder` does not hold
-/// the floor's segments.
-pub(crate) fn state_units(
-    remainder: u64,
-    state_bytes: u64,
-    slots: u32,
-    (capacity, ratio): (Option<u64>, f64),
-    segment: u32,
-) -> Result<u32> {
-    if state_bytes == 0 || segment == 0 {
-        return Err(Error::Invalid(
-            "a state region's checkpoint bytes and its segment units must be positive".into(),
-        ));
-    }
-    if !(ratio.is_finite() && ratio > 0.0) {
-        return Err(Error::Invalid(format!(
-            "a state region's ratio to the KV planes must be positive and finite, not {ratio}"
-        )));
-    }
-
-    let floor = u64::from(slots);
-    let segment = u64::from(segment);
-    let floor_bytes = floor.saturating_mul(state_bytes);
-    let left = remainder.saturating_sub(floor_bytes);
-    // Byte counts below 2^53 convert to f64 exactly, so an equal ratio divides as halving does.
-    let more = match capacity {
-        None => (left as f64 * ratio / (1.0 + ratio)) as u64 / state_bytes,
-        Some(bytes) => ((bytes as f64 * ratio) as u64 / state_bytes)
-            .min(left.saturating_sub(bytes) / state_bytes),
-    };
-
-    // Whole segments: the floor's rounded up, the rest's rounded down.
-    let least = floor.div_ceil(segment).max(1) * segment;
-    let units = (floor + more) / segment * segment;
-    let units = units.max(least);
-
-    let bytes = units.saturating_mul(state_bytes);
-    if bytes > remainder {
-        return Err(Error::Unsupported(format!(
-            "the GPU's quota cannot hold the rank's state region: {units} checkpoints of \
-             {state_bytes} bytes, the {slots} request slots' rounded up to whole segments of \
-             {segment}, take {bytes} bytes and {remainder} remain, {} short",
-            bytes - remainder
-        )));
-    }
-    u32::try_from(units)
-        .map_err(|_| Error::Invalid("the state region exceeds the unit index range".into()))
-}
-
 /// The calls of one request a rank holds unresolved at once: `depth` submitted batches of up
 /// to `calls` calls each, and never fewer than a producer and its consumer when one batch can
 /// hold both. What a rank reports as `crate::batch::Capacity::call_window`.
@@ -601,24 +525,21 @@ mod tests {
 
     #[test]
     fn a_pool_maps_every_region_in_multiples_of_the_granularity() {
-        // Two runners' regions, of one byte past one allocation granularity and of three times the allocation granularity exactly; one
-        // runner is shadowed, and the model keeps half an allocation granularity of state snapshots.
+        // Two runners' regions, of one byte past one allocation granularity and of three times
+        // the allocation granularity exactly; one runner is shadowed.
         let (graph, scratch) = pool_bytes(
             GRANULARITY,
             &[GRANULARITY + 1, 3 * GRANULARITY],
             &[GRANULARITY / 4, 0],
-            GRANULARITY / 2,
         );
 
         assert_eq!(graph, 2 * GRANULARITY + 3 * GRANULARITY);
-        // The shadow region and the snapshots are one mapping each; the runner that is never
-        // shadowed maps nothing.
-        assert_eq!(scratch, 2 * GRANULARITY);
+        // The shadow region is one mapping; the runner that is never shadowed maps nothing.
+        assert_eq!(scratch, GRANULARITY);
 
-        // A rank whose model keeps no state and whose runners are never shadowed maps no
-        // scratch.
+        // A rank whose runners are never shadowed maps no scratch.
         assert_eq!(
-            pool_bytes(GRANULARITY, &[GRANULARITY], &[0], 0),
+            pool_bytes(GRANULARITY, &[GRANULARITY], &[0]),
             (GRANULARITY, 0)
         );
     }
@@ -686,7 +607,7 @@ mod tests {
 
         // The second epoch's regions come out of that, never out of the whole limit: its
         // weights are reserved already, so it takes its pools and gives the cache the rest.
-        let (graph, scratch) = pool_bytes(GRANULARITY, &[4 * GIB], &[GIB], 0);
+        let (graph, scratch) = pool_bytes(GRANULARITY, &[4 * GIB], &[GIB]);
         let rest = remainder(
             unreserved,
             &[
@@ -928,74 +849,6 @@ mod tests {
         });
 
         assert_eq!(counts, [25, 25, 25]);
-    }
-
-    /// A state region holds a checkpoint per request slot and, of what that floor leaves, as
-    /// many bytes again as the KV planes take, in whole segments, the floor's rounded up.
-    #[test]
-    fn a_state_region_holds_a_checkpoint_per_slot_and_the_bytes_of_the_kv_planes() {
-        // Checkpoints of 1 MiB in segments of four; 128 slots and 1 GiB left.
-        let (state, segment) = (MIB, 4);
-
-        // The floor takes 128 MiB; of the 896 left, half is 448 more checkpoints: 576 in all,
-        // whole segments already.
-        assert_eq!(
-            state_units(GIB, state, 128, (None, 1.0), segment).unwrap(),
-            576
-        );
-        // Two more MiB is one more checkpoint, which rounds down to the same segments.
-        assert_eq!(
-            state_units(GIB + 2 * MIB, state, 128, (None, 1.0), segment).unwrap(),
-            576
-        );
-
-        // A stated capacity whose KV units take 20 MiB adds 20 checkpoints beside the floor.
-        assert_eq!(
-            state_units(GIB, state, 128, (Some(20 * MIB), 1.0), segment).unwrap(),
-            148
-        );
-        // Of 130 slots the floor rounds up to 132, and a capacity of 1 MiB adds one, which
-        // rounds down to the floor's segments.
-        assert_eq!(
-            state_units(GIB, state, 130, (Some(MIB), 1.0), segment).unwrap(),
-            132
-        );
-        // A capacity beyond what the remainder holds beside it adds what is left: of 200 MiB,
-        // the floor's 100 and the capacity's 90 leave ten, 108 in whole segments.
-        assert_eq!(
-            state_units(200 * MIB, state, 100, (Some(90 * MIB), 1.0), segment).unwrap(),
-            108
-        );
-
-        // A remainder that holds not even the floor's segments is refused with the shortfall.
-        let short = state_units(130 * MIB, state, 130, (None, 1.0), segment).unwrap_err();
-        assert!(short.to_string().contains("2097152 short"), "{short}");
-        assert!(state_units(GIB, 0, 1, (None, 1.0), segment).is_err());
-        assert!(state_units(GIB, state, 1, (None, 1.0), 0).is_err());
-    }
-
-    /// The state region takes `ratio` times the KV planes' bytes beside its floor: of what the
-    /// floor leaves, the share `ratio / (1 + ratio)`, or `ratio` times a stated capacity's bytes;
-    /// a ratio that is not positive and finite is refused.
-    #[test]
-    fn a_state_region_takes_its_ratio_of_the_kv_planes_bytes() {
-        let (state, segment) = (MIB, 4);
-
-        // Half the planes' bytes: of the 896 MiB the floor of 128 leaves, a third, 298 more
-        // checkpoints, 426 in all and 424 in whole segments.
-        assert_eq!(
-            state_units(GIB, state, 128, (None, 0.5), segment).unwrap(),
-            424
-        );
-        // Three times a stated capacity of 20 MiB is 60 checkpoints beside the floor.
-        assert_eq!(
-            state_units(GIB, state, 128, (Some(20 * MIB), 3.0), segment).unwrap(),
-            188
-        );
-
-        for refused in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(state_units(GIB, state, 128, (None, refused), segment).is_err());
-        }
     }
 
     #[test]

@@ -19,7 +19,10 @@
 //! - **A recurrent-state table** holds at most two checkpoints: its base at `first`, from which
 //!   a continuation or a refill restores, and the one at `end - 1` that the next call writes
 //!   ([`checkpoints`]). The checkpoint ending at boundary `b` lies at `b / block - 1` (`rows.rs`),
-//!   and one is asked for at a time, beyond the table's end.
+//!   and one is asked for at a time, beyond the table's end. Apart from them, from [`LIVE`] on,
+//!   the request's live block, which every call reads and writes in place, and in a deployment
+//!   that speculates the blocks a verification keeps the state after each of its tokens in
+//!   ([`state_blocks`]): `Request::live` of them are held and `Request::live_asked` asked for.
 //! - **The encoder-output table** holds encoder input `i`'s output at position `i`; a product
 //!   table holds declared result `i` at position `i` of its kind's class. A video request's
 //!   conditioning is its one encoder output (entry 0 of `Request::encodings`), held at its
@@ -46,7 +49,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Instant;
 
-use crate::batch::cache::CacheGroupKind;
+use crate::batch::cache::{CacheGroupKind, LIVE, state_blocks};
 use crate::batch::{Batch, Phase};
 use proto::config::{KvCacheConfig, SchedulerConfig};
 use proto::request::{ImageEncoder, RequestId};
@@ -675,13 +678,19 @@ pub(crate) fn holds_blocks_for(
     let writable = classes
         .filter(|((kind, _), _)| !kind.is_state() && kind.is_draft() == draft)
         .all(|(&(_, block), blocks)| start / block >= blocks.shared);
-    writable && holds_state(request, phase, (start, end), groups)
+    // Every call reads and writes the live block; a verification also writes a block of the
+    // state after each token it evaluates (its proposals run on the drafter alone).
+    let working = match phase {
+        Phase::Verify => 1 + tokens,
+        _ => 1,
+    };
+    writable && holds_state(request, (phase, working), (start, end), groups)
 }
 
 /// The recurrent-state part of [`holds_blocks_for`].
 fn holds_state(
     request: &Request,
-    phase: Phase,
+    (phase, working): (Phase, u32),
     (start, end): (u32, u32),
     groups: &[WorkerGroup],
 ) -> bool {
@@ -692,6 +701,10 @@ fn holds_state(
         return false;
     };
     let held = checkpoints(blocks);
+
+    if request.live < working {
+        return false;
+    }
 
     let group = request.placement[phase.index()];
     let seen = request
@@ -852,6 +865,12 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
             continue;
         };
         if kind.is_state() {
+            // The live block, and a verification's blocks, the request holds while it runs.
+            let working = state_blocks(u32::try_from(drafts).unwrap_or(u32::MAX));
+            if request.live_asked < working {
+                let count = working - request.live_asked;
+                asks.push((class, LIVE + request.live_asked, count, count));
+            }
             // The checkpoint of the next call is needed when the call keeps it; a refill's is
             // not, since a refill takes only the units the regions have free.
             let target = checkpoint_ahead(request, phase, (start, end), groups);
@@ -928,6 +947,11 @@ fn checkpoint_ahead(
 /// `Pin`, `Load` and `Clone` of a scheduler is recorded: `Blocks::asked` rises, and a table that
 /// held and asked for nothing starts at `at`.
 pub(crate) fn count_asked(request: &mut Request, class: u8, at: u32, count: u32) {
+    // The live block and a verification's lie outside the table's counted positions.
+    if at >= LIVE {
+        request.live_asked = request.live_asked.max(at - LIVE + count);
+        return;
+    }
     if let Some(blocks) = request.blocks.get_mut(usize::from(class)) {
         ask(blocks, at, count);
     }
@@ -1063,6 +1087,13 @@ impl Kv {
                         _ => true,
                     };
                     held += u32::from(counts);
+                }
+                // The live block and a verification's, asked beside the table's positions.
+                if shapes(request, groups)
+                    .get(index)
+                    .is_some_and(|(kind, _)| kind.is_state())
+                {
+                    held = held.saturating_add(request.live_asked);
                 }
                 self.charge_units(&mut units, (group, class), (held, 0), groups);
             }
@@ -1235,7 +1266,12 @@ impl Kv {
                 let unheld = pinned.map_or(0, |keys| self.unheld(keys, group));
                 loaded.saturating_add(unheld)
             };
-            let blocks = blocks.max(first).saturating_add(read);
+            let mut blocks = blocks.max(first).saturating_add(read);
+            // A recurrent state's live block and a verification's, which the admission asks
+            // beside its table's positions (`first_call_asks`).
+            if kind.is_state() {
+                blocks = blocks.saturating_add(budget.state_blocks);
+            }
             self.charge_units(&mut units, (group, class), (blocks, 0), groups);
         }
 
@@ -1536,6 +1572,8 @@ impl Kv {
         let mut asks = Vec::new();
         let mut blocks = vec![Blocks::default(); self.classes.len()];
         let mut hit = 0;
+        // A new owner holds no block of the state group yet.
+        (request.live, request.live_asked) = (0, 0);
 
         if request.is_video() {
             let results = self.declared_results(request, groups).unwrap_or_default();
@@ -1720,12 +1758,22 @@ impl Kv {
     /// where the deployment drafts, as full attention over the draft entries.
     pub(crate) fn first_call_asks(
         &self,
-        request: &Request,
+        request: &mut Request,
         (owner, hit): (OwnerId, u32),
         (blocks, asks): (&mut [Blocks], &mut Vec<runtime::Request>),
         step: &Step,
     ) {
         let groups = step.groups;
+        // A model that keeps a recurrent state computes its first call in its live block, and
+        // verifies in the blocks after it.
+        if let Some((class, _, _)) = state_shape(request, groups)
+            && request.live_asked == 0
+            && let Ok(class) = u8::try_from(class)
+        {
+            let working = state_blocks(u32::try_from(step.config.draft_tokens).unwrap_or(u32::MAX));
+            asks.push(allocate(owner, class, LIVE, working, 0));
+            request.live_asked = working;
+        }
         let end = hit.saturating_add(first_chunk(request, hit, step.budget));
         let interval = state_shape(request, groups).map_or(1, |(_, _, interval)| interval);
         for (index, (&(kind, block), table)) in
@@ -1839,6 +1887,11 @@ impl Kv {
             .attachment(owner)
             .map_or(GroupId(u8::MAX), |(group, _)| group);
         let held = match (asked, completion) {
+            // The live block and a verification's are counted apart from the table's positions.
+            (_, Completion::Allocated { .. }) if at >= LIVE => {
+                request.live = request.live.max(positions.end - LIVE);
+                return follow;
+            }
             (_, Completion::Allocated { .. } | Completion::Cloned) => {
                 raise_end(request, class, positions.end);
                 return follow;
@@ -2854,7 +2907,6 @@ mod tests {
         let class = |units| Class {
             units,
             host: Some((1, 0)),
-            state_in_slot: false,
             tensors: [0; 32],
             encoding: [0; 32],
         };
@@ -4204,10 +4256,20 @@ mod tests {
         let mut session = serving(&[full(4), state], KvCacheConfig::default());
         let id = session.request(1, (1..=20).collect());
 
-        // No hit: the first chunk of 8 tokens keeps the checkpoint ending at token 8.
+        // No hit: the live block, and the first chunk of 8 tokens, which keeps the checkpoint
+        // ending at token 8.
         let asks = session.scheduler.admission_requests(id);
-        assert_eq!(asks, [allocate(1, 0, 0, 3), allocate(1, 1, 1, 1)]);
-        session.respond(&asks, &[allocated(3), allocated(1)]);
+        let live = crate::batch::cache::LIVE;
+        assert_eq!(
+            asks,
+            [
+                allocate(1, 1, live, 1),
+                allocate(1, 0, 0, 3),
+                allocate(1, 1, 1, 1)
+            ]
+        );
+        session.respond(&asks, &[allocated(1), allocated(3), allocated(1)]);
+        assert_eq!(session.row(id).live, 1);
         assert!(settled(
             session.row(id),
             &session.scheduler.groups,
@@ -4317,6 +4379,8 @@ mod tests {
             asked: end,
         };
         request.blocks = vec![table(1, 3), table(1, 2)];
+        // Its live block and the block of the state after its one verified token.
+        request.live = 2;
 
         let verified = batch(Phase::Verify, 8);
         session.scheduler.commit_filled(id, &verified, 0);
@@ -4634,6 +4698,7 @@ mod tests {
             prefix_caching: true,
             host_tier: true,
             copy_budget: 0,
+            state_blocks: 1,
         };
         let step = super::Step {
             groups: &groups,

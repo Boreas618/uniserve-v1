@@ -186,10 +186,10 @@ impl Paged {
             token_history: None,
             state_offsets: None,
             state_lens: None,
-            state_slots: None,
+            state_blocks: None,
             checkpoints: None,
-            state_indices: None,
-            num_accepted: None,
+            checkpoint_blocks: None,
+            token_blocks: None,
         };
         let cache = Layer {
             block_tables,

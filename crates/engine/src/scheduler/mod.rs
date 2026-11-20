@@ -274,6 +274,10 @@ pub(crate) struct Budget {
     /// The bytes the copies started with each of the step's batches move together over the
     /// batch's group, which the batch carries to every rank.
     pub(crate) copy_budget: u64,
+    /// The state blocks a running request of a model that keeps a recurrent state holds: its
+    /// live block, and in a deployment that speculates a block per token a verification
+    /// evaluates (`crate::batch::cache::state_blocks`).
+    pub(crate) state_blocks: u32,
 }
 
 impl Budget {
@@ -308,6 +312,9 @@ impl Budget {
             prefix_caching: tuning.prefix_caching,
             host_tier: tuning.host_tier,
             copy_budget: tuning.copy_budget,
+            state_blocks: crate::batch::cache::state_blocks(
+                u32::try_from(config.draft_tokens).unwrap_or(u32::MAX),
+            ),
         }
     }
 }

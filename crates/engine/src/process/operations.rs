@@ -134,7 +134,7 @@ pub(crate) fn sleep(
         replied.recv().map_err(|_| stopped(index))?;
     }
 
-    // Every segment of every device region, the KV planes' and the state units', leaves its
+    // Every segment of every device region of the KV planes leaves its
     // space's quota before any rank releases it: a segment the quota still held would be given
     // to a region with no memory behind it.
     {
@@ -184,8 +184,7 @@ pub(crate) fn wake(
 ///
 /// For each region of the KV planes, the segments released are the fewest from the tail whose
 /// release leaves every device of the region's ranks the room; segment 0 is kept. Every region
-/// is decided before any changes. A state region gives nothing back here: its checkpoints are
-/// the request slots' (`specs/engine-worker-port.md` §1.6).
+/// is decided before any changes.
 ///
 /// # Errors
 ///
@@ -209,9 +208,6 @@ pub(crate) fn make_room(
         let head = lock(head);
         let (open, opened) = epoch::session(&head)?;
         for index in epoch::kv_regions(open) {
-            if epoch::is_state_region(open, index) {
-                continue;
-            }
             let (Some(stated), Some(&(number, _)), Some(table)) = (
                 open.regions.get(index),
                 opened.regions.get(index),
@@ -507,7 +503,6 @@ fn operate(
         Operation::Sleep => encoded(&binding.sleep()?),
         Operation::SuspendGraphs => encoded(&binding.suspend_graphs()?),
         Operation::RestoreGraphs => encoded(&binding.restore_graphs()?),
-        Operation::SetKernels => encoded(&binding.set_kernels()?),
         Operation::ReserveServing => encoded(&binding.reserve_serving()?),
         Operation::CommitExperts { order } => encoded(&binding.commit_experts(&order)?),
         Operation::ServingOrder => encoded(&binding.served_here()),

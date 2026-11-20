@@ -53,14 +53,11 @@
 //! ## The recurrent state after a verification
 //!
 //! A model that keeps a recurrent state keeps the state after each token of a verification in
-//! one of two ways. A model whose every field keeps one slot per request keeps them in the
-//! **trail**, `[tokens, …]`, and the graph copies the trail's entry of `last` into the slot's
-//! live buffer. A model with a field that keeps a slot per verified token
-//! (`crate::memory::context::StateField::stepwise`) is lent **verify slots** instead (`nn::TokenBatch::state_indices`):
-//! the token at offset `t` leaves its state in the request's slot `t`, and the graph writes
-//! `agreed + 1`, the tokens of the step that stand, into the slot's accepted count, which the
-//! next forward reads to choose the slot it continues from. No state is copied, and such a
-//! runner is lent no trail.
+//! blocks of its request's table: the token at offset `t` of a verification writes the state
+//! after it into the block at `LIVE + 1 + t` (`crate::batch::cache::state_blocks`;
+//! `nn::TokenBatch::token_blocks`), and the graph copies the block of `last` into the request's
+//! live block, the frames of each field (`columns`, state blocks), so the next step continues
+//! from the state after the last token it accepted.
 //!
 //! A model that reads token ids continues each request from the two ids before the sample
 //! after `last`: the token before `last` and `last` itself (`columns`, token ids).
@@ -73,16 +70,7 @@
 //! entry and writes only the writable ones: an entry at a position it would write that is
 //! missing or read-only is not written.
 //!
-//! ## The drafter's state and its proposals
-//!
-//! A drafter whose layers keep a state (`crate::runner::model::Drafter::state_layers`) is lent it by its
-//! forward (`crate::runner::model::Drafter::forward`). Its state is
-//! a live home row per request slot of each field (`StateMemory::drafter`), and its state rows
-//! are its batch's rows: a drafter row's entries, then each chained step's one token, on the
-//! row's request slot. A row with no entry names no slot, and so leaves its slot's state as it
-//! was. Every entry of a verification advances the state, its rejected ones included, and so
-//! does each chained step: the drafter states only fields that a later forward overwrites at
-//! those positions before it reads them. No checkpoint keeps the drafter's state.
+//! ## The drafter's proposals
 //!
 //! The drafter's output is the rows its next chained step reads; the model's head projects the
 //! drafter's own read of them (`crate::runner::model::Drafter::logits_rows`), whose argmax is the proposal.
@@ -91,11 +79,10 @@
 //!
 //! A runner that speculates joins no expert union, serves no paired forward of a verification
 //! (its token rows share one request's pages, and the scratch set gives each row its own), and
-//! refuses a draft cache refill of a model whose layers or drafter keep a recurrent state,
+//! refuses a draft cache refill of a model whose layers keep a recurrent state,
 //! which would need a scratch state per refill row.
 
 use crate::memory::cache::Blocks;
-use crate::runner::model::Buffers;
 use std::sync::Arc;
 
 use crate::batch::philox::DrawAddress;
@@ -107,7 +94,7 @@ use proto::module::sampler::PARAMETER_COLUMNS;
 use tensor::{DType, Shape, Tensor};
 
 use super::columns::{self, Column, Layout, slot_row};
-use super::{CausalLmRunner, StateBuffers, history_ids, write_rows};
+use super::{CausalLmRunner, history_ids, write_rows};
 use crate::memory::allocation::Storage;
 use crate::memory::cache::CacheLayout;
 use crate::memory::tables::BlockTables;
@@ -473,11 +460,6 @@ pub(crate) struct Speculation {
     /// The draft cache as it is lent: the drafter's planes and the workspace. Its page table
     /// is a column of each forward.
     pub(crate) draft: Option<Blocks>,
-    /// The trail buffers of the recurrent state, for a model that keeps one.
-    pub(crate) trail: Option<StateBuffers>,
-    /// The live buffers of the drafter's state, for a drafter that keeps one (module
-    /// documentation, the drafter's state).
-    pub(crate) state: Option<StateBuffers>,
 }
 
 /// The agreed length of each verification and the token that ends its accepted prefix:
@@ -889,15 +871,6 @@ pub(crate) fn fill_verification(
     layout.put(block, Column::DraftTokens, &draft_tokens)?;
     layout.put(block, Column::DraftSteps, &steps)?;
     layout.put(block, Column::TokenContext, &contexts)?;
-
-    // A verification's state rows are its sequences: their verify slots replace the token
-    // rows' that the generic columns state.
-    let owned = drafts as u32 + 1;
-    layout.put(
-        block,
-        Column::StateIndices,
-        &columns::state_indices(&state_slots, slots, owned),
-    )?;
     layout.put(block, Column::Commit, &table)
 }
 
@@ -941,24 +914,16 @@ fn row_work(columns: &Columns, row: usize) -> DraftWork {
 /// drafter may write, `0` where it may not ([`DraftPool::table`]). A position whose page the
 /// drafter may not write writes no entry.
 ///
-/// A drafter row's state slot is the row of its request slot among the runner's `slots`, or
-/// [`NO_SLOT`] for a row on no slot or with no entry (module documentation, the drafter's
-/// state). A verification's sequences are its drafter rows, so the state offsets and slots
-/// written here are those [`fill_verification`] writes for them.
+/// A verification's sequences are its drafter rows, so the state offsets written here are those
+/// [`fill_verification`] writes for them.
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`] for a batch the bucket does not hold, a position that is none, or a
 /// slot the runner does not hold.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the runner's shape, the draft pool, the batch, its draft pages, the bucket and the \
-              block"
-)]
 pub(crate) fn fill_drafter(
     layout: &Layout,
     pool: &DraftPool,
-    slots: u32,
     vocabulary: u32,
     columns: &Columns,
     tables: &[DraftTable],
@@ -1008,7 +973,6 @@ pub(crate) fn fill_drafter(
     let mut draft_slots = vec![NO_SLOT; bucket_tokens];
 
     let mut state_offsets = vec![tokens as u32; bucket_rows + 1];
-    let mut state_slots = vec![NO_SLOT; bucket_rows];
     let mut lens = vec![0_u32; bucket_rows];
     let mut pages = Vec::with_capacity(bucket_rows * layout.pages());
 
@@ -1079,11 +1043,6 @@ pub(crate) fn fill_drafter(
         last_entries[row] = base as u32;
         let start = position(base)?;
 
-        // A row with an entry advances its slot's drafter state.
-        if let Some(Ok(slot)) = columns.slots.get(row).copied().map(u32::try_from) {
-            state_slots[row] = slot_row(slot, slots)?;
-        }
-
         for cell in 0..2 * drafts - 1 {
             chain_slots[row * cells + cell] = pool.slot(*page, written, start + cell as u32 + 1);
         }
@@ -1120,7 +1079,6 @@ pub(crate) fn fill_drafter(
         &vec![vocabulary - 1; bucket_tokens],
     )?;
     layout.put(block, Column::StateOffsets, &state_offsets)?;
-    layout.put(block, Column::StateSlots, &state_slots)?;
     layout.put(block, Column::DraftLens, &lens)?;
     layout.put(block, Column::DraftTables, &pages)?;
     layout.put(block, Column::LastEntries, &last_entries)?;
@@ -1219,26 +1177,17 @@ impl CausalLmRunner {
             None => None,
         };
 
-        // A verification's state rows are its calls, whose rows of the slot state the call
-        // slots name.
+        // A verification's state rows are its calls, whose rows of the slot state the state
+        // slots name, and whose blocks the state columns name: the live block, the checkpoint's,
+        // and the block of the state after each token.
         let state_slots = self.column(Column::StateSlots, rows)?;
-        let (state_indices, num_accepted) = match &self.state {
-            Some(_) => {
-                let verify = self.verify_slots(&self.column(Column::CallSlots, rows)?, rows)?;
-
-                // The state after each token is kept in the trail or in the request's verify
-                // slots, whichever the runner was lent.
-                if speculation.trail.is_some() == verify.0.is_some() {
-                    return Err(Error::State(
-                        "a verification of a model that keeps a recurrent state keeps the state \
-                         after each token in a trail or in verify slots, one of the two",
-                    ));
-                }
-                verify
-            }
-            None => (None, None),
-        };
         let stateful = self.state.is_some();
+        let state_column = |column: Column, extent: usize| -> Result<Option<Tensor>> {
+            match stateful {
+                true => Ok(Some(self.column(column, extent)?)),
+                false => Ok(None),
+            }
+        };
 
         let batch = TokenBatch {
             token_ids: contexts.as_ref().map(|_| ids.clone()),
@@ -1264,20 +1213,14 @@ impl CausalLmRunner {
                 true => Some(self.column(Column::StateLens, rows)?),
                 false => None,
             },
-            state_slots: stateful.then(|| state_slots.clone()),
-            checkpoints: match stateful {
-                true => Some(self.column(Column::Checkpoints, rows)?),
-                false => None,
-            },
-            state_indices,
-            num_accepted,
+            state_blocks: state_column(Column::StateBlocks, rows)?,
+            checkpoints: state_column(Column::Checkpoints, rows)?,
+            checkpoint_blocks: state_column(Column::CheckpointBlocks, rows)?,
+            token_blocks: state_column(Column::TokenBlocks, tokens)?,
         };
         batch.check()?;
 
-        let state: Option<Buffers<'_>> = self
-            .state
-            .as_ref()
-            .map(|(live, checkpoint)| (live, checkpoint, speculation.trail.as_ref()));
+        let state = self.state.as_ref();
 
         // ---- The selection of the token after every token ----
 
@@ -1371,11 +1314,22 @@ impl CausalLmRunner {
             &self.column(Column::Firsts, rows)?,
         )?;
 
-        if let (Some((live, _)), Some(trail)) = (&self.state, &speculation.trail) {
-            for (live, trail) in live.iter().flatten().zip(trail.iter().flatten()) {
-                // A slot's state becomes the state its verification left after the last
-                // token it accepted. A row on no slot names none, which the scatter skips.
-                write_rows(live, &state_slots, &trail.index_select(&last, 0)?)?;
+        if let Some(views) = &self.state {
+            // A request's live block takes the state its verification left after the last
+            // token it accepted: each field's frames, from the block of `last` into the live
+            // block. A row on no slot names no frame, which the gather reads as zero and the
+            // scatter skips.
+            let frames = self.config.state_frames as usize;
+            let read = self
+                .column(Column::TokenFrames, (tokens, frames))?
+                .index_select(&last, 0)?;
+            let written = self.column(Column::StateFrames, (rows, frames))?;
+            let fields = crate::memory::context::state_layers(&self.model.contexts());
+            for (view, field) in views.iter().flatten().zip(fields.iter().flatten()) {
+                let held = field_frames(view, field);
+                let from = read.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
+                let into = written.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
+                write_rows(view, &into, &view.index_select(&from, 0)?)?;
             }
         }
 
@@ -1443,9 +1397,6 @@ impl CausalLmRunner {
         // that stand are the agreed drafts and the token before them.
         if let (Some(table), Some(contexts)) = (self.slots.context(), &contexts) {
             write_rows(table, &state_slots, &continued(contexts, &ids, &last)?)?;
-        }
-        if let Some(accepted) = self.slots.accepted() {
-            write_rows(accepted, &state_slots, &span.view(DType::U32)?)?;
         }
 
         // ---- What the drafter and the completion read ----
@@ -1537,43 +1488,15 @@ impl CausalLmRunner {
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
             state_offsets: None,
             state_lens: None,
-            state_slots: None,
+            state_blocks: None,
             checkpoints: None,
-            state_indices: None,
-            num_accepted: None,
+            checkpoint_blocks: None,
+            token_blocks: None,
         };
         batch.check()?;
 
-        // A drafter that keeps a state is lent its live rows, a state row per drafter row on
-        // the row's slot, and keeps no checkpoint (module documentation).
-        let lent = match &speculation.state {
-            Some(live) => {
-                let slots = self.column(Column::StateSlots, rows)?;
-                let keeps_none = slots.zeros_like()?;
-
-                Some((live, slots, keeps_none))
-            }
-            None => None,
-        };
-        let none = StateBuffers::new();
         let run = |batch: &TokenBatch, embedded: &Tensor, hidden: &Tensor| -> Result<Tensor> {
-            // The drafter's state rows are the batch's rows, on the rows' slots.
-            let (batch, state) = match &lent {
-                Some((live, slots, keeps_none)) => {
-                    let stated = TokenBatch {
-                        state_offsets: Some(batch.query_offsets.clone()),
-                        state_lens: Some(batch.seq_lens.clone()),
-                        state_slots: Some(slots.clone()),
-                        checkpoints: Some(keeps_none.clone()),
-                        ..batch.clone()
-                    };
-                    let buffers: Buffers<'_> = (*live, &none, None);
-                    (stated, Some(buffers))
-                }
-                None => (batch.clone(), None),
-            };
-
-            Ok(drafter.forward(&batch, &pages, state, embedded, hidden)?)
+            Ok(drafter.forward(batch, &pages, embedded, hidden)?)
         };
 
         // One draft step over `batch`: each entry's id after it in `ids`, the rows it continues
@@ -1662,10 +1585,10 @@ impl CausalLmRunner {
                 live_tokens: Some(self.column(Column::LiveRows, 1)?),
                 state_offsets: None,
                 state_lens: None,
-                state_slots: None,
+                state_blocks: None,
                 checkpoints: None,
-                state_indices: None,
-                num_accepted: None,
+                checkpoint_blocks: None,
+                token_blocks: None,
             };
 
             // A row whose step before proposed no token embeds one all the same: its
@@ -1677,4 +1600,14 @@ impl CausalLmRunner {
         }
         Ok(proposals)
     }
+}
+
+/// The frames of `view`, a field's view of the pool (`crate::runner::model::StateViews`), that
+/// one state of `field` spans from its block's first: what a copy of the state between two
+/// blocks moves.
+pub(crate) fn field_frames(view: &Tensor, field: &crate::memory::context::StateField) -> usize {
+    let elements: usize = field.dims.iter().product();
+    let stride = view.dims().get(1).copied().unwrap_or(1).max(1);
+
+    elements.div_ceil(stride)
 }

@@ -1415,7 +1415,7 @@ impl ModelRunner {
         let granularity = granularity(device)?;
         let graphs: Vec<u64> = peaks.iter().map(|(_, peaks)| peaks.graph).collect();
         let shadows: Vec<u64> = peaks.iter().map(|(_, peaks)| peaks.shadow).collect();
-        let (graph, scratch) = division::pool_bytes(granularity, &graphs, &shadows, 0);
+        let (graph, scratch) = division::pool_bytes(granularity, &graphs, &shadows);
 
         let (share, _) = self.fractions()?;
         let (unreserved, _) = unreserved(client, device, share)?;

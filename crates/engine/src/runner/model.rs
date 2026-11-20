@@ -5,10 +5,11 @@
 //!
 //! - the batch's index columns ([`TokenBatch`]): the positions this step writes into its
 //!   appended contexts (`slot_mapping`), and, for a model that declares an overwritten context,
-//!   the state rows and their slots;
+//!   the state rows and their blocks;
 //! - the appended context of the forward's keys and values, every layer's planes over its blocks
 //!   with the rows' block tables ([`Blocks`]);
-//! - the overwritten contexts' buffers ([`Buffers`]), each layer's fields.
+//! - the overwritten contexts' fields as views of the cache's pool ([`StateViews`]), in which the
+//!   state rows' blocks lie.
 //!
 //! What a model declares and the base derives of it is the layout of its contexts
 //! ([`TextModel::contexts`], [`crate::memory::context`]): no cache shape or state field is the
@@ -22,16 +23,14 @@ use processing::ImageProcessor;
 use tensor::DType;
 
 use crate::memory::cache::Blocks;
-use crate::memory::context::{Backing, StateField};
+use crate::memory::context::Backing;
 
-/// The buffers of a model's overwritten contexts, one entry per layer of every overwritten
-/// context (the first context's first), each the layer's fields as `[slots, …]` tensors.
-pub type StateBuffers = Vec<Vec<Tensor>>;
-
-/// The overwritten contexts' buffers a step is lent: the live buffers, the buffers its
-/// checkpoints go to (`TokenBatch::checkpoints`), and the trail of a batch that keeps the state
-/// after each of its tokens, `[tokens, …]` per field.
-pub type Buffers<'a> = (&'a StateBuffers, &'a StateBuffers, Option<&'a StateBuffers>);
+/// The fields of a model's overwritten contexts as a step is lent them, one entry per layer of
+/// every overwritten context (the first context's first), each the layer's fields as views of
+/// the cache's pool, `[frames, frame_elements]`: the state of block `b` starts at element
+/// `b · frame_elements` (`crate::memory::cache::KvCacheMemory::state_views`), and the batch's
+/// state columns name each row's blocks (`TokenBatch::state_blocks`).
+pub type StateViews = Vec<Vec<Tensor>>;
 
 /// An autoregressive token model.
 ///
@@ -52,8 +51,9 @@ pub trait CausalLm {
     /// ([`TextModel::stream_width`]), and reads them out in [`Self::compute_logits`].
     ///
     /// `pages` is the appended context of every attention layer's keys and values, whose blocks
-    /// the batch's slot mapping writes in place. `state` is the buffers of a model that declares
-    /// an overwritten context, advanced in place, and `None` for a model that declares none.
+    /// the batch's slot mapping writes in place. `state` is the views of a model that declares
+    /// an overwritten context, whose rows' blocks are advanced in place, and `None` for a model
+    /// that declares none.
     /// `exchange` is lent to a model whose routed experts are split across ranks, and is `None`
     /// otherwise.
     ///
@@ -64,7 +64,7 @@ pub trait CausalLm {
         &self,
         batch: &TokenBatch,
         pages: &Blocks,
-        state: Option<Buffers<'_>>,
+        state: Option<&StateViews>,
         exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> Result<Tensor>;
@@ -89,7 +89,7 @@ pub trait CausalLm {
         &self,
         batch: &TokenBatch,
         (ids, logits, sampling): (&Tensor, &Tensor, &Tensor),
-        (pages, state, exchange): (&Blocks, Option<Buffers<'_>>, Option<&ExpertExchange>),
+        (pages, state, exchange): (&Blocks, Option<&StateViews>, Option<&ExpertExchange>),
         sample: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
     ) -> Option<Result<(Tensor, Tensor)>> {
         let _ = (batch, ids, logits, sampling, pages, state, exchange, sample);
@@ -131,42 +131,19 @@ pub trait Drafter: Send + Sync {
     /// Runs the drafter over `batch`: `embedded [tokens, hidden]` holds the embedding of each
     /// entry's next token and `hidden` the rows each entry reads, rows of the model's
     /// [`TextModel::stream_width`]; returns the drafter's own rows, of the same width. `pages`
-    /// is the drafter's appended context, which the batch's slot mapping writes in place.
-    ///
-    /// `state` holds the live buffers of the drafter's layers ([`Self::state_layers`]),
-    /// advanced in place, with no checkpoint and no trail; its rows are the batch's, as its state
-    /// columns state them. Execution lends it exactly when the drafter keeps a state, and `None`
-    /// otherwise.
+    /// is the drafter's appended context, which the batch's slot mapping writes in place. A
+    /// drafter keeps no overwritten context: its layers attend over its appended context alone.
     ///
     /// # Errors
     ///
-    /// Tensors a module refuses, a stateful drafter run without its state, or a stateless one
-    /// lent a state.
+    /// Tensors a module refuses.
     fn forward(
         &self,
         batch: &TokenBatch,
         pages: &Blocks,
-        state: Option<Buffers<'_>>,
         embedded: &Tensor,
         hidden: &Tensor,
     ) -> Result<Tensor>;
-
-    /// The state its layers keep per request slot beside its appended context, each layer's
-    /// fields, in the order [`Self::forward`] is lent their buffers; empty for a drafter that
-    /// keeps none.
-    ///
-    /// Execution keeps one live row of each field per request slot and nothing else: no field
-    /// is stepwise ([`StateField::stepwise`]), and the state is neither kept in the prefix
-    /// cache's checkpoints nor restored from them. A request that resumes from a cached prefix,
-    /// or starts on a slot, runs the drafter from that block boundary over rows that hold
-    /// whatever the slot last held, and every forward advances the state over all its rows, the
-    /// entries a verification rejects and the proposals past the accepted position included. A
-    /// drafter therefore states only fields of which a forward whose state rows start at a block
-    /// boundary reads no entry from before it, and that a forward overwrites at a position before
-    /// any later forward reads them there, such as a ring of the recent rows of an index group
-    /// the block divides; a field that summarizes every earlier token, as a recurrent layer's
-    /// does, has no place here.
-    fn state_layers(&self) -> Vec<Vec<StateField>>;
 
     /// The rows [`CausalLm::compute_logits`] reads of `hidden`, rows of the drafter's output:
     /// the output itself, or what the drafter's own read of it computes when the model's head

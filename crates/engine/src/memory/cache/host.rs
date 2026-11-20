@@ -18,9 +18,9 @@
 //! 3. for an FP8 cache, the scales `[2, layers]` as F32;
 //! 4. for a cache that keeps index keys, the index keys `[layers, block_size / ratio, width]`.
 //!
-//! The state group's page is one unit of the state region: every recurrent layer's checkpoint,
-//! the unit's planes in their order (`CacheLayout::state_bytes`), copied in one piece, and no
-//! key, value or scale.
+//! A block of the state group is a page of its units like any other: its fields lie over the
+//! cells of those units (`CacheLayout::state`), so its host page holds them in the same
+//! encoding, and its digests name the cells the fields lie over.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -32,7 +32,6 @@ use tensor::DType;
 
 use super::layout::{CacheLayout, GroupLayout};
 use super::planes::Planes;
-use super::states::StateUnits;
 use crate::memory::client::StorageClient;
 use crate::memory::host_pages::{self, HostPart};
 use crate::worker::{Error, Result};
@@ -45,9 +44,6 @@ const PAGE_ENCODING: &str = "keys, then values, each field's planes in unit then
 
 /// The bytes of one host page of `group` of a cache of `layout`.
 fn page_bytes(layout: &CacheLayout, group: &GroupLayout) -> u64 {
-    if group.state() {
-        return layout.state_bytes();
-    }
     let planes = layout.page_planes(group);
 
     let scales = if layout.quantized { 2 * planes * 4 } else { 0 };
@@ -91,12 +87,20 @@ fn content_of(digest: &mut ::storage::key::Digest, group: &GroupLayout) {
     }
 }
 
-/// Adds the shape of a state page to `digest`: one unit of the state region, its checkpoint
-/// planes back to back.
+/// Adds the shape of a state block to `digest`: its units and the cells each field of each
+/// recurrent layer lies over.
 fn state_of(digest: &mut ::storage::key::Digest, layout: &CacheLayout, group: &GroupLayout) {
     if group.state() {
-        digest.text("state-unit");
-        digest.number(u64::from(layout.checkpoint_planes()));
+        digest.text("state-cells");
+        digest.number(u64::from(group.units_per_page));
+        for cells in layout.state.iter().flatten() {
+            digest.numbers(&[
+                u64::from(cells.field),
+                u64::from(cells.column),
+                u64::from(cells.unit),
+                cells.bytes,
+            ]);
+        }
     }
 }
 
@@ -267,8 +271,7 @@ impl HostTier {
 
     /// Issues the copies a batch runs between the host tier and the units on the copy stream:
     /// `loads` from their host pages into their units, and `stores` from their units into their
-    /// host pages; a page of the state
-    /// group is a unit of `states`. Returns the event recorded behind them, which the batch's end
+    /// host pages. Returns the event recorded behind them, which the batch's end
     /// waits on; `None` when there is none.
     ///
     /// No forward reads or writes what these copies write before they end: a loaded block
@@ -287,14 +290,14 @@ impl HostTier {
     pub(crate) fn copy(
         &self,
         layout: &CacheLayout,
-        (planes, states): (&Planes, Option<&StateUnits>),
+        planes: &Planes,
         loads: &[HostPage],
         stores: &[HostPage],
     ) -> Result<Option<Event>> {
         if loads.is_empty() && stores.is_empty() {
             return Ok(None);
         }
-        let memory = (planes, states);
+        let memory = planes;
         for copy in loads.iter().chain(stores) {
             self.runs(layout, memory, copy)?;
         }
@@ -334,12 +337,11 @@ impl HostTier {
     }
 
     /// One page's copies between its host page and its units, as `(device, host, bytes)`: every
-    /// field and plane, then every scale, then every index-key plane; for the state group, the
-    /// one state unit whole.
+    /// field and plane, then every scale, then every index-key plane.
     fn runs(
         &self,
         layout: &CacheLayout,
-        (planes, states): (&Planes, Option<&StateUnits>),
+        planes: &Planes,
         copy: &HostPage,
     ) -> Result<Vec<(u64, u64, usize)>> {
         let (group, page, units) = copy;
@@ -348,29 +350,6 @@ impl HostTier {
             .get(group)
             .ok_or_else(|| Error::Invalid(format!("cache group {group} has no host region")))?;
         let page_planes = *page_planes;
-
-        let state = layout
-            .groups
-            .get(*group as usize)
-            .is_some_and(GroupLayout::state);
-        if state {
-            // A state page is one unit of the state region, its planes back to back on both
-            // sides.
-            let states =
-                states.ok_or_else(|| Error::Invalid("the cache keeps no state units".into()))?;
-            if units.len() != 1 {
-                return Err(Error::Invalid(format!(
-                    "a checkpoint's page is one state unit, not units {}..{}",
-                    units.start, units.end
-                )));
-            }
-            let bytes = states.unit_bytes();
-            return Ok(vec![(
-                states.address(units.start)?,
-                part.address(*page)?,
-                bytes as usize,
-            )]);
-        }
 
         let columns = layout.columns;
         if units.len() as u32 * columns != page_planes {
@@ -424,7 +403,7 @@ impl HostTier {
     pub(crate) fn load(
         &self,
         layout: &CacheLayout,
-        memory: (&Planes, Option<&StateUnits>),
+        memory: &Planes,
         loads: &[HostPage],
         stream: &Stream,
     ) -> Result<()> {
@@ -452,7 +431,7 @@ impl HostTier {
         // until it is reported done, which is after the batch that runs it has ended.
         unsafe { batch.submit_each(stream) }?;
 
-        // The flags are the pool's: a state unit has none.
+        // A state block's flags are read by nothing: only the pages' are raised.
         if layout.quantized {
             let state = layout
                 .state_group()
@@ -462,7 +441,7 @@ impl HostTier {
                 .filter(|(group, _, _)| Some(*group) != state)
                 .flat_map(|(_, _, units)| units.clone())
                 .collect();
-            memory.0.mark_initialized(&units, stream)?;
+            memory.mark_initialized(&units, stream)?;
         }
         Ok(())
     }
@@ -471,7 +450,7 @@ impl HostTier {
     pub(crate) fn store(
         &self,
         layout: &CacheLayout,
-        memory: (&Planes, Option<&StateUnits>),
+        memory: &Planes,
         stores: &[HostPage],
         stream: &Stream,
     ) -> Result<()> {
@@ -634,11 +613,11 @@ mod tests {
         }
 
         for _ in 0..LOADS {
-            if let Some(copied) = tier.copy(&layout, (&planes, None), &loads, &[])? {
+            if let Some(copied) = tier.copy(&layout, &planes, &loads, &[])? {
                 copied.synchronize()?;
             }
         }
-        if let Some(copied) = tier.copy(&layout, (&planes, None), &[], &stores)? {
+        if let Some(copied) = tier.copy(&layout, &planes, &[], &stores)? {
             copied.synchronize()?;
         }
 

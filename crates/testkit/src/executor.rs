@@ -42,9 +42,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crossbeam_channel::Sender;
 use engine::Error;
+use engine::batch::cache::LIVE;
 use engine::batch::{
-    Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Phase, Rows, StateDirection,
-    TimingCounters,
+    Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Phase, Rows, TimingCounters,
 };
 use engine::executor::Executor;
 use engine::scheduler::Message;
@@ -117,8 +117,8 @@ struct State {
     cache: Vec<(u8, u32)>,
     /// The class a refill row writes, with its block's tokens.
     draft: Option<(u8, u32)>,
-    /// The class of recurrent-state checkpoints.
-    checkpoints: Option<u8>,
+    /// The class of recurrent-state blocks, with its block's tokens.
+    checkpoints: Option<(u8, u32)>,
 
     end: Option<EndOfText>,
     /// The one token every call samples in place of its draw's.
@@ -188,10 +188,12 @@ impl FakeExecutor {
         self
     }
 
-    /// A checkpoint a row keeps (`StateDirection::Keep`) is written in `class`.
+    /// A row's recurrent state lies in blocks of `class`, whose blocks hold `tokens` tokens: its
+    /// live block at `LIVE`, which every row writes, and the checkpoint a row keeps at
+    /// `checkpoint / tokens - 1`.
     #[must_use]
-    pub fn with_checkpoints(self, class: u8) -> Self {
-        self.lock().checkpoints = Some(class);
+    pub fn with_checkpoints(self, class: u8, tokens: u32) -> Self {
+        self.lock().checkpoints = Some((class, tokens));
         self
     }
 
@@ -473,10 +475,10 @@ impl State {
         self.send(Message::Output(batch, result));
     }
 
-    /// The breaches of A4 in `batch`: a token row writing a cache position, or keeping a
-    /// checkpoint, in a block its slot does not hold writable, or restoring a checkpoint its slot
-    /// holds no entry for, which a rank refuses before it launches the batch
-    /// (`engine::runner::causal_lm::wiring::state_copies`).
+    /// The breaches of A4 in `batch`: a token row writing a cache position, its live block or
+    /// a kept checkpoint in a block its slot does not hold writable, or restoring a checkpoint
+    /// its slot holds no entry for, which a rank refuses before it launches the batch
+    /// (`engine::runner::causal_lm::wiring::state_copies`, `columns::fill_state`).
     fn unwritable(&self, batch: &Batch) -> Vec<String> {
         let Some(tables) = self.groups.get(&batch.group) else {
             return Vec::new();
@@ -516,27 +518,37 @@ impl State {
                 }
             }
         }
-        if let Some(class) = self.checkpoints {
+        if let Some((class, tokens)) = self.checkpoints.filter(|_| batch.phase != Phase::Refill) {
             for copy in &batch.columns.state_copies {
                 let held = tables
                     .entries
                     .contains_key(&(copy.slot, class, copy.position));
-                let breach = match copy.direction {
-                    StateDirection::Keep if !writable(copy.slot, class, copy.position) => {
-                        "keeps a checkpoint at"
-                    }
-                    StateDirection::Restore if !held => "restores the checkpoint of",
-                    _ => continue,
-                };
-                let held_as = match copy.direction {
-                    StateDirection::Keep => " writable",
-                    StateDirection::Restore => "",
-                };
-                breaches.push(format!(
-                    "batch {} {breach} position {} of slot {}, which the slot does not \
-                     hold{held_as}",
-                    batch.id.0, copy.position, copy.slot
-                ));
+                if !held {
+                    breaches.push(format!(
+                        "batch {} restores the checkpoint of position {} of slot {}, which the \
+                         slot does not hold",
+                        batch.id.0, copy.position, copy.slot
+                    ));
+                }
+            }
+            for call in &rows.calls {
+                let (slot, row) = (call.slot, call.rows.start as usize);
+                if !writable(slot, class, LIVE) {
+                    breaches.push(format!(
+                        "batch {} writes the live block of slot {slot}, which the slot does not \
+                         hold writable",
+                        batch.id.0
+                    ));
+                }
+                let kept = batch.columns.checkpoints.get(row).copied().unwrap_or(0);
+                let position = (kept as u32).saturating_sub(1) / tokens.max(1);
+                if kept > 0 && !writable(slot, class, position) {
+                    breaches.push(format!(
+                        "batch {} keeps a checkpoint at position {position} of slot {slot}, which \
+                         the slot does not hold writable",
+                        batch.id.0
+                    ));
+                }
             }
         }
         breaches
@@ -1500,7 +1512,7 @@ mod tests {
         const DRAFT: u8 = 1;
         const STATE: u8 = 2;
         let (fake, _messages) = fake();
-        let fake = fake.with_draft(DRAFT, 4).with_checkpoints(STATE);
+        let fake = fake.with_draft(DRAFT, 4).with_checkpoints(STATE, 4);
         let attach = Request::Attach {
             owner: OWNER,
             group: A,
@@ -1523,16 +1535,14 @@ mod tests {
         fake.submit(batch(1, Phase::Refill, &[(1, SLOT, (0..4).collect(), 4)]));
         assert!(fake.violations().is_empty(), "{:?}", fake.violations());
 
-        // A checkpoint kept at a state position the slot does not hold.
+        // A decode of a slot that holds no live block, which keeps a checkpoint at a state
+        // position the slot does not hold.
         let mut decode = batch(2, Phase::Decode, &[(1, SLOT, Vec::new(), 4)]);
-        decode.columns.state_copies.push(engine::batch::StateCopy {
-            slot: SLOT,
-            position: 0,
-            direction: StateDirection::Keep,
-        });
+        decode.columns.checkpoints = vec![4];
         fake.submit(decode);
         let violations = fake.violations();
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].contains("keeps a checkpoint at position 0"));
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(violations[0].contains("live block"));
+        assert!(violations[1].contains("keeps a checkpoint at position 0"));
     }
 }

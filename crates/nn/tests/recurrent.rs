@@ -1,7 +1,7 @@
 //! The recurrent mixers of a gated delta network: the causal convolution and the gated delta
 //! rule on CPU tensors against their recurrences written out in loops, the state they leave in
-//! the slots' buffers of the overwritten context the base lends them, and the operators they
-//! call under a meta context.
+//! the blocks of the overwritten context the base lends them, and the operators they call under a
+//! meta context.
 //!
 //! Nothing here touches a GPU.
 
@@ -25,59 +25,86 @@ fn column(values: &[u32]) -> Tensor {
 }
 
 /// One layer of an overwritten context as the base lends it to a forward, with the state rows'
-/// columns the batch states: each field's live, checkpoint and trail buffers.
+/// columns the batch states: each field's view of the pool, a frame of one state each. A slot
+/// `s`'s live block is frame `s`, its checkpoint block frame `slots + s`, and a decode's token
+/// `t` keeps the state after it in frame `2 · slots + t`.
 #[derive(Clone)]
 struct State {
-    /// The state rows' offsets, lengths, slots and checkpoints.
-    rows: [Tensor; 4],
-    /// The rows' slots and standing tokens, when a request owns several.
-    verify: Option<(Tensor, Tensor)>,
-    live: Vec<Tensor>,
-    checkpoint: Vec<Tensor>,
-    trail: Option<Vec<Tensor>>,
+    /// The state rows' offsets, lengths, blocks, checkpoints and checkpoint blocks.
+    rows: [Tensor; 5],
+    /// The block each token keeps the state after it in, when the batch keeps them.
+    token_blocks: Option<Tensor>,
+    views: Vec<Tensor>,
+    slots: usize,
 }
 
 impl State {
     /// `batch` with the state rows' columns.
     fn lent(&self, batch: TokenBatch) -> TokenBatch {
-        nn_testing::text::with_state(batch, self.rows.clone(), self.verify.clone())
+        nn_testing::text::with_state(batch, self.rows.clone(), self.token_blocks.clone())
     }
 
-    /// The buffers of field `field`.
-    fn field(&self, field: usize) -> (&Tensor, &Tensor, Option<&Tensor>) {
-        (
-            &self.live[field],
-            &self.checkpoint[field],
-            self.trail.as_ref().map(|trail| &trail[field]),
-        )
+    /// The view of field `field`.
+    fn field(&self, field: usize) -> &Tensor {
+        &self.views[field]
+    }
+
+    /// The live blocks of field `field`, one a slot.
+    fn live(&self, field: usize) -> Tensor {
+        self.views[field].narrow(0, 0, self.slots).unwrap()
+    }
+
+    /// The checkpoint blocks of field `field`, one a slot.
+    fn checkpoint(&self, field: usize) -> Tensor {
+        self.views[field].narrow(0, self.slots, self.slots).unwrap()
+    }
+
+    /// The blocks of field `field` each token keeps the state after it in.
+    fn verified(&self, field: usize) -> Tensor {
+        let view = &self.views[field];
+        let frames = view.dims()[0];
+        view.narrow(0, 2 * self.slots, frames - 2 * self.slots)
+            .unwrap()
     }
 }
 
 /// A CPU state of one recurrent layer over `slots` slots: `rows` are the state rows' offsets,
 /// lengths, slots and checkpoints, `fields` the element type and extents of each field, and
-/// `trail` the tokens of the trail the batch keeps, when it keeps one. Every buffer is zeros.
+/// `verified` the tokens whose states the batch keeps in blocks of their own, when it keeps them. Every frame is zeros.
 fn state(
     rows: [&[u32]; 4],
     fields: &[(DType, Vec<usize>)],
     slots: usize,
-    trail: Option<usize>,
+    verified: Option<usize>,
 ) -> State {
-    let buffers = |leading: usize| -> Vec<Tensor> {
-        fields
-            .iter()
-            .map(|(dtype, dims)| {
-                let shape = [&[leading][..], dims.as_slice()].concat();
-                Tensor::zeros(shape, *dtype, &Device::Cpu).unwrap()
-            })
-            .collect()
-    };
+    let frames = 2 * slots + verified.unwrap_or(0);
+    let views = fields
+        .iter()
+        .map(|(dtype, dims)| {
+            let elements: usize = dims.iter().product();
+            Tensor::zeros((frames, elements), *dtype, &Device::Cpu).unwrap()
+        })
+        .collect();
+    let [offsets, lens, blocks, checkpoints] = rows;
+    let kept: Vec<u32> = blocks
+        .iter()
+        .map(|&block| match block {
+            NO_SLOT => NO_SLOT,
+            block => block + slots as u32,
+        })
+        .collect();
+    let token_blocks = verified.map(|tokens| {
+        let blocks: Vec<u32> = (0..tokens as u32)
+            .map(|token| 2 * slots as u32 + token)
+            .collect();
+        column(&blocks)
+    });
 
     State {
-        rows: rows.map(column),
-        verify: None,
-        live: buffers(slots),
-        checkpoint: buffers(slots),
-        trail: trail.map(buffers),
+        rows: [offsets, lens, blocks, checkpoints, &kept].map(column),
+        token_blocks,
+        views,
+        slots,
     }
 }
 
@@ -110,10 +137,10 @@ fn batch(phase: Phase, page_size: u32, on_meta: bool) -> TokenBatch {
         token_history: None,
         state_offsets: None,
         state_lens: None,
-        state_slots: None,
+        state_blocks: None,
         checkpoints: None,
-        state_indices: None,
-        num_accepted: None,
+        checkpoint_blocks: None,
+        token_blocks: None,
     }
 }
 
@@ -168,7 +195,7 @@ fn causal_conv1d_continues_each_row_from_its_slots_last_inputs() {
         Some(7),
     );
     let held = sequence(kept * channels, 1);
-    fill(&state.live[0], 0, &held);
+    fill(&state.live(0), 0, &held);
 
     let (x, weight) = (sequence(7 * channels, 2), sequence(channels * width, 3));
     let out = functional::causal_conv1d(
@@ -196,36 +223,36 @@ fn causal_conv1d_continues_each_row_from_its_slots_last_inputs() {
     // window after the first row's second token.
     let window =
         |inputs: &[f32], seen: usize| inputs[seen * channels..][..kept * channels].to_vec();
-    let (live, checkpoint) = (&state.live[0], &state.checkpoint[0]);
+    let (live, checkpoint) = (&state.live(0), &state.checkpoint(0));
     assert_eq!(row_of(live, 1), window(&first, 3));
     assert_eq!(row_of(live, 0), window(&second, 2));
     assert_eq!(row_of(live, 2), vec![0.0; kept * channels]);
     assert_eq!(row_of(checkpoint, 1), window(&first, 2));
     assert_eq!(row_of(checkpoint, 0), vec![0.0; kept * channels]);
 
-    // The trail holds the window after every token of a row.
-    let trail = &state.trail.as_ref().unwrap()[0];
+    // The tokens' blocks hold the window after every token of a row.
+    let verified = &state.verified(0);
     for token in 0..3 {
-        assert_eq!(row_of(trail, token), window(&first, token + 1));
+        assert_eq!(row_of(verified, token), window(&first, token + 1));
     }
     for token in 0..2 {
-        assert_eq!(row_of(trail, 3 + token), window(&second, token + 1));
+        assert_eq!(row_of(verified, 3 + token), window(&second, token + 1));
     }
 
-    // A state of another extent, and a batch that states no state rows.
-    let narrow = tensor(&weight[..channels * 3], (channels, 3), DType::F32);
+    // A view of another element type than the state's, and a batch that states no state rows.
     let input = tensor(&x, (7, channels), DType::F32);
     let decode = batch(Phase::Decode, 64, false);
+    let weight = tensor(&weight, (channels, width), DType::F32);
+    let other = state.field(0).to_dtype(DType::BF16).unwrap();
     let refused = functional::causal_conv1d(
         &input,
-        &narrow,
+        &weight,
         (1, true),
         &state.lent(decode.clone()),
-        state.field(0),
+        &other,
     );
-    assert!(refused.unwrap_err().to_string().contains("live buffer"));
+    assert!(refused.unwrap_err().to_string().contains("state view"));
 
-    let weight = tensor(&weight, (channels, width), DType::F32);
     let refused = functional::causal_conv1d(&input, &weight, (1, true), &decode, state.field(0));
     assert!(refused.unwrap_err().to_string().contains("no state rows"));
 }
@@ -369,7 +396,7 @@ fn memory_field() -> (DType, Vec<usize>) {
 
 /// The rule over several tokens of several rows is the recurrence computed token by token:
 /// a row that starts its sequence from zeros, a row that continues its slot's state, the
-/// checkpoint a row keeps and the trail of every token.
+/// checkpoint a row keeps and the state after every token in its block.
 #[test]
 fn the_gated_delta_rule_is_its_recurrence_over_each_rows_tokens() {
     let memory = VALUE_HEADS * KEY_DIM * VALUE_DIM;
@@ -384,7 +411,7 @@ fn the_gated_delta_rule_is_its_recurrence_over_each_rows_tokens() {
         Some(6),
     );
     let held = sequence(memory, 3);
-    fill(&state.live[0], 2, &held);
+    fill(&state.live(0), 2, &held);
 
     let inputs = Inputs::new(6, 4);
     let decode = batch(Phase::Decode, 64, false);
@@ -403,16 +430,16 @@ fn the_gated_delta_rule_is_its_recurrence_over_each_rows_tokens() {
     expected.extend(vec![0.0; VALUE_HEADS * VALUE_DIM]);
     assert_close(&values(&out), &expected, F32_TOLERANCE);
 
-    let (live, checkpoint) = (&state.live[0], &state.checkpoint[0]);
+    let (live, checkpoint) = (&state.live(0), &state.checkpoint(0));
     assert_close(&row_of(live, 0), &after[2], F32_TOLERANCE);
     assert_close(&row_of(live, 2), &after[4], F32_TOLERANCE);
     assert_eq!(row_of(live, 1), vec![0.0; memory]);
     assert_close(&row_of(checkpoint, 0), &after[1], F32_TOLERANCE);
     assert_eq!(row_of(checkpoint, 2), vec![0.0; memory]);
 
-    let trail = &state.trail.as_ref().unwrap()[0];
+    let verified = &state.verified(0);
     for (token, after) in after.iter().enumerate() {
-        assert_close(&row_of(trail, token), after, F32_TOLERANCE);
+        assert_close(&row_of(verified, token), after, F32_TOLERANCE);
     }
 }
 
@@ -438,9 +465,9 @@ fn a_decode_continues_the_state_its_prompt_left() {
         )
         .unwrap();
 
-    // The decode's state is the prompt's buffers: one more token of the same slot.
+    // The decode's state is the prompt's views: one more token of the same block.
     let mut decode = rows(&[0, 1], &[6]);
-    decode.live = prefill.live.clone();
+    decode.views = prefill.views.clone();
     let out = next
         .rule(
             1,
@@ -456,7 +483,7 @@ fn a_decode_continues_the_state_its_prompt_left() {
     }
     let expected = advance(&mut state, &next.step(0), &a_log, &dt_bias);
     assert_close(&values(&out), &expected, F32_TOLERANCE);
-    assert_close(&row_of(&decode.live[0], 1), &state, F32_TOLERANCE);
+    assert_close(&row_of(&decode.live(0), 1), &state, F32_TOLERANCE);
 }
 
 #[test]
@@ -465,15 +492,16 @@ fn the_rule_refuses_what_its_form_cannot_keep() {
     let inputs = Inputs::new(2, 3);
     let rows: [&[u32]; 4] = [&[0, 2], &[2], &[0], &[0]];
 
-    // A batch that advances in chunks keeps no trail, and its pages are whole chunks.
-    let trailed = state(rows, &[memory_field()], 1, Some(2));
+    // A batch that advances in chunks keeps no state after each token, and its pages are whole
+    // chunks.
+    let verifying = state(rows, &[memory_field()], 1, Some(2));
     let refused = inputs.rule(
         2,
         (&a_log, &dt_bias),
         &batch(Phase::Prefill, 64, false),
-        &trailed,
+        &verifying,
     );
-    assert!(refused.unwrap_err().to_string().contains("no trail"));
+    assert!(refused.unwrap_err().to_string().contains("none after each"));
 
     let plain = state(rows, &[memory_field()], 1, None);
     let refused = inputs.rule(
@@ -485,27 +513,22 @@ fn the_rule_refuses_what_its_form_cannot_keep() {
     assert!(refused.unwrap_err().to_string().contains("whole number"));
 
     // The state is FP32 matrices of the heads' extents, one per value head.
-    let narrow = state(
-        rows,
-        &[(DType::F32, vec![VALUE_HEADS, KEY_DIM, 2])],
-        1,
-        None,
-    );
+    let (_, dims) = memory_field();
+    let narrow = state(rows, &[(DType::BF16, dims)], 1, None);
     let refused = inputs.rule(
         2,
         (&a_log, &dt_bias),
         &batch(Phase::Decode, 64, false),
         &narrow,
     );
-    assert!(refused.unwrap_err().to_string().contains("live buffer"));
+    assert!(refused.unwrap_err().to_string().contains("state view"));
 }
 
 /// The widths of a gated delta network of the meta tests: two key heads of four and four value
-/// heads of `value_dim`, a convolution of four taps, and the drafts a step makes.
+/// heads of `value_dim`, and a convolution of four taps.
 #[derive(Clone, Copy)]
 struct Network {
     value_dim: usize,
-    draft_tokens: usize,
     axes: functional::StateAxes,
 }
 
@@ -516,13 +539,10 @@ impl Network {
     }
 
     /// The layer's fields as its kernels write them: the convolution's window (its history of
-    /// three inputs and a row per draft) in BF16, then the rule's FP32 matrices.
+    /// three inputs) in BF16, then the rule's FP32 matrices.
     fn fields(&self) -> [(DType, Vec<usize>); 2] {
         [
-            (
-                DType::BF16,
-                vec![3 + self.draft_tokens, self.conv_channels()],
-            ),
+            (DType::BF16, vec![3, self.conv_channels()]),
             (
                 DType::F32,
                 match self.axes {
@@ -534,25 +554,22 @@ impl Network {
     }
 }
 
-/// The widths of the meta tests at `value_dim`, with no drafts.
+/// The widths of the meta tests at `value_dim`.
 fn config(value_dim: usize) -> Network {
     Network {
         value_dim,
-        draft_tokens: 0,
         axes: functional::StateAxes::KeyValue,
     }
 }
 
-/// A meta state of one layer of `network` over four slots, for `tokens` tokens; `trail` says
-/// whether the batch keeps one.
-fn meta_state(network: &Network, tokens: usize, trail: bool) -> State {
-    let fields = network.fields();
-    let buffers = |leading: usize| -> Vec<Tensor> {
-        fields
-            .iter()
-            .map(|(dtype, dims)| meta([&[leading][..], dims.as_slice()].concat(), *dtype))
-            .collect()
-    };
+/// A meta state of one layer of `network` over sixteen frames, for `tokens` tokens; `verified` says
+/// whether the batch keeps the state after each.
+fn meta_state(network: &Network, tokens: usize, verified: bool) -> State {
+    let views = network
+        .fields()
+        .iter()
+        .map(|(dtype, dims)| meta((16, dims.iter().product::<usize>()), *dtype))
+        .collect();
 
     State {
         rows: [
@@ -560,11 +577,11 @@ fn meta_state(network: &Network, tokens: usize, trail: bool) -> State {
             meta(1, DType::U32),
             meta(1, DType::U32),
             meta(1, DType::U32),
+            meta(1, DType::U32),
         ],
-        verify: None,
-        live: buffers(4),
-        checkpoint: buffers(4),
-        trail: trail.then(|| buffers(tokens)),
+        token_blocks: verified.then(|| meta(tokens, DType::U32)),
+        views,
+        slots: 4,
     }
 }
 
@@ -580,13 +597,12 @@ struct Package {
 impl Kernel<CausalConv1d> for Package {
     fn launch(&self, args: CausalConv1dArgs) -> ops::Result<()> {
         self.stated.lock().unwrap().push(format!(
-            "{} dilation {} activation {} stepwise {} window {} slots {}",
+            "{} dilation {} activation {} frame {} token blocks {}",
             self.path,
             args.dilation,
             args.activation,
-            args.stepwise,
             args.state.dim(1),
-            args.slots.map_or(1, |slots| slots.state_indices.dim(1)),
+            args.token_blocks.is_some(),
         ));
         Ok(())
     }
@@ -595,11 +611,11 @@ impl Kernel<CausalConv1d> for Package {
 impl Kernel<GatedDeltaRule> for Package {
     fn launch(&self, args: GatedDeltaRuleArgs) -> ops::Result<()> {
         self.stated.lock().unwrap().push(format!(
-            "{} {:?} {:?} slots {}",
+            "{} {:?} {:?} token blocks {}",
             self.path,
             args.form,
             args.axes,
-            args.slots.map_or(1, |slots| slots.state_indices.dim(1)),
+            args.token_blocks.is_some(),
         ));
         Ok(())
     }
@@ -654,7 +670,7 @@ fn the_recurrent_functions_call_their_operators() {
     let (_, calls) = stated(convolution);
     assert_eq!(
         calls,
-        ["causal_conv1d dilation 1 activation true stepwise false window 3 slots 1"]
+        ["causal_conv1d dilation 1 activation true frame 96 token blocks false"]
     );
 
     // A decode advances token by token and any other batch in chunks: the call's key is its
@@ -680,17 +696,17 @@ fn the_recurrent_functions_call_their_operators() {
         )
     };
 
-    let trailed = meta_state(&config, tokens, true);
-    let (out, Recording { launches, .. }) = record(&[], || rule(Phase::Decode, &trailed));
+    let verifying = meta_state(&config, tokens, true);
+    let (out, Recording { launches, .. }) = record(&[], || rule(Phase::Decode, &verifying));
     assert_eq!(out.unwrap().dims(), [tokens, 4, 4]);
     assert_eq!(
         launches,
         [("gated_delta_rule", "gated_delta_rule".to_owned())]
     );
-    let (_, calls) = stated(|| rule(Phase::Decode, &trailed));
+    let (_, calls) = stated(|| rule(Phase::Decode, &verifying));
     assert_eq!(
         calls,
-        ["gated_delta_rule/decode Recurrent KeyValue slots 1"]
+        ["gated_delta_rule/decode Recurrent KeyValue token blocks true"]
     );
 
     let (out, Recording { launches, .. }) = record(&[], || rule(Phase::Prefill, &state));
@@ -700,112 +716,8 @@ fn the_recurrent_functions_call_their_operators() {
         [("gated_delta_rule", "gated_delta_rule".to_owned())]
     );
     let (_, calls) = stated(|| rule(Phase::Prefill, &state));
-    assert_eq!(calls, ["gated_delta_rule/prefill Chunked KeyValue slots 1"]);
-}
-
-/// A state that lends request slots: the convolution's window holds a row per draft and the
-/// rule a slot per row of a step, which each call states to the kernel that covers it; the
-/// built-in kernels compute neither.
-#[test]
-fn request_slots_state_their_window_and_their_slots() {
-    let drafted = Network {
-        axes: functional::StateAxes::ValueKey,
-        draft_tokens: 3,
-        ..config(4)
-    };
-    let channels = drafted.conv_channels();
-    let tokens = 8;
-
-    let state = State {
-        rows: [
-            meta(3, DType::U32),
-            meta(2, DType::U32),
-            meta(2, DType::U32),
-            meta(2, DType::U32),
-        ],
-        verify: Some((meta((2, 4), DType::U32), meta(2, DType::U32))),
-        ..meta_state(&drafted, tokens, false)
-    };
-
-    // A decode-phase batch leaves the window for a step that chooses; a prefill does not.
-    let convolution = |phase, dilation, activation| {
-        let window = if dilation == 1 {
-            state.clone()
-        } else {
-            // A dilation of three reads nine inputs back: a window of twelve rows.
-            State {
-                live: vec![meta((4, 12, channels), DType::BF16)],
-                checkpoint: vec![meta((4, 12, channels), DType::BF16)],
-                ..state.clone()
-            }
-        };
-        let (mixed, calls) = stated(|| {
-            functional::causal_conv1d(
-                &meta((tokens, channels), DType::BF16),
-                &meta((channels, 4), DType::BF16),
-                (dilation, activation),
-                &window.lent(batch(phase, 64, true)),
-                window.field(0),
-            )
-        });
-        mixed.unwrap();
-        calls[0].clone()
-    };
-    assert_eq!(
-        convolution(Phase::Decode, 1, true),
-        "causal_conv1d dilation 1 activation true stepwise true window 6 slots 4"
-    );
-    assert_eq!(
-        convolution(Phase::Prefill, 1, true),
-        "causal_conv1d dilation 1 activation true stepwise false window 6 slots 4"
-    );
-    assert_eq!(
-        convolution(Phase::Decode, 3, false),
-        "causal_conv1d dilation 3 activation false stepwise true window 12 slots 4"
-    );
-
-    let row = meta((tokens, channels), DType::BF16)
-        .reshape((tokens, channels / 4, 4))
-        .unwrap();
-    let heads = |first, heads| row.narrow(1, first, heads).unwrap();
-    let rule = || {
-        functional::gated_delta_rule(
-            &heads(0, 2),
-            &heads(2, 2),
-            &heads(4, 4),
-            &meta((tokens, 4), DType::BF16),
-            &meta((tokens, 4), DType::BF16),
-            &meta(4, DType::BF16),
-            &meta(4, DType::BF16),
-            functional::StateAxes::ValueKey,
-            &state.lent(batch(Phase::Decode, 64, true)),
-            state.field(1),
-        )
-    };
-    let (out, calls) = stated(rule);
-    out.unwrap();
     assert_eq!(
         calls,
-        ["gated_delta_rule/decode Recurrent ValueKey slots 4"]
+        ["gated_delta_rule/prefill Chunked KeyValue token blocks false"]
     );
-
-    // The built-in kernels refuse what they do not compute rather than compute the plain form.
-    let (refused, _) = record(&[], rule);
-    assert!(refused.is_err());
-
-    // A trail and request slots are two ways to keep a step's states: not both.
-    let both = State {
-        trail: meta_state(&drafted, tokens, true).trail,
-        ..state.clone()
-    };
-    let (refused, _) = record(&[], || {
-        functional::causal_conv1d(
-            &meta((tokens, channels), DType::BF16),
-            &meta((channels, 4), DType::BF16),
-            (1, true),
-            &both.lent(batch(Phase::Decode, 64, true)),
-            both.field(0),
-        )
-    });
-    assert!(refused.is_err());
 }

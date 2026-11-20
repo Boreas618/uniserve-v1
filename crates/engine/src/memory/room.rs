@@ -50,8 +50,7 @@ pub(crate) fn wanted(room: u64, lacking: u64) -> u64 {
 /// (`ModelRunner::divide_unreserved`), the rank's process aside: the fixed `regions`, the
 /// `slots` request slots' storages (`slot_bytes`), and the larger of the cache's fewest units
 /// (`least` units of `unit_bytes`) and what its first segment takes beside the planes made for
-/// every one of the `units` it numbers (`unsplit_bytes` a unit, `segment_bytes` a segment), with
-/// the state region's first segment (`state_segment_bytes`, zero for a model of no state).
+/// every one of the `units` it numbers (`unsplit_bytes` a unit, `segment_bytes` a segment).
 ///
 /// The units are what the rank numbers alone, before its host group agrees on the fewest of its
 /// ranks', so the figure bounds the agreed division from above.
@@ -60,7 +59,6 @@ pub(crate) fn fewest(
     slot_bytes: u64,
     (least, unit_bytes): (u32, u64),
     (units, unsplit_bytes, segment_bytes): (u32, u64, u64),
-    state_segment_bytes: u64,
 ) -> u64 {
     let fixed = regions
         .iter()
@@ -68,8 +66,7 @@ pub(crate) fn fewest(
         .saturating_add(slot_bytes);
     let first = u64::from(units)
         .saturating_mul(unsplit_bytes)
-        .saturating_add(segment_bytes)
-        .saturating_add(state_segment_bytes);
+        .saturating_add(segment_bytes);
     let least = u64::from(least).saturating_mul(unit_bytes);
     fixed.saturating_add(first.max(least))
 }
@@ -93,16 +90,14 @@ mod tests {
 
         // The planes of 100 units at 10 bytes and a segment of 2,000 pass 16 units of 100.
         assert_eq!(
-            fewest(&regions, 700, (16, 100), (100, 10, 2_000), 0),
+            fewest(&regions, 700, (16, 100), (100, 10, 2_000)),
             3_000 + 500 + 700 + 100 * 10 + 2_000
         );
         // The fewest units pass a first segment over few units.
         assert_eq!(
-            fewest(&regions, 700, (64, 100), (10, 1, 1_000), 0),
+            fewest(&regions, 700, (64, 100), (10, 1, 1_000)),
             3_000 + 500 + 700 + 64 * 100
         );
-        // A model's state region adds its first segment beside the cache's.
-        assert_eq!(fewest(&[], 0, (1, 1), (10, 1, 100), 50), 10 + 100 + 50);
     }
 
     /// The ask is the room the quota holds now and what the start lacks, together.

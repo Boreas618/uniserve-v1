@@ -1185,7 +1185,6 @@ impl MainProcess {
         }
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
-        let binding = Arc::clone(&engine.binding);
         let served = Arc::clone(&engine.served);
         let workers = engine.workers.clone();
         let limits = shaped.as_ref().map(|shaped| {
@@ -1199,7 +1198,6 @@ impl MainProcess {
                 &schedulers,
                 route.as_deref(),
                 &workers,
-                &binding,
                 &served,
                 generation,
                 &schedule,

@@ -20,11 +20,10 @@
 //! The session's layout, by region index: per group `g` its KV units (`kv-g`) and its slot rows
 //! (`slots-g`); the device buffers every group shares, which hold the sized classes (encoder
 //! outputs and media products); the host's KV pool when the deployment has a host tier; the host
-//! latent pool of stored trajectories; and for a model that keeps a recurrent state, per group
-//! `g` its state units (`state-g`), one checkpoint each, as a rank states its state region
-//! (`specs/engine-worker-port.md` §1.6). Its classes, in order: one per cache group of the model
-//! (class `c` is cache group `c`), each block one unit of its region, the encoder outputs, one per
-//! media product kind, and the stored trajectories.
+//! latent pool of stored trajectories. Its classes, in order: one per cache group of the model
+//! (class `c` is cache group `c`), each block one unit of its group's KV units, or for a model
+//! that keeps a recurrent state its state class's blocks of several units there; the encoder
+//! outputs, one per media product kind, and the stored trajectories.
 
 use engine::batch::Generations;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -104,7 +103,6 @@ const FEATURE_BYTES: u32 = 64;
 
 /// The bytes of a unit of each kind of region.
 const KV_UNIT: u64 = 4096;
-const STATE_UNIT: u64 = 1 << 20;
 const BUFFER_UNIT: u64 = 256;
 const LATENT_UNIT: u64 = 4096;
 
@@ -121,9 +119,6 @@ pub(crate) struct Deployment {
     /// The KV units of each group's region, and of the host's KV pool (0: no host tier).
     kv_units: u32,
     host_units: u32,
-    /// The checkpoints of each group's state region, for a model that keeps a recurrent state;
-    /// `None`: two per request slot, which no load of a case runs short of.
-    state_units: Option<u32>,
     /// The decoded tokens between two checkpoints of a request's recurrent state
     /// (`KvCacheConfig::state_interval`).
     state_interval: NonZeroU32,
@@ -173,7 +168,6 @@ impl Deployment {
             drafts: 0,
             kv_units: 256,
             host_units: 0,
-            state_units: None,
             state_interval: proto::config::DEFAULT_STATE_INTERVAL,
             latent_units: 1 << 12,
             slots: 8,
@@ -309,13 +303,6 @@ impl Deployment {
         self
     }
 
-    /// The checkpoints of each group's state region, for a model that keeps a recurrent state:
-    /// a region of its own beside the KV region, one checkpoint a unit.
-    pub(crate) fn state_units(mut self, units: u32) -> Self {
-        self.state_units = Some(units);
-        self
-    }
-
     /// The decoded tokens between two checkpoints of a request's recurrent state.
     pub(crate) fn state_interval(mut self, tokens: NonZeroU32) -> Self {
         self.state_interval = tokens;
@@ -412,7 +399,7 @@ impl Deployment {
             None => fake,
         };
         let fake = match self.class_of(|kind| kind.is_state()) {
-            Some(class) => fake.with_checkpoints(class),
+            Some(class) => fake.with_checkpoints(class, BLOCK),
             None => fake,
         };
         let rule = Arc::new(Mutex::new(Rule {
@@ -531,54 +518,31 @@ impl Deployment {
             self.latent_units,
         ));
 
-        // Per group, the state region of a model that keeps a recurrent state: no unit reserved,
-        // as a rank states it.
-        let state_class = self.class_of(|kind| kind.is_state());
-        let state_regions: Vec<u8> = match state_class {
-            Some(_) => (0..self.groups.len())
-                .map(|at| {
-                    regions.push(region(
-                        format!("state-{at}"),
-                        Tier::Device,
-                        STATE_UNIT,
-                        0,
-                        self.state_units.unwrap_or(2 * self.slots),
-                    ));
-                    index(regions.len() - 1)
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-
-        // A KV block is one unit of its region, a checkpoint one of the state region; a sized
-        // block states its units when it is asked for. A recurrent state's class holds its live
-        // state in the slot, as a rank states it.
-        let class = |units, host, state_in_slot| Class {
+        // A KV block is one unit of its region, a recurrent state's block too; a sized block
+        // states its units when it is asked for.
+        let class = |units, host| Class {
             units,
             host,
-            state_in_slot,
             tensors: [0; 32],
             encoding: [0; 32],
         };
         let mut classes: Vec<Class> = self
             .cache
             .iter()
-            .map(|(kind, _)| class(1, host.map(|host| (host, 1)), kind.is_state()))
+            .map(|_| class(1, host.map(|host| (host, 1))))
             .collect();
         // The class of encoder outputs, then one per product of a video deployment's pipeline;
         // a token deployment holds no product.
-        classes.push(class(0, None, false));
-        classes.extend(self.products().map(|_| class(0, None, false)));
-        classes.push(class(0, Some((latents, 0)), false));
+        classes.push(class(0, None));
+        classes.extend(self.products().map(|_| class(0, None)));
+        classes.push(class(0, Some((latents, 0))));
         let trajectory = index(classes.len() - 1);
 
         let groups = (0..self.groups.len())
             .map(|at| {
                 let kv = index(2 * at);
                 let per_class = (0..classes.len()).map(|class| {
-                    if Some(class) == state_class.map(usize::from) {
-                        vec![state_regions[at]]
-                    } else if class < self.cache.len() {
+                    if class < self.cache.len() {
                         vec![kv]
                     } else if class < usize::from(trajectory) {
                         vec![buffers]

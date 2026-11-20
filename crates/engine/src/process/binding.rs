@@ -15,8 +15,7 @@
 //!
 //! - **At a batch boundary**: binding a redistribution's weights in place
 //!   ([`WeightBinding::commit_experts`]), suspending and restoring the graph pools, releasing and
-//!   creating the KV planes' segments, and the kernels the cache and the state launch, each
-//!   rank's from the generation its graphs serve ([`WeightBinding::set_kernels`]). A control
+//!   creating the KV planes' segments. A control
 //!   operation is ordered against its own worker's jobs only, so the engine first pauses the
 //!   schedulers whose batches read what changes: every rank of a group then changes between the
 //!   same two batches.
@@ -99,7 +98,6 @@ use crate::memory::division::{self, process_bytes};
 use crate::memory::graph_pool::{GraphPool, Usage};
 use crate::memory::reload::{MetaWeights, Reload, paired};
 use crate::memory::room::{self, DeviceRoom};
-use crate::memory::state::StateMemory;
 use crate::memory::weights::WeightStore;
 use crate::worker::completion::Status;
 use nn::WeightKey;
@@ -194,8 +192,6 @@ pub(crate) struct Rank {
     pub weights: Arc<WeightStore>,
     /// The rank's KV cache, on a rank that keeps one.
     pub cache: Option<Arc<Mutex<KvCacheMemory>>>,
-    /// The rank's recurrent state, for a model that keeps one.
-    pub state: Option<Arc<Mutex<StateMemory>>>,
     /// The device's graph, scratch and resident pools.
     pub graphs: Arc<Mutex<GraphPool>>,
     /// A stream of the device that only the weight binding's control operations issue on: the
@@ -587,7 +583,7 @@ fn kept_beside(table: &CacheTable, unit_bytes: u64, epoch: u64, excess: u64) -> 
 }
 
 /// What `cache`'s memory of the device region `region` is made of and how many of its segments
-/// exist: its KV planes or its state units (`KvCacheMemory::segment_table`); none for memory that
+/// exist: its KV planes (`KvCacheMemory::segment_table`); none for memory that
 /// is not split or a region that is none of the cache's.
 fn segment_table(cache: &KvCacheMemory, region: u8) -> Option<CacheTable> {
     cache.segment_table(region).map(|(table, _)| table)
@@ -1440,7 +1436,7 @@ impl WeightBinding {
 
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
     /// of the worker groups `groups`, which state the device region `region` (the buffer pool's
-    /// number of a KV region or a state region), unmaps the segments of its memory of the region
+    /// number of a KV region), unmaps the segments of its memory of the region
     /// from `first` on and ends its retention of them. The head has withdrawn them, so no
     /// region holds a unit of them and no job addresses them. Segments given back already are
     /// not given back twice. Returns, for this process (`None`) and each peer that holds such
@@ -1908,7 +1904,7 @@ impl WeightBinding {
     }
 
     /// The ranks' side of a sleep (module documentation): the graph pools are suspended and every
-    /// segment of every rank's KV planes and state units is released. Returns each rank's segment
+    /// segment of every rank's KV planes is released. Returns each rank's segment
     /// table of its KV region.
     ///
     /// # Errors
@@ -1954,154 +1950,49 @@ impl WeightBinding {
         lock(&graphs).open_region(runner, generation, bytes)
     }
 
-    /// Lays out, on the rank whose worker is `worker`, the recurrent state of `config` for
-    /// kernel generation `generation` beside the serving one, from the rank's resident pool
-    /// (`StateMemory::prepare`): what a shape whose options lay the state out otherwise computes
-    /// over. It is given back with the generation's regions ([`Self::commit_regions`],
-    /// [`Self::release_regions`]).
-    ///
-    /// # Errors
-    ///
-    /// A worker of no rank of this process or a rank that keeps no state, another generation's
-    /// state laid out, or a pool or a quota that cannot hold the buffers.
-    pub(crate) fn open_states(
-        &self,
-        worker: &Arc<Worker>,
-        generation: u64,
-        config: crate::memory::state::StateConfig,
-    ) -> Result<()> {
-        let rank = self
-            .ranks
-            .iter()
-            .map(|rank| lock(rank))
-            .find(|rank| {
-                rank.worker
-                    .upgrade()
-                    .is_some_and(|held| Arc::ptr_eq(&held, worker))
-            })
-            .ok_or(Error::State("the worker serves no rank of this process"))?;
-        let graphs = Arc::clone(&rank.graphs);
-        let state = rank
-            .state
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or(Error::State("the rank keeps no recurrent state"))?;
-        drop(rank);
-
-        let mut pool = lock(&graphs);
-        lock(&state).prepare(generation, config, pool.allocator())
-    }
-
     /// Kernel generation `generation` committed: on every rank of this process, each region it
     /// mapped becomes its runner's and the replaced one is given back
-    /// (`GraphPool::commit_regions`), and so are the buffers of the recurrent state its switch
-    /// replaced (`StateMemory::commit`). A peer gives its own back as its process commits.
+    /// (`GraphPool::commit_regions`). A peer gives its own back as its process commits.
     ///
     /// # Errors
     ///
     /// The first pool's refusal; every rank's are given back all the same.
     pub(crate) fn commit_regions(&self, generation: u64) -> Result<()> {
-        self.each_pool(|pool, state| {
-            let regions = pool.commit_regions(generation);
-            let states = match state {
-                Some(state) => lock(state).commit(generation, pool.allocator()),
-                None => Ok(()),
-            };
-            regions.and(states)
-        })
+        self.each_pool(|pool| pool.commit_regions(generation))
     }
 
     /// Gives back every region kernel generation `generation` mapped on this process's ranks
-    /// (`GraphPool::release_regions`), and the recurrent state it laid out
-    /// (`StateMemory::release`).
+    /// (`GraphPool::release_regions`).
     ///
     /// # Errors
     ///
     /// The first pool's refusal; every rank's are given back all the same.
     pub(crate) fn release_regions(&self, generation: u64) -> Result<()> {
-        self.each_pool(|pool, state| {
-            let regions = pool.release_regions(generation);
-            let states = match state {
-                Some(state) => lock(state).release(generation, pool.allocator()),
-                None => Ok(()),
-            };
-            regions.and(states)
-        })
+        self.each_pool(|pool| pool.release_regions(generation))
     }
 
     /// Gives back every region a kernel generation before `generation` mapped on this process's
-    /// ranks (`GraphPool::release_regions_before`), and the recurrent state it laid out
-    /// (`StateMemory::release_before`).
+    /// ranks (`GraphPool::release_regions_before`).
     ///
     /// # Errors
     ///
     /// The first pool's refusal; every rank's are given back all the same.
     pub(crate) fn release_regions_before(&self, generation: u64) -> Result<()> {
-        self.each_pool(|pool, state| {
-            let regions = pool.release_regions_before(generation);
-            let states = match state {
-                Some(state) => lock(state).release_before(generation, pool.allocator()),
-                None => Ok(()),
-            };
-            regions.and(states)
-        })
+        self.each_pool(|pool| pool.release_regions_before(generation))
     }
 
-    /// Calls `operation` on every rank's graph pool, with the rank's recurrent state, whatever
-    /// an earlier one returned, and returns the first error. The pool is locked before the
-    /// state.
-    fn each_pool(
-        &self,
-        operation: impl Fn(&mut GraphPool, Option<&Arc<Mutex<StateMemory>>>) -> Result<()>,
-    ) -> Result<()> {
+    /// Calls `operation` on every rank's graph pool, whatever an earlier one returned, and
+    /// returns the first error.
+    fn each_pool(&self, operation: impl Fn(&mut GraphPool) -> Result<()>) -> Result<()> {
         let mut first = Ok(());
         for rank in &self.ranks {
-            let (graphs, state) = {
-                let rank = lock(rank);
-                (
-                    Arc::clone(&rank.graphs),
-                    rank.state.as_ref().map(Arc::clone),
-                )
-            };
-            let result = operation(&mut lock(&graphs), state.as_ref());
+            let graphs = Arc::clone(&lock(rank).graphs);
+            let result = operation(&mut lock(&graphs));
             if first.is_ok() {
                 first = result;
             }
         }
         first
-    }
-
-    /// Has each rank's state launch its own work from the generation the rank's
-    /// graphs serve, from the rank's next job on: what the engine does after it switched or
-    /// rolled back a generation, since no worker job sets it. Each rank takes its own device's
-    /// generation, whose kernels its context loaded.
-    ///
-    /// # Errors
-    ///
-    /// When a rank's worker is gone, or a peer's failure.
-    pub(crate) fn set_kernels(&self) -> Result<()> {
-        let responses = self.ask_peers(None, || DataOperation::SetKernels)?;
-        let here = self.set_kernels_here();
-        both(here, decode_responses::<()>(responses)).map(drop)
-    }
-
-    /// [`Self::set_kernels`] on this process's ranks.
-    fn set_kernels_here(&self) -> Result<()> {
-        self.each("setting the state's kernels", |_, rank| {
-            let state = rank.state.as_ref().map(Arc::clone);
-
-            Box::new(move |runners: &mut [Box<dyn Runner>]| {
-                // Every runner of a device serves one generation: the switch moves them together.
-                let Some(kernels) = runners.first().map(|runner| runner.graphs().kernels()) else {
-                    return Ok(());
-                };
-                if let Some(state) = state {
-                    lock(&state).set_kernels(kernels);
-                }
-                Ok(())
-            })
-        })?;
-        Ok(())
     }
 
     /// Pairs a redistribution of the routed experts: checks `orders`, states what each rank needs,

@@ -28,13 +28,12 @@
 //! candidates, the drafts) shapes the runners otherwise: [`kernels`] measures every runner's
 //! shape under them (`Worker::measure`), compiles and loads the modules their buckets launch
 //! beside the serving ones, makes the room their graphs and storage take beside what serves, maps
-//! a region for a shape whose peak the runner's region does not hold, lays out the recurrent state
-//! of a shape whose options lay it out otherwise beside the serving one
-//! (`WeightBinding::open_states`), and has every worker prepare the shapes, whose every bucket its
-//! capture thread captures. Such a generation switches whole, at the boundary its schedule
-//! switches at, with every scheduler's limits ([`Message::SetGraphs`]), every slot's state moving into the
-//! state laid out for it; its commit releases the regions and the state it replaced, and its
-//! rollback, which moves the slots' state back, the ones it mapped.
+//! a region for a shape whose peak the runner's region does not hold, and has every worker
+//! prepare the shapes, whose every bucket its capture thread captures. Such a generation switches
+//! whole, at the boundary its schedule switches at, with every scheduler's limits
+//! ([`Message::SetGraphs`]); a request's recurrent state is blocks of the cache's pool, which
+//! every shape addresses alike. Its commit releases the regions it replaced, and its rollback the
+//! ones it mapped.
 //!
 //! The ranks of the epoch's peers switch, commit and roll back with this process's, in the order
 //! of every group's jobs, through the node's route (`Route::switch`); each peer prepares from its
@@ -282,14 +281,11 @@ fn shaped_keys(
 /// options, and for each runner the region its shape computes in with the bytes of a replay's
 /// input values. A shape whose peak its runner's region holds computes there; any other in a
 /// region of its own, which `binding` maps on the runner's device for `generation` until the
-/// generation commits, which replaces the runner's region with it, or is given back. A shape
-/// that lays the recurrent state out otherwise computes over the state `binding` lays out for
-/// it on the rank (`WeightBinding::open_states`), which the commit makes the rank's.
+/// generation commits, which replaces the runner's region with it, or is given back.
 ///
 /// # Errors
 ///
-/// A region or a state the device or its quota cannot map: the regions and the state mapped
-/// before it are given back.
+/// A region the device or its quota cannot map: the regions mapped before it are given back.
 fn regions(
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
@@ -326,20 +322,6 @@ fn regions(
                 None
             };
             regions.push((region, shape.values));
-
-            // A shape whose options lay the recurrent state out otherwise computes over the
-            // state laid out for it beside the serving one, from the rank's resident pool.
-            if let Some(config) = &shape.state {
-                let opened = binding.open_states(worker, generation, config.clone());
-                if let Err(error) = &opened
-                    && let Err(released) = binding.release_regions(generation)
-                {
-                    tracing::warn!(%error, %released, generation, "a region was not given back");
-                }
-                opened.with_context(|| {
-                    format!("laying out the recurrent state of runner {index}'s shape")
-                })?;
-            }
         }
         reshapes.push(Some(Arc::new(Reshape {
             options: options.runners.clone(),
@@ -640,8 +622,8 @@ const SWITCHED_TOGETHER: usize = 16;
 /// included), in the order the first worker's capture thread takes them, a few buckets per job
 /// that every rank takes between the same two batches (`Route::switch_buckets`); a bucket that
 /// keeps its graph switches with them. Once every bucket switched, the workers switch to the
-/// generation whole at one boundary: their eager forwards launch its kernels, every rank's cache
-/// and state launch their own work from it, and its trial begins. The control thread's route
+/// generation whole at one boundary: their eager forwards launch its kernels and its trial
+/// begins. The control thread's route
 /// instance switches after.
 ///
 /// A generation of other graph options switches whole ([`switch_whole`]): `limits` are its
@@ -652,31 +634,18 @@ const SWITCHED_TOGETHER: usize = 16;
 /// A device that did not switch or whose capture failed, or a scheduler that refused the
 /// schedule: the switch is rolled back, so every scheduler serves its previous schedule and every
 /// worker the generation that served (the prepared one is given back), and the stamps are the
-/// previous generation's; or a rank whose cache and state did not take the kernels, with the
-/// switch made.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a switch moves the schedulers, the ranks, their memories and the stamps together"
-)]
+/// previous generation's.
 pub(crate) fn switch(
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
     workers: &[Arc<Worker>],
-    binding: &WeightBinding,
     served: &Generations,
     generation: u64,
     schedule: &Option<registry::Module>,
     limits: Option<(&Arc<GraphLimits>, &Arc<GraphLimits>)>,
 ) -> Result<()> {
     if let Some(limits) = limits {
-        return switch_whole(
-            schedulers,
-            route,
-            binding,
-            served,
-            (generation, schedule),
-            limits,
-        );
+        return switch_whole(schedulers, route, served, (generation, schedule), limits);
     }
     let kept = served.schedule();
     let set = at_boundary(schedulers, || {
@@ -718,7 +687,7 @@ pub(crate) fn switch(
 
     // The kernels follow bucket by bucket, then whole; a failure there returns every scheduler
     // and every rank to what served before the switch.
-    let kernels = switch_kernels(route, workers, binding, generation);
+    let kernels = switch_kernels(route, workers, generation);
     if let Err(failure) = kernels {
         let back = at_boundary(schedulers, || {
             let devices = ended(
@@ -753,7 +722,6 @@ pub(crate) fn switch(
 fn switch_whole(
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
-    binding: &WeightBinding,
     served: &Generations,
     (generation, schedule): (u64, &Option<registry::Module>),
     (next, kept): (&Arc<GraphLimits>, &Arc<GraphLimits>),
@@ -838,21 +806,13 @@ fn switch_whole(
         }
         return Err(failure.context(format!("switching to generation {generation}")));
     }
-
-    binding
-        .set_kernels()
-        .with_context(|| format!("the ranks' memories under generation {generation}"))
+    Ok(())
 }
 
 /// The kernels' half of [`switch`]: each bucket as every rank installed it, then the generation
 /// whole. Nothing when no worker of this process prepared the generation, which then changes no
 /// kernel.
-fn switch_kernels(
-    route: Option<&Route>,
-    workers: &[Arc<Worker>],
-    binding: &WeightBinding,
-    generation: u64,
-) -> Result<()> {
+fn switch_kernels(route: Option<&Route>, workers: &[Arc<Worker>], generation: u64) -> Result<()> {
     let Some(route) = route else {
         return Ok(());
     };
@@ -874,9 +834,7 @@ fn switch_kernels(
         vec![route.switch(generation)],
         &format!("switching to generation {generation}"),
     )?;
-    binding
-        .set_kernels()
-        .with_context(|| format!("the ranks' memories under generation {generation}"))
+    Ok(())
 }
 
 /// Ends the trial of generation `generation` in its favour (`Commit`): every worker releases the
@@ -920,8 +878,8 @@ pub(crate) fn commit(
 
 /// Ends the trial of generation `generation` against it (`Rollback`): at one batch boundary every
 /// worker serves `kept`, the generation the trial kept, again and releases `generation`'s
-/// graphs, the batches formed from here on carry `kept`, every rank's cache and state launch
-/// their own work from it, and every scheduler serves the schedule it kept again.
+/// graphs, the batches formed from here on carry `kept`, and every scheduler serves the schedule
+/// it kept again.
 ///
 /// A generation of other graph options rolls the runners' shapes back with it, and every
 /// scheduler forms its batches within `limits`, the kept generation's, from the boundary on; the
@@ -930,7 +888,7 @@ pub(crate) fn commit(
 /// # Errors
 ///
 /// A device that did not roll back, which has no consistent generation, so the epoch must end;
-/// a rank whose memories did not take the kernels; a scheduler that stopped or whose previous
+/// a region or a model not given back; a scheduler that stopped or whose previous
 /// schedule faults again. Each part is done whatever another did.
 pub(crate) fn rollback(
     schedulers: &[Sender<Message>],
@@ -948,9 +906,6 @@ pub(crate) fn rollback(
         served.set_kernels(kept);
         served.set_schedule(kept);
 
-        let memories = binding
-            .set_kernels()
-            .with_context(|| format!("the ranks' memories under generation {kept}"));
         let shaped = match limits {
             Some(limits) => ask(schedulers, |reply| {
                 Message::SetGraphs(Arc::clone(limits), reply)
@@ -966,12 +921,7 @@ pub(crate) fn rollback(
         let models = binding
             .release_models(generation)
             .with_context(|| format!("giving back the models of generation {generation}"));
-        devices
-            .and(memories)
-            .and(shaped)
-            .and(schedules)
-            .and(regions)
-            .and(models)
+        devices.and(shaped).and(schedules).and(regions).and(models)
     })
 }
 

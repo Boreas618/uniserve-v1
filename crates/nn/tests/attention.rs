@@ -394,10 +394,10 @@ fn batch(phase: Phase, slots: &[u32], seq_lens: &[u32], offsets: &[u32]) -> Toke
         token_history: None,
         state_offsets: None,
         state_lens: None,
-        state_slots: None,
+        state_blocks: None,
         checkpoints: None,
-        state_indices: None,
-        num_accepted: None,
+        checkpoint_blocks: None,
+        token_blocks: None,
     }
 }
 
@@ -802,10 +802,10 @@ fn meta_batch(phase: Phase, tokens: usize) -> TokenBatch {
         token_history: None,
         state_offsets: None,
         state_lens: None,
-        state_slots: None,
+        state_blocks: None,
         checkpoints: None,
-        state_indices: None,
-        num_accepted: None,
+        checkpoint_blocks: None,
+        token_blocks: None,
     }
 }
 
