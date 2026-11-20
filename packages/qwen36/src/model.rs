@@ -63,8 +63,7 @@ impl DecoderLayer {
                     kv_heads: config.num_key_value_heads,
                     head_dim: config.head_dim,
                     max_kv_len: config.max_position_embeddings,
-                }
-                .split(mesh.tensor)?,
+                },
                 eps,
             )?),
             LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(

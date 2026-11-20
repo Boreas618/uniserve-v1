@@ -111,6 +111,16 @@ impl TextConfig {
         }
     }
 
+    /// The key/value heads a rank the mesh `mesh` places holds of an attention layer: its block
+    /// of them, or the one head consecutive ranks share when the tensor split exceeds them
+    /// (`Split::over`); none for a split that neither divides nor replicates them, which the
+    /// layers refuse when they open.
+    pub fn kv_heads(&self, mesh: &DeviceMesh) -> usize {
+        mesh.tensor
+            .over(self.num_key_value_heads)
+            .map_or(0, |kv| self.num_key_value_heads / kv.parts as usize)
+    }
+
     /// The bytes one token's keys and values take over the attention layers among `layers` on
     /// the rank `mesh` places, in elements of `element` bytes.
     pub fn attention_bytes(
@@ -119,9 +129,11 @@ impl TextConfig {
         mesh: &DeviceMesh,
         element: usize,
     ) -> usize {
-        let kv_heads = self.num_key_value_heads / mesh.tensor.parts as usize;
-
-        self.layers_of(layers, LayerType::FullAttention) * 2 * kv_heads * self.head_dim * element
+        self.layers_of(layers, LayerType::FullAttention)
+            * 2
+            * self.kv_heads(mesh)
+            * self.head_dim
+            * element
     }
 
     /// The bytes one request's state takes over the gated delta layers among `layers` on the
