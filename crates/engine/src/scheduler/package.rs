@@ -523,9 +523,22 @@ impl Scheduler {
         Schedule::new(Some(module.clone()), fuel).map(drop)
     }
 
-    /// The groups a schedule sees: those whose workers serve a phase, by their index in the
-    /// scheduler's groups.
+    /// The groups a schedule sees: those whose workers serve a request's first placed phase
+    /// (`Phase::Prefill` for token requests, `Phase::Denoise` for video requests; falling back to
+    /// any group serving a phase when none serves either, such as a decode-only test fixture), by
+    /// their index in the scheduler's groups. Auxiliary groups (e.g. a split `text_encoder` or
+    /// `video_decoder` group) are placed by [`Scheduler::admit`] alongside the request's primary
+    /// group and cannot accept a waiting request's first phase.
     fn scheduled_groups(&self) -> Vec<usize> {
+        let primary: Vec<usize> = (0..self.groups.len())
+            .filter(|&index| {
+                let group = &self.groups[index];
+                group.serves(Phase::Prefill) || group.serves(Phase::Denoise)
+            })
+            .collect();
+        if !primary.is_empty() {
+            return primary;
+        }
         (0..self.groups.len())
             .filter(|&index| self.groups[index].capacity.phases != 0)
             .collect()
@@ -583,11 +596,26 @@ impl Scheduler {
         }
     }
 
-    /// The queue number of the group that holds running `request`: the group of its first
-    /// placed phase.
+    /// The queue number of the group that holds running `request`: the group of its primary phase
+    /// (`Phase::Denoise` for video requests, `Phase::Prefill` for token requests) in `groups`,
+    /// falling back to the first placed phase held by a group in `groups` so an auxiliary stage
+    /// (such as a split text encoder) does not hide the primary group.
     fn holder(request: &Request, groups: &[usize], all: &[super::WorkerGroup]) -> Option<usize> {
-        let held = request.placement.iter().flatten().next()?;
-        groups.iter().position(|&index| all[index].id() == *held)
+        let primary = if request.is_video() {
+            request.placement[Phase::Denoise.index()]
+        } else {
+            request.placement[Phase::Prefill.index()]
+        };
+        if let Some(held) = primary
+            && let Some(position) = groups.iter().position(|&index| all[index].id() == held)
+        {
+            return Some(position);
+        }
+        request
+            .placement
+            .iter()
+            .flatten()
+            .find_map(|held| groups.iter().position(|&index| all[index].id() == *held))
     }
 
     /// The positions `group`'s free device memory still holds: the units its first cache class's
