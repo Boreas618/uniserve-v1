@@ -1,0 +1,57 @@
+# Property list of Requests (specs/core.md §6.2).
+
+[[property]]
+id = "Q1"
+file = "RequestsSafety.tla"
+name = "Tokens originate from completed launched steps"
+kind = "safety"
+statement = """A token enters a request's record only from a step launched by the scheduler \
+for that request that completed on every rank."""
+formulas = ["Q1_TokenFromCompletedStep"]
+violated_by = ["PartialRankCommit", "UnlaunchedToken", "WrongRequestToken"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/RequestsStep.tla"
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+
+[[property]]
+id = "Q2"
+file = "RequestsSafety.tla"
+name = "Append-only committed tokens"
+kind = "safety"
+statement = "Committed tokens in a request's record only ever grow by appending at the end."
+formulas = ["Q2_TokensAppendOnly"]
+violated_by = ["OverwriteToken", "TruncateTokensOnLoss"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/RequestsStep.tla"
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+
+[[property]]
+id = "Q3"
+file = "RequestsSafety.tla"
+name = "Record position aligned with committed context"
+kind = "safety"
+statement = """The position a request's record claims to have reached is committed in its \
+context and durable blocks."""
+formulas = ["Q3_PositionCommitted"]
+violated_by = ["RecordBeforeContext", "DropBlocksOnLoss"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/RequestsStep.tla"
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+
+[[property]]
+id = "Q4"
+file = "RequestsSafety.tla"
+name = "Resumable continuation record across engine loss"
+kind = "safety+liveness"
+statement = """After an engine is lost, every running request's record retains its prompt, \
+seed, committed tokens, and committed position with no dangling volatile step, and under \
+fairness a replacement engine resumes and finishes every running request."""
+formulas = ["Q4_ResumableAfterLoss", "RequestsFinish", "EngineRecovers"]
+violated_by = ["DropSeedOnLoss", "DropBlocksOnLoss", "KeepStepOnLoss", "TruncateTokensOnLoss"]
+status = "proved_safety_checked_liveness"
+assumes = ["Design", "Sizes"]
+proof = "proof/RequestsStep.tla"
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
