@@ -136,10 +136,21 @@ def forward_time(directory: Path, repository: Path) -> Path:
     return crate
 
 
+#: Non-default ``register(...)`` arguments for packages whose registration takes
+#: a parameter.
+PACKAGE_ARGS: dict[str, str] = {
+    "chunked-rms-norm": "1024",
+}
+
+
 def mains(*registered: str) -> str:
     """The `main` of a deployment that registers the packages `registered`."""
-    body = "".join(f"    {name}::register();\n" for name in registered)
-    return f"fn main() {{\n{body}}}\n"
+    lines = []
+    for name in registered:
+        crate = name.replace("-", "_")
+        args = PACKAGE_ARGS.get(name, "")
+        lines.append(f"    {crate}::register({args});\n")
+    return f"fn main() {{\n{''.join(lines)}}}\n"
 
 
 def dependencies(repository: Path, *names: str) -> dict[str, Any]:
@@ -185,7 +196,7 @@ def compose(
         server.package,
         current,
         dependencies=stated,
-        main=mains(*(name.replace("-", "_") for name in registered)),
+        main=mains(*registered),
     )
     return admin.run(server)
 
