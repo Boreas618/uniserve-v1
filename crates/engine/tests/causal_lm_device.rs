@@ -519,7 +519,7 @@ impl Bench {
             if rehearse {
                 rehearsal
                     .graphs()
-                    .rehearse(&*rehearsal, &bucket, &serving)?;
+                    .rehearse(&*rehearsal, &bucket, &serving, false)?;
             }
             let graph = capture.graphs().capture(&*capture, &bucket, &serving)?;
             runner
@@ -616,7 +616,7 @@ impl Bench {
                 .graphs()
                 .examine(&*capture, &bucket, None, None, &next)?;
             if rehearse {
-                rehearsal.graphs().rehearse(&*rehearsal, &bucket, &next)?;
+                rehearsal.graphs().rehearse(&*rehearsal, &bucket, &next, false)?;
             }
             let graph = capture.graphs().capture(&*capture, &bucket, &next)?;
             graphs.install(&bucket, number, Some(graph))?;

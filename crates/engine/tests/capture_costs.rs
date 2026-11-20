@@ -262,7 +262,7 @@ fn capture_bucket(
 
     let began = Instant::now();
     if captured && rehearse {
-        rehearsal.graphs().rehearse(rehearsal, bucket, kernels)?;
+        rehearsal.graphs().rehearse(rehearsal, bucket, kernels, false)?;
     }
     let rehearsed = began.elapsed();
 
@@ -483,4 +483,68 @@ fn print_steps(phase: &str, alone: &mut [Duration], beside: &mut [Duration]) {
         beside_median,
         beside_p99,
     );
+}
+
+/// A warm-up's rehearsal runs in the runner's own region and adds no device memory beside it,
+/// so the warm-up's growth beside the storage a quota holds is the graphs' executables alone; a
+/// rehearsal beside a serving generation takes a region of its own as large as the runner's.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_warm_up_rehearses_in_the_runner_s_region_and_an_update_in_its_own() -> TestResult {
+    let mut kernels = Kernels::open()?;
+    let profiled = LayeredRunner {
+        model: Arc::new(Layered::meta()),
+        graphs: Graphs::meta(Arc::new(Generation::new(0)), INPUTS),
+    };
+    profiled.graphs.profile_run(&profiled)?;
+    let keys = profiled.graphs.keys();
+    let serving = kernels.generation(1, &keys)?;
+
+    let stream = Stream::new(DEVICE)?;
+    let bytes = profiled.graphs.peak() as usize;
+    let region = DeviceAllocation::linear(DEVICE, bytes)?;
+    let range = DeviceRange::new(
+        platform::DevicePtr::from_address(region.address()),
+        region.len(),
+    );
+    let runner = LayeredRunner {
+        model: Arc::new(Layered::on_device(&stream)?),
+        graphs: Graphs::new(
+            stream.clone(),
+            Arc::clone(&serving),
+            range,
+            INPUTS,
+            profiled.graphs.input_peak(),
+            2,
+        )?,
+    };
+    runner.graphs.profile_run(&runner)?;
+    let rehearsal = runner.capturer(runner.graphs.rehearsal()?)?;
+    let bucket = runner.buckets()[0];
+    let free = || stream.device().memory_info().map(|memory| memory.free);
+
+    // At warm-up, nothing replays beside the rehearsal: it writes the runner's region.
+    let before = free()?;
+    rehearsal
+        .graphs()
+        .rehearse(&*rehearsal, &bucket, &serving, true)?;
+    let alone = before.saturating_sub(free()?);
+
+    // Beside a serving generation, its region is its own until it is released.
+    let before = free()?;
+    rehearsal
+        .graphs()
+        .rehearse(&*rehearsal, &bucket, &serving, false)?;
+    let beside = before.saturating_sub(free()?);
+    rehearsal.graphs().release_rehearsal();
+
+    assert!(
+        alone < bytes as u64,
+        "a warm-up rehearsal took {alone} bytes beside the runner's {bytes}-byte region"
+    );
+    assert!(
+        beside >= bytes as u64,
+        "a rehearsal beside serving took {beside} bytes for a {bytes}-byte region"
+    );
+    Ok(())
 }

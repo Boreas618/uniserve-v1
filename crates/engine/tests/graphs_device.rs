@@ -458,7 +458,7 @@ fn capture_examined(
         return Ok(None);
     }
     if rehearse {
-        rehearsal.graphs().rehearse(rehearsal, bucket, kernels)?;
+        rehearsal.graphs().rehearse(rehearsal, bucket, kernels, false)?;
     }
     let graph = capture.graphs().capture(capture, bucket, kernels)?;
     rehearsal.graphs().release_rehearsal();
