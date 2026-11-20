@@ -21,7 +21,7 @@ data_parallel_size = 5
 
 [package.metadata.uniserve.admin_config]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 join = 29711
 
 [package.metadata.uniserve.kv_cache_config]

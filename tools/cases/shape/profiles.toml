@@ -7,49 +7,49 @@ root = "."
 
 [servers.shape-one-host]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/host-removed"]
 
 [servers.shape-pd]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp1dp6"]
 
 [servers.shape-1p5d]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/1p5d"]
 
 [servers.shape-2p4d]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/2p4d"]
 
 [servers.shape-3p3d]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/3p3d"]
 
 [servers.shape-4p2d]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/4p2d"]
 
 [servers.shape-5p1d]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/5p1d"]
 
 [servers.shape-dep6]
 host = "127.0.0.1"
-port = 18790
+port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/dep6"]
 
