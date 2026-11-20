@@ -4713,7 +4713,7 @@ mod tests {
         let handle = host
             .checkpoint_tensor(0, "layers.0.mlp.down_proj.weight", 0, Split::WHOLE)
             .expect("a weight the first open read");
-        assert_eq!(host.tensor(handle).unwrap().dims(), [2, 3]);
+        assert_eq!(host.brought(handle, None).unwrap().dims(), [2, 3]);
 
         // A weight the first open did not read needs the loader a reopened host has none of.
         let refused = host.checkpoint_tensor(0, "layers.1.mlp.down_proj.weight", 0, Split::WHOLE);
