@@ -1,0 +1,735 @@
+//! Single-process Blackwell (`sm_100a`) NVSwitch `multimem` All-Reduce fast path
+//! for [`super::Communicator`].
+//!
+//! Operates transparently on arbitrary non-multicast user buffers by staging
+//! through compact per-communicator multicast windows (`34 MiB` per GPU):
+//!
+//! - `<= 2.5 MiB`: fixed 32-CTA ping-pong 1-shot (`uniserve_ar_oneshot_{f32,bf16}`)
+//!   with one per-CTA `u64` `multimem.red.release.sys` barrier and zero exit
+//!   barrier or `multimem.st` traffic.
+//! - `2.5 MiB < bytes <= 24 MiB`: fixed 128-CTA 2x-unrolled per-CTA 2-shot
+//!   (`uniserve_ar_twoshot_{f32,bf16}`) on a disjoint `24 MiB` multicast window
+//!   and separate barrier flag slice (`flag[64..192]`).
+//!
+//! Arbitrary mixed-size call sequences, eager launches, and CUDA graph capture /
+//! replay are race-free without host synchronization or barrier resets between
+//! calls. Non-eligible calls (other dtypes, non-`Sum` ops, unaligned pointers or
+//! counts, or payloads above `24 MiB`) return `Ok(false)` so the communicator
+//! delegates them to `ncclAllReduce`.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use libloading::Library as DynamicLibrary;
+
+use super::{DataType, ReduceOp, UniqueId};
+use crate::driver::{CuResult, Driver, LIBCUDA, driver, in_context, reserve_addresses};
+use crate::sys::cuda as sys;
+use crate::{
+    Device, DeviceAllocation, DeviceAttribute, DeviceId, DeviceRange, Error, Function,
+    LaunchConfig, Library, PrimaryContext, Result, Stream, lock, memset_d8, reclaim,
+};
+
+/// Embedded Blackwell `sm_100a` PTX compiled from `multicast_sm100.cu`.
+const MULTICAST_PTX: &[u8] = include_bytes!("multicast_sm100.ptx");
+
+/// Fixed CTA / thread configuration matching `multicast_sm100.cu`.
+const ONESHOT_CTAS: u32 = 32;
+const TWOSHOT_CTAS: u32 = 128;
+const BLOCK_THREADS: u32 = 512;
+
+/// Maximum payload routed through the ping-pong 1-shot kernel (2.5 MiB).
+const ONESHOT_MAX_BYTES: usize = 2_621_440;
+/// Backing size of each 1-shot ping-pong multicast window (4 MiB).
+const ONESHOT_SLOT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum payload routed through the 2-shot kernel (24 MiB).
+const TWOSHOT_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Backing size of the shared barrier flag multicast window (2 MiB).
+const FLAG_BYTES: usize = 2 * 1024 * 1024;
+/// Byte offset of the 2-shot CTA flags inside the flag window (`64 * sizeof(u64)`).
+const TWOSHOT_FLAG_OFFSET_BYTES: u64 = 64 * 8;
+
+/// `CU_MULTICAST_GRANULARITY_MINIMUM`.
+const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
+
+/// CUDA 13 `CUmulticastObjectProp` layout (32 bytes on LP64).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CuMulticastObjectProp {
+    num_devices: u32,
+    _pad: u32,
+    size: usize,
+    handle_types: u64,
+    flags: u64,
+}
+
+/// Optional multicast entry points resolved dynamically from `libcuda.so.1`.
+struct MulticastApi {
+    get_granularity:
+        unsafe extern "C" fn(*mut usize, *const CuMulticastObjectProp, u32) -> CuResult,
+    create: unsafe extern "C" fn(*mut u64, *const CuMulticastObjectProp) -> CuResult,
+    add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
+    bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
+    unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
+    // Kept alive for the lifetime of the resolved function pointers.
+    _library: DynamicLibrary,
+}
+
+// SAFETY: driver function pointers are immutable process-wide symbols.
+unsafe impl Send for MulticastApi {}
+// SAFETY: driver entry points are thread-safe.
+unsafe impl Sync for MulticastApi {}
+
+impl MulticastApi {
+    fn get() -> Option<&'static Self> {
+        static API: OnceLock<Option<MulticastApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            // Ensure the primary driver table ran `cuInit` and version checks first.
+            let _ = driver().ok()?;
+            // SAFETY: loading `libcuda.so.1` opens the already-loaded system driver.
+            let library = unsafe { DynamicLibrary::new(LIBCUDA) }.ok()?;
+            // SAFETY: each prototype matches CUDA 13 `<cuda.h>` multicast APIs.
+            unsafe {
+                let get_granularity = *library.get(b"cuMulticastGetGranularity\0").ok()?;
+                let create = *library.get(b"cuMulticastCreate\0").ok()?;
+                let add_device = *library.get(b"cuMulticastAddDevice\0").ok()?;
+                let bind_mem = *library.get(b"cuMulticastBindMem\0").ok()?;
+                let unbind = *library.get(b"cuMulticastUnbind\0").ok()?;
+                Some(Self {
+                    get_granularity,
+                    create,
+                    add_device,
+                    bind_mem,
+                    unbind,
+                    _library: library,
+                })
+            }
+        })
+        .as_ref()
+    }
+}
+
+/// One rank's unicast and multicast virtual mappings for a [`MulticastBuffer`].
+struct DeviceSlice {
+    context: PrimaryContext,
+    dev_handle: i32,
+    phys_handle: u64,
+    uc_addr: u64,
+    mc_addr: u64,
+}
+
+/// One NVSwitch multicast object backed by per-rank physical memory on every
+/// participating GPU in this process.
+struct MulticastBuffer {
+    mc_handle: u64,
+    bytes: usize,
+    slices: Vec<DeviceSlice>,
+}
+
+impl MulticastBuffer {
+    fn create(
+        api: &'static MulticastApi,
+        driver: &'static Driver,
+        devices: &[DeviceId],
+        requested_bytes: usize,
+    ) -> Result<Self> {
+        let mut prop = CuMulticastObjectProp {
+            num_devices: u32::try_from(devices.len())
+                .map_err(|_| Error::invalid("multicast team exceeds u32 device count"))?,
+            _pad: 0,
+            size: requested_bytes,
+            handle_types: 0,
+            flags: 0,
+        };
+        let mut mc_gran = 0usize;
+        driver.check(
+            // SAFETY: driver reads `prop` and writes minimum multicast granularity.
+            unsafe { (api.get_granularity)(&mut mc_gran, &prop, CU_MULTICAST_GRANULARITY_MINIMUM) },
+            "cuMulticastGetGranularity",
+        )?;
+        if mc_gran == 0 {
+            return Err(Error::invalid("zero multicast granularity"));
+        }
+
+        // Round size to a multiple of both multicast and per-device physical allocation
+        // granularities so `cuMulticastCreate`, `cuMemCreate`, and `cuMulticastBindMem`
+        // all accept the exact same byte extent.
+        let mut gran = mc_gran;
+        let mut dev_handles = Vec::with_capacity(devices.len());
+        for &device in devices {
+            let handle = device.handle()?;
+            dev_handles.push(handle);
+            let alloc_prop = sys::CUmemAllocationProp::device(handle, sys::CU_MEM_HANDLE_TYPE_NONE);
+            let mut phys_gran = 0usize;
+            driver.check(
+                // SAFETY: driver reads `alloc_prop` and writes allocation granularity.
+                unsafe {
+                    (driver.mem_get_allocation_granularity)(
+                        &mut phys_gran,
+                        &alloc_prop,
+                        sys::CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+                    )
+                },
+                "cuMemGetAllocationGranularity",
+            )?;
+            if phys_gran > 0 {
+                gran = lcm(gran, phys_gran);
+            }
+        }
+        let bytes = requested_bytes
+            .checked_next_multiple_of(gran)
+            .ok_or_else(|| Error::invalid("multicast buffer size overflow"))?;
+        prop.size = bytes;
+
+        let mut mc_handle = 0u64;
+        driver.check(
+            // SAFETY: driver reads `prop` and writes a new multicast object handle.
+            unsafe { (api.create)(&mut mc_handle, &prop) },
+            "cuMulticastCreate",
+        )?;
+
+        // Wrap early so Drop cleans up the multicast handle and any partial per-device
+        // allocations if a later step fails.
+        let mut buffer = Self {
+            mc_handle,
+            bytes,
+            slices: Vec::with_capacity(devices.len()),
+        };
+
+        for &dev_handle in &dev_handles {
+            driver.check(
+                // SAFETY: `mc_handle` is live and `dev_handle` is a distinct valid device.
+                unsafe { (api.add_device)(buffer.mc_handle, dev_handle) },
+                "cuMulticastAddDevice",
+            )?;
+        }
+
+        for (&device, &dev_handle) in devices.iter().zip(&dev_handles) {
+            let context = PrimaryContext::retain(device)?;
+            let _guard = context.enter()?;
+            let alloc_prop =
+                sys::CUmemAllocationProp::device(dev_handle, sys::CU_MEM_HANDLE_TYPE_NONE);
+            let mut phys_handle = 0u64;
+            driver.check(
+                // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
+                unsafe { (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0) },
+                "cuMemCreate",
+            )?;
+
+            if let Err(err) = driver.check(
+                // SAFETY: all devices were added above; `bytes` meets granularity.
+                unsafe { (api.bind_mem)(buffer.mc_handle, 0, phys_handle, 0, bytes, 0) },
+                "cuMulticastBindMem",
+            ) {
+                // SAFETY: `phys_handle` was never bound and belongs solely to this frame.
+                let _ = unsafe { (driver.mem_release)(phys_handle) };
+                return Err(err);
+            }
+
+            let mut slice = DeviceSlice {
+                context: context.clone(),
+                dev_handle,
+                phys_handle,
+                uc_addr: 0,
+                mc_addr: 0,
+            };
+
+            let access =
+                sys::CUmemAccessDesc::device(dev_handle, sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+
+            // Map unicast view of this device's backing storage.
+            let uc_addr = reserve_addresses(driver, bytes, gran)?;
+            if let Err(err) = map_and_grant(driver, uc_addr, bytes, phys_handle, &access) {
+                // SAFETY: `uc_addr` was reserved above and is unmapped on failure.
+                let _ = unsafe { (driver.mem_address_free)(uc_addr, bytes) };
+                buffer.slices.push(slice);
+                return Err(err);
+            }
+            slice.uc_addr = uc_addr;
+
+            // Map multicast view onto the same device.
+            let mc_addr = match reserve_addresses(driver, bytes, gran) {
+                Ok(addr) => addr,
+                Err(err) => {
+                    buffer.slices.push(slice);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = map_and_grant(driver, mc_addr, bytes, buffer.mc_handle, &access) {
+                // SAFETY: `mc_addr` was reserved above and is unmapped on failure.
+                let _ = unsafe { (driver.mem_address_free)(mc_addr, bytes) };
+                buffer.slices.push(slice);
+                return Err(err);
+            }
+            slice.mc_addr = mc_addr;
+
+            // Zero backing storage synchronously on this device before publishing the
+            // group so hardware barriers start cleanly at zero on every rank.
+            let stream = Stream::new(device)?;
+            // SAFETY: `uc_addr` is mapped read-write for `bytes` bytes on `device`.
+            unsafe { memset_d8(uc_addr, 0, bytes, &stream)? };
+            stream.synchronize()?;
+
+            buffer.slices.push(slice);
+        }
+
+        Ok(buffer)
+    }
+}
+
+impl Drop for MulticastBuffer {
+    fn drop(&mut self) {
+        if reclaim::discarding() || self.mc_handle == 0 {
+            return;
+        }
+        let mc_handle = self.mc_handle;
+        let bytes = self.bytes;
+        let slices = std::mem::take(&mut self.slices);
+        reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
+            let api = MulticastApi::get();
+            let driver = driver()?;
+            let mut result = Ok(());
+
+            // Unmap VAs and unbind physical memory before releasing handles.
+            for slice in &slices {
+                if reclaim::discarding() {
+                    return result;
+                }
+                let step = in_context(slice.context.raw(), |driver| {
+                    let mut local = Ok(());
+                    if slice.mc_addr != 0 {
+                        // SAFETY: `mc_addr` was mapped by this buffer.
+                        local = local.and(driver.check(
+                            unsafe { (driver.mem_unmap)(slice.mc_addr, bytes) },
+                            "cuMemUnmap",
+                        ));
+                        // SAFETY: `mc_addr` was reserved by this buffer.
+                        local = local.and(driver.check(
+                            unsafe { (driver.mem_address_free)(slice.mc_addr, bytes) },
+                            "cuMemAddressFree",
+                        ));
+                    }
+                    if slice.uc_addr != 0 {
+                        // SAFETY: `uc_addr` was mapped by this buffer.
+                        local = local.and(driver.check(
+                            unsafe { (driver.mem_unmap)(slice.uc_addr, bytes) },
+                            "cuMemUnmap",
+                        ));
+                        // SAFETY: `uc_addr` was reserved by this buffer.
+                        local = local.and(driver.check(
+                            unsafe { (driver.mem_address_free)(slice.uc_addr, bytes) },
+                            "cuMemAddressFree",
+                        ));
+                    }
+                    if let Some(api) = api {
+                        // SAFETY: `slice.phys_handle` was bound onto `mc_handle` for `dev_handle`.
+                        local = local.and(driver.check(
+                            unsafe { (api.unbind)(mc_handle, slice.dev_handle, 0, bytes) },
+                            "cuMulticastUnbind",
+                        ));
+                    }
+                    // SAFETY: `slice.phys_handle` is owned exclusively by this buffer.
+                    local = local.and(driver.check(
+                        unsafe { (driver.mem_release)(slice.phys_handle) },
+                        "cuMemRelease",
+                    ));
+                    local
+                });
+                result = result.and(step);
+            }
+
+            if !reclaim::discarding() {
+                // SAFETY: all device bindings were unbound above; release the multicast object.
+                result = result
+                    .and(driver.check(unsafe { (driver.mem_release)(mc_handle) }, "cuMemRelease"));
+            }
+            result
+        });
+    }
+}
+
+/// Shared NVSwitch multicast backing windows for one local communicator.
+struct MulticastGroup {
+    buf1a: MulticastBuffer,
+    buf1b: MulticastBuffer,
+    buf2: MulticastBuffer,
+    flag: MulticastBuffer,
+}
+
+impl MulticastGroup {
+    fn try_new(devices: &[DeviceId]) -> Option<Arc<Self>> {
+        if devices.len() < 2 {
+            return None;
+        }
+        // Multicast requires distinct physical devices on Blackwell (sm_100+) with
+        // NVSwitch multicast support and full P2P connectivity.
+        for (i, &dev) in devices.iter().enumerate() {
+            if devices[i + 1..].contains(&dev) {
+                return None;
+            }
+            let (major, _) = dev.compute_capability().ok()?;
+            if major < 10 {
+                return None;
+            }
+            if dev.attribute(DeviceAttribute::MulticastSupported).ok()? == 0 {
+                return None;
+            }
+            for &peer in devices {
+                if peer != dev && !dev.can_access_peer(peer).ok()? {
+                    return None;
+                }
+            }
+        }
+
+        let api = MulticastApi::get()?;
+        let driver = driver().ok()?;
+        let buf1a = MulticastBuffer::create(api, driver, devices, ONESHOT_SLOT_BYTES).ok()?;
+        let buf1b = MulticastBuffer::create(api, driver, devices, ONESHOT_SLOT_BYTES).ok()?;
+        let buf2 = MulticastBuffer::create(api, driver, devices, TWOSHOT_MAX_BYTES).ok()?;
+        let flag = MulticastBuffer::create(api, driver, devices, FLAG_BYTES).ok()?;
+        Some(Arc::new(Self {
+            buf1a,
+            buf1b,
+            buf2,
+            flag,
+        }))
+    }
+}
+
+/// Per-rank state for the NVSwitch `multimem` All-Reduce fast path.
+pub(super) struct MulticastRank {
+    group: Arc<MulticastGroup>,
+    rank: usize,
+    nranks: usize,
+    // Kept alive so the four resolved `Function` handles remain valid.
+    _library: Library,
+    oneshot_f32: Function,
+    oneshot_bf16: Function,
+    twoshot_f32: Function,
+    twoshot_bf16: Function,
+    seq1: DeviceAllocation,
+    seq2: DeviceAllocation,
+}
+
+// SAFETY: every field is `Send`; `Communicator` enforces single-thread use.
+unsafe impl Send for MulticastRank {}
+
+impl MulticastRank {
+    /// Two-phase in-process rendezvous keyed by the communicator's `UniqueId`.
+    ///
+    /// Guarantees all-or-nothing consensus across all `size` local threads:
+    /// either every rank receives `Some(Self)` backed by the same
+    /// [`MulticastGroup`], or every rank receives `None` and falls back to NCCL.
+    pub(super) fn rendezvous(
+        device: DeviceId,
+        size: i32,
+        rank: i32,
+        id: &UniqueId,
+    ) -> Option<Self> {
+        let size = usize::try_from(size).ok()?;
+        let rank = usize::try_from(rank).ok()?;
+        if size < 2 || rank >= size {
+            return None;
+        }
+
+        let slot = rendezvous_slot(id.0, size);
+
+        // Phase 1: gather every rank's `DeviceId`; rank 0 constructs the shared
+        // multicast windows once all ranks have arrived.
+        let group = {
+            let mut state = lock(&slot.state);
+            state.devices[rank] = Some(device);
+            state.arrived += 1;
+            if state.arrived == size {
+                slot.ready.notify_all();
+            } else {
+                while state.arrived < size {
+                    state = wait_condvar(&slot.ready, state);
+                }
+            }
+            if rank == 0 {
+                let devices: Option<Vec<DeviceId>> = state.devices.iter().copied().collect();
+                state.group = devices.and_then(|devs| MulticastGroup::try_new(&devs));
+                state.group_done = true;
+                slot.ready.notify_all();
+            } else {
+                while !state.group_done {
+                    state = wait_condvar(&slot.ready, state);
+                }
+            }
+            state.group.as_ref().map(Arc::clone)
+        };
+
+        // Phase 2: each rank builds its own PTX library + sequence counters in
+        // parallel, then agrees on all-or-nothing activation so no rank can
+        // diverge between `multimem` and `ncclAllReduce`.
+        let built = group.and_then(|group| Self::build(device, rank, size, group).ok());
+        let all_ready = {
+            let mut state = lock(&slot.state);
+            if built.is_none() {
+                state.all_ready = false;
+            }
+            state.finished += 1;
+            if state.finished == size {
+                remove_rendezvous_slot(&id.0);
+                slot.ready.notify_all();
+            } else {
+                while state.finished < size {
+                    state = wait_condvar(&slot.ready, state);
+                }
+            }
+            state.all_ready
+        };
+
+        if all_ready { built } else { None }
+    }
+
+    fn build(
+        device: DeviceId,
+        rank: usize,
+        nranks: usize,
+        group: Arc<MulticastGroup>,
+    ) -> Result<Self> {
+        let dev = Device::new(device)?;
+        let library = Library::load(&dev, MULTICAST_PTX)?;
+        let oneshot_f32 = library.kernel("uniserve_ar_oneshot_f32")?;
+        let oneshot_bf16 = library.kernel("uniserve_ar_oneshot_bf16")?;
+        let twoshot_f32 = library.kernel("uniserve_ar_twoshot_f32")?;
+        let twoshot_bf16 = library.kernel("uniserve_ar_twoshot_bf16")?;
+
+        let seq1_bytes = ONESHOT_CTAS as usize * size_of::<u64>();
+        let seq2_bytes = TWOSHOT_CTAS as usize * size_of::<u64>();
+        let seq1 = DeviceAllocation::linear(device, seq1_bytes)?;
+        let seq2 = DeviceAllocation::linear(device, seq2_bytes)?;
+
+        let stream = Stream::new(device)?;
+        // SAFETY: both allocations belong exclusively to this rank and are not yet in use.
+        unsafe {
+            memset_d8(seq1.address(), 0, seq1_bytes, &stream)?;
+            memset_d8(seq2.address(), 0, seq2_bytes, &stream)?;
+        }
+        stream.synchronize()?;
+
+        Ok(Self {
+            group,
+            rank,
+            nranks,
+            _library: library,
+            oneshot_f32,
+            oneshot_bf16,
+            twoshot_f32,
+            twoshot_bf16,
+            seq1,
+            seq2,
+        })
+    }
+
+    /// Launches the `multimem` All-Reduce on `stream` if eligible, returning
+    /// `Ok(true)` when handled or `Ok(false)` when the caller should fall back
+    /// to `ncclAllReduce`.
+    pub(super) fn try_all_reduce(
+        &self,
+        stream: &Stream,
+        send: DeviceRange,
+        recv: DeviceRange,
+        count: usize,
+        dtype: DataType,
+        op: ReduceOp,
+    ) -> Result<bool> {
+        if op != ReduceOp::Sum || count == 0 {
+            return Ok(false);
+        }
+        let src = send.ptr().address();
+        let dst = recv.ptr().address();
+        if !src.is_multiple_of(16) || !dst.is_multiple_of(16) {
+            return Ok(false);
+        }
+
+        let (is_bf16, bytes) = match dtype {
+            DataType::Float32 if count.is_multiple_of(4) => (false, count * 4),
+            DataType::Bfloat16 if count.is_multiple_of(8) => (true, count * 2),
+            _ => return Ok(false),
+        };
+        if bytes > TWOSHOT_MAX_BYTES {
+            return Ok(false);
+        }
+
+        let mut src_arg = src;
+        let mut dst_arg = dst;
+        let mut nranks_arg = self.nranks as i64;
+        let mut n_elems_arg = count as i64;
+
+        if bytes <= ONESHOT_MAX_BYTES {
+            let mut uc0 = self.group.buf1a.slices[self.rank].uc_addr;
+            let mut uc1 = self.group.buf1b.slices[self.rank].uc_addr;
+            let mut mc0 = self.group.buf1a.slices[self.rank].mc_addr;
+            let mut mc1 = self.group.buf1b.slices[self.rank].mc_addr;
+            let mut mc_flag = self.group.flag.slices[self.rank].mc_addr;
+            let mut uc_flag = self.group.flag.slices[self.rank].uc_addr;
+            let mut seq = self.seq1.address();
+
+            let mut params: [*mut c_void; 11] = [
+                (&raw mut src_arg).cast(),
+                (&raw mut dst_arg).cast(),
+                (&raw mut uc0).cast(),
+                (&raw mut uc1).cast(),
+                (&raw mut mc0).cast(),
+                (&raw mut mc1).cast(),
+                (&raw mut mc_flag).cast(),
+                (&raw mut uc_flag).cast(),
+                (&raw mut seq).cast(),
+                (&raw mut nranks_arg).cast(),
+                (&raw mut n_elems_arg).cast(),
+            ];
+            let config = LaunchConfig::new([ONESHOT_CTAS, 1, 1], [BLOCK_THREADS, 1, 1]);
+            let kernel = if is_bf16 {
+                &self.oneshot_bf16
+            } else {
+                &self.oneshot_f32
+            };
+            kernel.launch_ex(stream, &config, &mut params)?;
+        } else {
+            let mut uc = self.group.buf2.slices[self.rank].uc_addr;
+            let mut mc = self.group.buf2.slices[self.rank].mc_addr;
+            let mut mc_flag = self.group.flag.slices[self.rank].mc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
+            let mut uc_flag = self.group.flag.slices[self.rank].uc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
+            let mut seq = self.seq2.address();
+            let mut rank_arg = self.rank as i64;
+
+            let mut params: [*mut c_void; 10] = [
+                (&raw mut src_arg).cast(),
+                (&raw mut dst_arg).cast(),
+                (&raw mut uc).cast(),
+                (&raw mut mc).cast(),
+                (&raw mut mc_flag).cast(),
+                (&raw mut uc_flag).cast(),
+                (&raw mut seq).cast(),
+                (&raw mut rank_arg).cast(),
+                (&raw mut nranks_arg).cast(),
+                (&raw mut n_elems_arg).cast(),
+            ];
+            let config = LaunchConfig::new([TWOSHOT_CTAS, 1, 1], [BLOCK_THREADS, 1, 1]);
+            let kernel = if is_bf16 {
+                &self.twoshot_bf16
+            } else {
+                &self.twoshot_f32
+            };
+            kernel.launch_ex(stream, &config, &mut params)?;
+        }
+
+        Ok(true)
+    }
+}
+
+struct RendezvousState {
+    devices: Vec<Option<DeviceId>>,
+    arrived: usize,
+    group_done: bool,
+    group: Option<Arc<MulticastGroup>>,
+    finished: usize,
+    all_ready: bool,
+}
+
+struct RendezvousSlot {
+    state: Mutex<RendezvousState>,
+    ready: Condvar,
+}
+
+type RendezvousTable = Mutex<HashMap<[u8; 128], Arc<RendezvousSlot>>>;
+
+fn rendezvous_table() -> &'static RendezvousTable {
+    static TABLE: OnceLock<RendezvousTable> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rendezvous_slot(key: [u8; 128], size: usize) -> Arc<RendezvousSlot> {
+    let mut table = lock(rendezvous_table());
+    Arc::clone(table.entry(key).or_insert_with(|| {
+        Arc::new(RendezvousSlot {
+            state: Mutex::new(RendezvousState {
+                devices: vec![None; size],
+                arrived: 0,
+                group_done: false,
+                group: None,
+                finished: 0,
+                all_ready: true,
+            }),
+            ready: Condvar::new(),
+        })
+    }))
+}
+
+fn remove_rendezvous_slot(key: &[u8; 128]) {
+    lock(rendezvous_table()).remove(key);
+}
+
+fn wait_condvar<'a, T>(
+    condvar: &Condvar,
+    guard: std::sync::MutexGuard<'a, T>,
+) -> std::sync::MutexGuard<'a, T> {
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned lock is a holder's panic, which ends the process"
+    )]
+    condvar
+        .wait(guard)
+        .expect("a thread panicked while it held a multicast rendezvous lock")
+}
+
+fn map_and_grant(
+    driver: &Driver,
+    addr: u64,
+    bytes: usize,
+    handle: u64,
+    access: &sys::CUmemAccessDesc,
+) -> Result<()> {
+    driver.check(
+        // SAFETY: `addr` was reserved for `bytes` and is not yet mapped.
+        unsafe { (driver.mem_map)(addr, bytes, 0, handle, 0) },
+        "cuMemMap",
+    )?;
+    if let Err(err) = driver.check(
+        // SAFETY: `addr` is mapped for `bytes`; `access` points to one descriptor.
+        unsafe { (driver.mem_set_access)(addr, bytes, access, 1) },
+        "cuMemSetAccess",
+    ) {
+        // SAFETY: unwind the mapping created immediately above.
+        let _ = unsafe { (driver.mem_unmap)(addr, bytes) };
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn lcm(a: usize, b: usize) -> usize {
+    a / gcd(a, b) * b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multicast_prop_matches_cuda13_abi() {
+        assert_eq!(size_of::<CuMulticastObjectProp>(), 32);
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, num_devices), 0);
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, size), 8);
+        assert_eq!(
+            std::mem::offset_of!(CuMulticastObjectProp, handle_types),
+            16
+        );
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, flags), 24);
+    }
+}

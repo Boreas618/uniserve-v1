@@ -38,6 +38,8 @@ pub enum DeviceAttribute {
     /// Whether kernels launch in thread block clusters (`cuLaunchKernelEx` with a cluster
     /// dimension).
     ClusterLaunch = sys::CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH,
+    /// Whether the device supports NVSwitch multicast objects (`cuMulticastCreate`).
+    MulticastSupported = sys::CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED,
     /// The host NUMA node closest to the device, or -1 when the host has no
     /// NUMA affinity for it.
     HostNumaId = sys::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,

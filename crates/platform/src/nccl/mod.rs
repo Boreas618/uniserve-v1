@@ -1,6 +1,7 @@
 //! Stream-ordered NCCL communicators.
 
 mod ffi;
+mod multicast;
 
 use std::ffi::c_void;
 
@@ -105,6 +106,7 @@ pub struct Communicator {
     context: PrimaryContext,
     rank: i32,
     size: i32,
+    multicast: Option<multicast::MulticastRank>,
 }
 
 // SAFETY: a communicator may be used from any one thread at a time; NCCL
@@ -154,7 +156,23 @@ impl Communicator {
             context,
             rank,
             size,
+            multicast: None,
         })
+    }
+
+    /// Joins communicator `id` as `rank` of `size` on `device` when every rank
+    /// of the communicator resides in this process.
+    ///
+    /// Identical to [`Self::init`], and additionally enables Blackwell NVSwitch
+    /// `multimem` All-Reduce acceleration when every participating device
+    /// supports hardware multicast. Callers must only invoke this when all
+    /// `size` ranks call it concurrently in the same process.
+    pub fn init_local(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
+        let mut comm = Self::init(device, size, rank, id)?;
+        if size >= 2 {
+            comm.multicast = multicast::MulticastRank::rendezvous(device, size, rank, id);
+        }
+        Ok(comm)
     }
 
     pub fn device(&self) -> DeviceId {
@@ -199,6 +217,12 @@ impl Communicator {
         // stream's context current on the calling thread; entering it here is
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
+
+        if let Some(mc) = &self.multicast
+            && mc.try_all_reduce(stream, send, recv, count, dtype, op)?
+        {
+            return Ok(());
+        }
 
         let api = api()?;
         // SAFETY: the caller's ranges hold `count` elements of `dtype` and stay
@@ -470,6 +494,7 @@ impl Communicator {
                 Error::invalid("NCCL returned a communicator to a rank that did not join")
             })? as i32,
             size: ranks.len() as i32,
+            multicast: None,
         }))
     }
 
