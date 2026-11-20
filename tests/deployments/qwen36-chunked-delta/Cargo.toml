@@ -1,0 +1,15 @@
+[package]
+name = "deployment-qwen36-chunked-delta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The hybrid Qwen3.6 model package with its gated delta layers' prompt steps computed by the `chunked-gated-delta` kernel package."
+
+[dependencies]
+chunked-gated-delta = { path = "../../../packages/chunked-gated-delta" }
+qwen36 = { path = "../../../packages/qwen36" }
+uniserve.workspace = true
+
+[lints]
+workspace = true

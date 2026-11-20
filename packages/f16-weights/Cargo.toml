@@ -1,0 +1,13 @@
+[package]
+name = "f16-weights"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Another representation of the weights: a model's BF16 weights loaded as FP16 (`load/bf16`) and multiplied as FP16 (`gemm/f16`)."
+
+[dependencies]
+uniserve.workspace = true
+
+[lints]
+workspace = true

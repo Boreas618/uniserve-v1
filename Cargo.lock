@@ -821,6 +821,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chunked-gated-delta"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+]
+
+[[package]]
 name = "chunked-prefill"
 version = "2.0.0"
 dependencies = [
@@ -2284,6 +2291,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-qwen36-chunked-delta"
+version = "2.0.0"
+dependencies = [
+ "chunked-gated-delta",
+ "qwen36",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-qwen36-f16"
+version = "2.0.0"
+dependencies = [
+ "f16-weights",
+ "qwen36",
+ "uniserve",
+]
+
+[[package]]
 name = "deployment-qwen36-mtp"
 version = "2.0.0"
 dependencies = [
@@ -2635,6 +2660,13 @@ checksum = "63af43ff4431e848fb47472a920f14fa71c24de13255a5692e93d4e90302acb0"
 dependencies = [
  "dissimilar",
  "once_cell",
+]
+
+[[package]]
+name = "f16-weights"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
 ]
 
 [[package]]
