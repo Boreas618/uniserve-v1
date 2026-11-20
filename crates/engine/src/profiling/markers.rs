@@ -63,7 +63,7 @@ use platform::{DeviceAllocation, DeviceId, DevicePtr, PinnedBuffer, Stream};
 use registry::Closed;
 use uniserve::probe::Function;
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 use service::lock;
 
 /// `log2` of the stamps a half holds: 4096 stamps, 64 KiB.
@@ -381,20 +381,6 @@ impl Markers {
         Ok(number)
     }
 
-    /// The step cell of the stream of handle `stream`: the one it was first given, or the next
-    /// free one, or the shared cell once every cell is taken. A step marker and an instance's
-    /// stamp on the same stream resolve the same cell whichever comes first, so a stamp a
-    /// capture records before the stream's first step reads the steps its step markers write.
-    fn cell(device: &DeviceMarkers, stream: usize) -> usize {
-        let mut cells = lock(&device.stream_cells);
-        if let Some(&cell) = cells.get(&stream) {
-            return cell;
-        }
-        let cell = next_cell(&cells);
-        cells.insert(stream, cell);
-        cell
-    }
-
     fn device(&self, device: DeviceId) -> Result<&DeviceMarkers> {
         self.devices
             .iter()
@@ -408,7 +394,7 @@ impl Markers {
     /// stream captured it.
     fn launch(&self, stream: &Stream, replay: usize, marker: u32) -> Result<()> {
         let markers = self.device(stream.device())?;
-        let cell = Self::cell(markers, replay);
+        let cell = markers.cell(replay);
         markers.launch(stream, marker, cell, None)
     }
 
@@ -431,19 +417,7 @@ impl Markers {
         if !self.recording.load(Ordering::Acquire) {
             return Ok(run());
         }
-        let markers = self.device(stream.device())?;
-        let cell = Self::cell(markers, stream.raw());
-
-        // A stamp carries the low 32 bits of the batch id.
-        markers.launch(stream, STEP_BEGIN, cell, Some(step as u32))?;
-        lock(&markers.launched).push_back(Launched {
-            stream: stream.raw(),
-            step: step as u32,
-            batch: step,
-        });
-        let ran = run();
-        markers.launch(stream, STEP_END, cell, Some(step as u32))?;
-        Ok(ran)
+        self.device(stream.device())?.bracket(stream, step, run)
     }
 
     /// Reads `device`'s stamps, its complete halves and the written stamps of the half being
@@ -464,36 +438,11 @@ impl Markers {
     /// The spans of the steps whose end stamp `read` holds, by the rules of the module
     /// documentation's **Reading** and **Spans**.
     fn spans(&self, device: &DeviceMarkers, read: &[Read]) -> Vec<Closed> {
-        let ended = end_steps(&mut lock(&device.reader).steps, read);
-        if ended.is_empty() {
+        let measured = device.drain_ended(read);
+        if measured.is_empty() {
             return Vec::new();
         }
-
-        let mut lost_ends = Vec::new();
-        let mut measured = Vec::new();
-        {
-            let mut launched = lock(&device.launched);
-            for (step, _, open) in ended {
-                // A step no bracket of this process launched is not measured.
-                let Some((batch, lost)) = release(&mut launched, step) else {
-                    continue;
-                };
-                lost_ends.extend(lost);
-                if let Some(open) = open {
-                    measured.push((batch, open));
-                }
-            }
-        }
-        // The earlier steps of a stream whose ends were lost are not measured: what was read of
-        // them goes.
-        if !lost_ends.is_empty() {
-            let mut reader = lock(&device.reader);
-            for step in lost_ends {
-                reader.steps.remove(&step);
-            }
-        }
-
-        let Some(clock) = self.clock_of(device) else {
+        let Some(clock) = device.clock() else {
             return Vec::new();
         };
         let instances = lock(&self.instances);
@@ -513,28 +462,6 @@ impl Markers {
             }
         }
         spans
-    }
-
-    /// The calibration `device`'s spans are converted through: its latest, taken again once it
-    /// is [`CALIBRATION`] old; `None` while the device has none.
-    fn clock_of(&self, device: &DeviceMarkers) -> Option<Clock> {
-        let held = *lock(&device.clock);
-        if let Some((clock, taken)) = held
-            && taken.elapsed() < CALIBRATION
-        {
-            return Some(clock);
-        }
-        // The least uncertain of a few samples: one queued behind other work is wide.
-        let sample = (0..3)
-            .filter_map(|_| device.sample().ok())
-            .min_by_key(|sample| sample.uncertainty);
-        match sample {
-            Some(sample) => {
-                *lock(&device.clock) = Some((sample, std::time::Instant::now()));
-                Some(sample)
-            }
-            None => held.map(|(clock, _)| clock),
-        }
     }
 }
 
@@ -677,6 +604,93 @@ impl DeviceMarkers {
             launched: Mutex::new(VecDeque::new()),
             clock: Mutex::new(None),
         })
+    }
+
+    /// The step cell of the stream of handle `stream`: the one it was first given, or the next
+    /// free one, or the shared cell once every cell is taken. A step marker and an instance's
+    /// stamp on the same stream resolve the same cell whichever comes first, so a stamp a
+    /// capture records before the stream's first step reads the steps its step markers write.
+    fn cell(&self, stream: usize) -> usize {
+        let mut cells = lock(&self.stream_cells);
+        if let Some(&cell) = cells.get(&stream) {
+            return cell;
+        }
+        let cell = next_cell(&cells);
+        cells.insert(stream, cell);
+        cell
+    }
+
+    /// Runs `run` between step `step`'s begin and end markers on `stream`, recording the launched
+    /// step so its stamps pair with its batch id.
+    fn bracket<T>(&self, stream: &Stream, step: u64, run: impl FnOnce() -> T) -> Result<T> {
+        let cell = self.cell(stream.raw());
+
+        // A stamp carries the low 32 bits of the batch id.
+        self.launch(stream, STEP_BEGIN, cell, Some(step as u32))?;
+        lock(&self.launched).push_back(Launched {
+            stream: stream.raw(),
+            step: step as u32,
+            batch: step,
+        });
+        let ran = run();
+        self.launch(stream, STEP_END, cell, Some(step as u32))?;
+        Ok(ran)
+    }
+
+    /// Consumes `read` into the device's open steps and returns each completed step's batch id
+    /// and stamps, discarding earlier steps on the same stream whose end stamps were lost.
+    fn drain_ended(&self, read: &[Read]) -> Vec<(u64, Vec<Stamp>)> {
+        let ended = end_steps(&mut lock(&self.reader).steps, read);
+        if ended.is_empty() {
+            return Vec::new();
+        }
+
+        let mut lost_ends = Vec::new();
+        let mut measured = Vec::new();
+        {
+            let mut launched = lock(&self.launched);
+            for (step, _, open) in ended {
+                // A step no bracket of this process launched is not measured.
+                let Some((batch, lost)) = release(&mut launched, step) else {
+                    continue;
+                };
+                lost_ends.extend(lost);
+                if let Some(open) = open {
+                    measured.push((batch, open));
+                }
+            }
+        }
+        // The earlier steps of a stream whose ends were lost are not measured: what was read of
+        // them goes.
+        if !lost_ends.is_empty() {
+            let mut reader = lock(&self.reader);
+            for step in lost_ends {
+                reader.steps.remove(&step);
+            }
+        }
+        measured
+    }
+
+    /// The calibration this device's spans are converted through: its latest, taken again once it
+    /// is [`CALIBRATION`] old; `None` while the device has none.
+    fn clock(&self) -> Option<Clock> {
+        let held = *lock(&self.clock);
+        if let Some((clock, taken)) = held
+            && taken.elapsed() < CALIBRATION
+        {
+            return Some(clock);
+        }
+        // The least uncertain of a few samples: one queued behind other work is wide.
+        let sample = (0..3)
+            .filter_map(|_| self.sample().ok())
+            .min_by_key(|sample| sample.uncertainty);
+        match sample {
+            Some(sample) => {
+                *lock(&self.clock) = Some((sample, std::time::Instant::now()));
+                Some(sample)
+            }
+            None => held.map(|(clock, _)| clock),
+        }
     }
 
     /// Launches the stamp kernel on `stream`: an instance's marker, or with `step` a step marker.

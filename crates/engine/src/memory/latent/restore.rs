@@ -38,7 +38,7 @@
 use ::storage::manifest::{self, Gpu, Manifest, StorageLayout};
 use ::storage::protocol::{Link, LinkBandwidth, LinkEnd};
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// The GPU that both epochs of a restore's manifest lie on: the restoring
 /// rank's, which names the manifest's one link and nothing else.

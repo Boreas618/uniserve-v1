@@ -278,9 +278,8 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let none = open_ranks(&mut successors, &next_open, &next_opened).unwrap();
     assert_eq!(none, vec![(open.regions[kv].name.clone(), Vec::new())]);
     let mapped: Vec<(u64, u32, u32)> = service::lock(&successors[0].text().unwrap().cache)
-        .config()
-        .segments
-        .iter()
+        .plane_segments()
+        .into_iter()
         .flatten()
         .map(|part| (part.segment.epoch, part.segment.ordinal, part.segment.units))
         .collect();
@@ -323,11 +322,10 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let none = open_ranks(&mut others, &held, &other_opened).unwrap();
     assert_eq!(none, vec![(open.regions[kv].name.clone(), Vec::new())]);
     let cache = service::lock(&others[0].text().unwrap().cache);
-    assert_eq!(cache.config().units, units);
+    assert_eq!(cache.units(), units);
     let mapped: Vec<(u64, u32, u32)> = cache
-        .config()
-        .segments
-        .iter()
+        .plane_segments()
+        .into_iter()
         .flatten()
         .map(|part| (part.segment.epoch, part.segment.ordinal, part.segment.units))
         .collect();
@@ -353,9 +351,8 @@ fn text_rank(ranks: &mut [LoadedRank]) -> &mut super::TextRank {
 /// created when its storage does not exist (one that is not is left given back), in unit order.
 fn plane_segments_of(ranks: &[LoadedRank]) -> Vec<(u64, u32, bool)> {
     service::lock(&ranks[0].text().unwrap().cache)
-        .config()
-        .segments
-        .iter()
+        .plane_segments()
+        .into_iter()
         .flatten()
         .map(|part| (part.segment.epoch, part.segment.ordinal, part.create))
         .collect()
@@ -1607,11 +1604,15 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
     // The pools as the device maps them: the graph pool the runner's region, and the scratch pool
     // the shadow region beside the scratch page set, each in multiples of the allocation granularity.
     let peaks = text.peaks;
-    let scratch_set = crate::process::ranks::rank::memory::scratch_bytes(
-        &text.config,
-        service::lock(&text.cache).config(),
-        GB200_GRANULARITY,
-    );
+    let scratch_set = {
+        let cache = service::lock(&text.cache);
+        crate::memory::cache::scratch_bytes(
+            cache.layout(),
+            text.config.scratch_pages,
+            cache.width(),
+            GB200_GRANULARITY,
+        )
+    };
     let shadow = peaks.shadow;
     let (graph, scratch) = crate::memory::division::pool_bytes(
         GB200_GRANULARITY,
@@ -1714,8 +1715,7 @@ fn the_host_tier_takes_at_most_the_host_bytes_it_is_given() {
     // host cannot hold.
     let mut explicit = launch.clone();
     explicit.engine_config.kv_cache.host_gib = std::num::NonZeroU64::new(64);
-    let stated =
-        super::text_layout(&explicit, &cache, 1025, 1, (SLOTS, 1), None, 1 << 30).unwrap();
+    let stated = super::text_layout(&explicit, &cache, 1025, 1, (SLOTS, 1), None, 1 << 30).unwrap();
     assert!(
         host_bytes(&stated) > (1 << 30),
         "explicit host_gib should pass through un-clamped to the Storage Server"
@@ -1786,11 +1786,15 @@ fn the_drafting_qwen36_deployment_divides_a_gb200_s_quota_at_a_fraction_of_0_85(
 
     // The fixed regions the start divides beside the request slots and the cache, as the start
     // assembles them on a device of the GB200's allocation granularity.
-    let scratch_set = crate::process::ranks::rank::memory::scratch_bytes(
-        &text.config,
-        service::lock(&text.cache).config(),
-        GB200_GRANULARITY,
-    );
+    let scratch_set = {
+        let cache = service::lock(&text.cache);
+        crate::memory::cache::scratch_bytes(
+            cache.layout(),
+            text.config.scratch_pages,
+            cache.width(),
+            GB200_GRANULARITY,
+        )
+    };
     let shadows: Vec<u64> = std::iter::once(peaks.shadow + scratch_set)
         .chain(text.vision.map(|vision| vision.shadow))
         .collect();
@@ -2059,14 +2063,14 @@ fn a_dedicated_expert_rank_maps_no_kv_region() {
     for &(segment, first, count) in segments {
         head.grant(region, segment, first, count).unwrap();
     }
-    let expert_cache = service::lock(&ranks[1].text().unwrap().cache)
-        .config()
-        .clone();
-    assert!(expert_cache.segments.is_none());
-    assert_eq!(
-        expert_cache.units,
-        crate::process::ranks::rank::memory::fewest_units(&expert_cache.layout)
-    );
+    {
+        let expert_cache = service::lock(&ranks[1].text().unwrap().cache);
+        assert!(expert_cache.plane_segments().is_none());
+        assert_eq!(
+            expert_cache.units(),
+            crate::process::ranks::rank::memory::fewest_units(expert_cache.layout())
+        );
+    }
 
     bind(&mut ranks, &open, &opened, true).unwrap();
     let (workers, spawned) = spawn(

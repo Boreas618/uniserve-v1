@@ -119,13 +119,11 @@ pub use causal_lm::CausalLmRunner;
 use self::buckets::Bucket;
 use self::graphs::Graphs;
 use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Phase};
+use crate::error::Result;
+use crate::error::Waker;
 use crate::memory::tables::{BlockCopy, BlockTables, Change};
-use crate::worker::Result;
-use crate::worker::completion::Waker;
 
-/// The worker's name for one runner of its device.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct RunnerId(pub u32);
+pub use crate::error::RunnerId;
 
 /// What a runner computes, apart from how it serves: its buckets and the one forward that is run
 /// on the meta device, captured, rehearsed and run again before each replay, over its graphs.
@@ -341,7 +339,7 @@ pub trait Runner: Forward {
     /// No shape prepared, or what allocating the instance's own tensors fails with.
     fn reshaped_capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         let _ = graphs;
-        Err(crate::worker::Error::State("the runner prepares no shape"))
+        Err(crate::error::Error::State("the runner prepares no shape"))
     }
 
     /// A forward of the serving shape that computes with the model of the prepared shape, over
@@ -457,7 +455,7 @@ pub trait Runner: Forward {
     /// The default refuses: a runner that states no scratch memory shadows nothing.
     fn prepare_shadow_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
         let _ = (batch, tables);
-        Err(crate::worker::Error::Unsupported(
+        Err(crate::error::Error::Unsupported(
             "this runner prepares no inputs for a paired forward".to_owned(),
         ))
     }
@@ -539,7 +537,7 @@ pub trait Runner: Forward {
     /// The default refuses every copy: a runner that maps no region is passed none.
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
         match copies.first() {
-            Some(copy) => Err(crate::worker::Error::Unsupported(format!(
+            Some(copy) => Err(crate::error::Error::Unsupported(format!(
                 "this runner holds no request memory to run the copies of request {}",
                 copy.request.0
             ))),
@@ -580,13 +578,13 @@ impl Forward for HostForward {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        Err(crate::worker::Error::Unsupported(format!(
+        Err(crate::error::Error::Unsupported(format!(
             "bucket {bucket} is a host call's, which has no forward"
         )))
     }
 
     fn idle_inputs(&self, bucket: &Bucket, _columns: &mut [u8]) -> Result<()> {
-        Err(crate::worker::Error::Unsupported(format!(
+        Err(crate::error::Error::Unsupported(format!(
             "bucket {bucket} is a host call's, which has no input tensors"
         )))
     }
@@ -618,7 +616,7 @@ pub(crate) fn instance_memory(
     }
 
     let length = usize::try_from(bytes).map_err(|_| {
-        crate::worker::Error::Invalid("a rehearsal's buffers exceed memory".to_owned())
+        crate::error::Error::Invalid("a rehearsal's buffers exceed memory".to_owned())
     })?;
     let storage = crate::memory::allocation::Storage::linear(stream.device(), length)?;
     // SAFETY: the range is the whole allocation, which the instance keeps for as long as it
@@ -662,10 +660,10 @@ pub(crate) fn refused(message: String) -> CallOutput {
 ///
 /// # Errors
 ///
-/// [`crate::worker::Error::Invalid`] for an element type with no whole-byte layout.
+/// [`crate::error::Error::Invalid`] for an element type with no whole-byte layout.
 pub(crate) fn element_bytes(dtype: tensor::DType) -> Result<u64> {
     ops::abi::bytes(dtype).ok_or_else(|| {
-        crate::worker::Error::Invalid(format!(
+        crate::error::Error::Invalid(format!(
             "{} has no whole-byte element",
             ops::abi::name(dtype)
         ))
@@ -692,7 +690,7 @@ pub(crate) unsafe fn issue(copies: &[DeviceCopy], stream: Option<&Stream>) -> Re
 
     for &(from, to, bytes) in copies {
         let bytes = usize::try_from(bytes)
-            .map_err(|_| crate::worker::Error::Resource("a copy exceeds the address space"))?;
+            .map_err(|_| crate::error::Error::Resource("a copy exceeds the address space"))?;
 
         // SAFETY: forwarded from the caller.
         unsafe { platform::memcpy_async(to, from, bytes, stream) }?;

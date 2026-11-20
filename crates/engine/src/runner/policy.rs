@@ -41,8 +41,8 @@ use uniserve::request::{Request, RequestId};
 use uniserve::schedule::Bucket as Shape;
 
 use crate::batch::Variant;
+use crate::error::{Error, Result};
 use crate::runner::buckets::Bucket;
-use crate::worker::{Error, Result};
 
 /// The interface and the key the runner is registered at, and its methods' indices.
 const RUNNER: &str = "Runner";

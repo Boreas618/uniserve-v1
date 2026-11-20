@@ -19,10 +19,30 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::batch::BatchId;
-use crate::executor::peers::messages::Stall;
+use serde::{Deserialize, Serialize};
 
-use crate::worker::{Error, Result};
+use crate::batch::BatchId;
+use crate::error::{Error, Result};
+
+/// A job the rank's builder thread has performed for at least the rank's
+/// stall bound, as the rank's control thread observes it: the job was
+/// submitted and its completion has not arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stall {
+    /// The batch the job belongs to: the one whose forward, input
+    /// admission or output wait it is. `None` for a job of no batch, such
+    /// as a lifecycle command's work.
+    pub batch_id: Option<u64>,
+    /// Call kind of that batch (for example `prefill`).
+    pub route: Option<String>,
+    /// Import path of the library method the job calls; `None` for a job
+    /// that calls none, such as a copy or a wait.
+    pub method: Option<String>,
+    /// How long the job has run, in milliseconds: since its submission, or
+    /// since the builder thread completed the job before it, whichever is
+    /// later.
+    pub running_ms: u64,
+}
 
 /// The stall bound and the once-per-job report.
 #[derive(Debug)]

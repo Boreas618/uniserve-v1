@@ -202,6 +202,8 @@ use self::features::Features;
 use self::readback::{Pending, Readback};
 use self::slots::Slots;
 use self::speculation::{DraftPool, DraftTable, Entry, Kept, Speculation};
+use crate::error::Waker;
+use crate::error::{Error, Result};
 use crate::memory::buffers::BufferMemory;
 use crate::memory::cache::{Blocks, CacheLayout, scratch};
 use crate::memory::context::{self, state_layers};
@@ -213,8 +215,6 @@ use crate::runner::model::{StateViews, TextModel};
 use crate::runner::policy::{self, Decision, Policy};
 use crate::runner::sampler::{self, Sampler, SamplerConfig};
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
-use crate::worker::completion::Waker;
-use crate::worker::{Error, Result};
 use service::lock;
 
 /// The tokens one chunk of a scoring bucket's prompt projection holds: a chunk's logits and
@@ -725,7 +725,7 @@ impl CausalLmRunner {
         };
 
         let readback = stream.as_ref().map(|stream| Readback::new(stream.device()));
-        let policy = Policy::new(crate::package::module_of(&model).as_ref(), buckets.iter())?;
+        let policy = Policy::new(model.module().as_ref(), buckets.iter())?;
         let runner = Self {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
@@ -1122,7 +1122,7 @@ impl CausalLmRunner {
             )));
         }
 
-        let policy = Policy::new(crate::package::module_of(model).as_ref(), buckets.iter())?;
+        let policy = Policy::new(model.module().as_ref(), buckets.iter())?;
         Ok(Form {
             model: Arc::clone(model),
             config,
@@ -2539,7 +2539,7 @@ impl Runner for CausalLmRunner {
             return Ok(None);
         }
         // The prepared model's compared calls take their references from the serving model.
-        crate::package::replaces(&prepared.model, &self.model);
+        prepared.model.replaces(&self.model);
         Ok(Some(self.paired(Arc::clone(&prepared.model), graphs)?))
     }
 

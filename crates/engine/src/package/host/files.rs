@@ -1,0 +1,449 @@
+//! Checkpoint file resolution and sharded/selected safetensor reads for package hosts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use nn::WeightLoader;
+use nn::weights::{PartBlock, WeightLayout, WeightSource};
+use tensor::{DType, Shape, Tensor};
+use uniserve::mesh::Split;
+
+/// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
+/// pipeline component's directory wherever its source put it (an export reads the components it
+/// omits from the base release it continues), and the directory of an adapter fused into it,
+/// whose statements of the student it is (its contract) are read before the checkpoint's own.
+/// A component the rank does not compute with, a network of a release it does not denoise with,
+/// holds no file the model reads.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Files {
+    root: PathBuf,
+    components: BTreeMap<String, PathBuf>,
+    adapter: Option<PathBuf>,
+    hidden: BTreeSet<String>,
+}
+
+impl Files {
+    /// The files of the one directory `root`, components below it.
+    pub(crate) fn at(root: PathBuf) -> Self {
+        Self {
+            root,
+            ..Self::default()
+        }
+    }
+
+    /// The files of `checkpoint`: its own directory's, each of its components', and those of
+    /// the adapter fused into it or into one of its stages (`nn::adapter::Fusion::directory`).
+    pub(crate) fn of(checkpoint: &nn::Checkpoint) -> Self {
+        let adapter = checkpoint
+            .adapter()
+            .into_iter()
+            .chain(
+                checkpoint
+                    .stages()
+                    .filter_map(|stage| checkpoint.stage(stage).ok()?.adapter()),
+            )
+            .next()
+            .map(|fusion| fusion.directory().to_path_buf());
+        Self {
+            components: checkpoint
+                .components()
+                .filter_map(|name| {
+                    let directory = checkpoint.component(name)?;
+                    Some((name.to_owned(), directory.to_path_buf()))
+                })
+                .collect(),
+            adapter,
+            ..Self::at(checkpoint.root().to_path_buf())
+        }
+    }
+
+    /// These files without those of the components `hidden`.
+    pub(crate) fn without<'a>(mut self, hidden: impl IntoIterator<Item = &'a str>) -> Self {
+        self.hidden.extend(hidden.into_iter().map(str::to_owned));
+        self
+    }
+
+    /// Whether the checkpoint holds the component `name` and the rank computes with it.
+    pub(super) fn holds(&self, name: &str) -> bool {
+        !self.hidden.contains(name)
+            && (self.components.contains_key(name) || self.root.join(name).is_dir())
+    }
+
+    /// The file `name`: a file of a component's directory (`transformer/config.json`), or of
+    /// the adapter's directory and then the checkpoint's own.
+    pub(super) fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        let path = std::path::Path::new(name);
+        let inside = path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !inside || name.starts_with('.') {
+            return Err(format!("`{name}` is no file of the checkpoint's directory"));
+        }
+        let read =
+            |path: PathBuf| std::fs::read(path).map_err(|error| format!("reading {name}: {error}"));
+
+        if let Some((component, file)) = name.split_once('/') {
+            if self.hidden.contains(component) {
+                return Err(format!(
+                    "reading {name}: this rank computes with no `{component}` of the checkpoint"
+                ));
+            }
+            if let Some(directory) = self.components.get(component) {
+                return read(directory.join(file));
+            }
+        }
+        if let Some(adapter) = &self.adapter
+            && adapter.join(path).is_file()
+        {
+            return read(adapter.join(path));
+        }
+        read(self.root.join(path))
+    }
+}
+
+/// The checkpoint's tensor `name` as `loader` reads it, its elements converted to `pinned` when
+/// that states a type. A pipeline's tensor is named by its component, `transformer.proj_in.weight`:
+/// the component's directory, then the tensor's name in its shards.
+pub(super) fn read_tensor(
+    loader: &WeightLoader<'_>,
+    name: &str,
+    pinned: Option<DType>,
+) -> Result<Tensor, String> {
+    let checkpoint = loader.checkpoint();
+    if holds(checkpoint, name) {
+        return read_stored(loader, name, pinned)
+            .map_err(|error| format!("loading `{name}`: {error}"));
+    }
+
+    let (component, tensor) = name
+        .split_once('.')
+        .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+    let stage = checkpoint
+        .stage(component)
+        .map_err(|_| format!("the checkpoint holds no tensor `{name}`"))?;
+    if !holds(stage, tensor) {
+        return Err(format!(
+            "the checkpoint's {component} holds no tensor `{tensor}`"
+        ));
+    }
+    let loader = loader
+        .reborrow(stage)
+        .map_err(|error| format!("loading `{name}`: {error}"))?;
+
+    read_stored(&loader, tensor, pinned).map_err(|error| format!("loading `{name}`: {error}"))
+}
+
+/// The extents and element type of `checkpoint`'s tensor `name` as a read of it states them
+/// ([`read_tensor`]): of its own shards, or of a pipeline component's, the tensor named by its
+/// component (`transformer.proj_in.weight`); a weight-normalized one at its direction's extents,
+/// computed in FP32.
+pub(super) fn extents(checkpoint: &nn::Checkpoint, name: &str) -> Option<(Vec<usize>, DType)> {
+    let of = |checkpoint: &nn::Checkpoint, name: &str| {
+        if let Some(stored) = checkpoint.tensor(name) {
+            return Some((stored.shape.dims().to_vec(), stored.dtype));
+        }
+        let (direction, gain) = weight_normalized(name);
+        checkpoint.tensor(&gain)?;
+        let direction = checkpoint.tensor(&direction)?;
+        Some((direction.shape.dims().to_vec(), DType::F32))
+    };
+
+    of(checkpoint, name).or_else(|| {
+        let (component, tensor) = name.split_once('.')?;
+        of(checkpoint.stage(component).ok()?, tensor)
+    })
+}
+
+/// The checkpoint whose own shards hold the tensors `parts` read, and the parts named as it
+/// names them: `checkpoint` itself, or the stage of a pipeline's component that the first name
+/// starts with, every part's name then naming a tensor of that component.
+pub(super) fn staged<'a>(
+    checkpoint: &'a nn::Checkpoint,
+    parts: &[uniserve::base::Part],
+) -> Result<(&'a nn::Checkpoint, Vec<uniserve::base::Part>), String> {
+    let (first, _) = parts.first().ok_or("a read of no parts")?;
+    if holds(checkpoint, first) {
+        return Ok((checkpoint, parts.to_vec()));
+    }
+
+    let (component, _) = first
+        .split_once('.')
+        .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
+    let stage = checkpoint
+        .stage(component)
+        .map_err(|_| format!("the checkpoint holds no tensor `{first}`"))?;
+    let prefix = format!("{component}.");
+    let named = parts
+        .iter()
+        .map(|(name, selection)| {
+            let tensor = name.strip_prefix(&prefix).ok_or_else(|| {
+                format!("`{name}` is read with tensors of the checkpoint's {component}")
+            })?;
+            Ok((tensor.to_owned(), selection.clone()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((stage, named))
+}
+
+/// Whether `checkpoint`'s own shards hold the tensor `name`, stored or weight-normalized.
+pub(super) fn holds(checkpoint: &nn::Checkpoint, name: &str) -> bool {
+    let (direction, gain) = weight_normalized(name);
+    checkpoint.tensor(name).is_some()
+        || (checkpoint.tensor(&direction).is_some() && checkpoint.tensor(&gain).is_some())
+}
+
+/// The tensors PyTorch's weight normalization stores a weight `name` as: its direction and its
+/// gain.
+pub(super) fn weight_normalized(name: &str) -> (String, String) {
+    (format!("{name}_v"), format!("{name}_g"))
+}
+
+/// The tensor `name` of the shards `loader` reads ([`holds`]): as stored, or, for a weight that
+/// PyTorch's weight normalization parametrizes, the product of its direction and its gain,
+/// computed in FP32.
+pub(super) fn read_stored(
+    loader: &WeightLoader<'_>,
+    name: &str,
+    pinned: Option<DType>,
+) -> Result<Tensor, nn::Error> {
+    if let Some(stored) = loader.checkpoint().tensor(name) {
+        return pin(loader.root(), pinned).get(stored.shape.clone(), name);
+    }
+
+    let (direction, gain) = weight_normalized(name);
+    loader.weight_norm(name, &direction, &gain, Some(pinned.unwrap_or(DType::F32)))
+}
+
+/// `root` with every tensor read as `pinned`, when that states a type.
+pub(super) fn pin<'l, 'a>(
+    root: nn::VarBuilder<'l, 'a>,
+    pinned: Option<DType>,
+) -> nn::VarBuilder<'l, 'a> {
+    match pinned {
+        Some(dtype) => root.to_dtype(dtype),
+        None => root,
+    }
+}
+
+/// The read of the part `split` of axis `axis` of the tensor `name` of extents `dims`: that
+/// axis's [`Split::range`], every other axis whole.
+///
+/// # Errors
+///
+/// An axis the tensor does not have.
+pub(super) fn shard(
+    name: &str,
+    dims: &[usize],
+    (axis, split): (u32, Split),
+) -> Result<uniserve::base::Part, String> {
+    let extent = dims
+        .get(axis as usize)
+        .ok_or_else(|| format!("a part of axis {axis} of `{name}`, of extents {dims:?}"))?;
+    let range = split.range(*extent);
+
+    Ok((
+        name.to_owned(),
+        vec![(axis, vec![(range.start as u64, range.len() as u64)])],
+    ))
+}
+
+/// The part `split` of axis `axis` of the checkpoint's tensor `name`, as `loader` reads it: a
+/// tensor of the checkpoint's own shards, or of the pipeline component its name starts with
+/// ([`staged`]).
+pub(super) fn read_shard(
+    loader: &WeightLoader<'_>,
+    name: &str,
+    part: (u32, Split),
+    pinned: Option<DType>,
+) -> Result<Tensor, String> {
+    let (stage, named) = staged(loader.checkpoint(), &[(name.to_owned(), Vec::new())])?;
+    let (tensor, _) = named.first().ok_or("a read of no parts")?;
+    let dims = stage
+        .tensor(tensor)
+        .map(|stored| stored.shape.dims().to_vec())
+        .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+    let parts = [shard(tensor, &dims, part)?];
+    let (shape, blocks) = concatenated(&parts, |_| Some(dims.clone()))?;
+    let shape = Shape::from(shape);
+    let loader = loader
+        .reborrow(stage)
+        .map_err(|error| format!("reading a component's tensor: {error}"))?;
+
+    pin(loader.root(), pinned)
+        .load(
+            tensor,
+            &WeightSource::Blocks {
+                parts: blocks,
+                shape: shape.clone(),
+            },
+            WeightLayout::ROW_MAJOR,
+            &shape,
+            false,
+        )
+        .map_err(|error| format!("loading `{name}`: {error}"))
+}
+
+/// The entries `parts` names of the checkpoint's tensors, concatenated along their first axis,
+/// read onto the device as stored or converted to `pinned`.
+pub(super) fn read_select(
+    loader: &WeightLoader<'_>,
+    parts: &[uniserve::base::Part],
+    pinned: Option<DType>,
+) -> Result<Tensor, String> {
+    // A pipeline's tensor names its component first, whose stage holds it.
+    let (stage, parts) = staged(loader.checkpoint(), parts)?;
+    let loader = loader
+        .reborrow(stage)
+        .map_err(|error| format!("reading a component's tensor: {error}"))?;
+    let (shape, blocks) = concatenated(&parts, |name| {
+        stage
+            .tensor(name)
+            .map(|stored| stored.shape.dims().to_vec())
+    })?;
+    let shape = Shape::from(shape);
+    let name = parts.first().map_or("", |(name, _)| name.as_str());
+
+    pin(loader.root(), pinned)
+        .load(
+            name,
+            &WeightSource::Blocks {
+                parts: blocks,
+                shape: shape.clone(),
+            },
+            WeightLayout::ROW_MAJOR,
+            &shape,
+            false,
+        )
+        .map_err(|error| format!("loading `{name}`: {error}"))
+}
+
+/// The extents of the entries `selection` names of a tensor of extents `dims`, and the blocks
+/// of the tensor that hold them in row-major order ([`WeightSource::Blocks`]): along each axis
+/// the selection lists, its runs `(start, length)` in their order, every other axis whole.
+///
+/// A block is rows of the second-to-last axis, each a run of the last: the last axis is read
+/// whole or in one run, and the axes before the second-to-last one entry at a time.
+///
+/// # Errors
+///
+/// An axis the tensor does not have or names twice, a run outside its extent, or several runs
+/// of the last axis.
+pub(super) fn selected(
+    dims: &[usize],
+    selection: &[(u32, Vec<(u64, u64)>)],
+) -> Result<(Vec<usize>, Vec<PartBlock>), String> {
+    let rank = dims.len();
+    let mut runs: Vec<Vec<(u64, u64)>> = dims
+        .iter()
+        .map(|extent| vec![(0, *extent as u64)])
+        .collect();
+    let mut named = BTreeSet::new();
+    for (axis, listed) in selection {
+        let axis = *axis as usize;
+        if axis >= rank || !named.insert(axis) {
+            return Err(format!(
+                "axis {axis} of a tensor of {rank} axes, or named twice"
+            ));
+        }
+        if let Some((start, len)) = listed
+            .iter()
+            .find(|(start, len)| start + len > dims[axis] as u64)
+        {
+            return Err(format!(
+                "entries {start}..{} of {}",
+                start + len,
+                dims[axis]
+            ));
+        }
+        runs[axis] = listed.clone();
+    }
+
+    let extents: Vec<usize> = runs
+        .iter()
+        .map(|axis| axis.iter().map(|(_, len)| *len as usize).sum())
+        .collect();
+    let &[(column, columns)] = runs.last().map_or(&[][..], Vec::as_slice) else {
+        return Err("the last axis is read whole or in one run".to_owned());
+    };
+
+    // Each axis's stride in elements of the stored tensor, row-major.
+    let mut strides = vec![1u64; rank];
+    for axis in (0..rank.saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1] * dims[axis + 1] as u64;
+    }
+    let row_stride = dims[rank - 1] as u64;
+
+    // The entries of every axis before the second-to-last one, enumerated in row-major order;
+    // a vector's one axis is its last, read as one row.
+    let outer = rank.saturating_sub(2);
+    let mut offsets = vec![0u64];
+    for axis in 0..outer {
+        let stride = strides[axis];
+        offsets = offsets
+            .iter()
+            .flat_map(|offset| {
+                runs[axis].iter().flat_map(move |(start, len)| {
+                    (*start..start + len).map(move |entry| offset + entry * stride)
+                })
+            })
+            .collect();
+    }
+    let rows: Vec<(u64, u64)> = match rank {
+        1 => vec![(0, 1)],
+        _ => runs[rank - 2].clone(),
+    };
+
+    let blocks = offsets
+        .iter()
+        .flat_map(|offset| {
+            rows.iter().map(move |(start, len)| PartBlock {
+                start: offset + start * row_stride + column,
+                rows: *len,
+                columns,
+                row_stride,
+            })
+        })
+        .collect();
+    Ok((extents, blocks))
+}
+
+/// The blocks of stored tensors one read gathers, each by its tensor's name, in row-major order.
+type StoredBlocks = Vec<(String, PartBlock)>;
+
+/// The extents of the parts `parts` names of the checkpoint's tensors, concatenated along their
+/// first axis, and the blocks of the stored tensors that hold them in row-major order
+/// ([`WeightSource::Blocks`]); `dims` states a stored tensor's extents by name.
+///
+/// # Errors
+///
+/// No parts, a tensor `dims` knows nothing of, a part [`selected`] refuses, or parts whose
+/// axes after the first differ.
+pub(super) fn concatenated(
+    parts: &[uniserve::base::Part],
+    dims: impl Fn(&str) -> Option<Vec<usize>>,
+) -> Result<(Vec<usize>, StoredBlocks), String> {
+    let mut extents: Option<Vec<usize>> = None;
+    let mut blocks = Vec::new();
+    for (name, selection) in parts {
+        let stored =
+            dims(name).ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+        let (shape, held) = selected(&stored, selection)
+            .map_err(|problem| format!("selecting `{name}`: {problem}"))?;
+        extents = match extents {
+            None => Some(shape),
+            Some(mut sum) if sum.get(1..) == shape.get(1..) && !shape.is_empty() => {
+                sum[0] += shape[0];
+                Some(sum)
+            }
+            Some(sum) => {
+                return Err(format!(
+                    "`{name}` reads {shape:?} after parts of {sum:?}: their axes after the first \
+                     differ"
+                ));
+            }
+        };
+        blocks.extend(held.into_iter().map(|block| (name.clone(), block)));
+    }
+    let extents = extents.ok_or("a read of no parts")?;
+    Ok((extents, blocks))
+}

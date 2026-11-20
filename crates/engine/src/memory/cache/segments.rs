@@ -20,7 +20,7 @@
 //! and created again at their addresses afterwards; the buffer pool gives none of their units to
 //! a block meanwhile.
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// One segment of a cache's value and state planes, as the rank that maps it takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

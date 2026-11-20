@@ -19,7 +19,7 @@ use ops::allocator::ALIGNMENT;
 use platform::{CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder, Stream};
 use tensor::{DType, Device, Tensor};
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// The page-locked turns a runner's steps read their outputs into.
 pub(crate) struct Readback {

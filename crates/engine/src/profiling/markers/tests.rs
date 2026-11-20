@@ -323,6 +323,6 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     let calibration = markers
         .device(device)
         .ok()
-        .and_then(|markers_of| markers.clock_of(markers_of));
+        .and_then(|markers_of| markers_of.clock());
     assert!(calibration.is_some_and(|clock| clock.gpu > 0));
 }

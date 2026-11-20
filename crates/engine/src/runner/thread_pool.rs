@@ -20,8 +20,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 
-use crate::worker::completion::{Completion, Status, Waker};
-use crate::worker::{Error, Result};
+use crate::error::{Completion, Status, Waker};
+use crate::error::{Error, Result};
 use service::lock;
 
 /// Work a thread pool runs.

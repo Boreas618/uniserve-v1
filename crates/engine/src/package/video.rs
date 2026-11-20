@@ -34,11 +34,10 @@ use registry::{Budget, Instance, Module};
 use service::lock;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
 use uniserve::model::Outputs;
-use uniserve::request::{Request, RequestId};
 use uniserve::video::Phase;
 
-use super::host::{Files, Record, TensorHost};
-use super::pipeline::RankRules;
+use super::host::TensorHost;
+use super::rules::RankRules;
 use super::{FORWARD, MODEL, OPEN, WHOLE, refused};
 
 /// The contexts a video model declares, in the order its functions are lent them.
@@ -119,7 +118,7 @@ pub(crate) fn load(
         true => module.clone(),
         false => module.probed(bracketed).map_err(refused)?,
     };
-    let files = Files::of(checkpoint).without(rules.unplaced_networks().iter().map(String::as_str));
+    let files = rules.files(checkpoint);
     let host = TensorHost::new(files)
         .bracketing(bracketed.to_vec())
         .components(components)
@@ -362,35 +361,9 @@ impl Opened {
         let (instance, model) = &mut *loaded;
         let model = *model;
 
-        let host = instance.host_mut();
-        host.set_axes(axes.to_vec());
-        let inputs = lend
-            .inputs
-            .map(|tensor| tensor.map_or(0, |tensor| host.lend(tensor.clone())));
-        // Each context's two halves under the name the model declares it by.
-        let contexts = [lend.text, lend.conditioning, lend.video, lend.audio];
-        let lent: Vec<(String, u32, u32)> = CONTEXTS
-            .iter()
-            .zip(contexts)
-            .map(|(name, (past, present))| {
-                let mut half =
-                    |tensor: Option<&Tensor>| tensor.map_or(0, |tensor| host.lend(tensor.clone()));
-                let past = half(past);
-                (name.to_string(), past, half(present))
-            })
-            .collect();
-        let requests: Vec<Request> = match lend.record {
-            Some(fields) => {
-                host.lend_requests(vec![Record {
-                    extra: fields.extra.clone().into_iter().collect(),
-                    generated: u64::from(fields.generated),
-                    pending: u64::from(fields.pending),
-                    ..Record::default()
-                }]);
-                vec![Request::new(RequestId(0), None)]
-            }
-            None => Vec::new(),
-        };
+        let (inputs, lent, requests) = instance
+            .host_mut()
+            .prepare_video_call(axes, &CONTEXTS, lend);
 
         let outputs: Result<Outputs, _> = instance.call(
             MODEL,

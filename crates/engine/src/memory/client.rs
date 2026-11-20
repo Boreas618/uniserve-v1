@@ -57,10 +57,12 @@ use storage::{
     StorageRecord, TensorRecord,
 };
 
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
-use crate::memory::cache::info::CachePlaneRun;
-use crate::memory::exclusive::{ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig};
-use crate::worker::{Error, Result};
+use crate::memory::division;
+use crate::memory::exclusive::{
+    CachePlaneRun, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
+};
 
 /// The Storage Server a rank retains its storage at, and its deployment's claim there: what a
 /// rank's connection is made from ([`StorageClient::connect_rank`]).
@@ -241,8 +243,37 @@ impl StorageClient {
 
     /// The rank's scope, which its epoch's quota reservations name; `None` on the head's
     /// connection.
-    pub fn scope(&self) -> Option<&Scope> {
-        self.scope.as_ref()
+    /// The group name of this rank's scope, when this is a rank connection.
+    pub(crate) fn scope_group(&self) -> Option<String> {
+        self.scope.as_ref().map(|scope| scope.group.clone())
+    }
+
+    /// The rank ordinal of this rank's scope, when this is a rank connection.
+    pub(crate) fn scope_rank(&self) -> Option<u32> {
+        self.scope.as_ref().map(|scope| scope.rank)
+    }
+
+    /// Whether this connection carries `expected` as its rank scope.
+    pub fn has_scope(&self, expected: &Scope) -> bool {
+        self.scope.as_ref() == Some(expected)
+    }
+
+    /// Bytes unreserved for this rank's epoch under `quota` (`division::unreserved`).
+    pub(crate) fn unreserved(
+        &self,
+        quota: &Quota,
+        kept: u64,
+        process: u64,
+        free: u64,
+    ) -> Result<u64> {
+        let scope = self.rank_scope()?;
+        division::unreserved(quota, scope, self.epoch, kept, process, free)
+    }
+
+    /// Whether this rank's scope already holds a reservation for its epoch in `quota`.
+    pub(crate) fn replaces(&self, quota: &Quota) -> Result<bool> {
+        let scope = self.rank_scope()?;
+        Ok(division::reserved_by(quota, scope, self.epoch) > 0)
     }
 
     /// The scope of the rank whose connection this is, which keys what it retains.
@@ -1573,7 +1604,7 @@ mod tests {
     /// rather than create anew.
     #[test]
     fn a_relaunched_storage_that_creates_parts_leaves_the_next_storage_s_parts() {
-        use crate::memory::cache::info::CacheSegment;
+        use crate::memory::exclusive::CacheSegment;
         use storage::Claimant;
         use testkit::serving::{DEPLOYMENT, StorageServer};
 
@@ -1704,7 +1735,7 @@ mod tests {
     /// and releases the orphaned ungranted segments of that plane without touching the next plane.
     #[test]
     fn a_relaunch_releases_ungranted_orphan_segments_from_an_interrupted_grow() {
-        use crate::memory::cache::info::CacheSegment;
+        use crate::memory::exclusive::CacheSegment;
         use storage::Claimant;
         use testkit::serving::{DEPLOYMENT, StorageServer};
 

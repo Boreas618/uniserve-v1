@@ -87,7 +87,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-use crate::executor::peers::messages::{
+use crate::executor::messages::{
     AdapterReport, DataOperation, ExpertAllocation, RankOperation, RankReports,
 };
 use crate::executor::peers::{PendingResponse, Remote, operated};
@@ -1378,8 +1378,8 @@ impl WeightBinding {
         for (rank, moved) in self.ranks.iter().zip(moved) {
             let rank = lock(rank);
             reports.push(WeightsUpdated {
-                group: rank.client.scope().map(|scope| scope.group.clone()),
-                rank: rank.client.scope().map(|scope| scope.rank),
+                group: rank.client.scope_group(),
+                rank: rank.client.scope_rank(),
                 moved,
             });
         }
@@ -1547,7 +1547,11 @@ impl WeightBinding {
                 }
                 // The graphs address the planes, whose tail is being unmapped.
                 crate::profiling::storage_remapped();
-                Ok((index, segment_table(&cache, region.unwrap_or(reported)), works))
+                Ok((
+                    index,
+                    segment_table(&cache, region.unwrap_or(reported)),
+                    works,
+                ))
             })
         })?;
 
@@ -1596,9 +1600,9 @@ impl WeightBinding {
                 .collect();
 
             for handle in handles {
-                let ended = handle
-                    .join()
-                    .unwrap_or_else(|_| Err(Error::Invariant("a segment release thread panicked".into())));
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant("a segment release thread panicked".into()))
+                });
                 if let Err(error) = ended {
                     failure.get_or_insert(error);
                 }
@@ -1715,9 +1719,9 @@ impl WeightBinding {
                 .collect();
 
             for handle in handles {
-                let ended = handle
-                    .join()
-                    .unwrap_or_else(|_| Err(Error::Invariant("a segment create thread panicked".into())));
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant("a segment create thread panicked".into()))
+                });
                 match ended {
                     Ok(table) => tables.push(table),
                     Err(error) => {
@@ -2513,9 +2517,7 @@ pub(crate) struct WeightsUpdated {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::peers::messages::{
-        FromPeer, MainProcessRequest, MainProcessResponse, ToPeer,
-    };
+    use crate::executor::messages::{FromPeer, MainProcessRequest, MainProcessResponse, ToPeer};
     use crate::executor::peers::{Liveness, accept, register};
     use crate::memory::cache::info::CacheSegment;
     use crate::process::generation;

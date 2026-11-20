@@ -21,10 +21,10 @@ use tensor::{DType, Device, Tensor};
 use storage::runtime::GroupId;
 
 use super::{Graphs, Prepared};
+use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::{Forward, Runner};
-use crate::worker::{Error, Result};
 use testkit::serving::unlaunched_kernel;
 
 const VOCABULARY: usize = 32;

@@ -74,7 +74,8 @@ use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender};
 use engine::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape, Variant};
 use engine::executor::Route;
-use engine::executor::peers::{Liveness, Remote, Upstream, accept, register};
+use engine::executor::peers::{Liveness, Remote, accept, register};
+use engine::executor::upstream::Upstream;
 use engine::memory::tables::{BlockCopy, BlockTables, Change};
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
@@ -1291,7 +1292,7 @@ impl Group {
         let (far, far_ends) = worker(PEER, 0, &held, &watch, turns);
         let ranks = Route::new(vec![held], vec![far], Vec::new()).unwrap();
         // The scheduler node runs no operation of the data plane here.
-        let operate: engine::executor::peers::Operate =
+        let operate: engine::executor::upstream::Operate =
             Box::new(|_| Err("this peer runs no operation".to_owned()));
         let upstream = Upstream::serve(
             dialling.join().unwrap(),

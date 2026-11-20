@@ -27,7 +27,7 @@ use crate::batch::cache::{CacheGroup, CacheGroupKind};
 use crate::memory::context::{IndexKeys, StateField};
 use tensor::DType;
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// Where one field of one recurrent layer lies in a block of the state group: over the cells of
 /// one column of one field's planes (keys or values), from one unit of the block on, the bytes of
@@ -154,10 +154,10 @@ pub struct CacheLayout {
     /// The stored element type as the engine names it (`PrefixCacheInfo::dtype`).
     pub dtype: PrefixCacheDtype,
     /// The groups, attention groups first, then the draft group, the state group last.
-    pub groups: Vec<GroupLayout>,
+    groups: Vec<GroupLayout>,
     /// The cells of each field of each recurrent layer in a block of the state group, in the
     /// model's order of the layers and of each layer's fields; empty without a state group.
-    pub state: Vec<Vec<StateCells>>,
+    state: Vec<Vec<StateCells>>,
 }
 
 impl CacheLayout {
@@ -704,6 +704,170 @@ impl CacheLayout {
     /// they come first. The draft cache and the state group are none of them.
     pub fn attention_groups(&self) -> usize {
         self.groups.iter().filter(|group| group.attention()).count()
+    }
+
+    /// How many cache groups the layout holds in total.
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// The cache group at `index`, when present.
+    pub fn group(&self, index: usize) -> Option<&GroupLayout> {
+        self.groups.get(index)
+    }
+
+    /// Each cache group's kind and block size, in class order (`Capacity::cache_groups`).
+    pub fn cache_groups(&self) -> Vec<(CacheGroupKind, u32)> {
+        self.groups
+            .iter()
+            .map(|group| (group.kind, group.block_size))
+            .collect()
+    }
+
+    /// How many groups may be stored in the host tier (every non-draft group).
+    pub(crate) fn stored_groups(&self) -> usize {
+        self.groups.iter().filter(|group| !group.draft()).count()
+    }
+
+    /// The fewest units a cache of this layout serves with: the padding unit and one page of every
+    /// cache group, the state group's page being one state block.
+    pub(crate) fn fewest_units(&self) -> u32 {
+        1 + self
+            .groups
+            .iter()
+            .map(|group| group.units_per_page)
+            .sum::<u32>()
+    }
+
+    /// The widest recurrent state field's span in planes (frames) inside a state block.
+    pub(crate) fn state_frames(&self) -> u32 {
+        self.state
+            .iter()
+            .flatten()
+            .map(|cells| cells.bytes.div_ceil(self.plane_bytes.max(1)) as u32)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Checks that every attention group lays one page over one unit that fills one plane.
+    pub(crate) fn check_attention_pages(&self) -> Result<()> {
+        for (index, group) in self.groups.iter().enumerate() {
+            if !group.attention() {
+                continue;
+            }
+            if group.units_per_page != 1 {
+                return Err(Error::Unsupported(format!(
+                    "attention group {index} lays a page over {} units, and a token's cache \
+                     slot and a page-table entry name one",
+                    group.units_per_page
+                )));
+            }
+            if u64::from(group.block_size) * group.row_bytes() != self.plane_bytes {
+                return Err(Error::Invalid(format!(
+                    "attention group {index}'s page of {} tokens of {} bytes does not fill a \
+                     plane of {} bytes",
+                    group.block_size,
+                    group.row_bytes(),
+                    self.plane_bytes
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The attention group `group`'s layout.
+    pub(crate) fn attention_group(&self, group: usize) -> Result<&GroupLayout> {
+        self.groups
+            .get(group)
+            .filter(|layout| layout.attention())
+            .ok_or_else(|| Error::Invalid(format!("the cache has no attention group {group}")))
+    }
+
+    /// The draft group's layout and the columns each of its layers lies over.
+    pub(crate) fn draft_group_layout(&self) -> Result<(&GroupLayout, u32)> {
+        self.draft_group()
+            .map(|group| &self.groups[group])
+            .zip(self.draft_span())
+            .ok_or_else(|| Error::Invalid("the cache keeps no draft group".into()))
+    }
+
+    /// Appends the state group's block shape and field cell locations to `digest`.
+    pub(crate) fn hash_state(&self, digest: &mut ::storage::key::Digest, group: &GroupLayout) {
+        if group.state() {
+            digest.text("state-cells");
+            digest.number(u64::from(group.units_per_page));
+            for cells in self.state.iter().flatten() {
+                digest.numbers(&[
+                    u64::from(cells.field),
+                    u64::from(cells.column),
+                    u64::from(cells.unit),
+                    cells.bytes,
+                ]);
+            }
+        }
+    }
+
+    /// Builds each recurrent layer's field views over `units` units of the pool via `lend`.
+    pub(crate) fn state_views(
+        &self,
+        fields: &[Vec<StateField>],
+        units: u32,
+        mut lend: impl FnMut(usize, u64, [usize; 2], DType) -> Result<tensor::Tensor>,
+    ) -> Result<Vec<Vec<tensor::Tensor>>> {
+        let state = &self.state;
+        if fields.len() != state.len()
+            || fields
+                .iter()
+                .zip(state)
+                .any(|(fields, cells)| fields.len() != cells.len())
+        {
+            return Err(Error::Invariant(format!(
+                "the state fields of {} layers lie over the cells of {} layers",
+                fields.len(),
+                state.len()
+            )));
+        }
+
+        let plane = self.plane_bytes;
+        let mut views = Vec::with_capacity(state.len());
+        for (fields, cells) in fields.iter().zip(state) {
+            let mut layer = Vec::with_capacity(fields.len());
+            for (field, cells) in fields.iter().zip(cells) {
+                let element = ops::abi::bytes(field.dtype).unwrap_or(0);
+                if element == 0 || !plane.is_multiple_of(element) || field.bytes()? != cells.bytes {
+                    return Err(Error::Invariant(format!(
+                        "the state field {} of {} {:?} lies over {cells:?} of planes of {plane} \
+                         bytes",
+                        field.name,
+                        ops::abi::name(field.dtype),
+                        field.dims
+                    )));
+                }
+                let frames = units.saturating_sub(cells.unit) as usize;
+                let shape = [frames, (plane / element) as usize];
+                let cell = u64::from(cells.column) * u64::from(units) + u64::from(cells.unit);
+                layer.push(lend(
+                    usize::from(cells.field),
+                    cell * plane,
+                    shape,
+                    field.dtype,
+                )?);
+            }
+            views.push(layer);
+        }
+        Ok(views)
+    }
+
+    /// Appends a group in unit tests.
+    #[cfg(test)]
+    pub(crate) fn push_group_for_test(&mut self, group: GroupLayout) {
+        self.groups.push(group);
+    }
+
+    /// Sets `units_per_page` of `group` in unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_units_per_page_for_test(&mut self, group: usize, units: u32) {
+        self.groups[group].units_per_page = units;
     }
 }
 

@@ -106,6 +106,7 @@ use platform::{
 use proto::video::Layout;
 use tensor::{DType, Device, Shape, Tensor};
 
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::lend;
@@ -115,7 +116,6 @@ use crate::runner::graphs::Graphs;
 use crate::runner::model::Model;
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
 use crate::runner::{address, element_bytes, performed, settle};
-use crate::worker::{Error, Result};
 
 /// The channels of a decoded raster and of its packed bytes: red, green and blue.
 const CHANNELS: u64 = rgb::CHANNELS as u64;

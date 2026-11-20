@@ -55,9 +55,9 @@ use ops::moe::exchange::{Mode, Transport, TransportShape};
 use platform::Stream;
 use tensor::Tensor;
 
+use crate::error::{Error, Result};
 use crate::parallel::HostGroup;
 use crate::runner::buckets::{Bucket, Buckets};
-use crate::worker::{Error, Result};
 
 /// What submits a join batch to the worker of every other member of the union.
 pub(crate) type JoinHook = Arc<dyn Fn(Batch) -> Result<()> + Send + Sync>;

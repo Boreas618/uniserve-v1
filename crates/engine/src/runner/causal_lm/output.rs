@@ -54,10 +54,10 @@ use tensor::{Tensor, WithDType};
 
 use super::columns::Refusal;
 use super::speculation::token_rows;
+use crate::error::{Error, Result};
 use crate::runner::buckets::Bucket;
 use crate::runner::performed;
 use crate::runner::sampler::scored;
-use crate::worker::{Error, Result};
 
 /// The elements of `tensor` in row-major order, read under the installed context.
 fn values<T: WithDType>(tensor: &Tensor) -> Result<Vec<T>> {

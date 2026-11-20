@@ -119,18 +119,19 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use platform::{Allocator, Buffer, DeviceId, PoolKind, Stream};
+use crate::memory::allocation::PoolAllocator;
+use platform::{Buffer, DeviceId, PoolKind, Stream};
 use storage::protocol::UnitRun;
 use storage::runtime::{RequestId, Run};
 use tensor::{DType, Tensor};
 
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::division;
 use crate::memory::latent::restore::{self, Stored};
 use crate::memory::lend;
 use crate::memory::tables::{BlockCopy, BlockTables};
-use crate::worker::{Error, Result};
 use service::lock;
 
 /// The bytes of one unit of a rank's product buffer: every product and encoder output starts on
@@ -343,7 +344,7 @@ impl BufferMemory {
     /// multiples of the allocation granularity, or a retained one of another number of parts or too short; and when the
     /// resident pool cannot hold the memory.
     pub(crate) fn open(
-        allocator: &mut Allocator,
+        allocator: &mut dyn PoolAllocator,
         rank: u32,
         (products, retained): ((u8, u32), Option<Retained>),
         slots: (u8, u32),
@@ -366,7 +367,7 @@ impl BufferMemory {
             let bytes = usize::try_from(bytes)
                 .map_err(|_| Error::Resource("a rank's media memory exceeds the address space"))?;
 
-            Ok(allocator.allocate_parts(PoolKind::Resident, bytes, count as usize)?)
+            allocator.allocate_parts(PoolKind::Resident, bytes, count as usize)
         };
         let part = u64::from(products.1 / parts) * UNIT_BYTES;
         let buffer = match &retained {
@@ -455,7 +456,7 @@ impl BufferMemory {
     /// refusal of a release, after which the memory holds what it did not release yet.
     pub(crate) fn give_back(
         &self,
-        allocator: &mut Allocator,
+        allocator: &mut dyn PoolAllocator,
         client: Option<&StorageClient>,
         kept: u32,
     ) -> Result<u64> {
@@ -517,6 +518,29 @@ impl BufferMemory {
     ///
     /// Memory that holds no device; a region the memory holds already, or a part without bytes;
     /// the server's refusal; a mapping that fails.
+    /// Maps the rank's part of the host encoder region `region` into this memory.
+    pub(crate) fn map_encoder_part(
+        &mut self,
+        client: &StorageClient,
+        region: (u8, &str),
+    ) -> Result<u32> {
+        // Ranks of one index share the part across epochs whose devices may lie on other NUMA
+        // nodes, so it names none.
+        self.map_part(client, region, super::encoders::PAGE_BYTES, None)
+    }
+
+    /// Maps the rank's part of the host latent region `region` into this memory, on the host NUMA
+    /// node closest to this memory's device.
+    pub(crate) fn map_latent_part(
+        &mut self,
+        client: &StorageClient,
+        region: (u8, &str),
+        pages: &super::latent::host::BufferPages,
+    ) -> Result<u32> {
+        let numa_node = self.device().and_then(super::host_pages::numa_node);
+        self.map_part(client, region, pages.page_bytes()?, numa_node)
+    }
+
     pub(crate) fn map_part(
         &mut self,
         client: &StorageClient,

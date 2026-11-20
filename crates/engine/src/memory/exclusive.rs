@@ -18,10 +18,38 @@
 use std::sync::Arc;
 
 use platform::DeviceId;
+use serde::{Deserialize, Serialize};
 use storage::Key;
 
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
-use crate::worker::{Error, Result};
+
+/// One segment of a rank's KV cache planes: an allocation of whole units on
+/// every plane, which an epoch created and the Storage Server retains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CacheSegment {
+    /// The epoch that created the segment's storage.
+    pub epoch: u64,
+    /// The segment's ordinal among those its epoch created.
+    pub ordinal: u32,
+    /// The units the segment holds.
+    pub units: u32,
+}
+
+/// One run of a rank's device cache planes, as a copy between processes
+/// addresses it: for each unit `u` in `first..first + count`, `bytes` bytes
+/// at `offset + (u - first) * bytes` of the retained exclusive tensor `key`
+/// on the GPU `gpu`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachePlaneRun {
+    pub field: String,
+    pub key: Key,
+    pub gpu: [u8; 16],
+    pub first: u32,
+    pub count: u32,
+    pub offset: u64,
+    pub bytes: u64,
+}
 
 /// One exclusive device storage an owner takes: its name, its device, its length and the epoch
 /// of its region's memory, which key it at the Storage Server.
@@ -72,7 +100,7 @@ pub struct SegmentPart {
     /// The plane's column the part belongs to.
     pub column: u32,
     /// The segment: the epoch that created its storage and its ordinal there.
-    pub segment: crate::memory::cache::info::CacheSegment,
+    pub segment: CacheSegment,
     /// Whether the part is created when its storage does not exist; one that is not is left
     /// unmapped, as a segment given back.
     pub create: bool,

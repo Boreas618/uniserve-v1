@@ -48,8 +48,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::messages::MainProcessRequest;
 use crate::batch::{Batch, Phase};
-use crate::executor::peers::messages::MainProcessRequest;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
 use super::peers::Remote;

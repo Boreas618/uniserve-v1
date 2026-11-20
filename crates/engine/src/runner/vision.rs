@@ -53,12 +53,12 @@ use platform::Stream;
 use tensor::{DType, Tensor};
 
 use super::{DeviceCopy, address, conditions, element_bytes, issue, performed, refused, settle};
+use crate::error::{Error, Result};
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
-use crate::worker::{Error, Result};
 
 /// The phase a vision runner serves.
 const PHASES: &[Phase] = &[Phase::VisionEncode];

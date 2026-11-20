@@ -14,7 +14,7 @@
 
 use platform::{CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder, Stream};
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 use ops::allocator::ALIGNMENT;
 
 /// The memory behind the ring.

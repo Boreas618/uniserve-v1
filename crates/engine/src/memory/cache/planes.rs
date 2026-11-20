@@ -42,10 +42,10 @@ use tensor::{DType, Tensor};
 use super::Blocks;
 use super::layout::{CacheLayout, GroupLayout};
 use super::segments::{self, PlaneSegment};
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::exclusive::{ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig};
 use crate::memory::lend;
-use crate::worker::{Error, Result};
 
 /// The storages' names, which a handoff between replicas reads a rank's fields by
 /// (`storage::protocol::planes`): the value storages, keys then values; their initialization
@@ -1177,50 +1177,9 @@ pub(super) fn state_views(
     layout: &CacheLayout,
     fields: &[Vec<crate::memory::context::StateField>],
     units: u32,
-    mut lend: impl FnMut(usize, u64, [usize; 2], DType) -> Result<Tensor>,
+    lend: impl FnMut(usize, u64, [usize; 2], DType) -> Result<Tensor>,
 ) -> Result<Vec<Vec<Tensor>>> {
-    let state = &layout.state;
-    if fields.len() != state.len()
-        || fields
-            .iter()
-            .zip(state)
-            .any(|(fields, cells)| fields.len() != cells.len())
-    {
-        return Err(Error::Invariant(format!(
-            "the state fields of {} layers lie over the cells of {} layers",
-            fields.len(),
-            state.len()
-        )));
-    }
-
-    let plane = layout.plane_bytes;
-    let mut views = Vec::with_capacity(state.len());
-    for (fields, cells) in fields.iter().zip(state) {
-        let mut layer = Vec::with_capacity(fields.len());
-        for (field, cells) in fields.iter().zip(cells) {
-            let element = ops::abi::bytes(field.dtype).unwrap_or(0);
-            if element == 0 || !plane.is_multiple_of(element) || field.bytes()? != cells.bytes {
-                return Err(Error::Invariant(format!(
-                    "the state field {} of {} {:?} lies over {cells:?} of planes of {plane} \
-                     bytes",
-                    field.name,
-                    ops::abi::name(field.dtype),
-                    field.dims
-                )));
-            }
-            let frames = units.saturating_sub(cells.unit) as usize;
-            let shape = [frames, (plane / element) as usize];
-            let cell = u64::from(cells.column) * u64::from(units) + u64::from(cells.unit);
-            layer.push(lend(
-                usize::from(cells.field),
-                cell * plane,
-                shape,
-                field.dtype,
-            )?);
-        }
-        views.push(layer);
-    }
-    Ok(views)
+    layout.state_views(fields, units, lend)
 }
 
 /// Checks a pool of `units` units of `layout`: the padding unit and one usable unit at least.
@@ -1451,7 +1410,7 @@ mod tests {
     #[test]
     fn an_attention_group_lends_every_layers_column_of_every_unit() -> Result<()> {
         let dense = planes(PrefixCacheDtype::BFloat16);
-        let group = dense.layout.groups[0].clone();
+        let group = dense.layout.group(0).unwrap().clone();
         let none = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
         let lent = |planes: &Planes, group: &GroupLayout| {
             planes.blocks(group, none(&[1, 1], DType::U32), none(&[64], DType::U8))
@@ -1468,7 +1427,7 @@ mod tests {
         assert!(blocks.planes(2).is_err());
 
         let fp8 = planes(PrefixCacheDtype::Float8E4m3Fn);
-        let blocks = lent(&fp8, &fp8.layout.groups[0].clone())?;
+        let blocks = lent(&fp8, &fp8.layout.group(0).unwrap().clone())?;
         assert_eq!(blocks.planes[0].dtype(), DType::F8E4M3);
         let (scale, _) = blocks.scales(0)?;
         let scale = scale.expect("an FP8 cache states its scales");
@@ -1489,7 +1448,7 @@ mod tests {
 
         for dtype in [PrefixCacheDtype::BFloat16, PrefixCacheDtype::Float8E4m3Fn] {
             let layout = CacheLayout::dense(16, 2, 1, 8, dtype).with_index_keys(keys)?;
-            let group = layout.groups[0].clone();
+            let group = layout.group(0).unwrap().clone();
             let planes = Planes::meta(Arc::new(layout), 8)?;
 
             let blocks =
@@ -1505,7 +1464,7 @@ mod tests {
         let layout = CacheLayout::dense(16, 4, 1, 8, PrefixCacheDtype::BFloat16)
             .with_index_keys(keys)?
             .with_draft(1, 1, 8)?;
-        let draft = layout.groups[1].clone();
+        let draft = layout.group(1).unwrap().clone();
         let span = layout.draft_span().expect("the layout holds a draft group");
         assert_eq!(span, 4);
         let planes = Planes::meta(Arc::new(layout), 8)?;

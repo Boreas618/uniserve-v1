@@ -39,14 +39,14 @@ use super::experts::{self, JoinHook, Member};
 use super::output::{calls_output, refuse};
 use super::wiring;
 use super::{CausalLmConfig, CausalLmRunner, PageWork};
+use crate::error::Error;
+use crate::error::Status;
 use crate::memory::cache::{CacheLayout, CacheRegions, KvCacheConfig, KvCacheMemory};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::parallel::HostGroup;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
-use crate::worker::Error;
-use crate::worker::completion::Status;
 use crate::worker::{Sequences, Worker};
 use testkit::serving::unlaunched_kernel;
 
@@ -616,7 +616,7 @@ fn completion(
     vocabulary: u32,
     candidates: u32,
     outputs: &[Tensor],
-) -> crate::worker::Result<Vec<CallOutput>> {
+) -> crate::error::Result<Vec<CallOutput>> {
     calls_output(&batch.columns, bucket, vocabulary, candidates, outputs)
 }
 
@@ -1879,7 +1879,7 @@ fn a_shadow_batch_of_a_generation_that_changes_no_function_issues_no_page_work()
         0,
     )
     .unwrap();
-    let ended = |submission: crate::worker::Result<crate::worker::completion::Submission>| {
+    let ended = |submission: crate::error::Result<crate::worker::completion::Submission>| {
         submission.unwrap().wait_timeout(LONG)
     };
     assert!(matches!(ended(worker.warm_up()), Some(Status::Success(_))));
@@ -2484,13 +2484,7 @@ fn cache_config(stateful: bool) -> KvCacheConfig {
 /// of its state group, for a layout that keeps one, and a scratch set with a state block for
 /// each row of the largest bucket.
 fn config_over(layout: &CacheLayout) -> CausalLmConfig {
-    let frames = layout
-        .state
-        .iter()
-        .flatten()
-        .map(|cells| cells.bytes.div_ceil(layout.plane_bytes) as u32)
-        .max()
-        .unwrap_or(0);
+    let frames = layout.state_frames();
     let units = layout.state_units();
     CausalLmConfig {
         scratch_pages: CausalLmRunner::scratch_pages(&config().buckets, PAGE, units),
@@ -2604,7 +2598,7 @@ fn a_generation_of_other_graph_options_switches_the_runner_to_its_buckets_whole(
     ));
     let (worker, serving) = serving_worker(&cache);
     let before = served(&worker);
-    let ended = |submission: crate::worker::Result<crate::worker::completion::Submission>| {
+    let ended = |submission: crate::error::Result<crate::worker::completion::Submission>| {
         submission.unwrap().wait_timeout(LONG)
     };
 
@@ -2826,7 +2820,7 @@ fn a_runner_over_the_rank_s_cache_and_state_profiles_and_captures_every_bucket()
 /// The regions a test cache's memory is numbered by: its units and the host pages of each of its
 /// groups.
 fn regions(cache: &KvCacheMemory) -> CacheRegions {
-    let groups = cache.layout().groups.len();
+    let groups = cache.layout().group_count();
 
     CacheRegions {
         units: UNITS,

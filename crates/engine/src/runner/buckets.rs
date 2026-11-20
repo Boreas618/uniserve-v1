@@ -26,7 +26,7 @@ use crate::batch::capacity::variants;
 use crate::batch::{Extent, Phase, Shape, Variant};
 use serde::{Deserialize, Serialize};
 
-use crate::worker::error::{Error, Result};
+use crate::error::{Error, Result};
 
 /// A captured size: the rows and tokens a bucket's graph holds, and what it computes.
 ///

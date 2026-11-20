@@ -793,7 +793,10 @@ fn a_finish_is_written_past_requests_that_wait_for_room() {
         ok: true,
         after: vec![(A, 12)],
     };
-    let tail = runtime::Request::Tail { region: 4, units: 0 };
+    let tail = runtime::Request::Tail {
+        region: 4,
+        units: 0,
+    };
     bench.scheduler.submit(tail.clone());
     bench.scheduler.submit(allocate(OWNER_A, KV, 1, 1));
     bench.scheduler.stamped(vec![finish.clone()]);

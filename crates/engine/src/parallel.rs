@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use service::{Connection, Endpoint, Listener, lock};
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// One member's connections to every other member of a group.
 pub(crate) struct HostGroup {

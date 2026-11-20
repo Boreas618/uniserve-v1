@@ -91,6 +91,7 @@ use uniserve::video::Product;
 
 use super::decoder::{elements, pitched, voxels};
 use super::{address, element_bytes, performed, settle};
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::latent::restore::Stored;
@@ -100,7 +101,6 @@ use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::Model;
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
-use crate::worker::{Error, Result};
 
 /// The element type the media host lays a request's condition pixels and samples out in: the
 /// form `nn::MediaFormat` states for the encoders the conditioner runs.

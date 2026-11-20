@@ -88,8 +88,8 @@
 use platform::{DeviceId, Nvml};
 use storage::{Item, Quota, Scope};
 
+use crate::error::{Error, Result};
 use crate::parallel::HostGroup;
-use crate::worker::{Error, Result};
 
 /// `bytes` as a device pool maps them: multiples of the allocation granularity `granularity`, and
 /// at least one, since a mapping of no bytes still takes one allocation granularity.

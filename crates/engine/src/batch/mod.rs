@@ -49,7 +49,7 @@ pub struct ValidationError(String);
 
 impl ValidationError {
     /// Constructs a validation error from contextual text.
-    pub(crate) fn message(message: impl Into<String>) -> Self {
+    fn message(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 
@@ -813,17 +813,6 @@ impl Variant {
         )
     }
 
-    /// Whether a bucket of this variant runs the sampler.
-    ///
-    /// Every bucket the causal-LM runner serves does, which is every variant this predicate is
-    /// asked about: a media bucket is refused by name before a graph is chosen for it, so it never
-    /// reaches this question. A prefill's sampler is a tail over logits the forward computes
-    /// anyway; the scheduler says which rows end a prompt by putting them in `logits_rows`, and a
-    /// row that ends none has its draw discarded.
-    pub const fn samples(self) -> bool {
-        true
-    }
-
     /// Whether a bucket of this variant scores the prompt tokens its batch's targets name.
     pub const fn scores(self) -> bool {
         matches!(self, Self::PrefillScored)
@@ -1098,31 +1087,37 @@ impl Batch {
         if self.shape.variant.media() {
             self.check_media()?;
         } else {
-            ensure_valid!(
-                self.media.is_empty(),
-                "a {} batch carries media rows",
-                self.shape.variant
-            );
-            ensure_valid!(
-                self.columns.calls() == self.requests.len(),
-                "a token batch states {} call rows for {} requests",
-                self.columns.calls(),
-                self.requests.len()
-            );
-            let mut slots = HashSet::with_capacity(self.requests.len());
-            ensure_valid!(
-                self.columns
-                    .rows
-                    .calls
-                    .iter()
-                    .all(|call| slots.insert(call.slot)),
-                "a batch carries two calls on one slot"
-            );
-            self.columns.check(&self.shape)?;
-            self.columns.check_state_copies(&slots)?;
+            self.check_tokens()?;
         }
 
         self.check_new_slots()
+    }
+
+    /// The rules of a token batch: no media rows, one call row per request on distinct slots,
+    /// consistent column lengths, and valid state copies.
+    fn check_tokens(&self) -> ValidationResult<()> {
+        ensure_valid!(
+            self.media.is_empty(),
+            "a {} batch carries media rows",
+            self.shape.variant
+        );
+        ensure_valid!(
+            self.columns.calls() == self.requests.len(),
+            "a token batch states {} call rows for {} requests",
+            self.columns.calls(),
+            self.requests.len()
+        );
+        let mut slots = HashSet::with_capacity(self.requests.len());
+        ensure_valid!(
+            self.columns
+                .rows
+                .calls
+                .iter()
+                .all(|call| slots.insert(call.slot)),
+            "a batch carries two calls on one slot"
+        );
+        self.columns.check(&self.shape)?;
+        self.columns.check_state_copies(&slots)
     }
 
     /// The rules of a media batch: one row per request within the shape, the extent its graph is
@@ -1217,9 +1212,14 @@ impl Columns {
     /// Whether every column has the length its count promises and the counts fit `shape`, so that
     /// a mis-sized batch fails before a launch rather than after one.
     fn check(&self, shape: &Shape) -> ValidationResult<()> {
-        let tokens = self.tokens();
-        let rows = self.rows();
-        let calls = self.calls();
+        self.check_required_counts(shape)?;
+        self.check_optional_counts()?;
+        self.check_targets_and_bans(shape)
+    }
+
+    /// Checks every mandatory column against the batch's token, row, and call counts and shape.
+    fn check_required_counts(&self, shape: &Shape) -> ValidationResult<()> {
+        let (tokens, rows, calls) = (self.tokens(), self.rows(), self.calls());
         let parameters = proto::module::sampler::PARAMETER_COLUMNS as usize;
 
         for (name, actual, expected) in [
@@ -1250,8 +1250,12 @@ impl Columns {
             shape.tokens
         );
         ensure_valid!(self.page_size != 0, "the batch's page size is zero");
+        Ok(())
+    }
 
-        // The optional columns: each is empty or follows its count.
+    /// Checks every optional column is either absent or sized to its governing count.
+    fn check_optional_counts(&self) -> ValidationResult<()> {
+        let (tokens, rows, calls) = (self.tokens(), self.rows(), self.calls());
         for (name, actual, expected) in [
             ("targets", self.targets.len(), tokens),
             ("checkpoints", self.checkpoints.len(), rows),
@@ -1265,6 +1269,11 @@ impl Columns {
                  {tokens} tokens"
             );
         }
+        Ok(())
+    }
+
+    /// Checks that prompt-scoring targets match `shape.variant` and banned token lists are sorted.
+    fn check_targets_and_bans(&self, shape: &Shape) -> ValidationResult<()> {
         let scores = self.targets.iter().any(|target| *target >= 0);
         ensure_valid!(
             scores == shape.variant.scores(),

@@ -20,7 +20,7 @@
 
 use tensor::DType;
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// What backs one context a model declares: the memory the base lays out for it and what it
 /// lends a forward of it.

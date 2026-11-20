@@ -59,8 +59,9 @@ use std::thread::JoinHandle;
 use crate::batch::Phase;
 use crate::batch::{Capacity, Generations};
 use crate::executor::Route;
-use crate::executor::peers::messages::{FromPeer, MainProcessResponse};
-use crate::executor::peers::{Liveness, PendingResponse, Remote, Upstream};
+use crate::executor::messages::{FromPeer, MainProcessResponse};
+use crate::executor::peers::{Liveness, PendingResponse, Remote};
+use crate::executor::upstream::Upstream;
 use crate::profiling::counters::Counters;
 use crate::worker::Worker;
 use crate::worker::completion::Status;
@@ -463,7 +464,7 @@ impl Engine {
         // members' workers: every queue closes before any worker is joined.
         let devices = workers.iter().any(|worker| worker.device().is_some());
         for worker in &workers {
-            worker.queue().close();
+            worker.close_queue();
         }
         drop(groups);
         for worker in workers {

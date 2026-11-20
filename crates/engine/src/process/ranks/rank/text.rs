@@ -42,7 +42,7 @@ use super::ModelRunner;
 
 /// The kernels a rank's runner and owners launch, as `(operator, key)`: what the engine resolves
 /// the rank's serving generation for.
-pub(crate) type Keys = std::collections::BTreeSet<(&'static str, String)>;
+pub(crate) use crate::modules::kernels::Keys;
 
 impl ModelRunner {
     /// The config of the rank's runner of `model` over a cache of `layout` with `units` units
@@ -77,13 +77,7 @@ impl ModelRunner {
             .state_group()
             .map(|group| u8::try_from(group).context("more cache groups than a session numbers"))
             .transpose()?;
-        let state_frames = layout
-            .state
-            .iter()
-            .flatten()
-            .map(|cells| cells.bytes.div_ceil(layout.plane_bytes.max(1)) as u32)
-            .max()
-            .unwrap_or(0);
+        let state_frames = layout.state_frames();
         let state_units = layout.state_units();
         let scratch_pages =
             CausalLmRunner::scratch_pages(&self.buckets, self.page_tokens(), state_units);
@@ -236,7 +230,7 @@ pub(crate) fn encodes(role: WorkerGroupRole) -> bool {
 ///
 /// More cache groups than a session numbers classes.
 pub(crate) fn encoder_class(layout: &CacheLayout) -> Result<u8> {
-    u8::try_from(layout.groups.len()).context("more cache groups than a session numbers classes")
+    u8::try_from(layout.group_count()).context("more cache groups than a session numbers classes")
 }
 
 /// The digest of the tensors an encoder output of `model`'s vision tower holds, which its class
