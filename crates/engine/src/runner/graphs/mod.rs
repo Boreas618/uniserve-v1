@@ -857,8 +857,9 @@ impl Graphs {
     pub fn input_peak(&self) -> u64 {
         let state = self.state.borrow();
         let bound = state.inputs.values().copied().max().unwrap_or(0);
+        let held = state.buffer.as_ref().map_or(0, InputBuffer::values_bytes);
 
-        bound.max(self.profile.input_peak())
+        bound.max(held).max(self.profile.input_peak())
     }
 
     /// The launch table of `bucket`: its serving graph's when it is captured, otherwise its
