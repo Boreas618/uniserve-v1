@@ -50,17 +50,7 @@ pub struct PrefixCacheInfo {
     pub inherited_units: u32,
 }
 
-/// One segment of a rank's KV cache planes: an allocation of whole units on
-/// every plane, which an epoch created and the Storage Server retains.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct CacheSegment {
-    /// The epoch that created the segment's storage.
-    pub epoch: u64,
-    /// The segment's ordinal among those its epoch created.
-    pub ordinal: u32,
-    /// The units the segment holds.
-    pub units: u32,
-}
+pub(crate) use crate::memory::exclusive::{CachePlaneRun, CacheSegment};
 
 /// The exact segments a rank's KV cache planes are made of, and how many of
 /// the leading ones exist: a relaunched rank of the same epoch, or a
@@ -70,26 +60,4 @@ pub(crate) struct CacheTable {
     pub segments: Vec<CacheSegment>,
     /// The segments `[0, held)` that exist; the others were given back.
     pub held: u32,
-}
-
-/// One run of a rank's device cache planes, as a copy between processes
-/// addresses it: for each unit `u` in `first..first + count`, `bytes` bytes
-/// at `offset + (u - first) * bytes` of the retained exclusive tensor `key`
-/// on the GPU `gpu`.
-///
-/// The runs of one `field` (`prefix_cache.key.values/0` for the key values
-/// of a page's column 0, and so on for the values, the initialization flags,
-/// the FP8 scales and the state checkpoints) hold that field's bytes of every
-/// unit once. Two ranks of the same cache layout name the same fields at the
-/// same bytes per unit, so a unit copies between them field by field, from
-/// the run of one holding the unit to the run of the other holding it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CachePlaneRun {
-    pub field: String,
-    pub key: storage::Key,
-    pub gpu: [u8; 16],
-    pub first: u32,
-    pub count: u32,
-    pub offset: u64,
-    pub bytes: u64,
 }

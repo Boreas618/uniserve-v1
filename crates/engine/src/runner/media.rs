@@ -86,6 +86,8 @@ use storage::runtime::Run;
 use tensor::Tensor;
 use uniserve::video::Product;
 
+use crate::error::{Error, Result};
+use crate::error::{Status, Waker};
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::{Bucket, Buckets};
@@ -95,8 +97,6 @@ use crate::runner::graphs::Graphs;
 use crate::runner::thread_pool::{HostAction, HostTask, ThreadPool};
 use crate::runner::{Forward, Runner};
 use crate::runner::{performed, settle};
-use crate::worker::completion::{Status, Waker};
-use crate::worker::{Error, Result};
 
 /// The bytes of the length an encoded unit's row starts with ([`media::frame_unit`]).
 const LENGTH: u64 = size_of::<u64>() as u64;

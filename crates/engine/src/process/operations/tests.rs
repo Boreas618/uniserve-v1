@@ -320,9 +320,8 @@ fn peer_modules_stage_load_cancel_and_close_cleanly() {
 
     // Generation 4 is cancelled while waiting, waking the stager with an error.
     let cancel_modules = Arc::clone(&modules);
-    let cancelled_stager = std::thread::spawn(move || {
-        cancel_modules.stage_and_wait(4, Box::new(|| Ok(())))
-    });
+    let cancelled_stager =
+        std::thread::spawn(move || cancel_modules.stage_and_wait(4, Box::new(|| Ok(()))));
     assert!(modules.await_staged(4, Duration::from_secs(5)).unwrap());
     modules.cancel(4);
     assert!(cancelled_stager.join().unwrap().is_err());

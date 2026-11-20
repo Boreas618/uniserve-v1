@@ -67,7 +67,7 @@ fn single_round(counter: [u32; 4], key: [u32; 2]) -> [u32; 4] {
 }
 
 /// Applies the ten-round Philox4x32 bijection to a counter and key.
-pub(crate) fn philox4x32_10(mut counter: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
+fn philox4x32_10(mut counter: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
     for round in 0..10 {
         // Round zero consumes the caller's key; every later round advances both
         // key words by the Philox Weyl constants before permuting the counter.
@@ -83,12 +83,7 @@ pub(crate) fn philox4x32_10(mut counter: [u32; 4], mut key: [u32; 2]) -> [u32; 4
 }
 
 /// Derives the 64-bit Philox key for one request lineage.
-pub(crate) fn sampling_key(
-    session_seed: u64,
-    engine_id: u64,
-    request_id: u64,
-    request_epoch: u64,
-) -> u64 {
+fn sampling_key(session_seed: u64, engine_id: u64, request_id: u64, request_epoch: u64) -> u64 {
     // Fold coordinates in protocol order so the same tuple addresses the same
     // random stream in every runtime.
     [engine_id, request_id, request_epoch, TARGET_DRAW_SPACE]

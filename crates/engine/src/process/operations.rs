@@ -26,8 +26,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::executor::peers::Operate;
-use crate::executor::peers::messages::{DataOperation, RankOperation, RankReports};
+use crate::executor::messages::{DataOperation, RankOperation, RankReports};
+use crate::executor::upstream::Operate;
 use crate::process::binding::WeightsUpdated;
 use anyhow::{Context as _, Result, anyhow, bail};
 use arc_swap::ArcSwap;
@@ -606,7 +606,7 @@ impl PeerModules {
 }
 
 /// What a peer runs each operation of the scheduler node's data plane with
-/// (`crate::executor::peers::Upstream::serve`): [`operate`] on `binding` and `workers`, this
+/// (`crate::executor::upstream::Upstream::serve`): [`operate`] on `binding` and `workers`, this
 /// process's, reading the ends of this process's own preparations from `preparations`, which it
 /// waits for at most the comparison bound of `tuning`, the peer's step values, which a relayed
 /// `Tune` replaces. `config` is the epoch's engine configuration, whose bounds the graph
@@ -701,9 +701,7 @@ fn operate(
             let bound = tuning.load().compare_timeout;
             encoded(&peer_modules.await_staged(generation, bound)?)
         }
-        Operation::LoadModules { generation } => {
-            encoded(&peer_modules.run_load(generation)?)
-        }
+        Operation::LoadModules { generation } => encoded(&peer_modules.run_load(generation)?),
         Operation::Prepared { generation } => {
             // Within the comparison bound of the step values this peer holds now.
             let bound = tuning.load().compare_timeout;

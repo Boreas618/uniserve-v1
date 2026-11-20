@@ -37,9 +37,10 @@ use platform::{Allocator, Budget, Buffer, DeviceId, DeviceRange, PoolKind};
 use proto::request::wire::{DeviceMemory, PoolMemory};
 use storage::Item;
 
+use crate::error::{Error, Result};
+use crate::memory::allocation::PoolAllocator;
 use crate::memory::client::{StorageClient, quota_limit};
 use crate::runner::RunnerId;
-use crate::worker::{Error, Result};
 use service::lock;
 
 /// What a device's pools map, as the pools' reservation last reserved it: published at every
@@ -227,6 +228,11 @@ impl GraphPool {
             .map(|(runner, _)| *runner)
     }
 
+    /// Allocates `bytes` from the pool's resident pool.
+    pub fn allocate_resident(&mut self, bytes: usize) -> Result<Buffer> {
+        Ok(self.allocator.allocate(PoolKind::Resident, bytes)?)
+    }
+
     /// Maps a region of `bytes` for `runner`'s shape under kernel generation `generation` beside
     /// the runner's own, whose peak the shape's forwards exceed (`Graphs::over`): it stays at its
     /// address until the generation commits, when it becomes the runner's region and the one it
@@ -367,15 +373,6 @@ impl GraphPool {
         Ok(self.allocator.allocate(PoolKind::Scratch, bytes)?)
     }
 
-    /// The device's allocator, for an owner that maps its buffers from the pools: the encoder
-    /// outputs and a media rank's buffers from the resident pool
-    /// (`crate::memory::buffers::BufferMemory`) and the scratch page set of paired forwards from the scratch pool
-    /// (`KvCacheMemory::open_scratch`). What it maps stays mapped until the pool drops, and is
-    /// suspended and restored with the pools.
-    pub fn allocator(&mut self) -> &mut Allocator {
-        &mut self.allocator
-    }
-
     /// The bytes the pools map now: what the rank's process holds through them, which a
     /// measurement of the process leaves out
     /// ([`process_bytes`](super::division::process_bytes)).
@@ -425,5 +422,28 @@ impl GraphPool {
     /// the restore may be tried again.
     pub fn restore(&mut self) -> Result<()> {
         Ok(self.allocator.restore()?)
+    }
+}
+
+impl PoolAllocator for GraphPool {
+    fn device(&self) -> DeviceId {
+        self.allocator.device()
+    }
+
+    fn allocate(&mut self, pool: PoolKind, bytes: usize) -> Result<Buffer> {
+        Ok(self.allocator.allocate(pool, bytes)?)
+    }
+
+    fn allocate_parts(
+        &mut self,
+        pool: PoolKind,
+        bytes: usize,
+        parts: usize,
+    ) -> Result<Vec<Buffer>> {
+        Ok(self.allocator.allocate_parts(pool, bytes, parts)?)
+    }
+
+    fn release(&mut self, buffer: Buffer) -> Result<()> {
+        Ok(self.allocator.release(buffer)?)
     }
 }

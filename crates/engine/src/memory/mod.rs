@@ -54,7 +54,7 @@ pub mod cache;
 pub mod client;
 pub mod context;
 pub mod division;
-pub(crate) mod encoders;
+pub(crate) use self::host_pages::encoders;
 pub mod exclusive;
 pub mod graph_pool;
 pub(crate) mod host_pages;
@@ -67,7 +67,7 @@ pub mod weights;
 use platform::DeviceId;
 use tensor::{DType, Shape, Tensor};
 
-use crate::worker::Result;
+use crate::error::Result;
 
 /// The tensor of `shape` elements of `dtype` at `address` of memory execution owns and lends to
 /// a forward: on `device`, or a meta tensor, which has a shape and an element type and no data,

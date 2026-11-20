@@ -290,6 +290,14 @@ pub trait TextModel: CausalLm + Send + Sync + std::any::Any {
     /// ([`TokenBatch::token_history`]) to every forward, and lends neither for a model that
     /// states `None`.
     fn token_history(&self) -> Option<TokenHistory>;
+
+    /// The deployment module this model serves in, if any (`crate::runner::policy`).
+    fn module(&self) -> Option<registry::Module> {
+        None
+    }
+
+    /// States that `self` (a prepared update model) replaces `serving` for paired comparison.
+    fn replaces(&self, _serving: &std::sync::Arc<dyn TextModel>) {}
 }
 
 /// The images a model encodes, as execution sizes them, lays their pixels out and places their

@@ -27,30 +27,32 @@
 
 mod compute;
 mod host;
-mod operators;
 pub(crate) mod pipeline;
 #[cfg(test)]
 mod profile;
+mod rules;
 pub(crate) mod video;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use nn::family::{ExpertOrder, ExpertShape, TextPlacement, TokenHistory};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
-use registry::{Budget, Builtin, Host, Instance, Module, Registry};
+use registry::{Argument, Budget, Builtin, Handles, Host, Instance, Module, Registry};
 use service::lock;
 use tensor::{DType, Tensor};
 use uniserve::context::Context;
 use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Outputs;
-use uniserve::request::{Request, RequestId};
+use uniserve::request::Request;
 
 use crate::memory::cache::Blocks;
 use crate::memory::context::{self, Backing, IndexKeys, StateField};
 use crate::runner::model::{CausalLm, Drafter, Images, StateViews, TextModel};
-use host::{ExchangedLayer, Files, Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
+use host::{
+    ExchangedLayer, Files, Keys, Overwritten, Replaced, Select, ShapeHost, Slot, TensorHost,
+};
 
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
@@ -68,35 +70,45 @@ const NO_REQUESTS: &[Request] = &[];
 /// The function of a model that computes an image's rows of its context keyed by content.
 const ENCODE: &str = "encode";
 
-/// The field of an encode's request record that states the image's patch grid,
-/// `"time,rows,columns"`.
-const GRID: &str = "grid";
-
 /// A rank that holds every part of every tensor.
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
 /// A model's instance and the opened model's handle in it, whose calls run one at a time.
-pub(crate) type Loaded = Mutex<(Implementation<TensorHost>, u64)>;
+pub(crate) struct Loaded(Mutex<(Implementation<TensorHost>, u64)>);
 
-/// States that `prepared`, the model an update prepares, replaces `serving`: each call of a
-/// function the update changed, which a paired forward of `prepared` computes by both sides,
-/// takes as its reference the kernel `serving`'s module registers covering the call, computed in
-/// `serving`'s instance over the same tensors, and the base's kernel where that module registers
-/// none (`specs/design.md` §5.4). Either model being of no package, the references are the base's.
-pub(crate) fn replaces(prepared: &Arc<dyn TextModel>, serving: &Arc<dyn TextModel>) {
-    let Some(prepared) = package(&**prepared) else {
-        return;
-    };
-    let replaced =
-        package(&**serving).map_or_else(Weak::new, |serving| Arc::downgrade(&serving.instance));
-
-    lock(&prepared.instance).0.host_mut().replaced = replaced;
+impl Loaded {
+    fn new(instance: Implementation<TensorHost>, handle: u64) -> Self {
+        Self(Mutex::new((instance, handle)))
+    }
 }
 
-/// The module of the deployment `model` serves in, which the rank's runner is resolved in too
-/// (`crate::runner::policy`); `None` for a deployment of no module.
-pub(crate) fn module_of(model: &Arc<dyn TextModel>) -> Option<Module> {
-    package(&**model).and_then(|model| model.deployment.clone())
+impl Replaced for Loaded {
+    fn launch_reference(
+        &self,
+        key: &str,
+        arguments: &[Argument],
+        tensors: &mut Handles<Slot>,
+        launched: &mut u64,
+    ) -> Result<bool, String> {
+        let mut loaded = lock(&self.0);
+        // A built-in package's model registers no kernel of a deployment's module.
+        let Implementation::Module(instance) = &mut loaded.0 else {
+            return Ok(false);
+        };
+        if instance.table().resolve("Kernel", key).is_none() {
+            return Ok(false);
+        }
+
+        let (listed, lent) = instance.host_mut().bridge_arguments(arguments, tensors)?;
+        *launched += 1;
+        let made = instance
+            .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &listed)
+            .map_err(|error| error.to_string());
+        instance
+            .host_mut()
+            .return_bridged(lent, made, key, tensors)?;
+        Ok(true)
+    }
 }
 
 /// `model` as the model of a deployment module it is; `None` for a model of the engine's own.
@@ -250,18 +262,16 @@ impl Next {
     ///
     /// A `next` that traps or fails.
     pub(crate) fn next(&mut self, waiting: Waiting) -> nn::Result<Option<uniserve::model::Call>> {
-        self.instance.host_mut().record = Some(Record {
-            extra: waiting.extra,
-            generated: u64::from(waiting.generated),
-            pending: u64::from(waiting.uncomputed),
-            prompt: u64::from(waiting.prompt),
-        });
-        // The view names the record as request 0 of the call.
-        let view = Request::new(RequestId(0), None);
+        let view = self.instance.host_mut().begin_next(
+            waiting.prompt,
+            waiting.generated,
+            waiting.uncomputed,
+            waiting.extra,
+        );
         let call = self
             .instance
             .call(&self.architecture, NEXT, &(self.model, view));
-        self.instance.host_mut().record = None;
+        self.instance.host_mut().end_next();
 
         call.map_err(refused)
     }
@@ -272,40 +282,7 @@ fn refused(error: impl std::fmt::Display) -> nn::Error {
     nn::Error::Unsupported(format!("the deployment's model package: {error}"))
 }
 
-/// The deployment's module built from the root package `package`, compiled once per process for
-/// each digest of its source, so an edit in the same directory builds and loads again.
-///
-/// The base builds the crate itself (`specs/design.md` §3.1): cargo builds its binary for
-/// wasm32 into the base's cache, which keeps every crate's build and so rebuilds only what
-/// changed.
-///
-/// # Errors
-///
-/// A crate that does not build, or a module that does not compile.
-pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
-    static MODULES: OnceLock<Mutex<HashMap<proto::config::Package, Module>>> = OnceLock::new();
-
-    let mut modules = lock(MODULES.get_or_init(Mutex::default));
-    if let Some(module) = modules.get(package) {
-        return Ok(module.clone());
-    }
-    let cache = service::cache_directory()
-        .map_err(|source| nn::Error::Io {
-            path: PathBuf::from("$XDG_CACHE_HOME"),
-            source,
-        })?
-        .join("packages");
-    // This host's copy of the package's source once its daemon holds one (every node of a
-    // deployment of several nodes), the leader's directory otherwise.
-    let directory = service::module_source(&package.digest, Path::new(&package.directory))
-        .map_err(|source| nn::Error::Io {
-            path: PathBuf::from("$XDG_CACHE_HOME"),
-            source,
-        })?;
-    let module = Module::build(&directory, &cache).map_err(refused)?;
-    modules.insert(package.clone(), module.clone());
-    Ok(module)
-}
+pub(crate) use crate::modules::{kernels, module};
 
 /// The loader a package's model reads `checkpoint` through, over `weights`: the checkpoint's own
 /// quantization declaration resolved against its shards, so a packed weight is read in its packed
@@ -384,27 +361,6 @@ pub(crate) fn serves(
     Ok(Implementation::of(module, architecture, host)?.is_some())
 }
 
-/// The paths `package`'s module registers kernels at (the interface `Kernel`), its `main`
-/// having run in an instance over no checkpoint; none for no package. An update to another
-/// package changes the functions at every path its module registers.
-///
-/// # Errors
-///
-/// A crate that does not build, or a module whose `main` fails.
-pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BTreeSet<String>> {
-    let Some(package) = package else {
-        return Ok(BTreeSet::new());
-    };
-    let module = module(package)?;
-    let host = TensorHost::new(Files::default());
-    let instance = Instance::new(&module, host, Budget::MODEL).map_err(refused)?;
-    Ok(instance
-        .table()
-        .all("Kernel")
-        .map(|(path, _)| path.to_owned())
-        .collect())
-}
-
 /// The model `module` registers for `architecture`, opened on this rank over `loader`'s
 /// weights; `family` is the checkpoint's family as request processing serves it, whose image
 /// processor sizes the images of a model that declares a context keyed by content.
@@ -438,28 +394,27 @@ pub(crate) fn load(
     let mut shapes = Implementation::of(module, architecture, shape_host)?
         .ok_or_else(|| refused(format!("no model is registered for {architecture}")))?;
     let contexts = forward_one_token(&mut shapes, architecture, mesh)?;
-    let host = shapes.host();
+    let summary = shapes.host().summary();
 
-    let (table, dtype) = host
+    let (table, dtype) = summary
         .embedding
-        .clone()
         .ok_or_else(|| refused("its forward embeds no tokens"))?;
-    let vocabulary = host
+    let vocabulary = summary
         .vocabulary
         .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
     let backings = layout(
-        (&host.keys, &host.draft_keys, &host.index_keys),
-        &host.states,
-        &host.rows,
+        (&summary.keys, &summary.draft_keys, &summary.index_keys),
+        &summary.states,
+        &summary.rows,
         (&contexts, row_bytes(&table, dtype)?),
     )?;
-    let history = host.history.map(|(width, fill)| TokenHistory {
+    let history = summary.history.map(|(width, fill)| TokenHistory {
         width: width as u32,
         fill: fill as u32,
     });
-    let experts = host.experts.clone();
-    let (routed, exchanged) = (host.routed, host.exchanged.clone());
-    let routed_blocks = host.routed_blocks.clone();
+    let experts = summary.experts;
+    let (routed, exchanged) = (summary.routed, summary.exchanged);
+    let routed_blocks = summary.routed_blocks;
 
     // An expert order names routed blocks of the model alone.
     if let Some(stray) = order
@@ -526,7 +481,7 @@ pub(crate) fn load(
     let drafts = context::draft_pages(&backings).is_some();
 
     Ok(Arc::new(PackageModel {
-        instance: Arc::new(Mutex::new((instance, model))),
+        instance: Arc::new(Loaded::new(instance, model)),
         retired: Mutex::new(Vec::new()),
         module: served,
         deployment: module.cloned(),
@@ -652,42 +607,24 @@ fn forward_one_token(
         .map_err(refused)?;
 
     for function in ["forward", "draft"] {
-        // One token: its id, its position, the offsets of one request, the one row whose token
-        // is chosen and its sampling parameters; each context's two halves.
-        let host = instance.host_mut();
-        host.draft(function == "draft");
-        let inputs = [
-            host.lend(&[1], DType::U32),
-            host.lend(&[1], DType::I32),
-            host.lend(&[2], DType::U32),
-            host.lend(&[1], DType::U32),
-            host.lend(&[1], DType::F32),
-        ];
-        // A token holds no row of a context keyed by content, which is lent neither half.
-        let lent: Vec<(String, u32, u32)> = contexts
-            .iter()
-            .map(|(name, context)| match context.keyed_by_content() {
-                true => (name.clone(), 0, 0),
-                false => {
-                    let (past, present) = host.lend_context(name);
-                    (name.clone(), past, present)
-                }
-            })
-            .collect();
+        let (inputs, lent) = instance
+            .host_mut()
+            .prepare_pass(function == "draft", &contexts);
         let computed: Result<Outputs, _> = instance.call(
             architecture,
             FORWARD,
             &(model, function, 0u32, inputs, lent, NO_REQUESTS),
         );
-        instance.host_mut().end_call();
         match (function, computed) {
-            (_, Ok(_)) => {}
-            ("forward", Err(error)) => return Err(refused(error)),
+            (_, Ok(_)) => instance.host_mut().finish_pass(false),
+            ("forward", Err(error)) => {
+                instance.host_mut().finish_pass(false);
+                return Err(refused(error));
+            }
             // A model that computes no draft function keeps no drafter.
-            (_, Err(_)) => instance.host_mut().draft_keys.clear(),
+            (_, Err(_)) => instance.host_mut().finish_pass(true),
         }
     }
-    instance.host_mut().draft(false);
 
     Ok(contexts)
 }
@@ -883,7 +820,7 @@ fn overwritten(
     let laid: u64 = layers
         .iter()
         .map(|fields| context::layer_bytes(fields))
-        .sum::<crate::worker::Result<u64>>()
+        .sum::<crate::error::Result<u64>>()
         .map_err(refused)?;
     if laid != bytes as u64 {
         return Err(refused(format!(
@@ -1004,13 +941,13 @@ impl PackageModel {
         &self,
         mut attempt: impl FnMut(&Self, &mut (Implementation<TensorHost>, u64)) -> nn::Result<T>,
     ) -> nn::Result<T> {
-        let mut loaded = lock(&self.instance);
+        let mut loaded = lock(&self.instance.0);
         let first = attempt(self, &mut loaded);
         let (instance, _) = &*loaded;
         let Some(trap) = instance.ended().map(str::to_owned) else {
             return first;
         };
-        let launched = instance.host().launched;
+        let launched = instance.host().launched_count();
         self.reload(&mut loaded)?;
         tracing::warn!(
             architecture = %self.architecture,
@@ -1031,27 +968,10 @@ impl PackageModel {
     fn encode(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
         self.guarded(|model, loaded| {
             let (instance, handle) = (&mut loaded.0, loaded.1);
-            let host = instance.host_mut();
-            host.launched = 0;
-
-            let contexts: Vec<(String, u32, u32)> = model
-                .backings
-                .iter()
-                .map(|(name, backing)| match backing {
-                    Backing::Content => (
-                        name.clone(),
-                        host.lend(pixels.clone()),
-                        host.lend(out.clone()),
-                    ),
-                    _ => (name.clone(), 0, 0),
-                })
-                .collect();
-            let [time, rows, columns] = grid;
-            host.lend_requests(vec![Record {
-                extra: HashMap::from([(GRID.to_owned(), format!("{time},{rows},{columns}"))]),
-                ..Record::default()
-            }]);
-            let requests = [Request::new(RequestId(0), None)];
+            let (contexts, requests) =
+                instance
+                    .host_mut()
+                    .prepare_encode(&model.backings, grid, pixels, out);
 
             let computed: Result<Outputs, _> = instance.call(
                 &model.architecture,
@@ -1079,12 +999,12 @@ impl PackageModel {
             .module
             .as_ref()
             .ok_or_else(|| refused("a built-in package's model is not loaded again"))?;
-        let opened = loaded.0.host_mut().take_opened();
-        let mut host = TensorHost::reopened(self.files.clone(), opened)
-            .bracketing(self.bracketed.clone())
-            .placed(self.mesh, self.order.clone());
-        // The reloaded instance replaces what the trapped one replaced.
-        host.replaced = Weak::clone(&loaded.0.host().replaced);
+        let host = loaded.0.host_mut().reopened_from(
+            self.files.clone(),
+            self.bracketed.clone(),
+            self.mesh,
+            self.order.clone(),
+        );
         let mut instance =
             Implementation::Module(Instance::new(module, host, Budget::MODEL).map_err(refused)?);
         let model = instance
@@ -1282,9 +1202,7 @@ impl CausalLm for PackageModel {
     fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
         self.guarded(|model, loaded| {
             let (instance, handle) = (&mut loaded.0, loaded.1);
-            let host = instance.host_mut();
-            host.launched = 0;
-            let lent = host.lend(hidden.clone());
+            let lent = instance.host_mut().prepare_logits(hidden);
 
             // The logits come back as their handle, which the base holds from here on.
             let computed: Result<u32, _> =
@@ -1332,7 +1250,7 @@ impl CausalLm for PackageModel {
                 self.architecture
             )));
         }
-        let loaded = lock(&self.instance);
+        let loaded = lock(&self.instance.0);
         loaded.0.host().join(&self.exchanged, exchange)
     }
 }
@@ -1532,6 +1450,19 @@ impl TextModel for PackageModel {
             )));
         }
         self.encode(grid, pixels, out)
+    }
+
+    fn module(&self) -> Option<Module> {
+        self.deployment.clone()
+    }
+
+    fn replaces(&self, serving: &Arc<dyn TextModel>) {
+        let replaced =
+            package(&**serving).map(|serving| Arc::clone(&serving.instance) as Arc<dyn Replaced>);
+        lock(&self.instance.0)
+            .0
+            .host_mut()
+            .replace(replaced.as_ref());
     }
 }
 

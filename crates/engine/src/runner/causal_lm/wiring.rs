@@ -26,10 +26,10 @@ use storage::runtime::Run;
 
 use super::speculation::DraftPool;
 use super::{CausalLmConfig, CausalLmRunner, PageWork, PageWorkHook};
+use crate::error::{Error, Result};
 use crate::memory::cache::KvCacheMemory;
 use crate::memory::tables::BlockTables;
 use crate::runner::graphs::Graphs;
-use crate::worker::{Error, Result};
 use service::lock;
 
 impl CausalLmRunner {
@@ -55,11 +55,11 @@ impl CausalLmRunner {
         stream: Option<Stream>,
         cache: &KvCacheMemory,
     ) -> Result<Self> {
-        if cache.config().slots != config.slots {
+        if cache.slots() != config.slots {
             return Err(Error::Invalid(format!(
                 "a runner of {} request slots over a cache of {}",
                 config.slots,
-                cache.config().slots
+                cache.slots()
             )));
         }
 
@@ -92,7 +92,7 @@ impl CausalLmRunner {
     /// A cache that keeps no draft group or lies otherwise in the unit pool than the runner's
     /// config states, or what [`CausalLmRunner::set_draft_cache`] refuses.
     pub(crate) fn lend_draft(&mut self, cache: &KvCacheMemory) -> Result<()> {
-        let pool = DraftPool::of(cache.layout(), cache.config().units)?;
+        let pool = DraftPool::of(cache.layout(), cache.units())?;
         if self.config.draft_pool != Some(pool) {
             return Err(Error::Invalid(format!(
                 "the runner's config states the draft pool {:?} and the cache lays it out as \
@@ -137,9 +137,9 @@ impl CausalLmRunner {
 
 /// The indices of the attention groups of `cache`, in the order a model's layers index them.
 fn attention_groups(cache: &KvCacheMemory) -> impl Iterator<Item = usize> + '_ {
-    let groups = &cache.layout().groups;
+    let layout = cache.layout();
 
-    (0..groups.len()).filter(|group| groups[*group].attention())
+    (0..layout.group_count()).filter(|&group| layout.group(group).is_some_and(|g| g.attention()))
 }
 
 /// The hook that issues a batch's page work for a runner over `cache`

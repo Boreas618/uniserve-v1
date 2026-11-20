@@ -169,10 +169,10 @@ use proto::module::commit::{COMMIT_FIELDS, column};
 use proto::module::sampler::PARAMETER_COLUMNS;
 use tensor::DType;
 
+use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::sampler;
-use crate::worker::{Error, Result};
 use ops::allocator::ALIGNMENT;
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 

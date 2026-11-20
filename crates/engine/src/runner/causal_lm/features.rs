@@ -35,11 +35,11 @@ use nn::ImageRows;
 use platform::Stream;
 use tensor::{DType, Tensor};
 
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::buffers::BufferMemory;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::{DeviceCopy, address, element_bytes, issue};
-use crate::worker::{Error, Result};
 use ops::allocator::ALIGNMENT;
 
 /// The runner's feature buffer (module documentation).

@@ -88,14 +88,15 @@ pub use self::layout::{CacheLayout, GroupLayout, StateCells};
 use self::planes::Planes;
 pub(crate) use self::planes::{SplitRelease, SplitRestore};
 use self::scratch::ScratchPages;
+pub(crate) use self::scratch::bytes as scratch_bytes;
 pub(crate) use self::segments::PlaneSegment;
 use self::tables::PageTables;
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::exclusive::ExclusiveStorage;
 use crate::memory::lend;
 use crate::memory::tables::Change;
-use crate::worker::{Error, Result};
 
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
 /// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
@@ -148,32 +149,7 @@ impl KvCacheConfig {
             ));
         }
 
-        for (index, group) in self.layout.groups.iter().enumerate() {
-            if !group.attention() {
-                continue;
-            }
-
-            // A token has one cache slot per batch, `unit · block_size + offset`, and a row of
-            // a pooled table one unit per page: a page of several units would need one of each
-            // per unit.
-            if group.units_per_page != 1 {
-                return Err(Error::Unsupported(format!(
-                    "attention group {index} lays a page over {} units, and a token's cache \
-                     slot and a page-table entry name one",
-                    group.units_per_page
-                )));
-            }
-            if u64::from(group.block_size) * group.row_bytes() != self.layout.plane_bytes {
-                return Err(Error::Invalid(format!(
-                    "attention group {index}'s page of {} tokens of {} bytes does not fill a \
-                     plane of {} bytes",
-                    group.block_size,
-                    group.row_bytes(),
-                    self.layout.plane_bytes
-                )));
-            }
-        }
-        Ok(())
+        self.layout.check_attention_pages()
     }
 }
 
@@ -207,6 +183,27 @@ pub struct KvCacheMemory {
 }
 
 impl KvCacheMemory {
+    /// Request slots configured for this cache.
+    pub fn slots(&self) -> u32 {
+        self.config.slots
+    }
+
+    /// Pool units configured for this cache, including the padding unit.
+    pub fn units(&self) -> u32 {
+        self.config.units
+    }
+
+    /// Page-table row width configured for this cache.
+    pub fn width(&self) -> u32 {
+        self.config.width
+    }
+
+    /// The plane segments configured for this cache, if any.
+    #[cfg(test)]
+    pub(crate) fn plane_segments(&self) -> Option<&[PlaneSegment]> {
+        self.config.segments.as_deref()
+    }
+
     /// A cache that holds no device: its tensors are meta tensors of the shapes and element
     /// types the cache of `config` has, its page tables are on the host alone, and its device
     /// work is refused or does nothing.
@@ -280,11 +277,6 @@ impl KvCacheMemory {
         })
     }
 
-    /// The config the cache was opened with.
-    pub(crate) fn config(&self) -> &KvCacheConfig {
-        &self.config
-    }
-
     /// The cache's layout.
     pub(crate) fn layout(&self) -> &Arc<CacheLayout> {
         &self.config.layout
@@ -292,23 +284,12 @@ impl KvCacheMemory {
 
     /// The attention group `group`'s layout.
     fn attention(&self, group: usize) -> Result<&GroupLayout> {
-        self.config
-            .layout
-            .groups
-            .get(group)
-            .filter(|layout| layout.attention())
-            .ok_or_else(|| Error::Invalid(format!("the cache has no attention group {group}")))
+        self.config.layout.attention_group(group)
     }
 
     /// The draft group's layout and the columns each of its layers lies over.
     fn draft(&self) -> Result<(&GroupLayout, u32)> {
-        let layout = &self.config.layout;
-
-        layout
-            .draft_group()
-            .map(|group| &layout.groups[group])
-            .zip(layout.draft_span())
-            .ok_or_else(|| Error::Invalid("the cache keeps no draft group".into()))
+        self.config.layout.draft_group_layout()
     }
 
     /// The pooled page table of attention group `group`, `[slots + 1, width]` U32: row `s - 1`
@@ -460,7 +441,7 @@ impl KvCacheMemory {
     ///
     /// Regions stated for another number of cache groups than the layout's.
     pub(crate) fn set_regions(&mut self, regions: CacheRegions) -> Result<()> {
-        let groups = self.config.layout.groups.len();
+        let groups = self.config.layout.group_count();
         if regions.host.len() != groups {
             return Err(Error::Invalid(format!(
                 "host regions stated for {} cache groups of a cache of {groups}",
@@ -502,7 +483,7 @@ impl KvCacheMemory {
             ));
         }
 
-        let groups = self.config.layout.groups.len();
+        let groups = self.config.layout.group_count();
         let state = self.config.layout.state_group();
         let mut resets = Vec::new();
         for change in changes {
@@ -541,7 +522,8 @@ impl KvCacheMemory {
         if let Some(stream) = stream {
             let clear_values = state.is_some();
             for (first, count) in merge_runs(resets) {
-                self.planes.reset_units(first, count, clear_values, stream)?;
+                self.planes
+                    .reset_units(first, count, clear_values, stream)?;
             }
         }
         Ok(())
@@ -572,11 +554,11 @@ impl KvCacheMemory {
         }
 
         let layout = &self.config.layout;
-        if regions.len() != layout.groups.len() {
+        if regions.len() != layout.group_count() {
             return Err(Error::Invalid(format!(
                 "host regions stated for {} cache groups of a cache of {}",
                 regions.len(),
-                layout.groups.len()
+                layout.group_count()
             )));
         }
 
@@ -823,7 +805,7 @@ impl KvCacheMemory {
     pub(crate) fn open_scratch(
         &mut self,
         pages: u32,
-        device: Option<(&mut platform::Allocator, &Stream)>,
+        device: Option<(&mut dyn crate::memory::allocation::PoolAllocator, &Stream)>,
     ) -> Result<()> {
         if self.scratch.is_some() {
             return Err(Error::State("the cache's scratch pages are open already"));
@@ -1065,10 +1047,10 @@ mod tests {
     /// window.
     fn two_groups() -> KvCacheConfig {
         let mut layout = CacheLayout::dense(4, 2, 1, 4, PrefixCacheDtype::BFloat16);
-        let mut window = layout.groups[0].clone();
+        let mut window = layout.group(0).expect("group 0").clone();
         window.kind = crate::batch::cache::CacheGroupKind::SlidingWindow { window: 8 };
         window.layer_ids = vec![2, 3];
-        layout.groups.push(window);
+        layout.push_group_for_test(window);
 
         KvCacheConfig {
             layout: Arc::new(layout.validated().expect("two groups of two layers")),
@@ -1172,7 +1154,7 @@ mod tests {
 
         // Each field's 40 bytes fill three 16-byte cells of a column of its own, from the block's
         // first unit: frames of a plane's 16 elements, one per unit of the pool.
-        assert_eq!(cache.config().layout.state_units(), 3);
+        assert_eq!(cache.layout().state_units(), 3);
         let views = cache.state_views(&fields)?;
         assert_eq!(views.len(), 2);
         for layer in &views {
@@ -1367,7 +1349,7 @@ mod tests {
         assert_eq!(blocks.planes(0)?.0.dims(), [12, 4, 1, 4]);
 
         // A table row for every page of the set, as wide as the set or the pooled tables.
-        let width = cache.config().width.min(12) as usize;
+        let width = cache.width().min(12) as usize;
         assert_eq!(cache.scratch_table()?.dims(), [12, width]);
         Ok(())
     }
@@ -1386,7 +1368,7 @@ mod tests {
         // An attention page of two units.
         let mut config = two_groups();
         let mut layout = (*config.layout).clone();
-        layout.groups[0].units_per_page = 2;
+        layout.set_units_per_page_for_test(0, 2);
         config.layout = Arc::new(layout);
         let refused = KvCacheMemory::meta(config)
             .err()
@@ -1539,7 +1521,10 @@ mod tests {
     #[test]
     fn adjacent_reset_runs_merge_into_minimal_spans() {
         assert_eq!(merge_runs(vec![]), vec![]);
-        assert_eq!(merge_runs(vec![(5, 1), (3, 1), (4, 1), (9, 2), (10, 2)]), vec![(3, 3), (9, 3)]);
+        assert_eq!(
+            merge_runs(vec![(5, 1), (3, 1), (4, 1), (9, 2), (10, 2)]),
+            vec![(3, 3), (9, 3)]
+        );
     }
 
     #[test]

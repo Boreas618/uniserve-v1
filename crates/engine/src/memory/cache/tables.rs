@@ -24,10 +24,10 @@ use platform::{CopyBatch, DeviceId, SourceOrder, Stream, memset_d32};
 use tensor::{DType, Tensor};
 
 use super::layout::CacheLayout;
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::lend;
 use crate::memory::tables::Change;
-use crate::worker::{Error, Result};
 
 /// The pooled tables of the attention groups.
 pub(crate) struct PageTables {
@@ -240,7 +240,7 @@ impl PageTables {
     /// The index among the attention groups of the cache group whose class is `class`, when it
     /// is an attention group: they come first in the layout.
     fn attention_index(&self, class: u8) -> Option<usize> {
-        let group = self.layout.groups.get(class as usize)?;
+        let group = self.layout.group(class as usize)?;
         (group.attention() && (class as usize) < self.rows.len()).then_some(class as usize)
     }
 }
@@ -269,7 +269,8 @@ mod tests {
         ];
         let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::BFloat16, &state)
             .expect("a hybrid layout");
-        assert!(layout.groups[1].state() && layout.groups[1].units_per_page == 2);
+        let state = layout.group(1).expect("state group");
+        assert!(state.state() && state.units_per_page == 2);
 
         PageTables::meta(Arc::new(layout), 2, 4, 16).expect("page tables")
     }

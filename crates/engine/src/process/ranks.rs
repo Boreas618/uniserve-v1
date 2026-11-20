@@ -97,7 +97,6 @@ use ops::collective::Meet;
 use platform::{DeviceId, Stream};
 use proto::config::{EngineArgs, WorkerGroupConfig};
 use storage::QueuePair;
-use storage::protocol::UnitRun;
 use storage::runtime::{Class, Group, GroupId, Open, Opened, Region, Segments, Tier, VERSIONS};
 
 use self::rank::{Collective, ModelRunner, RankModel, parallel_order};
@@ -804,11 +803,14 @@ fn load_rank(
     // member as its package states it, the request slots and the cache's units; on a rank that
     // encodes images, also its vision runner's region, its region of encoder outputs and its
     // causal runner's feature buffer.
-    let (graph, scratch) = model_runner.pools(
-        device,
-        (&meta_config, service::lock(&meta_cache).config()),
-        &runner_peaks(peaks, vision),
-    )?;
+    let (graph, scratch) = {
+        let meta = service::lock(&meta_cache);
+        model_runner.pools(
+            device,
+            (&meta_config, meta.layout(), meta.width()),
+            &runner_peaks(peaks, vision),
+        )?
+    };
     let mut regions = vec![("graph pool", graph), ("scratch pool", scratch)];
     if vision.is_some() {
         regions.push(("buffer pool", encoder_bytes(model.as_ref(), images)?));
@@ -1381,7 +1383,7 @@ fn units_region(
     digest.text(&config.layout().identity());
     // Every cache group's blocks lie in the region, the state group's among them: the digest of
     // its pages names the cells its fields lie over.
-    for group in 0..layout.groups.len() {
+    for group in 0..layout.group_count() {
         let shape = host::page_shape(layout, group)?;
         digest.bytes(&shape.layout.0);
     }
@@ -1547,17 +1549,12 @@ pub fn text_layout(
     // The host region of each cache group's pages: the deployment's on the host, shared by its
     // replicas' ranks of one rank index.
     let host_tier = kv.host_tier && kv.prefix_caching;
-    let mut host_regions: Vec<Option<u8>> = vec![None; cache.groups.len()];
+    let mut host_regions: Vec<Option<u8>> = vec![None; cache.group_count()];
     if host_tier {
         // The groups whose pages have host copies share the host tier: each takes its share of
         // `host_ratio` times the KV region's units past the padding unit, in its own pages, or
         // of the stated bytes.
-        let stored = cache
-            .groups
-            .iter()
-            .filter(|group| !group.draft())
-            .count()
-            .max(1) as u64;
+        let stored = cache.stored_groups().max(1) as u64;
         let pages_of = |page_bytes: u64, group: &GroupLayout| -> u64 {
             let device_pages = u64::from(units.saturating_sub(1) / group.units_per_page.max(1));
             match kv.host_gib {
@@ -1572,7 +1569,10 @@ pub fn text_layout(
         // `host` holds of them all. An explicit `host_gib` passes through untouched so the host's
         // Storage Server refuses a region its available storage cannot hold.
         let mut sized = Vec::new();
-        for (index, group) in cache.groups.iter().enumerate() {
+        for index in 0..cache.group_count() {
+            let Some(group) = cache.group(index) else {
+                continue;
+            };
             // A draft page is given up first under pressure and never stored.
             if group.draft() {
                 continue;
@@ -1698,8 +1698,7 @@ pub fn text_layout(
             parts.push(Vec::new());
 
             // Every cache group's class takes its blocks from the KV region.
-            let mut per_class: Vec<Vec<u8>> =
-                cache.groups.iter().map(|_| vec![kv_region]).collect();
+            let mut per_class: Vec<Vec<u8>> = vec![vec![kv_region]; cache.group_count()];
             if let Some((_, units, _)) = images {
                 let outputs = if encoding.contains(&index) {
                     let name = format!("encoders {} {}", session_engine(launch), id.0);
@@ -1736,8 +1735,11 @@ pub fn text_layout(
 
     // Class `g` is cache group `g`; then the encoder outputs of a deployment that encodes
     // images; then the stored trajectories, which a text deployment holds none of.
-    let mut classes: Vec<Class> = Vec::with_capacity(cache.groups.len() + 2);
-    for (index, (group, host)) in cache.groups.iter().zip(&host_regions).enumerate() {
+    let mut classes: Vec<Class> = Vec::with_capacity(cache.group_count() + 2);
+    for (index, host) in host_regions.iter().enumerate() {
+        let Some(group) = cache.group(index) else {
+            continue;
+        };
         let ranks_per_unit = u32::try_from(tensor).unwrap_or(u32::MAX);
         let (tensors, encoding) = host::class_digests(cache, index, ranks_per_unit)?;
         classes.push(Class {
@@ -2409,7 +2411,7 @@ pub(crate) fn keep_warm_slots(ranks: &mut [LoadedRank]) -> Result<()> {
             let rank = &mut ranks[index];
             if let (Some(pool), Some(memory)) = (&rank.pool, &rank.video()?.media) {
                 let client = rank.client.as_deref();
-                let released = memory.give_back(service::lock(pool).allocator(), client, kept)?;
+                let released = memory.give_back(&mut *service::lock(pool), client, kept)?;
                 tracing::info!(
                     rank = rank.model_runner.rank(),
                     kept,
@@ -2836,7 +2838,11 @@ fn open_rank(
     // it reserves; the resident pool holds, on a rank that encodes images, its region of encoder
     // outputs.
     let peaks = runner_peaks(rank.peaks, rank.vision);
-    let (_, scratch) = model_runner.pools(device, (&config, &cache_config), &peaks)?;
+    let (_, scratch) = model_runner.pools(
+        device,
+        (&config, &cache_config.layout, cache_config.width),
+        &peaks,
+    )?;
     let outputs = match rank.vision {
         Some(_) => encoder_bytes(rank.model.as_ref(), images)?,
         None => 0,
@@ -2866,7 +2872,7 @@ fn open_rank(
     // Step 20: the scratch page set of paired forwards, the pages the rows of a batch share,
     // from the scratch pool.
     if config.scratch_pages > 0 {
-        cache.open_scratch(config.scratch_pages, Some((pool.allocator(), &stream)))?;
+        cache.open_scratch(config.scratch_pages, Some((&mut pool, &stream)))?;
     }
     let cache = Arc::new(Mutex::new(cache));
 
@@ -2880,7 +2886,7 @@ fn open_rank(
                 (session, opened),
                 group,
                 (class, slots),
-                Some((pool.allocator(), holder.as_ref())),
+                Some((&mut pool, holder.as_ref())),
             )?;
             Some(Arc::new(memory))
         }
@@ -2975,7 +2981,10 @@ fn encoder_memory(
     (session, opened): (&Open, &Opened),
     group: &Group,
     (class, slots): (u8, u32),
-    device: Option<(&mut platform::Allocator, &StorageClient)>,
+    device: Option<(
+        &mut dyn crate::memory::allocation::PoolAllocator,
+        &StorageClient,
+    )>,
 ) -> Result<BufferMemory> {
     let number = |index: u8| -> Result<u8> {
         opened
@@ -3028,7 +3037,7 @@ fn encoder_memory(
         .context("opening the rank's memory of encoder outputs")?;
     if let Some(region) = host {
         let name = &session.regions[usize::from(region)].name;
-        encoders::map_part(&mut memory, holder, (number(region)?, name))?;
+        memory.map_encoder_part(holder, (number(region)?, name))?;
     }
     Ok(memory)
 }
@@ -3289,7 +3298,7 @@ fn open_media_memory(
         .context("taking the rank's product buffer")?;
 
     let mut memory = BufferMemory::open(
-        graph_pool.allocator(),
+        &mut graph_pool,
         rank_index,
         (products, Some(retained)),
         slot_rows,
@@ -3299,11 +3308,11 @@ fn open_media_memory(
     .context("opening the rank's media memory")?;
     if let Some(region) = encoders.filter(|_| holds_parts) {
         let name = &layout.regions[usize::from(region)].name;
-        encoders::map_part(&mut memory, client, (number(region)?, name))?;
+        memory.map_encoder_part(client, (number(region)?, name))?;
     }
     if let Some(region) = latents.filter(|_| holds_parts) {
         let name = &layout.regions[usize::from(region)].name;
-        latent::host::map_part(&mut memory, client, (number(region)?, name), &pages)?;
+        memory.map_latent_part(client, (number(region)?, name), &pages)?;
     }
 
     tracing::info!(
@@ -3418,16 +3427,7 @@ fn open_media_runners(
     Ok(())
 }
 
-/// Where one rank's part of a region's units lies, as it states it (`Place`): the region, the
-/// device memory, the part (the rank's index in its worker group), the runs of its fields and,
-/// for its KV region, how it lays its part of a unit out.
-pub(crate) type Place = (
-    String,
-    String,
-    u32,
-    Vec<UnitRun>,
-    Option<::storage::protocol::UnitLayout>,
-);
+pub(crate) use crate::executor::messages::Place;
 
 /// Binds each rank of `ranks` to the session `layout` opened and `opened` responded: a served rank
 /// takes its part of each host region at its own host's Storage Server (`HostPart`), every rank's
@@ -3589,7 +3589,7 @@ fn whole_host_regions(rank: &LoadedRank, layout: &Open) -> Result<Vec<String>> {
     // A text rank's classes with host regions of whole blocks follow its cache groups.
     let first = match &rank.loaded {
         Loaded::Video(_) => 0,
-        Loaded::Text(text) => service::lock(&text.cache).layout().groups.len(),
+        Loaded::Text(text) => service::lock(&text.cache).layout().group_count(),
     };
     let mut names: Vec<String> = Vec::new();
     for class in layout.classes.iter().skip(first) {
@@ -3634,7 +3634,7 @@ fn stated_regions<'a>(
         .and_then(|regions| regions.first())
         .copied()
         .context("the session states no KV region of the rank's group")?;
-    let groups = service::lock(&rank.text()?.cache).layout().groups.len();
+    let groups = service::lock(&rank.text()?.cache).layout().group_count();
     let classes = layout.classes.iter().take(groups);
     let host = classes
         .map(|class| class.host.map(|(region, _)| region))

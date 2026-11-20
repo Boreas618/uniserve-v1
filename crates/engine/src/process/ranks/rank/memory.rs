@@ -244,14 +244,19 @@ impl ModelRunner {
     pub(crate) fn pools(
         &self,
         device: DeviceId,
-        (config, cache): (&CausalLmConfig, &KvCacheConfig),
+        (config, layout, width): (&CausalLmConfig, &CacheLayout, u32),
         peaks: &[Peaks],
     ) -> Result<(u64, u64)> {
         let granularity = pool_granularity(device)?;
         let regions: Vec<u64> = peaks.iter().map(|peaks| peaks.graph).collect();
         let mut shadows: Vec<u64> = peaks.iter().map(|peaks| peaks.shadow).collect();
         if let Some(causal) = shadows.first_mut() {
-            *causal += scratch_bytes(config, cache, granularity);
+            *causal += crate::memory::cache::scratch_bytes(
+                layout,
+                config.scratch_pages,
+                width,
+                granularity,
+            );
         }
 
         Ok(division::pool_bytes(granularity, &regions, &shadows))
@@ -605,21 +610,11 @@ pub(crate) fn unreserved(
     let (quota, _) = client.usage(device)?;
     let (held, kept) = client.scope_bytes(device)?;
     let memory = device.memory_info()?;
-    let scope = client
-        .scope()
-        .context("the head's connection holds no rank's quota")?;
     let epoch = client.epoch();
 
-    let now = division::unreserved(&quota, scope, epoch, kept, process, memory.free)?;
+    let now = client.unreserved(&quota, kept, process, memory.free)?;
     let elsewhere = division::held_elsewhere(&quota, epoch);
-    let alone = division::unreserved(
-        &quota,
-        scope,
-        epoch,
-        kept.saturating_add(elsewhere),
-        process,
-        memory.free,
-    )?;
+    let alone = client.unreserved(&quota, kept.saturating_add(elsewhere), process, memory.free)?;
 
     // A rank of a group that states its own share holds no more of the GPU than it, whatever
     // the deployment's quota of the GPU holds for the other ranks placed there. The process's own
@@ -651,10 +646,7 @@ pub(crate) fn unreserved(
 /// The Storage Server's refusal, or a host group that cannot agree.
 pub(crate) fn replaces(client: &StorageClient, device: DeviceId, host: &HostGroup) -> Result<bool> {
     let (quota, _) = client.usage(device)?;
-    let scope = client
-        .scope()
-        .context("the head's connection holds no rank's quota")?;
-    let replaces = division::reserved_by(&quota, scope, client.epoch()) > 0;
+    let replaces = client.replaces(&quota)?;
 
     // The fewest over the group of 0 for a rank that replaces a process and 1 for one that does
     // not: 0 when any of them does.
@@ -745,24 +737,6 @@ pub(crate) fn plane_segments(
     Ok((segments, stated))
 }
 
-/// The bytes of the scratch page set a runner of `config` writes its paired forwards' keys and
-/// values into, over a cache of `cache` (step 13), on a device whose pools map in extents of
-/// `granularity` bytes: its `scratch_pages` pages, which the rows of a batch share
-/// (`CausalLmRunner::scratch_pages`), and their page table, which the scratch pool holds beside
-/// the runner's shadow region. Zero for a runner that computes no paired forward.
-pub(crate) fn scratch_bytes(
-    config: &CausalLmConfig,
-    cache: &KvCacheConfig,
-    granularity: u64,
-) -> u64 {
-    crate::memory::cache::scratch::bytes(
-        &cache.layout,
-        config.scratch_pages,
-        cache.width,
-        granularity,
-    )
-}
-
 /// The extent in which the pools of `device`'s allocator map their storage, which every
 /// allocation of the graph and scratch pools takes whole (`platform::Allocator::granularity`).
 pub(crate) fn pool_granularity(device: DeviceId) -> Result<u64> {
@@ -808,11 +782,7 @@ pub(crate) fn granularity(device: DeviceId) -> Result<u64> {
 /// The fewest units a cache of `layout` serves with: the padding unit and one page of every cache
 /// group, the state group's page being one state block.
 pub(crate) fn fewest_units(layout: &CacheLayout) -> u32 {
-    1 + layout
-        .groups
-        .iter()
-        .map(|group| group.units_per_page)
-        .sum::<u32>()
+    layout.fewest_units()
 }
 
 /// The element type the cache pool stores, from the deployment when it states one.

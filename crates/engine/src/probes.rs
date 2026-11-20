@@ -110,28 +110,6 @@ pub(crate) fn close(closed: Closed) {
     }
 }
 
-/// Closes the span of `Model::forward` over `batch`, a shadow batch an update pairs, which the
-/// step began computing at `start`: what the candidate chose, with a reference span of the same
-/// call computed by the other side (`specs/design.md` §9) — the code that serves while the update
-/// prepares, the kept code while it is on trial.
-pub(crate) fn close_pair(
-    batch: &crate::batch::Batch,
-    start: u64,
-    candidate: crate::runner::graphs::Chosen,
-    reference: crate::runner::graphs::Chosen,
-) {
-    let end = now();
-    let function = || Function::new("Model::forward", false);
-    let mut served = Closed::new(function(), start, end, batch.id.0);
-    served.tokens = reference.tokens;
-    served.candidates = reference.candidates;
-    let mut closed = Closed::new(function(), start, end, batch.id.0);
-    closed.tokens = candidate.tokens;
-    closed.candidates = candidate.candidates;
-    closed.reference = Some(Box::new(served));
-    close(closed);
-}
-
 /// The metrics the probes wrote since the last take.
 pub(crate) fn take() -> Vec<Sample> {
     PROBING
@@ -211,7 +189,7 @@ fn builtin() -> Option<Runtime> {
 
 /// The runtime of the built-in probes and of `package`'s module.
 fn loaded(package: &Package) -> Option<Runtime> {
-    let module = crate::package::module(package)
+    let module = crate::modules::module(package)
         .inspect_err(|error| tracing::warn!("the deployment's probes do not load: {error}"))
         .ok()?;
     let functions = functions(Some(package));
@@ -244,9 +222,9 @@ fn functions(package: Option<&Package>) -> Vec<Function> {
         .map(|(path, _)| operator(path).to_owned())
         .collect();
     if let Some(package) = package
-        && let Ok(module) = crate::package::module(package)
+        && let Ok(module) = crate::modules::module(package)
     {
-        let kernels = crate::package::kernels(Some(package)).unwrap_or_default();
+        let kernels = crate::modules::kernels(Some(package)).unwrap_or_default();
         operators.extend(kernels.iter().map(|path| operator(path).to_owned()));
         functions.extend(
             module

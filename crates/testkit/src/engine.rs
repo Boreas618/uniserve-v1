@@ -157,8 +157,8 @@ fn start(launch: &EngineArgs, fixture: Fixture) -> Result<Engine> {
     // opens the session over the fakes and the schedulers over its response: it sends to a channel
     // of its own, which a relay forwards to the inbox the engine makes for its scheduler.
     let classes: Vec<(u8, u32)> = (0..)
-        .zip(&cache.groups)
-        .map(|(class, group)| (class, group.block_size))
+        .zip(cache.cache_groups())
+        .map(|(class, (_, block_size))| (class, block_size))
         .collect();
     let mut fakes = Vec::with_capacity(open.schedulers.len());
     let mut relayed = Vec::with_capacity(open.schedulers.len());

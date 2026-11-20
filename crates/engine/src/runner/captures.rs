@@ -26,7 +26,7 @@
 use nn::family::{ConditionMedia, LayoutCapacity, VideoModel, VisionTokens};
 use nn::{ConditionRole, ConditionShape, VideoRequest};
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// The longest timeline, in frames, a denoiser's attention key bound is taken over: 1024 frames,
 /// beyond the longest output a deployment serves (fifteen seconds is 362 frames at 24 frames per

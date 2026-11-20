@@ -32,9 +32,9 @@ use tensor::DType;
 
 use super::layout::{CacheLayout, GroupLayout};
 use super::planes::Planes;
+use crate::error::{Error, Result};
 use crate::memory::client::StorageClient;
 use crate::memory::host_pages::{self, HostPart};
-use crate::worker::{Error, Result};
 
 /// The page encoding above, as the layout and content digests describe it beside the group's
 /// shape: pages encoded otherwise are described otherwise, and so are another layout and
@@ -90,18 +90,7 @@ fn content_of(digest: &mut ::storage::key::Digest, group: &GroupLayout) {
 /// Adds the shape of a state block to `digest`: its units and the cells each field of each
 /// recurrent layer lies over.
 fn state_of(digest: &mut ::storage::key::Digest, layout: &CacheLayout, group: &GroupLayout) {
-    if group.state() {
-        digest.text("state-cells");
-        digest.number(u64::from(group.units_per_page));
-        for cells in layout.state.iter().flatten() {
-            digest.numbers(&[
-                u64::from(cells.field),
-                u64::from(cells.column),
-                u64::from(cells.unit),
-                cells.bytes,
-            ]);
-        }
-    }
+    layout.hash_state(digest, group);
 }
 
 /// The digest of the byte layout of `group`'s host pages: the page encoding, the stored
@@ -144,8 +133,7 @@ fn content_digest(layout: &CacheLayout, group: &GroupLayout) -> [u8; 32] {
 /// For a group the layout does not hold.
 pub(crate) fn page_shape(layout: &CacheLayout, group: usize) -> Result<PageShape> {
     let entry = layout
-        .groups
-        .get(group)
+        .group(group)
         .ok_or_else(|| Error::Invalid(format!("the cache holds no group {group}")))?;
 
     Ok(PageShape {
@@ -171,8 +159,7 @@ pub(crate) fn class_digests(
     ranks: u32,
 ) -> Result<([u8; 32], [u8; 32])> {
     let entry = layout
-        .groups
-        .get(group)
+        .group(group)
         .ok_or_else(|| Error::Invalid(format!("the cache holds no group {group}")))?;
 
     let mut encoding = ::storage::key::Digest::new(b"uniserve-page-class-encoding");
@@ -189,9 +176,8 @@ pub(crate) fn class_digests(
 /// has the same key, and the host regions of each representation stay apart by their layout
 /// digest.
 pub(crate) fn page_identities(layout: &CacheLayout, fingerprint: &str) -> Vec<Key> {
-    layout
-        .groups
-        .iter()
+    (0..layout.group_count())
+        .filter_map(|index| layout.group(index))
         .map(|group| {
             let mut identity = ::storage::key::Digest::new(b"uniserve-page-identity");
             identity.text(fingerprint);
@@ -236,7 +222,10 @@ impl HostTier {
         let numa_node = host_pages::numa_node(device);
 
         let mut parts = BTreeMap::new();
-        for (index, group) in layout.groups.iter().enumerate() {
+        for index in 0..layout.group_count() {
+            let Some(group) = layout.group(index) else {
+                continue;
+            };
             let Some(Some(region)) = regions.get(index) else {
                 continue;
             };
@@ -260,7 +249,10 @@ impl HostTier {
         stream: Stream,
     ) -> Result<Self> {
         let mut parts = BTreeMap::new();
-        for (index, group) in layout.groups.iter().enumerate() {
+        for index in 0..layout.group_count() {
+            let Some(group) = layout.group(index) else {
+                continue;
+            };
             let shape = page_shape(layout, index)?;
             let part = HostPart::local(device, pages, shape.page_bytes)?;
             parts.insert(index as u32, (part, layout.page_planes(group) as u32));

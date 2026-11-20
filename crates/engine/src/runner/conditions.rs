@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use nn::DType;
 use nn::capability::{MediaFormat, PatchFormat, PixelNorm};
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// Runs `work` over `items`, a run of them on each of `threads` scoped threads of this call.
 pub(crate) fn share<T: Send>(threads: NonZeroUsize, items: &mut [T], work: impl Fn(&mut T) + Sync) {

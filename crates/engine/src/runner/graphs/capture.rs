@@ -13,7 +13,7 @@ use std::sync::Arc;
 use ops::{Generation, Image};
 use tensor::backend::{BackendDevice, Recording};
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// Captures `forward` through `device` on this thread: the recording of its device work, which
 /// nothing has performed, and what `forward` returned.

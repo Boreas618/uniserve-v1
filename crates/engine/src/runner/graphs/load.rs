@@ -20,7 +20,7 @@ use ops::moe::ExpertLoad;
 use platform::{DeviceAllocation, Event, EventFlags, PinnedBuffer, Stream};
 use tensor::DType;
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 /// The bytes of one counter.
 const COUNTER: usize = 8;

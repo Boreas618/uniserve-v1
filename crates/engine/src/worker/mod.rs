@@ -1,0 +1,1127 @@
+//! `Worker`: one thread per device, the only issuer of work on the device's streams.
+//!
+//! Every other thread of the engine reaches a device through its worker's [`Queue`]: the
+//! scheduler submits a batch, maps a completion of the buffer pool or has a request stamped, the
+//! control thread a generation to prepare or switch to, a memory owner a copy it decided on. The
+//! worker thread takes the jobs one at a time in the order they were submitted and calls the
+//! device's runners, which nothing else calls. A stream's order is therefore the order of the
+//! jobs, and a job that must run with nothing in flight on the device only has to be a job.
+//!
+//! ## Jobs
+//!
+//! A [`Job`] is one of:
+//!
+//! - a **batch to execute**, through the runner that serves the batch's phase
+//!   ([`Runner::execute`]), under the number the engine gave it among the group's jobs. An
+//!   expert-union member with no tokens of its own serves its part of a peer's step as a batch of
+//!   variant `ExpertJoin`, which the stepping peer submits through [`Worker::join`] and which
+//!   takes no number: it addresses no device block table. A batch another rank of the group runs
+//!   alone is **passed**: the rank takes its number and runs nothing. A batch whose work runs on
+//!   beyond its runner's call takes two turns: the first starts the work ([`Runner::start`]) and
+//!   the job is held aside until the work ended, the second ends the batch
+//!   ([`Runner::execute`]); the jobs behind it run in between, and its number stays open across
+//!   them. Such work is a media request's reading, encoding and muxing on its runner's thread
+//!   pool, which the second turn writes out, and a token step the device computes while the
+//!   worker issues the next batch behind it, which the second turn reads;
+//! - a **shadow batch** of the generation being prepared: one paired forward
+//!   ([`Graphs::compare`](crate::runner::graphs::Graphs::compare)) in which every call of a
+//!   function the generation changes is computed by both sides on the same inputs. It reads the
+//!   device block tables, so it takes a number;
+//! - a completion of the buffer pool to **map** into the rank's device block tables, and
+//!   requests to **stamp** ([`BlockTables`]);
+//! - the **capture** of the runners' buckets (warm-up), which hands them to the capture thread;
+//! - a generation to **prepare**, which hands its buckets to the capture thread; a bucket the
+//!   capture thread **captured**, which is installed in its runner's graphs; buckets to
+//!   **switch** to a prepared generation ahead of the others, or the generation to switch to
+//!   whole; a generation to **commit** and to **roll back**, each on every runner of the device;
+//! - a **wait** for stream events, which deferred storage release hangs on;
+//! - a **control operation**: a closure the worker calls with its runners. This is how a
+//!   memory owner or the engine runs what must happen at a batch boundary, with nothing in
+//!   flight on the device: suspending and restoring graph storage, an expert commit. Work a
+//!   storage owner decides on another thread is issued this way too, so nothing but the worker
+//!   issues on the device's streams.
+//!
+//! ## The capture thread
+//!
+//! Every worker starts a capture thread beside its own ([`capture`]), over a second instance of
+//! each runner's forward (`Runner::capturer`). Warm-up and a generation's preparation hand it
+//! their buckets, the most replayed first: it examines, rehearses and captures each on streams
+//! of its own while the worker serves, and hands each graph back as a job, which the worker
+//! installs between two batches. What is installed is ready ([`Worker::ready`]): a bucket
+//! switches to a prepared generation once every rank of the groups that hold it is ready for
+//! it, by a job each rank takes between the same two batches ([`Worker::switch_buckets`]), and
+//! a batch replays the newest graph of its bucket at or below what its bucket switched to and
+//! its kernel stamp (`Batch::kernels`), so every rank replays it with graphs of one
+//! generation.
+//!
+//! A generation of other graph options (other buckets, candidates or drafts) prepares each
+//! runner's shape under them beside the serving one ([`Runner::reshape`]) and hands the capture
+//! thread every bucket of the shape, with forward instances of the shape for the work; every
+//! runner then switches to its shape whole, at one job ([`Worker::switch`]), keeps the shape it
+//! replaced until the commit and serves it again after a rollback. Once a shape committed, the
+//! capture thread captures over instances of it.
+//!
+//! ## The device block tables and the sequences
+//!
+//! The worker thread owns the rank's [`BlockTables`]. A completion the scheduler maps and a
+//! request it has stamped are jobs, so a batch sees exactly the entries of the jobs before it:
+//! "before the group's next batch launches" is the queue's order. Before each batch the worker
+//! hands every runner the table's changes and starts the queued copies the copy budget admits;
+//! when the batch has ended it applies the `Finish` of each copy it ran and returns it, stamped
+//! with the batch's number, with the batch's output.
+//!
+//! ## Copies
+//!
+//! A copy the buffer pool's `Copy` queues starts with a later numbered batch that every rank of
+//! the group runs, on the device's copy stream, and the batch's end covers it. The copy budget
+//! bounds the bytes the copies started with one batch move together (`worker_config.copy_budget`,
+//! [`proto::config::DEFAULT_COPY_BUDGET`] unless the deployment states its own): a batch
+//! starts the oldest queued copies, in the order they were queued, while their bytes stay within
+//! the budget, and the first copy that would pass it waits, with every copy behind it, for a
+//! later batch. A copy larger than the budget starts alone, as the only copy of its batch. The
+//! bytes are those [`BlockTables::queued_copies`] counts over the group's ranks, and the budget is
+//! the one the batch carries ([`Batch::copy_budget`], of the step values it was assembled under),
+//! so every rank of a group starts the same copies with the same batch and returns the same
+//! `Finish`es, and a change of the budget takes effect with the next step's batches.
+//!
+//! Each copy a batch starts is run by a runner whose memory holds both runs of each of its pairs
+//! ([`Runner::maps`]), whichever runner serves the batch: the batch's own when it does, otherwise
+//! the first that does (`crate::runner`, "Which runner runs a copy"). The batch ends with the
+//! copies: once its runner returned, the worker waits for the copies of every runner it passed
+//! some to ([`Runner::wait_copies`]) before it applies their `Finish`. A copy is reported run
+//! when its runner issued it, and failed when the runner refused it or no runner maps it.
+//!
+//! No copy runs outside a batch. A group whose worker holds copies not yet finished, and for
+//! which a step formed no other batch, is sent a batch with no rows (`specs/scheduler-design.md`
+//! §2.1): it takes its number, hands the runners the tables' changes and starts the copies the
+//! budget admits like any batch, and runs no forward; its runner ends the copies and returns an
+//! output with no calls. A batch whose runner fails after copies started with it reports each of
+//! them failed: once the device has passed what the batch issued, the batch's failure carries
+//! their `Finish { ok: false }`, stamped with the batch ([`Error::Copies`]).
+//!
+//! The rank counts the numbered jobs it has *launched* (the stamp a request gets when the rank
+//! applies it) and the ones it has *ended*: the last number whose job, and every earlier one,
+//! completed on the device. It states its ended sequence to the group's [`Sequences`] before the
+//! job's submission completes, so the group's `completed` word has passed a batch by the time its
+//! output is read. A numbered job that failed counts as ended only once the device has passed
+//! everything the runners issued; while that is unknown, nothing after it counts as ended either.
+//!
+//! ## Completion and waiting
+//!
+//! A job's [`Submission`] completes when the worker has performed the job: for a batch, when
+//! the runner returned its output, which it does once the device completed the batch. The
+//! worker never polls: an idle worker blocks on its queue, and what must wait for the device
+//! waits on a stream event ([`Graphs::wait`](crate::runner::graphs::Graphs::wait),
+//! `platform::Event::synchronize`).
+//!
+//! ## Failure
+//!
+//! A failed job posts its error with the work that was in flight
+//! ([`crate::worker::Error::InFlight`]), and the jobs behind it still run. The exception is a
+//! device whose context reports a sticky error, which no later launch survives: the worker checks
+//! the context after a failure and from then on fails every job with that error without issuing it.
+//! A sticky error surfaces at the worker's own wait on its stream's event, which returns it as soon
+//! as the context faults, so that wait is where the device states it: the worker records the error
+//! as its device's fault and tells whoever subscribed ([`Worker::on_fault`]), and the control
+//! thread fails the epoch then, whatever job of another device waits behind the failure.
+//!
+//! ## What execution owns
+//!
+//! A model computes on tensors and holds no runtime object. Everything else a forward needs is
+//! the worker's and its runners':
+//!
+//! - the execution context a forward computes under, installed on the worker's thread around
+//!   each model call (`ops::Context::enter`);
+//! - the tensors a forward starts from: a runner's input tensors at fixed addresses, the weights
+//!   as retained storage, and the cache planes and recurrent state as external tensors;
+//! - the captured graphs, their buckets and the generations of kernels they launch;
+//! - the token selection that ends a causal forward.
+//!
+//! ## Rules every module keeps
+//!
+//! - One worker thread issues all work of a device, and nothing but that thread touches the
+//!   device's streams.
+//! - No host callback is placed on a stream or in a graph: a replay's host values reach the
+//!   device as input copies issued before the graph's launch.
+//! - Whatever must wait for the device waits on a stream event, never by polling.
+//! - Addresses a captured graph reads stay fixed for as long as the graph exists.
+//! - The ranks of a group capture the same buckets in the same order.
+//!
+//! ## The parts
+//!
+//! | Module | Holds |
+//! | --- | --- |
+//! | [`queue`] | [`Queue`]: the jobs in submission order, the job in flight, the close |
+//! | [`sequences`] | [`Sequences`]: the ended sequences of a group's ranks and its `completed` word |
+//! | [`watchdog`] | [`Watchdog`](watchdog::Watchdog): when the control thread looks at the jobs in flight, and which it reports |
+//! | [`capture`] | The capture thread, and the readiness of what it captured |
+//! | [`completion`] | How an operation ended, the completion its waiters share, and the submission of a job to a worker or to every rank of a group |
+//! | [`error`] | The one error of device work |
+
+pub(crate) mod capture;
+pub mod completion;
+pub use crate::error::{Error, Result};
+pub(crate) mod queue;
+pub(crate) mod sequences;
+mod thread;
+pub(crate) mod watchdog;
+
+use self::thread::Thread;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Receiver;
+use ops::Generation;
+use platform::DeviceId;
+use service::lock;
+use storage::runtime::{Completion, GroupId, Request, RequestId};
+
+use crate::batch::{Batch, BatchId, Phase, Variant};
+
+use self::completion::{Status, Submission, Waker};
+
+/// The fault of a worker's device: settled once, failed with the sticky error the worker found on
+/// its context, and never otherwise. Its subscribers are told when it settles.
+pub(super) type Fault = self::completion::Completion<Waker, (), platform::Error>;
+pub(crate) use self::queue::Queue;
+pub use self::sequences::Sequences;
+use crate::memory::tables::BlockTables;
+use crate::runner::graphs::Graph;
+use crate::runner::{GraphOptions, Runner};
+
+use self::capture::{Capturer, Key, Readiness};
+
+/// The copies one batch started: the request of each, in the order they were queued, with
+/// whether it was issued; and the runners, by index, that were passed copies, whose copies the
+/// batch's end waits for.
+pub(super) type Started = (Vec<(RequestId, bool)>, Vec<usize>);
+
+/// How often a rank states with a batch result what its serving forwards accumulated beside the
+/// batches: their operator launches (`ForwardStats::kernel_launches`) and the tokens their routed
+/// layers' experts took (`ForwardStats::expert_tokens`). The daemon's statistics period.
+pub(super) const COUNT_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What a kernel generation of other graph options prepares of a worker's runners
+/// ([`Worker::prepare`], [`Runner::reshape`]): the options, and for each runner, by its index
+/// among the worker's, the region its shape's graphs take (`None` for the runner's own) and the
+/// bytes of the input values of one replay of the shape ([`Measured`]). A runner whose
+/// computation no option shapes takes the generation in its graphs.
+pub(crate) struct Reshape {
+    pub(crate) options: GraphOptions,
+    /// The model the generation loaded for its shapes: the serving checkpoint with its drafter
+    /// loaded or released, or opened in another deployment module; `None` for shapes of the
+    /// serving model.
+    pub(crate) model: Option<crate::runner::model::Model>,
+    pub(crate) regions: Vec<(Option<platform::DeviceRange>, u64)>,
+    /// Whether every bucket of the runners the options shape nothing of is captured again as
+    /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
+    pub(crate) recapture: bool,
+    /// The functions the generation's model changes, by the paths their kernels are registered
+    /// at, and the difference a call of one may show against the function it replaces: what
+    /// the generation's paired forwards compute with both sides (`specs/design.md` §5.4).
+    pub(crate) compared: (Vec<String>, f32),
+}
+
+/// One runner's shape under a generation's graph options, measured by a profile run of its
+/// forward over graphs that hold no device ([`Worker::measure`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Measured {
+    /// The kernels the shape launches, as `(operator, key)`.
+    pub(crate) keys: BTreeSet<(&'static str, String)>,
+    /// The bytes of the region the shape's forwards allocate in, its input tensors included
+    /// (`Graphs::peak`).
+    pub(crate) peak: u64,
+    /// The bytes of host values one replay of the shape copies (`Graphs::input_peak`).
+    pub(crate) values: u64,
+    /// The bytes of the runner's region now: a shape whose peak it holds computes in it.
+    pub(crate) region: u64,
+    /// The base device address of the runner's region now, identifying its entry in the rank's
+    /// graph pool (`GraphPool::runner_of`); zero on the meta backend.
+    pub(crate) region_base: u64,
+    /// The device bytes the shape takes beside what serves until its generation commits: its
+    /// graphs' instantiations at the serving graphs' mean, a rehearsal's memory, the storage it
+    /// does not share, and its region when the runner's does not hold it.
+    pub(crate) extra: u64,
+}
+
+/// A control operation: what the worker calls with its runners at a batch boundary, with
+/// nothing in flight on the device. The runners are in the order the worker was given them,
+/// so `RunnerId(index)` names `runners[index]`.
+pub(crate) type Operation = Box<dyn FnOnce(&mut [Box<dyn Runner>]) -> Result<()> + Send>;
+
+/// One job of a worker's queue.
+pub(crate) enum Job {
+    /// Execute one batch through the runner that serves its phase. `sequence` is the batch's
+    /// number among the group's jobs that address its device block tables; an expert join has
+    /// none.
+    Execute {
+        batch: Box<Batch>,
+        sequence: Option<u64>,
+    },
+    /// End `batch`, numbered `sequence`, whose host work its runner started and which ended:
+    /// the runner writes what the work produced, and the batch ends with the copies that started
+    /// with it.
+    Resume {
+        batch: Box<Batch>,
+        sequence: u64,
+        /// The copies that started with the batch, and the runners that issued them.
+        copies: Started,
+        /// The batch's wait in the queue, and when its first turn began.
+        queued: (Duration, Instant),
+    },
+    /// Take the number of a batch another rank of the group runs alone, and run nothing.
+    Pass(u64),
+    /// Run the paired forward of one shadow batch: the generation `batch.kernels` names, which
+    /// is being prepared, computes the batch with every call of a changed function computed by
+    /// both sides on the same inputs.
+    Shadow {
+        batch: Box<Batch>,
+        /// The shadow batch's number, as a batch's.
+        sequence: u64,
+    },
+    /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
+    /// device block tables under `slot` ([`BlockTables::map`]).
+    Map {
+        slot: u32,
+        id: RequestId,
+        request: Request,
+        completion: Completion,
+    },
+    /// Apply requests to the rank's device block tables ([`BlockTables::apply`]) and return them
+    /// stamped with the number of the last job the rank launched.
+    Stamp(Vec<Request>),
+    /// Hand every bucket the runners state and have no graph of to the capture thread, under
+    /// the serving generation: the warm-up.
+    Capture,
+    /// Begin preparing a generation beside the serving one on every runner and hand its buckets
+    /// to the capture thread, the most replayed first; with a reshape, a generation of other
+    /// graph options, whose runners capture every bucket of their shapes under them.
+    Prepare(Arc<Generation>, Option<Arc<Reshape>>),
+    /// Install what the capture thread made of one bucket for the generation of this number:
+    /// its graph, `None` for a bucket that keeps the graph it serves from, or the failure that
+    /// ended the generation's captures.
+    Captured {
+        generation: u64,
+        key: Key,
+        result: Result<Option<Graph>>,
+    },
+    /// Switch these buckets to the prepared generation of this number ahead of the others.
+    SwitchBuckets(u64, Vec<Key>),
+    /// Switch every runner to the prepared generation of this number whole, which then serves
+    /// on trial.
+    Switch(u64),
+    /// Commit the trial of the generation of this number: the generation it replaced is
+    /// released.
+    Commit(u64),
+    /// Roll the generation of this number back, on trial or prepared and never switched to: its
+    /// graphs are released, and after a trial the generation it replaced serves again.
+    Rollback(u64),
+    /// Call `operation` with the runners, once the device has passed everything they issued.
+    Control {
+        /// What the operation does, for a stall report and a failure.
+        label: String,
+        operation: Operation,
+    },
+}
+
+impl Job {
+    /// The batch the job executes, ends or shadows.
+    fn batch(&self) -> Option<&Batch> {
+        match self {
+            Self::Execute { batch, .. }
+            | Self::Resume { batch, .. }
+            | Self::Shadow { batch, .. } => Some(batch),
+            _ => None,
+        }
+    }
+
+    /// Whether the job runs a runner's forwards, whose time the worker counts: a batch with
+    /// no rows runs none, and a host batch's work is the host's.
+    fn runs_forwards(&self) -> bool {
+        match self {
+            Self::Execute { batch, .. } => forwards(batch),
+            Self::Shadow { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The number of the batch whose remainder the job is, which waits for its host work.
+    fn waits(&self) -> Option<u64> {
+        match self {
+            Self::Resume { sequence, .. } => Some(*sequence),
+            _ => None,
+        }
+    }
+
+    /// The name of the NVTX range a turn of the job is marked with on a timeline
+    /// ([`profiling::ranges`]): one per kind of job.
+    fn range(&self) -> &'static CStr {
+        match self {
+            Self::Execute { .. } => c"uniserve.worker.execute",
+            Self::Resume { .. } => c"uniserve.worker.resume",
+            Self::Pass(_) => c"uniserve.worker.pass",
+            Self::Shadow { .. } => c"uniserve.worker.shadow",
+            Self::Map { .. } => c"uniserve.worker.map",
+            Self::Stamp(_) => c"uniserve.worker.stamp",
+            Self::Capture => c"uniserve.worker.capture",
+            Self::Prepare(..) => c"uniserve.worker.prepare",
+            Self::Captured { .. } => c"uniserve.worker.captured",
+            Self::SwitchBuckets(..) => c"uniserve.worker.switch_buckets",
+            Self::Switch(_) => c"uniserve.worker.switch",
+            Self::Commit(_) => c"uniserve.worker.commit",
+            Self::Rollback(_) => c"uniserve.worker.rollback",
+            Self::Control { .. } => c"uniserve.worker.control",
+        }
+    }
+}
+
+/// The function whose two sides an update's paired forward computes whole when a probe attaches
+/// to it.
+pub(super) const MODEL_FORWARD: &str = "Model::forward";
+
+/// What the job is, as a stall report and a failure name the work in flight.
+impl std::fmt::Display for Job {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Execute { batch, .. } => write!(
+                formatter,
+                "executing batch {} of phase {:?} ({})",
+                batch.id.0, batch.phase, batch.shape
+            ),
+            Self::Resume { batch, .. } => write!(
+                formatter,
+                "ending batch {} of phase {:?} ({}) after its host work",
+                batch.id.0, batch.phase, batch.shape
+            ),
+            Self::Pass(sequence) => write!(
+                formatter,
+                "passing job {sequence}, which another rank runs alone"
+            ),
+            Self::Shadow { batch, .. } => write!(
+                formatter,
+                "shadowing generation {} on batch {} of phase {:?} ({})",
+                batch.kernels, batch.id.0, batch.phase, batch.shape
+            ),
+            Self::Map { id, .. } => write!(
+                formatter,
+                "mapping the completion of request {} into the block tables",
+                id.0
+            ),
+            Self::Stamp(requests) => write!(
+                formatter,
+                "applying and stamping {} requests",
+                requests.len()
+            ),
+            Self::Capture => formatter.write_str("warming up: capturing the runners' buckets"),
+            Self::Prepare(next, _) => write!(formatter, "preparing generation {}", next.number()),
+            Self::Captured {
+                generation, key, ..
+            } => write!(
+                formatter,
+                "installing bucket {} of runner {} for generation {generation}",
+                key.1, key.0
+            ),
+            Self::SwitchBuckets(number, keys) => write!(
+                formatter,
+                "switching {} buckets to generation {number}",
+                keys.len()
+            ),
+            Self::Switch(number) => write!(formatter, "switching to generation {number}"),
+            Self::Commit(number) => write!(formatter, "committing generation {number}"),
+            Self::Rollback(number) => write!(formatter, "rolling back generation {number}"),
+            Self::Control { label, .. } => formatter.write_str(label),
+        }
+    }
+}
+
+/// The rank a batch runs on alone, when its media rows name one. `None` for a batch every rank of
+/// the group runs, a video decode round and its encode among them.
+///
+/// # Errors
+///
+/// Rows that name different ranks, or some a rank and some none.
+pub(crate) fn alone(batch: &Batch) -> Result<Option<u32>> {
+    let Some(first) = batch.media.first() else {
+        return Ok(None);
+    };
+
+    match batch.media.iter().find(|row| row.rank != first.rank) {
+        Some(other) => Err(Error::Invalid(format!(
+            "batch {} names rank {:?} in one row and rank {:?} in another",
+            batch.id.0, first.rank, other.rank
+        ))),
+        None => Ok(first.rank),
+    }
+}
+
+/// Whether `batch` has no rows: it advances no request, and it is no expert join, whose forward
+/// serves a peer's step. A scheduler sends one to a group whose worker holds copies not yet
+/// finished when a step formed no other batch for the group (`specs/scheduler-design.md` §2.1):
+/// it takes its number, hands the runners the tables' changes and starts the copies the copy
+/// budget admits as any batch does, and runs no forward.
+pub(super) fn empty(batch: &Batch) -> bool {
+    batch.requests.is_empty() && batch.shape.variant != Variant::ExpertJoin
+}
+
+/// Whether `batch` runs a forward on the device: it has rows, and its work is not the host's. Only
+/// such a batch is a step its graphs' probe points name.
+pub(super) fn forwards(batch: &Batch) -> bool {
+    !empty(batch) && !batch.shape.variant.host()
+}
+
+/// How many of the oldest queued copies, which move `sizes` bytes each in the order they were
+/// queued, one batch starts under `budget`: as many as fit in it together, and at least one, so
+/// a copy larger than the budget starts alone. The first copy that does not fit waits with every
+/// copy behind it, smaller ones included, so copies start in the order they were queued.
+pub(super) fn admitted(sizes: impl IntoIterator<Item = u64>, budget: u64) -> usize {
+    let mut moved: u64 = 0;
+    let mut count = 0;
+
+    for bytes in sizes {
+        let total = moved.saturating_add(bytes);
+        if count > 0 && total > budget {
+            break;
+        }
+
+        moved = total;
+        count += 1;
+    }
+    count
+}
+
+/// What a worker has done since it started; monotonic sums the control thread reads while
+/// the worker adds to them.
+#[derive(Default)]
+pub(super) struct Counters {
+    /// Batches executed.
+    steps: AtomicU64,
+    /// Nanoseconds the worker spent in jobs that run a runner's forwards.
+    forward_ns: AtomicU64,
+    /// Kernels the runners' serving forwards launched ([`Graphs::launches`]), summed over them.
+    ///
+    /// [`Graphs::launches`]: crate::runner::graphs::Graphs::launches
+    launches: AtomicU64,
+}
+
+/// The worker of one device, as every other thread holds it.
+pub struct Worker {
+    device: Option<DeviceId>,
+    /// The worker group the device is a rank of, and the rank's place among those that report to
+    /// the group's [`Sequences`].
+    group: GroupId,
+    rank: usize,
+    /// The number of the generation the worker started serving: what warm-up captures.
+    first: u64,
+    /// What the capture thread made ready, which the worker thread states as it installs it.
+    readiness: Arc<Readiness>,
+    queue: Arc<Queue>,
+    counters: Arc<Counters>,
+    /// What the generation update in flight has no comparison for; see [`Worker::uncompared`].
+    uncompared: Arc<Mutex<Vec<String>>>,
+    /// What the update in flight's paired forwards computed by both sides; see
+    /// [`Worker::paired`].
+    paired: Arc<AtomicU64>,
+    /// The device's fault, which the worker thread settles; see [`Worker::on_fault`].
+    fault: Arc<Fault>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Starts the worker of `device` over `runners`, whose graphs serve `kernels`, as rank
+    /// `rank` of the worker group whose device block tables `tables` holds for this rank, and
+    /// which states its ended sequence to `sequences`.
+    ///
+    /// The copies a batch starts are those its copy budget admits ([`Batch::copy_budget`]); they
+    /// run on the device's copy stream beside the batch's forward, and the batch ends with them.
+    /// Every worker of a group is given tables of the same unit sizes, or the ranks would start
+    /// different copies with one batch and the group's submission would fail.
+    ///
+    /// `device` is the CUDA device the runners issue on: the worker keeps its context current on
+    /// the thread and checks it for a sticky error. `None` is a worker of runners that hold no
+    /// device (host work, or graphs made by [`Graphs::meta`](crate::runner::graphs::Graphs::meta)).
+    ///
+    /// From this call on the runners and the tables are the worker thread's alone.
+    ///
+    /// # Errors
+    ///
+    /// Tables and sequences of different groups, a rank that does not report to the sequences,
+    /// or a thread that cannot start.
+    pub fn spawn(
+        device: Option<DeviceId>,
+        runners: Vec<Box<dyn Runner>>,
+        kernels: Arc<Generation>,
+        tables: BlockTables,
+        sequences: Arc<Sequences>,
+        rank: usize,
+    ) -> Result<Self> {
+        let group = tables.group();
+        if sequences.group() != group || rank >= sequences.ranks() {
+            return Err(Error::Invalid(format!(
+                "a worker of group {} as rank {rank} reports to the sequences of group {}, \
+                 which has {} ranks",
+                group.0,
+                sequences.group().0,
+                sequences.ranks()
+            )));
+        }
+
+        let phases: Vec<Phase> = runners
+            .iter()
+            .flat_map(|runner| runner.phases().iter().copied())
+            .collect();
+        let queue = Queue::new(phases);
+
+        // Each runner's forward is instanced twice for the capture thread: over graphs beside
+        // the runner's, which capture, and over a rehearsal's, which run kernels' first uses.
+        let mut instances = capture::Instances::new();
+        for (index, runner) in runners.iter().enumerate() {
+            let graphs = runner.graphs();
+            instances.insert(
+                index,
+                (
+                    runner.capturer(graphs.beside()?)?,
+                    runner.capturer(graphs.rehearsal()?)?,
+                ),
+            );
+        }
+        let capturer = Capturer::spawn(device, instances, Arc::clone(&queue))?;
+
+        // The communicators the runners issue on, each once: several runners of a rank may share
+        // a group.
+        let mut groups: Vec<Arc<ops::Group>> = Vec::new();
+        for group in runners.iter().flat_map(|runner| runner.groups()) {
+            if !groups.iter().any(|held| Arc::ptr_eq(held, &group)) {
+                groups.push(group);
+            }
+        }
+
+        let readiness = Arc::new(Readiness::default());
+        let first = kernels.number();
+        let counters = Arc::new(Counters::default());
+        let uncompared = Arc::new(Mutex::new(Vec::new()));
+        let paired = Arc::new(AtomicU64::new(0));
+        let fault = Arc::new(Fault::default());
+
+        let state = Thread::new(
+            device,
+            runners,
+            groups,
+            Arc::clone(&queue),
+            BTreeMap::from([(kernels.number(), kernels)]),
+            capturer,
+            Arc::clone(&readiness),
+            Arc::clone(&counters),
+            Arc::clone(&uncompared),
+            Arc::clone(&paired),
+            Arc::clone(&fault),
+            tables,
+            sequences,
+            rank,
+        );
+        let name = match device {
+            Some(device) => format!("worker-{}", device.0),
+            None => "worker-host".to_owned(),
+        };
+        let thread = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || state.run())
+            .map_err(|error| Error::transport_source("starting a worker thread", error))?;
+
+        Ok(Self {
+            device,
+            group,
+            rank,
+            first,
+            readiness,
+            queue,
+            counters,
+            uncompared,
+            paired,
+            fault,
+            thread: Some(thread),
+        })
+    }
+
+    /// The CUDA device this worker issues on, if it has one.
+    pub(crate) fn device(&self) -> Option<DeviceId> {
+        self.device
+    }
+
+    /// The worker group the device is a rank of.
+    pub(crate) fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The rank's place among those that report to the group's [`Sequences`].
+    pub(crate) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Closes the worker's queue so its thread exits after draining queued work, without joining.
+    pub(crate) fn close_queue(&self) {
+        self.queue.close();
+    }
+
+    /// The phases the runners serve, in the runners' order: during a kernel generation whose
+    /// shapes serve other phases, those of both shapes.
+    pub(crate) fn phases(&self) -> Vec<Phase> {
+        self.queue.phases()
+    }
+
+    /// Whether a runner of this worker serves `phase`.
+    pub(crate) fn serves(&self, phase: Phase) -> bool {
+        self.queue.phases().contains(&phase)
+    }
+
+    /// Submits `batch`, the group's job number `sequence`, for execution; the submission completes
+    /// with the step's output and the stamped `Finish` of each copy that ran with it. When the
+    /// batch fails after copies started with it, the failure carries their `Finish { ok: false }`
+    /// ([`Error::finished`]). The group's jobs reach every rank in the order of their numbers
+    /// ([`Route`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Queue::submit`]: a batch no runner serves is refused here.
+    pub(crate) fn submit(&self, sequence: u64, batch: Batch) -> Result<Submission> {
+        self.queue.submit(Job::Execute {
+            batch: Box::new(batch),
+            sequence: Some(sequence),
+        })
+    }
+
+    /// Submits the group's job number `sequence`, a batch another rank runs alone: this rank
+    /// takes the number and runs nothing.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn pass(&self, sequence: u64) -> Result<Submission> {
+        self.queue.submit(Job::Pass(sequence))
+    }
+
+    /// Submits `batch`, a member's part in an expert union's step it has no tokens for (variant
+    /// `ExpertJoin`), which another member asks for: it addresses no device block table, so it
+    /// takes no number and starts no copy.
+    ///
+    /// # Errors
+    ///
+    /// A batch of another variant, or as [`Queue::submit`].
+    pub(crate) fn join(&self, batch: Batch) -> Result<Submission> {
+        if batch.shape.variant != Variant::ExpertJoin {
+            return Err(Error::Invalid(format!(
+                "batch {} of variant {} is no expert join: a batch that addresses the device \
+                 block tables is numbered by its group",
+                batch.id.0, batch.shape.variant
+            )));
+        }
+
+        self.queue.submit(Job::Execute {
+            batch: Box::new(batch),
+            sequence: None,
+        })
+    }
+
+    /// Submits the paired forwards of the shadow batch `batch`, the group's job number `sequence`
+    /// ([`Job::Shadow`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Queue::submit`].
+    pub(crate) fn shadow(&self, sequence: u64, batch: Batch) -> Result<Submission> {
+        self.queue.submit(Job::Shadow {
+            batch: Box::new(batch),
+            sequence,
+        })
+    }
+
+    /// Submits the map of `completion`, the buffer pool's response to `request` numbered `id`, into
+    /// the rank's device block tables under `slot` ([`BlockTables::map`]): every job submitted
+    /// after it sees what it gives. The submission fails when the tables refuse the pair.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn map(
+        &self,
+        slot: u32,
+        id: RequestId,
+        request: Request,
+        completion: Completion,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::Map {
+            slot,
+            id,
+            request,
+            completion,
+        })
+    }
+
+    /// Submits the application of `requests` to the rank's device block tables
+    /// ([`BlockTables::apply`]); the submission completes with them, each with the group's
+    /// stamp as this rank states it: the number of the last job it launched before it applied
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn stamp(&self, requests: Vec<Request>) -> Result<Submission> {
+        self.queue.submit(Job::Stamp(requests))
+    }
+
+    /// Warms the runners up: hands every bucket they state to the capture thread under the
+    /// serving generation ([`Job::Capture`]). The submission completes once every bucket's
+    /// graph is installed, and fails with the first capture that failed.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn warm_up(&self) -> Result<Submission> {
+        let capture = self.queue.submit(Job::Capture)?;
+        Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
+    }
+
+    /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every
+    /// runner between two batches and hands the buckets to the capture thread, which captures
+    /// them while the worker serves; [`Worker::ready`] states when they are installed. A
+    /// preparation that fails leaves nothing of the generation on this worker's runners; the
+    /// engine still rolls it back on every worker ([`Worker::rollback`]), which those that
+    /// prepared it give back.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn prepare(
+        &self,
+        next: Arc<Generation>,
+        reshape: Option<Arc<Reshape>>,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::Prepare(next, reshape))
+    }
+
+    /// Each runner's shape under `options`, in the worker's order, measured by a profile run of
+    /// its forward over graphs that hold no device on the calling thread, so the worker thread
+    /// only builds the forwards (`Runner::measure`); `None` for a runner whose computation no
+    /// option shapes. Nothing is allocated. A work thread's call, never the control thread's.
+    /// `model` is the model the generation loads for the shapes, loaded over meta weights
+    /// ([`Runner::measure`]).
+    ///
+    /// # Errors
+    ///
+    /// Options a runner cannot serve in place, a profile run that fails, or the close of the
+    /// queue.
+    pub(crate) fn measure(
+        &self,
+        options: &GraphOptions,
+        model: Option<crate::runner::model::Model>,
+    ) -> Result<Vec<Option<Measured>>> {
+        let asked = options.clone();
+        let measures = self.call("measuring the runners' shapes", move |runners| {
+            runners
+                .iter()
+                .map(|runner| {
+                    let graphs = runner.graphs();
+                    Ok(runner.measure(&asked, model.as_ref())?.map(|measure| {
+                        (
+                            measure,
+                            graphs.region_bytes(),
+                            graphs.region_base(),
+                            graphs.graph_bytes(),
+                        )
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+
+        measures
+            .into_iter()
+            .map(|measured| {
+                let Some((measure, region, region_base, graph)) = measured else {
+                    return Ok(None);
+                };
+                let instance = &*measure.instance;
+                let graphs = instance.graphs();
+                graphs.profile_run(instance)?;
+
+                let peak = graphs.peak();
+                let buckets = instance.buckets().len() as u64;
+                // The shape's graphs and its rehearsal's memory, as large as its region, sit
+                // beside what serves; so does its region, when the runner's cannot hold it.
+                let own = if peak > region { peak } else { 0 };
+                let extra = graph
+                    .saturating_mul(buckets)
+                    .saturating_add(peak.max(region))
+                    .saturating_add(own)
+                    .saturating_add(measure.storage);
+                Ok(Some(Measured {
+                    keys: graphs.keys(),
+                    peak,
+                    values: graphs.input_peak(),
+                    region,
+                    region_base,
+                    extra,
+                }))
+            })
+            .collect()
+    }
+
+    /// A submission that completes once the result of every bucket of `keys` (every bucket the
+    /// generation examines, when `keys` is `None`) is installed for generation `number`, and
+    /// fails once a capture of the generation failed or the generation was rolled back. A key
+    /// of a bucket this worker holds no graph of is ready.
+    pub(crate) fn ready(&self, number: u64, keys: Option<Vec<Key>>) -> Submission {
+        self.readiness.wait(number, keys)
+    }
+
+    /// The device bytes a generation update that replaces `operators` takes on this worker's
+    /// device beside what serves, summed over its runners (`Graphs::update_bytes`) but those
+    /// `shaped` names by their index, which the generation's graph options shape and whose
+    /// measure counts them instead (`Measured::extra`). A work thread's call, never the control
+    /// thread's.
+    ///
+    /// # Errors
+    ///
+    /// The close of the queue.
+    pub(crate) fn update_bytes(
+        &self,
+        operators: BTreeSet<String>,
+        shaped: Vec<bool>,
+    ) -> Result<u64> {
+        self.call("reading what a generation update takes", move |runners| {
+            Ok(runners
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !shaped.get(*index).copied().unwrap_or(false))
+                .map(|(_, runner)| runner.graphs().update_bytes(&operators))
+                .sum())
+        })
+    }
+
+    /// The buckets generation `number` examines on this worker, in the order the capture thread
+    /// takes them; `None` before its preparation began here.
+    pub(crate) fn order(&self, number: u64) -> Option<Vec<Key>> {
+        self.readiness.order(number)
+    }
+
+    /// Submits the switch of `keys`, buckets whose result is installed for the prepared
+    /// generation `number`, to that generation ahead of the others: it takes effect between the
+    /// batches submitted before and after it.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn switch_buckets(&self, number: u64, keys: Vec<Key>) -> Result<Submission> {
+        self.queue.submit(Job::SwitchBuckets(number, keys))
+    }
+
+    /// Submits the switch to the prepared generation `number` whole, which takes effect between
+    /// the batches submitted before and after it.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn switch(&self, number: u64) -> Result<Submission> {
+        self.queue.submit(Job::Switch(number))
+    }
+
+    /// Submits the commit of generation `number`, which serves on trial.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn commit(&self, number: u64) -> Result<Submission> {
+        self.queue.submit(Job::Commit(number))
+    }
+
+    /// Submits the rollback of generation `number`, on trial or prepared. Rolling back a
+    /// generation this worker holds nothing of succeeds and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn rollback(&self, number: u64) -> Result<Submission> {
+        self.queue.submit(Job::Rollback(number))
+    }
+
+    /// Submits the control operation `operation`, named `label` in a stall report and a failure:
+    /// the worker calls it between the jobs submitted before and after it, once the device
+    /// has passed everything the runners issued.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn control(
+        &self,
+        label: impl Into<String>,
+        operation: Operation,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::Control {
+            label: label.into(),
+            operation,
+        })
+    }
+
+    /// Those of `shapes` a batch may be formed against on this worker: the shapes every runner of
+    /// it serves ([`Runner::serves`]), each the deployment's runner returned from its warm-up. A
+    /// work thread's call, never the control thread's.
+    ///
+    /// # Errors
+    ///
+    /// The close of the queue.
+    pub(crate) fn served(
+        &self,
+        shapes: Vec<crate::batch::Shape>,
+    ) -> Result<Vec<crate::batch::Shape>> {
+        self.call("reading the shapes the runners serve", move |runners| {
+            Ok(shapes
+                .into_iter()
+                .filter(|shape| runners.iter().all(|runner| runner.serves(shape)))
+                .collect())
+        })
+    }
+
+    /// Runs `operation` as a control operation ([`Worker::control`]), waits for it and returns
+    /// its value. A work thread's call, never the control thread's.
+    ///
+    /// # Errors
+    ///
+    /// What the operation fails with, stated with its label, or the close of the queue.
+    pub(crate) fn call<T: Send + 'static>(
+        &self,
+        label: impl Into<String>,
+        operation: impl FnOnce(&mut [Box<dyn Runner>]) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (value, produced) = crossbeam_channel::bounded(1);
+        let submission = self.control(
+            label,
+            Box::new(move |runners| {
+                // A caller that stopped waiting has nothing to be told.
+                let _ = value.send(operation(runners)?);
+                Ok(())
+            }),
+        )?;
+
+        returned(&submission, &produced)
+    }
+
+    /// When the worker took the job in flight and the batch the job belongs to; `None` between
+    /// two jobs. The control thread's watchdog reads it ([`watchdog::Watchdog`]).
+    pub(crate) fn in_flight(&self) -> Option<(Instant, Option<BatchId>)> {
+        self.queue.in_flight()
+    }
+
+    /// What the worker is performing, in words: the job, and the bucket, generation or operator
+    /// it is at. `None` between two jobs.
+    pub(crate) fn performing(&self) -> Option<String> {
+        self.queue.performing()
+    }
+
+    /// Calls `wake` once the worker found a sticky error on its device's context (an illegal
+    /// memory access or a device-side assert left the context unusable, and the engine must be
+    /// replaced), at once when it already did. The worker finds it at its wait for the job the
+    /// fault ended, which returns as the context faults; [`Worker::fault`] then states it.
+    ///
+    /// `wake` runs on the worker thread, so it only signals.
+    pub(crate) fn on_fault(&self, wake: &Waker) {
+        if let Some(wake) = self.fault.subscribe(Arc::clone(wake)) {
+            wake();
+        }
+    }
+
+    /// The sticky error the worker found on its device's context, once it found one.
+    pub(crate) fn fault(&self) -> Option<platform::Error> {
+        match self.fault.status()? {
+            Status::Failed(error) => Some(error.as_ref().clone()),
+            Status::Success(()) | Status::Cancelled => None,
+        }
+    }
+
+    /// The batches executed since the worker started; the nanoseconds it spent in jobs that run a
+    /// runner's forwards: batches, captures, preparations and paired forwards; and the kernels its
+    /// runners' serving forwards launched, each replay's captured kernel nodes and each eager
+    /// forward's launches ([`Graphs::launches`](crate::runner::graphs::Graphs::launches)). A
+    /// runner's `execute` returns once the device completed the step, so the time is the device's
+    /// as well as the host's.
+    pub(crate) fn counters(&self) -> (u64, u64, u64) {
+        (
+            self.counters.steps.load(Ordering::Relaxed),
+            self.counters.forward_ns.load(Ordering::Relaxed),
+            self.counters.launches.load(Ordering::Relaxed),
+        )
+    }
+
+    /// What the generation update in flight has no comparison for, each with the reason: the
+    /// kernels the generation adds, which nothing serving computes, and the pairs its paired
+    /// forwards could not compare. Empty states that every kernel the update replaced and a
+    /// shadow batch reached was compared. It is cleared when the next preparation begins.
+    pub(crate) fn uncompared(&self) -> Vec<String> {
+        lock(&self.uncompared).clone()
+    }
+
+    /// The paired forwards the generation update in flight computed since its preparation
+    /// began: the shadow batches whose changed functions were compared, and those a probe of
+    /// `Model::forward` judged. A shadow batch the runner cannot pair counts none; it starts at
+    /// zero with each preparation.
+    pub(crate) fn paired(&self) -> u64 {
+        self.paired.load(Ordering::Relaxed)
+    }
+
+    /// Closes the queue and joins the thread: the job in flight ends, and the jobs still queued
+    /// end as cancelled.
+    ///
+    /// # Errors
+    ///
+    /// When the worker thread panicked.
+    pub(crate) fn close(mut self) -> Result<()> {
+        self.join_thread()
+    }
+
+    fn join_thread(&mut self) -> Result<()> {
+        self.queue.close();
+
+        match self.thread.take() {
+            Some(thread) => thread
+                .join()
+                .map_err(|_| Error::State("the worker thread panicked")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.join_thread().is_err() {
+            tracing::error!(device = ?self.device, "a worker thread panicked");
+        }
+    }
+}
+
+impl std::fmt::Debug for Worker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Worker")
+            .field("device", &self.device)
+            .field("group", &self.group)
+            .field("rank", &self.rank)
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The value a job sent through `receiver`, once `submission` completed.
+fn returned<T>(submission: &Submission, receiver: &Receiver<T>) -> Result<T> {
+    match submission.wait() {
+        Status::Success(_) => receiver
+            .recv()
+            .map_err(|_| Error::State("the worker's job completed without its value")),
+        Status::Failed(fault) => Err(Error::Shared(fault)),
+        Status::Cancelled => Err(Error::State("the worker closed before it ran the job")),
+    }
+}
+
+#[cfg(test)]
+mod tests;

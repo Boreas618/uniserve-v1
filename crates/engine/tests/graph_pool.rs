@@ -12,7 +12,7 @@ use std::sync::Arc;
 use engine::memory::client::{StorageClient, quota_limit};
 use engine::memory::graph_pool::GraphPool;
 use engine::runner::RunnerId;
-use platform::{DeviceId, DeviceRange, PinnedBuffer, PoolKind, Stream};
+use platform::{DeviceId, DeviceRange, PinnedBuffer, Stream};
 use storage::{Claimant, Client, Item, Role, Scope};
 use testkit::StorageServer;
 
@@ -123,10 +123,7 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
 
     // A resident owner's buffers come from the resident pool through the pool's allocator and
     // join the reservation too.
-    let live = pool
-        .allocator()
-        .allocate(PoolKind::Resident, MIB as usize)
-        .unwrap();
+    let live = pool.allocate_resident(MIB as usize).unwrap();
     let resident = DeviceRange::from(&live).bytes() as u64;
     assert!(resident >= MIB);
     assert_eq!(reported(&pool, "resident"), resident);

@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use platform::{DeviceAttribute, DeviceId};
 
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
-use crate::worker::{Error, Result};
 
 /// The host NUMA node closest to `device`, on which a part the device copies to and from lies,
 /// so the copies cross no link between nodes; `None` when the device does not state one.
@@ -129,5 +129,32 @@ impl HostPart {
             units,
             bytes,
         })
+    }
+}
+
+/// The host encoder region: the size of its units, how many units a group's outputs take, and the
+/// digest of its layout.
+pub(crate) mod encoders {
+    /// The unit encoding, as the layout digest describes it beside the unit's bytes: units encoded
+    /// otherwise are described otherwise, and so are another layout.
+    const PAGE_ENCODING: &str = "an output's bytes, its rows in order, over consecutive units";
+
+    /// The bytes of one unit of a rank's part, which the region's statement (`Region::unit_bytes`),
+    /// its layout digest and every rank's mapping read.
+    pub(crate) const PAGE_BYTES: u64 = 256 << 10;
+
+    /// The units the region holds for one worker group of `request_slots` slots whose largest
+    /// outputs per request take `largest` bytes.
+    pub(crate) fn pool_pages(largest: &[u64], request_slots: usize) -> u64 {
+        let request: u64 = largest.iter().map(|bytes| bytes.div_ceil(PAGE_BYTES)).sum();
+        super::resuming_pages(request_slots as u64 * request)
+    }
+
+    /// The digest of the byte layout of the region's units: the unit encoding and the unit's bytes.
+    pub(crate) fn layout() -> [u8; 32] {
+        let mut digest = ::storage::key::Digest::new(b"uniserve-encoder-page-layout");
+        digest.text(PAGE_ENCODING);
+        digest.number(PAGE_BYTES);
+        digest.finish()
     }
 }

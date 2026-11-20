@@ -22,7 +22,8 @@ use tensor::{DType, Tensor};
 use super::watchdog::Watchdog;
 use super::{Sequences, Worker};
 use crate::executor::Route;
-use crate::executor::peers::{Liveness, Remote, Upstream, accept, register};
+use crate::executor::peers::{Liveness, Remote, accept, register};
+use crate::executor::upstream::Upstream;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
@@ -1004,7 +1005,7 @@ fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
 
     let (release, held) = hold(&worker);
     let queued = worker.submit(1, batch(1, Phase::Decode, 2)).unwrap();
-    worker.queue().close();
+    worker.close_queue();
 
     // The queued job's waiter is woken with the cancellation; the job in flight ends.
     assert!(matches!(queued.wait_timeout(LONG), Some(Status::Cancelled)));
@@ -1753,7 +1754,7 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
             let (ranks, _, _) = group(ranks(1, &log), Vec::new());
             let liveness = Liveness::new(Arc::new(|| {}));
             // This test's scheduler node runs no operation of the data plane.
-            let operate: crate::executor::peers::Operate =
+            let operate: crate::executor::upstream::Operate =
                 Box::new(|_| Err("this peer runs no operation".to_owned()));
             let upstream = Upstream::serve(channel, Arc::new(ranks), liveness, operate).unwrap();
 

@@ -83,11 +83,7 @@ impl ModelRunner {
             phases,
             slots: config.slots,
             kv_cache: Some(self.engine_config().kv_cache.clone()),
-            cache_groups: layout
-                .groups
-                .iter()
-                .map(|group| (group.kind, group.block_size))
-                .collect(),
+            cache_groups: layout.cache_groups(),
             seeds,
             buckets,
             rows,

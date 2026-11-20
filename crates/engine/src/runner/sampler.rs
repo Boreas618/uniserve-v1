@@ -108,7 +108,7 @@ use ops::sampler::ban_words;
 use proto::module::commit::{COMMIT_FIELDS, column};
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
 
-use crate::worker::error::{Error, Result};
+use crate::error::{Error, Result};
 
 /// What a deployment fixes of a sampler.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -60,9 +60,9 @@ use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 use tensor::{DType, Shape, Tensor};
 
 use super::columns::slot_row;
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::runner::sampler::Sampler;
-use crate::worker::{Error, Result};
 
 /// The least bytes of page-locked memory the write buffer grows by: a step's small writes
 /// (slot starts, a few ban masks) fit one such block.

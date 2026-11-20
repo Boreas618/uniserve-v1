@@ -9,7 +9,7 @@ use registry::Argument;
 use tensor::{DType, Device, Shape, Tensor};
 use uniserve::ops::activation;
 
-use super::host::{Slot, TensorHost, dtype};
+use super::{Slot, TensorHost, dtype};
 
 /// The element type of a boundary code passed as an integer argument.
 fn element(code: u64) -> Result<DType, String> {
@@ -79,7 +79,7 @@ fn ranges(key: &str, text: &str) -> Result<Vec<std::ops::Range<usize>>, String> 
 }
 
 /// A host tensor of `shape` and `dtype` holding the little-endian elements `bytes`.
-pub(crate) fn host_tensor(shape: &[usize], dtype: DType, bytes: &[u8]) -> Result<Tensor, String> {
+pub(super) fn host_tensor(shape: &[usize], dtype: DType, bytes: &[u8]) -> Result<Tensor, String> {
     let shape = Shape::from(shape.to_vec());
     let elements = shape.elem_count();
     let width = dtype
@@ -147,7 +147,7 @@ impl TensorHost {
 
     /// The base's kernel at `key` of the layer library's operators, or `None` when `key` names
     /// none of them with arguments of these kinds.
-    pub(crate) fn launch_layer(
+    pub(super) fn launch_layer(
         &mut self,
         key: &str,
         arguments: &[Argument],

@@ -30,6 +30,7 @@
 
 pub mod batch;
 pub mod command;
+mod error;
 pub mod executor;
 #[cfg(test)]
 mod fixtures;

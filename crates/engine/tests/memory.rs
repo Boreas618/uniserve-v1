@@ -197,7 +197,7 @@ fn rank(server: &StorageServer) -> (Client, Arc<StorageClient>) {
 fn a_rank_connects_under_its_heads_claim_as_its_scope() {
     let server = StorageServer::start();
     let (_head, serving) = rank(&server);
-    assert_eq!(serving.scope(), Some(&scope()));
+    assert!(serving.has_scope(&scope()));
     assert_eq!(serving.epoch(), EPOCH);
 
     // A request on the connection reaches the server as the rank's: the deployment it lists

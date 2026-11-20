@@ -1,0 +1,1089 @@
+//! A peer engine process's server side of the peer channel: dispatches incoming jobs from the
+//! scheduler node onto this process's [`Route`] and executes data-plane operations in order.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender};
+use service::{Connection, lock};
+use storage::runtime::{Completion, GroupId, Request};
+
+use super::messages::{
+    self, DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, ToPeer,
+};
+use super::peers::Liveness;
+use super::route::Route;
+use crate::worker::completion::{Status, Submission};
+use crate::worker::{Error, Result};
+
+/// What a peer runs a data plane's operation with: the operation's value in the link's encoding,
+/// or its failure in words. It runs on the peer's operations thread, one operation at a time.
+pub type Operate = Box<dyn FnMut(DataOperation) -> std::result::Result<Vec<u8>, String> + Send>;
+
+/// One job of this process's ranks the responder waits for, in the order it was passed: the
+/// number of the frame that carried it, the group whose ended sequence its response states (none
+/// for a generation's switch, commit or rollback), and its submission.
+type Awaited = (u64, Option<GroupId>, Submission);
+
+/// A peer's side of its connection to the scheduler node: hands every job the scheduler node
+/// sends to this process's ranks, and responds to each once its ranks completed it.
+pub struct Upstream {
+    closing: Arc<AtomicBool>,
+    wake: service::Wake,
+    /// The link's thread, which returns the connection when the scheduler node closed it in
+    /// order.
+    link: Mutex<Option<JoinHandle<Option<Connection>>>>,
+    /// The responders and the operations thread.
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    /// The connection the scheduler node closed in order, kept once [`Upstream::close`] ended
+    /// the threads and until this is dropped: its close tells the scheduler node, which waits
+    /// for it, that this process's orderly close ended (module documentation).
+    held: Mutex<Option<Connection>>,
+}
+
+impl Upstream {
+    /// Serves the scheduler node's requests arriving on `channel` with `route`, this process's
+    /// ranks, running each data plane's operation with `operate`; a close of the connection
+    /// marks `liveness` lost, and the scheduler node's orderly close marks it closed.
+    ///
+    /// Four threads: the link, which owns the connection and hands every job to the ranks in
+    /// the order it arrived; the responder, which waits for each job in that order (each worker
+    /// takes its jobs in that order) and gives its response to the link, with the group's ended
+    /// sequence as this process knows it then; the readiness responder, which waits in the same
+    /// way for each question whether a generation's buckets are ready
+    /// ([`MainProcessRequest::Ready`]), which no job's response waits behind; and the operations
+    /// thread, which runs the data plane's operations one at a time in the order they arrived.
+    ///
+    /// # Errors
+    ///
+    /// When a thread cannot start.
+    pub fn serve(
+        channel: Connection,
+        route: Arc<Route>,
+        liveness: Arc<Liveness>,
+        mut operate: Operate,
+    ) -> Result<Self> {
+        let (responses, responded) = crossbeam_channel::unbounded::<FromPeer>();
+        let (waiting, awaited) = crossbeam_channel::unbounded::<Awaited>();
+        let (readying, readiness) = crossbeam_channel::unbounded::<Awaited>();
+        let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
+        let closing = Arc::new(AtomicBool::new(false));
+        let wake = channel.wake();
+
+        let responder = respond(
+            "peer-responder",
+            awaited,
+            (responses.clone(), wake.clone()),
+            Arc::clone(&route),
+        )?;
+        let readiness = respond(
+            "peer-readiness",
+            readiness,
+            (responses.clone(), wake.clone()),
+            Arc::clone(&route),
+        )?;
+
+        let operator = {
+            let wake = wake.clone();
+
+            std::thread::Builder::new()
+                .name("peer-operations".into())
+                .spawn(move || {
+                    for (id, operation) in operating {
+                        let response = match operate(operation) {
+                            Ok(reply) => MainProcessResponse::Operated { reply },
+                            Err(reason) => MainProcessResponse::failed(reason, &[], 0),
+                        };
+                        if responses.send(FromPeer { id, response }).is_err() {
+                            return;
+                        }
+                        wake.wake();
+                    }
+                })
+                .map_err(|error| {
+                    Error::transport_source("starting the peer's operations thread", error)
+                })?
+        };
+
+        let link = {
+            let closing = Arc::clone(&closing);
+
+            std::thread::Builder::new()
+                .name("peer-upstream".into())
+                .spawn(move || {
+                    upstream_link(
+                        channel,
+                        route.as_ref(),
+                        (&waiting, &readying, &operations),
+                        &responded,
+                        &liveness,
+                        &closing,
+                    )
+                })
+                .map_err(|error| Error::transport_source("starting the peer link", error))?
+        };
+
+        Ok(Self {
+            closing,
+            wake,
+            link: Mutex::new(Some(link)),
+            threads: Mutex::new(vec![responder, readiness, operator]),
+            held: Mutex::new(None),
+        })
+    }
+
+    /// Ends the link's threads, which release what they hold of this process (the route, the
+    /// operations' weight binding). A connection the scheduler node closed in order is kept
+    /// until this is dropped, the last step of the process's orderly close: the scheduler node
+    /// waits for its close. Any other connection closes now, which the scheduler node reads as
+    /// this process's end.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.wake.wake();
+
+        if let Some(link) = lock(&self.link).take() {
+            match link.join() {
+                Ok(held) => *lock(&self.held) = held,
+                Err(_) => tracing::warn!("a peer link's thread panicked"),
+            }
+        }
+        for thread in std::mem::take(&mut *lock(&self.threads)) {
+            if thread.join().is_err() {
+                tracing::warn!("a peer link's thread panicked");
+            }
+        }
+    }
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(held) = lock(&self.held).take() {
+            held.shutdown();
+        }
+    }
+}
+
+/// Starts the thread `name` that waits for each of `awaited`'s submissions in the order they
+/// arrive and queues its response for the link: `responses` takes it, and the link's wake has it
+/// sent. A response states the group's ended sequence as this process knows it once the job
+/// completed.
+///
+/// # Errors
+///
+/// When the thread cannot start.
+fn respond(
+    name: &'static str,
+    awaited: Receiver<Awaited>,
+    (responses, wake): (Sender<FromPeer>, service::Wake),
+    route: Arc<Route>,
+) -> Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            for (id, group, submission) in awaited {
+                // Each rank stated its ended sequence before its part completed, so the
+                // group's is read once the job completed.
+                let status = submission.wait();
+                let ended = group.map_or(Ok(0), |group| route.completed(group));
+                let response = match (status, ended) {
+                    (Status::Success((output, requests)), Ok(ended)) => {
+                        MainProcessResponse::result(output, &requests, ended)
+                    }
+                    (Status::Success(_), Err(error)) => {
+                        MainProcessResponse::failed(error.to_string(), &[], 0)
+                    }
+                    (Status::Failed(error), ended) => {
+                        // A failed batch returns the `Finish` of each copy it started.
+                        let finished = error
+                            .downcast_ref::<Error>()
+                            .map_or(&[][..], Error::finished);
+                        let ended = ended.unwrap_or(0);
+                        MainProcessResponse::failed(error.to_string(), finished, ended)
+                    }
+                    (Status::Cancelled, _) => {
+                        MainProcessResponse::failed("the job was cancelled".into(), &[], 0)
+                    }
+                };
+                if responses.send(FromPeer { id, response }).is_err() {
+                    return;
+                }
+                wake.wake();
+            }
+        })
+        .map_err(|error| Error::transport_source(name, error))
+}
+
+/// A peer's side of its connection: hands each job the scheduler node sends to this process's
+/// ranks and each data plane's operation to the operations thread, in the order they arrived,
+/// and sends each response the responder and the operations thread queued. Returns the
+/// connection when the scheduler node closed it in order, which the process keeps until the end
+/// of its orderly close ([`Upstream::close`]); `None` when it closed here.
+fn upstream_link(
+    mut channel: Connection,
+    route: &Route,
+    (waiting, readying, operations): (
+        &Sender<Awaited>,
+        &Sender<Awaited>,
+        &Sender<(u64, DataOperation)>,
+    ),
+    responded: &Receiver<FromPeer>,
+    liveness: &Liveness,
+    closing: &AtomicBool,
+) -> Option<Connection> {
+    let failure = loop {
+        if closing.load(Ordering::Acquire) {
+            let _ = channel.flush();
+            channel.shutdown();
+            return None;
+        }
+
+        let mut failed = None;
+        while let Ok(response) = responded.try_recv() {
+            if let Err(error) = channel.send(&response) {
+                failed = Some(format!("responding to the scheduler node: {error}"));
+                break;
+            }
+        }
+        if let Some(failed) = failed {
+            break failed;
+        }
+
+        loop {
+            let ToPeer { id, request } = match channel.try_recv::<ToPeer>() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(error) => {
+                    failed = Some(format!("the scheduler node's engine process: {error}"));
+                    break;
+                }
+            };
+
+            let (group, submitted) = match request {
+                MainProcessRequest::Submit {
+                    sequence,
+                    pass,
+                    batch,
+                } => (Some(batch.group), route.run(sequence, *batch, pass, false)),
+                MainProcessRequest::Shadow { sequence, batch } => {
+                    (Some(batch.group), route.run(sequence, *batch, false, true))
+                }
+                MainProcessRequest::Map {
+                    group,
+                    slot,
+                    request,
+                    completion,
+                } => (
+                    Some(group),
+                    mapped(route, group, slot, &request, &completion),
+                ),
+                MainProcessRequest::Stamp { group, requests } => (
+                    Some(group),
+                    messages::decode_requests(&requests)
+                        .map_err(|error| {
+                            Error::transport_source("reading the requests of a stamp", error)
+                        })
+                        .and_then(|requests| route.stamp(group, requests)),
+                ),
+                MainProcessRequest::Switch { generation } => (None, route.switch(generation)),
+                MainProcessRequest::SwitchBuckets {
+                    generation,
+                    buckets,
+                } => (None, route.switch_buckets(generation, buckets)),
+                MainProcessRequest::Ready {
+                    generation,
+                    buckets,
+                } => {
+                    // Its response waits on the capture threads, never in the jobs' order.
+                    match route.ready(generation, buckets) {
+                        Ok(submission) => {
+                            if readying.send((id, None, submission)).is_err() {
+                                failed = Some("the peer's readiness responder ended".into());
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(error) => (None, Err(error)),
+                    }
+                }
+                MainProcessRequest::Commit { generation } => (None, route.commit(generation)),
+                MainProcessRequest::Rollback { generation } => (None, route.rollback(generation)),
+                MainProcessRequest::Data { operation } => {
+                    if operations.send((id, operation)).is_err() {
+                        failed = Some("the peer's operations thread ended".into());
+                        break;
+                    }
+                    continue;
+                }
+                // The session was read before this thread owned the connection.
+                MainProcessRequest::Session { .. } => (
+                    None,
+                    Err(Error::Invalid(
+                        "the session was relayed once, at this process's start".to_owned(),
+                    )),
+                ),
+                MainProcessRequest::Close => {
+                    // The scheduler node's orderly end: this process ends in order with it, and
+                    // closes the connection last, which the scheduler node waits for. Nothing
+                    // is read from it any more, so the scheduler node's own end is no loss.
+                    let _ = channel.flush();
+                    liveness.close();
+                    return Some(channel);
+                }
+            };
+
+            match submitted {
+                Ok(submission) => {
+                    if waiting.send((id, group, submission)).is_err() {
+                        failed = Some("the peer responder ended".into());
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let ended = group.map_or(Ok(0), |group| route.completed(group));
+                    let response = MainProcessResponse::failed(
+                        error.to_string(),
+                        error.finished(),
+                        ended.unwrap_or(0),
+                    );
+                    if let Err(error) = channel.send(&FromPeer { id, response }) {
+                        failed = Some(format!("responding to the scheduler node: {error}"));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(failed) = failed {
+            break failed;
+        }
+
+        // The responder and the operations thread fire the connection's wake for what they
+        // queue, so the link sleeps until a frame arrives, a response is written or one is queued.
+        if let Err(error) = channel.wait(Duration::MAX) {
+            break format!("the scheduler node's engine process: {error}");
+        }
+    };
+
+    if !closing.load(Ordering::Acquire) {
+        liveness.lose(failure);
+    }
+    None
+}
+
+/// Maps the completion of a `Map` frame, with the request it responds, into this process's
+/// ranks of `group` under `slot`.
+fn mapped(
+    route: &Route,
+    group: GroupId,
+    slot: u32,
+    request: &[u8],
+    completion: &[u8],
+) -> Result<Submission> {
+    let read = |error| Error::transport_source("reading the records of a map", error);
+    let (id, request) = Request::decode(request).map_err(read)?;
+    let (responded, completion) = Completion::decode(completion).map_err(read)?;
+    if responded != id {
+        return Err(Error::transport(format!(
+            "a map carries request {} with the completion of request {}",
+            id.0, responded.0
+        )));
+    }
+
+    route.map(group, slot, id, request, completion)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::super::messages::*;
+    use super::super::peers::*;
+    use super::*;
+    use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Columns, Phase, Shape, Variant};
+    use crate::executor::tests::host_batch;
+    use crate::worker::Sequences;
+    use crate::worker::completion::Waker;
+    use service::Listener;
+    use storage::protocol::{Location, Segment, UnitRun};
+    use storage::runtime::{Open, Opened, Region, RequestId, Tier, VERSIONS};
+
+    use testkit::LONG;
+
+    /// The worker group of the tests' batches.
+    const GROUP: GroupId = GroupId(0);
+
+    /// Liveness of a test process, with what its callback receives once a link is lost or
+    /// closed.
+    fn liveness() -> (Arc<Liveness>, Receiver<()>) {
+        let (lost, called) = crossbeam_channel::unbounded();
+        let callback: Waker = Arc::new(move || {
+            let _ = lost.send(());
+        });
+        (Liveness::new(callback), called)
+    }
+
+    /// A peer listener on a port of the loopback, as the daemon reserves one, with its address.
+    fn listener() -> (Listener, String) {
+        let listener = Listener::bind(&"127.0.0.1:0".parse().unwrap()).expect("a listener");
+        let address = listener.endpoint().to_string();
+        (listener, address)
+    }
+
+    /// Batch `id` of [`GROUP`]: a greedy decode of no row.
+    fn batch(id: u64) -> Batch {
+        Batch {
+            id: BatchId(id),
+            group: GROUP,
+            phase: Phase::Decode,
+            kernels: 0,
+            schedule: 0,
+            revision: 0,
+            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            shape: Shape::decode(1, Variant::DecodeGreedy),
+            requests: Vec::new(),
+            columns: Columns::default(),
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        }
+    }
+
+    /// The next request the scheduler node sends on `channel`, with the number of its frame.
+    fn next_request(channel: &mut Connection) -> (u64, MainProcessRequest) {
+        let frame = channel
+            .recv::<ToPeer>(LONG)
+            .expect("a request")
+            .expect("the request arrives");
+        (frame.id, frame.request)
+    }
+
+    /// Sends `response` as the response to the request of frame `id`.
+    fn respond(channel: &mut Connection, id: u64, response: MainProcessResponse) {
+        channel
+            .deliver(&FromPeer { id, response })
+            .expect("the response is sent");
+    }
+
+    /// The scheduler node's link to one peer that registers as rank `rank` of engine `engine`
+    /// and then runs `peer` over its channel, with the peer's thread.
+    fn linked(
+        rank: u32,
+        engine: u64,
+        liveness: Arc<Liveness>,
+        peer: impl FnOnce(Connection) + Send + 'static,
+    ) -> (Arc<Remote>, JoinHandle<()>) {
+        let (listener, address) = listener();
+        let peer = std::thread::spawn(move || {
+            peer(register(&address, rank, engine, LONG).expect("the peer registers"));
+        });
+
+        let (accepted, channel) = accept(&listener, 1, engine, LONG)
+            .expect("the peer registers")
+            .pop()
+            .expect("one peer");
+        assert_eq!(accepted, rank);
+
+        let remote = Remote::spawn(rank, channel, liveness).expect("the link");
+        (remote, peer)
+    }
+
+    /// The route of a node that holds no rank of [`GROUP`], whose one rank `remote` holds.
+    fn routed(remote: &Arc<Remote>) -> (Route, Arc<Sequences>) {
+        let sequences = Sequences::new(GROUP, 1, Vec::new());
+        let route = Route::new(
+            vec![Arc::clone(&sequences)],
+            Vec::new(),
+            vec![(vec![GROUP], Arc::clone(remote))],
+        )
+        .expect("the route");
+        (route, sequences)
+    }
+
+    /// A text group's capacity: decode on two slots.
+    fn capacity() -> Capacity {
+        let mut rows = [0; Phase::COUNT];
+        rows[Phase::Decode.index()] = 2;
+        Capacity {
+            phases: 1 << Phase::Decode.index(),
+            slots: 2,
+            kv_cache: None,
+            cache_groups: Vec::new(),
+            seeds: vec![storage::Key([4; 32])],
+            buckets: vec![Shape::decode(2, Variant::DecodeGreedy)],
+            rows,
+            max_model_len: 4096,
+            denoise_steps: 0,
+            bos_token_id: 1,
+            eos_token_ids: vec![2],
+            token_history: 0,
+            feature_bytes: 0,
+            encoder_identity: String::new(),
+            latent_seed: 0,
+            media_bytes: Vec::new(),
+            pipeline: None,
+            call_window: 2,
+        }
+    }
+
+    #[test]
+    fn a_peer_registers_with_the_scheduler_node_of_its_epoch() {
+        let (listener, address) = listener();
+
+        let dialling = {
+            let address = address.clone();
+            std::thread::spawn(move || register(&address, 4, 7, LONG).map(|_| ()))
+        };
+        let accepted = accept(&listener, 1, 7, LONG).expect("the peer registers");
+        assert_eq!(
+            accepted.iter().map(|(rank, _)| *rank).collect::<Vec<_>>(),
+            vec![4]
+        );
+        dialling
+            .join()
+            .expect("the dial")
+            .expect("the registration is accepted");
+
+        // A registration of another epoch is refused, and the peer learns it from the close.
+        let stranger = std::thread::spawn(move || {
+            register(&address, 4, 8, Duration::from_secs(2)).map(|_| ())
+        });
+        assert!(accept(&listener, 1, 7, LONG).is_err());
+        assert!(stranger.join().expect("the stranger's dial").is_err());
+    }
+
+    /// A connection that stays silent, or sends what no peer sends, holds up no registration.
+    #[test]
+    fn a_stranger_on_the_peer_listener_holds_up_no_registration() {
+        use std::io::Write as _;
+
+        let (listener, address) = listener();
+        let _silent = std::net::TcpStream::connect(&address).unwrap();
+        let mut stranger = std::net::TcpStream::connect(&address).unwrap();
+        stranger.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+
+        let dialling = std::thread::spawn(move || register(&address, 2, 7, LONG).map(|_| ()));
+        let accepted = accept(&listener, 1, 7, LONG).expect("the peer registers");
+        assert_eq!(accepted[0].0, 2);
+        dialling
+            .join()
+            .expect("the dial")
+            .expect("the registration is accepted");
+    }
+
+    #[test]
+    fn peers_that_do_not_arrive_fail_the_start_by_count() {
+        let (listener, _) = listener();
+
+        let refused = accept(&listener, 2, 7, Duration::from_millis(50))
+            .err()
+            .expect("no peer dials");
+        assert!(
+            refused.to_string().contains("0 of the epoch's 2"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_relayed_session_is_responded_to_with_what_the_peer_s_ranks_hold() {
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: 3,
+            trial: false,
+            regions: vec![Region {
+                name: "kv 0 ab".to_owned(),
+                tier: Tier::Device,
+                space: "kv 0 ab".to_owned(),
+                unit_bytes: 128,
+                part_bytes: 64,
+                reserved: 1,
+                units: 0,
+                limit: 65,
+                segments: Vec::new(),
+                memory: String::new(),
+            }],
+            classes: Vec::new(),
+            trajectory: 0,
+            groups: Vec::new(),
+            schedulers: Vec::new(),
+        };
+        let opened = Opened {
+            regions: vec![(4, 0)],
+            segments: vec![vec![(
+                Segment {
+                    epoch: 2,
+                    ordinal: 0,
+                },
+                0,
+                32,
+            )]],
+            limits: vec![65],
+            registers: Vec::new(),
+            session: 0,
+            version: None,
+        };
+        let created = vec![(
+            "kv 0 ab".to_owned(),
+            vec![(
+                Segment {
+                    epoch: 3,
+                    ordinal: 1,
+                },
+                32,
+                33,
+            )],
+        )];
+        let places = vec![(
+            "kv 0 ab".to_owned(),
+            "a/0,b/0".to_owned(),
+            1,
+            vec![UnitRun {
+                field: "prefix_cache.key.values/0".to_owned(),
+                key: storage::Key([9; 32]),
+                location: Location::Device { gpu: [7; 16] },
+                first: 0,
+                count: 65,
+                offset: 0,
+                bytes: 32,
+            }],
+            Some(storage::protocol::UnitLayout {
+                columns: 1,
+                classes: vec![storage::protocol::PageLayout {
+                    class: 0,
+                    block_size: 64,
+                    layers: vec![0],
+                    kv_heads: 1,
+                    kv_head_offset: 0,
+                    total_kv_heads: 2,
+                    head_bytes: 256,
+                    quantized: false,
+                    index_bytes: 0,
+                }],
+            }),
+        )];
+        let capacities = vec![(GROUP, capacity())];
+
+        let (liveness, _called) = liveness();
+        let relayed = (open.clone(), opened.clone());
+        let held = (created.clone(), places.clone(), capacities.clone());
+        let (remote, peer) = linked(1, 5, liveness, move |mut channel| {
+            // The session is the first request after the registration, read before any thread
+            // owns the connection.
+            let (id, open, opened) = session(&mut channel).expect("the relayed session");
+            assert_eq!((open, opened), relayed);
+
+            let (created, places, capacities) = held;
+            let placed = MainProcessResponse::Placed {
+                endpoint: "10.0.0.2:7000".to_owned(),
+                created,
+                places,
+                capacities,
+            };
+            respond(&mut channel, id, placed);
+
+            assert!(matches!(
+                next_request(&mut channel).1,
+                MainProcessRequest::Close
+            ));
+        });
+
+        let responded = remote
+            .session(&open, &opened)
+            .expect("the session is relayed")
+            .recv_timeout(LONG)
+            .expect("the peer responds")
+            .expect("the peer placed its ranks");
+        let MainProcessResponse::Placed {
+            endpoint,
+            created: created_read,
+            places: places_read,
+            capacities: capacities_read,
+            ..
+        } = responded
+        else {
+            panic!("the peer responded to the session with {responded:?}");
+        };
+        assert_eq!(endpoint, "10.0.0.2:7000");
+        assert_eq!(created_read, created);
+        assert_eq!(places_read, places);
+        assert_eq!(capacities_read, capacities);
+
+        remote.close();
+        peer.join().expect("the peer");
+    }
+
+    #[test]
+    fn a_batch_that_failed_on_a_peer_gives_up_the_copies_it_started() {
+        let finish = Request::Finish {
+            copy: RequestId(31),
+            ok: false,
+            after: vec![(GROUP, 1)],
+        };
+        let (liveness, _called) = liveness();
+
+        let returned = finish.clone();
+        let (remote, peer) = linked(1, 3, liveness, move |mut channel| {
+            let (id, MainProcessRequest::Submit { sequence, .. }) = next_request(&mut channel)
+            else {
+                panic!("the scheduler node sent no batch");
+            };
+            assert_eq!(sequence, 1);
+
+            // The peer's ranks failed the batch after its copy started, and ended it.
+            let failed = MainProcessResponse::failed("a device fault".into(), &[returned], 1);
+            respond(&mut channel, id, failed);
+
+            assert!(matches!(
+                next_request(&mut channel).1,
+                MainProcessRequest::Close
+            ));
+        });
+        let (route, sequences) = routed(&remote);
+
+        let submission = route.submit(batch(1)).expect("the batch is passed");
+        let Status::Failed(fault) = submission.wait() else {
+            panic!("a batch the peer failed succeeded");
+        };
+        assert!(fault.to_string().contains("a device fault"), "{fault}");
+        // The copy is given up as a local rank's would be, stamped with the batch.
+        let error = fault
+            .downcast_ref::<Error>()
+            .expect("the worker's own error");
+        assert_eq!(error.finished(), [finish]);
+        // What the peer's ranks ended counts towards the group's `completed`.
+        assert_eq!(sequences.completed(), 1);
+
+        remote.close();
+        peer.join().expect("the peer");
+    }
+
+    /// A video encode round is the work of every process that holds ranks of its group, each
+    /// encoding the units its ranks decoded: a node that holds none of the group's ranks hands
+    /// it to both peers to run, its rows naming no rank, and a row one peer failed fails. Any
+    /// other host batch runs once, on the first peer, and the second passes it.
+    #[test]
+    fn a_video_encode_runs_in_every_process_and_another_host_batch_in_the_first_alone() {
+        let (liveness, _called) = liveness();
+
+        // Each peer runs or passes each batch as the node hands it; the second fails its part of
+        // every row it runs.
+        let peer = |failing: bool, expected: [(u64, bool); 2]| {
+            move |mut channel: Connection| {
+                for (sequence, pass) in expected {
+                    let (
+                        id,
+                        MainProcessRequest::Submit {
+                            sequence: given,
+                            pass: passed,
+                            batch,
+                        },
+                    ) = next_request(&mut channel)
+                    else {
+                        panic!("the scheduler node sent no batch");
+                    };
+                    assert_eq!((given, passed), (sequence, pass));
+                    assert!(batch.media.iter().all(|row| row.rank.is_none()));
+
+                    let mut call = crate::runner::performed();
+                    if failing {
+                        call.status = crate::batch::CallStatus::Error;
+                        call.error_code = Some(crate::batch::ErrorCode::ComputeError);
+                    }
+                    let calls = if pass { Vec::new() } else { vec![call] };
+                    let output = BatchOutput {
+                        calls,
+                        ..BatchOutput::default()
+                    };
+                    let ended = MainProcessResponse::result(output, &[], sequence);
+                    respond(&mut channel, id, ended);
+                }
+                assert!(matches!(
+                    next_request(&mut channel).1,
+                    MainProcessRequest::Close
+                ));
+            }
+        };
+        let (first, first_peer) = linked(
+            1,
+            3,
+            Arc::clone(&liveness),
+            peer(false, [(1, false), (2, false)]),
+        );
+        let (second, second_peer) = linked(2, 3, liveness, peer(true, [(1, false), (2, true)]));
+        let sequences = Sequences::new(GROUP, 2, Vec::new());
+        let links = vec![
+            (vec![GROUP], Arc::clone(&first)),
+            (vec![GROUP], Arc::clone(&second)),
+        ];
+        let route = Route::new(vec![Arc::clone(&sequences)], Vec::new(), links).expect("the route");
+
+        let encode = host_batch(1, GROUP, Phase::VideoEncode, Variant::VideoEncode);
+        let Status::Success((encoded, _)) = route.submit(encode).expect("passed").wait() else {
+            panic!("the encode failed");
+        };
+        assert_eq!(encoded.calls.len(), 1);
+        assert_eq!(encoded.calls[0].status, crate::batch::CallStatus::Error);
+
+        let track = host_batch(2, GROUP, Phase::AudioEncode, Variant::AudioEncode);
+        let Status::Success((muxed, _)) = route.submit(track).expect("passed").wait() else {
+            panic!("the audio encode failed");
+        };
+        assert_eq!(muxed.calls.len(), 1);
+        assert_eq!(muxed.calls[0].status, crate::batch::CallStatus::Ok);
+        assert_eq!(sequences.completed(), 2);
+
+        first.close();
+        second.close();
+        first_peer.join().expect("the first peer");
+        second_peer.join().expect("the second peer");
+    }
+
+    #[test]
+    fn a_switch_reaches_a_peer_between_the_batches_submitted_before_and_after_it() {
+        let (liveness, _called) = liveness();
+
+        let (remote, peer) = linked(1, 3, liveness, |mut channel| {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let (id, request) = next_request(&mut channel);
+                let response = match request {
+                    MainProcessRequest::Submit { sequence, .. } => {
+                        seen.push(format!("batch {sequence}"));
+                        MainProcessResponse::result(BatchOutput::default(), &[], sequence)
+                    }
+                    MainProcessRequest::Switch { generation } => {
+                        seen.push(format!("switch {generation}"));
+                        MainProcessResponse::result(BatchOutput::default(), &[], 0)
+                    }
+                    other => panic!("the scheduler node sent {other:?}"),
+                };
+                respond(&mut channel, id, response);
+            }
+            assert_eq!(seen, ["batch 1", "switch 2", "batch 2"]);
+
+            assert!(matches!(
+                next_request(&mut channel).1,
+                MainProcessRequest::Close
+            ));
+        });
+        let (route, sequences) = routed(&remote);
+
+        let before = route.submit(batch(1)).expect("the first batch is passed");
+        let switch = route.switch(2).expect("the switch is passed");
+        let after = route.submit(batch(2)).expect("the second batch is passed");
+        for submission in [before, switch, after] {
+            assert!(matches!(submission.wait(), Status::Success(_)));
+        }
+        // The switch takes no number: the batch after it is the group's second.
+        assert_eq!(sequences.completed(), 2);
+
+        remote.close();
+        peer.join().expect("the peer");
+    }
+
+    #[test]
+    fn a_peer_runs_the_data_plane_s_operations_in_the_order_they_arrived() {
+        let (liveness, _called) = liveness();
+        let (peer_liveness, peer_called) = self::liveness();
+        let operated_log: Arc<Mutex<Vec<DataOperation>>> = Arc::default();
+
+        let log = Arc::clone(&operated_log);
+        let (remote, peer) = linked(1, 3, liveness, move |channel| {
+            let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
+            let operate: Operate = Box::new(move |operation| {
+                lock(&log).push(operation.clone());
+                match operation {
+                    DataOperation::Prepared { generation } => Ok(generation.to_le_bytes().to_vec()),
+                    _ => Err("this peer refuses the operation".to_owned()),
+                }
+            });
+            let upstream = Upstream::serve(
+                channel,
+                Arc::new(route),
+                Arc::clone(&peer_liveness),
+                operate,
+            )
+            .expect("the peer serves");
+
+            // The scheduler node's orderly close ends the epoch here too: it is no loss.
+            peer_called.recv_timeout(LONG).expect("the close is told");
+            assert!(peer_liveness.closed());
+            assert_eq!(peer_liveness.lost(), None);
+            upstream.close();
+        });
+
+        let sent = [
+            DataOperation::Prepared { generation: 3 },
+            DataOperation::Sleep,
+            DataOperation::Prepared { generation: 1 },
+            DataOperation::Prepared { generation: 2 },
+        ];
+        let responses: Vec<PendingResponse> = sent
+            .iter()
+            .map(|operation| {
+                remote
+                    .operate(operation.clone())
+                    .expect("the operation is sent")
+            })
+            .collect();
+
+        // Each reply comes back under its own request, a refusal as the operation's error.
+        let replies: Vec<std::result::Result<Vec<u8>, String>> = responses
+            .iter()
+            .map(|response| operated(1, response).map_err(|error| error.to_string()))
+            .collect();
+        assert_eq!(replies[0], Ok(3_u64.to_le_bytes().to_vec()));
+        assert!(
+            replies[1]
+                .as_ref()
+                .is_err_and(|error| error.contains("refuses")),
+            "{:?}",
+            replies[1]
+        );
+        assert_eq!(replies[2], Ok(1_u64.to_le_bytes().to_vec()));
+        assert_eq!(replies[3], Ok(2_u64.to_le_bytes().to_vec()));
+        assert_eq!(*lock(&operated_log), sent);
+
+        remote.close();
+        peer.join().expect("the peer");
+    }
+
+    #[test]
+    fn a_closed_peer_fails_its_submissions_and_is_lost() {
+        let (liveness, called) = liveness();
+
+        let (remote, peer) = linked(1, 3, Arc::clone(&liveness), |mut channel| {
+            // Read the one submission, then go away without responding.
+            next_request(&mut channel);
+            channel.shutdown();
+        });
+
+        let sequences = Sequences::new(GROUP, 1, Vec::new());
+        let submit = || MainProcessRequest::submit(1, false, batch(1));
+        let submission = remote
+            .send(submit(), Some((&sequences, 0)))
+            .expect("the batch is sent");
+        assert!(matches!(submission.wait(), Status::Failed(_)));
+        peer.join().expect("the peer");
+
+        // The close is the peer's death signal: the link calls the control thread's callback,
+        // once, with the reason recorded.
+        assert!(
+            called.recv_timeout(LONG).is_ok(),
+            "the lost link did not call the control thread's callback"
+        );
+        assert!(liveness.lost().is_some());
+        assert!(!liveness.closed());
+        assert!(remote.send(submit(), Some((&sequences, 0))).is_err());
+
+        // Nothing the peer ran is counted as ended.
+        assert_eq!(sequences.completed(), 0);
+    }
+
+    /// How long the peers of the closing tests take over their close.
+    const CLOSING: Duration = Duration::from_millis(300);
+
+    /// The scheduler node's orderly end returns only once the peer closed its connection: the
+    /// scheduler node's exit, which ends the epoch's processes on every host, comes after every
+    /// peer's close.
+    #[test]
+    fn the_scheduler_node_ends_after_the_peer_closed_its_connection() {
+        let (liveness, _called) = liveness();
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let peer_closed = Arc::clone(&closed);
+        let (remote, peer) = linked(1, 3, liveness, move |mut channel| {
+            let (_, request) = next_request(&mut channel);
+            assert!(matches!(request, MainProcessRequest::Close));
+
+            // The peer's own close, then its connection's.
+            std::thread::sleep(CLOSING);
+            peer_closed.store(true, Ordering::Release);
+            channel.shutdown();
+        });
+
+        remote.end_epoch(LONG);
+        remote.close();
+        assert!(
+            closed.load(Ordering::Acquire),
+            "the scheduler node's close returned before the peer closed its connection"
+        );
+        peer.join().expect("the peer");
+    }
+
+    /// A peer that does not close its connection holds the scheduler node's end up only for the
+    /// bound its close was given.
+    #[test]
+    fn the_scheduler_node_waits_for_a_peer_that_does_not_close_within_its_bound() {
+        let (liveness, _called) = liveness();
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+
+        let (remote, peer) = linked(1, 3, Arc::clone(&liveness), move |mut channel| {
+            let (_, request) = next_request(&mut channel);
+            assert!(matches!(request, MainProcessRequest::Close));
+            let _ = released.recv_timeout(LONG);
+        });
+
+        let started = Instant::now();
+        remote.end_epoch(CLOSING);
+        remote.close();
+        let waited = started.elapsed();
+        assert!(waited >= CLOSING, "the close waited {waited:?}");
+        assert!(waited < LONG, "the close waited {waited:?}");
+        // The bound passing is the scheduler node's own end, no loss of the peer.
+        assert_eq!(liveness.lost(), None);
+
+        let _ = release.send(());
+        peer.join().expect("the peer");
+    }
+
+    /// A peer keeps the connection the scheduler node closed in order once its link's threads
+    /// ended, and closes it when it drops its side, the last step of its close.
+    #[test]
+    fn a_peer_closes_the_connection_the_scheduler_node_closed_at_the_end_of_its_close() {
+        let (listener, address) = listener();
+        let (peer_liveness, peer_called) = self::liveness();
+
+        let peer = std::thread::spawn(move || {
+            let channel = register(&address, 1, 3, LONG).expect("the peer registers");
+            let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
+            let operate: Operate = Box::new(|_| Ok(Vec::new()));
+            Upstream::serve(
+                channel,
+                Arc::new(route),
+                Arc::clone(&peer_liveness),
+                operate,
+            )
+            .expect("the peer serves")
+        });
+        let (_, mut channel) = accept(&listener, 1, 3, LONG)
+            .expect("the peer registers")
+            .pop()
+            .expect("one peer");
+        let upstream = peer.join().expect("the peer");
+
+        channel
+            .deliver(&ToPeer {
+                id: 1,
+                request: MainProcessRequest::close(),
+            })
+            .expect("the close is sent");
+        peer_called.recv_timeout(LONG).expect("the close is told");
+        upstream.close();
+
+        // The link's threads ended, and the connection stays.
+        let read = channel.recv::<FromPeer>(CLOSING);
+        assert!(
+            matches!(read, Ok(None)),
+            "the peer closed its connection before its close ended: {:?}",
+            read.map(|frame| frame.map(|frame| frame.id))
+        );
+
+        drop(upstream);
+        assert!(
+            channel.recv::<FromPeer>(LONG).is_err(),
+            "the peer's connection stayed open after its close"
+        );
+    }
+}

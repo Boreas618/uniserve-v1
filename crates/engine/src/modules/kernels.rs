@@ -28,7 +28,9 @@ use ops::compute::StagedModule;
 use platform::DeviceId;
 use proto::config::EngineArgs;
 
-use crate::process::ranks::rank::text::Keys;
+/// The launch table keys recorded by a profile run: `(operator, entry)` pairs naming the path,
+/// kernel identity, and module keys reached by each launch.
+pub(crate) type Keys = std::collections::BTreeSet<(&'static str, String)>;
 
 /// What compiles and loads the modules of the process's devices.
 pub(crate) struct Compiler {
@@ -308,9 +310,8 @@ impl Compiler {
         let device = platform::Device::new(device_id)?;
         let mut loaded_now = Vec::with_capacity(staged.len());
         for (key, directory, module) in staged {
-            let image = ops::compute::load_staged(&device, &module).with_context(|| {
-                format!("loading module {key} from {}", directory.display())
-            })?;
+            let image = ops::compute::load_staged(&device, &module)
+                .with_context(|| format!("loading module {key} from {}", directory.display()))?;
             loaded_now.push((key, Arc::new(image)));
         }
 

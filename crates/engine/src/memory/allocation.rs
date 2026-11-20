@@ -18,7 +18,7 @@ use platform::{
 };
 use tensor::{DType, Shape, Tensor};
 
-use crate::worker::{Error, Result};
+use crate::error::{Error, Result};
 
 use service::lock;
 
@@ -431,5 +431,51 @@ impl Storage {
             )
         }?;
         Ok(tensor)
+    }
+}
+
+/// Device pool allocation operations provided by [`GraphPool`](super::graph_pool::GraphPool) and
+/// by standalone [`platform::Allocator`] instances in tests.
+pub(crate) trait PoolAllocator {
+    /// The device the pool allocates on.
+    fn device(&self) -> DeviceId;
+
+    /// Allocates one contiguous buffer of `bytes` from `pool`.
+    fn allocate(&mut self, pool: platform::PoolKind, bytes: usize) -> Result<platform::Buffer>;
+
+    /// Allocates `parts` independently releasable parts of `bytes` each from `pool`.
+    fn allocate_parts(
+        &mut self,
+        pool: platform::PoolKind,
+        bytes: usize,
+        parts: usize,
+    ) -> Result<Vec<platform::Buffer>>;
+
+    /// Releases a buffer previously allocated from this pool.
+    fn release(&mut self, buffer: platform::Buffer) -> Result<()>;
+}
+
+impl PoolAllocator for platform::Allocator {
+    fn device(&self) -> DeviceId {
+        platform::Allocator::device(self)
+    }
+
+    fn allocate(&mut self, pool: platform::PoolKind, bytes: usize) -> Result<platform::Buffer> {
+        Ok(platform::Allocator::allocate(self, pool, bytes)?)
+    }
+
+    fn allocate_parts(
+        &mut self,
+        pool: platform::PoolKind,
+        bytes: usize,
+        parts: usize,
+    ) -> Result<Vec<platform::Buffer>> {
+        Ok(platform::Allocator::allocate_parts(
+            self, pool, bytes, parts,
+        )?)
+    }
+
+    fn release(&mut self, buffer: platform::Buffer) -> Result<()> {
+        Ok(platform::Allocator::release(self, buffer)?)
     }
 }

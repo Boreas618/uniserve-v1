@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use nn::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey, WeightLayout};
 
+use crate::error::{Error, Result};
 use crate::memory::weights::{WeightStore, refusal};
-use crate::worker::{Error, Result};
 
 /// The first address [`MetaWeights`] states a tensor at, and the address of every table a
 /// [`Reload`] states: an address nothing reads, far from zero so that no argument check takes

@@ -22,8 +22,8 @@ use tensor::{DType, Tensor};
 use super::Blocks;
 use super::layout::{CacheLayout, GroupLayout};
 use super::planes::{Planes, UNIT_SCALE};
+use crate::error::{Error, Result};
 use crate::memory::lend;
-use crate::worker::{Error, Result};
 
 /// The bytes of the scratch pool a set of `pages` pages takes for a cache of `layout` whose
 /// pooled tables are `width` pages wide: both value planes, the flags of each field, the scales
@@ -137,7 +137,7 @@ impl ScratchPages {
         layout: Arc<CacheLayout>,
         pages: u32,
         width: u32,
-        allocator: &mut platform::Allocator,
+        allocator: &mut dyn crate::memory::allocation::PoolAllocator,
         stream: &Stream,
     ) -> Result<Self> {
         let mut set = Self::meta(layout, pages, width)?;
@@ -527,7 +527,7 @@ mod tests {
         let float16 = Arc::new(CacheLayout::dense(16, 2, 1, 8, PrefixCacheDtype::Float16));
         let blocks = lent(
             &ScratchPages::meta(Arc::clone(&float16), 12, 4)?,
-            &float16.groups[0],
+            float16.group(0).unwrap(),
         )?;
         assert_eq!(
             (blocks.planes[0].dtype(), blocks.planes[1].dtype()),
@@ -545,7 +545,7 @@ mod tests {
         let set = ScratchPages::meta(Arc::clone(&layout), 12, 4)?;
         assert_eq!(set.pages(), 12);
 
-        let blocks = lent(&set, &layout.groups[0])?;
+        let blocks = lent(&set, layout.group(0).unwrap())?;
         let (key, _) = blocks.planes(1)?;
         assert_eq!(key.dims(), [12, 16, 1, 8]);
         assert_eq!(key.dtype(), DType::F8E4M3);
@@ -613,7 +613,7 @@ mod tests {
         let set = ScratchPages::meta(Arc::clone(&layout), 12, 4)?;
 
         let blocks = set.blocks(
-            &layout.groups[0],
+            layout.group(0).unwrap(),
             ops::meta_tensor(&[1, 1], DType::U32).unwrap(),
             ops::meta_tensor(&[64], DType::U8).unwrap(),
         )?;

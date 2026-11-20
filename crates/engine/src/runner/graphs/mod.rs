@@ -98,9 +98,9 @@ use tensor::{DType, Device, Shape, Tensor};
 use self::capture::{Executable, kernels_of};
 use self::input_buffer::InputBuffer;
 use self::load::Counters;
+use crate::error::{Error, Result};
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
-use crate::worker::{Error, Result};
 
 /// A launch table: `(operator, key, module path)` per launch, in launch order.
 type Table = Vec<(&'static str, String, String)>;

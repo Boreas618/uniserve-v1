@@ -11,179 +11,15 @@
 //! Nothing here waits by polling: a waiter sleeps on a condition variable, and a [`Waker`] is
 //! called once a status lands.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::batch::{BatchOutput, CallStatus};
 use storage::runtime::{GroupId, Request};
 
-use crate::worker::Error;
-
-use service::lock;
-
-/// A failure a [`Submission`] reports: the worker's own [`Error`] in every submission this crate
-/// completes, which a reader may downcast to; a peer's failure arrives as one too.
-pub(crate) type Fault = dyn std::error::Error + Send + Sync;
-
-/// How an operation of the worker ended.
-///
-/// Storage a device addressed is released only on a success: a failure or a cancellation does
-/// not establish that the device stopped addressing it. `E` is the failure's type: the worker's
-/// own error for a host task, a [`Fault`] for a submission.
-#[derive(Debug)]
-pub enum Status<T = (), E: ?Sized = Error> {
-    /// The operation completed with its value.
-    Success(T),
-    /// The operation failed.
-    Failed(Arc<E>),
-    /// The operation was cancelled before it completed.
-    Cancelled,
-}
-
-impl<T: Clone, E: ?Sized> Clone for Status<T, E> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Success(value) => Self::Success(value.clone()),
-            Self::Failed(error) => Self::Failed(Arc::clone(error)),
-            Self::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
-/// One completion shared by an operation and its waiters: its status, recorded once, the
-/// waiters it wakes and the callbacks it returns for dispatch.
-///
-/// `C` is the callback type (such as a [`Waker`]), `T` the operation's value and `E` its failure.
-/// Completing an operation returns its callbacks, so its owner dispatches them after it released
-/// its own lock.
-pub(crate) struct Completion<C, T = (), E: ?Sized = Error> {
-    state: Mutex<CompletionState<C, T, E>>,
-    /// Signalled when the status lands, so a waiter sleeps instead of polling.
-    ready: Condvar,
-}
-
-struct CompletionState<C, T, E: ?Sized> {
-    status: Option<Status<T, E>>,
-    callbacks: Vec<C>,
-}
-
-/// A completion that already has its status: the second status is not recorded.
-#[derive(Debug, thiserror::Error)]
-#[error("operation has already completed")]
-pub struct Settled;
-
-impl<C, T, E: ?Sized> Default for Completion<C, T, E> {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(CompletionState {
-                status: None,
-                callbacks: Vec::new(),
-            }),
-            ready: Condvar::new(),
-        }
-    }
-}
-
-impl<C, T: Clone, E: ?Sized> Completion<C, T, E> {
-    fn state(&self) -> MutexGuard<'_, CompletionState<C, T, E>> {
-        // No code mutates the state partially under the lock, so a panicking holder cannot leave
-        // an operation half completed.
-        lock(&self.state)
-    }
-
-    /// The status, once the operation ended.
-    pub(crate) fn status(&self) -> Option<Status<T, E>> {
-        self.state().status.clone()
-    }
-
-    /// Waits for the operation's status.
-    pub(crate) fn wait(&self) -> Status<T, E> {
-        let mut state = self.state();
-        loop {
-            if let Some(status) = &state.status {
-                return status.clone();
-            }
-            state = service::wait(&self.ready, state);
-        }
-    }
-
-    /// Waits at most `timeout` for the status; `Duration::ZERO` is a look.
-    pub(crate) fn wait_timeout(&self, timeout: Duration) -> Option<Status<T, E>> {
-        let deadline = Instant::now() + timeout;
-        let mut state = self.state();
-        while state.status.is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            state = service::wait_timeout(&self.ready, state, left).0;
-        }
-        state.status.clone()
-    }
-
-    /// Registers a callback, or returns it for immediate dispatch when the operation ended.
-    pub(crate) fn subscribe(&self, callback: C) -> Option<C> {
-        let mut state = self.state();
-        if state.status.is_some() {
-            return Some(callback);
-        }
-        state.callbacks.push(callback);
-        None
-    }
-
-    /// Records `status` when the operation has none yet, wakes every waiter, and returns the
-    /// callbacks to run; `None` when a status was already recorded, which this one does not
-    /// replace.
-    pub(crate) fn settle(&self, status: Status<T, E>) -> Option<Vec<C>> {
-        let mut state = self.state();
-        if state.status.is_some() {
-            return None;
-        }
-        state.status = Some(status);
-        let callbacks = std::mem::take(&mut state.callbacks);
-        drop(state);
-        self.ready.notify_all();
-        Some(callbacks)
-    }
-
-    /// Cancels an unresolved completion, returning whether it is now cancelled and the callbacks
-    /// to run. This does not stop its producer.
-    pub(crate) fn cancel(&self) -> (bool, Vec<C>) {
-        let mut state = self.state();
-        match state.status {
-            Some(Status::Cancelled) => return (true, Vec::new()),
-            Some(_) => return (false, Vec::new()),
-            None => {}
-        }
-        state.status = Some(Status::Cancelled);
-        let callbacks = std::mem::take(&mut state.callbacks);
-        drop(state);
-        self.ready.notify_all();
-        (true, callbacks)
-    }
-}
-
-impl<C, T: Clone, E> Completion<C, T, E> {
-    /// Records the operation's result, as [`Completion::settle`] does.
-    ///
-    /// # Errors
-    ///
-    /// [`Settled`] when the operation already has a status.
-    pub(crate) fn complete(&self, result: Result<T, E>) -> Result<Vec<C>, Settled> {
-        let status = match result {
-            Ok(value) => Status::Success(value),
-            Err(error) => Status::Failed(Arc::new(error)),
-        };
-        self.settle(status).ok_or(Settled)
-    }
-}
-
-/// What a completion calls once its status lands
-/// ([`HostTask::on_settled`](crate::runner::thread_pool::HostTask::on_settled)).
-///
-/// It runs on the thread that completed the operation (a device's worker thread, a peer
-/// link's thread), so it must only signal: wake a waiter, never do the waiter's work.
-pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
+use crate::batch::{BatchOutput, CallStatus};
+pub(crate) use crate::error::{Completion, Fault, Waker};
+use crate::error::{Error, Result};
+pub use crate::error::{Settled, Status};
 
 /// A submission's number within the queue or the peer link that made it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -348,7 +184,7 @@ fn join_output(output: &mut BatchOutput, other: BatchOutput) {
 /// Joins `other`, the requests another rank of the group returned for the same job, into
 /// `requests`: the same requests in the same order, of which a stamp is the largest either states
 /// for its group, and a copy's `Finish` failed when either failed.
-fn join_requests(requests: &mut [Request], other: Vec<Request>) -> crate::worker::Result<()> {
+fn join_requests(requests: &mut [Request], other: Vec<Request>) -> Result<()> {
     if requests.len() != other.len() {
         return Err(Error::Invariant(format!(
             "the ranks of a group returned {} and {} requests for one job",
@@ -447,65 +283,9 @@ impl std::fmt::Debug for SubmissionState {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::thread;
-
     use storage::runtime::{OwnerId, RequestId};
 
     use super::*;
-    use crate::worker::Result;
-
-    #[test]
-    fn a_subscriber_racing_completion_is_notified_exactly_once() -> Result<()> {
-        for _ in 0..64 {
-            let completion = Completion::<Waker>::default();
-            let calls = Arc::new(AtomicUsize::new(0));
-            let observer: Waker = {
-                let calls = Arc::clone(&calls);
-                Arc::new(move || {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                })
-            };
-
-            thread::scope(|scope| -> Result<()> {
-                let subscriber = scope.spawn(|| {
-                    if let Some(observer) = completion.subscribe(observer) {
-                        observer();
-                    }
-                });
-                for observer in completion.complete(Ok(()))? {
-                    observer();
-                }
-                subscriber
-                    .join()
-                    .map_err(|_| Error::State("subscriber panicked"))
-            })?;
-
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
-            assert!(matches!(completion.status(), Some(Status::Success(()))));
-            assert!(!completion.cancel().0);
-            assert!(completion.complete(Ok(())).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_failure_and_a_cancellation_are_done_and_not_succeeded() -> Result<()> {
-        let failed = Completion::<Waker>::default();
-        assert!(failed.status().is_none());
-        failed.complete(Err(Error::transport("device completion unknown")))?;
-        let Some(Status::Failed(error)) = failed.status() else {
-            return Err(Error::State("the producer error was lost"));
-        };
-        assert!(error.to_string().contains("device completion unknown"));
-
-        let cancelled = Completion::<Waker>::default();
-        assert!(cancelled.cancel().0);
-        assert!(matches!(cancelled.status(), Some(Status::Cancelled)));
-        assert!(cancelled.cancel().0);
-        assert!(cancelled.complete(Ok(())).is_err());
-        Ok(())
-    }
 
     /// A submission of one rank that completed with `requests`.
     fn completed(requests: Vec<Request>) -> Submission {

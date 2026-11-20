@@ -195,12 +195,8 @@ pub fn capacity(launch: &EngineArgs, cache: &CacheLayout) -> Capacity {
         phases,
         slots,
         kv_cache: Some(config.kv_cache.clone()),
-        cache_groups: cache
-            .groups
-            .iter()
-            .map(|group| (group.kind, group.block_size))
-            .collect(),
-        seeds: cache.groups.iter().map(|_| seed).collect(),
+        cache_groups: cache.cache_groups(),
+        seeds: vec![seed; cache.group_count()],
         buckets: prefills.chain(decodes).collect(),
         rows,
         max_model_len: config.model.max_model_len,

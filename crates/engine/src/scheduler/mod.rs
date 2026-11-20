@@ -74,7 +74,49 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Generations, Phase};
-use crate::executor::Executor;
+
+/// The executor of a scheduler's worker groups, as the scheduler drives it (BP §9 and §17, A1
+/// to A4).
+///
+/// - `submit`: the batch's output arrives exactly once as [`Message::Output`].
+/// - `map`: a completion that gives entries (`Attached`, `Allocated`, `Pinned`, `Transferred`,
+///   `Copy`, and the responses to a copy's `Finish`: `Loaded`, `Cloned`, `Duplicate`), with the
+///   request it responds and that request's number, is written into `group`'s device block tables
+///   at the positions the request names, under `slot` (the slot row of the request's owner on
+///   that group; for a group that reads a class it does not write, the slot of the request's own
+///   owner there), or its copies are queued, before the group's next batch launches. The entries
+///   of a `Load` or a `Clone` appear with the response to its `Finish`, read-only for a `Load` and
+///   writable for a `Clone`. The executor writes no entry from any other source. A queued copy
+///   runs with the group's next batch, and its `Finish { copy, ok, after }`, with the group's
+///   stamp, returns in [`Message::Submit`].
+/// - `stamp`: `Release`, `Detach`, `Commit` and `Transfer`, and the `Finish { ok: false }` that
+///   gives a copy up, are applied to `group`'s device block tables (the entries a `Release`, a
+///   `Detach` or a `Transfer` names are removed, the entry a `Commit` names is marked read-only; a
+///   given-up copy joins no further batch and is dropped if it has not started), stamped with
+///   the sequence of the last batch the group launched in their `after`, and every one of them
+///   returns in [`Message::Submit`]. A given-up copy that has started is covered by that stamp
+///   and gets no `Finish` of its own.
+/// - A batch writes only entries that came from `Allocated` or `Cloned` and that no `Commit` has
+///   marked, and a copy's destination is written only by that copy.
+pub trait Executor: Send {
+    /// Runs a batch on its group.
+    fn submit(&self, batch: Batch);
+
+    /// Writes the entries a completion gives into `group`'s device block tables, or queues its
+    /// copies.
+    fn map(
+        &self,
+        group: GroupId,
+        slot: u32,
+        id: storage::runtime::RequestId,
+        request: storage::runtime::Request,
+        completion: storage::runtime::Completion,
+    );
+
+    /// Applies requests to `group`'s device block tables and returns them stamped.
+    fn stamp(&self, group: GroupId, requests: Vec<storage::runtime::Request>);
+}
+
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};

@@ -26,10 +26,8 @@
 
 use tensor::DType;
 
-use crate::memory::buffers::BufferMemory;
-use crate::memory::client::StorageClient;
+use crate::error::{Error, Result};
 use crate::memory::host_pages;
-use crate::worker::{Error, Result};
 
 /// The page encoding above, as the layout digest describes it beside the element type and the
 /// values of a page: pages encoded otherwise are described otherwise, and so are another layout.
@@ -113,22 +111,4 @@ pub(crate) fn share(pages: &BufferPages, region: &str) -> [u8; 32] {
     digest.number(u64::from(pages.trajectory_pages));
     digest.text(region);
     digest.finish()
-}
-
-/// Maps the rank's part of the host latent region `region`, its number and its name, into
-/// `memory`: one page of `pages` of every unit, on the host NUMA node closest to the memory's
-/// device, so the copies between them cross no inter-node link. Returns the part's units.
-///
-/// # Errors
-///
-/// A page without whole bytes; as [`BufferMemory::map_part`].
-pub(crate) fn map_part(
-    memory: &mut BufferMemory,
-    client: &StorageClient,
-    region: (u8, &str),
-    pages: &BufferPages,
-) -> Result<u32> {
-    let numa_node = memory.device().and_then(host_pages::numa_node);
-
-    memory.map_part(client, region, pages.page_bytes()?, numa_node)
 }

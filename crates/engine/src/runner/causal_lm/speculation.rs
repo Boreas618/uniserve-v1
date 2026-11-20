@@ -107,13 +107,13 @@ use tensor::{DType, Shape, Tensor};
 
 use super::columns::{self, Column, Layout, slot_row};
 use super::{CausalLmRunner, history_ids, write_rows};
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::cache::CacheLayout;
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::model::StateViews;
 use crate::runner::sampler::{self, Sampler};
-use crate::worker::{Error, Result};
 use ops::allocator::ALIGNMENT;
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 
@@ -205,7 +205,11 @@ impl DraftPool {
         Ok(Self {
             group: group as u32,
             span,
-            page: layout.groups[group].block_size / span,
+            page: layout
+                .group(group)
+                .ok_or_else(|| Error::Invalid("draft group out of layout bounds".into()))?
+                .block_size
+                / span,
             units,
         })
     }

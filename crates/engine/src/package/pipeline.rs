@@ -20,36 +20,21 @@
 //! device. Their calls are short and run one at a time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use nn::family::{
-    ConditionBounds, Description, Family, LayoutCapacity, Model, RequestKind, VideoCheckpoint,
-    VideoFamily, VideoModel, VideoPlacement, VisionTokens,
-};
+use nn::family::{Family, Model, VideoCheckpoint, VideoFamily, VideoModel, VideoPlacement};
 use nn::quantization::{Declaration, ModeloptManifest, Scheme};
-use nn::{
-    Checkpoint, Clip, ConditionPiece, ConditionShape, DType, EncoderLayout, LatentShape,
-    MediaFormat, PatchFormat, PixelNorm, Sources, Splice, Step, VideoRequest, WeightLoader,
-};
+use nn::{Checkpoint, Sources, WeightLoader};
 use proto::config::Quantization;
-use proto::video::Layout;
 use registry::{Budget, Instance, Module};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use service::lock;
-use uniserve::video::{Component, Encoding, Phase, Pipeline, Precision, method};
+use uniserve::video::{Component, Encoding, Pipeline, Precision, method};
 
+use super::rules::{
+    ADAPTER, BASE, CHECKPOINT, FileHost, RankRules, Root, Rules, VIDEO, unplaced_networks,
+};
 use super::{refused, video};
-
-/// The interface a video model's rules are registered under (`uniserve::video::Video`).
-const VIDEO: &str = "Video";
-
-/// The checkpoint ids the package reads the deployment's sources by: the checkpoint, the base
-/// release it continues and the adapter directory.
-const CHECKPOINT: u32 = 1;
-const BASE: u32 = 2;
-const ADAPTER: u32 = 3;
 
 /// The family of the checkpoint at `checkpoint` when the deployment's module `package` registers
 /// a video model for its architecture (`uniserve::register::video`); `None` otherwise, which
@@ -134,9 +119,7 @@ impl VideoFamily for PackageFamily {
                 .iter()
                 .map(|adapter| adapter.directory().to_path_buf()),
         );
-        let host = FileHost {
-            sources: roots.into_iter().map(Root::directory).collect(),
-        };
+        let host = FileHost::new(roots.into_iter().map(Root::directory).collect());
         let mut instance = Instance::new(&self.module, host, Budget::MODEL).map_err(refused)?;
         let base = sources.base.as_ref().map(|_| BASE);
         let adapter = sources
@@ -343,423 +326,6 @@ impl VideoCheckpoint for PackageCheckpoint {
     }
 }
 
-/// The package's rules in an instance of the module of their own, over the files of the composed
-/// checkpoint (`checkpoint`, the host's first source).
-pub(crate) struct Rules {
-    instance: Mutex<Instance<FileHost>>,
-    architecture: String,
-    checkpoint: Root,
-}
-
-impl Rules {
-    /// An instance of `module` over the files of the composed `checkpoint`, with the files of
-    /// the directory of the adapter fused into it, `adapter`, in place of the checkpoint's own,
-    /// as the rank's model reads them.
-    fn new(
-        module: &Module,
-        architecture: &str,
-        checkpoint: &Checkpoint,
-        adapter: Option<&Path>,
-    ) -> nn::Result<Self> {
-        let components = checkpoint
-            .components()
-            .filter_map(|name| {
-                let directory = checkpoint.component(name)?;
-                Some((name.to_owned(), directory.to_path_buf()))
-            })
-            .collect();
-        let checkpoint = Root {
-            directory: checkpoint.root().to_path_buf(),
-            components,
-            adapter: adapter.map(Path::to_path_buf),
-            hidden: BTreeSet::new(),
-        };
-        let host = FileHost {
-            sources: vec![checkpoint.clone()],
-        };
-        Ok(Self {
-            instance: Mutex::new(Instance::new(module, host, Budget::MODEL).map_err(refused)?),
-            architecture: architecture.to_owned(),
-            checkpoint,
-        })
-    }
-
-    /// The handle of the rules of the checkpoint for a rank placing `stages`; `None` places the
-    /// whole pipeline. The rules read the checkpoint as the rank's model reads it, without the
-    /// components `hidden` (the networks the stages do not place).
-    fn open(&self, stages: Option<&BTreeSet<String>>, hidden: BTreeSet<String>) -> nn::Result<u64> {
-        let mut instance = lock(&self.instance);
-        let presented = Root {
-            hidden,
-            ..self.checkpoint.clone()
-        };
-        let host = instance.host_mut();
-        host.sources.push(presented);
-        let checkpoint = u32::try_from(host.sources.len()).map_err(refused)?;
-
-        let stages: Option<Vec<String>> = stages.map(|stages| stages.iter().cloned().collect());
-        instance
-            .call(
-                VIDEO,
-                &self.architecture,
-                method("open"),
-                &(checkpoint, stages),
-            )
-            .map_err(refused)
-    }
-
-    /// Calls the rules' method `method` on `arguments`.
-    fn call<A: Serialize, R: DeserializeOwned>(&self, method: u32, arguments: &A) -> nn::Result<R> {
-        lock(&self.instance)
-            .call(VIDEO, &self.architecture, method, arguments)
-            .map_err(refused)
-    }
-}
-
-/// The networks of `pipeline` (the components of the blocks that denoise) that `stages` do not
-/// place, when they place one; none when they place none or the whole pipeline.
-fn unplaced_networks(pipeline: &Pipeline, stages: Option<&BTreeSet<String>>) -> BTreeSet<String> {
-    let Some(stages) = stages else {
-        return BTreeSet::new();
-    };
-    let networks: Vec<&uniserve::video::Block> = pipeline.serving(Phase::Denoise).collect();
-    if !networks.iter().any(|block| stages.contains(&block.name)) {
-        return BTreeSet::new();
-    }
-    networks
-        .into_iter()
-        .filter(|block| !stages.contains(&block.name))
-        .flat_map(|block| block.components.iter().cloned())
-        .collect()
-}
-
-/// The rules of the blocks one rank places: what its pipeline states of requests and of their
-/// media, at the deployment's capacity, which of the pipeline's phases the rank serves and which
-/// of the checkpoint's components it computes with.
-pub(crate) struct RankRules {
-    rules: Arc<Rules>,
-    handle: u64,
-    capacity: LayoutCapacity,
-    /// The phases the rank's blocks serve; `None` when it places the whole pipeline.
-    phases: Option<BTreeSet<Phase>>,
-    /// Each component the rank's blocks compute with, with the phases of those blocks.
-    components: BTreeMap<String, BTreeSet<Phase>>,
-    /// The networks the rank's checkpoint does not present.
-    unplaced: BTreeSet<String>,
-}
-
-impl RankRules {
-    /// The rules of `placement`'s blocks, which `pipeline` declares.
-    fn open(
-        rules: &Arc<Rules>,
-        pipeline: &Pipeline,
-        placement: &VideoPlacement,
-    ) -> nn::Result<Self> {
-        let stages = placement.stages.as_ref();
-        let placed = |block: &&uniserve::video::Block| {
-            stages.is_none_or(|stages| stages.contains(&block.name))
-        };
-        let phases = stages.map(|_| {
-            pipeline
-                .blocks
-                .iter()
-                .filter(placed)
-                .flat_map(|block| block.phases.iter().copied())
-                .collect()
-        });
-        let mut components: BTreeMap<String, BTreeSet<Phase>> = BTreeMap::new();
-        for block in pipeline.blocks.iter().filter(placed) {
-            for component in &block.components {
-                components
-                    .entry(component.clone())
-                    .or_default()
-                    .extend(block.phases.iter().copied());
-            }
-        }
-        let unplaced = unplaced_networks(pipeline, stages);
-        for network in &unplaced {
-            components.remove(network);
-        }
-
-        Ok(Self {
-            rules: Arc::clone(rules),
-            handle: rules.open(stages, unplaced.clone())?,
-            capacity: placement.capacity,
-            phases,
-            components,
-            unplaced,
-        })
-    }
-
-    /// Each component of the checkpoint the rank's blocks compute with, with the phases of
-    /// those blocks.
-    pub(crate) fn components(&self) -> BTreeMap<String, BTreeSet<Phase>> {
-        self.components.clone()
-    }
-
-    /// The networks of the checkpoint the rank's model is not presented: those of the blocks
-    /// that denoise that the rank's stages do not place, when they place one.
-    pub(crate) fn unplaced_networks(&self) -> &BTreeSet<String> {
-        &self.unplaced
-    }
-
-    /// Whether the rank's blocks serve `phase`.
-    pub(crate) fn serves(&self, phase: Phase) -> bool {
-        self.phases
-            .as_ref()
-            .is_none_or(|phases| phases.contains(&phase))
-    }
-
-    /// Calls the rules' method `name` on the rank's handle and `arguments`.
-    fn call<A: Serialize, R: DeserializeOwned>(&self, name: &str, arguments: A) -> nn::Result<R> {
-        self.rules.call(method(name), &(self.handle, arguments))
-    }
-
-    /// Calls the rules' method `name` of no arguments.
-    fn get<R: DeserializeOwned>(&self, name: &str) -> nn::Result<R> {
-        self.rules.call(method(name), &(self.handle,))
-    }
-
-    /// An element type the rules state.
-    fn dtype(&self, name: &str) -> nn::Result<DType> {
-        let stated: uniserve::tensor::DType = self.get(name)?;
-        super::host::dtype(uniserve::abi::dtype_code(stated)).map_err(refused)
-    }
-
-    pub(crate) fn text_width(&self) -> nn::Result<u32> {
-        self.get("text_width")
-    }
-
-    pub(crate) fn conditioning_width(&self) -> nn::Result<Option<u32>> {
-        self.get("conditioning_width")
-    }
-
-    pub(crate) fn sample_type(&self) -> nn::Result<DType> {
-        self.dtype("sample_type")
-    }
-
-    pub(crate) fn raster_type(&self) -> nn::Result<DType> {
-        self.dtype("raster_type")
-    }
-
-    pub(crate) fn waveform_type(&self) -> nn::Result<DType> {
-        self.dtype("waveform_type")
-    }
-
-    pub(crate) fn audio_rate(&self) -> nn::Result<u32> {
-        self.get("audio_rate")
-    }
-
-    pub(crate) fn frame_rate(&self) -> nn::Result<u32> {
-        self.get("frame_rate")
-    }
-
-    pub(crate) fn decode_window(&self) -> nn::Result<u32> {
-        self.get("decode_window")
-    }
-
-    /// The media format the rules state, its patch rows in the element type the package
-    /// states for its vision tower.
-    pub(crate) fn format(&self) -> nn::Result<MediaFormat> {
-        let format: uniserve::video::MediaFormat = self.get("format")?;
-        let patches = format.patches;
-        Ok(MediaFormat {
-            pixels: format.pixels,
-            patches: PatchFormat {
-                side: patches.side,
-                temporal: patches.temporal,
-                merge: patches.merge,
-                channels: patches.channels,
-                norm: patches.norm,
-                dtype: super::host::dtype(uniserve::abi::dtype_code(patches.dtype))
-                    .map_err(refused)?,
-            },
-            audio: format.audio,
-        })
-    }
-
-    pub(crate) fn timeline(&self, seconds: f64) -> nn::Result<u32> {
-        self.call("timeline", seconds)
-    }
-
-    pub(crate) fn timelines(&self, seconds: f64) -> nn::Result<Vec<u32>> {
-        self.call("timelines", seconds)
-    }
-
-    pub(crate) fn video_units(&self, frames: u32) -> nn::Result<Vec<u32>> {
-        self.call("video_units", frames)
-    }
-
-    pub(crate) fn resolutions(&self) -> nn::Result<Vec<(u32, u32)>> {
-        self.get("resolutions")
-    }
-
-    pub(crate) fn requests(&self) -> nn::Result<Vec<RequestKind>> {
-        self.get("requests")
-    }
-
-    pub(crate) fn capacity_unit(&self) -> nn::Result<u32> {
-        self.get("capacity_unit")
-    }
-
-    pub(crate) fn condition_bounds(&self) -> nn::Result<ConditionBounds> {
-        self.call("condition_bounds", self.capacity)
-    }
-
-    pub(crate) fn condition_rows(
-        &self,
-        conditions: &[ConditionShape],
-        resolution: (u32, u32),
-    ) -> nn::Result<u32> {
-        self.call("condition_rows", (conditions, resolution, self.capacity))
-    }
-
-    pub(crate) fn largest_conditions(
-        &self,
-        resolution: (u32, u32),
-        frames: u32,
-        rows: u32,
-    ) -> nn::Result<Vec<ConditionShape>> {
-        self.call(
-            "largest_conditions",
-            (resolution, frames, rows, self.capacity),
-        )
-    }
-
-    pub(crate) fn vision_tokens(&self) -> nn::Result<VisionTokens> {
-        self.get("vision_tokens")
-    }
-
-    pub(crate) fn vision_grid(&self, width: u32, height: u32) -> nn::Result<[u32; 3]> {
-        self.call("vision_grid", (width, height))
-    }
-
-    pub(crate) fn description(&self, sizes: &[(u32, u32)]) -> nn::Result<Description> {
-        self.call("description", (sizes, self.capacity))
-    }
-
-    pub(crate) fn encoder_layout(
-        &self,
-        tokens: u32,
-        images: &[[u32; 3]],
-    ) -> nn::Result<EncoderLayout> {
-        self.call("encoder_layout", (tokens, images))
-    }
-
-    pub(crate) fn layout(&self, request: &VideoRequest) -> nn::Result<Layout> {
-        self.call("layout", (request, self.capacity))
-    }
-
-    pub(crate) fn schedule(&self, request: &VideoRequest) -> nn::Result<Vec<Step>> {
-        self.call("schedule", request)
-    }
-
-    pub(crate) fn condition_pieces(
-        &self,
-        request: &VideoRequest,
-    ) -> nn::Result<Vec<ConditionPiece>> {
-        self.call("condition_pieces", (request, self.capacity))
-    }
-
-    /// The trajectory rows a clip's decode of `layout` reads, as a host table of U32 rows.
-    pub(crate) fn latent_rows(&self, layout: &Layout) -> nn::Result<Option<nn::Tensor>> {
-        let rows: Option<Vec<u32>> = self.call("latent_rows", layout)?;
-        rows.map(|rows| {
-            let count = rows.len();
-            nn::Tensor::from_vec(rows, count, &nn::Device::Cpu).map_err(nn::Error::from)
-        })
-        .transpose()
-    }
-
-    pub(crate) fn clip_start(&self, clip: u32) -> nn::Result<u32> {
-        self.call("clip_start", clip)
-    }
-
-    pub(crate) fn layout_of(&self, clip: Clip) -> nn::Result<Layout> {
-        self.call("layout_of", clip)
-    }
-
-    pub(crate) fn pcm_window(&self, audio: &LatentShape) -> nn::Result<(u64, u32)> {
-        self.call("pcm_window", audio)
-    }
-
-    pub(crate) fn pixel_norm(&self) -> nn::Result<PixelNorm> {
-        self.get("pixel_norm")
-    }
-
-    pub(crate) fn splices(&self, frames: u32) -> nn::Result<Vec<Splice>> {
-        self.call("splices", frames)
-    }
-}
-
-/// One source an instance reads files of: its directory, and for a composed pipeline each
-/// component's directory, wherever its source put it, and the directory of the adapter fused
-/// into it, whose own files (its student's contract) it presents in place of the checkpoint's,
-/// less the components it does not present.
-#[derive(Clone, Debug, Default)]
-struct Root {
-    directory: PathBuf,
-    components: BTreeMap<String, PathBuf>,
-    adapter: Option<PathBuf>,
-    hidden: BTreeSet<String>,
-}
-
-impl Root {
-    /// The source at `directory`, whose components lie below it.
-    fn directory(directory: PathBuf) -> Self {
-        Self {
-            directory,
-            ..Self::default()
-        }
-    }
-
-    /// The file `name` of the source: of a component's directory when its first directory names
-    /// a component the source composes, of the adapter's directory when it holds the file, of
-    /// the source's own directory otherwise.
-    fn file(&self, name: &str) -> Result<Vec<u8>, String> {
-        let path = Path::new(name);
-        let inside = path
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)));
-        if !inside || name.starts_with('.') {
-            return Err(format!("`{name}` is no file of the checkpoint's directory"));
-        }
-        let path = match name.split_once('/') {
-            Some((component, _)) if self.hidden.contains(component) => {
-                return Err(format!(
-                    "reading {name}: the checkpoint presents no `{component}` to this rank"
-                ));
-            }
-            Some((component, file)) if self.components.contains_key(component) => {
-                self.components[component].join(file)
-            }
-            _ => match &self.adapter {
-                Some(adapter) if adapter.join(name).is_file() => adapter.join(name),
-                _ => self.directory.join(name),
-            },
-        };
-        std::fs::read(&path).map_err(|error| format!("reading {name}: {error}"))
-    }
-}
-
-/// The base's side of an instance that reads a video checkpoint's rules: the files of the
-/// deployment's sources, by the checkpoint id the package names each by (the first source is
-/// the checkpoint, [`CHECKPOINT`]). It holds no tensor and launches nothing.
-#[derive(Default)]
-pub(crate) struct FileHost {
-    sources: Vec<Root>,
-}
-
-impl uniserve::host::Host for FileHost {
-    fn checkpoint_file(&mut self, checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
-        let source = (checkpoint as usize)
-            .checked_sub(1)
-            .and_then(|index| self.sources.get(index))
-            .ok_or_else(|| format!("no source of the deployment is checkpoint {checkpoint}"))?;
-        source.file(name)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -854,17 +420,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut host = FileHost {
-            sources: vec![Root {
-                directory: composed.root().to_path_buf(),
-                components: composed
-                    .components()
-                    .filter_map(|name| Some((name.to_owned(), composed.component(name)?.into())))
-                    .collect(),
-                adapter: Some(adapter.path().to_path_buf()),
-                hidden: BTreeSet::new(),
-            }],
-        };
+        let mut host = FileHost::new(vec![Root {
+            directory: composed.root().to_path_buf(),
+            components: composed
+                .components()
+                .filter_map(|name| Some((name.to_owned(), composed.component(name)?.into())))
+                .collect(),
+            adapter: Some(adapter.path().to_path_buf()),
+            hidden: BTreeSet::new(),
+        }]);
         let vae = host.checkpoint_file(CHECKPOINT, "vae/config.json").unwrap();
         assert_eq!(vae, br#"{"held": "vae"}"#);
         assert!(host.checkpoint_file(CHECKPOINT, "../escape").is_err());

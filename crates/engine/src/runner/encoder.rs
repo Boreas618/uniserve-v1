@@ -42,13 +42,13 @@ use platform::Stream;
 use tensor::{DType, Tensor};
 
 use super::{DeviceCopy, address, element_bytes, issue, performed, settle};
+use crate::error::{Error, Result};
 use crate::memory::buffers::BufferMemory;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::Model;
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
-use crate::worker::{Error, Result};
 use ops::allocator::ALIGNMENT;
 
 /// The phase an encoder runner serves.

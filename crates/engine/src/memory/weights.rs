@@ -67,11 +67,11 @@ use platform::{DeviceId, HandleType, Protection, Stream};
 use storage::protocol::Access;
 use storage::{Key, Location, Mode, StorageRecord, TensorRecord};
 
+use crate::error::report;
+use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, byte_tensor};
 use crate::memory::room::RoomAsk;
-use crate::worker::error::report;
-use crate::worker::{Error, Result};
 use service::lock;
 
 /// The key `weight` is filed under at the Storage Server, before the GPU that holds a copy is

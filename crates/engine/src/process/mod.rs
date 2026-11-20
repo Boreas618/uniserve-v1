@@ -54,8 +54,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::executor::messages::{RankOperation, RankReports};
 use crate::executor::peers::Liveness;
-use crate::executor::peers::messages::{RankOperation, RankReports};
 use crate::process::binding::WeightsUpdated;
 use crate::worker::watchdog::Watchdog;
 use anyhow::{Context as _, Result, bail};
@@ -1081,9 +1081,8 @@ impl MainProcess {
                     .as_ref()
                     .map(|options| options.compared.0.clone())
                     .unwrap_or_default();
-                let uncompared = generation::compare(
-                    &shadows, &workers, &binding, generation, &changed, bound,
-                )?;
+                let uncompared =
+                    generation::compare(&shadows, &workers, &binding, generation, &changed, bound)?;
                 let prepared = Prepared { schedule, shaped };
                 Ok((prepared, uncompared))
             });
