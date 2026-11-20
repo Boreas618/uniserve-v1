@@ -7,7 +7,9 @@
 //! `check-faults` and `check-stop` compute the heavy cases' passes from bundles,
 //! and `check-case` the bar under every case study.
 
-use eval::{bundle, case, check, compare, load, pipeline, server, spec, stops};
+use eval::reports::{case, check, compare, stops};
+use eval::runtime::{bundle, load, pipeline, server};
+use eval::spec;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -71,7 +71,7 @@ pub fn metric(series: &str) -> &str {
 /// When the query fails.
 pub async fn totals(socket: &Path) -> Result<Map<String, Value>> {
     let mut totals = Map::new();
-    for row in crate::admin::query(socket, TOTALS).await? {
+    for row in super::admin::query(socket, TOTALS).await? {
         let name = row["name"].as_str().unwrap_or_default();
         let labels = row["labels"].as_object().cloned().unwrap_or_default();
         if let (Some(count), Some(sum)) = (row["count"].as_f64(), row["sum"].as_f64()) {
@@ -128,7 +128,7 @@ pub async fn buckets(socket: &Path, from_ns: i64) -> Result<Vec<Value>> {
         "SELECT CAST(time AS BIGINT) AS time, name, labels, value, revision FROM stats \
          WHERE histogram IS NULL AND CAST(time AS BIGINT) >= {from_ns} ORDER BY time, name"
     );
-    crate::admin::query(socket, &sql).await
+    super::admin::query(socket, &sql).await
 }
 
 #[expect(
@@ -201,7 +201,7 @@ impl GpuSampler {
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     let readings = read_gpus();
                     if !readings.is_empty() {
-                        lock(&samples).push((crate::load::wall(), readings));
+                        lock(&samples).push((crate::record::wall(), readings));
                     }
                     std::thread::sleep(Duration::from_secs_f64(GPU_INTERVAL_S));
                 }

@@ -8,201 +8,13 @@
 //! point must state) before a point exists.
 
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::record::{Example, Record, ReferenceMedia, TaskRequest, Validation, VideoShape};
-use crate::spec::{
-    CHAT_COMPLETIONS, IMAGES_GENERATIONS, Image, Point, VIDEOS_SYNC, Video, VideoBackend,
-    parse_size,
-};
-
-/// What a point requests and how it validates it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TaskName {
-    /// A streamed chat completion.
-    Text,
-    /// A streamed chat completion scored by its extracted final answer.
-    Gsm8k,
-    /// An image generated from text, by chat or the images API.
-    T2i,
-    /// An image edited from a source image.
-    I2i,
-    /// A text completion about an input image.
-    I2t,
-    /// A streamed response that interleaves text and images.
-    Interleave,
-    /// A video with its soundtrack, from UniServe's `/v1/videos` body.
-    Video,
-}
-
-impl FromStr for TaskName {
-    type Err = anyhow::Error;
-
-    fn from_str(name: &str) -> Result<Self> {
-        Ok(match name {
-            "text" => Self::Text,
-            "gsm8k" => Self::Gsm8k,
-            "t2i" => Self::T2i,
-            "i2i" => Self::I2i,
-            "i2t" => Self::I2t,
-            "interleave" => Self::Interleave,
-            "video" => Self::Video,
-            _ => {
-                bail!("unknown task {name:?}; known: gsm8k, i2i, i2t, interleave, t2i, text, video")
-            }
-        })
-    }
-}
-
-/// Whether a task takes an explicit output image count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImageCount {
-    Required,
-    Forbidden,
-    Optional,
-}
-
-/// The point's fields a video point states: the output shape and soundtrack
-/// every request is held to; the frame count may come from each row instead.
-const STATED_VIDEO_FIELDS: [&str; 4] = ["size", "fps", "audio_sample_rate", "audio_channels"];
-
-impl TaskName {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Gsm8k => "gsm8k",
-            Self::T2i => "t2i",
-            Self::I2i => "i2i",
-            Self::I2t => "i2t",
-            Self::Interleave => "interleave",
-            Self::Video => "video",
-        }
-    }
-
-    fn endpoints(self) -> &'static [&'static str] {
-        match self {
-            Self::T2i => &[CHAT_COMPLETIONS, IMAGES_GENERATIONS],
-            Self::Video => &[VIDEOS_SYNC, "/v1/videos"],
-            _ => &[CHAT_COMPLETIONS],
-        }
-    }
-
-    fn default_endpoint(self) -> &'static str {
-        match self {
-            Self::Video => VIDEOS_SYNC,
-            _ => CHAT_COMPLETIONS,
-        }
-    }
-
-    /// `sampling.stream` when a point states none.
-    pub fn default_stream(self) -> bool {
-        matches!(
-            self,
-            Self::Text | Self::Gsm8k | Self::I2t | Self::Interleave
-        )
-    }
-
-    /// Whether a point may state an `image` settings table. The i2t task's
-    /// input image comes from the row, and its output is text.
-    fn accepts_image(self) -> bool {
-        matches!(self, Self::T2i | Self::I2i | Self::Interleave)
-    }
-
-    fn accepts_question(self) -> bool {
-        self == Self::I2t
-    }
-
-    fn image_count(self) -> ImageCount {
-        match self {
-            Self::T2i => ImageCount::Required,
-            Self::I2i => ImageCount::Optional,
-            _ => ImageCount::Forbidden,
-        }
-    }
-
-    /// The endpoint a point posts to: the one it names, which the task must
-    /// accept, else the task's default.
-    pub(crate) fn check_endpoint(self, endpoint: Option<String>, context: &str) -> Result<String> {
-        let chosen = endpoint.unwrap_or_else(|| self.default_endpoint().to_owned());
-        ensure!(
-            self.endpoints().contains(&chosen.as_str()),
-            "{context}.endpoint must be one of: {}",
-            self.endpoints().join(", ")
-        );
-        Ok(chosen)
-    }
-
-    pub(crate) fn check_question(
-        self,
-        question: Option<String>,
-        context: &str,
-    ) -> Result<Option<String>> {
-        let Some(question) = question else {
-            return Ok(None);
-        };
-        ensure!(
-            self.accepts_question(),
-            "{context}.question is not valid for task {}",
-            self.as_str()
-        );
-        ensure!(
-            !question.is_empty(),
-            "{context}.question must be a non-empty string"
-        );
-        Ok(Some(question))
-    }
-
-    pub(crate) fn check_image(self, image: &Image, context: &str) -> Result<()> {
-        ensure!(
-            !image.is_stated() || self.accepts_image(),
-            "{context}.image is not valid for this task"
-        );
-        match self.image_count() {
-            ImageCount::Required => {
-                ensure!(
-                    image.image_count.is_some(),
-                    "{context} requires image.image_count"
-                );
-            }
-            ImageCount::Forbidden => ensure!(
-                image.image_count.is_none(),
-                "{context} does not declare a per-request image count"
-            ),
-            ImageCount::Optional => {}
-        }
-        Ok(())
-    }
-
-    /// A video point states the output shape and soundtrack it measures; other
-    /// tasks build no video request and take any settings.
-    pub(crate) fn check_video(self, video: &Video, context: &str) -> Result<()> {
-        if self != Self::Video {
-            return Ok(());
-        }
-        let stated = [
-            video.size.is_some(),
-            video.fps.is_some(),
-            video.audio_sample_rate.is_some(),
-            video.audio_channels.is_some(),
-        ];
-        let missing: Vec<&str> = STATED_VIDEO_FIELDS
-            .iter()
-            .zip(stated)
-            .filter(|(_, stated)| !stated)
-            .map(|(name, _)| *name)
-            .collect();
-        ensure!(
-            missing.is_empty(),
-            "{context}: a video point states its output shape and soundtrack and requires {missing:?}"
-        );
-        Ok(())
-    }
-}
+use crate::record::{Example, Record, Validation, VideoShape};
+use crate::spec::{IMAGES_GENERATIONS, Point, TaskName, VideoBackend, parse_size};
+use crate::transport::{ReferenceMedia, TaskRequest};
 
 /// The system message every measured GSM8K request carries.
 pub const GSM8K_SYSTEM_PROMPT: &str = "Solve the problem step by step. End your answer with the final answer on its own line in the form `#### <number>`.";
@@ -639,18 +451,12 @@ impl<'a> Task<'a> {
     pub fn validate(&self, records: &[&Record]) -> Result<Validation> {
         let mut common = Validation::of([(
             "all_requests_succeeded",
-            !records.is_empty() && records.iter().all(|record| record.success),
+            !records.is_empty() && records.iter().all(|record| record.is_success()),
         )]);
-        common
-            .statistics
-            .insert("request_count".into(), records.len().into());
-        common.statistics.insert(
-            "successful_requests".into(),
-            records
-                .iter()
-                .filter(|record| record.success)
-                .count()
-                .into(),
+        common.add_stat("request_count", records.len());
+        common.add_stat(
+            "successful_requests",
+            records.iter().filter(|record| record.is_success()).count(),
         );
         common.merged(self.validate_output(records))
     }
@@ -663,9 +469,7 @@ impl<'a> Task<'a> {
             TaskName::Text | TaskName::I2t => {
                 let mut validation = Validation::of([("server_usage", server_usage(records))]);
                 if point.sampling.ignore_eos == Some(true) {
-                    validation
-                        .checks
-                        .insert("fixed_output_length".into(), fixed_length(records));
+                    validation.add_check("fixed_output_length", fixed_length(records));
                 }
                 validation
             }
@@ -685,37 +489,34 @@ impl<'a> Task<'a> {
                     ("decided_by_boxed", score.by_boxed),
                     ("without_answer_form", score.without_form),
                 ] {
-                    validation.statistics.insert(key.into(), value.into());
+                    validation.add_stat(key, value);
                 }
                 validation
             }
             TaskName::T2i => {
                 let count = point.image.image_count.unwrap_or_default() as usize;
                 let mut validation = Validation::of(self.image_checks(records));
-                validation.checks.insert(
-                    "exact_image_count".into(),
-                    any && records.iter().all(|record| record.images == count),
+                validation.add_check(
+                    "exact_image_count",
+                    any && records.iter().all(|record| record.image_count() == count),
                 );
-                let total: usize = records.iter().map(|record| record.images).sum();
-                validation
-                    .statistics
-                    .insert("completed_images".into(), total.into());
-                validation.statistics.insert(
-                    "images_per_request".into(),
-                    mean(total, records.len()).into(),
-                );
+                let total: usize = records.iter().map(|record| record.image_count()).sum();
+                validation.add_stat("completed_images", total);
+                validation.add_stat("images_per_request", mean(total, records.len()));
                 validation
             }
             TaskName::I2i => {
                 let mut validation = Validation::of(self.image_checks(records));
-                validation.checks.insert(
-                    "image_output".into(),
-                    any && records.iter().all(|record| record.images > 0),
+                validation.add_check(
+                    "image_output",
+                    any && records.iter().all(|record| record.image_count() > 0),
                 );
                 if let Some(count) = point.image.image_count {
-                    validation.checks.insert(
-                        "exact_image_count".into(),
-                        records.iter().all(|record| record.images == count as usize),
+                    validation.add_check(
+                        "exact_image_count",
+                        records
+                            .iter()
+                            .all(|record| record.image_count() == count as usize),
                     );
                 }
                 validation
@@ -725,33 +526,21 @@ impl<'a> Task<'a> {
                 // is valid once interleaving was exercised, some request having
                 // produced an image.
                 let mut validation = Validation::of(self.image_checks(records));
-                validation.checks.insert(
-                    "visible_text".into(),
-                    any && records
-                        .iter()
-                        .all(|record| !record.generated_text.is_empty()),
+                validation.add_check(
+                    "visible_text",
+                    any && records.iter().all(|record| record.has_text()),
                 );
-                validation
-                    .checks
-                    .insert("server_usage".into(), server_usage(records));
-                let total: usize = records.iter().map(|record| record.images).sum();
-                validation
-                    .checks
-                    .insert("produced_images".into(), total > 0);
-                validation
-                    .statistics
-                    .insert("completed_images".into(), total.into());
-                validation.statistics.insert(
-                    "images_per_request".into(),
-                    mean(total, records.len()).into(),
-                );
-                validation.statistics.insert(
-                    "zero_image_requests".into(),
+                validation.add_check("server_usage", server_usage(records));
+                let total: usize = records.iter().map(|record| record.image_count()).sum();
+                validation.add_check("produced_images", total > 0);
+                validation.add_stat("completed_images", total);
+                validation.add_stat("images_per_request", mean(total, records.len()));
+                validation.add_stat(
+                    "zero_image_requests",
                     records
                         .iter()
-                        .filter(|record| record.images == 0)
-                        .count()
-                        .into(),
+                        .filter(|record| record.image_count() == 0)
+                        .count(),
                 );
                 validation
             }
@@ -778,37 +567,17 @@ impl<'a> Task<'a> {
         let image = &self.point.image;
         let dimensions = records
             .iter()
-            .flat_map(|record| &record.decoded_images)
-            .all(|decoded| {
-                image.width.is_none_or(|width| decoded.width == width)
-                    && image.height.is_none_or(|height| decoded.height == height)
-            });
+            .all(|record| record.images_match_size(image.width, image.height));
         [("image_dimensions", dimensions)]
     }
 
     /// Decodes and classifies a video response, outside the load window.
     pub fn inspect_output(&self, record: &mut Record) {
-        if !record.success {
-            return;
-        }
-        match crate::media::inspect_video(
-            record.video_body.as_deref().unwrap_or_default(),
-            &record.video_mime,
-        ) {
-            Ok(decoded) => record.decoded_video = Some(decoded),
-            Err(error) => record.mark_failure(error.classifier, Some(error.message)),
-        }
-        let checks = self.video_checks(&[&*record]).checks;
-        let failed: Vec<&str> = checks
-            .iter()
-            .filter(|(_, ok)| !**ok)
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if record.success && !failed.is_empty() {
-            let detail = failed.join(", ");
-            record.mark_failure("invalid_video_output", Some(detail));
-        }
-        record.media_checks = checks;
+        record.inspect_video_body(crate::media::inspect_video, |error| {
+            (error.classifier, error.message)
+        });
+        let validation = self.video_checks(&[&*record]);
+        record.apply_video_validation(validation);
     }
 
     /// Each MP4 against its own request's stated shape and the point's stated
@@ -819,16 +588,16 @@ impl<'a> Task<'a> {
     /// missing or truncated stream is not.
     fn video_checks(&self, records: &[&Record]) -> Validation {
         let video = &self.point.video;
-        let present = !records.is_empty()
-            && records
-                .iter()
-                .all(|record| record.decoded_video.is_some() && record.video_shape.is_some());
-        let pairs: Vec<(&crate::record::DecodedVideo, VideoShape)> = records
+        let inputs: Vec<(&crate::record::DecodedVideo, VideoShape, bool)> = records
             .iter()
-            .filter_map(|record| Some((record.decoded_video.as_ref()?, record.video_shape?)))
+            .filter_map(|record| record.video_check_inputs())
             .collect();
+        let present = !records.is_empty() && inputs.len() == records.len();
         let all = |test: &dyn Fn(&crate::record::DecodedVideo, VideoShape) -> bool| {
-            present && pairs.iter().all(|(decoded, shape)| test(decoded, *shape))
+            present
+                && inputs
+                    .iter()
+                    .all(|(decoded, shape, _)| test(decoded, *shape))
         };
         let mut validation = Validation::of([
             ("decoded_video", present),
@@ -880,24 +649,18 @@ impl<'a> Task<'a> {
             ),
         ]);
         if video.backend == VideoBackend::Uniserve {
-            validation.checks.insert(
-                "served_shape".into(),
-                present
-                    && records.iter().all(|record| {
-                        record.served_shape.is_some() && record.served_shape == record.video_shape
-                    }),
+            validation.add_check(
+                "served_shape",
+                present && inputs.iter().all(|(_, _, served_matches)| *served_matches),
             );
         }
-        validation
-            .statistics
-            .insert("completed_videos".into(), pairs.len().into());
-        validation.statistics.insert(
-            "media_bytes".into(),
-            pairs
+        validation.add_stat("completed_videos", inputs.len());
+        validation.add_stat(
+            "media_bytes",
+            inputs
                 .iter()
-                .map(|(decoded, _)| decoded.data.len())
-                .sum::<usize>()
-                .into(),
+                .map(|(decoded, _, _)| decoded.data.len())
+                .sum::<usize>(),
         );
         validation
     }
@@ -922,23 +685,13 @@ fn input_image_url(example: &Example) -> Result<String> {
 /// Whether every request's prompt and output lengths came from the server's
 /// usage; an empty run fails.
 fn server_usage(records: &[&Record]) -> bool {
-    use crate::record::Source;
-    !records.is_empty()
-        && records.iter().all(|record| {
-            record.output_len_source == Some(Source::ServerUsage)
-                && record.prompt_len_source == Some(Source::ServerUsage)
-        })
+    !records.is_empty() && records.iter().all(|record| record.has_server_usage())
 }
 
 /// Whether every completion reached its requested limit and ended for that
 /// reason; a point without a limit fails, as does an empty run.
 fn fixed_length(records: &[&Record]) -> bool {
-    !records.is_empty()
-        && records.iter().all(|record| {
-            record.requested_output_len > 0
-                && record.output_len == record.requested_output_len
-                && record.finish_reason.as_deref() == Some("length")
-        })
+    !records.is_empty() && records.iter().all(|record| record.reached_fixed_length())
 }
 
 fn mean(total: usize, count: usize) -> f64 {

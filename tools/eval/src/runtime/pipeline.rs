@@ -15,20 +15,21 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
-use crate::bundle::{Bundle, Spool};
-use crate::load::{self, Deployment};
+use super::bundle::{Bundle, Spool};
+use super::load::{self, Deployment};
+use super::telemetry;
 use crate::pyrandom::Random;
-use crate::record::{Clock, Example, Record, TaskRequest, hex, rows_identity};
-use crate::spec::{Direction, Metric, Point};
-use crate::task::{Task, TaskName};
+use crate::record::{Clock, Example, Record, rows_identity, wall};
+use crate::spec::{DatasetKind, Direction, Metric, Point, TaskName};
+use crate::task::Task;
+use crate::transport::TaskRequest;
 
 /// Sends each request to the replica with the fewest in flight, ties in rotation
 /// after the last choice (an idle deployment receives requests round-robin): the
 /// least-outstanding-requests policy of common HTTP load balancers.
 pub struct Router {
-    pub base_urls: Vec<String>,
+    base_urls: Vec<String>,
     state: Mutex<(Vec<usize>, usize)>,
 }
 
@@ -49,8 +50,8 @@ impl Router {
         }
     }
 
-    /// The chosen origin's index, counted busy until [`Router::release`].
-    fn route(&self) -> usize {
+    /// The chosen origin's index and URL, counted busy until [`Router::release`].
+    fn acquire(&self) -> (usize, String) {
         let mut state = lock(&self.state);
         let count = state.0.len();
         let start = state.1;
@@ -60,7 +61,7 @@ impl Router {
             .unwrap_or(0);
         state.1 = index;
         state.0[index] += 1;
-        index
+        (index, self.base_urls[index].clone())
     }
 
     fn release(&self, index: usize) {
@@ -146,7 +147,7 @@ pub async fn run_point(point: &Point, target: Target<'_>) -> Result<Value> {
         );
     }
     let bundle = Bundle::create(output)?;
-    let started_at = load::wall();
+    let started_at = wall();
     for stream in [
         "warmup_requests.jsonl",
         "priming_requests.jsonl",
@@ -171,7 +172,7 @@ pub async fn run_point(point: &Point, target: Target<'_>) -> Result<Value> {
                 started_at,
                 &target.launch,
                 collected.selected.as_ref(),
-                Some((load::wall(), false)),
+                Some((wall(), false)),
             );
             failure["error"] = json!({"type": error_type(&error), "message": format!("{error:#}")});
             if let Some(gpu) = &collected.gpu_summary {
@@ -276,17 +277,16 @@ async fn measure(
     let timeout = target
         .timeout
         .unwrap_or(Duration::from_secs_f64(point.load.request_timeout_s));
-    let router = Arc::new(Router::new(
-        target
-            .base_urls
-            .iter()
-            .map(|url| url.trim_end_matches('/').to_owned())
-            .collect(),
-    ));
+    let origins: Vec<String> = target
+        .base_urls
+        .iter()
+        .map(|url| url.trim_end_matches('/').to_owned())
+        .collect();
     ensure!(
-        !router.base_urls.is_empty(),
+        !origins.is_empty(),
         "a deployment requires at least one origin"
     );
+    let router = Arc::new(Router::new(origins.clone()));
 
     // The task and the rows are fixed before the measured window opens.
     let task = Task::new(point);
@@ -300,8 +300,8 @@ async fn measure(
     );
     let warmup_rows = manifest_rows(point, point.load.warmup_manifest.as_deref())?;
     let priming_rows = manifest_rows(point, point.load.priming_manifest.as_deref())?;
-    let tokenizer = match crate::dataset::Kind::of(&point.dataset)? {
-        crate::dataset::Kind::ShareGpt | crate::dataset::Kind::FixedLength => {
+    let tokenizer = match DatasetKind::of(&point.dataset)? {
+        DatasetKind::ShareGpt | DatasetKind::FixedLength => {
             Some(Arc::new(crate::dataset::tokenizer(
                 point
                     .tokenizer
@@ -416,15 +416,15 @@ async fn measure(
                 };
                 // Routing happens inside the slot: a request waits on its replica
                 // as on any queueing server.
-                let index = router.route();
-                let mut record = match request {
+                let (index, base_url) = router.acquire();
+                let record = match request {
                     Ok(request) => {
                         crate::transport::send(
                             crate::transport::Send {
                                 client: &client,
                                 clock: &clock,
-                                base_url: &router.base_urls[index],
-                                request_id: example.id.clone(),
+                                base_url: &base_url,
+                                example: &example,
                                 task: point.task.as_str(),
                                 prompt_len: example.prompt_len.unwrap_or(0),
                                 output_len: requested_output_len(&point, &example),
@@ -436,19 +436,22 @@ async fn measure(
                         .await
                     }
                     Err(error) => {
-                        let mut record = Record::new(example.id.clone(), point.task.as_str());
-                        record.begin(
+                        let mut record = Record::start(
+                            &example,
+                            point.task.as_str(),
                             &clock,
                             &point.endpoint,
+                            &base_url,
                             scheduled,
+                            0,
                             requested_output_len(&point, &example),
+                            None,
                         );
                         record.mark_transport_failure(&clock, &error);
                         record
                     }
                 };
                 router.release(index);
-                record.example = Some(example.as_value());
                 // Records are kept as they finish, so a failed load leaves them.
                 let stream = if scheduled.is_none() {
                     &warmup_records
@@ -470,15 +473,14 @@ async fn measure(
         let (point, measured_records) = (Arc::clone(&shared_point), Arc::clone(&measured_records));
         let spool = spool.clone();
         Arc::new(move |example: Example, submitted: f64| {
-            // The record of a request a cancel disconnected holds its row and
-            // times; what its stream had received is not kept.
-            let mut record = Record::new(example.id.clone(), point.task.as_str());
-            record.endpoint = point.endpoint.clone();
-            record.scheduled_time = Some(submitted);
-            record.start_time = submitted;
-            record.requested_output_len = requested_output_len(&point, &example);
-            record.mark_cancelled(&clock);
-            record.example = Some(example.as_value());
+            let record = Record::cancelled(
+                &example,
+                point.task.as_str(),
+                &point.endpoint,
+                submitted,
+                requested_output_len(&point, &example),
+                &clock,
+            );
             if let Some(spool) = &spool {
                 spool.write(&record.to_value());
                 return record.spooled();
@@ -501,8 +503,7 @@ async fn measure(
 
     // Each origin's store: its counters' totals just before the measured
     // window, and, for a timeline load, the wall clock its rows are kept from.
-    let stores: Vec<(String, Option<PathBuf>)> = router
-        .base_urls
+    let stores: Vec<(String, Option<PathBuf>)> = origins
         .iter()
         .cloned()
         .zip(target.admin_sockets.iter().cloned())
@@ -518,12 +519,12 @@ async fn measure(
         async move {
             let totals = server_totals(&stores).await;
             *lock(&metrics_before) = totals;
-            *lock(&measured_from) = load::wall();
+            *lock(&measured_from) = wall();
         }
     };
 
     // Sampling spans the excluded requests and the measured window.
-    let mut sampler = crate::telemetry::GpuSampler::start();
+    let mut sampler = telemetry::GpuSampler::start();
     let mut arrivals = Random::numpy(u32::try_from(point.load.seed).context("a 32-bit load seed")?);
     let measurement: Result<load::Measurement> = async {
         let mut warmup_corpus = warmup_rows.clone();
@@ -553,7 +554,7 @@ async fn measure(
             priming_phase.store(false, std::sync::atomic::Ordering::SeqCst);
             *lock(&warmup_records) = primed.warmup;
             *lock(&priming_records) = primed.measured;
-            if !lock(&priming_records).iter().all(|record| record.success) {
+            if !lock(&priming_records).iter().all(Record::is_success) {
                 bail!(load::WarmupFailure {
                     records: lock(&priming_records).clone()
                 });
@@ -621,17 +622,17 @@ async fn measure(
     }
     // Counters and provenance after the window.
     let metrics_after = server_totals(&stores).await;
-    let server_version = version(&client, &router.base_urls[0]).await;
+    let server_version = version(&client, &origins[0]).await;
 
     // A request a cancel change disconnected is the change's doing: counted
     // apart, left out of the metrics and the validation.
     let served: Vec<&Record> = records
         .iter()
-        .filter(|record| record.classifier != crate::record::CANCELLED)
+        .filter(|record| !record.is_cancelled())
         .collect();
     let mut summary = build_summary(
         point,
-        &router.base_urls,
+        &origins,
         &served,
         measurement.duration_s,
         &task,
@@ -652,7 +653,7 @@ async fn measure(
         if !priming.is_empty() {
             checks.insert(
                 "priming_valid".into(),
-                priming.iter().all(|record| record.success).into(),
+                priming.iter().all(Record::is_success).into(),
             );
         }
         // A run of changes that did not all apply is not a run of its point.
@@ -677,7 +678,7 @@ async fn measure(
         .iter()
         .chain(lock(&priming_records).iter())
         .chain(records.iter())
-        .map(|record| record.video_body.as_ref().map_or(0, Vec::len))
+        .map(Record::video_body_bytes)
         .sum();
     summary["client"] = json!({"peak_rss_bytes": peak_rss(), "retained_body_bytes": retained});
     // The window's utilization of the GPUs the server was launched on, and the
@@ -691,13 +692,12 @@ async fn measure(
         .unwrap_or(Value::Null);
     let before = lock(&metrics_before).clone();
     summary["server_metrics"] = Value::Object(
-        router
-            .base_urls
+        origins
             .iter()
             .map(|origin| {
                 (
                     origin.clone(),
-                    crate::telemetry::window_summary(
+                    telemetry::window_summary(
                         before.get(origin).and_then(Value::as_object),
                         metrics_after.get(origin).and_then(Value::as_object),
                     ),
@@ -749,20 +749,20 @@ async fn measure(
             started_at,
             &target.launch,
             Some(&selected),
-            Some((load::wall(), valid)),
+            Some((wall(), valid)),
         ),
     )?;
     Ok(summary)
 }
 
-/// Each origin's counter totals ([`crate::telemetry::totals`]), `null` for an
+/// Each origin's counter totals ([`telemetry::totals`]), `null` for an
 /// origin without an admin socket or whose store did not respond: a server
 /// without observations still completes its point.
 async fn server_totals(stores: &[(String, Option<PathBuf>)]) -> Map<String, Value> {
     let mut totals = Map::new();
     for (origin, socket) in stores {
         let read = match socket {
-            Some(socket) => crate::telemetry::totals(socket).await.ok(),
+            Some(socket) => telemetry::totals(socket).await.ok(),
             None => None,
         };
         totals.insert(origin.clone(), read.map_or(Value::Null, Value::Object));
@@ -770,14 +770,14 @@ async fn server_totals(stores: &[(String, Option<PathBuf>)]) -> Map<String, Valu
     totals
 }
 
-/// Every origin's `stats` rows from `from_ns` on ([`crate::telemetry::buckets`]),
+/// Every origin's `stats` rows from `from_ns` on ([`telemetry::buckets`]),
 /// each with its `origin`; an origin whose store did not respond adds one row
 /// holding its `error`.
 async fn server_buckets(stores: &[(String, Option<PathBuf>)], from_ns: i64) -> Vec<Value> {
     let mut rows = Vec::new();
     for (origin, socket) in stores {
         let Some(socket) = socket else { continue };
-        match crate::telemetry::buckets(socket, from_ns).await {
+        match telemetry::buckets(socket, from_ns).await {
             Ok(read) => rows.extend(read.into_iter().map(|mut row| {
                 row["origin"] = origin.clone().into();
                 row
@@ -839,77 +839,30 @@ fn write_records(
     media_dir: Option<&str>,
 ) -> Result<()> {
     for record in records.iter_mut() {
-        for image in &record.decoded_images {
-            bundle.write_image(image)?;
-        }
-        if let Some(body) = &record.video_body {
-            let checksum = hex(&Sha256::digest(body));
-            let path = match media_dir.filter(|media| !media.is_empty()) {
-                Some(media) => {
-                    let id = &record.request_id;
-                    ensure!(
-                        Path::new(id)
-                            .file_name()
-                            .is_some_and(|file| file == id.as_str())
-                            && id != "."
-                            && id != "..",
-                        "media request ID must be a single file name"
-                    );
-                    Path::new(media).join(format!("{id}.mp4"))
-                }
-                None => bundle
-                    .directory
-                    .join("samples")
-                    .join(format!("{checksum}.mp4")),
-            };
-            Bundle::write_original(&path, body)?;
-            record.original_output = Some(json!({
-                "path": path.display().to_string(),
-                "sha256": checksum,
-                "byte_size": body.len(),
-                "mime": record.video_mime,
-            }));
-        }
+        record.save_media(
+            |image| bundle.write_image(image).map(|_| ()),
+            |request_id, body| bundle.write_video(media_dir, request_id, body),
+        )?;
     }
     bundle.write_jsonl(
         name,
         &records.iter().map(Record::to_value).collect::<Vec<_>>(),
     )?;
     if name == "requests.jsonl" {
-        let run = bundle.directory.join("run.json");
-        let timing = bundle.directory.join("requests.jsonl");
+        let run = bundle.path("run.json");
+        let timing = bundle.path("requests.jsonl");
         bundle.write_jsonl(
             "media_index.jsonl",
             &records
                 .iter()
-                .map(|record| {
-                    json!({
-                        "request_id": record.request_id,
-                        "success": record.success,
-                        "classifier": record.classifier,
-                        "original_output": record.original_output,
-                        "media_checks": record.media_checks,
-                        "example": record.example,
-                        "run": run.display().to_string(),
-                        "timing_records": timing.display().to_string(),
-                    })
-                })
+                .map(|record| record.media_index_value(&run, &timing))
                 .collect::<Vec<_>>(),
         )?;
         bundle.write_jsonl(
             "media_validity.jsonl",
             &records
                 .iter()
-                .filter(|record| record.task == "video")
-                .map(|record| {
-                    json!({
-                        "request_id": record.request_id,
-                        "valid": record.success,
-                        "classifier": record.classifier,
-                        "checks": record.media_checks,
-                        "video": record.decoded_video.as_ref().map(crate::record::DecodedVideo::metadata),
-                    })
-                })
+                .filter_map(Record::media_validity_value)
                 .collect::<Vec<_>>(),
         )?;
     }
@@ -955,17 +908,17 @@ pub fn build_summary(
     let metrics = Value::Object(metrics);
     let mut checks = crate::record::Validation::default();
     for metric in &point.metrics {
-        checks.checks.insert(
+        checks.add_check(
             format!("metric:{}", metric.name()),
             metric_value(&metrics, metric).is_some(),
         );
     }
     let validation = task.validate(records)?.merged(checks)?;
     // Request warnings deduplicated and sorted, then the provenance warnings.
-    let mut warnings: Vec<String> = records
-        .iter()
-        .flat_map(|record| record.warnings.iter().cloned())
-        .collect();
+    let mut warnings: Vec<String> = Vec::new();
+    for record in records {
+        record.extend_warnings(&mut warnings);
+    }
     warnings.sort();
     warnings.dedup();
     if server_version.is_none() {
@@ -976,11 +929,7 @@ pub fn build_summary(
     }
     let mut classifiers: Map<String, Value> = Map::new();
     for record in records {
-        let count = classifiers
-            .get(&record.classifier)
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        classifiers.insert(record.classifier.clone(), (count + 1).into());
+        record.count_classifier(&mut classifiers);
     }
     Ok(json!({
         "status": "completed",
@@ -994,8 +943,8 @@ pub fn build_summary(
         "selected_rows": selected,
         "elapsed_s": duration_s,
         "request_count": records.len(),
-        "ok_count": records.iter().filter(|record| record.success).count(),
-        "failed_count": records.iter().filter(|record| !record.success).count(),
+        "ok_count": records.iter().filter(|record| record.is_success()).count(),
+        "failed_count": records.iter().filter(|record| !record.is_success()).count(),
         "classifiers": classifiers,
         "metrics": metrics,
         "metric_definitions": point.metrics.iter().map(|metric| json!({"path": metric.name(), "direction": metric.direction})).collect::<Vec<_>>(),
@@ -1004,38 +953,6 @@ pub fn build_summary(
         "server_version": server_version,
         "launch": launch,
     }))
-}
-
-/// A number with six significant digits, as C's `%g` writes it.
-pub fn general(value: f64) -> String {
-    if value == 0.0 {
-        return "0".into();
-    }
-    if !value.is_finite() {
-        return value.to_string();
-    }
-    let exponent = value.abs().log10().floor() as i32;
-    let trim = |text: String| -> String {
-        if text.contains('.') {
-            text.trim_end_matches('0').trim_end_matches('.').to_owned()
-        } else {
-            text
-        }
-    };
-    if (-4..6).contains(&exponent) {
-        let decimals = usize::try_from(5 - exponent).unwrap_or(0);
-        trim(format!("{value:.decimals$}"))
-    } else {
-        let text = format!("{value:.5e}");
-        let (mantissa, power) = text.split_once('e').unwrap_or((&text, "0"));
-        let power: i32 = power.parse().unwrap_or(0);
-        format!(
-            "{}e{}{:02}",
-            trim(mantissa.to_owned()),
-            if power < 0 { '-' } else { '+' },
-            power.abs()
-        )
-    }
 }
 
 /// The protected metrics and the validation, as Markdown.
@@ -1073,8 +990,8 @@ pub fn render_markdown(summary: &Value) -> String {
                 Direction::Lower
             },
         };
-        let rendered =
-            metric_value(&summary["metrics"], &metric).map_or_else(|| "n/a".to_owned(), general);
+        let rendered = metric_value(&summary["metrics"], &metric)
+            .map_or_else(|| "n/a".to_owned(), crate::metrics::general);
         lines.push(format!("| `{path}` | {rendered} | {direction} |"));
     }
     let failed: Vec<String> = summary["validation"]["checks"]
@@ -1103,21 +1020,4 @@ pub fn render_markdown(summary: &Value) -> String {
         ));
     }
     lines.join("\n") + "\n"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `%g`'s six significant digits: trailing zeros dropped, exponents past the
-    /// fixed range.
-    #[test]
-    fn numbers_render_as_general_format() {
-        assert_eq!(general(8426.35), "8426.35");
-        assert_eq!(general(40.8318012), "40.8318");
-        assert_eq!(general(0.5), "0.5");
-        assert_eq!(general(1234567.0), "1.23457e+06");
-        assert_eq!(general(0.00001234), "1.234e-05");
-        assert_eq!(general(100.0), "100");
-    }
 }

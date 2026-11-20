@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use eval::case::{Options, case_report};
+use eval::reports::case::{Options, case_report};
 use serde_json::{Value, json};
 
 /// The wall clock at a bundle's load start; the run's clock starts at 100 s.

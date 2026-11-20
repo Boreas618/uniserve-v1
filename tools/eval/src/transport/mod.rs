@@ -16,15 +16,58 @@ use anyhow::Result;
 use futures::StreamExt;
 use serde_json::{Map, Value};
 
-use crate::record::{Clock, Record, TaskRequest};
-use crate::spec::IMAGES_GENERATIONS;
+use crate::record::{Clock, Example, Record, VideoShape};
+use crate::spec::{IMAGES_GENERATIONS, Video};
+
+/// A reference's media file, read before the request is measured.
+#[derive(Debug, Clone)]
+pub struct ReferenceMedia {
+    /// The file's absolute path.
+    pub path: String,
+    /// Its media type, from its suffix.
+    pub mime: String,
+    /// Its bytes, for a backend that takes media as request parts.
+    pub data: Vec<u8>,
+}
+
+/// An endpoint payload and its streaming mode.
+///
+/// A video request's `payload` is UniServe's `/v1/videos` body, which the
+/// video transport sends to UniServe as is and translates into each
+/// baseline's form; `video` names the backend and the fields a baseline needs
+/// beyond the body, `video_shape` the stated shape the output is held to, and
+/// `reference_media` the body's `file://` references' files in order, for
+/// backends that take uploads or plain paths.
+#[derive(Debug, Clone)]
+pub struct TaskRequest {
+    pub endpoint: String,
+    pub payload: Map<String, Value>,
+    pub stream: bool,
+    pub video: Option<Video>,
+    pub video_shape: Option<VideoShape>,
+    pub reference_media: Vec<ReferenceMedia>,
+}
+
+impl TaskRequest {
+    /// A request of a chat or image task.
+    pub fn new(endpoint: &str, payload: Map<String, Value>, stream: bool) -> Self {
+        Self {
+            endpoint: endpoint.to_owned(),
+            payload,
+            stream,
+            video: None,
+            video_shape: None,
+            reference_media: Vec::new(),
+        }
+    }
+}
 
 /// What a request is sent with beside its body.
 pub struct Send<'a> {
     pub client: &'a reqwest::Client,
     pub clock: &'a Clock,
     pub base_url: &'a str,
-    pub request_id: String,
+    pub example: &'a Example,
     pub task: &'a str,
     /// Token counts that stand in for those the server does not report: the
     /// prompt's, and the output limit asked for (the record's
@@ -55,18 +98,29 @@ pub async fn send(send: Send<'_>, request: &TaskRequest) -> Record {
         send.base_url.trim_end_matches('/'),
         request.endpoint
     );
-    let mut record = Record::new(send.request_id.clone(), send.task);
-    record.begin(
+    let initial_prompt = if request.video.is_some() {
+        send.prompt_len
+    } else {
+        0
+    };
+    let initial_shape = request
+        .video
+        .is_some()
+        .then_some(request.video_shape)
+        .flatten();
+    let mut record = Record::start(
+        send.example,
+        send.task,
         send.clock,
         &request.endpoint,
+        send.base_url,
         send.scheduled_time,
+        initial_prompt,
         send.output_len,
+        initial_shape,
     );
-    record.base_url = send.base_url.to_owned();
     let result = tokio::time::timeout(send.timeout, async {
         if request.video.is_some() {
-            record.prompt_len = send.prompt_len;
-            record.video_shape = request.video_shape;
             video::receive(send.client, send.clock, send.base_url, request, &mut record).await
         } else if request.endpoint == IMAGES_GENERATIONS {
             images::generations(send.client, send.clock, &url, &payload, &mut record).await
@@ -80,17 +134,7 @@ pub async fn send(send: Send<'_>, request: &TaskRequest) -> Record {
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => record.mark_transport_failure(send.clock, &error),
-        Err(_) => {
-            let deadline = record.start_time + send.timeout.as_secs_f64();
-            record.close_at(deadline);
-            record.mark_failure(
-                "request_deadline",
-                Some(format!(
-                    "logical request exceeded {}s",
-                    send.timeout.as_secs_f64()
-                )),
-            );
-        }
+        Err(_) => record.mark_deadline(send.timeout),
     }
     record
 }
@@ -175,8 +219,7 @@ async fn chat(
     }
     let content = sse::message_text(message);
     let images = sse::message_images(message);
-    record.generated_text = content.clone();
-    record.token_timing_available = false;
+    record.set_completion_text(content);
     let image_error = images::attach(record, &images, true);
     if let Some(usage) = data.get("usage").and_then(Value::as_object) {
         record.apply_usage(usage);
@@ -186,7 +229,7 @@ async fn chat(
     if image_error {
         return Ok(());
     }
-    if body.status < 400 && (!content.is_empty() || !record.decoded_images.is_empty()) {
+    if body.status < 400 && record.has_output() {
         record.mark_success();
     } else if body.status >= 400 {
         record.mark_failure(&format!("transport_status_{}", body.status), None);
@@ -228,9 +271,7 @@ async fn chat_stream(
         return Ok(());
     }
     // The fallback counts are written first; the stream's usage replaces them.
-    record.prompt_len = send.prompt_len;
-    record.output_len = send.output_len;
-    record.token_timing_available = false;
+    record.prepare_stream(send.prompt_len, send.output_len);
     let mut status = sse::Status::default();
     let mut parser = sse::Parser::default();
     let mut lines = sse::Lines::default();
@@ -260,20 +301,7 @@ async fn chat_stream(
     if let Some(event) = parser.finish() {
         state.fold(&event, clock.now(), record, &mut status);
     }
-    record.close_at(state.last_event.unwrap_or_else(|| clock.now()));
-    if let Some(error) = failure {
-        record.mark_failure("transport_failure", Some(error.to_string()));
-        return Ok(());
-    }
-    match status.classify() {
-        (true, _) => record.mark_success(),
-        // An error event is the server's own statement of the failure, which
-        // the record keeps beside its classifier.
-        (false, classifier) => record.mark_failure(classifier, status.error.clone()),
-    }
-    // Images decode once timing is folded; a decode failure replaces the
-    // stream's classification.
-    images::attach(record, &state.images, false);
+    state.finish(clock, record, &status, failure);
     Ok(())
 }
 
@@ -333,6 +361,29 @@ impl Fold {
             self.images.extend(images);
             self.image_since_text = true;
         }
+    }
+
+    fn finish(
+        self,
+        clock: &Clock,
+        record: &mut Record,
+        status: &sse::Status,
+        failure: Option<reqwest::Error>,
+    ) {
+        record.close_at(self.last_event.unwrap_or_else(|| clock.now()));
+        if let Some(error) = failure {
+            record.mark_failure("transport_failure", Some(error.to_string()));
+            return;
+        }
+        match status.classify() {
+            (true, _) => record.mark_success(),
+            // An error event is the server's own statement of the failure, which
+            // the record keeps beside its classifier.
+            (false, classifier) => record.mark_failure(classifier, status.error.clone()),
+        }
+        // Images decode once timing is folded; a decode failure replaces the
+        // stream's classification.
+        images::attach(record, &self.images, false);
     }
 }
 

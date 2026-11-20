@@ -18,8 +18,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
-use crate::record::{Clock, Record, TaskRequest, VideoShape};
-use crate::spec::{VideoBackend, parse_size};
+use super::TaskRequest;
+use crate::record::{Clock, Record};
+use crate::spec::VideoBackend;
 
 /// The headers a synchronous route reports its timings in.
 const TIMING_HEADERS: [&str; 3] = [
@@ -349,10 +350,11 @@ pub async fn receive(
         return media_body(build(client.post(&url))?, clock, record).await;
     }
     let response = build(client.post(&url))?.send().await?;
-    record.note_http(clock, response.status().as_u16());
-    if failed(response.status().as_u16(), &response, clock, record) {
+    let status = response.status().as_u16();
+    record.note_http(clock, status);
+    if status >= 400 {
         let detail = response.text().await.unwrap_or_default();
-        record.error = Some(detail.chars().take(500).collect());
+        record.fail_http_status(clock, status, detail.chars().take(500).collect());
         return Ok(());
     }
     let mut job: Value = response.json().await?;
@@ -374,20 +376,20 @@ pub async fn receive(
         }
         tokio::time::sleep(std::time::Duration::from_secs_f64(video.poll_interval_s)).await;
         let response = client.get(&poll).send().await?;
-        if failed(response.status().as_u16(), &response, clock, record) {
+        let status = response.status().as_u16();
+        if status >= 400 {
             let detail = response.text().await.unwrap_or_default();
-            record.error = Some(detail.chars().take(500).collect());
+            record.fail_http_status(clock, status, detail.chars().take(500).collect());
             return Ok(());
         }
         job = response.json().await?;
     }
-    timings(
-        record,
+    record.record_video_timings(
         job.get("inference_time_s"),
         job.get("stage_durations"),
         job.get("peak_storage_mb"),
     );
-    record.served_shape = served_shape(
+    record.record_served_shape(
         job.get("size").map(text_of).as_deref(),
         job.get("num_frames").map(text_of).as_deref(),
         job.get("fps").map(text_of).as_deref(),
@@ -413,21 +415,12 @@ async fn media_body(
 ) -> Result<()> {
     let response = builder.send().await?;
     let status = response.status().as_u16();
-    record.note_http(clock, status);
-    record.video_mime = super::header(&response, "content-type");
+    let mime = super::header(&response, "content-type");
     let headers = response.headers().clone();
     let data = response.bytes().await?.to_vec();
-    record.close_now(clock);
-    if status >= 400 {
-        record.mark_failure(
-            &format!("transport_status_{status}"),
-            Some(String::from_utf8_lossy(&data).chars().take(500).collect()),
-        );
-        record.video_body = Some(data);
+    if !record.record_video_body(clock, status, mime, data) {
         return Ok(());
     }
-    record.video_body = Some(data);
-    record.mark_success();
     let value = |name: &str| {
         headers
             .get(name)
@@ -438,79 +431,20 @@ async fn media_body(
         .iter()
         .any(|name| headers.contains_key(*name))
     {
-        timings(
-            record,
+        record.record_video_timings(
             value("x-inference-time-s").map(Value::String).as_ref(),
             value("x-stage-durations").map(Value::String).as_ref(),
             value("x-peak-memory-mb").map(Value::String).as_ref(),
         );
     }
     if SHAPE_HEADERS.iter().any(|name| headers.contains_key(*name)) {
-        record.served_shape = served_shape(
+        record.record_served_shape(
             value(SHAPE_HEADERS[0]).as_deref(),
             value(SHAPE_HEADERS[1]).as_deref(),
             value(SHAPE_HEADERS[2]).as_deref(),
         );
     }
     Ok(())
-}
-
-/// Marks a failed status; returns whether it failed.
-fn failed(status: u16, _response: &reqwest::Response, clock: &Clock, record: &mut Record) -> bool {
-    if status < 400 {
-        return false;
-    }
-    record.status_code = Some(status);
-    if record.final_event_time.is_none() {
-        record.close_now(clock);
-    }
-    record.mark_failure(&format!("transport_status_{status}"), None);
-    true
-}
-
-/// The shape a server reported, or `None` when its values are not one.
-fn served_shape(size: Option<&str>, frames: Option<&str>, fps: Option<&str>) -> Option<VideoShape> {
-    let (width, height) = parse_size(size?).ok()?;
-    let frames: u32 = frames?.trim().parse().ok()?;
-    let fps: u32 = fps?.trim().parse().ok()?;
-    (frames >= 1 && fps >= 1).then_some(VideoShape {
-        width,
-        height,
-        frames,
-        fps,
-    })
-}
-
-/// The timings a server reported that read as finite numbers; a malformed or
-/// absent value stays unset.
-fn timings(
-    record: &mut Record,
-    inference: Option<&Value>,
-    stages: Option<&Value>,
-    peak: Option<&Value>,
-) {
-    record.server_inference_s = inference.and_then(finite);
-    record.server_peak_storage_mib = peak.and_then(finite);
-    let stages = match stages {
-        Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
-        Some(other) => Some(other.clone()),
-        None => None,
-    };
-    if let Some(Value::Object(stages)) = stages {
-        record.server_stage_s = stages
-            .iter()
-            .filter_map(|(name, seconds)| Some((name.clone(), finite(seconds)?)))
-            .collect();
-    }
-}
-
-fn finite(value: &Value) -> Option<f64> {
-    let number = match value {
-        Value::Number(number) => number.as_f64()?,
-        Value::String(text) => text.trim().parse().ok()?,
-        _ => return None,
-    };
-    number.is_finite().then_some(number)
 }
 
 fn text_of(value: &Value) -> String {

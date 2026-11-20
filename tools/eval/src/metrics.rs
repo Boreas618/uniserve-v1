@@ -80,29 +80,25 @@ pub fn summarize(
     let successful: Vec<&Record> = records
         .iter()
         .copied()
-        .filter(|record| record.success)
+        .filter(|record| record.is_success())
         .collect();
     let timed: Vec<&Record> = successful
         .iter()
         .copied()
-        .filter(|record| record.token_timing_available)
+        .filter(|record| record.token_timing_available())
         .collect();
-    let total_input: u64 = successful.iter().map(|record| record.prompt_len).sum();
-    let total_output: u64 = successful.iter().map(|record| record.output_len).sum();
-    let ttfts: Vec<f64> = timed.iter().map(|record| record.ttft).collect();
+    let total_input: u64 = successful.iter().map(|record| record.prompt_len()).sum();
+    let total_output: u64 = successful.iter().map(|record| record.output_len()).sum();
+    let ttfts: Vec<f64> = timed.iter().map(|record| record.ttft()).collect();
     // TPOT spreads the time after the first token over the remaining output
     // tokens, so it includes any delay between the last text event and the
     // final event that closes the latency.
-    let tpots: Vec<f64> = timed
-        .iter()
-        .filter(|record| record.output_len > 1)
-        .map(|record| (record.latency - record.ttft) / (record.output_len - 1) as f64)
-        .collect();
-    let itls: Vec<f64> = timed
-        .iter()
-        .flat_map(|record| record.itl.iter().copied())
-        .collect();
-    let e2e: Vec<f64> = successful.iter().map(|record| record.latency).collect();
+    let tpots: Vec<f64> = timed.iter().filter_map(|record| record.tpot()).collect();
+    let mut itls: Vec<f64> = Vec::new();
+    for record in &timed {
+        record.extend_itl(&mut itls);
+    }
+    let e2e: Vec<f64> = successful.iter().map(|record| record.latency()).collect();
     let duration = duration_s.max(1e-9);
     let (peak_tokens, peak_requests) = peak_per_second(&timed);
     let optional_ms = |values: &[f64], value: f64| {
@@ -153,9 +149,11 @@ pub fn summarize(
         let retokenized: usize = successful
             .iter()
             .map(|record| {
-                tokenizer
-                    .encode(record.generated_text.as_str(), false)
-                    .map_or(0, |encoding| encoding.len())
+                record.with_generated_text(|text| {
+                    tokenizer
+                        .encode(text, false)
+                        .map_or(0, |encoding| encoding.len())
+                })
             })
             .sum();
         put("total_output_tokens_retokenized", retokenized.into());
@@ -165,17 +163,17 @@ pub fn summarize(
         );
     }
 
-    let total_images: usize = successful.iter().map(|record| record.images).sum();
+    let total_images: usize = successful.iter().map(|record| record.image_count()).sum();
     if total_images > 0 {
-        let mut latencies: Vec<f64> = successful
-            .iter()
-            .flat_map(|record| record.image_latencies.iter().copied())
-            .collect();
+        let mut latencies: Vec<f64> = Vec::new();
+        for record in &successful {
+            record.extend_image_latencies(&mut latencies);
+        }
         // Without per-image latencies, each image takes its request's latency.
         if latencies.is_empty() {
             latencies = successful
                 .iter()
-                .flat_map(|record| std::iter::repeat_n(record.latency, record.images))
+                .flat_map(|record| std::iter::repeat_n(record.latency(), record.image_count()))
                 .collect();
         }
         put("completed_images", total_images.into());
@@ -187,41 +185,38 @@ pub fn summarize(
         put("image_latency_ms", distribution(&latencies, 1000.0));
         let first: Vec<f64> = successful
             .iter()
-            .filter_map(|record| record.first_image_latency)
+            .filter_map(|record| record.first_image_latency())
             .collect();
         if !first.is_empty() {
             put("time_to_first_image_ms", distribution(&first, 1000.0));
         }
     }
 
-    if records.iter().any(|record| record.task == "video") {
+    if records.iter().any(|record| record.is_video()) {
         let videos: Vec<&Record> = successful
             .iter()
             .copied()
-            .filter(|record| record.decoded_video.is_some())
+            .filter(|record| record.decoded_video_bytes().is_some())
             .collect();
         let bytes: usize = videos
             .iter()
-            .filter_map(|record| record.decoded_video.as_ref())
-            .map(|video| video.data.len())
+            .filter_map(|record| record.decoded_video_bytes())
             .sum();
         put("completed_videos", videos.len().into());
         put("videos_per_second", (videos.len() as f64 / duration).into());
         put("media_bytes_per_second", (bytes as f64 / duration).into());
-        let latencies: Vec<f64> = videos.iter().map(|record| record.latency).collect();
+        let latencies: Vec<f64> = videos.iter().map(|record| record.latency()).collect();
         put("video_latency_ms", distribution(&latencies, 1000.0));
         let inference: Vec<f64> = successful
             .iter()
-            .filter_map(|record| record.server_inference_s)
+            .filter_map(|record| record.server_inference_s())
             .collect();
         if !inference.is_empty() {
             put("server_inference_ms", distribution(&inference, 1000.0));
         }
-        let mut stages: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+        let mut stages: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for record in &successful {
-            for (name, seconds) in &record.server_stage_s {
-                stages.entry(name).or_default().push(*seconds);
-            }
+            record.extend_server_stages(&mut stages);
         }
         if !stages.is_empty() {
             put(
@@ -229,14 +224,14 @@ pub fn summarize(
                 Value::Object(
                     stages
                         .into_iter()
-                        .map(|(name, values)| (name.to_owned(), distribution(&values, 1000.0)))
+                        .map(|(name, values)| (name, distribution(&values, 1000.0)))
                         .collect(),
                 ),
             );
         }
         let peaks: Vec<f64> = successful
             .iter()
-            .filter_map(|record| record.server_peak_storage_mib)
+            .filter_map(|record| record.server_peak_storage_mib())
             .collect();
         if !peaks.is_empty() {
             put("server_peak_storage_mib", extreme(&peaks, true).into());
@@ -255,36 +250,54 @@ fn peak_per_second(records: &[&Record]) -> (f64, u64) {
     }
     let start = records
         .iter()
-        .map(|record| record.start_time)
+        .map(|record| record.start_time())
         .fold(f64::MAX, f64::min);
     let end = records
         .iter()
-        .map(|record| record.start_time + record.latency)
+        .map(|record| record.start_time() + record.latency())
         .fold(f64::MIN, f64::max);
     let buckets = (end - start).ceil() as usize + 1;
     let mut tokens = vec![0.0f64; buckets];
     let mut requests = vec![0u64; buckets];
     for record in records {
-        for time in &record.text_times {
-            let index = (time - start).trunc();
-            if index >= 0.0 && (index as usize) < buckets {
-                tokens[index as usize] += 1.0;
-            }
-        }
-        let first = (record.start_time - start) as usize;
-        let last = (record.start_time + record.latency - start) as usize;
-        for bucket in requests
-            .iter_mut()
-            .take((last + 1).min(buckets))
-            .skip(first)
-        {
-            *bucket += 1;
-        }
+        record.accumulate_peak_buckets(start, &mut tokens, &mut requests);
     }
     (
         tokens.into_iter().fold(0.0, f64::max),
         requests.into_iter().max().unwrap_or(0),
     )
+}
+
+/// A number with six significant digits, as C's `%g` writes it.
+pub fn general(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let exponent = value.abs().log10().floor() as i32;
+    let trim = |text: String| -> String {
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            text
+        }
+    };
+    if (-4..6).contains(&exponent) {
+        let decimals = usize::try_from(5 - exponent).unwrap_or(0);
+        trim(format!("{value:.decimals$}"))
+    } else {
+        let text = format!("{value:.5e}");
+        let (mantissa, power) = text.split_once('e').unwrap_or((&text, "0"));
+        let power: i32 = power.parse().unwrap_or(0);
+        format!(
+            "{}e{}{:02}",
+            trim(mantissa.to_owned()),
+            if power < 0 { '-' } else { '+' },
+            power.abs()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -299,5 +312,17 @@ mod tests {
         assert!((percentile(&values, 90.0) - 3.7).abs() < 1e-12);
         assert!((percentile(&values, 99.0) - 3.97).abs() < 1e-12);
         assert_eq!(percentile(&[], 50.0), 0.0);
+    }
+
+    /// `%g`'s six significant digits: trailing zeros dropped, exponents past the
+    /// fixed range.
+    #[test]
+    fn numbers_render_as_general_format() {
+        assert_eq!(general(8426.35), "8426.35");
+        assert_eq!(general(40.8318012), "40.8318");
+        assert_eq!(general(0.5), "0.5");
+        assert_eq!(general(1234567.0), "1.23457e+06");
+        assert_eq!(general(0.00001234), "1.234e-05");
+        assert_eq!(general(100.0), "100");
     }
 }

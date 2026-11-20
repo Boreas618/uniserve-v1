@@ -2,13 +2,12 @@
 //! validation a run's records are judged by.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-
-use crate::spec::Video;
 
 /// The classifier of a request a timeline load's `cancel` change disconnected:
 /// the change's doing, which a point leaves out of its metrics and validation
@@ -152,49 +151,6 @@ impl VideoShape {
     }
 }
 
-/// A reference's media file, read before the request is measured.
-#[derive(Debug, Clone)]
-pub struct ReferenceMedia {
-    /// The file's absolute path.
-    pub path: String,
-    /// Its media type, from its suffix.
-    pub mime: String,
-    /// Its bytes, for a backend that takes media as request parts.
-    pub data: Vec<u8>,
-}
-
-/// An endpoint payload and its streaming mode.
-///
-/// A video request's `payload` is UniServe's `/v1/videos` body, which the
-/// video transport sends to UniServe as is and translates into each
-/// baseline's form; `video` names the backend and the fields a baseline needs
-/// beyond the body, `video_shape` the stated shape the output is held to, and
-/// `reference_media` the body's `file://` references' files in order, for
-/// backends that take uploads or plain paths.
-#[derive(Debug, Clone)]
-pub struct TaskRequest {
-    pub endpoint: String,
-    pub payload: Map<String, Value>,
-    pub stream: bool,
-    pub video: Option<Video>,
-    pub video_shape: Option<VideoShape>,
-    pub reference_media: Vec<ReferenceMedia>,
-}
-
-impl TaskRequest {
-    /// A request of a chat or image task.
-    pub fn new(endpoint: &str, payload: Map<String, Value>, stream: bool) -> Self {
-        Self {
-            endpoint: endpoint.to_owned(),
-            payload,
-            stream,
-            video: None,
-            video_shape: None,
-            reference_media: Vec::new(),
-        }
-    }
-}
-
 /// A validated image: its bytes and what its content states. `mime` is the
 /// detected format, and `sample_filename` the digest with the format's
 /// extension.
@@ -322,62 +278,70 @@ pub struct Token {
 /// arrival, the image-spanning ones included.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
-    pub request_id: String,
-    pub task: String,
-    pub success: bool,
-    pub classifier: String,
-    pub error: Option<String>,
-    pub warnings: Vec<String>,
-    pub endpoint: String,
+    request_id: String,
+    task: String,
+    success: bool,
+    classifier: String,
+    error: Option<String>,
+    warnings: Vec<String>,
+    endpoint: String,
     /// The origin the request was routed to: replicas make this per request.
-    pub base_url: String,
-    pub scheduled_time: Option<f64>,
-    pub start_time: f64,
-    pub http_response_time: Option<f64>,
-    pub first_text_time: Option<f64>,
-    pub first_image_done_time: Option<f64>,
-    pub final_event_time: Option<f64>,
-    pub latency: f64,
-    pub ttft: f64,
-    pub itl: Vec<f64>,
-    pub text_times: Vec<f64>,
+    base_url: String,
+    scheduled_time: Option<f64>,
+    start_time: f64,
+    http_response_time: Option<f64>,
+    first_text_time: Option<f64>,
+    first_image_done_time: Option<f64>,
+    final_event_time: Option<f64>,
+    latency: f64,
+    ttft: f64,
+    itl: Vec<f64>,
+    text_times: Vec<f64>,
     /// The arrival of every chunk of a stream, whether it carries a token or not.
-    pub chunk_times: Vec<f64>,
-    pub tokens: Vec<Token>,
+    chunk_times: Vec<f64>,
+    tokens: Vec<Token>,
     /// The function calls a chat stream carried, each assembled from its
     /// deltas by index: `{"index", "id", "name", "arguments"}`.
-    pub tool_calls: Vec<Map<String, Value>>,
-    pub token_timing_available: bool,
-    pub prompt_len: u64,
-    pub output_len: u64,
-    pub requested_output_len: u64,
-    pub prompt_len_source: Option<Source>,
-    pub output_len_source: Option<Source>,
-    pub cached_prompt_tokens: Option<u64>,
-    pub generated_text: String,
-    pub images: usize,
-    pub image_latencies: Vec<f64>,
-    pub first_image_latency: Option<f64>,
-    pub image_steps: Vec<u64>,
-    pub decoded_images: Vec<DecodedImage>,
-    pub decoded_video: Option<DecodedVideo>,
-    pub video_body: Option<Vec<u8>>,
-    pub video_mime: String,
+    tool_calls: Vec<Map<String, Value>>,
+    token_timing_available: bool,
+    prompt_len: u64,
+    output_len: u64,
+    requested_output_len: u64,
+    prompt_len_source: Option<Source>,
+    output_len_source: Option<Source>,
+    cached_prompt_tokens: Option<u64>,
+    generated_text: String,
+    images: usize,
+    image_latencies: Vec<f64>,
+    first_image_latency: Option<f64>,
+    image_steps: Vec<u64>,
+    decoded_images: Vec<DecodedImage>,
+    decoded_video: Option<DecodedVideo>,
+    video_body: Option<Vec<u8>>,
+    video_mime: String,
     /// The shape the request stated, which the output is held to.
-    pub video_shape: Option<VideoShape>,
+    video_shape: Option<VideoShape>,
     /// The shape the server reported generating.
-    pub served_shape: Option<VideoShape>,
+    served_shape: Option<VideoShape>,
     /// What a video server reported of this request: its inference time, its
     /// named stage durations, and its peak device storage in MiB.
-    pub server_inference_s: Option<f64>,
-    pub server_stage_s: BTreeMap<String, f64>,
-    pub server_peak_storage_mib: Option<f64>,
-    pub media_checks: BTreeMap<String, bool>,
-    pub original_output: Option<Value>,
-    pub example: Option<Value>,
-    pub status_code: Option<u16>,
-    pub finish_reason: Option<String>,
-    pub stop_reason: Option<String>,
+    server_inference_s: Option<f64>,
+    server_stage_s: BTreeMap<String, f64>,
+    server_peak_storage_mib: Option<f64>,
+    media_checks: BTreeMap<String, bool>,
+    original_output: Option<Value>,
+    example: Option<Value>,
+    status_code: Option<u16>,
+    finish_reason: Option<String>,
+    stop_reason: Option<String>,
+}
+
+/// The wall clock in seconds since the Unix epoch.
+pub fn wall() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or_default()
 }
 
 /// The run's monotonic clock: seconds since the run's start.
@@ -406,28 +370,414 @@ impl Default for Clock {
 }
 
 impl Record {
-    /// A record of request `request_id` of `task`.
-    pub fn new(request_id: String, task: &str) -> Self {
+    /// Starts a request record for `example` of `task`: records its endpoint,
+    /// origin, arrival, output limit, optional video shape, and start time.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the request's initial identity and dispatch metadata"
+    )]
+    pub fn start(
+        example: &Example,
+        task: &str,
+        clock: &Clock,
+        endpoint: &str,
+        base_url: &str,
+        scheduled_time: Option<f64>,
+        prompt_len: u64,
+        requested_output_len: u64,
+        video_shape: Option<VideoShape>,
+    ) -> Self {
         Self {
-            request_id,
+            request_id: example.id.clone(),
             task: task.to_owned(),
+            endpoint: endpoint.to_owned(),
+            base_url: base_url.to_owned(),
+            scheduled_time,
+            start_time: clock.now(),
+            prompt_len,
+            requested_output_len,
+            video_shape,
+            example: Some(example.as_value()),
             ..Self::default()
         }
     }
 
-    /// Starts the request's clock and states its endpoint, its scheduled
-    /// arrival and the output limit it asked for.
-    pub fn begin(
+    /// The record of a request a cancel change disconnected: holds its row and
+    /// submission time; what its stream had received is not kept.
+    pub fn cancelled(
+        example: &Example,
+        task: &str,
+        endpoint: &str,
+        submitted: f64,
+        requested_output_len: u64,
+        clock: &Clock,
+    ) -> Self {
+        let mut record = Self {
+            request_id: example.id.clone(),
+            task: task.to_owned(),
+            endpoint: endpoint.to_owned(),
+            scheduled_time: Some(submitted),
+            start_time: submitted,
+            requested_output_len,
+            example: Some(example.as_value()),
+            ..Self::default()
+        };
+        record.mark_cancelled(clock);
+        record
+    }
+
+    /// Records fallback token counts before reading an SSE stream.
+    pub fn prepare_stream(&mut self, prompt_len: u64, output_len: u64) {
+        self.prompt_len = prompt_len;
+        self.output_len = output_len;
+        self.token_timing_available = false;
+    }
+
+    /// Records a whole chat completion's text without per-token timestamps.
+    pub fn set_completion_text(&mut self, text: String) {
+        self.generated_text = text;
+        self.token_timing_available = false;
+    }
+
+    /// Whether the record carries generated text or decoded images.
+    pub fn has_output(&self) -> bool {
+        !self.generated_text.is_empty() || !self.decoded_images.is_empty()
+    }
+
+    /// Closes the record at `start_time + timeout` as a request deadline failure.
+    pub fn mark_deadline(&mut self, timeout: Duration) {
+        let deadline = self.start_time + timeout.as_secs_f64();
+        self.close_at(deadline);
+        self.mark_failure(
+            "request_deadline",
+            Some(format!(
+                "logical request exceeded {}s",
+                timeout.as_secs_f64()
+            )),
+        );
+    }
+
+    /// Records an HTTP status failure on a video request, closing if still open.
+    pub fn fail_http_status(&mut self, clock: &Clock, status: u16, detail: String) {
+        self.status_code = Some(status);
+        if self.final_event_time.is_none() {
+            self.close_now(clock);
+        }
+        self.mark_failure(&format!("transport_status_{status}"), Some(detail));
+    }
+
+    /// Records a downloaded video body and closes the request; returns whether
+    /// the HTTP status succeeded (`< 400`).
+    pub fn record_video_body(
         &mut self,
         clock: &Clock,
-        endpoint: &str,
-        scheduled_time: Option<f64>,
-        requested_output_len: u64,
+        status: u16,
+        mime: String,
+        data: Vec<u8>,
+    ) -> bool {
+        self.note_http(clock, status);
+        self.video_mime = mime;
+        self.close_now(clock);
+        if status >= 400 {
+            self.mark_failure(
+                &format!("transport_status_{status}"),
+                Some(String::from_utf8_lossy(&data).chars().take(500).collect()),
+            );
+            self.video_body = Some(data);
+            return false;
+        }
+        self.video_body = Some(data);
+        self.mark_success();
+        true
+    }
+
+    /// Records the timings a video server reported that read as finite numbers.
+    pub fn record_video_timings(
+        &mut self,
+        inference: Option<&Value>,
+        stages: Option<&Value>,
+        peak: Option<&Value>,
     ) {
-        self.endpoint = endpoint.to_owned();
-        self.scheduled_time = scheduled_time;
-        self.requested_output_len = requested_output_len;
-        self.start_time = clock.now();
+        self.server_inference_s = inference.and_then(finite_number);
+        self.server_peak_storage_mib = peak.and_then(finite_number);
+        let stages = match stages {
+            Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
+            Some(other) => Some(other.clone()),
+            None => None,
+        };
+        if let Some(Value::Object(stages)) = stages {
+            self.server_stage_s = stages
+                .iter()
+                .filter_map(|(name, seconds)| Some((name.clone(), finite_number(seconds)?)))
+                .collect();
+        }
+    }
+
+    /// Parses and records the video shape the server reported generating.
+    pub fn record_served_shape(
+        &mut self,
+        size: Option<&str>,
+        frames: Option<&str>,
+        fps: Option<&str>,
+    ) {
+        self.served_shape = parse_served_shape(size, frames, fps);
+    }
+
+    pub fn is_success(&self) -> bool {
+        self.success
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.classifier == CANCELLED
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.task == "video"
+    }
+
+    pub fn has_text(&self) -> bool {
+        !self.generated_text.is_empty()
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.images
+    }
+
+    pub fn token_timing_available(&self) -> bool {
+        self.token_timing_available
+    }
+
+    pub fn prompt_len(&self) -> u64 {
+        self.prompt_len
+    }
+
+    pub fn output_len(&self) -> u64 {
+        self.output_len
+    }
+
+    pub fn start_time(&self) -> f64 {
+        self.start_time
+    }
+
+    pub fn latency(&self) -> f64 {
+        self.latency
+    }
+
+    pub fn ttft(&self) -> f64 {
+        self.ttft
+    }
+
+    pub fn tpot(&self) -> Option<f64> {
+        (self.output_len > 1).then(|| (self.latency - self.ttft) / (self.output_len - 1) as f64)
+    }
+
+    pub fn first_image_latency(&self) -> Option<f64> {
+        self.first_image_latency
+    }
+
+    pub fn decoded_video_bytes(&self) -> Option<usize> {
+        self.decoded_video.as_ref().map(|video| video.data.len())
+    }
+
+    pub fn video_body_bytes(&self) -> usize {
+        self.video_body.as_ref().map_or(0, Vec::len)
+    }
+
+    pub fn server_inference_s(&self) -> Option<f64> {
+        self.server_inference_s
+    }
+
+    pub fn server_peak_storage_mib(&self) -> Option<f64> {
+        self.server_peak_storage_mib
+    }
+
+    /// The `(start_time, final_event_time)` window bounds of a closed record.
+    pub fn window_bounds(&self) -> Option<(f64, f64)> {
+        Some((self.start_time, self.final_event_time?))
+    }
+
+    /// Human-readable summary of a failed request for warm-up error messages.
+    pub fn failure_summary(&self) -> String {
+        format!(
+            "First classifier: {:?}; status: {:?}; error: {:?}",
+            Some(&self.classifier),
+            self.status_code,
+            self.error.as_ref(),
+        )
+    }
+
+    /// Whether both prompt and output lengths came from server-reported usage.
+    pub fn has_server_usage(&self) -> bool {
+        self.output_len_source == Some(Source::ServerUsage)
+            && self.prompt_len_source == Some(Source::ServerUsage)
+    }
+
+    /// Whether completion reached its requested limit and finished with `"length"`.
+    pub fn reached_fixed_length(&self) -> bool {
+        self.requested_output_len > 0
+            && self.output_len == self.requested_output_len
+            && self.finish_reason.as_deref() == Some("length")
+    }
+
+    /// Whether every decoded image matches any stated `width` and `height`.
+    pub fn images_match_size(&self, width: Option<u32>, height: Option<u32>) -> bool {
+        self.decoded_images.iter().all(|decoded| {
+            width.is_none_or(|expected| decoded.width == expected)
+                && height.is_none_or(|expected| decoded.height == expected)
+        })
+    }
+
+    /// Runs `inspect` on the retained video body and records the decoded video or failure.
+    pub fn inspect_video_body<E>(
+        &mut self,
+        inspect: impl FnOnce(&[u8], &str) -> Result<DecodedVideo, E>,
+        on_err: impl FnOnce(E) -> (&'static str, String),
+    ) {
+        if !self.success {
+            return;
+        }
+        match inspect(
+            self.video_body.as_deref().unwrap_or_default(),
+            &self.video_mime,
+        ) {
+            Ok(decoded) => self.decoded_video = Some(decoded),
+            Err(error) => {
+                let (classifier, message) = on_err(error);
+                self.mark_failure(classifier, Some(message));
+            }
+        }
+    }
+
+    /// Stores video validation checks on the record and fails it if any check failed.
+    pub fn apply_video_validation(&mut self, validation: Validation) {
+        let checks = validation.into_checks();
+        let failed: Vec<&str> = checks
+            .iter()
+            .filter(|(_, ok)| !**ok)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if self.success && !failed.is_empty() {
+            let detail = failed.join(", ");
+            self.mark_failure("invalid_video_output", Some(detail));
+        }
+        self.media_checks = checks;
+    }
+
+    /// Decoded video, stated shape, and whether the server reported the stated shape.
+    pub fn video_check_inputs(&self) -> Option<(&DecodedVideo, VideoShape, bool)> {
+        let decoded = self.decoded_video.as_ref()?;
+        let shape = self.video_shape?;
+        let served_matches = self.served_shape.is_some() && self.served_shape == self.video_shape;
+        Some((decoded, shape, served_matches))
+    }
+
+    /// The gold reference answer string stored in `example.metadata.answer`.
+    pub fn reference_answer_text(&self) -> Option<&str> {
+        self.example
+            .as_ref()
+            .and_then(|example| example.get("metadata"))
+            .and_then(|metadata| metadata.get("answer"))
+            .and_then(Value::as_str)
+    }
+
+    /// Invokes `f` on the record's generated text without lending the field.
+    pub fn with_generated_text<T>(&self, f: impl FnOnce(&str) -> T) -> T {
+        f(&self.generated_text)
+    }
+
+    pub fn extend_itl(&self, out: &mut Vec<f64>) {
+        out.extend(self.itl.iter().copied());
+    }
+
+    pub fn extend_image_latencies(&self, out: &mut Vec<f64>) {
+        out.extend(self.image_latencies.iter().copied());
+    }
+
+    pub fn extend_server_stages(&self, stages: &mut BTreeMap<String, Vec<f64>>) {
+        for (name, seconds) in &self.server_stage_s {
+            stages.entry(name.clone()).or_default().push(*seconds);
+        }
+    }
+
+    /// Adds this record's token arrivals and active span to one-second peak buckets.
+    pub fn accumulate_peak_buckets(&self, start: f64, tokens: &mut [f64], requests: &mut [u64]) {
+        let buckets = tokens.len();
+        for time in &self.text_times {
+            let index = (time - start).trunc();
+            if index >= 0.0 && (index as usize) < buckets {
+                tokens[index as usize] += 1.0;
+            }
+        }
+        let first = (self.start_time - start) as usize;
+        let last = (self.start_time + self.latency - start) as usize;
+        for bucket in requests
+            .iter_mut()
+            .take((last + 1).min(buckets))
+            .skip(first)
+        {
+            *bucket += 1;
+        }
+    }
+
+    pub fn extend_warnings(&self, out: &mut Vec<String>) {
+        out.extend(self.warnings.iter().cloned());
+    }
+
+    /// Increments this record's classifier entry in `counts`.
+    pub fn count_classifier(&self, counts: &mut Map<String, Value>) {
+        let count = counts
+            .get(&self.classifier)
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        counts.insert(self.classifier.clone(), (count + 1).into());
+    }
+
+    /// Persists decoded images and any retained video body, recording `original_output`.
+    pub fn save_media(
+        &mut self,
+        mut save_image: impl FnMut(&DecodedImage) -> anyhow::Result<()>,
+        save_video: impl FnOnce(&str, &[u8]) -> anyhow::Result<(PathBuf, String)>,
+    ) -> anyhow::Result<()> {
+        for image in &self.decoded_images {
+            save_image(image)?;
+        }
+        if let Some(body) = &self.video_body {
+            let (path, checksum) = save_video(&self.request_id, body)?;
+            self.original_output = Some(json!({
+                "path": path.display().to_string(),
+                "sha256": checksum,
+                "byte_size": body.len(),
+                "mime": self.video_mime,
+            }));
+        }
+        Ok(())
+    }
+
+    /// One row of `media_index.jsonl`.
+    pub fn media_index_value(&self, run: &Path, timing: &Path) -> Value {
+        json!({
+            "request_id": self.request_id,
+            "success": self.success,
+            "classifier": self.classifier,
+            "original_output": self.original_output,
+            "media_checks": self.media_checks,
+            "example": self.example,
+            "run": run.display().to_string(),
+            "timing_records": timing.display().to_string(),
+        })
+    }
+
+    /// One row of `media_validity.jsonl`, for video requests.
+    pub fn media_validity_value(&self) -> Option<Value> {
+        self.is_video().then(|| {
+            json!({
+                "request_id": self.request_id,
+                "valid": self.success,
+                "classifier": self.classifier,
+                "checks": self.media_checks,
+                "video": self.decoded_video.as_ref().map(DecodedVideo::metadata),
+            })
+        })
     }
 
     /// The response's headers arrived with `status`.
@@ -781,12 +1131,45 @@ fn count(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64)
 }
 
+/// A finite floating-point value parsed from a JSON number or decimal string.
+fn finite_number(value: &Value) -> Option<f64> {
+    let number = match value {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse().ok()?,
+        _ => return None,
+    };
+    number.is_finite().then_some(number)
+}
+
+/// The video shape a server reported as `"WxH"`, frame count, and frame rate.
+fn parse_served_shape(
+    size: Option<&str>,
+    frames: Option<&str>,
+    fps: Option<&str>,
+) -> Option<VideoShape> {
+    let (width, height) = size?.split_once('x')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(width) || !digits(height) {
+        return None;
+    }
+    let width: u32 = width.parse().ok()?;
+    let height: u32 = height.parse().ok()?;
+    let frames: u32 = frames?.trim().parse().ok()?;
+    let fps: u32 = fps?.trim().parse().ok()?;
+    (width > 0 && height > 0 && frames >= 1 && fps >= 1).then_some(VideoShape {
+        width,
+        height,
+        frames,
+        fps,
+    })
+}
+
 /// Named observable checks, statistics and warnings.
 #[derive(Debug, Clone, Default)]
 pub struct Validation {
-    pub checks: BTreeMap<String, bool>,
-    pub statistics: Map<String, Value>,
-    pub warnings: Vec<String>,
+    checks: BTreeMap<String, bool>,
+    statistics: Map<String, Value>,
+    warnings: Vec<String>,
 }
 
 impl Validation {
@@ -799,6 +1182,18 @@ impl Validation {
                 .collect(),
             ..Self::default()
         }
+    }
+
+    pub fn add_check(&mut self, name: impl Into<String>, ok: bool) {
+        self.checks.insert(name.into(), ok);
+    }
+
+    pub fn add_stat(&mut self, name: impl Into<String>, value: impl Into<Value>) {
+        self.statistics.insert(name.into(), value.into());
+    }
+
+    pub fn into_checks(self) -> BTreeMap<String, bool> {
+        self.checks
     }
 
     /// Whether at least one check exists and every check passes.
