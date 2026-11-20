@@ -104,40 +104,38 @@ fn group(id: u8, phases: &[Phase], window: u32, chunk: u32) -> WorkerGroup {
 
 /// `request`, admitted with every phase on group 0.
 fn running(request: GenerationRequest) -> Request {
-    let mut request = Request::new(request.into(), 3, Instant::now(), WINDOW, DRAFT_LIMIT, 0);
-    request.set_status_for_test(RequestStatus::Running);
-    request.set_all_placements_for_test([Some(GroupId(0)); Phase::COUNT]);
+    let mut request = Request::new(request.into(), 3, Instant::now(), WINDOW, DRAFT_LIMIT);
+    request.status = RequestStatus::Running;
+    request.placement = [Some(GroupId(0)); Phase::COUNT];
     request
 }
 
 /// Schedules `calls` calls of `phase` without completing them; a prefill or decode computes
 /// its tokens when scheduled.
 fn schedule(request: &mut Request, phase: Phase, calls: u32, tokens: u32) {
-    let before = request.scheduled_count(phase);
-    request.set_scheduled_for_test(phase, before + calls);
-    request.set_computed_tokens_for_test(request.num_computed_tokens() + tokens);
+    request.scheduled[phase.index()] += calls;
+    request.num_computed_tokens += tokens;
 }
 
 /// Commits `generated` output tokens.
 fn generate(request: &mut Request, generated: &[u32]) {
-    request
-        .token_ids_mut_for_test()
-        .extend_from_slice(generated);
-    let len = request.token_count() as u32;
-    request.set_computed_tokens_for_test(len);
+    request.token_ids.extend_from_slice(generated);
+    request.num_computed_tokens = request.token_ids.len() as u32;
 }
 
+/// A resumed request's generated tokens continue its prompt and its generated count; a
+/// request is named for its continuation by the epoch and its id unless it carries a name.
 #[test]
 fn a_resumed_request_continues_its_prompt_and_its_generated_count() {
     let mut input = tokens(&[1, 2, 3], 10);
     input.generated_token_ids = vec![7, 8];
-    let request = Request::new(input.into(), 3, Instant::now(), WINDOW, 0, 0);
+    let request = Request::new(input.into(), 3, Instant::now(), WINDOW, 0);
 
-    assert_eq!(request.all_tokens(), [1, 2, 3, 7, 8]);
-    assert_eq!(request.num_prompt_tokens(), 5);
+    assert_eq!(request.token_ids, [1, 2, 3, 7, 8]);
+    assert_eq!(request.num_prompt_tokens, 5);
     assert_eq!(request.generated(), 2);
-    assert!(request.resumes() && request.is_queued());
-    assert_eq!(request.event_credit(), 64);
+    assert!(request.resumes() && request.queued);
+    assert_eq!(request.event_credit, 64);
     let resume = request
         .generation()
         .and_then(|request| request.cache.resume);
@@ -157,7 +155,7 @@ fn a_resumed_request_continues_its_prompt_and_its_generated_count() {
         num_computed_tokens: 0,
     };
     named.cache.resume = Some(carried);
-    let request = Request::new(named.into(), 3, Instant::now(), WINDOW, 0, 0);
+    let request = Request::new(named.into(), 3, Instant::now(), WINDOW, 0);
     assert!(!request.resumes());
     let resume = request
         .generation()
@@ -165,6 +163,7 @@ fn a_resumed_request_continues_its_prompt_and_its_generated_count() {
     assert_eq!(resume, Some(carried));
 }
 
+/// An image's block takes its rows in the context before the prompt token at its position.
 #[test]
 fn image_blocks_take_their_rows_in_the_context() {
     let mut input = tokens(&[1, 2, 3, 4], 4);
@@ -172,10 +171,10 @@ fn image_blocks_take_their_rows_in_the_context() {
         image(2, ImageEncoder::Vision, 3),
         image(2, ImageEncoder::Latent, 2),
     ];
-    let request = Request::new(input.into(), 0, Instant::now(), WINDOW, 0, 0);
+    let request = Request::new(input.into(), 0, Instant::now(), WINDOW, 0);
 
-    assert_eq!(request.all_tokens(), [1, 2, 0, 0, 0, 0, 0, 3, 4]);
-    assert_eq!(request.num_prompt_tokens(), 9);
+    assert_eq!(request.token_ids, [1, 2, 0, 0, 0, 0, 0, 3, 4]);
+    assert_eq!(request.num_prompt_tokens, 9);
     let spans: Vec<(u32, u32)> = request
         .image_spans()
         .map(|(start, rows, _, _)| (start, rows))
@@ -183,6 +182,9 @@ fn image_blocks_take_their_rows_in_the_context() {
     assert_eq!(spans, [(2, 3), (5, 2)]);
 }
 
+/// The stop rules in order: a stop token over the `min_tokens` floor, the token limit
+/// whatever the floor, an end-of-sequence token over the floor unless ignored; what of them
+/// is published.
 #[test]
 fn stop_conditions_follow_their_order_and_the_floor() {
     let mut input = tokens(&[1], 4);
@@ -229,10 +231,12 @@ fn stop_conditions_follow_their_order_and_the_floor() {
     assert_eq!(request.check_stop(EOS, &[EOS]), None, "ignored");
 }
 
+/// The credit covers the bound of every call in flight, the terminal's reserve and the next
+/// call's bound: 4 for a decode, 4 and one per draft for a verification.
 #[test]
 fn the_window_reserves_the_bounds_of_calls_in_flight_and_the_terminal() {
     let mut request = running(tokens(&[1], 8));
-    request.set_event_credit_for_test(13);
+    request.event_credit = 13;
     assert!(request.has_event_room(Phase::Decode));
     assert!(!request.has_event_room(Phase::Verify), "2 + 4 + 16 > 13");
 
@@ -241,11 +245,14 @@ fn the_window_reserves_the_bounds_of_calls_in_flight_and_the_terminal() {
     schedule(&mut request, Phase::Decode, 1, 1);
     assert!(!request.has_event_room(Phase::Decode), "8 + 2 + 4 > 13");
 
-    request.set_completed_for_test(Phase::Decode, 2);
-    request.set_event_credit_for_test(22);
+    request.completed[Phase::Decode.index()] = 2;
+    request.event_credit = 22;
     assert!(request.has_event_room(Phase::Verify));
 }
 
+/// A decode pipelines behind its prompt's last chunk and its decodes within the group's call
+/// window, and not with a multi-token bad word, near its token limit, behind another call, or
+/// under stop strings with a window of unacknowledged outputs.
 #[test]
 fn a_decode_pipelines_within_the_call_window() {
     let groups = [group(0, &[Phase::Prefill, Phase::Decode], 2, 64)];
@@ -266,18 +273,21 @@ fn a_decode_pipelines_within_the_call_window() {
         !request.ready(Phase::Decode, &groups),
         "two calls fill the window"
     );
-    request.set_completed_for_test(Phase::Prefill, 1);
+    request.completed[Phase::Prefill.index()] = 1;
     assert!(request.ready(Phase::Decode, &groups));
 
-    request.set_completed_for_test(Phase::Decode, 1);
+    // Two outputs the daemon's decoder has not passed fill the window of a request with stop
+    // strings.
+    request.completed[Phase::Decode.index()] = 1;
     generate(&mut request, &[5, 6]);
     assert!(!request.ready(Phase::Decode, &groups));
-    request.set_acknowledged_tokens_for_test(1);
+    request.num_acknowledged_tokens = 1;
     assert!(request.ready(Phase::Decode, &groups));
     assert_eq!(request.ready_phases(&groups).next(), Some(Phase::Decode));
 
+    // The calls in flight would reach the limit of 8 with the 2 generated tokens.
     schedule(&mut request, Phase::Decode, 5, 5);
-    request.set_acknowledged_tokens_for_test(2);
+    request.num_acknowledged_tokens = 2;
     assert!(!request.ready(Phase::Decode, &groups));
 
     let mut input = tokens(&[1], 8);
@@ -285,12 +295,15 @@ fn a_decode_pipelines_within_the_call_window() {
     let mut request = running(input);
     schedule(&mut request, Phase::Prefill, 1, 1);
     assert!(!request.ready(Phase::Decode, &groups), "a multi-token word");
-    request.set_completed_for_test(Phase::Prefill, 1);
+    request.completed[Phase::Prefill.index()] = 1;
     assert!(request.ready(Phase::Decode, &groups));
-    request.set_status_for_test(RequestStatus::WaitingForRemoteKvs);
+    request.status = RequestStatus::WaitingForRemoteKvs;
     assert!(!request.ready(Phase::Decode, &groups));
 }
 
+/// A request that transfers computes its prompt and is given no decode or verification
+/// after it, behind its prompt's last chunk or once that chunk's output arrived, so that it
+/// becomes idle and lends its KV; one that does not transfer pipelines its decode.
 #[test]
 fn a_request_that_transfers_decodes_nothing() {
     for phases in [
@@ -305,8 +318,8 @@ fn a_request_that_transfers_decodes_nothing() {
 
         schedule(&mut request, Phase::Prefill, 1, 3);
         assert!(!request.ready(Phase::Decode, &groups));
-        request.set_completed_for_test(Phase::Prefill, 1);
-        request.token_ids_mut_for_test().push(5);
+        request.completed[Phase::Prefill.index()] = 1;
+        request.token_ids.push(5);
         assert!(request.idle());
         assert!(!request.ready(Phase::Decode, &groups));
         assert!(!request.ready(Phase::Verify, &groups));
@@ -318,6 +331,9 @@ fn a_request_that_transfers_decodes_nothing() {
     assert!(request.ready(Phase::Decode, &groups));
 }
 
+/// A speculating deployment verifies instead of decoding, never behind another call, and
+/// refills a draft cache that does not cover the computed tokens; a refill is never the
+/// request's named phase.
 #[test]
 fn a_speculating_request_verifies_alone_and_refills_its_drafts() {
     let phases = [Phase::Prefill, Phase::Decode, Phase::Verify, Phase::Refill];
@@ -336,12 +352,14 @@ fn a_speculating_request_verifies_alone_and_refills_its_drafts() {
         [Phase::Verify]
     );
 
-    request.set_draft_tokens_for_test(3);
+    request.num_draft_tokens = 3;
     assert!(!request.ready(Phase::Refill, &groups));
     schedule(&mut request, Phase::Verify, 1, 2);
     assert!(!request.ready(Phase::Verify, &groups));
 }
 
+/// A verification carries the proposals while the draft cache covers the computed tokens,
+/// one fewer than the tokens left, cut where the banned tokens change.
 #[test]
 fn drafts_stop_where_the_banned_tokens_change() {
     let mut input = tokens(&[1], 8);
@@ -349,37 +367,37 @@ fn drafts_stop_where_the_banned_tokens_change() {
     input.sampling.bad_words_ids = vec![vec![6, 9]];
     let mut request = running(input);
     generate(&mut request, &[4]);
-    *request.spec_token_ids_mut_for_test() = vec![5, 6, 7, 8];
+    request.spec_token_ids = vec![5, 6, 7, 8];
 
     assert_eq!(request.drafts(&[EOS]), 0, "the draft cache is behind");
-    let computed = request.num_computed_tokens();
-    request.set_draft_tokens_for_test(computed);
+    request.num_draft_tokens = request.num_computed_tokens;
+    // The floor of 3 bans the end-of-sequence token after 1 + 1 generated, not after 1 + 2.
     assert_eq!(request.banned(&[EOS], 0, &[5]), [EOS]);
     assert_eq!(request.banned(&[EOS], 0, &[5, 6]), [9]);
     assert_eq!(request.drafts(&[EOS]), 1);
 
-    *request.spec_token_ids_mut_for_test() = vec![5, 5, 5, 5];
+    request.spec_token_ids = vec![5, 5, 5, 5];
     generate(&mut request, &[4, 4]);
-    let computed = request.num_computed_tokens();
-    request.set_draft_tokens_for_test(computed);
+    request.num_draft_tokens = request.num_computed_tokens;
     assert_eq!(request.drafts(&[EOS]), 4);
     generate(&mut request, &[4, 4, 4]);
-    let computed = request.num_computed_tokens();
-    request.set_draft_tokens_for_test(computed);
+    request.num_draft_tokens = request.num_computed_tokens;
     assert_eq!(request.drafts(&[EOS]), 1, "6 generated of 8");
 }
 
+/// A refill starts where the draft cache ends when the state checkpoint there is kept, from
+/// 0 otherwise, and a chunk that stops short ends on a checkpoint boundary.
 #[test]
 fn a_refill_continues_from_a_kept_checkpoint_in_whole_blocks() {
     let mut request = running(tokens(&[1; 300], 8));
-    request.set_computed_tokens_for_test(300);
-    request.set_draft_tokens_for_test(128);
-    request.set_blocks_for_test(vec![Blocks {
+    request.num_computed_tokens = 300;
+    request.num_draft_tokens = 128;
+    request.blocks = vec![Blocks {
         first: 1,
         shared: 2,
         end: 2,
         asked: 2,
-    }]);
+    }];
     let state = Some((0, 64));
 
     assert_eq!(request.refill_start(state), 128);
@@ -388,11 +406,14 @@ fn a_refill_continues_from_a_kept_checkpoint_in_whole_blocks() {
     assert_eq!(request.refill_chunk(50, state), 0);
     assert_eq!(request.refill_chunk(100, None), 100);
 
-    request.blocks_mut_for_test()[0].first = 2;
+    request.blocks[0].first = 2;
     assert_eq!(request.refill_start(state), 0);
     assert_eq!(request.refill_chunk(100, state), 64);
 }
 
+/// A chunk takes a vision block whole when the limit holds it or the block starts it, and
+/// ends before a block it cannot take or whose output the request lacks; a latent block is a
+/// chunk of its own.
 #[test]
 fn a_chunk_takes_vision_blocks_whole_or_ends_before_them() {
     let mut input = tokens(&[1; 10], 4);
@@ -403,28 +424,32 @@ fn a_chunk_takes_vision_blocks_whole_or_ends_before_them() {
     ];
     let mut request = running(input);
     let held = |index: usize| (Key([index as u8; 32]), Some(index as u32));
-    *request.encodings_mut_for_test() = vec![held(0), held(1), held(2)];
+    request.encodings = vec![held(0), held(1), held(2)];
 
-    assert_eq!(request.num_prompt_tokens(), 19);
+    // Text 0..4, block 4..7, text 7..11, block 11..15, text 15..16, block 16..18, text 18..19.
+    assert_eq!(request.num_prompt_tokens, 19);
     assert_eq!(request.clip_to_images(5), 4);
     assert_eq!(request.clip_to_images(8), 8);
     assert_eq!(request.clip_to_images(12), 11);
     assert_eq!(request.clip_to_images(19), 16, "before the latent block");
 
-    request.set_computed_tokens_for_test(4);
+    request.num_computed_tokens = 4;
     assert_eq!(
         request.clip_to_images(2),
         3,
         "a block that starts the chunk"
     );
-    request.set_computed_tokens_for_test(16);
+    request.num_computed_tokens = 16;
     assert_eq!(request.clip_to_images(3), 2, "a latent block alone");
 
-    request.encodings_mut_for_test()[1].1 = None;
-    request.set_computed_tokens_for_test(7);
+    request.encodings[1].1 = None;
+    request.num_computed_tokens = 7;
     assert_eq!(request.clip_to_images(10), 4);
 }
 
+/// An image is encoded before the chunk that reaches it, within the widest chunk of the text
+/// computed, and the prefill waits only for a block at its start; the encodings counted stay
+/// as they complete.
 #[test]
 fn an_image_is_encoded_ahead_of_the_chunk_that_reaches_it() {
     let groups = [group(
@@ -446,7 +471,7 @@ fn an_image_is_encoded_ahead_of_the_chunk_that_reaches_it() {
     assert_eq!(request.clip_to_images(20), 12);
 
     schedule(&mut request, Phase::Prefill, 1, 8);
-    request.set_completed_for_test(Phase::Prefill, 1);
+    request.completed[Phase::Prefill.index()] = 1;
     assert!(request.ready(Phase::VisionEncode, &groups));
     assert_eq!(
         request.ready_phases(&groups).next(),
@@ -454,7 +479,7 @@ fn an_image_is_encoded_ahead_of_the_chunk_that_reaches_it() {
     );
 
     schedule(&mut request, Phase::Prefill, 1, 4);
-    request.set_completed_for_test(Phase::Prefill, 2);
+    request.completed[Phase::Prefill.index()] = 2;
     assert!(
         !request.ready(Phase::Prefill, &groups),
         "the block lacks its output"
@@ -462,13 +487,16 @@ fn an_image_is_encoded_ahead_of_the_chunk_that_reaches_it() {
 
     schedule(&mut request, Phase::VisionEncode, 1, 0);
     assert!(!request.ready(Phase::VisionEncode, &groups));
-    request.set_completed_for_test(Phase::VisionEncode, 1);
-    *request.encodings_mut_for_test() = vec![(Key([0; 32]), Some(0))];
+    request.completed[Phase::VisionEncode.index()] = 1;
+    request.encodings = vec![(Key([0; 32]), Some(0))];
     assert_eq!(request.needed(Phase::VisionEncode, &groups), 1);
     assert!(!request.ready(Phase::VisionEncode, &groups));
     assert!(request.ready(Phase::Prefill, &groups));
 }
 
+/// A token request is refused, with its message, when no group holds a KV cache, when one
+/// prefill cannot write its vision blocks within a step, when the groups do not serve what it
+/// needs, and beyond the generation limits.
 #[test]
 fn a_token_request_is_validated_against_the_deployment() {
     let mut bench = bench(1024);
@@ -482,7 +510,7 @@ fn a_token_request_is_validated_against_the_deployment() {
         Err("generation request requires worker KV resources".to_owned())
     );
 
-    scheduler.groups[0].capacity_mut().kv_cache = Some(KvCacheConfig::default());
+    scheduler.groups[0].capacity.kv_cache = Some(KvCacheConfig::default());
     scheduler.config.max_num_batched_tokens = 8;
     assert_eq!(
         scheduler.validate(&request),
@@ -522,226 +550,4 @@ fn a_token_request_is_validated_against_the_deployment() {
                 .to_owned()
         )
     );
-}
-
-impl super::Request {
-    /// A running token request with id `id`, 3 prompt tokens, and default test state.
-    pub(crate) fn for_test(id: u64) -> Self {
-        let input = proto::request::GenerationRequest {
-            trace: 0,
-            request_id: proto::request::RequestId(id),
-            prompt_token_ids: vec![1, 2, 3],
-            multimodal_inputs: Default::default(),
-            sampling: Default::default(),
-            max_und_tokens: 4,
-            stop_strings: Vec::new(),
-            stop_token_ids: Vec::new(),
-            priority: 0,
-            cache: Default::default(),
-            include_stop_token: false,
-            generated_token_ids: Vec::new(),
-            adapter: 0,
-            transfer: false,
-            lend: None,
-        };
-        let mut req = Self::new(
-            input.into(),
-            0,
-            std::time::Instant::now(),
-            std::num::NonZeroU32::new(64).unwrap(),
-            0,
-            0,
-        );
-        req.status = super::RequestStatus::Running;
-        req.queued = false;
-        req.blocks = vec![super::Blocks::default()];
-        req
-    }
-
-    pub(crate) fn set_id_for_test(&mut self, id: proto::request::RequestId) {
-        self.id = id;
-    }
-
-    pub(crate) fn set_status_for_test(&mut self, status: super::RequestStatus) {
-        self.status = status;
-    }
-
-    pub(crate) fn set_queued_for_test(&mut self, queued: bool) {
-        self.queued = queued;
-    }
-
-    pub(crate) fn set_pending_for_test(&mut self, pending: u32) {
-        self.pending = pending;
-    }
-
-    pub(crate) fn set_all_placements_for_test(
-        &mut self,
-        placement: [Option<storage::runtime::GroupId>; crate::batch::Phase::COUNT],
-    ) {
-        self.placement = placement;
-    }
-
-    pub(crate) fn set_attachments_for_test(
-        &mut self,
-        attachments: Vec<(
-            storage::runtime::GroupId,
-            storage::runtime::OwnerId,
-            u32,
-            bool,
-        )>,
-    ) {
-        self.attachments = attachments;
-    }
-
-    pub(crate) fn set_blocks_for_test(&mut self, blocks: Vec<super::Blocks>) {
-        self.blocks = blocks;
-    }
-
-    pub(crate) fn blocks_mut_for_test(&mut self) -> &mut Vec<super::Blocks> {
-        &mut self.blocks
-    }
-
-    pub(crate) fn keys_mut_for_test(&mut self) -> &mut Vec<Vec<storage::Key>> {
-        &mut self.keys
-    }
-
-    pub(crate) fn encodings_mut_for_test(&mut self) -> &mut Vec<(storage::Key, Option<u32>)> {
-        &mut self.encodings
-    }
-
-    pub(crate) fn crossings_mut_for_test(
-        &mut self,
-    ) -> &mut Vec<(u32, storage::runtime::GroupId, u8, Option<bool>)> {
-        &mut self.crossings
-    }
-
-    pub(crate) fn token_ids_mut_for_test(&mut self) -> &mut Vec<u32> {
-        &mut self.token_ids
-    }
-
-    pub(crate) fn spec_token_ids_mut_for_test(&mut self) -> &mut Vec<u32> {
-        &mut self.spec_token_ids
-    }
-
-    pub(crate) fn input_mut_for_test(&mut self) -> &mut proto::request::Request {
-        &mut self.input
-    }
-
-    pub(crate) fn set_prompt_tokens_for_test(&mut self, count: u32) {
-        self.num_prompt_tokens = count;
-    }
-
-    pub(crate) fn set_computed_tokens_for_test(&mut self, count: u32) {
-        self.num_computed_tokens = count;
-    }
-
-    pub(crate) fn set_cached_tokens_for_test(&mut self, count: u32) {
-        self.num_cached_tokens = count;
-    }
-
-    pub(crate) fn set_host_tokens_for_test(&mut self, count: u32) {
-        self.num_host_tokens = count;
-    }
-
-    pub(crate) fn set_draft_tokens_for_test(&mut self, count: u32) {
-        self.num_draft_tokens = count;
-    }
-
-    pub(crate) fn set_live_for_test(&mut self, live: u32, live_asked: u32) {
-        self.live = live;
-        self.live_asked = live_asked;
-    }
-
-    pub(crate) fn set_encoded_inputs_for_test(&mut self, count: u32) {
-        self.num_encoded_inputs = count;
-    }
-
-    pub(crate) fn set_acknowledged_tokens_for_test(&mut self, count: u32) {
-        self.num_acknowledged_tokens = count;
-    }
-
-    pub(crate) fn set_event_credit_for_test(&mut self, credit: u32) {
-        self.event_credit = credit;
-    }
-
-    pub(crate) fn set_last_progress_for_test(&mut self, at: std::time::Instant) {
-        self.last_progress = at;
-    }
-
-    pub(crate) fn set_scheduled_for_test(&mut self, phase: crate::batch::Phase, count: u32) {
-        self.scheduled[phase.index()] = count;
-    }
-
-    pub(crate) fn set_completed_for_test(&mut self, phase: crate::batch::Phase, count: u32) {
-        self.completed[phase.index()] = count;
-    }
-
-    pub(crate) fn set_terminal_for_test(&mut self, terminal: Option<proto::request::Event>) {
-        self.terminal = terminal;
-    }
-
-    pub(crate) fn set_plan_for_test(&mut self, plan: Option<[u32; crate::batch::Phase::COUNT]>) {
-        self.plan = plan;
-    }
-
-    pub(crate) fn attachments_mut_for_test(
-        &mut self,
-    ) -> &mut Vec<(
-        storage::runtime::GroupId,
-        storage::runtime::OwnerId,
-        u32,
-        bool,
-    )> {
-        &mut self.attachments
-    }
-
-    pub(crate) fn early_for_test(&self) -> &[(crate::batch::Phase, u32)] {
-        &self.early
-    }
-
-    pub(crate) fn blocks_for_test(&self) -> &[super::Blocks] {
-        &self.blocks
-    }
-
-    pub(crate) fn keys_for_test(&self) -> &[Vec<storage::Key>] {
-        &self.keys
-    }
-
-    pub(crate) fn encodings_for_test(&self) -> &[(storage::Key, Option<u32>)] {
-        &self.encodings
-    }
-
-    pub(crate) fn crossings_for_test(
-        &self,
-    ) -> &[(u32, storage::runtime::GroupId, u8, Option<bool>)] {
-        &self.crossings
-    }
-
-    pub(crate) fn spec_token_ids_for_test(&self) -> &[u32] {
-        &self.spec_token_ids
-    }
-
-    pub(crate) fn terminal_for_test(&self) -> Option<&proto::request::Event> {
-        self.terminal.as_ref()
-    }
-
-    pub(crate) fn placement_for_test(
-        &self,
-    ) -> &[Option<storage::runtime::GroupId>; crate::batch::Phase::COUNT] {
-        &self.placement
-    }
-
-    pub(crate) fn placement_mut_for_test(
-        &mut self,
-    ) -> &mut [Option<storage::runtime::GroupId>; crate::batch::Phase::COUNT] {
-        &mut self.placement
-    }
-
-    pub(crate) fn scheduled_mut_for_test(&mut self) -> &mut [u32; crate::batch::Phase::COUNT] {
-        &mut self.scheduled
-    }
-
-    pub(crate) fn completed_mut_for_test(&mut self) -> &mut [u32; crate::batch::Phase::COUNT] {
-        &mut self.completed
-    }
 }

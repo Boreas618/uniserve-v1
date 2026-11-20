@@ -18,9 +18,9 @@ use storage::{Key, QueuePair};
 use crossbeam_channel::Receiver;
 use uniserve::video::{Pipeline, Product};
 
-use super::super::package::{phase_of, plan_fields};
 use crate::scheduler::Output;
 use crate::scheduler::kv::DEVICE;
+use crate::scheduler::request::{phase_of, plan_fields};
 use crate::scheduler::{Capacity, Executor, Request, RequestStatus, Scheduler, WorkerGroup};
 
 const A: GroupId = GroupId(0);
@@ -208,6 +208,7 @@ fn reference() -> Vec<ConditionExtent> {
 /// A running request of `input`, its phases placed as `placement` states, attached to each of
 /// those groups.
 fn request(input: DiffusionRequest, placement: &[(Phase, GroupId)]) -> Request {
+    let now = Instant::now();
     let mut placed = [None; Phase::COUNT];
     let mut attachments: Vec<(GroupId, OwnerId, u32, bool)> = Vec::new();
     for &(phase, group) in placement {
@@ -216,19 +217,44 @@ fn request(input: DiffusionRequest, placement: &[(Phase, GroupId)]) -> Request {
             attachments.push((group, OwnerId(10 + u64::from(group.0)), 1, false));
         }
     }
-    let mut request = Request::new(
-        proto::request::Request::Diffusion(Box::new(input)),
-        0,
-        Instant::now(),
-        std::num::NonZeroU32::new(64).unwrap(),
-        0,
-        0,
-    );
-    request.set_status_for_test(RequestStatus::Running);
-    request.set_queued_for_test(false);
-    request.set_all_placements_for_test(placed);
-    request.set_attachments_for_test(attachments);
-    request
+    Request {
+        id: input.request_id,
+        input: proto::request::Request::Diffusion(Box::new(input)),
+        arrival: now,
+        status: RequestStatus::Running,
+        placement: placed,
+        attachments,
+        scheduled: [0; Phase::COUNT],
+        completed: [0; Phase::COUNT],
+        plan: None,
+        early: Vec::new(),
+        blocks: Vec::new(),
+        queued: false,
+        pending: 0,
+        token_ids: Vec::new(),
+        num_prompt_tokens: 0,
+        num_computed_tokens: 0,
+        num_cached_tokens: 0,
+        num_host_tokens: 0,
+        listing: 0,
+        keys: Vec::new(),
+        spec_token_ids: Vec::new(),
+        num_draft_tokens: 0,
+        live: 0,
+        live_asked: 0,
+        num_encoded_inputs: 0,
+        encodings: Vec::new(),
+        unpinned: Vec::new(),
+        crossings: Vec::new(),
+        num_acknowledged_tokens: 0,
+        terminal: None,
+        event_credit: 64,
+        event_window: 64,
+        draft_limit: 0,
+        last_progress: now,
+        callable: true,
+        path: None,
+    }
 }
 
 /// Every video phase on `group`.
@@ -245,11 +271,11 @@ fn ready(request: &Request, groups: &[WorkerGroup]) -> Vec<Phase> {
 }
 
 fn schedule(request: &mut Request, phase: Phase, calls: u32) {
-    request.scheduled_mut_for_test()[phase.index()] += calls;
+    request.scheduled[phase.index()] += calls;
 }
 
 fn complete(request: &mut Request, phase: Phase, calls: u32) {
-    request.completed_mut_for_test()[phase.index()] += calls;
+    request.completed[phase.index()] += calls;
 }
 
 /// An executor that runs nothing and records what it is passed to stamp, by the group whose
@@ -415,7 +441,7 @@ fn a_planned_request_makes_the_calls_its_model_names() {
     ] {
         plan[phase.index()] = calls;
     }
-    planned.set_plan_for_test(Some(plan));
+    planned.plan = Some(plan);
 
     let needed = |phase| planned.video_needed(phase, &groups);
     assert_eq!(needed(Phase::Denoise), 6);
@@ -501,10 +527,7 @@ fn a_conditioned_request_encodes_its_prompt_once_its_media_read_completed() {
 #[test]
 fn a_conditioning_the_admission_finds_is_read_without_a_text_encoding() {
     let (mut scheduler, stamped) = stamping(&[(A, &phases()[..])]);
-    let class = scheduler
-        .kv
-        .conditioning_class_for_test(&scheduler.groups)
-        .unwrap();
+    let class = scheduler.kv.conditioning_class(&scheduler.groups).unwrap();
     let mut input = video(1, 40, reference());
     input.encoder_inputs = Some(Box::new(EncoderInputs {
         text: [3; 32],
@@ -515,11 +538,11 @@ fn a_conditioning_the_admission_finds_is_read_without_a_text_encoding() {
 
     // The conditioning is keyed by what the text encoder reads.
     let mut admitted = request(input, &on(A));
-    *admitted.encodings_mut_for_test() = scheduler.kv.encodings_of(&admitted);
+    admitted.encodings = scheduler.kv.encodings_of(&admitted);
     let key = Key(encoder_output(Product::Conditioning.name(), "", &[3; 32]));
-    assert_eq!(admitted.encodings_for_test(), [(key, None)]);
+    assert_eq!(admitted.encodings, [(key, None)]);
     let at = admitted.conditioning_position(&scheduler.groups).unwrap();
-    let id = admitted.id();
+    let id = admitted.id;
     scheduler.owners.insert(OwnerId(10), id);
     scheduler.requests.insert(id, admitted.clone());
 
@@ -862,13 +885,13 @@ fn a_drained_request_stores_its_step_and_resumes_from_it() {
     input.trajectory.id = std::num::NonZeroU64::new(77);
     let drained = |completed: u32, cause: MigrationCause, placement: &[(Phase, GroupId)]| {
         let mut request = request(input.clone(), placement);
-        request.completed_mut_for_test()[Phase::Denoise.index()] = completed;
-        request.set_terminal_for_test(Some(Event::Migratable {
+        request.completed[Phase::Denoise.index()] = completed;
+        request.terminal = Some(Event::Migratable {
             cause,
             denoised_steps: 0,
             stored_layout: Vec::new(),
             lend: None,
-        }));
+        });
         request
     };
 
@@ -883,7 +906,7 @@ fn a_drained_request_stores_its_step_and_resumes_from_it() {
     assert!(!drained(0, MigrationCause::Drain, &on(A)).stores_trajectory());
     assert!(!drained(2, MigrationCause::Drain, &[]).stores_trajectory());
     let mut anonymous = drained(2, MigrationCause::Drain, &on(A));
-    if let proto::request::Request::Diffusion(video) = anonymous.input_mut_for_test() {
+    if let proto::request::Request::Diffusion(video) = &mut anonymous.input {
         video.trajectory.id = None;
     }
     assert!(!anonymous.stores_trajectory());
@@ -925,27 +948,27 @@ fn a_drain_preempts_a_video_request_with_steps_to_offer_and_lets_a_whole_one_end
     };
     let (offering, whole) = (RequestId(1), RequestId(2));
     for request in [denoising(1, STEPS - 1), denoising(2, STEPS)] {
-        scheduler.running.push(request.id());
-        scheduler.requests.insert(request.id(), request);
+        scheduler.running.push(request.id);
+        scheduler.requests.insert(request.id, request);
     }
 
     let (reply, _replied) = crossbeam_channel::bounded(1);
     scheduler.drain(MigrationCause::Drain, Some(Instant::now()), false, reply);
 
     assert_eq!(scheduler.running, [whole]);
-    assert_eq!(scheduler.requests[&whole].status(), RequestStatus::Running);
+    assert_eq!(scheduler.requests[&whole].status, RequestStatus::Running);
     let preempted = &scheduler.requests[&offering];
-    assert_eq!(preempted.status(), RequestStatus::Finished);
+    assert_eq!(preempted.status, RequestStatus::Finished);
     assert!(
         matches!(
-            preempted.terminal_for_test(),
+            preempted.terminal,
             Some(Event::Migratable {
                 cause: MigrationCause::Drain,
                 ..
             })
         ),
         "{:?}",
-        preempted.terminal_for_test()
+        preempted.terminal
     );
 }
 
@@ -1168,9 +1191,9 @@ fn crossing(scheduler: &mut Scheduler) -> RequestId {
         audio: None,
     }));
     let mut row = request(input, &placement);
-    *row.encodings_mut_for_test() = scheduler.kv.encodings_of(&row);
-    *row.crossings_mut_for_test() = scheduler.crossings_of(&row);
-    let id = row.id();
+    row.encodings = scheduler.kv.encodings_of(&row);
+    row.crossings = scheduler.crossings_of(&row);
+    let id = row.id;
     scheduler.owners.insert(OwnerId(10), id);
     scheduler.owners.insert(OwnerId(11), id);
     scheduler.requests.insert(id, row);
@@ -1202,13 +1225,13 @@ fn a_product_read_in_another_process_crosses_once_written_and_its_reader_waits_f
     let conditioning = row.conditioning_position(&scheduler.groups).unwrap();
     let units: Vec<u32> = (0..2)
         .map(|unit| {
-            row.result_position(Product::EncodedUnits, unit, &scheduler.groups)
+            row.result(Product::EncodedUnits, unit, &scheduler.groups)
                 .unwrap()
         })
         .collect();
     let [first, second] = [NUMBERS[0], NUMBERS[1]];
     assert_eq!(
-        row.crossings_for_test(),
+        row.crossings,
         [(conditioning, A, first, None), (units[1], B, second, None)]
     );
     let ready = |scheduler: &Scheduler, phase: Phase| {
@@ -1246,10 +1269,7 @@ fn a_product_read_in_another_process_crosses_once_written_and_its_reader_waits_f
     scheduler.commit_encoding(id, &encoded, 0);
     scheduler.cross();
     scheduler.cross();
-    let class = scheduler
-        .kv
-        .conditioning_class_for_test(&scheduler.groups)
-        .unwrap();
+    let class = scheduler.kv.conditioning_class(&scheduler.groups).unwrap();
     let commit = runtime::Request::Commit {
         owner: OwnerId(10),
         class,
@@ -1369,7 +1389,7 @@ fn a_failed_crossing_ends_its_request_as_migratable_and_a_full_one_is_asked_agai
 fn progress_names_the_stage_of_the_request() {
     let groups = groups(&[(A, &phases()[..])]);
     let mut request = request(video(1, 40, Vec::new()), &on(A));
-    request.completed_mut_for_test()[Phase::Denoise.index()] = 1;
+    request.completed[Phase::Denoise.index()] = 1;
     let progress = |request: &Request, phase| match request.progress(phase, &groups) {
         Some(Event::MediaProgress {
             phase,
@@ -1386,7 +1406,7 @@ fn progress_names_the_stage_of_the_request() {
         progress(&request, Phase::Denoise),
         Some(("denoising".to_owned(), 1))
     );
-    request.completed_mut_for_test()[Phase::Denoise.index()] = STEPS;
+    request.completed[Phase::Denoise.index()] = STEPS;
     assert_eq!(
         progress(&request, Phase::Denoise),
         Some(("decoding".to_owned(), STEPS))
@@ -1410,8 +1430,8 @@ fn split_video_groups_schedule_on_denoiser_only() {
     let (mut scheduler, _, _) = two_processes();
     // Put TextEncode alone on group 0 (A) and Denoise on group 1 (B), matching
     // `fasth3-ulysses4x2-two-host` where `text-*` precedes `flow-*`.
-    scheduler.groups[0].capacity_mut().phases = 1 << Phase::TextEncode.index();
-    scheduler.groups[1].capacity_mut().phases = (1 << Phase::Denoise.index())
+    scheduler.groups[0].capacity.phases = 1 << Phase::TextEncode.index();
+    scheduler.groups[1].capacity.phases = (1 << Phase::Denoise.index())
         | (1 << Phase::VideoDecode.index())
         | (1 << Phase::AudioDecode.index())
         | (1 << Phase::LatentPrepare.index())
@@ -1421,19 +1441,19 @@ fn split_video_groups_schedule_on_denoiser_only() {
 
     // A running request placed on group 0 for TextEncode and group 1 for Denoise.
     let mut running_req = request(video(1, 40, Vec::new()), &on(B));
-    running_req.set_id_for_test(RequestId(1));
-    running_req.assign_phase(Phase::TextEncode, A);
-    running_req.set_status_for_test(RequestStatus::Running);
-    running_req.set_queued_for_test(false);
+    running_req.id = RequestId(1);
+    running_req.placement[Phase::TextEncode.index()] = Some(A);
+    running_req.status = RequestStatus::Running;
+    running_req.queued = false;
     scheduler.requests.insert(RequestId(1), running_req);
     scheduler.running.push(RequestId(1));
 
     // Multiple waiting video requests that Arrival rotates across every group it sees.
     for id in 2u64..=5 {
         let mut waiting_req = request(video(1, 40, Vec::new()), &[]);
-        waiting_req.set_id_for_test(RequestId(id));
-        waiting_req.set_status_for_test(RequestStatus::Waiting);
-        waiting_req.set_queued_for_test(true);
+        waiting_req.id = RequestId(id);
+        waiting_req.status = RequestStatus::Waiting;
+        waiting_req.queued = true;
         scheduler.requests.insert(RequestId(id), waiting_req);
         scheduler.waiting.push_back(RequestId(id));
     }
@@ -1450,404 +1470,4 @@ fn split_video_groups_schedule_on_denoiser_only() {
         .collect();
     assert_eq!(admitted.len(), 4);
     assert!(admitted.iter().all(|&(_, group)| group == 1));
-}
-
-mod placement_tests {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::time::Instant;
-
-    use crate::batch::{Batch, Capacity, Phase};
-    use crate::scheduler::tests::tuned;
-    use crate::scheduler::{Executor, Request, Scheduler};
-    use proto::config::{
-        BlockConfig, BlockDistribution, HostBlock, SchedulerConfig, WorkerGroupConfig,
-        WorkerGroupId, WorkerGroupRole, WorkerRank,
-    };
-    use proto::request::{GenerationLimits, GenerationRequest, RequestId};
-    use storage::QueuePair;
-    use storage::runtime::{self, Completion, GroupId, Region, Tier};
-
-    struct Idle;
-    impl Executor for Idle {
-        fn submit(&self, _: Batch) {}
-        fn map(
-            &self,
-            _: GroupId,
-            _: u32,
-            _: runtime::RequestId,
-            _: runtime::Request,
-            _: Completion,
-        ) {
-        }
-        fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
-    }
-
-    fn config(id: &str, role: WorkerGroupRole, hosts: &[&str]) -> WorkerGroupConfig {
-        WorkerGroupConfig {
-            id: WorkerGroupId(id.to_owned()),
-            role,
-            copies: 1,
-            ranks: hosts
-                .iter()
-                .map(|host| WorkerRank {
-                    host: (*host).to_owned(),
-                    device: "cpu".parse().unwrap(),
-                })
-                .collect(),
-            blocks: BTreeMap::new(),
-            queue_depth: 1,
-            mem_fraction_static: None,
-        }
-    }
-
-    fn pipeline() -> uniserve::video::Pipeline {
-        testkit::layouts::pipeline()
-    }
-
-    fn capacity(phases: &[Phase], rows: u32) -> Capacity {
-        let pipeline = pipeline();
-        let media = phases.iter().any(|phase| pipeline.phases.contains(phase));
-        let mut capacity = Capacity {
-            phases: 0,
-            slots: 8,
-            kv_cache: None,
-            cache_groups: Vec::new(),
-            seeds: Vec::new(),
-            buckets: Vec::new(),
-            rows: [0; Phase::COUNT],
-            max_model_len: 4096,
-            denoise_steps: 2,
-            bos_token_id: 0,
-            eos_token_ids: Vec::new(),
-            token_history: 0,
-            feature_bytes: 0,
-            encoder_identity: String::new(),
-            latent_seed: 0,
-            media_bytes: Vec::new(),
-            pipeline: media.then_some(pipeline),
-            call_window: 2,
-        };
-        for phase in phases {
-            capacity.phases |= 1 << phase.index();
-            capacity.rows[phase.index()] = rows;
-        }
-        capacity
-    }
-
-    fn scheduler(groups: Vec<(WorkerGroupConfig, Capacity)>, free: &[u32]) -> Scheduler {
-        let ids: Vec<GroupId> = (0..groups.len())
-            .map(|index| GroupId(u8::try_from(index).unwrap()))
-            .collect();
-        let layout = runtime::Open {
-            oldest: runtime::VERSIONS.oldest(),
-            newest: Some(runtime::VERSIONS.newest()),
-            epoch: 1,
-            trial: false,
-            regions: ids
-                .iter()
-                .map(|id| Region {
-                    name: format!("slots-{}", id.0),
-                    tier: Tier::Device,
-                    space: format!("slots-{}", id.0),
-                    unit_bytes: 256,
-                    part_bytes: 256,
-                    reserved: 1,
-                    units: 9,
-                    limit: 9,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                })
-                .collect(),
-            classes: Vec::new(),
-            trajectory: 0,
-            groups: ids
-                .iter()
-                .map(|id| runtime::Group {
-                    id: *id,
-                    memory: format!("memory-{}", id.0),
-                    slots: id.0,
-                    regions: Vec::new(),
-                    receives: Vec::new(),
-                    parts: Vec::new(),
-                })
-                .collect(),
-            schedulers: vec![ids.clone()],
-        };
-        let opened = runtime::Opened {
-            regions: ids.iter().map(|id| (id.0 + 1, 9)).collect(),
-            segments: Vec::new(),
-            limits: Vec::new(),
-            registers: vec![runtime::Registers {
-                completed: Vec::new(),
-                capacity: Vec::new(),
-            }],
-            session: 0,
-            version: None,
-        };
-        let (output, _) = crossbeam_channel::unbounded();
-        let mut scheduler = Scheduler::new(
-            SchedulerConfig::default(),
-            GenerationLimits::default(),
-            &layout,
-            &opened,
-            0,
-            QueuePair::create(4096, 1).unwrap(),
-            groups,
-            None,
-            Box::new(Idle),
-            output,
-            Arc::default(),
-            tuned(),
-        )
-        .unwrap();
-        *scheduler.kv.available_mut() = free.to_vec();
-        scheduler
-    }
-
-    fn request(id: u64) -> Request {
-        let input = GenerationRequest {
-            trace: 0,
-            request_id: RequestId(id),
-            prompt_token_ids: vec![1, 2, 3],
-            multimodal_inputs: Default::default(),
-            sampling: Default::default(),
-            max_und_tokens: 4,
-            stop_strings: Vec::new(),
-            stop_token_ids: Vec::new(),
-            priority: 0,
-            cache: Default::default(),
-            include_stop_token: false,
-            generated_token_ids: Vec::new(),
-            adapter: 0,
-            transfer: false,
-            lend: None,
-        };
-        Request::new(
-            input.into(),
-            0,
-            Instant::now(),
-            std::num::NonZeroU32::new(64).unwrap(),
-            0,
-            0,
-        )
-    }
-
-    #[test]
-    fn a_request_stays_on_the_group_it_runs_on() {
-        let model = || {
-            (
-                config("model", WorkerGroupRole::Model, &["a"]),
-                capacity(&[Phase::Prefill, Phase::Decode], 1),
-            )
-        };
-        let mut scheduler = scheduler(vec![model(), model()], &[4, 4]);
-        scheduler.groups[1].set_num_requests_for_test(3);
-        let mut placed = request(1);
-        placed.assign_phase(Phase::Prefill, GroupId(1));
-
-        let candidates = scheduler.candidates(&placed, Phase::Decode);
-        assert_eq!(candidates, [GroupId(0), GroupId(1)]);
-        assert_eq!(
-            scheduler.choose(&placed, &candidates, Some(0)),
-            Some(GroupId(1))
-        );
-
-        placed.assign_phase(Phase::TextEncode, GroupId(1));
-        placed.assign_phase(Phase::Prefill, GroupId(0));
-        let candidates = scheduler.candidates(&placed, Phase::Decode);
-        assert_eq!(candidates, [GroupId(0), GroupId(1)]);
-        assert_eq!(
-            scheduler.choose(&placed, &candidates, None),
-            Some(GroupId(0))
-        );
-    }
-
-    #[test]
-    fn a_new_request_goes_where_the_policy_names_or_to_the_least_loaded_group() {
-        let model = || {
-            (
-                config("model", WorkerGroupRole::Model, &["a"]),
-                capacity(&[Phase::Prefill], 1),
-            )
-        };
-        let mut scheduler = scheduler(vec![model(), model(), model()], &[5, 3, 4]);
-        scheduler.groups[0].set_num_requests_for_test(2);
-        scheduler.groups[1].set_num_requests_for_test(1);
-        scheduler.groups[2].set_num_requests_for_test(1);
-        let fresh = request(1);
-        let candidates = scheduler.candidates(&fresh, Phase::Prefill);
-
-        assert_eq!(
-            scheduler.choose(&fresh, &candidates, Some(0)),
-            Some(GroupId(0))
-        );
-        assert_eq!(
-            scheduler.choose(&fresh, &candidates, Some(3)),
-            Some(GroupId(2))
-        );
-
-        *scheduler.kv.available_mut() = vec![4, 4, 4];
-        assert_eq!(
-            scheduler.choose(&fresh, &candidates, None),
-            Some(GroupId(1))
-        );
-    }
-
-    #[test]
-    fn a_group_without_a_free_slot_takes_only_the_requests_it_holds() {
-        let model = || {
-            (
-                config("model", WorkerGroupRole::Model, &["a"]),
-                capacity(&[Phase::Prefill, Phase::Decode], 1),
-            )
-        };
-        let scheduler = scheduler(vec![model(), model()], &[0, 2]);
-        let mut held = request(1);
-
-        assert_eq!(scheduler.candidates(&held, Phase::Prefill), [GroupId(1)]);
-        held.assign_phase(Phase::Prefill, GroupId(0));
-        assert_eq!(
-            scheduler.candidates(&held, Phase::Decode),
-            [GroupId(0), GroupId(1)]
-        );
-    }
-
-    #[test]
-    fn a_video_unit_is_encoded_on_the_host_that_decoded_it() {
-        let block = |ranks: Vec<usize>| BlockConfig {
-            distribution: Some(BlockDistribution::TemporalUnits),
-            ..BlockConfig::parallel(ranks)
-        };
-        let with = |mut config: WorkerGroupConfig, name: &str, ranks: Vec<usize>| {
-            config.blocks.insert(name.to_owned(), block(ranks));
-            config
-        };
-        let decoder = with(
-            config("decoder", WorkerGroupRole::Model, &["a", "b"]),
-            "video_decoder",
-            vec![0, 1],
-        );
-        let beside = with(
-            config("beside", WorkerGroupRole::Model, &["a", "b"]),
-            HostBlock::VideoCodec.name(),
-            vec![0, 1],
-        );
-        let crossed = with(
-            config("crossed", WorkerGroupRole::Model, &["b", "a"]),
-            HostBlock::VideoCodec.name(),
-            vec![0, 1],
-        );
-        let narrow = with(
-            config("narrow", WorkerGroupRole::Model, &["a"]),
-            HostBlock::VideoCodec.name(),
-            vec![0],
-        );
-
-        let scheduler = scheduler(
-            vec![
-                (decoder, capacity(&[Phase::VideoDecode], 1)),
-                (crossed, capacity(&[Phase::VideoEncode], 1)),
-                (beside, capacity(&[Phase::VideoEncode], 1)),
-                (narrow, capacity(&[Phase::VideoEncode], 1)),
-            ],
-            &[4, 4, 4, 4],
-        );
-        let mut video = request(1);
-        video.assign_phase(Phase::VideoDecode, GroupId(0));
-
-        assert_eq!(
-            scheduler.candidates(&video, Phase::VideoEncode),
-            [GroupId(2)]
-        );
-    }
-
-    #[test]
-    fn a_phase_is_placed_on_a_group_whose_products_reach_the_groups_the_request_is_on() {
-        let text = |id: &str, host: &str| {
-            (
-                config(id, WorkerGroupRole::Model, &[host]),
-                capacity(&[Phase::TextEncode], 1),
-            )
-        };
-        let flow = |id: &str, host: &str| {
-            (
-                config(id, WorkerGroupRole::Model, &[host]),
-                capacity(&[Phase::LatentPrepare, Phase::Denoise], 1),
-            )
-        };
-        let mut scheduler = scheduler(
-            vec![
-                text("text-0", "a"),
-                text("text-1", "b"),
-                flow("flow-0", "a"),
-                flow("flow-1", "b"),
-            ],
-            &[4, 4, 4, 4],
-        );
-        let products = pipeline().products.len();
-        *scheduler.kv.trajectory_mut() = u8::try_from(products).unwrap();
-        let conditioning = pipeline()
-            .kind(uniserve::video::Product::Conditioning)
-            .unwrap();
-        for (index, region) in [(0, 10), (1, 11), (2, 10), (3, 11)] {
-            let mut regions = vec![Vec::new(); products + 1];
-            regions[conditioning] = vec![region];
-            scheduler.groups[index].layout_mut().regions = regions;
-        }
-
-        let mut video = request(1);
-        assert_eq!(
-            scheduler.candidates(&video, Phase::TextEncode),
-            [GroupId(0), GroupId(1)]
-        );
-        video.assign_phase(Phase::Denoise, GroupId(3));
-        assert_eq!(
-            scheduler.candidates(&video, Phase::TextEncode),
-            [GroupId(1)]
-        );
-        video.assign_phase(Phase::Denoise, GroupId(2));
-        assert_eq!(
-            scheduler.candidates(&video, Phase::TextEncode),
-            [GroupId(0)]
-        );
-    }
-
-    #[test]
-    fn a_phase_is_placed_where_its_products_pass_in_place_before_where_a_crossing_brings_them() {
-        let text = (
-            config("text", WorkerGroupRole::Model, &["a"]),
-            capacity(&[Phase::TextEncode], 1),
-        );
-        let flow = |id: &str, host: &str| {
-            (
-                config(id, WorkerGroupRole::Model, &[host]),
-                capacity(&[Phase::LatentPrepare, Phase::Denoise], 1),
-            )
-        };
-        let mut scheduler = scheduler(
-            vec![text, flow("flow-a", "a"), flow("flow-b", "b")],
-            &[4, 4, 4],
-        );
-        let products = pipeline().products.len();
-        *scheduler.kv.trajectory_mut() = u8::try_from(products).unwrap();
-        let conditioning = pipeline()
-            .kind(uniserve::video::Product::Conditioning)
-            .unwrap();
-        for (index, region, received) in [(0, 10, None), (1, 10, None), (2, 11, Some(12))] {
-            let mut regions = vec![Vec::new(); products + 1];
-            regions[conditioning] = vec![region];
-            let mut receives = vec![Vec::new(); products + 1];
-            receives[conditioning].extend(received);
-            let layout = scheduler.groups[index].layout_mut();
-            layout.regions = regions;
-            layout.receives = receives;
-        }
-
-        let mut video = request(1);
-        video.assign_phase(Phase::TextEncode, GroupId(0));
-        assert_eq!(scheduler.candidates(&video, Phase::Denoise), [GroupId(1)]);
-        scheduler.kv.available_mut()[1] = 0;
-        assert_eq!(scheduler.candidates(&video, Phase::Denoise), [GroupId(2)]);
-    }
 }

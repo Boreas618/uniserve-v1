@@ -89,15 +89,6 @@ impl Events {
         }
     }
 
-    /// Numbers the scheduler `ordinal` across the deployment (`EngineArgs::replica` plus its
-    /// index in its engine); a publisher already bound keeps its endpoint until the next change
-    /// of the settings.
-    pub(super) fn number(&mut self, ordinal: u32) {
-        if self.ordinal != ordinal {
-            self.ordinal = ordinal;
-        }
-    }
-
     /// Whether the scheduler publishes: only then are pages offered and tracked.
     pub(super) fn publishing(&self) -> bool {
         self.publisher.is_some()

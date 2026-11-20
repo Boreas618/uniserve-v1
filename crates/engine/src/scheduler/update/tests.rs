@@ -34,16 +34,16 @@ fn running(bench: &mut Bench, phases: &[Phase]) {
     bench.attach(&[(A, OWNER_A, 3)]);
     let scheduler = &mut bench.scheduler;
     let group = &mut scheduler.groups[0];
-    group.capacity_mut().phases = phases.iter().map(|phase| 1 << phase.index()).sum();
-    group.capacity_mut().eos_token_ids = vec![EOS];
+    group.capacity.phases = phases.iter().map(|phase| 1 << phase.index()).sum();
+    group.capacity.eos_token_ids = vec![EOS];
 
     let request = scheduler.requests.get_mut(&ID).unwrap();
-    request.set_status_for_test(RequestStatus::Running);
-    request.set_queued_for_test(false);
+    request.status = RequestStatus::Running;
+    request.queued = false;
     for phase in phases {
-        request.placement_mut_for_test()[phase.index()] = Some(A);
+        request.placement[phase.index()] = Some(A);
     }
-    request.set_computed_tokens_for_test(3);
+    request.num_computed_tokens = 3;
     scheduler.running.push(ID);
 }
 
@@ -51,10 +51,12 @@ fn running(bench: &mut Bench, phases: &[Phase]) {
 /// `schedule` does.
 fn schedule(bench: &mut Bench, phase: Phase, calls: u32, tokens: u32) {
     let request = bench.scheduler.requests.get_mut(&ID).unwrap();
-    request.scheduled_mut_for_test()[phase.index()] += calls;
-    let computed = request.num_computed_tokens() + calls * tokens;
-    request.set_computed_tokens_for_test(computed);
-    bench.scheduler.groups[0].add_in_flight_for_test(calls);
+    request.scheduled[phase.index()] += calls;
+    request.num_computed_tokens += calls * tokens;
+    let cur = bench.scheduler.groups[0].occupancy.in_flight();
+    bench.scheduler.groups[0]
+        .occupancy
+        .set_in_flight(cur + calls);
 }
 
 /// A batch of group A with request 1's call of `phase`: `tokens` tokens from cache position
@@ -164,7 +166,7 @@ fn detach(owner: OwnerId) -> runtime::Request {
 
 fn input(bench: &mut Bench) -> &mut proto::request::GenerationRequest {
     let request = bench.scheduler.requests.get_mut(&ID).unwrap();
-    match request.input_mut_for_test() {
+    match &mut request.input {
         proto::request::Request::Generation(input) => input,
         proto::request::Request::Diffusion(_) => unreachable!("request 1 is a token request"),
     }
@@ -189,9 +191,9 @@ fn a_decode_sends_its_token_and_an_end_of_sequence_token_finishes_the_request() 
         }]
     ));
     let request = &bench.scheduler.requests[&ID];
-    assert_eq!(request.all_tokens(), [1, 2, 3, 7]);
-    assert_eq!(request.completed_count(Phase::Decode), 1);
-    assert_eq!(bench.scheduler.groups[0].in_flight(), 0);
+    assert_eq!(request.token_ids, [1, 2, 3, 7]);
+    assert_eq!(request.completed[Phase::Decode.index()], 1);
+    assert_eq!(bench.scheduler.groups[0].occupancy.in_flight(), 0);
 
     schedule(&mut bench, Phase::Decode, 1, 1);
     apply(&mut bench, batch(Phase::Decode, 4, 1), output(&[EOS]));
@@ -254,7 +256,7 @@ fn a_prompt_chunk_that_samples_nothing_states_its_committed_position() {
         .requests
         .get_mut(&ID)
         .unwrap()
-        .set_computed_tokens_for_test(0);
+        .num_computed_tokens = 0;
 
     schedule(&mut bench, Phase::Prefill, 1, 2);
     apply(&mut bench, batch(Phase::Prefill, 0, 2), output(&[]));
@@ -290,7 +292,7 @@ fn a_finished_requests_call_in_flight_is_dropped_and_then_its_blocks_are_given_u
         }]
     ));
     assert_eq!(
-        bench.scheduler.requests[&ID].status(),
+        bench.scheduler.requests[&ID].status,
         RequestStatus::Finished
     );
     assert!(bench.stamps().is_empty());
@@ -308,7 +310,7 @@ fn a_verification_takes_back_the_drafts_it_rejected() {
     let (mut bench, outputs) = scheduler();
     running(&mut bench, &[Phase::Prefill, Phase::Verify]);
     schedule(&mut bench, Phase::Verify, 1, 3);
-    assert_eq!(bench.scheduler.requests[&ID].num_computed_tokens(), 6);
+    assert_eq!(bench.scheduler.requests[&ID].num_computed_tokens, 6);
 
     let call = CallOutput {
         draft_token_ids: vec![11, 12],
@@ -317,9 +319,9 @@ fn a_verification_takes_back_the_drafts_it_rejected() {
     apply(&mut bench, batch(Phase::Verify, 3, 3), call);
 
     let request = &bench.scheduler.requests[&ID];
-    assert_eq!(request.num_computed_tokens(), 5);
-    assert_eq!(request.all_tokens(), [1, 2, 3, 5, 6]);
-    assert_eq!(request.spec_token_ids_for_test(), [11, 12]);
+    assert_eq!(request.num_computed_tokens, 5);
+    assert_eq!(request.token_ids, [1, 2, 3, 5, 6]);
+    assert_eq!(request.spec_token_ids, [11, 12]);
     assert_eq!(events(&outputs).len(), 2);
 }
 
@@ -375,7 +377,7 @@ fn a_prompt_is_scored_at_every_position_but_its_first() {
         let (mut bench, outputs) = scheduler();
         running(&mut bench, &[Phase::Prefill, Phase::Decode]);
         let request = bench.scheduler.requests.get_mut(&ID).unwrap();
-        request.set_computed_tokens_for_test(0);
+        request.num_computed_tokens = 0;
         input(&mut bench).sampling.n_prompt_logprobs = 1;
         schedule(&mut bench, Phase::Prefill, 1, 3);
 
@@ -555,12 +557,7 @@ fn stop_strings_hold_the_finish_for_the_decoder() {
 fn a_cancel_ends_a_request_at_once() {
     let (mut bench, outputs) = scheduler();
     bench.attach(&[]);
-    bench
-        .scheduler
-        .requests
-        .get_mut(&ID)
-        .unwrap()
-        .set_status_for_test(RequestStatus::Waiting);
+    bench.scheduler.requests.get_mut(&ID).unwrap().status = RequestStatus::Waiting;
     bench.scheduler.waiting.push_back(ID);
     bench.scheduler.cancel(ID, FinishReason::Cancelled);
     assert!(matches!(
@@ -601,11 +598,11 @@ fn a_full_returns_an_admission_to_the_queue_detached() {
     let scheduler = &mut bench.scheduler;
     scheduler.waiting.push_back(ID);
     let request = scheduler.requests.get_mut(&ID).unwrap();
-    request.set_pending_for_test(2);
-    request.placement_mut_for_test()[Phase::Prefill.index()] = Some(A);
-    request.placement_mut_for_test()[Phase::Decode.index()] = Some(B);
-    scheduler.groups[0].set_num_requests_for_test(1);
-    scheduler.groups[1].set_num_requests_for_test(1);
+    request.pending = 2;
+    request.placement[Phase::Prefill.index()] = Some(A);
+    request.placement[Phase::Decode.index()] = Some(B);
+    scheduler.groups[0].occupancy.set_requests(1);
+    scheduler.groups[1].occupancy.set_requests(1);
     for (owner, group) in [(OWNER_A, A), (OWNER_B, B)] {
         scheduler.submit(runtime::Request::Attach { owner, group });
     }
@@ -619,7 +616,7 @@ fn a_full_returns_an_admission_to_the_queue_detached() {
     respond(&mut bench, &[]);
     let request = &bench.scheduler.requests[&ID];
     assert_eq!(request.attachment(OWNER_A), Some((A, 5)));
-    assert_eq!(request.pending(), 1);
+    assert_eq!(request.pending, 1);
 
     // The second `Attach`'s response arrives now.
     bench.complete(second, &Completion::Full { region: 7 });
@@ -629,13 +626,13 @@ fn a_full_returns_an_admission_to_the_queue_detached() {
 
     let scheduler = &bench.scheduler;
     let request = &scheduler.requests[&ID];
-    assert_eq!(request.status(), RequestStatus::Waiting);
-    assert!(request.is_queued() && request.attached_groups().is_empty() && request.pending() == 0);
-    assert!(request.placement_for_test().iter().all(Option::is_none));
+    assert_eq!(request.status, RequestStatus::Waiting);
+    assert!(request.queued && request.attachments.is_empty() && request.pending == 0);
+    assert!(request.placement.iter().all(Option::is_none));
     assert_eq!(scheduler.waiting, [ID]);
     assert!(scheduler.owners.is_empty());
-    assert_eq!(scheduler.groups[0].num_requests(), 0);
-    assert_eq!(scheduler.groups[1].num_requests(), 0);
+    assert_eq!(scheduler.groups[0].occupancy.requests(), 0);
+    assert_eq!(scheduler.groups[1].occupancy.requests(), 0);
     assert_eq!(bench.stamps(), [(A, detach(OWNER_A))]);
 }
 
@@ -647,17 +644,13 @@ fn an_admitted_request_runs_from_its_hit() {
     bench.attach(&[(A, OWNER_A, 3)]);
     let scheduler = &mut bench.scheduler;
     scheduler.waiting.push_back(ID);
-    scheduler
-        .requests
-        .get_mut(&ID)
-        .unwrap()
-        .set_cached_tokens_for_test(2);
+    scheduler.requests.get_mut(&ID).unwrap().num_cached_tokens = 2;
 
     scheduler.admitted(ID);
     let request = &scheduler.requests[&ID];
-    assert_eq!(request.status(), RequestStatus::Running);
-    assert_eq!(request.num_computed_tokens(), 2);
-    assert!(!request.is_queued());
+    assert_eq!(request.status, RequestStatus::Running);
+    assert_eq!(request.num_computed_tokens, 2);
+    assert!(!request.queued);
     assert!(scheduler.waiting.is_empty());
     assert_eq!(scheduler.running, [ID]);
     let sent = events(&outputs);
@@ -693,7 +686,7 @@ fn a_request_that_transfers_lends_its_blocks_and_ends_with_the_lend() {
     };
     assert_eq!(bench.stamps(), [(A, lend)]);
     assert_eq!(
-        bench.scheduler.requests[&ID].status(),
+        bench.scheduler.requests[&ID].status,
         RequestStatus::WaitingForRemoteKvs
     );
     assert!(matches!(
@@ -768,7 +761,7 @@ fn prefilled(bench: &mut Bench) {
         .requests
         .get_mut(&ID)
         .unwrap()
-        .set_computed_tokens_for_test(0);
+        .num_computed_tokens = 0;
 
     schedule(bench, Phase::Prefill, 1, 3);
     apply(bench, batch(Phase::Prefill, 0, 3), output(&[7]));
@@ -788,12 +781,7 @@ fn stamp_lend(bench: &mut Bench, lease: u64) {
 fn an_allocate_that_found_no_room_leaves_its_class_short() {
     let (mut bench, _outputs) = scheduler();
     running(&mut bench, &[Phase::Prefill, Phase::Decode]);
-    let blocks = &mut bench
-        .scheduler
-        .requests
-        .get_mut(&ID)
-        .unwrap()
-        .blocks_mut_for_test()[0];
+    let blocks = &mut bench.scheduler.requests.get_mut(&ID).unwrap().blocks[0];
     blocks.end = 2;
     blocks.asked = 3;
     bench.scheduler.submit(runtime::Request::Allocate {
@@ -804,7 +792,7 @@ fn an_allocate_that_found_no_room_leaves_its_class_short() {
         units: 0,
     });
     respond(&mut bench, &[Completion::Full { region: 4 }]);
-    let blocks = bench.scheduler.requests[&ID].blocks_for_test()[0];
+    let blocks = bench.scheduler.requests[&ID].blocks[0];
     assert_eq!((blocks.end, blocks.asked), (2, 2));
 }
 
@@ -814,12 +802,7 @@ fn an_allocate_that_found_no_room_leaves_its_class_short() {
 fn a_refusal_is_a_miss_only_for_what_cache_believed() {
     let (mut bench, outputs) = scheduler();
     bench.attach(&[(A, OWNER_A, 3)]);
-    bench
-        .scheduler
-        .requests
-        .get_mut(&ID)
-        .unwrap()
-        .set_pending_for_test(2);
+    bench.scheduler.requests.get_mut(&ID).unwrap().pending = 2;
     bench.scheduler.submit(runtime::Request::Clone {
         owner: OWNER_A,
         class: 0,
@@ -827,7 +810,7 @@ fn a_refusal_is_a_miss_only_for_what_cache_believed() {
         key: super::super::tests::key(1),
     });
     respond(&mut bench, &[Completion::Refused { cause: Cause::Key }]);
-    assert_eq!(bench.scheduler.requests[&ID].pending(), 1);
+    assert_eq!(bench.scheduler.requests[&ID].pending, 1);
     assert!(!bench.scheduler.stopped);
 
     bench.scheduler.submit(runtime::Request::Allocate {
@@ -943,12 +926,7 @@ fn a_drain_responds_to_the_bounds_it_ends() {
 fn consumed_events_return_their_credit() {
     let (mut bench, _outputs) = scheduler();
     running(&mut bench, &[Phase::Prefill, Phase::Decode]);
-    bench
-        .scheduler
-        .requests
-        .get_mut(&ID)
-        .unwrap()
-        .set_event_credit_for_test(60);
+    bench.scheduler.requests.get_mut(&ID).unwrap().event_credit = 60;
     bench.scheduler.send(
         ID,
         Event::TextToken {
@@ -956,11 +934,11 @@ fn consumed_events_return_their_credit() {
             logprob: None,
         },
     );
-    assert_eq!(bench.scheduler.requests[&ID].event_credit(), 59);
+    assert_eq!(bench.scheduler.requests[&ID].event_credit, 59);
     bench.scheduler.consumed(ID, 3);
-    assert_eq!(bench.scheduler.requests[&ID].event_credit(), 62);
+    assert_eq!(bench.scheduler.requests[&ID].event_credit, 62);
     bench.scheduler.consumed(ID, 10);
-    assert_eq!(bench.scheduler.requests[&ID].event_credit(), 64);
+    assert_eq!(bench.scheduler.requests[&ID].event_credit, 64);
 }
 
 /// Outputs of one phase are counted in the order their calls were scheduled, those that
@@ -970,14 +948,14 @@ fn outputs_are_counted_in_call_order() {
     let (mut bench, _outputs) = scheduler();
     bench.attach(&[]);
     let request = bench.scheduler.requests.get_mut(&ID).unwrap();
-    request.complete(Phase::VideoEncode, 1);
-    request.complete(Phase::VideoEncode, 2);
-    assert_eq!(request.completed_count(Phase::VideoEncode), 0);
-    request.complete(Phase::VideoEncode, 0);
-    assert_eq!(request.completed_count(Phase::VideoEncode), 3);
-    assert!(request.early_for_test().is_empty());
-    request.complete(Phase::VideoEncode, 1);
-    assert_eq!(request.completed_count(Phase::VideoEncode), 3);
+    super::complete(request, Phase::VideoEncode, 1);
+    super::complete(request, Phase::VideoEncode, 2);
+    assert_eq!(request.completed[Phase::VideoEncode.index()], 0);
+    super::complete(request, Phase::VideoEncode, 0);
+    assert_eq!(request.completed[Phase::VideoEncode.index()], 3);
+    assert!(request.early.is_empty());
+    super::complete(request, Phase::VideoEncode, 1);
+    assert_eq!(request.completed[Phase::VideoEncode.index()], 3);
 }
 
 /// A block a request's `Commit` left private to it, responded to with `Duplicate`, was never counted as
@@ -1001,8 +979,8 @@ fn a_duplicate_is_given_up_without_unpinning_the_cached_block() {
     };
     bench.scheduler.kv.insert(cached);
     let request = bench.scheduler.requests.get_mut(&ID).unwrap();
-    *request.keys_mut_for_test() = vec![vec![key]];
-    request.blocks_mut_for_test()[0] = Blocks {
+    request.keys = vec![vec![key]];
+    request.blocks[0] = Blocks {
         first: 0,
         shared: 1,
         end: 1,

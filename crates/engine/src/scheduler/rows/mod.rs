@@ -7,9 +7,24 @@
 //! in its request, a recurrent-state checkpoint's position in the request's state table, an
 //! encoder output's position in its encoder-output table and a media product's position in its
 //! product table. The workers find every block through their device block tables.
-
-#[cfg(test)]
-mod tests;
+//!
+//! # A token request's positions
+//!
+//! A token request's context is its prompt text (a resumed request's generated tokens included)
+//! with the encoder blocks of each image at the image's prompt position, then its output. Its
+//! cache positions count the context's rows, one per text token and one per row of an encoder
+//! block, so `Request::num_computed_tokens` and `Request::num_prompt_tokens` count rows while
+//! `Request::token_ids` holds the text and the output alone. A text token rotates from its
+//! logical position; every row of an image's blocks rotates from the position after the text
+//! before the image, and the text after the image continues `num_positions` later. A context
+//! that ends with an image block samples nothing from its prompt, and its output starts with the
+//! beginning-of-sequence token, which its first decode writes.
+//!
+//! The recurrent-state checkpoint that holds the state after cache position `b - 1`, `b` a
+//! multiple of the state group's block size, lies at position `b / block - 1` of the request's
+//! state table: the logical index of the block that ends at `b`, as for every cache group. The
+//! state a prompt that transfers its KV keeps at its end `p`, which ends no block, lies at the
+//! position of the block that holds token `p - 1` (`kv::state_position`).
 
 use std::collections::BTreeMap;
 use std::iter;
@@ -30,15 +45,28 @@ use proto::request::{
 
 use super::group::variants;
 use super::kv::{kept_for, restored};
-use super::{Request, Scheduler};
+use super::{Capacity, Request, Scheduler};
 
 /// The sampler's parameter columns of one row.
 const PARAMETERS: usize = PARAMETER_COLUMNS as usize;
 
 impl Scheduler {
     /// Appends request `id`'s call of the token phase `phase` to `batch`, the batch of its group
-    /// and phase: one row of `tokens` tokens, and the request's [`NewSlot`] when the group has
-    /// not served it before.
+    /// and phase: one row of `tokens` tokens, the count the step charged for the call (a prefill
+    /// or refill chunk, one for a decode, one and the drafts for a verification), and the
+    /// request's [`NewSlot`] when the group has not served it before.
+    ///
+    /// The call starts at the request's `num_computed_tokens`, a refill at its
+    /// `num_draft_tokens`, which the caller advances after this returns. The caller has charged
+    /// the call, found that the request holds the blocks it writes, and keeps every image block
+    /// whole within one chunk.
+    ///
+    /// Returns false and appends nothing when the request's state does not state the row: a phase
+    /// that is not a token phase, a request that is not a token request or holds no slot on the
+    /// batch's group, a prefill past the prompt, a chunk that cuts an image block or reads an
+    /// encoder output whose position is not known, a verification of more drafts than the request
+    /// holds, a refill over image rows, a row other than a decode reading a token in flight, or a
+    /// restore of the recurrent state at a position that ends no checkpoint block.
     #[must_use]
     pub(super) fn push_token_rows(
         &mut self,
@@ -54,7 +82,11 @@ impl Scheduler {
         // The batch starts the request's sampling state on its slot; its later rows on the group
         // continue it.
         if started && let Some(request) = self.requests.get_mut(&id) {
-            request.mark_group_seen(batch.group);
+            for attachment in &mut request.attachments {
+                if attachment.0 == batch.group {
+                    attachment.3 = true;
+                }
+            }
         }
         true
     }
@@ -70,19 +102,25 @@ impl Scheduler {
         tokens: u32,
     ) -> Option<bool> {
         let request = self.requests.get(&id)?;
-        let input = request.generation()?;
-        let group = self.group(batch.group)?;
-        let (slot, seen) = request.slot_and_seen_on(batch.group)?;
+        let input = generation(request)?;
+        let capacity = &self.group(batch.group)?.capacity;
+        let &(_, _, slot, seen) = request
+            .attachments
+            .iter()
+            .find(|attached| attached.0 == batch.group)?;
         if slot == 0 || tokens == 0 {
             return None;
         }
 
-        let prompt = request.num_prompt_tokens();
+        // Where the call starts and how many of its tokens the context gives: a verification's
+        // first token is its committed token and the rest its drafts. A refill evaluates tokens
+        // the cache holds, from the end of the draft cache, and writes only the draft cache.
+        let prompt = request.num_prompt_tokens;
         let (start, context_tokens, writes) = match phase {
-            Phase::Prefill => (request.num_computed_tokens(), tokens, true),
-            Phase::Decode if tokens == 1 => (request.num_computed_tokens(), 1, true),
-            Phase::Verify => (request.num_computed_tokens(), 1, true),
-            Phase::Refill => (request.num_draft_tokens(), tokens, false),
+            Phase::Prefill => (request.num_computed_tokens, tokens, true),
+            Phase::Decode if tokens == 1 => (request.num_computed_tokens, 1, true),
+            Phase::Verify => (request.num_computed_tokens, 1, true),
+            Phase::Refill => (request.num_draft_tokens, tokens, false),
             _ => return None,
         };
         let end = start.checked_add(tokens)?;
@@ -90,18 +128,22 @@ impl Scheduler {
             return None;
         }
 
-        let bos = group.bos_token_id();
+        // The row's input ids and rotary positions, its image blocks, the rotary position after
+        // it, and the prompt text before its end.
+        let bos = capacity.bos_token_id;
         let (mut ids, mut rotary, mut vision) = (Vec::new(), Vec::new(), Vec::new());
         let range = start..start.checked_add(context_tokens)?;
         let (mut after, text_end, cut) =
             context(request, range, bos, &mut ids, &mut rotary, &mut vision)?;
         let drafts = (tokens - context_tokens) as usize;
-        for &draft in request.spec_tokens(drafts)? {
+        for &draft in request.spec_token_ids.get(..drafts)? {
             ids.push(i32::try_from(draft).ok()?);
             rotary.push(i32::try_from(after).ok()?);
             after = after.checked_add(1)?;
         }
 
+        // One call writes an image block whole, and a refill reads none. Only a pipelined
+        // decode reads a token in flight, which the runner takes from the slot.
         if cut
             || (phase == Phase::Refill && !vision.is_empty())
             || (phase != Phase::Decode && ids.contains(&-1))
@@ -109,6 +151,8 @@ impl Scheduler {
             return None;
         }
 
+        // Only the chunk that ends the prompt samples, and not when the context ends with an
+        // image block; a decode and a verification sample their row.
         let image_end = ends_with_image(input);
         let samples = match phase {
             Phase::Decode | Phase::Verify => true,
@@ -117,11 +161,14 @@ impl Scheduler {
         };
         let generated = request.generated_ids();
 
+        // The tokens the row may not sample: under the `min_tokens` floor counted with the
+        // decodes in flight, the end-of-sequence tokens; and the last token of each bad word.
         let banned = if samples {
-            let in_flight = request.in_flight(Phase::Decode);
+            let decode = Phase::Decode.index();
+            let in_flight = request.scheduled[decode].saturating_sub(request.completed[decode]);
             banned_tokens(
                 &input.sampling,
-                group.eos_token_ids(),
+                &capacity.eos_token_ids,
                 generated,
                 generated.len() + in_flight as usize,
                 &[],
@@ -130,6 +177,9 @@ impl Scheduler {
             Vec::new()
         };
 
+        // A prefill of a request that scores its prompt names, for each token, the prompt token
+        // after it: the next input, after the last the next prompt token, after the prompt's last
+        // none. A chunk with image blocks scores nothing.
         let mut targets = vec![-1; tokens as usize];
         if phase == Phase::Prefill
             && input.sampling.prompt_logprobs_requested()
@@ -142,14 +192,20 @@ impl Scheduler {
             targets = ids.iter().skip(1).copied().chain([next]).collect();
         }
 
+        // What the call does for the draft cache, in a deployment whose drafter keeps one.
         let speculates = self.config.draft_tokens > 0
-            && group.cache_groups().iter().any(|(kind, _)| kind.is_draft());
-        let proposals = if request.num_draft_tokens() >= start {
+            && capacity
+                .cache_groups
+                .iter()
+                .any(|(kind, _)| kind.is_draft());
+        let proposals = if request.num_draft_tokens >= start {
             u32::try_from(self.config.draft_tokens).ok()?
         } else {
             0
         };
         let draft = match phase {
+            // A chunk short of the prompt's end knows the token after it, unless an image row
+            // follows, which carries none.
             Phase::Prefill if speculates => DraftWork {
                 proposals: if end == prompt { proposals } else { 0 },
                 lookahead: if end < prompt {
@@ -172,21 +228,32 @@ impl Scheduler {
             _ => DraftWork::default(),
         };
 
+        // The recurrent state: the first row on a slot that continues from a cached prefix
+        // restores the checkpoint the prefix ends at (a handoff's continuation the one its import
+        // brought); a prompt or refill chunk keeps the state at the last block boundary it
+        // reaches, the chunk that ends a prompt that transfers its KV at the prompt's end, a
+        // decode or a verification only at a multiple of the state interval.
         let (mut restore, mut keep) = (None, None);
-        if let (Some(block), Some(interval)) = (group.state_block(), group.state_interval()) {
+        if let (Some(block), Some(interval)) = (
+            state_block(capacity),
+            super::group::state_interval(capacity),
+        ) {
             if !seen && start > 0 {
                 restore = Some(restored(request, start, block)?);
             }
             keep = kept_for(request, phase, (start, end), block, interval);
         }
 
+        // Each row draws at the rotary position of the token it samples, in its request's
+        // stream. The stream draws once per applied decode and once for the prompt's token.
         let draw = DrawAddress {
             key: request_sampling_key(input.sampling.seed, 0, id.0, 0),
             position: u64::from(after),
         };
         let drawn =
-            request.completed_count(Phase::Decode) + u32::from(start >= prompt && !image_end);
+            request.completed[Phase::Decode.index()] + u32::from(start >= prompt && !image_end);
 
+        // The commit row: how the step advances the slot's device state.
         let mode = match phase {
             Phase::Decode => commit::mode::DECODE,
             Phase::Verify => commit::mode::VERIFY,
@@ -203,6 +270,8 @@ impl Scheduler {
             -1
         };
 
+        // A sampling prefill installs its token at the host's coordinates and a verification the
+        // base its accepted span advances from; a decode advances from the slot's own state.
         let (logical, sampling, visible) = match mode {
             commit::mode::EXPLICIT => (i64::from(after), i64::from(drawn) + 1, 0),
             commit::mode::VERIFY => (i64::from(*rotary.first()?), i64::from(drawn), start.into()),
@@ -212,9 +281,10 @@ impl Scheduler {
         cells[commit::column::SLOT] = i64::from(slot);
         cells[commit::column::MODE] = mode;
         cells[commit::column::TASK] = task;
+        // A prefill states its cache extent, and a refill the target's, which it leaves.
         cells[commit::column::CACHE_LENGTH] = match phase {
             Phase::Prefill => i64::from(end),
-            Phase::Refill => i64::from(request.num_computed_tokens()),
+            Phase::Refill => i64::from(request.num_computed_tokens),
             _ => 0,
         };
         cells[commit::column::LOGICAL] = logical;
@@ -222,10 +292,13 @@ impl Scheduler {
         cells[commit::column::VISIBLE] = visible;
         cells[commit::column::PENALTIES] = i64::from(samples && uses_penalties(&input.sampling));
 
+        // The request's first row on the group starts its sampling state there: the tokens its
+        // penalties count, its bias row, and the token ids before the row its model reads,
+        // fewer where the request holds fewer before it.
         let new_slot = if seen {
             None
         } else {
-            let range = start.saturating_sub(group.token_history())..start;
+            let range = start.saturating_sub(capacity.token_history)..start;
             let mut before = Vec::new();
             context(
                 request,
@@ -240,6 +313,8 @@ impl Scheduler {
                 .map(|token| u32::try_from(*token).ok())
                 .collect::<Option<Vec<u32>>>()?;
 
+            // The bias row in the canonical order: a repeated token's last bias, and the allowed
+            // tokens sorted once each.
             let bias: BTreeMap<u32, f32> = input.sampling.logit_bias.iter().copied().collect();
             let mut allowed = input.sampling.allowed_token_ids.clone();
             if let Some(allowed) = &mut allowed {
@@ -299,10 +374,14 @@ impl Scheduler {
         columns.parameters.extend(parameters(&input.sampling));
         columns.draws.push(draw);
         push_commit(&mut columns.commit, calls, cells);
-        columns.page_size = group.page_size();
-        columns.max_kv_len = group.max_model_len();
+        columns.page_size = page_size(capacity);
+        columns.max_kv_len = capacity.max_model_len;
 
+        // The optional columns: each stays empty until a row needs it.
         put(&mut columns.checkpoints, calls, vec![checkpoint], 0);
+        // A restore copies the checkpoint into the request's live block before the forward; a
+        // kept boundary is written by the forward itself into its block, which the row's
+        // `checkpoints` entry names.
         if let Some(position) = restore {
             columns.state_copies.push(StateCopy { slot, position });
         }
@@ -329,7 +408,18 @@ impl Scheduler {
         Some(!seen)
     }
 
-    /// Appends request `id`'s call of the media phase `phase` to `batch`.
+    /// Appends request `id`'s call of the media phase `phase` to `batch`: one media row from the
+    /// request's input and counters, with the results its call reads and then those it writes
+    /// as positions in the request's product table (`Request::results`), and for a text
+    /// encoding the request's prompt as the batch's columns. The call is the request's next of
+    /// the phase, `Request::scheduled`, which the caller advances after this returns.
+    ///
+    /// A token request's image encoding writes the encoder output of its next encoder block to
+    /// compute, `Request::num_encoded_inputs` in context order, named by its position in the
+    /// request's encoder-output table, and carries the image.
+    ///
+    /// Returns false and appends nothing when the request's state does not state the row: a
+    /// phase the request has no call of, or no slot on the batch's group.
     #[must_use]
     pub(super) fn push_media_row(&self, batch: &mut Batch, id: RequestId, phase: Phase) -> bool {
         let Some(request) = self.requests.get(&id) else {
@@ -339,20 +429,19 @@ impl Scheduler {
             return false;
         };
 
-        let row = if let Some(input) = request.generation() {
-            image_row(request, input, phase, slot)
-        } else if let Some(input) = request.video() {
-            self.video_row(request, input, phase, slot)
-        } else {
-            None
+        let row = match &request.input {
+            proto::request::Request::Generation(input) => image_row(request, input, phase, slot),
+            proto::request::Request::Diffusion(input) => {
+                self.video_row(request, input, phase, slot)
+            }
         };
         let Some(row) = row else {
             return false;
         };
 
         // A text encoding reads its prompt as one row of token columns.
-        if phase == Phase::TextEncode
-            && let Some(input) = request.video()
+        if let (Phase::TextEncode, proto::request::Request::Diffusion(input)) =
+            (phase, &request.input)
             && push_prompt(&mut batch.columns, &input.prompt_token_ids).is_none()
         {
             return false;
@@ -370,7 +459,8 @@ impl Scheduler {
         phase: Phase,
         slot: u32,
     ) -> Option<MediaRow> {
-        let index = request.scheduled_count(phase);
+        let index = request.scheduled[phase.index()];
+        // A video request's token-phase calls have no media row.
         if matches!(
             phase,
             Phase::Prefill | Phase::Decode | Phase::Verify | Phase::Refill
@@ -378,20 +468,29 @@ impl Scheduler {
             return None;
         }
 
-        let step = request.scheduled_count(Phase::Denoise);
-        let steps = request
-            .placement_of(Phase::Denoise)
+        // What the call reads and writes, and the media units it covers, are the request's
+        // rounds (`video.rs`): a decode round writes the splice tail of each unit it decodes and
+        // a round after the first reads the tail of the unit before its own.
+        let step = request.scheduled[Phase::Denoise.index()];
+        let steps = request.placement[Phase::Denoise.index()]
             .and_then(|group| self.group(group))
             .map_or(0, |group| request.denoise_steps(group));
         let (named, read) = request.results(phase, index, &self.groups);
+
+        // A video call's row names no rank: every rank of the decoder group decodes the units of
+        // a round dealt to it, and the encode of a round reads its units wherever they lie in the
+        // process (SD §3.3).
         let unit = request.round_units(phase, index, &self.groups).start;
+
+        // A muxing call hands over the encode round it follows; the last hands none.
         let mux_rounds =
-            u32::from(phase == Phase::Mux && request.completed_count(Phase::VideoEncode) > index);
+            u32::from(phase == Phase::Mux && request.completed[Phase::VideoEncode.index()] > index);
 
         Some(MediaRow {
-            request: request.id(),
+            request: request.id,
             slot,
             conditioning: input.conditioning.clone(),
+            // The reader decodes the condition media; no other call reads them.
             media: if phase == Phase::MediaRead {
                 input.media.clone()
             } else {
@@ -414,6 +513,19 @@ impl Scheduler {
 
     /// Completes a batch the step formed: stamps the generation it is assembled for, orders its
     /// new slots, states the shape that selects its bucket, and checks it ([`Batch::check`]).
+    /// The batch's number is the one it was formed with.
+    ///
+    /// The shape's rows and tokens are the batch's own. A prefill or refill batch is served by
+    /// the scoring variant when a row scores its prompt, by the writing one when no row samples,
+    /// greedily when every row that samples is greedy and with a draw otherwise; a decode or a
+    /// verification batch greedily only when every row is greedy. A media batch is served by its
+    /// phase's variant, and a video request's batch states its first request's extent, by which
+    /// the workers find the bucket that holds it.
+    ///
+    /// # Errors
+    ///
+    /// The first rule of the batch [`Batch::check`] finds broken, which is a defect of the rows
+    /// the step appended.
     pub(super) fn seal(&self, batch: &mut Batch) -> ValidationResult<()> {
         batch.kernels = self.generations.kernels();
         batch.schedule = self.generations.schedule();
@@ -430,6 +542,8 @@ impl Scheduler {
     fn shape(&self, batch: &Batch) -> Option<Shape> {
         let columns = &batch.columns;
 
+        // A row is greedy at temperature zero; the rows that sample are those whose logits are
+        // read.
         let greedy = |row: usize| {
             columns
                 .parameters
@@ -458,18 +572,24 @@ impl Scheduler {
             Phase::Decode => Variant::DecodeSampled,
             Phase::Verify if greedy_rows => Variant::VerifyGreedy,
             Phase::Verify => Variant::VerifySampled,
+            // A media phase is served by its one variant.
             phase => *variants(phase).first()?,
         };
 
-        let extent = if variant.media() {
-            batch
-                .requests
-                .first()
-                .and_then(|id| self.requests.get(id))
-                .and_then(Request::video_extent)
-                .unwrap_or(Extent::None)
-        } else {
-            Extent::None
+        let first = batch
+            .requests
+            .first()
+            .and_then(|id| self.requests.get(id))
+            .map(|request| &request.input);
+        let extent = match first {
+            Some(proto::request::Request::Diffusion(input)) if variant.media() => Extent::Request {
+                frames: input.sampling.num_frames,
+                width: input.sampling.width,
+                height: input.sampling.height,
+                text_rows: u32::try_from(input.prompt_token_ids.len()).ok()?,
+                condition_rows: input.sampling.condition_rows,
+            },
+            _ => Extent::None,
         };
         let rows = if variant.media() {
             batch.media.len()
@@ -485,7 +605,11 @@ impl Scheduler {
     }
 }
 
-/// The tokens a request sampling with `sampling` may not sample after its `generated` tokens.
+/// The tokens a request sampling with `sampling` may not sample after its `generated` tokens,
+/// `count` of them generated in all (those in flight included), followed by `drafts`: its
+/// end-of-sequence tokens `eos` while it is under its `min_tokens` floor, and the last token of
+/// every bad word whose prefix the generated tokens and the drafts end with (vLLM's
+/// `apply_bad_words`, over the output alone). Sorted and deduplicated.
 pub(super) fn banned_tokens(
     sampling: &SamplingParams,
     eos: &[u32],
@@ -502,6 +626,8 @@ pub(super) fn banned_tokens(
         let Some((&last, prefix)) = word.split_last() else {
             continue;
         };
+        // The history is the generated tokens, then the drafts: a prefix longer than the drafts
+        // ends in the generated tokens, a shorter one in the drafts alone.
         let ends = if prefix.len() <= drafts.len() {
             drafts.ends_with(prefix)
         } else {
@@ -519,7 +645,21 @@ pub(super) fn banned_tokens(
 }
 
 /// Appends the input id and rotary position of each of a token request's cache positions in
-/// `range`, and each image block the range holds whole.
+/// `range`, and each image block the range holds whole, with its first token counted from the
+/// range's start. Returns the rotary position at `range.end`, the prompt text tokens before it,
+/// and whether the range cuts an image block.
+///
+/// A text or output token embeds its id. An image block's rows embed 0 and rotate from the
+/// image's start. An output token still in flight is -1, and a context that ends with an image
+/// block puts `bos` first in its output.
+///
+/// The request's `token_ids` hold one entry per cache position of its context (`Request::new`):
+/// the text between its image blocks, a 0 for each block row, a resumed request's generated
+/// tokens; its output follows from `num_prompt_tokens`. A segment of text is read at its cache
+/// positions, and the text index of the range's end counts the text alone.
+///
+/// `None` for a request that is not a token request, or a block held whole whose encoder output
+/// has no known position.
 fn context(
     request: &Request,
     range: Range<u32>,
@@ -528,19 +668,26 @@ fn context(
     rotary: &mut Vec<i32>,
     vision: &mut Vec<VisionRows>,
 ) -> Option<(u32, usize, bool)> {
-    let input = request.generation()?;
+    let input = generation(request)?;
     let prompt = input.prompt_token_ids.len() + input.generated_token_ids.len();
-    let output = request.output_slice()?;
+    let output = request
+        .token_ids
+        .get(usize::try_from(request.num_prompt_tokens).ok()?..)?;
 
+    // Where the next segment starts: its cache and rotary positions, the text and the encoder
+    // blocks before it. The rotary position and the text at the range's end, once reached.
     let (mut cache, mut logical, mut written, mut block) = (0_u32, 0_u32, 0_usize, 0_usize);
     let mut end = None;
     let mut cut = false;
 
     let images = &input.multimodal_inputs.images;
     for image in images.iter().map(Some).chain(iter::once(None)) {
+        // The text before the image, or after the last one, at its cache positions.
         let until = image.map_or(prompt, |image| image.position as usize);
         let from = usize::try_from(cache).ok()?;
-        let segment = request.token_slice(from..from.checked_add(until.checked_sub(written)?)?)?;
+        let segment = request
+            .token_ids
+            .get(from..from.checked_add(until.checked_sub(written)?)?)?;
         let count = u32::try_from(segment.len()).ok()?;
         let segment_end = cache.checked_add(count)?;
         if end.is_none() && range.end < segment_end {
@@ -570,7 +717,7 @@ fn context(
             if range.start < block_end && cache < range.end {
                 let (from, to) = (range.start.max(cache), range.end.min(block_end));
                 if (from, to) == (cache, block_end) {
-                    let feature = request.encoding_entry(block)?.1?;
+                    let feature = request.encodings.get(block)?.1?;
                     vision.push(VisionRows {
                         token: cache - range.start,
                         rows,
@@ -590,6 +737,7 @@ fn context(
         logical = logical.checked_add(image.num_positions)?;
     }
 
+    // The output, after the beginning-of-sequence token when the context ends with an image.
     let lead = usize::from(ends_with_image(input));
     for position in range.start.max(cache)..range.end {
         let index = (position - cache) as usize;
@@ -608,7 +756,8 @@ fn context(
     Some((after, text_end, cut))
 }
 
-/// The token at a token request's cache position `end`.
+/// The token at a token request's cache position `end`, which a refill ending there reads as
+/// the token after its last: a text or output token, not one in flight or an image row.
 fn lookahead(request: &Request, end: u32, bos: u32) -> Option<u32> {
     let (mut ids, mut images, range) = (Vec::new(), Vec::new(), end..end.checked_add(1)?);
     let (_, _, cut) = context(request, range, bos, &mut ids, &mut Vec::new(), &mut images)?;
@@ -618,14 +767,18 @@ fn lookahead(request: &Request, end: u32, bos: u32) -> Option<u32> {
     u32::try_from(*ids.first()?).ok()
 }
 
-/// The row of a token request's image encoding on slot `slot`.
+/// The row of a token request's image encoding on slot `slot`: the image of its next encoder
+/// block to compute, written to that block's encoder output. Encoder input `i`'s output lies at
+/// position `i` of the request's encoder-output table, where its admission allocated it when no
+/// `Pin` found it (`kv/tables.rs`); `Request::encodings` states the position once the output is
+/// held, which is what a prefill reading it waits for, not the encode that computes it.
 fn image_row(
     request: &Request,
     input: &GenerationRequest,
     phase: Phase,
     slot: u32,
 ) -> Option<MediaRow> {
-    let block = request.num_encoded_inputs() as usize;
+    let block = request.num_encoded_inputs as usize;
     let (image, encoder) = input
         .multimodal_inputs
         .images
@@ -642,7 +795,7 @@ fn image_row(
     let output = u32::try_from(block).ok()?;
 
     Some(MediaRow {
-        request: request.id(),
+        request: request.id,
         slot,
         conditioning: Vec::new(),
         media: Vec::new(),
@@ -661,7 +814,9 @@ fn image_row(
     })
 }
 
-/// Appends a text encoding's prompt to `columns`.
+/// Appends a text encoding's prompt to `columns`: one row of its tokens from rotary position 0,
+/// whose last token's hidden state is read. `None`, appending nothing, for a prompt the columns
+/// cannot count.
 fn push_prompt(columns: &mut Columns, prompt: &[u32]) -> Option<()> {
     let ids = prompt
         .iter()
@@ -681,7 +836,16 @@ fn push_prompt(columns: &mut Columns, prompt: &[u32]) -> Option<()> {
     Some(())
 }
 
-/// Whether a token request's context ends with an image block.
+/// The token request a request is, if it is one.
+fn generation(request: &Request) -> Option<&GenerationRequest> {
+    match &request.input {
+        proto::request::Request::Generation(input) => Some(input),
+        proto::request::Request::Diffusion(_) => None,
+    }
+}
+
+/// Whether a token request's context ends with an image block: its last image lies at the end
+/// of a prompt to which no generated tokens were appended.
 fn ends_with_image(input: &GenerationRequest) -> bool {
     input.generated_token_ids.is_empty()
         && input
@@ -691,7 +855,9 @@ fn ends_with_image(input: &GenerationRequest) -> bool {
             .is_some_and(|image| image.position as usize == input.prompt_token_ids.len())
 }
 
-/// The sampler's parameter columns of one row.
+/// The sampler's parameter columns of one row, in the sampler's order: temperature, top-k,
+/// top-p, min-p, the repetition, frequency and presence penalties, and an eighth that no
+/// operator reads.
 fn parameters(sampling: &SamplingParams) -> [f32; PARAMETERS] {
     [
         sampling.temperature,
@@ -705,21 +871,46 @@ fn parameters(sampling: &SamplingParams) -> [f32; PARAMETERS] {
     ]
 }
 
-/// Whether a request's token-count penalties shape its selection.
+/// Whether a request's token-count penalties shape its selection: vLLM's
+/// `SamplingParams::uses_penalties`, which the commit table states per sampling row.
 fn uses_penalties(sampling: &SamplingParams) -> bool {
     sampling.repetition_penalty != 1.0
         || sampling.frequency_penalty != 0.0
         || sampling.presence_penalty != 0.0
 }
 
-/// Appends one call's cells to a column-major commit table over `calls` calls.
+/// The KV page size in tokens a token batch states: the block size of the model's first cache
+/// group of key and value rows, or of its first cache group; 0 for a group that holds no cache.
+fn page_size(capacity: &Capacity) -> u32 {
+    let groups = &capacity.cache_groups;
+    groups
+        .iter()
+        .find(|(kind, _)| kind.required_rows())
+        .or(groups.first())
+        .map_or(0, |&(_, block)| block)
+}
+
+/// The block size in tokens of the model's recurrent-state cache group, when it keeps one.
+fn state_block(capacity: &Capacity) -> Option<u32> {
+    capacity
+        .cache_groups
+        .iter()
+        .find(|(kind, _)| kind.is_state())
+        .map(|&(_, block)| block)
+        .filter(|block| *block > 0)
+}
+
+/// Appends one call's cells to a commit table laid out column-major over `calls` calls: cell
+/// `c` ends column `c`, which then holds `calls + 1` cells.
 fn push_commit(table: &mut Vec<i64>, calls: usize, cells: [i64; COMMIT_FIELDS]) {
     for (column, cell) in cells.into_iter().enumerate() {
         table.insert(column * (calls + 1) + calls, cell);
     }
 }
 
-/// Appends `values` to an optional column of `before` entries when it is non-absent.
+/// Appends `values` to an optional column of `before` entries when it is full: the column stays
+/// empty while every value is `absent`, and is filled with `absent` up to `before` once one is
+/// not.
 fn put<T: Clone + PartialEq>(column: &mut Vec<T>, before: usize, values: Vec<T>, absent: T) {
     if column.is_empty() && values.iter().all(|value| *value == absent) {
         return;
@@ -727,3 +918,6 @@ fn put<T: Clone + PartialEq>(column: &mut Vec<T>, before: usize, values: Vec<T>,
     column.resize(before, absent);
     column.extend(values);
 }
+
+#[cfg(test)]
+mod tests;
