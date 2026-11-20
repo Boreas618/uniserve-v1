@@ -39,6 +39,9 @@ use weights::FusedTables;
 /// A serving model instance that an update's prepared model runs its compared reference kernels
 /// in (`specs/design.md` §5.4).
 pub(crate) trait Replaced: Send + Sync {
+    /// Whether the replaced model's module registers a kernel covering `key`.
+    fn has_reference(&self, key: &str) -> bool;
+
     /// Runs the kernel `key` registered by the replaced model's module over `arguments`, lending
     /// tensor slots from `tensors` and advancing `launched`; returns `false` when no covering
     /// kernel is registered so the caller falls back to the base kernel.
@@ -1032,5 +1035,22 @@ mod tests {
         // A weight the first open did not read needs the loader a reopened host has none of.
         let refused = host.checkpoint_tensor(0, "layers.1.mlp.down_proj.weight", 0, Split::WHOLE);
         assert!(refused.is_err());
+    }
+
+    /// Base and layer-library operators (including path-qualified keys) are recognized as having
+    /// a base reference during shadow comparison, whereas brand-new package-defined fused ops
+    /// are not.
+    #[test]
+    fn covers_base_distinguishes_base_operators_from_new_package_ops() {
+        assert!(TensorHost::covers_base("rms_norm"));
+        assert!(TensorHost::covers_base("rms_norm/layers.0.norm"));
+        assert!(TensorHost::covers_base("gemm"));
+        assert!(TensorHost::covers_base("cast"));
+        assert!(TensorHost::covers_base("gelu_tanh"));
+        assert!(TensorHost::covers_base("accept"));
+
+        assert!(!TensorHost::covers_base("hc_reduce_norm_quant"));
+        assert!(!TensorHost::covers_base("hc_post_f32/layers.0"));
+        assert!(!TensorHost::covers_base("rope_heads_inv_quant"));
     }
 }

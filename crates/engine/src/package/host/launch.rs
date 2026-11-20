@@ -260,6 +260,57 @@ impl TensorHost {
     ///
     /// The replaced instance's refusal or its kernel's failure, a handle that names no tensor, or
     /// a kernel that made tensors.
+    fn has_replaced(&self, key: &str) -> bool {
+        self.replaced
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|replaced| replaced.has_reference(key))
+    }
+
+    /// Whether the base covers `key` via [`Self::launch`] or [`Self::launch_layer`].
+    pub(super) fn covers_base(key: &str) -> bool {
+        let operator = key.split('/').next().unwrap_or(key);
+        matches!(
+            operator,
+            "load"
+                | "inv_freq"
+                | "embedding"
+                | "accept"
+                | "gemm"
+                | "rms_norm"
+                | "add_rms_norm"
+                | "silu_and_mul"
+                | "rotary"
+                | "qk_norm_rope"
+                | "paged_attention"
+                | "index_select"
+                | "vocab_unpad"
+                | "sample"
+                | "cat"
+                | "contiguous"
+                | "act_and_mul"
+                | "gated_rms_norm"
+                | "topk_softmax"
+                | "expert_exchange"
+                | "moe_sort"
+                | "gather_gemm"
+                | "route_gemm"
+                | "moe_unpermute"
+                | "sigmoid_gated_add"
+                | "causal_conv1d"
+                | "gated_delta_rule"
+                | "experts"
+                | "kv_write"
+                | "index_keys"
+                | "index_scores"
+                | "indexed_attention"
+                | "ring"
+                | "token_history"
+                | "top_k"
+                | "index_put"
+        ) || Self::covers_layer(operator)
+    }
+
     fn launch_replaced(&mut self, key: &str, arguments: &[Argument]) -> Result<bool, String> {
         let Some(replaced) = self.replaced.as_ref().and_then(std::sync::Weak::upgrade) else {
             return Ok(false);
@@ -1604,8 +1655,12 @@ impl Host for TensorHost {
     }
 
     fn compares(&mut self, key: &str) -> bool {
-        ops::comparison::current()
-            .is_some_and(|(comparison, _)| ops::comparison::lock(&comparison).compares(key))
+        let active = ops::comparison::current()
+            .is_some_and(|(comparison, _)| ops::comparison::lock(&comparison).compares(key));
+        // Only compare operators that have a reference implementation in either the serving
+        // module being replaced or the base engine; brand-new fused package operators run
+        // directly and are verified end-to-end by trial agreement.
+        active && (self.has_replaced(key) || Self::covers_base(key))
     }
 
     fn lend(&mut self, written: &[u32]) -> Result<(), String> {

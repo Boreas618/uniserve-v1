@@ -83,6 +83,14 @@ impl Loaded {
 }
 
 impl Replaced for Loaded {
+    fn has_reference(&self, key: &str) -> bool {
+        let loaded = lock(&self.0);
+        match &loaded.0 {
+            Implementation::Module(instance) => instance.table().resolve("Kernel", key).is_some(),
+            Implementation::Builtin(_) => false,
+        }
+    }
+
     fn launch_reference(
         &self,
         key: &str,
