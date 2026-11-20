@@ -152,17 +152,33 @@ pub(crate) fn read(digest: &str) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
     read_at(&copy)
 }
 
-/// The files of the copy `copy`, by their absolute paths on the leader.
+/// The files of the copy `copy`, by their absolute paths on the leader: every file it holds,
+/// whatever its directories are named (a leader's path may pass through a directory named
+/// `target`, as a package's build products are, which the source leaves out of a package).
 fn read_at(copy: &Path) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
     let mut files = BTreeMap::new();
-    super::collect(copy, copy, &mut files)?;
-    Ok(files
-        .into_iter()
-        .map(|(path, contents)| {
-            let path = Path::new("/").join(path);
-            (path.to_string_lossy().into_owned(), contents)
-        })
-        .collect())
+    let mut directories = vec![copy.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        let entries = std::fs::read_dir(&directory)
+            .with_context(|| format!("reading {}", directory.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("reading {}", path.display()))?;
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file() {
+                let contents =
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                let relative = path.strip_prefix(copy).unwrap_or(&path);
+                let leader = Path::new("/").join(relative);
+                files.insert(leader.to_string_lossy().into_owned(), contents);
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// `path`, an absolute path, as a path inside a copy.
@@ -200,15 +216,16 @@ mod tests {
                 "/repo/deployment/Cargo.toml".to_owned(),
                 b"[package]".to_vec(),
             ),
+            // A leader's path may pass through a directory named `target`.
             (
-                "/repo/packages/p/src/lib.rs".to_owned(),
+                "/repo/target/packages/p/src/lib.rs".to_owned(),
                 b"pub fn f() {}".to_vec(),
             ),
         ]);
 
         write_at(&copy, &files).unwrap();
         assert_eq!(
-            std::fs::read(copy.join("repo/packages/p/src/lib.rs")).unwrap(),
+            std::fs::read(copy.join("repo/target/packages/p/src/lib.rs")).unwrap(),
             b"pub fn f() {}"
         );
         assert_eq!(read_at(&copy).unwrap(), files);
