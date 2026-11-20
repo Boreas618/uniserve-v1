@@ -312,4 +312,9 @@ impl Model for Qwen36 {
 
         Ok(Outputs::tokens(tokens).hidden(normalized))
     }
+
+    /// The head's logits of normalized hidden rows, as the forward projects its chosen rows.
+    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.lm_head.project(hidden)
+    }
 }

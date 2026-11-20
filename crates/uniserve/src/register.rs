@@ -40,11 +40,15 @@ pub trait Architecture {
         batch: Batch<'_>,
         contexts: Vec<(String, Tensor, Tensor)>,
     ) -> Result<Outputs>;
+
+    /// `Model::compute_logits` of the opened model, of the hidden rows the base lent.
+    fn compute_logits(&self, model: &dyn Any, hidden: &Tensor) -> Result<Tensor>;
 }
 
 impl Interface for dyn Architecture {
     const NAME: &'static str = "Model";
-    const METHODS: &'static [&'static str] = &["open", "state", "next", "forward"];
+    const METHODS: &'static [&'static str] =
+        &["open", "state", "next", "forward", "compute_logits"];
 
     fn dispatch(architecture: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {
@@ -115,6 +119,17 @@ impl Interface for dyn Architecture {
                 // without releasing them.
                 let outputs = std::mem::ManuallyDrop::new(outputs);
                 output(&*outputs)
+            }
+
+            // compute_logits(model, hidden) -> the logits, which the base holds from here on.
+            4 => {
+                let (model, hidden): (u64, u32) = abi::decode(input)?;
+                let hidden = Tensor::from_handle(hidden);
+                let logits = architecture.compute_logits(opened(model), &hidden)?;
+
+                // The package's hold of the logits ends without releasing them.
+                let logits = std::mem::ManuallyDrop::new(logits);
+                output(&*logits)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -190,6 +205,10 @@ impl<M: Model> Architecture for Typed<M> {
             function: batch.function,
             id: batch.id,
         })
+    }
+
+    fn compute_logits(&self, model: &dyn Any, hidden: &Tensor) -> Result<Tensor> {
+        Self::model(model)?.compute_logits(hidden)
     }
 }
 

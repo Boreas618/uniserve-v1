@@ -13,9 +13,10 @@ forward writes and keeps snapshots of at block boundaries.
 
 - The package's greedy responds, and the most likely tokens it ranks at every
   prompt position (``prompt_logprobs``, which a prefill that scores its prompt
-  computes in the package's own forward), are held to the built-in package's on
-  the same GPU and the same buckets by vLLM's near-tie rule. Both deployments'
-  responses are written to the case's directory (``responses.json``).
+  computes through the package's ``compute_logits``), are held to the
+  built-in package's on the same GPU and the same buckets by vLLM's near-tie
+  rule. Both deployments' responses are written to the case's directory
+  (``responses.json``).
 - While a closed loop of greedy requests runs, the deployment is updated to
   a crate whose model is the same package wrapped so that an instance of its
   module panics (``tests/deployments/qwen36-trap``): the base loads the

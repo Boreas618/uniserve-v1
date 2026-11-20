@@ -170,4 +170,9 @@ impl Model for Qwen36Mtp {
             }
         }
     }
+
+    /// The target's logits: a verification returns the target's hidden states.
+    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.target.compute_logits(hidden)
+    }
 }

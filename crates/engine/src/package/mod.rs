@@ -60,6 +60,7 @@ const OPEN: u32 = 0;
 const STATE: u32 = 1;
 const NEXT: u32 = 2;
 const FORWARD: u32 = 3;
+const COMPUTE_LOGITS: u32 = 4;
 
 /// The requests a causal step lends its model's forward: none, its rows being in its tensors.
 const NO_REQUESTS: &[Request] = &[];
@@ -1261,8 +1262,25 @@ impl CausalLm for PackageModel {
         Err(self.whole())
     }
 
-    fn compute_logits(&self, _hidden: &Tensor) -> nn::Result<Tensor> {
-        Err(self.whole())
+    /// The package's `compute_logits` of `hidden`, rows of the hidden states its forward
+    /// returned: what a prefill that scores its prompt projects, a few rows at a time.
+    fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
+        self.guarded(|model, loaded| {
+            let (instance, handle) = (&mut loaded.0, loaded.1);
+            let host = instance.host_mut();
+            host.launched = 0;
+            let lent = host.lend(hidden.clone());
+
+            // The logits come back as their handle, which the base holds from here on.
+            let computed: Result<u32, _> =
+                instance.call(&model.architecture, COMPUTE_LOGITS, &(handle, lent));
+            let host = instance.host_mut();
+            let logits = computed
+                .map_err(refused)
+                .and_then(|logits| host.take(logits).map_err(refused));
+            host.end_lending();
+            logits
+        })
     }
 
     fn step(

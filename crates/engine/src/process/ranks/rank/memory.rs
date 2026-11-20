@@ -349,12 +349,16 @@ impl ModelRunner {
             lacking,
             "the GPU's quota holds less than the rank's division takes: it asks for room"
         );
-        room.ask(&[(gpu, room::wanted(measured.quota.min(measured.free), lacking))])
-            .map_err(|reason| {
-                anyhow::anyhow!(
-                    "the rank's division takes {fewest} bytes of its GPU's quota at the fewest,                      which holds {now} beside the epochs that serve, and no room was made: {reason}"
-                )
-            })
+        room.ask(&[(
+            gpu,
+            room::wanted(measured.quota.min(measured.free), lacking),
+        )])
+        .map_err(|reason| {
+            anyhow::anyhow!(
+                "the rank's division takes {fewest} bytes of its GPU's quota at the fewest, \
+                 which holds {now} beside the epochs that serve, and no room was made: {reason}"
+            )
+        })
     }
 
     /// The fewest bytes the rank's division takes of what the quota leaves now
@@ -364,7 +368,7 @@ impl ModelRunner {
     /// # Errors
     ///
     /// The slots' storages that cannot be sized.
-    fn fewest_bytes(
+    pub(crate) fn fewest_bytes(
         &self,
         alone: u64,
         granularity: u64,
