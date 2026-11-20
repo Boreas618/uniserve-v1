@@ -4,7 +4,9 @@ The protocol is artifacts/cases/bespoke/protocol.md. Qwen3.6-35B-A3B BF16
 served by the base's built-in model package, one deployment per configuration
 of the fixed throughput and latency protocol: `qwen-tp1` (one GB200), `qwen-mtp`
 (one GB200, its MTP layer drafting 3 tokens) and `qwen-tp4ep` (four GB200,
-tensor parallel with the experts sharded); and engine (b)'s MiniMax-H3 and
+tensor parallel with the experts sharded); `qwen-tp1-module` and
+`qwen-mtp-module`, the first two with the model package in the deployment's
+module, for the interface's own cost; and engine (b)'s MiniMax-H3 and
 FastH3 on four GB200 (`minimax-h3-ulysses4`, `fasth3-ulysses4`): the tree's
 `configs/minimax_h3/ulysses4` layout (Ulysses4 denoiser, TP4 text encoder, one
 decoding unit per rank) composed of the MiniMax-H3 package, with the options
@@ -26,8 +28,18 @@ CONFIGURATIONS = {
     "qwen-tp4ep": {"ranks": "cuda:0-3", "tp": 4, "draft": 0, "experts": True},
 }
 
+# The interface's own cost: the same configurations with the model package
+# compiled into the deployment's module, so every forward the module computes
+# crosses the module boundary for each operator it calls, against the base's
+# built-in copy of the same package, which is linked natively. Each names the
+# configuration it measures against and the packages its `main` registers.
+MODULE = {
+    "qwen-tp1-module": ("qwen-tp1", ["qwen36"]),
+    "qwen-mtp-module": ("qwen-mtp", ["qwen36-mtp"]),
+}
 
-def cargo_toml(name: str, c: dict) -> str:
+
+def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
     lines = [
         "# Case 4 of specs/design.md §13.4 "
         "(artifacts/cases/bespoke/protocol.md),",
@@ -38,9 +50,11 @@ def cargo_toml(name: str, c: dict) -> str:
         'edition = "2024"',
         "publish = false",
         "",
-        # The deployment registers nothing: no module, the base's built-in
-        # packages serve.
+        # A deployment that registers nothing has no module: the base's
+        # built-in packages serve. One that composes packages registers them.
         "[dependencies]",
+        *(f'{p} = {{ path = "{ROOT}/packages/{p}" }}' for p in packages or []),
+        *([f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}'] if packages else []),
         "",
         "[package.metadata.uniserve]",
         'model_dir = "/workspace/models/Qwen3.6-35B-A3B"',
@@ -194,6 +208,18 @@ def main() -> None:
         (directory / "src" / "main.rs").write_text(
             "//! Case 4's engine (a): the base's built-in packages.\n\n"
             "fn main() {}\n"
+        )
+    for name, (measured, packages) in MODULE.items():
+        directory = PACKAGES / name
+        if directory.exists():
+            shutil.rmtree(directory)
+        (directory / "src").mkdir(parents=True)
+        toml = cargo_toml(name, CONFIGURATIONS[measured], packages)
+        (directory / "Cargo.toml").write_text(toml)
+        calls = "".join(f"    {p.replace('-', '_')}::register();\n" for p in packages)
+        (directory / "src" / "main.rs").write_text(
+            f"//! Case 4's engine (a), {measured} with its model in the module.\n\n"
+            f"fn main() {{\n{calls}}}\n"
         )
 
 
