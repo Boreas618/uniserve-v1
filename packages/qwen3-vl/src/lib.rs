@@ -150,27 +150,47 @@ fn vision_block([time, height, width]: [usize; 3], merge: usize, origin: i32) ->
     block
 }
 
-/// The rotary coordinates `[3, tokens]` (axis-major) of a prompt whose image placeholder runs
-/// present `grids`, in order: text advances one clock step a token on every axis, an image block
-/// takes its grid's coordinates from the clock and advances it by its wider side.
+/// The rotary coordinates `[3, tokens]` (axis-major) of a prompt whose vision placeholder runs
+/// present `grids`, in order: text advances one clock step a token on every axis; a run of image
+/// placeholders is one block that takes its grid whole, and a video's grid `[time, height,
+/// width]` covers `time` runs of video placeholders, one time step `[1, height, width]` each,
+/// since Qwen3-VL presents every temporal patch of a video behind a text timestamp of its own. A
+/// block takes its grid's coordinates from the clock and advances it by its wider merged side
+/// (`modeling_qwen3_vl.py`'s `get_rope_index`).
 pub fn rope_index(ids: &[u32], grids: &[[usize; 3]], config: &VisionConfig) -> Result<Vec<i32>> {
-    let placeholder = |id: u32| id == config.image_token || id == config.video_token;
+    // The kind of a token's run: text, image placeholders or video placeholders.
+    let kind = |id: u32| match id {
+        id if id == config.image_token => 1,
+        id if id == config.video_token => 2,
+        _ => 0,
+    };
     let mut grids = grids.iter();
     let mut axes = [Vec::new(), Vec::new(), Vec::new()];
     let mut origin = 0_i32;
+    // The time steps of the video grid being presented that have no run yet, and its frame.
+    let (mut steps, mut frame) = (0, (0, 0));
 
-    for run in ids.chunk_by(|left, right| placeholder(*left) == placeholder(*right)) {
-        if !placeholder(run[0]) {
+    for run in ids.chunk_by(|left, right| kind(*left) == kind(*right)) {
+        if kind(run[0]) == 0 {
             for axis in &mut axes {
                 axis.extend(origin..origin + run.len() as i32);
             }
             origin += run.len() as i32;
             continue;
         }
-        let grid = grids
-            .next()
-            .ok_or_else(|| Error::new("an image placeholder run has no grid"))?;
-        let block = vision_block(*grid, config.merge, origin);
+        let missing = || Error::new("a vision placeholder run has no grid");
+        let grid = match kind(run[0]) {
+            1 => *grids.next().ok_or_else(missing)?,
+            _ => {
+                if steps == 0 {
+                    let [time, height, width] = *grids.next().ok_or_else(missing)?;
+                    (steps, frame) = (time, (height, width));
+                }
+                steps -= 1;
+                [1, frame.0, frame.1]
+            }
+        };
+        let block = vision_block(grid, config.merge, origin);
         if block[0].len() != run.len() {
             return Err(Error::new(format!(
                 "a placeholder run of {} tokens for a grid of {grid:?}",
@@ -181,6 +201,9 @@ pub fn rope_index(ids: &[u32], grids: &[[usize; 3]], config: &VisionConfig) -> R
             axis.extend(values);
         }
         origin += (grid[1].max(grid[2]) / config.merge) as i32;
+    }
+    if grids.next().is_some() || steps != 0 {
+        return Err(Error::new("a vision grid has no placeholder run"));
     }
     Ok(axes.concat())
 }
@@ -598,4 +621,42 @@ pub fn place(embedded: Tensor, context: &mut Context) -> Result<Tensor> {
     }
 
     marks.where_cond(rows, &embedded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tower merging 2 x 2 patches, image placeholder 1 and video placeholder 2.
+    fn config() -> VisionConfig {
+        VisionConfig {
+            depth: 1,
+            hidden: 16,
+            heads: 1,
+            merge: 2,
+            side: 4,
+            deepstack: Vec::new(),
+            out_hidden: 16,
+            image_token: 1,
+            video_token: 2,
+        }
+    }
+
+    /// A video of two time steps is two runs behind timestamps of their own, each one step of
+    /// its grid at the clock, which every step advances by its wider merged side; an image
+    /// beside it takes its grid whole (`get_rope_index` of transformers' Qwen3-VL).
+    #[test]
+    fn a_videos_time_steps_are_runs_of_their_own() {
+        let ids = [5, 2, 2, 2, 2, 6, 2, 2, 2, 2, 7, 1, 1];
+        let coordinates = rope_index(&ids, &[[2, 4, 4], [1, 2, 4]], &config()).unwrap();
+
+        let time = [0, 1, 1, 1, 1, 3, 4, 4, 4, 4, 6, 7, 7];
+        let rows = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 7, 7];
+        let columns = [0, 1, 2, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8];
+        assert_eq!(coordinates, [time, rows, columns].concat());
+
+        // A step short of its grid's tokens, or a grid of no run, is refused.
+        assert!(rope_index(&ids[..9], &[[2, 4, 4], [1, 2, 4]], &config()).is_err());
+        assert!(rope_index(&ids[..10], &[[2, 4, 4], [1, 2, 4]], &config()).is_err());
+    }
 }
