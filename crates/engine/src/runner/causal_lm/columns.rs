@@ -220,7 +220,6 @@ pub(crate) enum Column {
     DraftSlots,
     NoSlots,
     DraftLens,
-    DraftTables,
     LastEntries,
     ProposalRows,
     ChainPositions,
@@ -238,6 +237,9 @@ pub(crate) enum Column {
     TokenContext,
     LiveFrames,
     AdvancedFrames,
+    /// Placed last so non-max buckets transfer only their leading `bucket.rows * pages` entries
+    /// instead of the full `[layout.rows, pages]` table on every step.
+    DraftTables,
 }
 
 impl Column {
@@ -440,9 +442,52 @@ impl Layout {
         self.bytes
     }
 
+    /// The leading bytes of the input block read by a step of `bucket`: everything before
+    /// [`Column::DraftTables`] plus the `bucket.rows` rows of `DraftTables` the drafter reads.
+    pub(crate) fn active_bytes(&self, bucket: &Bucket) -> u64 {
+        if self.pages == 0 {
+            return self.bytes;
+        }
+        let draft_bytes =
+            u64::from(bucket.rows) * self.pages as u64 * Column::DraftTables.element();
+        (self.offset(Column::DraftTables) + draft_bytes)
+            .next_multiple_of(ALIGNMENT)
+            .min(self.bytes)
+    }
+
     /// The offset of `column` in the input block.
     pub(crate) const fn offset(&self, column: Column) -> u64 {
         self.offsets[column as usize]
+    }
+
+    /// Mutable typed slice covering the leading `count` elements of `column` inside `block`.
+    pub(crate) fn slice_mut<'a, T: bytemuck::Pod>(
+        &self,
+        block: &'a mut [u8],
+        column: Column,
+        count: usize,
+    ) -> Result<&'a mut [T]> {
+        let len_bytes = count * size_of::<T>();
+        let start = self.offset(column) as usize;
+        let elements = column.elements(
+            self.rows,
+            self.tokens,
+            self.drafts,
+            (self.pages, self.history, self.frames),
+        );
+        let capacity = elements * column.element() as usize;
+
+        if len_bytes > capacity || start + len_bytes > block.len() {
+            return Err(Error::Invariant(format!(
+                "{len_bytes} bytes of {column:?} do not fit its {capacity} bytes at offset \
+                 {start} of an input block of {} bytes",
+                block.len()
+            )));
+        }
+
+        Ok(bytemuck::cast_slice_mut(
+            &mut block[start..start + len_bytes],
+        ))
     }
 
     /// Writes `values` at the head of `column` in `block`, the bytes of the input block.
@@ -578,10 +623,10 @@ pub(crate) fn slot_mapping(
             }
             let block = position / page_size;
 
-            let reason = match tables.run(call.slot, class, block) {
+            let reason = match tables.run_and_writable(call.slot, class, block) {
                 None => Some("holds no entry"),
-                Some(_) if !tables.writable(call.slot, class, block) => Some("is read-only"),
-                Some((_, unit, 1)) => {
+                Some((_, false)) => Some("is read-only"),
+                Some(((_, unit, 1), true)) => {
                     let slot =
                         u64::from(unit) * u64::from(page_size) + u64::from(position % page_size);
                     let slot = u32::try_from(slot)
@@ -596,7 +641,7 @@ pub(crate) fn slot_mapping(
                     written.push((token, slot));
                     None
                 }
-                Some((_, _, units)) => {
+                Some(((_, _, units), true)) => {
                     return Err(Error::Invalid(format!(
                         "the block at position {block} of class {class} of slot {} spans \
                          {units} units, and a token's cache slot names one",

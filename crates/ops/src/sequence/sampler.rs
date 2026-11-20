@@ -86,6 +86,40 @@ impl Op for LogitsShape {
     type Args<'a> = ShapeArgs;
 }
 
+/// The arguments of `greedy_sample`: fused `logits_shape` + `argmax` directly from raw logits.
+#[derive(Clone, ops::Args)]
+pub struct GreedySampleArgs {
+    /// `[rows, vocabulary]` raw logits (F32, BF16, or F16).
+    pub logits: Operand,
+    /// `[slots, vocabulary]` i32 counts of the tokens every slot has already seen.
+    pub counts: Operand,
+    /// `[rows]` i32: the slot whose counts each row reads (`-1` for none).
+    pub slots: Operand,
+    /// `[rows, PARAMETER_COLUMNS]` f32 request parameters.
+    pub parameters: Operand,
+    /// `[rows, extras]` i32 tokens counted besides the slot's, `-1` counting nothing.
+    pub extras: Option<Operand>,
+    /// `[slots, vocabulary]` f32 each slot's additive bias row.
+    pub bias: Operand,
+    /// `[rows, 2]` i32 each row's `(biased_flag, ban_mask_row)`.
+    pub adjustments: Operand,
+    /// `[masks, ceil(vocabulary / 32)]` i32 ban masks.
+    pub bans: Operand,
+    /// `[rows]` i32: the index of each row's largest shaped logit (lowest index on tie;
+    /// `vocabulary` when no numeric logit exists).
+    #[written]
+    pub out: Operand,
+}
+
+/// Fused logit shaping and greedy argmax without materializing `[rows, vocabulary]` shaped logits.
+pub struct GreedySample;
+
+impl Op for GreedySample {
+    const NAME: &'static str = proto::module::operator::GREEDY_SAMPLE;
+
+    type Args<'a> = GreedySampleArgs;
+}
+
 /// The bins of one ordering pass of `top_k`: a nibble of the order-preserving key.
 pub const TOP_K_BINS: u32 = 16;
 
@@ -243,6 +277,33 @@ impl Op for LogprobGather {
     const NAME: &'static str = proto::module::operator::LOGPROB_GATHER;
 
     type Args<'a> = LogprobArgs;
+}
+
+/// The arguments of `logprob_score`: single-pass log-probability and rank directly from raw logits.
+#[derive(Clone, ops::Args)]
+pub struct LogprobScoreArgs {
+    /// `[rows, columns]` raw logits.
+    pub logits: Operand,
+    /// `[rows]` i32: the tokens whose log-probability is reported; a negative token names no
+    /// position.
+    pub tokens: Operand,
+    /// `[rows]` FP32: the token's log-probability, `0` for a row whose token names no position.
+    #[written]
+    pub out: Operand,
+    /// `[rows]` i32: the token's one-based competition rank in its row, and `0` for a row whose
+    /// token names no position.
+    #[written]
+    pub ranks: Operand,
+}
+
+/// Fused single-pass chosen-token log-probability and rank directly from raw logits, avoiding
+/// materializing `[rows, vocabulary]` log-probabilities when no top-k candidates are requested.
+pub struct LogprobScore;
+
+impl Op for LogprobScore {
+    const NAME: &'static str = proto::module::operator::LOGPROB_SCORE;
+
+    type Args<'a> = LogprobScoreArgs;
 }
 
 /// Columns one chunk of a direct `top_logprobs` selection reads: a vocabulary-wide row is selected

@@ -388,6 +388,53 @@ impl Op for Gemm {
     }
 }
 
+/// Block-scaled MXFP8 dense product: `out[:, g] = (codes[:, g] * a_scale[:, g]) · (weight[g] * w_scale[g])ᵀ`.
+pub struct Mxfp8Gemm;
+
+pub struct Mxfp8GemmArgs<'a> {
+    pub codes: &'a Tensor,
+    pub a_scale: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub w_scale: &'a Tensor,
+    pub groups: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Mxfp8Gemm {
+    const NAME: &'static str = "mxfp8_gemm";
+    type Args<'a> = Mxfp8GemmArgs<'a>;
+
+    fn key(arguments: &Mxfp8GemmArgs<'_>) -> String {
+        arguments.out.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut Mxfp8GemmArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.codes),
+            Arg::Read(arguments.a_scale),
+            Arg::Read(arguments.weight),
+            Arg::Read(arguments.w_scale),
+            Arg::Integer(arguments.groups),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::ops::device::Arg<'a>>,
+    ) -> crate::Result<Mxfp8GemmArgs<'a>> {
+        let [codes, a_scale, weight, w_scale, groups, out] =
+            crate::ops::core::listed(Self::NAME, arguments)?;
+        Ok(Mxfp8GemmArgs {
+            codes: codes.read()?,
+            a_scale: a_scale.read()?,
+            weight: weight.read()?,
+            w_scale: w_scale.read()?,
+            groups: groups.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
 /// `out[i] = x[indices[i]]` along the first axis.
 pub struct IndexSelect;
 

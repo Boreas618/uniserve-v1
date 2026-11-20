@@ -806,13 +806,14 @@ fn a_profile_run_states_the_launches_of_every_bucket_and_the_runner_s_memory() {
 
         // Every bucket writes and reads the cache once, selects and scores a token per row,
         // and commits once.
-        for operator in ["kv_write", "paged_attention", "logits_shape", "slot_commit"] {
+        for operator in ["kv_write", "paged_attention", "slot_commit"] {
             assert_eq!(count(&launches, operator), 1, "{operator} in {bucket}");
         }
 
-        // A greedy variant takes the argmax and draws nothing; any other draws.
+        // A greedy variant runs the fused greedy sampler; any other shapes and draws.
         let greedy = usize::from(bucket.variant.greedy());
-        assert_eq!(count(&launches, "argmax"), greedy, "{bucket}");
+        assert_eq!(count(&launches, "greedy_sample"), greedy, "{bucket}");
+        assert_eq!(count(&launches, "logits_shape"), 1 - greedy, "{bucket}");
         assert_eq!(
             count(&launches, "sampling_from_logits"),
             1 - greedy,

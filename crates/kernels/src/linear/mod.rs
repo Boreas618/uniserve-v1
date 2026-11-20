@@ -5,6 +5,7 @@ mod dynamic_scale;
 mod embedding;
 mod fp8;
 mod logits;
+pub(crate) mod mxfp8;
 mod sampler;
 
 use ops::Registry;
@@ -15,5 +16,6 @@ pub(crate) fn register(registry: &mut Registry) {
     embedding::register(registry);
     fp8::register(registry);
     logits::register(registry);
+    mxfp8::register(registry);
     sampler::register(registry);
 }

@@ -789,6 +789,15 @@ impl TensorHost {
         self.tensor(handle).cloned()
     }
 
+    /// The declared or bound element type of `handle`, when known.
+    pub(super) fn slot_dtype(&self, handle: u32) -> Option<DType> {
+        match self.tensors.get(handle) {
+            Some(Slot::Declared { dtype, .. }) => Some(*dtype),
+            Some(Slot::Bound(tensor)) => Some(tensor.dtype()),
+            _ => None,
+        }
+    }
+
     /// Binds what a kernel computed to the tensor `handle` the package passed for it.
     pub(super) fn bind(&mut self, handle: u32, tensor: Tensor) -> Result<(), String> {
         self.tensors

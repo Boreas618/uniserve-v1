@@ -68,7 +68,7 @@ pub use element::{
     activation, cast, channel_affine, elementwise, fill, frame, modulation, norm, reduce, residual,
     snake,
 };
-pub use linear::{dequant, dynamic_scale, embedding, fp4, fp8, gemm, logits};
+pub use linear::{dequant, dynamic_scale, embedding, fp4, fp8, gemm, logits, mxfp8};
 pub use media::{
     activation1d, adaptive_pool, conv, cross_fade, noise, patch, pcm, posterior, rgb, tile_stitch,
     unpatchify,

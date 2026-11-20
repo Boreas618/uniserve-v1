@@ -7,3 +7,4 @@ pub mod fp4;
 pub mod fp8;
 pub mod gemm;
 pub mod logits;
+pub mod mxfp8;

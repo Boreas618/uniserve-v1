@@ -37,9 +37,10 @@
 use ops::Operand;
 use ops::norm::{Softmax, SoftmaxArgs};
 use ops::sampler::{
-    ArgMax, ArgMaxArgs, INDEX, LogSoftmax, LogSoftmaxArgs, LogitsShape, LogprobArgs, LogprobGather,
-    SamplingArgs, SamplingFromLogits, ShapeArgs, TopK, TopKArgs, TopLogprobs, TopLogprobsArgs,
-    ban_words, top_k_workspace, top_logprobs_chunks,
+    ArgMax, ArgMaxArgs, GreedySample, GreedySampleArgs, INDEX, LogSoftmax, LogSoftmaxArgs,
+    LogitsShape, LogprobArgs, LogprobGather, LogprobScore, LogprobScoreArgs, SamplingArgs,
+    SamplingFromLogits, ShapeArgs, TopK, TopKArgs, TopLogprobs, TopLogprobsArgs, ban_words,
+    top_k_workspace, top_logprobs_chunks,
 };
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K, TOP_P};
 use tensor::{D, DType, Device, Tensor};
@@ -437,6 +438,152 @@ impl Fused for LogitsShapeCall<'_> {
             adjustments: signed(adjustments)?,
             bans: signed(bans)?,
             out: ops::operand(&out)?,
+        })?;
+        Ok(out)
+    }
+}
+
+/// Fused logit shaping and greedy argmax: returns `[rows]` U32 equal to `argmax(&logits_shape(...))`
+/// without materializing the `[rows, vocabulary]` FP32 shaped logits tensor.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the operands of the fused greedy sampling kernel, matching logits_shape"
+)]
+pub fn greedy_sample(
+    logits: &Tensor,
+    counts: &Tensor,
+    slots: &Tensor,
+    parameters: &Tensor,
+    extras: Option<&Tensor>,
+    bias: &Tensor,
+    adjustments: &Tensor,
+    bans: &Tensor,
+) -> Result<Tensor> {
+    const OWNER: &str = GreedySampleCall::OWNER;
+
+    let (rows, width) = matrix(OWNER, "logits", logits)?;
+    let vocabulary = extent(OWNER, "tokens", width)?;
+    if !matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16) {
+        return Err(Error::shape(
+            OWNER,
+            format!(
+                "{} logits: f32, bf16 or f16 expected",
+                ops::abi::name(logits.dtype())
+            ),
+        ));
+    }
+
+    let words = ban_words(vocabulary) as usize;
+    let parameter_columns = PARAMETER_COLUMNS as usize;
+    require(OWNER, "counts", counts, DType::I32, &[None, Some(width)])?;
+    require(
+        OWNER,
+        "bias table",
+        bias,
+        DType::F32,
+        &[Some(counts.dims()[0]), Some(width)],
+    )?;
+    require(OWNER, "slots", slots, DType::U32, &[Some(rows)])?;
+    require(
+        OWNER,
+        "parameters",
+        parameters,
+        DType::F32,
+        &[Some(rows), Some(parameter_columns)],
+    )?;
+    require(
+        OWNER,
+        "adjustments",
+        adjustments,
+        DType::U32,
+        &[Some(rows), Some(2)],
+    )?;
+    require(OWNER, "ban masks", bans, DType::U32, &[None, Some(words)])?;
+    if let Some(extras) = extras {
+        require(
+            OWNER,
+            "extra tokens",
+            extras,
+            DType::U32,
+            &[Some(rows), None],
+        )?;
+    }
+
+    compute(GreedySampleCall {
+        logits,
+        counts,
+        slots,
+        parameters,
+        extras,
+        bias,
+        adjustments,
+        bans,
+        rows,
+    })
+}
+
+/// A checked call of [`greedy_sample`].
+struct GreedySampleCall<'t> {
+    logits: &'t Tensor,
+    counts: &'t Tensor,
+    slots: &'t Tensor,
+    parameters: &'t Tensor,
+    extras: Option<&'t Tensor>,
+    bias: &'t Tensor,
+    adjustments: &'t Tensor,
+    bans: &'t Tensor,
+    rows: usize,
+}
+
+impl GreedySampleCall<'_> {
+    const OWNER: &'static str = "greedy_sample";
+}
+
+impl Fused for GreedySampleCall<'_> {
+    type Output = Tensor;
+
+    fn device(&self) -> &Device {
+        self.logits.device()
+    }
+
+    fn cpu(self) -> Result<Tensor> {
+        let shaped = logits_shape(
+            self.logits,
+            self.counts,
+            self.slots,
+            self.parameters,
+            self.extras,
+            self.bias,
+            self.adjustments,
+            self.bans,
+        )?;
+        argmax(&shaped)
+    }
+
+    fn launch(self) -> Result<Tensor> {
+        let Self {
+            logits,
+            counts,
+            slots,
+            parameters,
+            extras,
+            bias,
+            adjustments,
+            bans,
+            rows,
+        } = self;
+
+        let out = ops::empty(rows, DType::U32)?;
+        ops::call::<GreedySample>(GreedySampleArgs {
+            logits: ops::operand(logits)?,
+            counts: ops::operand(counts)?,
+            slots: signed(slots)?,
+            parameters: ops::operand(parameters)?,
+            extras: extras.map(signed).transpose()?,
+            bias: ops::operand(bias)?,
+            adjustments: signed(adjustments)?,
+            bans: signed(bans)?,
+            out: signed(&out)?,
         })?;
         Ok(out)
     }
@@ -1055,6 +1202,62 @@ impl Fused for LogprobGatherCall<'_> {
         ops::call::<LogprobGather>(LogprobArgs {
             logprobabilities: ops::operand(logprobs)?,
             tokens: signed(tokens)?,
+            out: ops::operand(&out)?,
+            ranks: ops::operand(&ranks)?,
+        })?;
+        Ok((out, ranks))
+    }
+}
+
+/// Fused single-pass chosen-token log-probability and rank directly from raw `logits`
+/// (`[rows, columns]`) and `tokens` (`[rows]` U32), avoiding materializing `[rows, columns]`
+/// log-probabilities when no top-k candidates are requested.
+pub fn logprob_score(logits: &Tensor, tokens: &Tensor) -> Result<(Tensor, Tensor)> {
+    const OWNER: &str = LogprobScoreCall::OWNER;
+
+    let (rows, width) = matrix(OWNER, "logits", logits)?;
+    let columns = extent(OWNER, "columns", width)?;
+    require(OWNER, "tokens", tokens, DType::U32, &[Some(rows)])?;
+
+    compute(LogprobScoreCall {
+        logits,
+        tokens,
+        rows,
+        columns,
+    })
+}
+
+struct LogprobScoreCall<'t> {
+    logits: &'t Tensor,
+    tokens: &'t Tensor,
+    rows: usize,
+    columns: u32,
+}
+
+impl LogprobScoreCall<'_> {
+    const OWNER: &'static str = "logprob_score";
+}
+
+impl Fused for LogprobScoreCall<'_> {
+    type Output = (Tensor, Tensor);
+
+    fn device(&self) -> &Device {
+        self.logits.device()
+    }
+
+    fn cpu(self) -> Result<(Tensor, Tensor)> {
+        let logprobs = log_softmax(self.logits)?;
+        logprob_gather(&logprobs, self.tokens)
+    }
+
+    fn launch(self) -> Result<(Tensor, Tensor)> {
+        let out = ops::empty(self.rows, DType::F32)?;
+        let ranks = ops::empty(self.rows, DType::I32)?;
+        let _ = self.columns;
+
+        ops::call::<LogprobScore>(LogprobScoreArgs {
+            logits: ops::operand(self.logits)?,
+            tokens: signed(self.tokens)?,
             out: ops::operand(&out)?,
             ranks: ops::operand(&ranks)?,
         })?;

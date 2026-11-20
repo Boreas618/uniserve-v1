@@ -386,7 +386,7 @@ fn replayed(runner: &mut TinyRunner, rows: usize, stamp: u64) -> (Bucket, Option
     let bucket = runner.prepare_inputs(&batch(&ids, 16), &tables()).unwrap();
 
     let state = runner.graphs.state.borrow();
-    let Some(Prepared::Inputs(_, _, generation)) = &state.prepared else {
+    let Some(Prepared::Inputs(_, _, generation, _)) = &state.prepared else {
         panic!("inputs are prepared");
     };
     (bucket, *generation)
@@ -395,7 +395,7 @@ fn replayed(runner: &mut TinyRunner, rows: usize, stamp: u64) -> (Bucket, Option
 /// The host values the prepared replay's input copies read: the values area of its slot.
 fn prepared_values(graphs: &Graphs, bytes: usize) -> Vec<u8> {
     let mut state = graphs.state.borrow_mut();
-    let Some(Prepared::Inputs(_, slot, _)) = state.prepared else {
+    let Some(Prepared::Inputs(_, slot, _, _)) = state.prepared else {
         panic!("inputs are prepared");
     };
     let (base, length) = state.buffer.as_mut().unwrap().values_ptr(slot);

@@ -277,6 +277,7 @@ impl TensorHost {
                 | "embedding"
                 | "accept"
                 | "gemm"
+                | "mxfp8_gemm"
                 | "rms_norm"
                 | "add_rms_norm"
                 | "silu_and_mul"
@@ -414,15 +415,45 @@ impl TensorHost {
                     Argument::Write(out),
                 ],
             ) => {
+                let x_tensor = self.tensor(*x)?;
+                let out_dtype = self.slot_dtype(*out).unwrap_or_else(|| x_tensor.dtype());
                 let product = match self.projection_of(*weight) {
-                    Some(projection) => projection.forward(self.tensor(*x)?),
-                    None => f::linear(
-                        self.tensor(*x)?,
+                    Some(projection) if out_dtype == x_tensor.dtype() => {
+                        projection.forward(x_tensor)
+                    }
+                    _ => f::linear_as(
+                        x_tensor,
                         self.tensor(*weight)?,
                         None,
                         WeightOrder::NxK,
+                        out_dtype,
                     ),
                 }
+                .map_err(fail)?;
+                self.bind(*out, product)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "mxfp8_gemm",
+                [
+                    Argument::Read(codes),
+                    Argument::Read(a_scale),
+                    Argument::Read(weight),
+                    Argument::Read(w_scale),
+                    Argument::Integer(groups),
+                    Argument::Write(out),
+                ],
+            ) => {
+                let out_dtype = self.slot_dtype(*out).unwrap_or(DType::BF16);
+                let product = f::mxfp8_gemm(
+                    self.tensor(*codes)?,
+                    self.tensor(*a_scale)?,
+                    self.tensor(*weight)?,
+                    self.tensor(*w_scale)?,
+                    *groups,
+                    out_dtype,
+                )
                 .map_err(fail)?;
                 self.bind(*out, product)?;
                 Ok(Vec::new())

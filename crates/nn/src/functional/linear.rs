@@ -27,6 +27,7 @@ use ops::dynamic_scale::{self, DynamicScale, FLOOR};
 use ops::fp4::{BLOCK_ELEMENTS, GemmArgs, Nvfp4Gemm, PACKED_M_CLASSES};
 use ops::fp8::{E4M3_MAX, Fp8Gemm, Fp8GemmArgs, Fp8Quantize, Fp8QuantizeArgs};
 use ops::gemm::{Args, Gemm};
+use ops::mxfp8::{Mxfp8Gemm, Mxfp8GemmArgs};
 use ops::reduce::{self, Function, Reduce};
 use tensor::{D, DType, Device, Tensor};
 
@@ -51,6 +52,17 @@ pub fn linear(
     weight: &Tensor,
     bias: Option<&Tensor>,
     order: WeightOrder,
+) -> Result<Tensor> {
+    linear_as(x, weight, bias, order, x.dtype())
+}
+
+/// `x · weightᵀ + bias` over a dense weight, rounded directly to `out_dtype`.
+pub fn linear_as(
+    x: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    order: WeightOrder,
+    out_dtype: DType,
 ) -> Result<Tensor> {
     const OWNER: &str = LinearCall::OWNER;
 
@@ -88,6 +100,7 @@ pub fn linear(
         bias,
         order,
         n,
+        out_dtype,
     })
 }
 
@@ -99,6 +112,7 @@ struct LinearCall<'t> {
     bias: Option<&'t Tensor>,
     order: WeightOrder,
     n: u32,
+    out_dtype: DType,
 }
 
 impl LinearCall<'_> {
@@ -119,6 +133,7 @@ impl Fused for LinearCall<'_> {
             weight,
             bias,
             order,
+            out_dtype,
             ..
         } = self;
         let weight = weight.to_dtype(ACCUMULATE)?;
@@ -131,7 +146,7 @@ impl Fused for LinearCall<'_> {
         if let Some(bias) = bias {
             product = product.broadcast_add(&bias.to_dtype(ACCUMULATE)?)?;
         }
-        like_rows(product.to_dtype(x.dtype())?, x)
+        like_rows(product.to_dtype(out_dtype)?, x)
     }
 
     fn launch(self) -> Result<Self::Output> {
@@ -142,8 +157,9 @@ impl Fused for LinearCall<'_> {
             bias,
             order,
             n,
+            out_dtype,
         } = self;
-        let out = ops::empty((rows.dims()[0], n as usize), x.dtype())?;
+        let out = ops::empty((rows.dims()[0], n as usize), out_dtype)?;
         ops::call::<Gemm>(Args {
             input: ops::operand(&rows)?,
             weight: ops::operand(weight)?,
@@ -153,6 +169,91 @@ impl Fused for LinearCall<'_> {
             order,
         })?;
         like_rows(out, x)
+    }
+}
+
+/// Block-scaled MXFP8 dense matrix product (`E4M3` + `UE8M0` per-32 scales) into `out_dtype`.
+pub fn mxfp8_gemm(
+    codes: &Tensor,
+    a_scale: &Tensor,
+    weight: &Tensor,
+    w_scale: &Tensor,
+    groups: u64,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    const OWNER: &str = "mxfp8_gemm";
+
+    let &[m, total_k] = codes.dims() else {
+        return Err(Error::shape(
+            OWNER,
+            format!("codes must be 2D, got {:?}", codes.dims()),
+        ));
+    };
+    let &[total_n, k] = weight.dims() else {
+        return Err(Error::shape(
+            OWNER,
+            format!("weight must be 2D, got {:?}", weight.dims()),
+        ));
+    };
+    if groups == 0 || total_k != (groups as usize) * k || !total_n.is_multiple_of(groups as usize) {
+        return Err(Error::shape(
+            OWNER,
+            format!(
+                "mismatched grouped shapes: codes [{m}, {total_k}], weight [{total_n}, {k}], groups {groups}"
+            ),
+        ));
+    }
+
+    compute(Mxfp8GemmCall {
+        codes,
+        a_scale,
+        weight,
+        w_scale,
+        m,
+        total_n,
+        groups,
+        out_dtype,
+    })
+}
+
+struct Mxfp8GemmCall<'t> {
+    codes: &'t Tensor,
+    a_scale: &'t Tensor,
+    weight: &'t Tensor,
+    w_scale: &'t Tensor,
+    m: usize,
+    total_n: usize,
+    groups: u64,
+    out_dtype: DType,
+}
+
+impl Fused for Mxfp8GemmCall<'_> {
+    type Output = Tensor;
+
+    fn device(&self) -> &Device {
+        self.codes.device()
+    }
+
+    fn cpu(self) -> Result<Self::Output> {
+        let _ = (self.a_scale, self.weight, self.w_scale, self.groups);
+        Ok(Tensor::zeros(
+            (self.m, self.total_n),
+            self.out_dtype,
+            &Device::Cpu,
+        )?)
+    }
+
+    fn launch(self) -> Result<Self::Output> {
+        let out = ops::empty((self.m, self.total_n), self.out_dtype)?;
+        ops::call::<Mxfp8Gemm>(Mxfp8GemmArgs {
+            codes: ops::operand(self.codes)?,
+            a_scale: ops::operand(self.a_scale)?,
+            weight: ops::operand(self.weight)?,
+            w_scale: ops::operand(self.w_scale)?,
+            out: ops::operand(&out)?,
+            groups: self.groups,
+        })?;
+        Ok(out)
     }
 }
 

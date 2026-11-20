@@ -243,6 +243,66 @@ impl DraftPool {
         }
     }
 
+    /// The cache slot the drafter writes `position` at through `tables` (a single lookup per
+    /// position, avoiding scanning the whole table), [`NO_SLOT`] where absent or read-only.
+    pub(crate) fn slot_from_tables(
+        &self,
+        tables: &BlockTables,
+        slot: u32,
+        class: u8,
+        position: u32,
+    ) -> Result<u32> {
+        let tokens = self.page * self.span;
+        let draft_page = position / tokens;
+        let run = (position % tokens) / self.page;
+
+        match tables.run_and_writable(slot, class, draft_page) {
+            Some(((_, unit, 1), true)) if unit != 0 => {
+                let page = run * self.units + unit;
+                Ok(page * self.page + position % self.page)
+            }
+            Some(((_, _, units), _)) if units != 1 => Err(Error::Invalid(format!(
+                "the draft block at position {draft_page} of slot {slot} spans {units} units, \
+                 and a draft page is one"
+            ))),
+            _ => Ok(NO_SLOT),
+        }
+    }
+
+    /// Writes one row of the drafter's page table (`width` pages) directly into `out` from the
+    /// slot's dense `(unit, units)` slice without divisions or intermediate allocations.
+    pub(crate) fn write_row_dense(
+        &self,
+        slot: u32,
+        dense: &[(u32, u32)],
+        width: usize,
+        out: &mut [u32],
+    ) -> Result<()> {
+        let span = self.span as usize;
+        let units = self.units;
+        let mut page = 0usize;
+        let mut dp = 0usize;
+        while page < width {
+            let unit = match dense.get(dp).copied() {
+                Some((u, 1)) => u,
+                Some((_, 0)) | None => 0,
+                Some((_, count)) => {
+                    return Err(Error::Invalid(format!(
+                        "the draft block at position {dp} of slot {slot} spans {count} units, \
+                         and a draft page is one"
+                    )));
+                }
+            };
+            let take = span.min(width - page);
+            for run in 0..take {
+                out[page + run] = (run as u32) * units + unit;
+            }
+            page += take;
+            dp += 1;
+        }
+        Ok(())
+    }
+
     /// One row of the drafter's page table: the page of each of its `width` pages, the
     /// padding unit's where the table holds none.
     pub(crate) fn row(&self, first: u32, units: &[u32], width: u32, out: &mut Vec<u32>) {
@@ -259,6 +319,7 @@ impl DraftPool {
     /// # Errors
     ///
     /// [`Error::Invalid`] for an entry whose block is not one unit: a draft page is one.
+    #[cfg(test)]
     pub(crate) fn table(&self, tables: &BlockTables, slot: u32) -> Result<DraftTable> {
         let class = u8::try_from(self.group)
             .map_err(|_| Error::Invalid(format!("draft group {} names no class", self.group)))?;
@@ -1062,6 +1123,194 @@ pub(crate) fn fill_drafter(
     layout.put(block, Column::StateOffsets, &state_offsets)?;
     layout.put(block, Column::DraftLens, &lens)?;
     layout.put(block, Column::DraftTables, &pages)?;
+    layout.put(block, Column::LastEntries, &last_entries)?;
+    layout.put(block, Column::ProposalRows, &proposal_rows)?;
+    layout.put(block, Column::ChainPositions, &chain_positions)?;
+    layout.put(block, Column::ChainLens, &chain_lens)?;
+    layout.put(block, Column::ChainSlots, &chain_slots)?;
+    layout.put(block, Column::ChainIndex, &chain_index)?;
+    layout.put(block, Column::ChainOffsets, &chain_offsets)?;
+    layout.put(block, Column::LiveRows, &[sequences as u32])
+}
+
+/// Fast path of [`fill_drafter`] reading directly from [`BlockTables`] without materializing
+/// per-row `DraftTable` vectors or scanning the full `BTreeMap` on every step.
+pub(crate) fn fill_drafter_fast(
+    layout: &Layout,
+    pool: &DraftPool,
+    vocabulary: u32,
+    columns: &Columns,
+    tables: &BlockTables,
+    bucket: &Bucket,
+    block: &mut [u8],
+) -> Result<()> {
+    let class = u8::try_from(pool.group)
+        .map_err(|_| Error::Invalid(format!("draft group {} names no class", pool.group)))?;
+    let drafts = layout.drafts();
+    let rows = &columns.rows;
+    let verify = rows.calls.iter().any(verifying);
+    let (bucket_rows, bucket_tokens) = (bucket.rows as usize, bucket.tokens as usize);
+    let (sequences, tokens) = (rows.rows(), rows.tokens());
+
+    if sequences > bucket_rows || tokens > bucket_tokens || bucket_rows > layout.rows() {
+        return Err(Error::Invalid(format!(
+            "a batch of {sequences} rows and {tokens} tokens does not fit the drafter's bucket \
+             {bucket}"
+        )));
+    }
+    let position = |token: usize| -> Result<u32> {
+        let stated = rows.positions.get(token).copied().unwrap_or(0);
+
+        u32::try_from(stated).map_err(|_| {
+            Error::Invalid(format!(
+                "token {token} states the position {stated}, which the draft cache holds no \
+                 entry for"
+            ))
+        })
+    };
+    let offset = |index: usize| {
+        rows.query_offsets
+            .get(index)
+            .map_or(0, |at| (*at).max(0) as usize)
+    };
+    let slot_of = |row: usize| -> Option<u32> {
+        columns
+            .slots
+            .get(row)
+            .copied()
+            .and_then(|held| u32::try_from(held).ok())
+            .filter(|slot| *slot > 0)
+    };
+    let slot_write = |slot: Option<u32>, pos: u32| -> Result<u32> {
+        match slot {
+            Some(slot) => pool.slot_from_tables(tables, slot, class, pos),
+            None => Ok(NO_SLOT),
+        }
+    };
+
+    let token_rows: Vec<u32> = (0..bucket_tokens as u32).collect();
+    layout.put(block, Column::TokenRows, &token_rows)?;
+
+    let mut next_ids = vec![0_u32; bucket_tokens];
+    let mut next_rows = vec![NO_SLOT; bucket_tokens];
+    let mut entry_rows = vec![NO_SLOT; bucket_tokens];
+    let mut entry_steps = vec![1_u32; bucket_tokens];
+    let mut draft_slots = vec![NO_SLOT; bucket_tokens];
+
+    let mut state_offsets = vec![tokens as u32; bucket_rows + 1];
+    let mut lens = vec![0_u32; bucket_rows];
+
+    let stride = layout.rows();
+    let cells = 3 * drafts;
+    let mut last_entries = vec![0_u32; bucket_rows];
+    let mut proposal_rows = vec![NO_SLOT; bucket_rows];
+    let mut chain_positions = vec![0_i32; drafts * stride];
+    let mut chain_lens = vec![0_u32; drafts * stride];
+    let mut chain_slots = vec![NO_SLOT; bucket_rows * cells];
+
+    let mut chain_index = vec![0_u32; drafts * stride];
+    for step in 0..drafts {
+        for row in 0..bucket_rows {
+            chain_index[step * stride + row] = (row * cells + 2 * drafts - 1) as u32;
+        }
+    }
+
+    for row in 0..sequences {
+        let (first, last) = (offset(row), offset(row + 1).min(tokens));
+        let slot = slot_of(row);
+        let work = row_work(columns, row);
+
+        state_offsets[row] = first as u32;
+        if last > first {
+            lens[row] = position(last - 1)? + 1;
+        }
+
+        let base = if verify {
+            for (ahead, token) in (first..last).enumerate() {
+                next_rows[token] = token as u32;
+                entry_rows[token] = row as u32;
+                entry_steps[token] = ahead as u32;
+                draft_slots[token] = slot_write(slot, position(token)?)?;
+            }
+            proposal_rows[row] = row as u32;
+
+            (last > first).then_some(first)
+        } else {
+            let entries =
+                last_entry(rows, row, work.lookahead).map_or(0, |entry| entry + 1 - first);
+
+            for token in first..first + entries {
+                entry_steps[token] = 0;
+                draft_slots[token] = slot_write(slot, position(token)?)?;
+
+                if token + 1 < last {
+                    next_ids[token] = columns.input_ids[token + 1].max(0) as u32;
+                } else if rows.logits_rows.get(row).is_some_and(|logits| *logits >= 0) {
+                    next_rows[token] = row as u32;
+                } else {
+                    next_ids[token] = work.lookahead.unwrap_or(0).min(vocabulary - 1);
+                }
+            }
+            (entries > 0).then(|| first + entries - 1)
+        };
+
+        let Some(base) = base else {
+            continue;
+        };
+        last_entries[row] = base as u32;
+        let start = position(base)?;
+
+        for cell in 0..2 * drafts - 1 {
+            chain_slots[row * cells + cell] = slot_write(slot, start + cell as u32 + 1)?;
+        }
+        let proposals = work.proposals.min(drafts as u32) as usize;
+        for step in 1..drafts {
+            chain_positions[step * stride + row] = (start + step as u32) as i32;
+            chain_lens[step * stride + row] = start + step as u32 + 1;
+
+            if step < proposals {
+                chain_index[step * stride + row] = (row * cells + step - 1) as u32;
+            }
+        }
+    }
+    state_offsets[sequences..].fill(tokens as u32);
+
+    // Fill `Column::DraftTables` directly in place from `tables.dense_runs` (zero heap Vecs,
+    // zero divisions).
+    let width = layout.pages();
+    let draft_out = layout.slice_mut::<u32>(block, Column::DraftTables, bucket_rows * width)?;
+    for row in 0..sequences {
+        let dst = &mut draft_out[row * width..(row + 1) * width];
+        match slot_of(row) {
+            Some(slot) => pool.write_row_dense(slot, tables.dense_runs(slot, class), width, dst)?,
+            None => pool.write_row_dense(0, &[], width, dst)?,
+        }
+    }
+    if sequences < bucket_rows {
+        let first_pad = sequences * width;
+        pool.write_row_dense(0, &[], width, &mut draft_out[first_pad..first_pad + width])?;
+        for row in (sequences + 1)..bucket_rows {
+            let dst_start = row * width;
+            draft_out.copy_within(first_pad..first_pad + width, dst_start);
+        }
+    }
+
+    let mut chain_offsets: Vec<u32> = (0..=sequences as u32).collect();
+    chain_offsets.resize(bucket_rows + 1, sequences as u32);
+
+    layout.put(block, Column::NextIds, &next_ids)?;
+    layout.put(block, Column::NextRows, &next_rows)?;
+    layout.put(block, Column::EntryRows, &entry_rows)?;
+    layout.put(block, Column::EntrySteps, &entry_steps)?;
+    layout.put(block, Column::DraftSlots, &draft_slots)?;
+    layout.put(block, Column::NoSlots, &vec![NO_SLOT; bucket_tokens])?;
+    layout.put(
+        block,
+        Column::TokenCap,
+        &vec![vocabulary - 1; bucket_tokens],
+    )?;
+    layout.put(block, Column::StateOffsets, &state_offsets)?;
+    layout.put(block, Column::DraftLens, &lens)?;
     layout.put(block, Column::LastEntries, &last_entries)?;
     layout.put(block, Column::ProposalRows, &proposal_rows)?;
     layout.put(block, Column::ChainPositions, &chain_positions)?;

@@ -73,7 +73,10 @@ pub use attention::vsa::{
     vsa_prepare_tiles_, vsa_scores, vsa_select_tiles, vsa_zero_padding_,
 };
 pub use embedding::{embedding, vocabulary_shard};
-pub use linear::{WeightOrder, dynamic_scales, linear, linear_dequant, linear_fp8, linear_nvfp4};
+pub use linear::{
+    WeightOrder, dynamic_scales, linear, linear_as, linear_dequant, linear_fp8, linear_nvfp4,
+    mxfp8_gemm,
+};
 pub use logits::{LOGITS, vocab_unpad};
 pub use moe::{
     EXPANDED_TO_PERMUTED, NUM_NON_EXITING_TILES, PERMUTED_TO_EXPANDED, PERMUTED_TO_TOKEN,
@@ -88,8 +91,8 @@ pub use norm::{
 };
 pub use nvfp4::nvfp4_quantize;
 pub use sampling::{
-    argmax, log_softmax, logits_shape, logprob_gather, sampling_from_logits, softmax, top_k,
-    top_logprobs,
+    argmax, greedy_sample, log_softmax, logits_shape, logprob_gather, logprob_score,
+    sampling_from_logits, softmax, top_k, top_logprobs,
 };
 pub use sequence::conv::{Padding, ProductPrecision, causal_pad, conv_transpose1d, conv1d, conv3d};
 pub use sequence::frame::frame_norm_pad;
