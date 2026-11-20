@@ -1477,7 +1477,7 @@ def attend(
                 mask=valid[:, None],
                 other=0.0,
             )
-        else:
+        elif TOPK > 0:
             # The listed entries, every one already written.
             group = tl.load(listed + at - WINDOW)
             valid = (group >= 0) & writes
@@ -1494,6 +1494,10 @@ def attend(
                 mask=valid[:, None],
                 other=0.0,
             )
+        else:
+            # No block past the window exists without entries.
+            valid = lanes < 0
+            k = tl.zeros([BLOCK, DIM], dtype=rows_ptr.dtype.element_ty)
         m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)
 
     if PARTS == 1:
