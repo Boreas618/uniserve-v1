@@ -31,7 +31,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ops::Op;
 use crate::tensor::Tensor;
+use crate::{Result, base};
 
 /// One context of a request, as a model declares it in [`Model::state`](crate::model::Model::state)
 /// and as the base lends it in a batch. The declaration crosses to the base; the two halves are
@@ -127,4 +129,66 @@ impl Context {
     pub fn keyed_by_content(&self) -> bool {
         self.content
     }
+}
+
+/// What a kernel of an operator over an overwritten context reads and writes of one layer in a
+/// step: the batch's requests, and the field of the layer the operator keeps.
+///
+/// A request's state is a block of the field's view of the pool: block `b`'s state starts at
+/// element `b · frame_elements` of `frames`. A request's new tokens are
+/// `offsets[r] .. offsets[r + 1]` of the step, at the positions `lengths[r] − count ..
+/// lengths[r]`; one that starts at position zero begins from a zero state, any other from its
+/// block's, which keeps the state after its last token. When `checkpoints[r]` names a position
+/// past the start and up to the end, the state after the token before it also goes into block
+/// `checkpoint_blocks[r]`. A request whose block is `u32::MAX` is padding.
+#[derive(Debug)]
+pub struct Field {
+    /// `[requests + 1]` u32: where each request's tokens begin in the step, the total last.
+    pub offsets: Tensor,
+    /// `[requests]` u32: the tokens each request has seen, this step's included.
+    pub lengths: Tensor,
+    /// `[requests]` u32: each request's block.
+    pub blocks: Tensor,
+    /// `[requests]` u32: the position each request keeps a checkpoint at, zero for none.
+    pub checkpoints: Tensor,
+    /// `[requests]` u32: the block each request's checkpoint goes into.
+    pub checkpoint_blocks: Tensor,
+    /// `[frames, frame_elements]`: the field's view of the pool, which the kernel writes in
+    /// place.
+    pub frames: Tensor,
+}
+
+/// The field the operator `O` keeps of layer `layer` of the overwritten context whose present
+/// half is `present`, lent for the step in progress: what a kernel of `O` a package registers
+/// reads and writes in place of the base's kernel.
+///
+/// # Errors
+///
+/// A tensor that is the present half of no overwritten context of the step, an operator that
+/// keeps no field of it, or a step that keeps a state after each token (a verification), which
+/// a kernel reading the field once per request cannot serve.
+pub fn field<O: Op>(present: &Tensor, layer: usize) -> Result<Field> {
+    let handles = base::context_field(present, layer, O::NAME)?;
+    let [
+        offsets,
+        lengths,
+        blocks,
+        checkpoints,
+        checkpoint_blocks,
+        frames,
+    ] = handles.try_into().map_err(|handles: Vec<u32>| {
+        crate::Error::new(format!(
+            "a context's field is six tensors, and the base lent {}",
+            handles.len()
+        ))
+    })?;
+
+    Ok(Field {
+        offsets: Tensor::from_handle(offsets),
+        lengths: Tensor::from_handle(lengths),
+        blocks: Tensor::from_handle(blocks),
+        checkpoints: Tensor::from_handle(checkpoints),
+        checkpoint_blocks: Tensor::from_handle(checkpoint_blocks),
+        frames: Tensor::from_handle(frames),
+    })
 }

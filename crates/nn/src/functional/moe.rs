@@ -33,6 +33,9 @@
 
 use std::ops::Range;
 
+use ops::dequant::{
+    GatherDequantGemm, GatherDequantGemmArgs, RouteDequantGemm, RouteDequantGemmArgs,
+};
 use ops::fp4::{BLOCK_ELEMENTS, ValueLayout};
 use ops::moe::ExchangeArgs;
 use ops::moe::ExpertExchange as Exchange;
@@ -49,11 +52,11 @@ use ops::residual::{SigmoidGatedAdd, SigmoidGatedAddArgs};
 use tensor::{D, DType, Device, Tensor};
 
 use super::activation::activate;
-use super::nvfp4::{decoded, encoded, integer, launch_quantize};
+use super::nvfp4::{decoded, encoded, integer, launch_quantize, weight_only_decoded};
 use super::{ACCUMULATE, Activation, Fused, as_rows, columns, compute, same_rows};
 use crate::capability::ExpertExchange;
 use crate::error::{Error, Result};
-use crate::quantization::Nvfp4Stack;
+use crate::quantization::{Nvfp4Stack, WeightOnlyStack};
 
 /// The rows of the route maps [`moe_sort`] returns, `[SORT_MAPS, permuted rows]` U32: each row is
 /// one map, in its leading entries.
@@ -912,6 +915,299 @@ impl Fused for GatherGemmNvfp4Call<'_> {
             workspace: ops::operand(&workspace)?,
             top,
             activation,
+        })?;
+        Ok(out)
+    }
+}
+
+/// The routed experts' FP32 matrices of a weight-only `stack` on the CPU, every scale applied:
+/// `[experts, rows, k]`, each expert's projection `p` (its `rows / projections` rows) times
+/// its tensor scale `tensor_scales[p, e]` for NVFP4.
+fn stack_decoded(stack: &WeightOnlyStack) -> Result<Tensor> {
+    let decoded = weight_only_decoded(&stack.values, &stack.scales, stack.packing)?;
+    let Some(tensor_scales) = &stack.tensor_scales else {
+        return Ok(decoded);
+    };
+
+    // `[projections, experts]` → `[experts, projections, 1, 1]` against each projection's rows.
+    let (experts, rows, k) = decoded.dims3()?;
+    let projections = tensor_scales.dims()[0];
+    let factors = tensor_scales
+        .to_dtype(ACCUMULATE)?
+        .t()?
+        .reshape((experts, projections, 1, 1))?;
+    Ok(decoded
+        .reshape((experts, projections, rows / projections, k))?
+        .broadcast_mul(&factors)?
+        .reshape((experts, rows, k))?)
+}
+
+/// The first product of the routed experts over a weight-only `[up; gate]` stack: for each
+/// permuted row `p` of `maps`, of token `t` and the stack's expert `e`,
+///
+/// ```text
+/// out[p] = act(decode(gate_e) · hidden[t]) · (decode(up_e) · hidden[t])
+/// ```
+///
+/// the stack decoded tile by tile inside the product (`gather_dequant_gemm`), accumulated in
+/// FP32 and rounded once into `hidden`'s type. `hidden` is `[tokens, hidden]` BF16 or FP16, and
+/// `up_gate` holds the sort's window of experts, each expert's up rows before its gate rows. The
+/// result is `[permuted rows, intermediate]`, live rows written.
+///
+/// # Errors
+///
+/// When the stack is not `[experts, 2 · intermediate, …]` over `hidden`'s rows, the maps are not
+/// a sort's, or the operator refuses its arguments.
+pub fn gather_dequant_gemm(
+    hidden: &Tensor,
+    up_gate: &WeightOnlyStack,
+    maps: &Tensor,
+    activation: Activation,
+    top: usize,
+) -> Result<Tensor> {
+    const OWNER: &str = GatherDequantCall::OWNER;
+
+    let width = columns(OWNER, hidden)?;
+    let &[_, gated, stored] = up_gate.values.dims() else {
+        return Err(Error::shape(
+            OWNER,
+            format!(
+                "an [up; gate] stack is [experts, 2 · intermediate, …], not {:?}",
+                up_gate.values.dims()
+            ),
+        ));
+    };
+    let contraction = match up_gate.packing {
+        ops::dequant::Packing::Nvfp4 => stored * 2,
+        ops::dequant::Packing::Fp8Blocks { .. } => stored,
+    };
+    if gated % 2 != 0 || hidden.rank() != 2 || top == 0 || contraction != width as usize {
+        return Err(Error::shape(
+            OWNER,
+            format!(
+                "a stack of {:?} over rows of {:?} with {top} routes a token",
+                up_gate.values.dims(),
+                hidden.dims()
+            ),
+        ));
+    }
+    require_gate(OWNER, activation)?;
+    let tokens = hidden.dims()[0];
+    let (tiles, rows) = sorted(OWNER, maps, tokens * top)?;
+
+    compute(GatherDequantCall {
+        hidden,
+        up_gate,
+        maps,
+        activation,
+        tiles,
+        rows,
+        intermediate: gated / 2,
+    })
+}
+
+/// A checked call of [`gather_dequant_gemm`].
+struct GatherDequantCall<'t> {
+    hidden: &'t Tensor,
+    up_gate: &'t WeightOnlyStack,
+    maps: &'t Tensor,
+    activation: Activation,
+    tiles: usize,
+    rows: usize,
+    intermediate: usize,
+}
+
+impl GatherDequantCall<'_> {
+    const OWNER: &'static str = "gather_dequant_gemm";
+}
+
+impl Fused for GatherDequantCall<'_> {
+    type Output = Tensor;
+
+    fn device(&self) -> &Device {
+        self.hidden.device()
+    }
+
+    fn cpu(self) -> Result<Self::Output> {
+        let Self {
+            hidden,
+            up_gate,
+            maps,
+            activation,
+            rows,
+            intermediate,
+            ..
+        } = self;
+        let live = live_rows(maps, rows)?;
+        let expert = row_experts(maps, &live, rows)?;
+        let token = map(maps, PERMUTED_TO_TOKEN, rows)?;
+        let token = live.where_cond(&token, &token.zeros_like()?)?;
+
+        let x = hidden.to_dtype(ACCUMULATE)?.index_select(&token, 0)?;
+        let weight = stack_decoded(up_gate)?.index_select(&expert, 0)?;
+        let projected = weight.matmul(&x.unsqueeze(2)?)?.squeeze(2)?;
+
+        let up = projected.narrow(1, 0, intermediate)?;
+        let gate = projected.narrow(1, intermediate, intermediate)?;
+        let product = (activate(&gate, activation)? * up)?;
+
+        Ok(zero_padding(&product, &live)?.to_dtype(hidden.dtype())?)
+    }
+
+    fn launch(self) -> Result<Self::Output> {
+        let Self {
+            hidden,
+            up_gate,
+            maps,
+            activation,
+            tiles,
+            rows,
+            intermediate,
+            ..
+        } = self;
+
+        let out = ops::empty((rows, intermediate), hidden.dtype())?;
+        ops::call::<GatherDequantGemm>(GatherDequantGemmArgs {
+            hidden: ops::operand(hidden)?,
+            values: ops::operand(&up_gate.values)?,
+            scales: ops::operand(&up_gate.scales)?,
+            tensor_scales: up_gate
+                .tensor_scales
+                .as_ref()
+                .map(ops::operand)
+                .transpose()?,
+            tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
+            tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
+            permuted_to_token: map_operand(maps, PERMUTED_TO_TOKEN, rows)?,
+            num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
+            out: ops::operand(&out)?,
+            activation,
+            packing: up_gate.packing,
+        })?;
+        Ok(out)
+    }
+}
+
+/// The second product of the routed experts over a weight-only `down` stack: for each permuted
+/// row `p` of `maps`, whose route is of the stack's expert `e`,
+///
+/// ```text
+/// out[p] = decode(down_e) · gated[p]
+/// ```
+///
+/// the stack decoded inside the product (`route_dequant_gemm`), accumulated in FP32 and rounded
+/// once into `gated`'s type. `gated` is the `[permuted rows, intermediate]` rows of
+/// [`gather_dequant_gemm`] and `tokens` the token rows whose routes were sorted. The result is
+/// `[permuted rows, hidden]`, each live route's product unweighted, which [`moe_unpermute`]
+/// sums.
+///
+/// # Errors
+///
+/// When the stack is not `[experts, hidden, …]` over `gated`'s rows, the maps are not a sort's,
+/// or the operator refuses its arguments.
+pub fn route_dequant_gemm(
+    gated: &Tensor,
+    down: &WeightOnlyStack,
+    maps: &Tensor,
+    (tokens, top): (usize, usize),
+) -> Result<Tensor> {
+    const OWNER: &str = RouteDequantCall::OWNER;
+
+    columns(OWNER, gated)?;
+    let &[_, width, _] = down.values.dims() else {
+        return Err(Error::shape(
+            OWNER,
+            format!(
+                "a down stack is [experts, hidden, …], not {:?}",
+                down.values.dims()
+            ),
+        ));
+    };
+    let (tiles, rows) = sorted(OWNER, maps, tokens * top)?;
+    if gated.dims()[0] != rows {
+        return Err(Error::shape(
+            OWNER,
+            format!("gated rows of {:?} for {rows} permuted rows", gated.dims()),
+        ));
+    }
+    let tokens =
+        u32::try_from(tokens).map_err(|_| Error::shape(OWNER, format!("{tokens} tokens")))?;
+
+    compute(RouteDequantCall {
+        gated,
+        down,
+        maps,
+        tokens,
+        tiles,
+        rows,
+        width,
+    })
+}
+
+/// A checked call of [`route_dequant_gemm`].
+struct RouteDequantCall<'t> {
+    gated: &'t Tensor,
+    down: &'t WeightOnlyStack,
+    maps: &'t Tensor,
+    tokens: u32,
+    tiles: usize,
+    rows: usize,
+    width: usize,
+}
+
+impl RouteDequantCall<'_> {
+    const OWNER: &'static str = "route_dequant_gemm";
+}
+
+impl Fused for RouteDequantCall<'_> {
+    type Output = Tensor;
+
+    fn device(&self) -> &Device {
+        self.gated.device()
+    }
+
+    fn cpu(self) -> Result<Self::Output> {
+        let Self {
+            gated,
+            down,
+            maps,
+            rows,
+            ..
+        } = self;
+        let live = live_rows(maps, rows)?;
+        let expert = row_experts(maps, &live, rows)?;
+
+        let weight = stack_decoded(down)?.index_select(&expert, 0)?;
+        let product = weight
+            .matmul(&gated.to_dtype(ACCUMULATE)?.unsqueeze(2)?)?
+            .squeeze(2)?;
+
+        Ok(zero_padding(&product, &live)?.to_dtype(gated.dtype())?)
+    }
+
+    fn launch(self) -> Result<Self::Output> {
+        let Self {
+            gated,
+            down,
+            maps,
+            tokens,
+            tiles,
+            rows,
+            width,
+        } = self;
+
+        let out = ops::empty((rows, width), gated.dtype())?;
+        ops::call::<RouteDequantGemm>(RouteDequantGemmArgs {
+            rows: ops::operand(gated)?,
+            values: ops::operand(&down.values)?,
+            scales: ops::operand(&down.scales)?,
+            tensor_scales: down.tensor_scales.as_ref().map(ops::operand).transpose()?,
+            tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
+            tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
+            num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
+            out: ops::operand(&out)?,
+            tokens,
+            packing: down.packing,
         })?;
         Ok(out)
     }

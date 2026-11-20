@@ -30,6 +30,7 @@ mod conv;
 mod copy_block;
 mod copy_strided;
 mod cross_fade;
+mod dequant;
 mod dynamic_scale;
 mod elementwise;
 mod embedding;
@@ -84,6 +85,7 @@ pub fn register(registry: &mut Registry) {
     copy_block::register(registry);
     copy_strided::register(registry);
     cross_fade::register(registry);
+    dequant::register(registry);
     dynamic_scale::register(registry);
     elementwise::register(registry);
     embedding::register(registry);

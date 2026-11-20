@@ -1,4 +1,5 @@
-//! The kernels of the grouped expert products: `gather_gemm` and `route_gemm` on CuTe DSL, and
+//! The kernels of the grouped expert products: `gather_gemm` and `route_gemm` on CuTe DSL (BF16 or
+//! FP16 rows and weights, the element type compiled in), and
 //! their encoded forms `gather_gemm_nvfp4` and `route_gemm_nvfp4` on trtllm-gen.
 //!
 //! Each is a native module behind a C entry that takes the kernel's call structure. The dense
@@ -95,6 +96,22 @@ const ROUTE_NVFP4: Source = Source::Cuda {
     ],
     module: "build",
 };
+
+/// The compile-time name of the dense products' element type: BF16 or FP16, the two the CuTe DSL
+/// programs are compiled for.
+fn half(operator: &'static str, dtype: DType) -> Result<&'static str> {
+    match dtype {
+        DType::BF16 => Ok("bf16"),
+        DType::F16 => Ok("f16"),
+        other => Err(Error::argument(
+            operator,
+            format!(
+                "{} rows; the grouped products read BF16 or FP16",
+                abi::name(other)
+            ),
+        )),
+    }
+}
 
 pub(crate) fn register(registry: &mut Registry) {
     registry.kernel::<GatherGemm, _>(crate::PACKAGE, "", GatherCuteDsl);
@@ -469,7 +486,7 @@ impl Kernel<GatherGemm> for GatherCuteDsl {
         let intermediate = args.out.last();
         let top = args.ids.last();
 
-        args.hidden.require_row(NAME, DType::BF16, hidden)?;
+        args.hidden.require_row(NAME, dtype, hidden)?;
         args.weights
             .require_shape(NAME, &[experts, 2 * intermediate, hidden])?;
         args.weights.require_row(NAME, dtype, hidden)?;
@@ -519,7 +536,7 @@ impl Kernel<GatherGemm> for GatherCuteDsl {
                 ("cluster", pair(CLUSTER)),
                 ("top", top.into()),
                 ("activation", activation.into()),
-                ("dtype", "bf16".into()),
+                ("dtype", half(NAME, dtype)?.into()),
             ],
         )?;
         let mut call = GatherCall {
@@ -564,7 +581,7 @@ impl Kernel<RouteGemm> for RouteCuteDsl {
         let top = args.ids.last();
 
         args.rows.require_shape(NAME, &[rows, intermediate])?;
-        args.rows.require_row(NAME, DType::BF16, intermediate)?;
+        args.rows.require_row(NAME, dtype, intermediate)?;
         args.weights
             .require_shape(NAME, &[experts, hidden, intermediate])?;
         args.weights.require_row(NAME, dtype, intermediate)?;
@@ -614,7 +631,7 @@ impl Kernel<RouteGemm> for RouteCuteDsl {
             &[
                 ("tile", pair(TILE)),
                 ("cluster", pair(CLUSTER)),
-                ("dtype", "bf16".into()),
+                ("dtype", half(NAME, dtype)?.into()),
             ],
         )?;
         let mut call = RouteCall {

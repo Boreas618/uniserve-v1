@@ -16,7 +16,7 @@ import route_gemm as kernels
 from uniserve_compile import cute_dsl as driver
 
 #: The element types the kernel serves, by the operator's name.
-DTYPES = {"bf16": cutlass.BFloat16}
+DTYPES = {"bf16": cutlass.BFloat16, "f16": cutlass.Float16}
 
 #: The alignment, in bytes, of every operand's base: the operands move by TMA
 #: and each product row by a bulk copy of whole 16-byte units.

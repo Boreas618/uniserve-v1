@@ -902,6 +902,20 @@ fn field_names(layers: &[Vec<StateField>]) -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
+/// The elements one request's state of each field of `layers` holds, in the fields' order,
+/// which every layer of an overwritten context shares.
+fn field_elements(layers: &[Vec<StateField>]) -> Vec<usize> {
+    layers
+        .first()
+        .map(|fields| {
+            fields
+                .iter()
+                .map(|field| field.dims.iter().product())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A model package's model on a rank, as the causal runner computes with it, and its drafter
 /// when it computes a draft function.
 ///
@@ -1169,6 +1183,7 @@ impl PackageModel {
                                 present,
                                 first: layer,
                                 fields: field_names(layers),
+                                elements: field_elements(layers),
                             });
                             contexts.push((name.clone(), host.lend(slots.clone()), present));
                             continue;

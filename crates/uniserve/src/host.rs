@@ -56,6 +56,26 @@ pub trait Host: Send + 'static {
         Err(self.absent("checkpoint_tensor"))
     }
 
+    /// What a kernel of `operator` reads and writes of layer `layer` of the overwritten context
+    /// whose present half is `present`, lent for the call in progress: the handles of the
+    /// batch's offsets, lengths, blocks, checkpoints and checkpoint blocks and of the field's
+    /// view of the pool, in that order (`crate::context::Field`).
+    fn context_field(
+        &mut self,
+        present: u32,
+        layer: u64,
+        operator: &str,
+    ) -> Result<Vec<u32>, String> {
+        let _ = (present, layer, operator);
+        Err(self.absent("context_field"))
+    }
+
+    /// Whether the checkpoint `checkpoint` stores a tensor named `name`.
+    fn checkpoint_holds(&mut self, checkpoint: u32, name: &str) -> Result<bool, String> {
+        let _ = (checkpoint, name);
+        Err(self.absent("checkpoint_holds"))
+    }
+
     /// This rank's place in the group of the block that computes the pipeline component
     /// `component` of the checkpoint `checkpoint`.
     fn checkpoint_mesh(&mut self, checkpoint: u32, component: &str) -> Result<DeviceMesh, String> {

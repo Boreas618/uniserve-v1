@@ -7,8 +7,9 @@
 //! representation from the checkpoint's quantization declaration: a dense weight is one `gemm`;
 //! a calibrated NVFP4 weight is an activation encoder and a packed product whose `alpha` is the
 //! weight's tensor scale times the activation's; a per-tensor FP8 weight is an activation
-//! encoder at its static scale and an `fp8_gemm` over the codes; a weight-only NVFP4 weight
-//! is the dense matrix its fields state, decoded at load. A dense weight the declaration
+//! encoder at its static scale and an `fp8_gemm` over the codes; a weight-only weight (NVFP4
+//! values or FP8 blocks under 16-bit activations) is its stored fields, which one product decodes
+//! tile by tile as it multiplies (`dequant_gemm`). A dense weight the declaration
 //! converts ([`Scheme::DynamicFp8`], [`Scheme::DynamicNvfp4`]) is encoded at load into the
 //! same FP8 or NVFP4 product, and its activation's factors are measured on every call
 //! ([`functional::dynamic_scales`]) instead of published. The caller names the module, its
@@ -36,6 +37,7 @@
 //! split is wider than they are); [`Linear::load_merged`] reads several checkpoint matrices as
 //! one product.
 
+use ops::dequant::Packing;
 use ops::dynamic_scale::{FP8_RANGE, NVFP4_RANGE};
 use ops::fp4::{BLOCK_ELEMENTS, Nvfp4Gemm, PRODUCT_TILE, ScaleLayout};
 use tensor::{DType, Module, Shape, Tensor};
@@ -98,6 +100,17 @@ enum Weight {
     },
     /// A per-tensor FP8 matrix, `[n, k]` E4M3, and how its activation is scaled.
     Fp8 { weight: Tensor, scaling: Scaling },
+    /// A weight-only matrix, which the product decodes and multiplies with the activation as
+    /// it is (`ops::dequant`).
+    Decoded {
+        /// `[n, k/2]` U8 packed E2M1 codes (NVFP4) or `[n, k]` E4M3 codes (FP8 blocks).
+        values: Tensor,
+        /// `[n, k/16]` E4M3 linear block scales (NVFP4) or the F32 table of block scales.
+        scales: Tensor,
+        /// `[1]` F32: an NVFP4 matrix's tensor scale; `None` for FP8 blocks.
+        tensor_scale: Option<Tensor>,
+        packing: Packing,
+    },
 }
 
 /// Where an encoded projection's two factors come from: the encoder's multiplier of the
@@ -272,6 +285,21 @@ impl Linear {
                 Ok(linear)
             }
 
+            scheme @ (Scheme::Nvfp4WeightOnly | Scheme::Fp8BlockWeightOnly) => {
+                let mut linear = Self::load_weight_only(
+                    &vb,
+                    scheme,
+                    (inputs, outputs),
+                    (local_in, local_out),
+                    parallel,
+                )?;
+
+                linear.bias = load_bias(&vb, config.bias, local_out, parallel)?;
+                linear.reduce = reduce;
+                linear.activation = vb.dtype();
+                Ok(linear)
+            }
+
             Scheme::Nvfp4 => {
                 let mut linear = Self::load_nvfp4(&vb, inputs, local_in, local_out, parallel)?;
 
@@ -438,6 +466,130 @@ impl Linear {
         Self::nvfp4(&weight, alpha)
     }
 
+    /// The weight-only fields of the module at `vb`, at this rank's block of the
+    /// `[outputs, inputs]` matrix: `local_out` rows of `local_in` elements.
+    ///
+    /// An NVFP4 weight ([`Scheme::Nvfp4WeightOnly`]) is its packed values and linear block
+    /// scales in the export's spelling, and its tensor scale published as a `[1]` F32 constant;
+    /// the export's activation scale is not read. An FP8 one ([`Scheme::Fp8BlockWeightOnly`]) is
+    /// its E4M3 `weight` and its F32 `weight_scale` table, each entry one block of the matrix,
+    /// whose extents are the two tables' ratio; a rank's block is whole blocks.
+    fn load_weight_only(
+        vb: &VarBuilder<'_, '_>,
+        scheme: Scheme,
+        (inputs, outputs): (u64, u64),
+        (local_in, local_out): (u64, u64),
+        parallel: Parallel,
+    ) -> Result<Self> {
+        let refuse = |problem: String| Error::weight(&vb.name("weight"), problem);
+
+        let weight = if scheme == Scheme::Nvfp4WeightOnly {
+            if !local_in.is_multiple_of(u64::from(BLOCK_ELEMENTS)) {
+                return Err(refuse(format!(
+                    "a share of {local_in} contraction elements is not whole sixteen-element blocks"
+                )));
+            }
+            let spelling = vb.loader().representation().names();
+            let values = weight_source(
+                &vb.name(spelling.values),
+                inputs / 2,
+                local_out,
+                local_in / 2,
+                parallel,
+            );
+            let scales = weight_source(
+                &vb.name(spelling.block_scale),
+                inputs / 16,
+                local_out,
+                local_in / 16,
+                parallel,
+            );
+            let global_scale = vb.tensor_scale(spelling.tensor_scale)?;
+            let fields = vb.loader().nvfp4(
+                &values,
+                &scales,
+                None,
+                spelling,
+                (ScaleLayout::Linear, ScaleLayout::Linear),
+                global_scale,
+            )?;
+            let tensor_scale = vb.loader().constant(
+                &vb.name("tensor_scale"),
+                DType::F32,
+                &Shape::from(1),
+                &global_scale.to_le_bytes(),
+                PRODUCER,
+            )?;
+
+            Weight::Decoded {
+                values: fields.packed,
+                scales: fields.scales,
+                tensor_scale: Some(tensor_scale),
+                packing: Packing::Nvfp4,
+            }
+        } else {
+            let name = vb.name("weight");
+            let table_name = vb.name("weight_scale");
+            let &[table_rows, table_columns] =
+                vb.loader().checkpoint().locate(&table_name)?.shape.dims()
+            else {
+                return Err(refuse(
+                    "a block-scaled weight's table is a matrix".to_owned(),
+                ));
+            };
+            let (table_rows, table_columns) = (table_rows as u64, table_columns as u64);
+            let (rows, columns) = (
+                outputs.div_ceil(table_rows.max(1)),
+                inputs.div_ceil(table_columns.max(1)),
+            );
+            if outputs.div_ceil(rows) != table_rows
+                || inputs.div_ceil(columns) != table_columns
+                || !local_out.is_multiple_of(rows)
+                || !local_in.is_multiple_of(columns)
+            {
+                return Err(refuse(format!(
+                    "a table of {table_rows} by {table_columns} blocks over a [{outputs}, {inputs}] \
+                     matrix, read as a block of {local_out} by {local_in}: the blocks are equal \
+                     and a rank's block is whole blocks"
+                )));
+            }
+
+            // The E4M3 codes and the F32 table are read as stored, whatever the builder pins.
+            let values = vb.loader().load(
+                &name,
+                &weight_source(&name, inputs, local_out, local_in, parallel),
+                WeightLayout::ROW_MAJOR,
+                &extents(&[local_out, local_in]),
+                Some(DType::F8E4M3),
+                true,
+            )?;
+            let held = (local_out / rows, local_in / columns);
+            let scales = vb.loader().load(
+                &table_name,
+                &weight_source(&table_name, table_columns, held.0, held.1, parallel),
+                WeightLayout::ROW_MAJOR,
+                &extents(&[held.0, held.1]),
+                Some(DType::F32),
+                true,
+            )?;
+            let block = |extent: u64| {
+                u32::try_from(extent).map_err(|_| refuse(format!("blocks of {extent} elements")))
+            };
+
+            Weight::Decoded {
+                values,
+                scales,
+                tensor_scale: None,
+                packing: Packing::Fp8Blocks {
+                    rows: block(rows)?,
+                    columns: block(columns)?,
+                },
+            }
+        };
+
+        Self::build(weight, None, local_in, local_out, 1)
+    }
+
     /// This rank's share of the dense matrix `source` names, `[local_out, local_in]`, converted
     /// at load into `scheme`'s product ([`crate::quantization::dynamic`]), its activation's
     /// factors measured on every call.
@@ -596,7 +748,7 @@ impl Linear {
 
         let activation = match &weight {
             Weight::Dense { weight, .. } => Some(weight.dtype()),
-            Weight::Nvfp4 { .. } | Weight::Fp8 { .. } => None,
+            Weight::Nvfp4 { .. } | Weight::Fp8 { .. } | Weight::Decoded { .. } => None,
         };
 
         Ok(Self {
@@ -621,11 +773,12 @@ impl Linear {
         self.n
     }
 
-    /// The weight: the dense matrix, or the packed values of a packed projection.
+    /// The weight: the dense matrix, or the encoded values of a packed or weight-only
+    /// projection.
     pub fn weight(&self) -> &Tensor {
         match &self.weight {
             Weight::Dense { weight, .. } | Weight::Fp8 { weight, .. } => weight,
-            Weight::Nvfp4 { values, .. } => values,
+            Weight::Nvfp4 { values, .. } | Weight::Decoded { values, .. } => values,
         }
     }
 
@@ -672,6 +825,17 @@ impl Linear {
                 let (encode, alpha) = scaling.factors(x)?;
                 functional::linear_fp8(x, weight, bias, &encode, &alpha)?
             }
+            Weight::Decoded {
+                values,
+                scales,
+                tensor_scale,
+                packing,
+            } => functional::linear_dequant(
+                x,
+                (values, scales, tensor_scale.as_ref()),
+                bias,
+                *packing,
+            )?,
         };
 
         if self.reduce > 1 {

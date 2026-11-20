@@ -303,6 +303,42 @@ pub(super) fn decoded(values: &Tensor, scales: &Tensor, layout: ScaleLayout) -> 
     Ok(codes.broadcast_mul(&block_scales)?.reshape(dims)?)
 }
 
+/// The FP32 matrix a weight-only product reads of `values` and `scales`, `[rows, k]` or
+/// `[experts, rows, k]`, every block scale applied and no tensor scale: NVFP4 codes times their
+/// linear block scales, or E4M3 codes times their FP32 block's scale.
+pub(super) fn weight_only_decoded(
+    values: &Tensor,
+    scales: &Tensor,
+    packing: ops::dequant::Packing,
+) -> Result<Tensor> {
+    match packing {
+        ops::dequant::Packing::Nvfp4 => decoded(values, scales, ScaleLayout::Linear),
+        ops::dequant::Packing::Fp8Blocks { rows, columns } => {
+            let (n, k) = match *values.dims() {
+                [n, k] | [_, n, k] => (n, k),
+                _ => {
+                    return Err(Error::shape(
+                        "fp8 blocks",
+                        format!("a block-scaled field of {:?}", values.dims()),
+                    ));
+                }
+            };
+            let axis = values.rank() - 2;
+
+            // Each element's block: its row's block of rows and its column's block of columns.
+            let index = |extent: usize, block: u32| -> Result<Tensor> {
+                let at = Tensor::arange(0_u32, extent as u32, &Device::Cpu)?;
+                Ok(at.broadcast_div(&integer(block, &at)?)?)
+            };
+            let spread = scales
+                .to_dtype(ACCUMULATE)?
+                .index_select(&index(n, rows)?, axis)?
+                .index_select(&index(k, columns)?, axis + 1)?;
+            Ok(values.to_dtype(ACCUMULATE)?.mul(&spread)?)
+        }
+    }
+}
+
 /// `x`, FP32, rounded to the nearest E2M1 value, ties to the code whose mantissa bit is zero,
 /// saturating at ±6: the eight magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4 and 6.
 fn e2m1(x: &Tensor) -> Result<Tensor> {

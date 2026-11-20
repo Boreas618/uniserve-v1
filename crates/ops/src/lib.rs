@@ -90,6 +90,7 @@ pub mod conv;
 pub mod copy_block;
 pub mod copy_strided;
 pub mod cross_fade;
+pub mod dequant;
 mod device;
 pub mod dynamic_scale;
 pub mod elementwise;
