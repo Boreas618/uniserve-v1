@@ -1282,29 +1282,27 @@ impl Scheduler {
         }
     }
 
-    /// A `Prefetch` ended (SD §3.5): the found keys are on the host (`learn` recorded them). An
-    /// admission waiting for it is the one whose lookup keys of the class hold its first key, and
-    /// its next round loads them.
+    /// A `Prefetch` ended (SD §3.5): the found keys are on the host (`learn` recorded them). It
+    /// is the response of the admission that asked it (`prefetches`), which loads what it found,
+    /// now or in its next round, while it still waits for it. Another admission waiting for keys
+    /// of the same prefix is not responded to: the positions this response names are not the
+    /// ones it reads, and a load of them would name positions its own reads fill.
     fn prefetched(&mut self, request: &runtime::Request, completion: &Completion) {
-        let runtime::Request::Prefetch { class, keys, .. } = request else {
+        let Some(asked) = self
+            .prefetches
+            .iter()
+            .position(|(_, prefetch)| prefetch == request)
+        else {
             return;
         };
-        let Some(first) = keys.first() else {
+        let (id, _) = self.prefetches.remove(asked);
+        let waits = self
+            .requests
+            .get(&id)
+            .is_some_and(|row| row.status == RequestStatus::WaitingForRemoteKvs && row.pending > 0);
+        if !waits {
             return;
-        };
-        let id = self.waiting.iter().copied().find(|id| {
-            self.requests.get(id).is_some_and(|row| {
-                row.status == RequestStatus::WaitingForRemoteKvs
-                    && row.pending > 0
-                    && row
-                        .keys
-                        .get(usize::from(*class))
-                        .is_some_and(|chain| chain.contains(first))
-            })
-        });
-        let Some(id) = id else {
-            return;
-        };
+        }
 
         for ask in self.filled(id, request, completion) {
             self.ask(id, ask);
