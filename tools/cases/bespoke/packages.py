@@ -35,8 +35,9 @@ def cargo_toml(name: str, c: dict) -> str:
         'edition = "2024"',
         "publish = false",
         "",
+        # The deployment registers nothing: no module, the base's built-in
+        # packages serve.
         "[dependencies]",
-        f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}',
         "",
         "[package.metadata.uniserve]",
         'model_dir = "/workspace/models/Qwen3.6-35B-A3B"',
