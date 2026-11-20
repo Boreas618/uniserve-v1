@@ -1537,8 +1537,10 @@ pub fn text_layout(
         };
 
         // The stored groups' pages as the ratio or the stated bytes size them, each page a part
-        // on every tensor rank of the host; when they take more than `host`, every group keeps
-        // the same share of its pages that `host` holds of them all.
+        // on every tensor rank of the host. When sized automatically by `host_ratio` (`host_gib`
+        // unset) and they exceed `host`, every group keeps the same share of its pages that
+        // `host` holds of them all. An explicit `host_gib` passes through untouched so the host's
+        // Storage Server refuses a region its available storage cannot hold.
         let mut sized = Vec::new();
         for (index, group) in cache.groups.iter().enumerate() {
             // A draft page is given up first under pressure and never stored.
@@ -1554,7 +1556,7 @@ pub fn text_layout(
             .map(|(_, shape, pages)| pages.saturating_mul(shape.page_bytes * tensor))
             .sum();
         let held = |pages: u64| -> u32 {
-            let pages = match wanted > host {
+            let pages = match kv.host_gib.is_none() && wanted > host {
                 true => (u128::from(pages) * u128::from(host) / u128::from(wanted)) as u64,
                 false => pages,
             };

@@ -1709,6 +1709,17 @@ fn the_host_tier_takes_at_most_the_host_bytes_it_is_given() {
 
     let quarter = host_bytes(&opened(whole / 4));
     assert!(quarter <= whole / 4 && quarter > 0, "{quarter} of {whole}");
+
+    // An explicit `host_gib` is not clamped to `host`, so the Storage Server refuses a size the
+    // host cannot hold.
+    let mut explicit = launch.clone();
+    explicit.engine_config.kv_cache.host_gib = std::num::NonZeroU64::new(64);
+    let stated =
+        super::text_layout(&explicit, &cache, 1025, 1, (SLOTS, 1), None, 1 << 30).unwrap();
+    assert!(
+        host_bytes(&stated) > (1 << 30),
+        "explicit host_gib should pass through un-clamped to the Storage Server"
+    );
 }
 
 /// What the Storage Server and the device stated of case 4(a)'s Qwen3.6-35B-A3B rank on one GB200
