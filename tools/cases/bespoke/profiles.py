@@ -65,6 +65,49 @@ def main() -> None:
                 block,
             )
             lines.append(block.strip() + "\n")
+    # Engine (c) with its probes: 64 rows of the control's load, to read where
+    # a step's time goes (not a point of the fixed protocol).
+    lines += [
+        "[servers.uniserve-dsv41-probes]",
+        'host = "127.0.0.1"',
+        "port = 18190",
+        "ready_fd = true",
+        f'command = ["{case}/serve.sh", "serve", '
+        f'"{case}/packages/dsv41-probes"]',
+        "",
+        "[servers.uniserve-dsv41-probes.environment]",
+        f'UNISERVE_TREE = "{tree}"',
+        'CUDA_VISIBLE_DEVICES = "0,1,2,3"',
+        "",
+        "[benchmarks.uniserve-dsv41-probes]",
+        'server = "uniserve-dsv41-probes"',
+        'task = "text"',
+        'model = "DeepSeek-V4.1-Flash"',
+        'dataset = "jsonl"',
+        'dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/'
+        'sharegpt-512.jsonl"',
+        "",
+        "[benchmarks.uniserve-dsv41-probes.load]",
+        "num_prompts = 64",
+        "request_rate = inf",
+        "max_concurrency = 16",
+        "warmup_requests = 1",
+        "seed = 42",
+        "request_timeout_s = 1800.0",
+        "",
+        "[benchmarks.uniserve-dsv41-probes.sampling]",
+        "temperature = 0.0",
+        "top_p = 1.0",
+        "ignore_eos = true",
+        "stream = true",
+        "",
+        "[benchmarks.uniserve-dsv41-probes.sampling.extra_body]",
+        "chat_template_kwargs = { enable_thinking = false }",
+        "",
+        "[benchmarks.uniserve-dsv41-probes.metrics]",
+        'output_throughput = "higher"',
+        "",
+    ]
     for name in ["qwen-tp1", "qwen-mtp", "qwen-tp4ep"]:
         points = ", ".join(
             f'"uniserve-{name}-{r}"' for r in ["r4", "r16", "inf"]
