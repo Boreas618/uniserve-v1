@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::protocol::{ErrorKind, Refusal};
+use crate::handshake::{ErrorKind, Refusal, VersionRefusal};
 
 /// Why a request to a Storage Server, or a copy manifest, failed.
 #[derive(Debug, thiserror::Error)]
@@ -13,7 +13,7 @@ pub enum Error {
     /// versions it and this client speak share none ([`Refusal::Version`]),
     /// which the refusal names.
     #[error("the storage server refused this client's versions: {0}")]
-    Version(crate::protocol::VersionRefusal),
+    Version(VersionRefusal),
     /// The server refused the connection's hello for another reason.
     #[error("the storage server refused the connection: {0}")]
     Refused(Refusal),

@@ -4,7 +4,7 @@
 //! The Transfer Server knows storage only as regions the Storage Server
 //! holds: every chunk is retained under its key in its bound host or device storage,
 //! and each staging space of a manifest is retained under
-//! [`Manifest::staging_key`] on its rank's GPU, so a span names the copy of
+//! [`super::Manifest::staging_key`] on its rank's GPU, so a span names the copy of
 //! a key at its physical storage ([`Region::Tensor`]), wrapped in
 //! [`Region::Remote`] when another host owns it. A strided copy is one span of rows
 //! at its pitches for each run of rows that lies in one chunk on each side;
@@ -12,54 +12,30 @@
 //! of one row. The submitter keeps the sources unchanged and the
 //! destinations unread until the transfer ends.
 
-use super::{Binding, Copy, Endpoint, Epoch, Error, Gpu, Manifest, Request, Result, Side, Space};
+use super::{Binding, Copy, Endpoint, Epoch, Error, Gpu, Request, Result, Side, Space, Staging};
 use crate::Key;
-use crate::protocol::{Location, Region, Span};
+use crate::records::Location;
+use crate::transfer::{Region, Span};
 
-impl Manifest {
-    /// The key a staging space of the manifest is retained under.
-    pub fn staging_key(&self, staging: u32) -> Key {
-        let mut digest = crate::key::Digest::new(b"uniserve-manifest-staging");
-        digest.bytes(&self.digest);
-        digest.number(u64::from(staging));
-        Key(digest.finish())
-    }
-
-    /// Bind this manifest to the source allocations visible to the submitting
-    /// host. `sources` must describe the same ranks, layouts and retained
-    /// chunks as `request.source`, in the same order; only their transport
-    /// bindings may differ. GPU assignments and numerical copies stay fixed.
-    pub fn bind<'m>(&'m self, request: &'m Request, sources: &'m Epoch) -> BoundManifest<'m> {
-        BoundManifest {
-            manifest: self,
-            request,
-            sources,
-        }
-    }
+/// Derives the storage key under which a manifest's staging space is retained.
+pub(super) fn staging_key(digest: &[u8; 32], staging: u32) -> Key {
+    let mut hasher = crate::key::Digest::new(b"uniserve-manifest-staging");
+    hasher.bytes(digest);
+    hasher.number(u64::from(staging));
+    Key(hasher.finish())
 }
 
-/// An executable manifest viewed from one submitting host. Source locations
-/// are resolved here once; consumers submit the resulting regions directly.
+/// Borrowed manifest tables needed to resolve any copy endpoint into its retained storage region.
 #[derive(Clone, Copy)]
-pub struct BoundManifest<'m> {
-    manifest: &'m Manifest,
+struct Locator<'m> {
+    digest: &'m [u8; 32],
+    gpus: &'m [Gpu],
+    stagings: &'m [Staging],
     request: &'m Request,
     sources: &'m Epoch,
 }
 
-impl<'m> BoundManifest<'m> {
-    /// Copies as Transfer Server spans, after source conversions and
-    /// before target conversions. Both allocations remain retained until
-    /// their transfer completes.
-    pub fn spans(self) -> Spans<'m> {
-        Spans {
-            bound: self,
-            copy: 0,
-            row: 0,
-            done: 0,
-        }
-    }
-
+impl<'m> Locator<'m> {
     /// The region holding the byte at `offset` of `endpoint` of a rank of
     /// `side`, the offset in it, and the bytes the region holds from there
     /// on.
@@ -74,7 +50,7 @@ impl<'m> BoundManifest<'m> {
             ),
             Side::Target => (
                 &self.request.target,
-                self.manifest.gpus.get(endpoint.rank as usize).copied(),
+                self.gpus.get(endpoint.rank as usize).copied(),
             ),
         };
         match endpoint.space {
@@ -82,14 +58,13 @@ impl<'m> BoundManifest<'m> {
                 let gpu = gpu
                     .ok_or_else(|| Error::Manifest(format!("rank {} has no GPU", endpoint.rank)))?;
                 let bytes = self
-                    .manifest
                     .stagings
                     .get(staging as usize)
                     .map(|staging| staging.bytes)
                     .ok_or_else(|| Error::Manifest(format!("staging {staging} does not exist")))?;
                 Ok((
                     Region::Tensor {
-                        key: self.manifest.staging_key(staging),
+                        key: staging_key(self.digest, staging),
                         at: Some(Location::Device { gpu }),
                     },
                     offset,
@@ -122,6 +97,49 @@ impl<'m> BoundManifest<'m> {
     }
 }
 
+/// An executable manifest viewed from one submitting host. Source locations
+/// are resolved here once; consumers submit the resulting regions directly.
+#[derive(Clone, Copy)]
+pub struct BoundManifest<'m> {
+    locator: Locator<'m>,
+    copies: &'m [Copy],
+}
+
+impl<'m> BoundManifest<'m> {
+    pub(super) fn new(
+        digest: &'m [u8; 32],
+        gpus: &'m [Gpu],
+        stagings: &'m [Staging],
+        copies: &'m [Copy],
+        request: &'m Request,
+        sources: &'m Epoch,
+    ) -> Self {
+        Self {
+            locator: Locator {
+                digest,
+                gpus,
+                stagings,
+                request,
+                sources,
+            },
+            copies,
+        }
+    }
+
+    /// Copies as Transfer Server spans, after source conversions and
+    /// before target conversions. Both allocations remain retained until
+    /// their transfer completes.
+    pub fn spans(self) -> Spans<'m> {
+        Spans {
+            locator: self.locator,
+            copies: self.copies,
+            copy: 0,
+            row: 0,
+            done: 0,
+        }
+    }
+}
+
 impl Binding {
     /// Bind a retained allocation to the region consumed by the Transfer
     /// Server. Remote regions are READ sources; targets must be local.
@@ -148,7 +166,8 @@ impl Binding {
 
 /// The spans of a bound manifest's copies ([`BoundManifest::spans`]).
 pub struct Spans<'m> {
-    bound: BoundManifest<'m>,
+    locator: Locator<'m>,
+    copies: &'m [Copy],
     /// The copy, its row and the bytes of the row done.
     copy: usize,
     row: u64,
@@ -163,10 +182,10 @@ impl Spans<'_> {
         let source_offset = copy.source.offset + self.row * copy.source_pitch + self.done;
         let target_offset = copy.target.offset + self.row * copy.target_pitch + self.done;
         let (source, source_at, source_left) =
-            self.bound
+            self.locator
                 .locate(Side::Source, &copy.source, source_offset)?;
         let (destination, destination_at, destination_left) =
-            self.bound
+            self.locator
                 .locate(Side::Target, &copy.target, target_offset)?;
         if self.done == 0 && copy.length <= source_left && copy.length <= destination_left {
             // Whole rows: row `r` from here lies in both chunks while
@@ -212,7 +231,7 @@ impl Iterator for Spans<'_> {
     type Item = Result<Span>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let copy = *self.bound.manifest.copies.get(self.copy)?;
+        let copy = *self.copies.get(self.copy)?;
         let span = self.span(&copy);
         match &span {
             // Whole rows advance the row; a part of a row advances within
@@ -229,7 +248,7 @@ impl Iterator for Spans<'_> {
             }
             // A failed span ends the iteration after reporting it.
             Err(_) => {
-                self.copy = self.bound.manifest.copies.len();
+                self.copy = self.copies.len();
                 return Some(span);
             }
         }

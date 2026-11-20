@@ -81,7 +81,7 @@ pub struct Pages {
 pub struct Copy {
     pub worker_group: String,
     pub rank: u32,
-    pub spans: Vec<crate::protocol::Span>,
+    pub spans: Vec<crate::transfer::Span>,
 }
 
 /// One round of cache copies, as the daemon passes it to every rank: the
@@ -92,7 +92,7 @@ pub struct Copy {
 /// [`crate::protocol::Priority::Warming`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transfer {
-    pub priority: crate::protocol::Priority,
+    pub priority: crate::transfer::Priority,
     pub copies: Vec<Copy>,
 }
 
