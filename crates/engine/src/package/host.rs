@@ -2360,9 +2360,13 @@ impl Host for TensorHost {
         parts: &[uniserve::base::Part],
     ) -> Result<u32, String> {
         let tensor = self.opened(selected_key(parts), |loader| {
-            let checkpoint = loader.checkpoint();
-            let (shape, blocks) = concatenated(parts, |name| {
-                checkpoint
+            // A pipeline's tensor names its component first, whose stage holds it.
+            let (stage, parts) = staged(loader.checkpoint(), parts)?;
+            let loader = loader
+                .reborrow(stage)
+                .map_err(|error| format!("reading a component's tensor: {error}"))?;
+            let (shape, blocks) = concatenated(&parts, |name| {
+                stage
                     .tensor(name)
                     .map(|stored| stored.shape.dims().to_vec())
             })?;
@@ -2651,6 +2655,37 @@ fn extents(checkpoint: &nn::Checkpoint, name: &str) -> Option<(Vec<usize>, DType
         let (component, tensor) = name.split_once('.')?;
         of(checkpoint.stage(component).ok()?, tensor)
     })
+}
+
+/// The checkpoint whose own shards hold the tensors `parts` read, and the parts named as it
+/// names them: `checkpoint` itself, or the stage of a pipeline's component that the first name
+/// starts with, every part's name then naming a tensor of that component.
+fn staged<'a>(
+    checkpoint: &'a nn::Checkpoint,
+    parts: &[uniserve::base::Part],
+) -> Result<(&'a nn::Checkpoint, Vec<uniserve::base::Part>), String> {
+    let (first, _) = parts.first().ok_or("a read of no parts")?;
+    if holds(checkpoint, first) {
+        return Ok((checkpoint, parts.to_vec()));
+    }
+
+    let (component, _) = first
+        .split_once('.')
+        .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
+    let stage = checkpoint
+        .stage(component)
+        .map_err(|_| format!("the checkpoint holds no tensor `{first}`"))?;
+    let prefix = format!("{component}.");
+    let named = parts
+        .iter()
+        .map(|(name, selection)| {
+            let tensor = name.strip_prefix(&prefix).ok_or_else(|| {
+                format!("`{name}` is read with tensors of the checkpoint's {component}")
+            })?;
+            Ok((tensor.to_owned(), selection.clone()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((stage, named))
 }
 
 /// Whether `checkpoint`'s own shards hold the tensor `name`, stored or weight-normalized.

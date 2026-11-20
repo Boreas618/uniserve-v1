@@ -22,10 +22,12 @@ use crate::tensor::{DType, Tensor};
 mod diffusion;
 mod gated_delta;
 mod moe;
+mod noise;
 
 pub use diffusion::*;
 pub use gated_delta::*;
 pub use moe::*;
+pub use noise::Mt19937;
 
 /// A token embedding table, whole or split by vocabulary rows over the tensor axis
 /// (Megatron's `VocabParallelEmbedding`): each rank holds its [`Split::range`] of the rows,

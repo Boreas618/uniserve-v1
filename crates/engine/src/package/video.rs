@@ -27,6 +27,7 @@ use nn::{
 use proto::video::Layout;
 use registry::{Budget, Instance, Module};
 use service::lock;
+use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
 
@@ -59,7 +60,8 @@ const NO_INPUTS: Inputs<'static> = [None; 5];
 ///
 /// `rules` is the family's pipeline loaded over extents alone: what it states of requests and
 /// of their media is the pipeline's; `capacity` is the deployment's, which a request's record
-/// states with it.
+/// states with it; `sequence` is the rank's place in the denoiser's Ulysses group, which the
+/// model's mesh states as its sequence axis.
 ///
 /// # Errors
 ///
@@ -69,7 +71,7 @@ pub(crate) fn load(
     (architecture, checkpoint): (&str, &nn::Checkpoint),
     loader: &WeightLoader<'_>,
     rules: Arc<dyn VideoModel>,
-    capacity: LayoutCapacity,
+    (capacity, sequence): (LayoutCapacity, nn::collective::Split),
 ) -> nn::Result<Arc<dyn VideoModel>> {
     let mut instance = Instance::new(
         module,
@@ -80,7 +82,15 @@ pub(crate) fn load(
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { instance.host_mut().lend_loader(loader) };
-    let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, WHOLE));
+    // The rank's place in the denoiser's Ulysses group is the sequence axis of its mesh.
+    let mesh = DeviceMesh {
+        sequence: Split {
+            parts: sequence.size(),
+            index: sequence.rank(),
+        },
+        ..WHOLE
+    };
+    let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, mesh));
     instance.host_mut().end_lending();
     let model = model.map_err(refused)?;
 

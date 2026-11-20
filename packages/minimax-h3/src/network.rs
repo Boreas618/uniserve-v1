@@ -13,6 +13,19 @@
 //! refined into the stack's width once per request ([`Refiner`]), and every level the schedule
 //! reaches is embedded and projected into each block's modulation once per model
 //! ([`Modulation`]).
+//!
+//! ## Ulysses sequence parallelism
+//!
+//! On a sequence split of `n` ranks each rank holds a contiguous `1/n` of the packed rows and
+//! every weight but its share of the heads' input projections (`to_q`, `to_k`, `to_v` and a
+//! sparse student's `to_gate_compress`, their rows of this rank's `heads / n` heads). Around
+//! each attention a rank gathers every rank's normalized rows in rank order (one all-gather),
+//! projects its own heads of the whole sequence and attends them over the whole sequence's
+//! tables; one all-to-all then returns each rank its rows of every rank's heads, set side by
+//! side in head order before the output projection, which every rank holds whole. Everything
+//! between the attentions is a function of each row alone, so each rank computes it on its own
+//! rows. This is the gather projection of Ulysses (DeepSpeed-Ulysses, arXiv:2309.14509): it
+//! computes the values one rank computes, each head's attention reading the same rows.
 
 use uniserve::nn::{
     AdaLnBlock, AdaLnOut, DenseAttention, FeedForward, Linear, RmsNorm, Rotary, Tiles,
@@ -53,36 +66,60 @@ enum Mixer {
     },
 }
 
-/// One block's attention: the projections of its heads, the queries' and keys' normalization and
-/// rotation, the attention and the output projection.
+/// One block's attention: the projections of this rank's heads, the queries' and keys'
+/// normalization and rotation, the attention and the output projection.
 struct Attention {
     query: Linear,
     key: Linear,
     value: Linear,
     output: Linear,
     mixer: Mixer,
+    /// The heads this rank attends, of `head_dim` channels each.
     heads: usize,
     head_dim: usize,
+    /// The sequence split: the ranks whose rows a forward gathers and returns.
+    sequence: Split,
     eps: f32,
     scale: f32,
 }
 
 impl Attention {
-    fn new(config: &DenoiserConfig, weights: Weights<'_>) -> Result<Self> {
+    /// The attention at `weights` (`attn`) as rank `sequence.index` of a sequence split holds
+    /// it: its share of the heads' input projections, the output projection whole.
+    fn new(config: &DenoiserConfig, weights: Weights<'_>, sequence: Split) -> Result<Self> {
         let transformer = &config.transformer;
-        let (heads, head_dim) = (
+        let (all_heads, head_dim) = (
             transformer.num_attention_heads as usize,
             transformer.head_dim as usize,
         );
+        let parts = sequence.parts as usize;
+        if !all_heads.is_multiple_of(parts) {
+            return Err(Error::new(format!(
+                "{all_heads} heads do not divide among a sequence split of {parts}"
+            )));
+        }
+        let heads = all_heads / parts;
 
-        let query = Linear::new(weights.at("to_q"), Parallel::None)?;
+        // An input projection's rows of this rank's heads, `[heads · head_dim, hidden]`.
+        let own = |name: &str| -> Result<Linear> {
+            let weights = weights.at(name);
+            if parts == 1 {
+                return Linear::new(weights, Parallel::None);
+            }
+            let first = sequence.index as usize * heads * head_dim;
+            let rows = [first..first + heads * head_dim];
+            let weight = weights.at("weight").select(&[(0, &rows)])?;
+            Ok(Linear::from_weight(weight, Parallel::None))
+        };
+
+        let query = own("to_q")?;
         let mixer = match config.vsa {
             None => Mixer::Dense {
                 query_gain: weights.at("norm_q").at("weight").tensor(Parallel::None)?,
                 key_gain: weights.at("norm_k").at("weight").tensor(Parallel::None)?,
             },
             Some(vsa) => Mixer::Sparse {
-                gate: Linear::new(weights.at("to_gate_compress"), Parallel::None)?,
+                gate: own("to_gate_compress")?,
                 vsa: VsaAttention::new(
                     &weights,
                     Tiles {
@@ -99,12 +136,13 @@ impl Attention {
 
         Ok(Self {
             query,
-            key: Linear::new(weights.at("to_k"), Parallel::None)?,
-            value: Linear::new(weights.at("to_v"), Parallel::None)?,
+            key: own("to_k")?,
+            value: own("to_v")?,
             output: Linear::new(weights.at("to_out.0"), Parallel::None)?,
             mixer,
             heads,
             head_dim,
+            sequence,
             eps: transformer.qk_norm_eps,
             scale: 1.0 / (transformer.head_dim as f32).sqrt(),
         })
@@ -115,12 +153,36 @@ impl Attention {
         rows.reshape(&[rows.len(), self.heads, self.head_dim])
     }
 
-    /// Attends `normalized`, `[rows, hidden]`, and returns its `[rows, hidden]` update.
+    /// Attends `normalized`, this rank's `[rows, hidden]`, and returns its `[rows, hidden]`
+    /// update.
     ///
-    /// `tables` is the layout's attention tables on the device: the query and key offsets of the
-    /// one sequence for a dense attention, each tile's valid rows, its segment and each segment's
-    /// kept tiles for a sparse one. `max_rows` is the deployment's bound on a layout's rows.
+    /// `cos` and `sin` are the whole sequence's rotary factors and `tables` its attention tables
+    /// on the device: the query and key offsets of the one sequence for a dense attention, each
+    /// tile's valid rows, its segment and each segment's kept tiles for a sparse one. `max_rows`
+    /// is the deployment's bound on a layout's rows.
     fn forward(
+        &self,
+        normalized: &Tensor,
+        factors: (&Tensor, &Tensor),
+        tables: (&[Tensor], usize),
+    ) -> Result<Tensor> {
+        if self.sequence.parts == 1 {
+            let attended = self.attend(normalized, factors, tables)?;
+            return self.output.forward(&attended);
+        }
+
+        // Every rank's rows of this rank's heads, then this rank's rows of every head.
+        let sequence = gathered(normalized, self.sequence)?;
+        let attended = self.attend(&sequence, factors, tables)?;
+        drop(sequence);
+        let returned = returned(&attended, self.sequence)?;
+        drop(attended);
+        self.output.forward(&returned)
+    }
+
+    /// The attention of this rank's heads over the whole sequence `normalized`, `[rows,
+    /// hidden]`: `[rows, heads · head_dim]` before the output projection.
+    fn attend(
         &self,
         normalized: &Tensor,
         (cos, sin): (&Tensor, &Tensor),
@@ -166,7 +228,7 @@ impl Attention {
                 })?;
                 drop((query, key, value));
 
-                self.output.forward(&attended.flatten_from(1)?)
+                attended.flatten_from(1)
             }
 
             Mixer::Sparse { vsa, gate } => {
@@ -187,12 +249,37 @@ impl Attention {
                     (sizes, segments, keep),
                     max_rows,
                 )?;
-                let folded = vsa.add_gated(fine, &compressed, &gate)?;
-
-                self.output.forward(&folded)
+                vsa.add_gated(fine, &compressed, &gate)
             }
         }
     }
+}
+
+/// Every rank's `rows`, `[rows, width]` on each, in rank order: `[ranks · rows, width]`.
+pub(crate) fn gathered(rows: &Tensor, sequence: Split) -> Result<Tensor> {
+    let shape = rows.shape();
+    let mut whole = shape.clone();
+    whole[0] *= sequence.parts as usize;
+
+    let mut gathered = Tensor::temporary(&whole, rows.dtype());
+    collective::all_gather(rows, &mut gathered)?;
+    Ok(gathered)
+}
+
+/// This rank's rows of every rank's heads from `attended`, `[ranks · rows, heads · head_dim]`
+/// of this rank's heads over the whole sequence: block `j` of its rows goes to rank `j` and rank
+/// `j`'s block of this rank's rows comes back, the blocks set side by side in rank order, which
+/// is head order: `[rows, ranks · heads · head_dim]`.
+fn returned(attended: &Tensor, sequence: Split) -> Result<Tensor> {
+    let parts = sequence.parts as usize;
+    let &[total, width] = attended.shape().as_slice() else {
+        return Err(Error::new("attended rows are [rows, heads · head_dim]"));
+    };
+    let rows = total / parts;
+
+    let mut received = Tensor::temporary(&[parts, rows, width], attended.dtype());
+    collective::all_to_all(&attended.reshape(&[parts, rows, width])?, &mut received)?;
+    received.permute(&[1, 0, 2])?.reshape(&[rows, parts * width])
 }
 
 /// One block of the stack.
@@ -214,8 +301,13 @@ pub(crate) struct Transformer {
 }
 
 impl Transformer {
-    /// The network at `weights` (the network's directory).
-    pub(crate) fn new(config: &DenoiserConfig, weights: Weights<'_>) -> Result<Self> {
+    /// The network at `weights` (the network's directory), as rank `sequence.index` of a
+    /// sequence split holds it.
+    pub(crate) fn new(
+        config: &DenoiserConfig,
+        weights: Weights<'_>,
+        sequence: Split,
+    ) -> Result<Self> {
         let transformer = &config.transformer;
         let hidden = transformer.hidden_size as usize;
 
@@ -233,7 +325,7 @@ impl Transformer {
                         transformer.norm_eps,
                         FeedForward::new(block.at("ff"), true)?,
                     )?,
-                    attention: Attention::new(config, block.at("attn"))?,
+                    attention: Attention::new(config, block.at("attn"), sequence)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -299,9 +391,10 @@ impl Transformer {
         self.audio_proj_in.forward(&rows.to_dtype(DType::F32)?)
     }
 
-    /// The stack over `hidden`, each block modulated by its table at the step's `entries`, each
-    /// row at its modulation row `rows`; `tables` are the layout's attention tables and
-    /// `max_rows` the deployment's bound on a layout's rows.
+    /// The stack over `hidden`, this rank's rows, each block modulated by its table at the
+    /// step's `entries`, each row at its modulation row `rows`; `factors` are the whole
+    /// sequence's rotary factors, `tables` its attention tables and `max_rows` the deployment's
+    /// bound on a layout's rows.
     pub(crate) fn forward(
         &self,
         modulation: &Modulation,

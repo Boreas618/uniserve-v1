@@ -339,14 +339,24 @@ impl ModelRunner {
             let module = crate::package::module(package)?;
             let architecture = crate::package::architecture(&opened)?;
             if crate::package::serves(Some(&module), &opened, &architecture)? {
-                // A package's model reads its tensors whole and computes a request's rows on
-                // one rank.
-                if placement.denoiser != nn::family::DenoiserSplit::WHOLE
+                // A package's model splits a request's rows over a Ulysses group, gathering
+                // every member's rows around each attention; every other split of the denoiser
+                // and a split text encoder are the families'.
+                let split = placement.denoiser;
+                let ulysses = nn::family::DenoiserSplit {
+                    ulysses: nn::family::SequenceSplit {
+                        split: split.ulysses.split,
+                        projection: nn::family::Projection::Gather,
+                    },
+                    ..nn::family::DenoiserSplit::WHOLE
+                };
+                if ![nn::family::DenoiserSplit::WHOLE, ulysses].contains(&split)
                     || placement.tensor.size() > 1
                 {
                     bail!(
-                        "{architecture} of the deployment's module computes a pipeline whole on \
-                         each rank, and the deployment splits it ({:?}, a tensor split of {})",
+                        "{architecture} of the deployment's module splits a denoiser over a \
+                         Ulysses group gathering its rows, and the deployment splits it as {:?} \
+                         with a text encoder of a tensor split of {}",
                         placement.denoiser,
                         placement.tensor.size()
                     );
@@ -366,7 +376,7 @@ impl ModelRunner {
                     (&architecture, &opened),
                     &loader,
                     rules,
-                    placement.capacity,
+                    (placement.capacity, split.ulysses.split),
                 )?);
             }
         }
