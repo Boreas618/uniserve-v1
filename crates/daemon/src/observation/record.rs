@@ -60,6 +60,22 @@ impl std::fmt::Debug for Recorder {
     }
 }
 
+/// A recorder held without keeping it alive ([`Recorder::downgrade`]).
+#[derive(Clone)]
+pub(crate) struct Weak(std::sync::Weak<Shared>);
+
+impl Weak {
+    /// The recorder, while some clone of it is alive.
+    pub(crate) fn upgrade(&self) -> Option<Recorder> {
+        self.0.upgrade().map(|inner| Recorder { inner })
+    }
+
+    /// Whether some clone of the recorder is alive.
+    pub(crate) fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 /// Where in the deployment a scheduler's report was measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Scheduler {
@@ -103,9 +119,14 @@ impl Recorder {
                 probed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             }),
         };
-        let probes = crate::probes::Probes::start(recorder.clone(), recorder.store().stats());
+        let probes = crate::probes::Probes::new(recorder.downgrade(), recorder.store().stats());
         let _ = recorder.inner.probes.set(Arc::new(probes));
         recorder
+    }
+
+    /// A handle of this recorder that does not keep it alive: what its probe thread holds.
+    pub(crate) fn downgrade(&self) -> Weak {
+        Weak(Arc::downgrade(&self.inner))
     }
 
     /// The daemon's probes.
@@ -282,6 +303,10 @@ impl Recorder {
                 stats.recomputed_tokens as f64,
             ),
             (
+                "uniserve_schedule_refusals_total",
+                stats.schedule_refusals as f64,
+            ),
+            (
                 "uniserve_scheduler_calls_without_blocks_total",
                 stats.calls_without_blocks as f64,
             ),
@@ -296,10 +321,6 @@ impl Recorder {
             (
                 "uniserve_scheduler_given_up_draft_blocks_total",
                 stats.given_up_draft_blocks as f64,
-            ),
-            (
-                "uniserve_schedule_refusals_total",
-                stats.schedule_refusals as f64,
             ),
             (
                 "uniserve_batch_exec_seconds_total",

@@ -1,13 +1,20 @@
 //! The daemon's probes (`specs/design.md` §9): the probes of the functions the state-holding
 //! process calls, which run in the daemon.
 //!
-//! The daemon holds one probe runtime ([`registry::Runtime`]) on a thread of its own: the
+//! The daemon holds one probe runtime ([`registry::Runtime`]) per deployment's recorder: the
 //! built-in request probes (`request-probes`) and the probes of the deployment's module, attached
 //! to the functions of the interfaces the daemon calls (`Handler::*`, `Processor::*`,
 //! `Controller::*`). The request path records each call of an attached function as a [`Closed`]
-//! where it returns and hands it to that thread ([`Probes::close`]), so no response waits for a
-//! probe; the metrics the probes write become the deployment's time series in the observation
-//! store, under the revision that serves ([`Recorder::samples`]).
+//! where it returns and hands it to the process's probe thread ([`Probes::close`]), so no response
+//! waits for a probe; the metrics the probes write become the deployment's time series in the
+//! observation store, under the revision that serves
+//! ([`Recorder::samples`](record::Recorder::samples)).
+//!
+//! One thread serves every recorder of the process, started by the first message any of them
+//! sends: it holds each recorder's runtime from that recorder's first message until the
+//! recorder is dropped ([`Probes`]'s drop), and holds the recorder itself weakly, so neither
+//! keeps the other alive. What the built-in probes attach to is the binary's, read once for the
+//! process.
 //!
 //! `Handler::respond` is the base's write of a request's output: one span for every update of
 //! tokens, which holds them (`span.tokens()`), and one when the request ends, with nothing
@@ -17,117 +24,198 @@
 //! A change of the deployment's module loads the runtime again from the converged package
 //! ([`Probes::load`]): a probe attached by the command is attached while it serves.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use registry::{Budget, Closed, Runtime};
 use tracing::{info, warn};
 use uniserve::probe::Function;
 
-use crate::observation::record::Recorder;
+use crate::observation::record;
 use crate::observation::{Instrument, Labels, Stats, Window};
 
 /// The built-in packages of the daemon's probe runtime.
 const BUILTINS: &[registry::Builtin] = &[request_probes::register];
 
-/// The most spans waiting for the probe thread: a probe slower than the requests it observes
+/// The most messages waiting for the probe thread: a probe slower than the requests it observes
 /// drops the spans beyond, which the log counts, and never slows a response.
 const QUEUE: usize = 1 << 16;
+
+/// The probe thread's stack, in bytes: the thread compiles the deployment's module for its
+/// probes (`registry::Module` through wasmtime's compiler), whose recursion outgrows a spawned
+/// thread's default 2 MiB in an unoptimized build.
+const STACK: usize = 32 << 20;
 
 /// The function of the base's write of a request's output.
 pub(crate) const RESPOND: &str = "Handler::respond";
 
-enum Message {
-    /// The deployment's package: the runtime is loaded again from it.
-    Load(Option<proto::config::Package>),
-    Close(Box<Closed>),
+/// What the probe thread needs of one recorder's probes: where it writes, the series its probes
+/// read and what they attach to, which it updates when it loads a module.
+struct Target {
+    /// The recorder the thread writes through, held weakly: the recorder owns its probes.
+    recorder: record::Weak,
+    stats: Stats,
+    attached: ArcSwap<registry::Probes>,
 }
 
-/// The daemon's probe runtime: its thread's queue and what its probes attached to.
+enum Message {
+    /// The deployment's package: the recorder's runtime is loaded again from it.
+    Load(u64, Arc<Target>, Option<proto::config::Package>),
+    Close(u64, Arc<Target>, Box<Closed>),
+    /// The recorder was dropped: its runtime goes.
+    Drop(u64),
+}
+
+/// The probes of one recorder: its runtime's number on the process's probe thread and what its
+/// probes attached to.
 pub(crate) struct Probes {
-    sender: Mutex<SyncSender<Message>>,
-    attached: Arc<ArcSwap<registry::Probes>>,
+    id: u64,
+    target: Arc<Target>,
 }
 
 impl Probes {
-    /// Starts the probe thread, the built-in probes attached, writing what they measure through
-    /// `recorder` and reading the series of `stats`.
-    pub(crate) fn start(recorder: Recorder, stats: Stats) -> Self {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE);
-        let attached = Arc::new(ArcSwap::from_pointee(
-            loaded(None, &stats)
-                .map(|runtime| runtime.probes().clone())
-                .unwrap_or_default(),
-        ));
-        let shared = Arc::clone(&attached);
-        let started = std::thread::Builder::new()
-            .name("probes".to_owned())
-            .spawn(move || run(&receiver, &recorder, &stats, &shared));
-        if let Err(error) = started {
-            warn!("the daemon's probes do not run: {error}");
-        }
+    /// The probes of `recorder`, the built-in probes attached, which will write what they
+    /// measure through it and read the series of `stats`. Their runtime is made by the first
+    /// span or package passed to them.
+    pub(crate) fn new(recorder: record::Weak, stats: Stats) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
 
         Self {
-            sender: Mutex::new(sender),
-            attached,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            target: Arc::new(Target {
+                recorder,
+                attached: ArcSwap::from_pointee(built_in(&stats).clone()),
+                stats,
+            }),
         }
     }
 
     /// Loads the runtime again from `package`, the deployment's package that serves from now on.
     pub(crate) fn load(&self, package: Option<&proto::config::Package>) {
-        let _ = service::lock(&self.sender).try_send(Message::Load(package.cloned()));
+        let message = Message::Load(self.id, Arc::clone(&self.target), package.cloned());
+        let _ = service::lock(sender()).try_send(message);
     }
 
     /// Whether a probe attached to `function`: a caller records a span only then.
     pub(crate) fn attached(&self, function: &str) -> bool {
-        self.attached.load().attached(function)
+        self.target.attached.load().attached(function)
     }
 
     /// Hands `closed` to the probe thread, or drops it when the thread is behind by [`QUEUE`]
-    /// spans.
+    /// messages.
     pub(crate) fn close(&self, closed: Closed) {
-        if service::lock(&self.sender)
-            .try_send(Message::Close(Box::new(closed)))
-            .is_err()
-        {
+        let message = Message::Close(self.id, Arc::clone(&self.target), Box::new(closed));
+        if service::lock(sender()).try_send(message).is_err() {
             tracing::debug!("the daemon's probe thread is behind: a span is dropped");
         }
     }
 }
 
-/// The probe thread: closes spans, loads the runtime again when the package changes, and writes
-/// what the probes wrote as time series.
-fn run(
-    receiver: &Receiver<Message>,
-    recorder: &Recorder,
-    stats: &Stats,
-    attached: &ArcSwap<registry::Probes>,
-) {
-    let mut runtime = loaded(None, stats);
+impl Drop for Probes {
+    fn drop(&mut self) {
+        // Only a recorder that sent something has a runtime on the thread; the others' drop
+        // sends nothing and starts no thread. A drop lost to a full queue leaves the runtime
+        // until the thread's next sweep of recorders that are gone.
+        if Arc::strong_count(&self.target) > 1
+            && let Some(sender) = SENDER.get()
+        {
+            let _ = service::lock(sender).try_send(Message::Drop(self.id));
+        }
+    }
+}
+
+/// The probe thread's queue, once a recorder sent its first message.
+static SENDER: OnceLock<Mutex<SyncSender<Message>>> = OnceLock::new();
+
+/// The probe thread's queue, the thread started by the first call. A thread that could not
+/// start is logged, and its queue fills and drops what it is passed.
+fn sender() -> &'static Mutex<SyncSender<Message>> {
+    SENDER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE);
+        let started = std::thread::Builder::new()
+            .name("probes".to_owned())
+            .stack_size(STACK)
+            .spawn(move || run(&receiver));
+        if let Err(error) = started {
+            warn!("the daemon's probes do not run: {error}");
+        }
+        Mutex::new(sender)
+    })
+}
+
+/// What the built-in probes attach to among the daemon's functions: the binary's, the same for
+/// every recorder, read once for the process.
+fn built_in(stats: &Stats) -> &'static registry::Probes {
+    static BUILT_IN: OnceLock<registry::Probes> = OnceLock::new();
+    BUILT_IN.get_or_init(|| {
+        loaded(None, stats)
+            .map(|runtime| runtime.probes().clone())
+            .unwrap_or_default()
+    })
+}
+
+/// One recorder's runtime on the probe thread, beside what it writes to.
+struct Held {
+    target: Arc<Target>,
+    runtime: Option<Runtime>,
+}
+
+/// The probe thread: closes each recorder's spans, loads a recorder's runtime again when its
+/// package changes, and writes what the probes wrote as that recorder's time series.
+fn run(receiver: &Receiver<Message>) {
+    /// A recorder's runtime, made over the built-in probes by its first message.
+    fn held_of(held: &mut HashMap<u64, Held>, id: u64, target: Arc<Target>) -> &mut Held {
+        held.entry(id).or_insert_with(|| Held {
+            runtime: loaded(None, &target.stats),
+            target,
+        })
+    }
+
+    let mut held: HashMap<u64, Held> = HashMap::new();
 
     while let Ok(message) = receiver.recv() {
-        match message {
-            Message::Load(package) => {
-                if let Some(loaded) = loaded(package.as_ref(), stats) {
-                    attached.store(Arc::new(loaded.probes().clone()));
+        let id = match message {
+            Message::Load(id, target, package) => {
+                let entry = held_of(&mut held, id, target);
+                if let Some(loaded) = loaded(package.as_ref(), &entry.target.stats) {
+                    entry
+                        .target
+                        .attached
+                        .store(Arc::new(loaded.probes().clone()));
                     info!(
                         probes = ?loaded.probes().probes(),
                         functions = ?loaded.probes().functions().collect::<Vec<_>>(),
                         "the daemon's probes are attached"
                     );
-                    runtime = Some(loaded);
+                    entry.runtime = Some(loaded);
                 }
+                id
             }
-            Message::Close(closed) => {
-                if let Some(runtime) = runtime.as_mut()
+            Message::Close(id, target, closed) => {
+                let entry = held_of(&mut held, id, target);
+                if let Some(runtime) = entry.runtime.as_mut()
                     && let Err(error) = runtime.close(*closed)
                 {
                     warn!("a probe failed on a span: {error}");
                 }
+                id
             }
-        }
-        if let Some(runtime) = runtime.as_mut() {
+            Message::Drop(id) => {
+                held.remove(&id);
+                // A drop that a full queue lost leaves its runtime: every recorder that is gone
+                // goes with the next one's.
+                held.retain(|_, entry| entry.target.recorder.alive());
+                continue;
+            }
+        };
+
+        let Some(entry) = held.get_mut(&id) else {
+            continue;
+        };
+        if let Some(runtime) = entry.runtime.as_mut() {
             let samples: Vec<proto::report::Sample> = runtime
                 .take()
                 .into_iter()
@@ -138,7 +226,9 @@ fn run(
                     value: sample.value,
                 })
                 .collect();
-            if !samples.is_empty() {
+            if !samples.is_empty()
+                && let Some(recorder) = entry.target.recorder.upgrade()
+            {
                 recorder.samples(&Labels::new(), recorder.revision(), &samples);
             }
         }
