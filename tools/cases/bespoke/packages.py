@@ -1,11 +1,14 @@
-"""Writes the deployments of case 4's engine (a) under packages/.
+"""Writes the deployments of case 4's engines (a) and (b) under packages/.
 
 The protocol is artifacts/cases/bespoke/protocol.md. Qwen3.6-35B-A3B BF16
 served by the base's built-in model package, one deployment per configuration
 of the fixed throughput and latency protocol: `qwen-tp1` (one GB200), `qwen-mtp`
 (one GB200, its MTP layer drafting 3 tokens) and `qwen-tp4ep` (four GB200,
-tensor parallel with the experts sharded). Run from anywhere:
-`python3 packages.py`.
+tensor parallel with the experts sharded); and engine (b)'s MiniMax-H3 and
+FastH3 on four GB200 (`minimax-h3-ulysses4`, `fasth3-ulysses4`): the tree's
+`configs/minimax_h3/ulysses4` layout (Ulysses4 denoiser, TP4 text encoder, one
+decoding unit per rank) composed of the MiniMax-H3 package, with the options
+of the protocol's video points. Run from anywhere: `python3 packages.py`.
 """
 
 from __future__ import annotations
@@ -109,8 +112,79 @@ def probed() -> None:
     (directory / "src" / "main.rs").write_text(main)
 
 
+# Engine (b): each checkpoint with the prompt capacity and the longest video its
+# workload asks (W1: 537-token prompts, 5 s; FastH3's latency rows: 1000 and
+# 10000 tokens, 5 to 15 s), one request at a time.
+VIDEO = {
+    "minimax-h3-ulysses4": {
+        "model": "/workspace/models/MiniMax-H3",
+        "served": "MiniMax-H3",
+        "max_model_len": 1024,
+        "video": "video_config = { max_seconds = 5, text_capacities = [1024], "
+        'sizes = ["1344x768"] }',
+    },
+    "fasth3-ulysses4": {
+        "model": "/workspace/models/FastVideo-FastH3-8-Step-V2",
+        "served": "FastH3",
+        "max_model_len": 10240,
+        "video": "video_config = { max_seconds = 15, text_capacities = [1024], "
+        'sizes = ["1344x768"] }',
+    },
+}
+
+
+def video() -> None:
+    """Writes engine (b)'s deployments from the tree's ulysses4 layout."""
+    source = HERE.parents[2] / "configs" / "minimax_h3" / "ulysses4"
+    toml = (source / "Cargo.toml").read_text()
+    groups = toml[
+        toml.index("[[package.metadata.uniserve.worker_groups]]") : toml.index(
+            "# A deployment is a repository"
+        )
+    ]
+    for name, c in VIDEO.items():
+        directory = PACKAGES / name
+        if directory.exists():
+            shutil.rmtree(directory)
+        (directory / "src").mkdir(parents=True)
+        head = "\n".join(
+            [
+                "# Case 4 of specs/design.md §13.4 "
+                "(artifacts/cases/bespoke/protocol.md),",
+                f"# engine (b), {c['served']} on four GB200. "
+                "Written by ../../packages.py.",
+                "[package]",
+                f'name = "bespoke-{name}"',
+                'version = "0.1.0"',
+                'edition = "2024"',
+                "publish = false",
+                "",
+                "[dependencies]",
+                f'minimax-h3 = {{ path = "{ROOT}/packages/minimax-h3" }}',
+                f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}',
+                "",
+                "[package.metadata.uniserve]",
+                f'model_dir = "{c["model"]}"',
+                f'served_model_name = "{c["served"]}"',
+                "max_running_requests = 1",
+                f"max_model_len = {c['max_model_len']}",
+                "mem_fraction_static = 0.9",
+                c["video"],
+                "",
+                "[package.metadata.uniserve.admin_config]",
+                'host = "127.0.0.1"',
+                "port = 18795",
+                "",
+            ]
+        )
+        (directory / "Cargo.toml").write_text(head + groups + "\n[workspace]\n")
+        shutil.copy(source / "src" / "main.rs", directory / "src" / "main.rs")
+        shutil.copy(source / "Cargo.lock", directory / "Cargo.lock")
+
+
 def main() -> None:
     probed()
+    video()
     for name, configuration in CONFIGURATIONS.items():
         directory = PACKAGES / name
         if directory.exists():
