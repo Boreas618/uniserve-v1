@@ -2903,8 +2903,19 @@ impl Files {
         }
     }
 
-    /// The files of `checkpoint`: its own directory's and each of its components'.
+    /// The files of `checkpoint`: its own directory's, each of its components', and those of
+    /// the adapter fused into it or into one of its stages (`nn::adapter::Fusion::directory`).
     pub(crate) fn of(checkpoint: &nn::Checkpoint) -> Self {
+        let adapter = checkpoint
+            .adapter()
+            .into_iter()
+            .chain(
+                checkpoint
+                    .stages()
+                    .filter_map(|stage| checkpoint.stage(stage).ok()?.adapter()),
+            )
+            .next()
+            .map(|fusion| fusion.directory().to_path_buf());
         Self {
             components: checkpoint
                 .components()
@@ -2913,13 +2924,9 @@ impl Files {
                     Some((name.to_owned(), directory.to_path_buf()))
                 })
                 .collect(),
+            adapter,
             ..Self::at(checkpoint.root().to_path_buf())
         }
-    }
-
-    /// These files with the directory of the adapter fused into the checkpoint, when one is.
-    pub(crate) fn with_adapter(self, adapter: Option<PathBuf>) -> Self {
-        Self { adapter, ..self }
     }
 
     /// These files without those of the components `hidden`.

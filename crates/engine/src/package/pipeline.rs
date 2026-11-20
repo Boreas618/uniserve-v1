@@ -162,10 +162,6 @@ impl VideoFamily for PackageFamily {
             Box::new(PackageCheckpoint {
                 module: self.module.clone(),
                 architecture: self.architecture.clone(),
-                adapter: sources
-                    .adapter
-                    .as_ref()
-                    .map(|adapter| adapter.directory().to_path_buf()),
                 declarations,
                 rules: Arc::new(rules),
                 pipeline,
@@ -297,9 +293,6 @@ fn declarations(
 struct PackageCheckpoint {
     module: Module,
     architecture: String,
-    /// The directory of the adapter fused into the checkpoint, whose statement of the student
-    /// it is (its contract) the model reads.
-    adapter: Option<PathBuf>,
     declarations: BTreeMap<String, Declaration>,
     rules: Arc<Rules>,
     pipeline: Pipeline,
@@ -336,7 +329,7 @@ impl VideoCheckpoint for PackageCheckpoint {
 
         video::load(
             &self.module,
-            (&self.architecture, checkpoint, self.adapter.clone()),
+            (&self.architecture, checkpoint),
             self.declarations.clone(),
             loader,
             rules,
