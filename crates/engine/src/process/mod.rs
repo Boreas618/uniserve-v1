@@ -1218,6 +1218,12 @@ impl MainProcess {
 
         self.kept = Some(self.generation);
         self.generation = generation;
+        // The trial's batches are paired from here on, while a probe judges them.
+        if let Some(engine) = self.engine.as_ref() {
+            for shadow in engine.shadows() {
+                service::lock(&shadow).trial(generation);
+            }
+        }
         // The engine holds its requests to the generation's graphs from its switch on, and
         // states them to its daemons.
         if let (Some(shaped), Some(engine)) = (shaped, self.engine.as_mut()) {
@@ -1282,6 +1288,7 @@ impl MainProcess {
         }
         self.kept = None;
         self.kept_options = None;
+        self.end_trial();
         self.grow_after_update();
         self.report(lifecycle::committed());
     }
@@ -1326,6 +1333,16 @@ impl MainProcess {
         }));
     }
 
+    /// Ends the pairing of the trial's batches ([`crate::executor::Shadow::trial`]): the trial
+    /// ended in a commit or a rollback.
+    fn end_trial(&self) {
+        if let Some(engine) = self.engine.as_ref() {
+            for shadow in engine.shadows() {
+                service::lock(&shadow).end_trial();
+            }
+        }
+    }
+
     /// Grows the KV cache back into the segments it gave a generation update's graphs, once the
     /// update committed or rolled back and one generation's graphs remain.
     fn grow_after_update(&mut self) {
@@ -1365,6 +1382,7 @@ impl MainProcess {
         if self.kept.take().is_some() {
             self.generation = kept;
         }
+        self.end_trial();
         if let (Some((options, bounds)), Some(engine)) =
             (self.kept_options.take(), self.engine.as_mut())
         {

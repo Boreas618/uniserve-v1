@@ -174,7 +174,7 @@ pub(crate) type Select<'a> = dyn FnMut(&Tensor) -> nn::Result<Tensor> + 'a;
 
 /// The method of the `Kernel` interface that launches a kernel of a module on an argument list
 /// (`uniserve::ops::Op::from_arguments`).
-const LAUNCH_ARGUMENTS: u32 = 1;
+pub(crate) const LAUNCH_ARGUMENTS: u32 = 1;
 
 /// The base's side of a model's instance on a rank.
 pub(crate) struct TensorHost {
@@ -1918,6 +1918,31 @@ impl TensorHost {
                     f::embedding(self.tensor(*ids)?, self.tensor(*table)?, *first as u32)
                         .map_err(fail)?;
                 self.bind(*out, embedded)?;
+                Ok(Vec::new())
+            }
+
+            // A verification's acceptance (`uniserve::speculative::Accept`): the base's kernel,
+            // which a call from the runner reaches when no kernel of the module covers it.
+            (
+                "accept",
+                [
+                    Argument::Read(chosen),
+                    Argument::Read(drafts),
+                    Argument::Read(windows),
+                    Argument::Read(firsts),
+                    Argument::Write(agreed),
+                    Argument::Write(last),
+                ],
+            ) => {
+                let (accepted, ends) = crate::runner::causal_lm::speculation::accept(
+                    self.tensor(*chosen)?,
+                    self.tensor(*drafts)?,
+                    self.tensor(*windows)?,
+                    self.tensor(*firsts)?,
+                )
+                .map_err(fail)?;
+                self.bind(*agreed, accepted)?;
+                self.bind(*last, ends)?;
                 Ok(Vec::new())
             }
 

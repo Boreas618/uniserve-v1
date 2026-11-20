@@ -38,6 +38,7 @@ members = [
     "crates/uniserve",
     "crates/uniserve/macros",
     "crates/uniserve/testing",
+    "packages/accept",
     "packages/agreement",
     "packages/arrival",
     "packages/graph-runner",

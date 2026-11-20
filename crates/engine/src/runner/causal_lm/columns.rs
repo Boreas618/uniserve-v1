@@ -53,6 +53,7 @@
 //! | [`Column::StateSlots`] | U32 `[R]` | each sequence's request slot, as the slot state reads it | [`NO_SLOT`] |
 //! | [`Column::TokenBlocks`] | U32 `[T]` | the block each token of a verification keeps the state after it in (`nn::TokenBatch::token_blocks`) | [`NO_SLOT`] |
 //! | [`Column::TokenFrames`] | U32 `[T, K]` | the frames of each token's block, from its first | [`NO_SLOT`] |
+//! | [`Column::LiveFrames`], [`Column::AdvancedFrames`] | U32 `[R, K]` | in a paired forward of a verification, the frames of each state row's live block and of the block the forward advances in its place, which it copies the live block into first ([`paired_state`]); no other step reads them | [`NO_SLOT`] |
 //! | [`Column::Drafts`] | U32 `[T]` | the draft each token's sample is compared with: the next token of its row | [`NO_SLOT`] |
 //! | [`Column::Extras`] | U32 `[T, D]` | the drafts before each token in its row, which its penalties count | [`NO_SLOT`] |
 //! | [`Column::Windows`] | U32 `[R, D + 1]` | the token of each row at each offset, its last one past its end | [`NO_SLOT`] |
@@ -235,6 +236,8 @@ pub(crate) enum Column {
     TokenBlocks,
     TokenFrames,
     TokenContext,
+    LiveFrames,
+    AdvancedFrames,
 }
 
 impl Column {
@@ -296,7 +299,7 @@ impl Column {
             Self::LiveTokens | Self::LiveRows => 1,
             Self::Extras => tokens * drafts,
             Self::Windows => rows * (drafts + 1),
-            Self::StateFrames => rows * frames,
+            Self::StateFrames | Self::LiveFrames | Self::AdvancedFrames => rows * frames,
             Self::TokenFrames => tokens * frames,
             Self::DraftTokens
             | Self::DraftSteps
@@ -979,6 +982,83 @@ pub(crate) fn fill_state(
         layout.put(block, Column::TokenFrames, &token_frames)?;
     }
     Ok(())
+}
+
+/// Writes into `block` the state columns of a paired forward of the verification `columns`
+/// (`crate::runner::causal_lm`, paired forwards), over those [`fill_state`] wrote: the frames of
+/// each state row's live block and of the block the paired forward advances in its place, the
+/// block of its last token's state ([`Column::LiveFrames`], [`Column::AdvancedFrames`]). A paired forward reads
+/// the state the step finds, which each side copies from the live block into that block before
+/// it computes, so neither side writes the live block; it keeps no checkpoint and copies no
+/// state into the live block after its acceptance. The served step writes every block named
+/// here again after it.
+///
+/// # Errors
+///
+/// As [`fill_state`].
+pub(crate) fn paired_state(
+    layout: &Layout,
+    tables: &BlockTables,
+    (class, frames): (u8, usize),
+    columns: &Columns,
+    bucket: &Bucket,
+    block: &mut [u8],
+) -> Result<()> {
+    let rows = &columns.rows;
+    let bucket_rows = bucket.rows as usize;
+    let bucket_tokens = bucket.tokens as usize;
+    let writable = |slot: u32, position: u32, what: &str| -> Result<u32> {
+        match block_of(tables, slot, class, position) {
+            Some((first, true)) => Ok(first),
+            _ => Err(Error::Invalid(format!(
+                "request slot {slot} holds no writable {what} at position {position} of its \
+                 state table"
+            ))),
+        }
+    };
+
+    let mut live = vec![NO_SLOT; bucket_rows];
+    let mut advanced = vec![NO_SLOT; bucket_rows];
+    for (index, call) in rows.calls.iter().enumerate() {
+        let row = call.rows.start as usize;
+        let Some(Ok(slot)) = columns.slots.get(row).copied().map(u32::try_from) else {
+            continue;
+        };
+        let offset = |at: usize| {
+            rows.query_offsets
+                .get(at)
+                .map_or(0, |at| (*at).max(0) as usize)
+        };
+        let (first, last) = (offset(row), offset(row + 1).min(bucket_tokens));
+        if last <= first {
+            continue;
+        }
+
+        live[index] = writable(slot, crate::batch::cache::LIVE, "live block")?;
+        let ahead = (last - 1 - first) as u32;
+        advanced[index] = writable(
+            slot,
+            crate::batch::cache::LIVE + 1 + ahead,
+            "verification's block",
+        )?;
+    }
+
+    let flat = |blocks: &[u32]| -> Vec<u32> {
+        blocks
+            .iter()
+            .flat_map(|&first| frames_of(first, frames))
+            .collect()
+    };
+    layout.put(block, Column::StateBlocks, &advanced)?;
+    layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; bucket_rows])?;
+    layout.put(block, Column::Checkpoints, &vec![0_u32; bucket_rows])?;
+    layout.put(
+        block,
+        Column::StateFrames,
+        &vec![NO_SLOT; bucket_rows * frames],
+    )?;
+    layout.put(block, Column::LiveFrames, &flat(&live))?;
+    layout.put(block, Column::AdvancedFrames, &flat(&advanced))
 }
 
 /// Writes into `block` the state columns of an idle step of `bucket` (a capture's, a

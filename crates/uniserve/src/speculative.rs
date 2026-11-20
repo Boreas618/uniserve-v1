@@ -5,43 +5,51 @@
 //! drafter's keys and values, nothing at all) differs from one drafter to the next, so the
 //! library fixes no protocol for it: the package implements `Model` itself, with a `verify`
 //! and a `draft` function. The library gives the two things every such package shares: the
-//! acceptance of a verification step, and the runner that executes the two functions in turn.
+//! acceptance of a verification step, an operator whose kernel a package may register, and the
+//! runner that executes the two functions in turn.
 
 use crate::Result;
 use crate::compute::Arg;
-use crate::model::{Batch, Call, Outputs};
-use crate::ops::{Op, call};
+use crate::model::{Batch, Call};
+use crate::ops::Op;
 use crate::runner::{GraphRunner, Runner};
 use crate::schedule::Bucket;
-use crate::tensor::{DType, Tensor};
+use crate::tensor::Tensor;
 
-/// Compares each request's drafts with the tokens the target chose and commits the positions on
-/// the path the target confirms. The drafts of a request may be a chain or a tree; which shape
-/// they have is between the drafter and the `accept` kernel.
-pub fn accept(outputs: Outputs, drafts: &Tensor, offsets: &Tensor) -> Result<Outputs> {
-    let Some(chosen) = outputs.chosen() else {
-        return Ok(outputs);
-    };
-    let mut commit = Tensor::temporary(&[chosen.len()], DType::U32);
-
-    call::<Accept>(AcceptArgs {
-        drafts,
-        chosen,
-        offsets,
-        commit: &mut commit,
-    })?;
-
-    Ok(outputs.commit(commit))
-}
-
-/// Marks the positions of a verification step that are committed.
+/// The acceptance of a verification step: which of each request's drafts stand. The base calls
+/// it once a verification chose its tokens, through the kernel the deployment registers at
+/// `accept` (`register::kernel::<Accept>("", ...)`) or its own, and in an update's paired forward
+/// a changed `accept` is computed by both sides on the step's inputs and compared
+/// (`specs/design.md` §5.4).
+///
+/// A verification of `R` requests is `T` tokens: each request's certain token and its drafts,
+/// packed. With `D` the most drafts a request carries:
+///
+/// ```text
+/// agrees(t)  = chosen[t] == drafts[t]             the token chosen after t is the draft at t + 1
+/// agreed[r]  = the first j with windows[r, j] naming no token, or !agrees(windows[r, j])
+/// last[r]    = firsts[r] + agreed[r]               the token whose choice ends the accepted prefix
+/// ```
+///
+/// A request commits `agreed[r] + 1` tokens: its agreed drafts and the token chosen after them.
 pub struct Accept;
 
+/// The arguments of [`Accept`].
 pub struct AcceptArgs<'a> {
-    pub drafts: &'a Tensor,
+    /// `[T]` U32: the token the verification chose after each of its tokens.
     pub chosen: &'a Tensor,
-    pub offsets: &'a Tensor,
-    pub commit: &'a mut Tensor,
+    /// `[T]` U32: the draft each choice is compared with, the token after it in its request;
+    /// `u32::MAX` after a request's last token.
+    pub drafts: &'a Tensor,
+    /// `[R, D + 1]` U32: each request's tokens at offsets `0..=D`, its last token repeated past
+    /// its end, and `u32::MAX` for a row the step does not hold.
+    pub windows: &'a Tensor,
+    /// `[R]` U32: each request's first token.
+    pub firsts: &'a Tensor,
+    /// `[R]` U32: receives each request's agreed drafts.
+    pub agreed: &'a mut Tensor,
+    /// `[R]` U32: receives the token each request's accepted prefix ends on.
+    pub last: &'a mut Tensor,
 }
 
 impl Op for Accept {
@@ -50,22 +58,25 @@ impl Op for Accept {
 
     fn arguments<'a>(arguments: &'a mut AcceptArgs<'_>) -> Vec<Arg<'a>> {
         vec![
-            Arg::Read(arguments.drafts),
             Arg::Read(arguments.chosen),
-            Arg::Read(arguments.offsets),
-            Arg::Write(arguments.commit),
+            Arg::Read(arguments.drafts),
+            Arg::Read(arguments.windows),
+            Arg::Read(arguments.firsts),
+            Arg::Write(arguments.agreed),
+            Arg::Write(arguments.last),
         ]
     }
 
-    fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
-    ) -> crate::Result<AcceptArgs<'a>> {
-        let [drafts, chosen, offsets, commit] = crate::ops::listed(Self::NAME, arguments)?;
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AcceptArgs<'a>> {
+        let [chosen, drafts, windows, firsts, agreed, last] =
+            crate::ops::listed(Self::NAME, arguments)?;
         Ok(AcceptArgs {
-            drafts: drafts.read()?,
             chosen: chosen.read()?,
-            offsets: offsets.read()?,
-            commit: commit.write()?,
+            drafts: drafts.read()?,
+            windows: windows.read()?,
+            firsts: firsts.read()?,
+            agreed: agreed.write()?,
+            last: last.write()?,
         })
     }
 }

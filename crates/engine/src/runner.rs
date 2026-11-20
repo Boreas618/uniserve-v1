@@ -373,6 +373,19 @@ pub trait Runner: Forward {
         Ok(None)
     }
 
+    /// A forward of the serving shape that computes with the model of the shape a switch kept,
+    /// over `graphs`: the reference side of a paired forward while a generation of another model
+    /// is on trial, beside the candidate [`Runner::reference`] gives, the model that serves.
+    /// `None` while no shape is kept.
+    ///
+    /// # Errors
+    ///
+    /// What allocating the instance's own tensors fails with.
+    fn kept(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+        let _ = graphs;
+        Ok(None)
+    }
+
     /// Switches to the shape generation `number` prepared, whole: the runner serves it from its
     /// next step on, its graphs counting what the serving graphs counted
     /// ([`Graphs::take_over`]), and keeps the shape that served until the generation commits or
@@ -425,6 +438,14 @@ pub trait Runner: Forward {
     /// attaches to `Model::forward` (`crate::probes`). `None` for a runner whose step chooses
     /// no token.
     fn chosen(&self, outputs: &[Tensor]) -> Option<Tensor> {
+        let _ = outputs;
+        None
+    }
+
+    /// The most likely tokens at each position of a step among `outputs`, most likely first,
+    /// `[positions, k]` U32, beside [`Runner::chosen`]'s: what a probe judging an update's two
+    /// sides reads a near tie from. `None` for a runner whose step states none.
+    fn candidates(&self, outputs: &[Tensor]) -> Option<Tensor> {
         let _ = outputs;
         None
     }

@@ -1019,8 +1019,8 @@ fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
     worker.close().unwrap();
 }
 
-/// A shadow batch of a generation nobody prepares is refused; one of a generation that changes
-/// no function compares nothing and states nothing uncompared.
+/// A shadow batch of a generation the worker does not hold is refused; one of a generation that
+/// changes no function compares nothing and states nothing uncompared.
 #[test]
 fn a_shadow_batch_compares_only_what_its_generation_changes() {
     let log = Log::default();
@@ -1035,9 +1035,9 @@ fn a_shadow_batch_compares_only_what_its_generation_changes() {
         worker.shadow(sequence, batch).unwrap()
     };
 
-    // A generation nobody prepares has nothing to be compared with.
+    // A generation the worker does not hold has nothing to be compared with.
     let refused = failure_of(&shadow(2));
-    assert!(refused.contains("is not preparing"), "{refused}");
+    assert!(refused.contains("does not hold"), "{refused}");
 
     // A generation that changes no function runs no paired forward.
     output_of(

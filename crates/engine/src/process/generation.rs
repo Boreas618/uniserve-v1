@@ -460,7 +460,7 @@ pub(crate) fn compare(
         return Ok(Vec::new());
     }
 
-    shadow(shadows, generation, changed, bound)?;
+    shadow(shadows, workers, generation, changed, bound)?;
     let mut uncompared = self::uncompared(workers);
     for entry in binding.uncompared_by_peers()? {
         if !uncompared.contains(&entry) {
@@ -491,55 +491,76 @@ pub(crate) fn uncompared(workers: &[Arc<Worker>]) -> Vec<String> {
 /// them within the update's tolerance. What a rank could not compare its worker states once the
 /// pass ended ([`uncompared`]).
 ///
-/// A pass responds once a batch of its scheduler ran, so an engine whose running requests run no
-/// step within `bound` (`worker_config.compare_timeout`) compares nothing: the update is
-/// abandoned, naming the functions that changed (`changed`), rather than passed without the
+/// A pass responds once its shadow batches ended. Until this process's `workers` paired a batch
+/// (`Worker::paired`: a shape the runner cannot pair, such as a prompt of a model that keeps a
+/// recurrent state, is reported uncompared and compares nothing), a further pass is opened over
+/// the next batches, so a changed function is compared on the first shape of live traffic that
+/// pairs. An engine whose running requests run no paired step within `bound`
+/// (`worker_config.compare_timeout`) compares nothing: the update is abandoned, naming the
+/// functions that changed (`changed`) and why no batch paired, rather than passed without the
 /// comparison.
 ///
 /// # Errors
 ///
-/// A call beyond the tolerance, a shadow batch that failed, or a pass not responded to within
-/// `bound`; every pass is ended then.
+/// A call beyond the tolerance, a shadow batch that failed, or no pass paired within `bound`;
+/// every pass is ended then.
 pub(crate) fn shadow(
     shadows: &[Arc<Mutex<Shadow>>],
+    workers: &[Arc<Worker>],
     generation: u64,
     changed: &[String],
     bound: Duration,
 ) -> Result<()> {
-    let mut replies = Vec::with_capacity(shadows.len());
-    for shadow in shadows {
-        let (reply, replied) = crossbeam_channel::bounded(1);
-        lock(shadow).open(generation, reply);
-        replies.push(replied);
-    }
-
     let deadline = Instant::now() + bound;
-    let mut failure = None;
-    for (index, replied) in replies.iter().enumerate() {
-        let failed = match replied.recv_deadline(deadline) {
-            Ok(Ok(())) => continue,
-            Ok(Err(error)) => anyhow!("scheduler {index}: {error}"),
-            Err(RecvTimeoutError::Timeout) => anyhow!(
-                "the shadow pass of the changed functions ({}) waited {}s: no running request \
-                 ran a step on scheduler {index}, so nothing was compared, and the update is \
-                 abandoned rather than passed without the comparison",
-                changed.join(", "),
-                bound.as_secs()
-            ),
-            Err(RecvTimeoutError::Disconnected) => {
-                anyhow!("the shadow pass of scheduler {index} was ended without a response")
-            }
-        };
-        failure = Some(failed);
-        break;
-    }
-    if let Some(failure) = failure {
+    let paired = || workers.iter().map(|worker| worker.paired()).sum::<u64>();
+
+    loop {
+        let mut replies = Vec::with_capacity(shadows.len());
         for shadow in shadows {
-            lock(shadow).end();
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            lock(shadow).open(generation, reply);
+            replies.push(replied);
         }
-        return Err(failure);
+
+        let mut failure = None;
+        for (index, replied) in replies.iter().enumerate() {
+            let failed = match replied.recv_deadline(deadline) {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => anyhow!("scheduler {index}: {error}"),
+                Err(RecvTimeoutError::Timeout) => {
+                    let unpaired = uncompared(workers);
+                    anyhow!(
+                        "the shadow pass of the changed functions ({}) waited {}s: no running \
+                         request ran a step on scheduler {index} that pairs{}, so nothing was \
+                         compared, and the update is abandoned rather than passed without the \
+                         comparison",
+                        changed.join(", "),
+                        bound.as_secs(),
+                        match unpaired.is_empty() {
+                            true => String::new(),
+                            false => format!(" ({})", unpaired.join("; ")),
+                        }
+                    )
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    anyhow!("the shadow pass of scheduler {index} was ended without a response")
+                }
+            };
+            failure = Some(failed);
+            break;
+        }
+        if let Some(failure) = failure {
+            for shadow in shadows {
+                lock(shadow).end();
+            }
+            return Err(failure);
+        }
+
+        // A process of no worker of its own (its ranks are its peers') pairs nothing here.
+        if workers.is_empty() || paired() > 0 {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 /// What a generation update that replaces the kernels of `operators` asks of every rank's

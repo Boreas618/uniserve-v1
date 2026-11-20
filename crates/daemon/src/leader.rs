@@ -2114,6 +2114,7 @@ impl Replica {
                                 .collect(),
                             request_counts(),
                         )
+                        .over(self.recorder.store().stats())
                     });
                     if began {
                         trial.push(self.observer.records());
@@ -2454,6 +2455,7 @@ impl Replica {
                         baselines,
                         request_counts(),
                     )
+                    .over(self.recorder.store().stats())
                 });
                 if began {
                     trial = judged().map(|replica| replica.observer.records()).collect();

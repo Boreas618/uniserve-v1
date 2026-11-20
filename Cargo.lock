@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "accept"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+]
+
+[[package]]
 name = "actson"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

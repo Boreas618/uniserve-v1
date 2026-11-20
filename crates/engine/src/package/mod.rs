@@ -1314,6 +1314,16 @@ impl CausalLm for PackageModel {
 
     /// The routed layers the model's forward exchanges, each with no tokens of this rank's own,
     /// in the forward's order: what the forward's `expert_exchange` calls compute of them.
+    fn accept(
+        &self,
+        chosen: &Tensor,
+        drafts: &Tensor,
+        windows: &Tensor,
+        firsts: &Tensor,
+    ) -> nn::Result<(Tensor, Tensor)> {
+        self.accept_in_module((chosen, drafts, windows, firsts))
+    }
+
     fn join_expert_step(&self, exchange: &ExpertExchange) -> nn::Result<()> {
         if self.exchanged.is_empty() {
             return Err(nn::Error::Unsupported(format!(
@@ -1353,6 +1363,121 @@ impl Drafter for PackageModel {
         let over = (batch, (ids, logits, ids), (pages, None), None, Some(hidden));
         Some(self.call("draft", over, select))
     }
+}
+
+impl PackageModel {
+    /// The verification's acceptance as the deployment's module resolves it
+    /// ([`CausalLm::accept`]): the module's kernel at [`ACCEPT`] when it registers one, the
+    /// base's otherwise. In an update's paired forward that compares `accept`, the candidate side
+    /// (this model's) writes shadow outputs and the reference side (the replaced model's module,
+    /// or the base's kernel) the outputs themselves, which the comparison holds within the
+    /// update's tolerance (`specs/design.md` §5.4), as a call the module makes itself is
+    /// compared. Outside a forward's capture or replay this launches on the context installed.
+    fn accept_in_module(
+        &self,
+        (chosen, drafts, windows, firsts): (&Tensor, &Tensor, &Tensor, &Tensor),
+    ) -> nn::Result<(Tensor, Tensor)> {
+        self.guarded(|_, loaded| {
+            let instance = &mut loaded.0;
+            let registered = match &*instance {
+                Implementation::Module(module) => module
+                    .table()
+                    .resolve("Kernel", ACCEPT)
+                    .map(|(path, _)| path.to_owned()),
+                Implementation::Builtin(_) => None,
+            };
+            let compares = Host::compares(instance.host_mut(), ACCEPT);
+            if registered.is_none() && !compares {
+                return crate::runner::causal_lm::speculation::accept(
+                    chosen, drafts, windows, firsts,
+                );
+            }
+
+            // The outputs are written in place by a module's kernel, and bound anew by the
+            // base's: they are read back at their handles once the call ended.
+            let rows = firsts.dims1()?;
+            let agreed = Tensor::zeros(rows, DType::U32, chosen.device())?;
+            let last = Tensor::zeros(rows, DType::U32, chosen.device())?;
+            let host = instance.host_mut();
+            let read = [chosen, drafts, windows, firsts].map(|tensor| host.lend(tensor.clone()));
+            let written = [host.lend(agreed), host.lend(last)];
+            let arguments: Vec<registry::Argument> = read
+                .iter()
+                .map(|handle| registry::Argument::Read(*handle))
+                .chain(
+                    written
+                        .iter()
+                        .map(|handle| registry::Argument::Write(*handle)),
+                )
+                .collect();
+
+            let computed = kernel_call(
+                instance,
+                registered.as_deref(),
+                compares,
+                &arguments,
+                &written,
+            );
+            let host = instance.host_mut();
+            let outputs = written.map(|handle| host.tensor(handle).cloned());
+            host.end_lending();
+            computed.map_err(refused)?;
+            let [agreed, last] = outputs;
+            Ok((agreed.map_err(refused)?, last.map_err(refused)?))
+        })
+    }
+}
+
+/// The operator a verification's acceptance is (`uniserve::speculative::Accept`).
+const ACCEPT: &str = "accept";
+
+/// A call from the base of the operator at `key` on `arguments` (handles lent into `instance`'s
+/// host, `written` those it writes) as the module would make it: its kernel registered at
+/// `registered` when the module registers one, the base's otherwise; computed by both sides of an
+/// update and compared when the paired forward in progress `compares` it. The call is recorded
+/// and observed as a module's own calls are (`Host::begin_call`).
+fn kernel_call(
+    instance: &mut Implementation<TensorHost>,
+    registered: Option<&str>,
+    compares: bool,
+    arguments: &[registry::Argument],
+    written: &[u32],
+) -> Result<(), String> {
+    let key = ACCEPT;
+    let Some(path) = registered else {
+        // The base's kernel is the candidate side's: it binds shadow outputs, then the reference
+        // writes the outputs themselves.
+        let host = instance.host_mut();
+        Host::lend(host, written)?;
+        let candidate = Host::call(host, key, arguments).map(drop);
+        let restored = Host::restore(host, written);
+        candidate.and(restored)?;
+        return Host::compare(host, key, arguments, written);
+    };
+    let Implementation::Module(module) = instance else {
+        return Err(format!(
+            "a built-in package registers no kernel at `{path}`"
+        ));
+    };
+
+    Host::begin_call(module.host_mut(), key, path)?;
+    let launched = (|| {
+        if compares {
+            Host::lend(module.host_mut(), written)?;
+        }
+        let candidate = module
+            .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
+            .map(drop)
+            .map_err(|error| error.to_string());
+        if !compares {
+            return candidate;
+        }
+        let restored = Host::restore(module.host_mut(), written);
+        candidate.and(restored)?;
+        Host::compare(module.host_mut(), key, arguments, written)
+    })();
+    let ended = Host::end_call(module.host_mut(), key, path);
+    launched.and(ended)
 }
 
 impl TextModel for PackageModel {
