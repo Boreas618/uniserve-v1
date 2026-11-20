@@ -131,6 +131,9 @@ pub struct Engine {
     /// operators it has no comparison for or its failure: the scheduler node's preparation waits
     /// for it before its shadow pass reaches this process's ranks (`DataOperation::Prepared`).
     pub(crate) prepared: Option<Sender<operations::Preparation>>,
+    /// On a peer, synchronizes staged module loads with the scheduler node's batch boundary so
+    /// `cuLibraryLoadData` / `cuKernelGetFunction` never run concurrently with active collectives.
+    pub(crate) peer_modules: Option<Arc<operations::PeerModules>>,
     /// Whether every peer link still serves, which ends the process when one is lost.
     pub(crate) liveness: Option<Arc<Liveness>>,
     /// CUPTI's always-on counters of the ranks' streams and of the threads that wait for the
@@ -366,6 +369,7 @@ impl Engine {
             remotes: Vec::new(),
             upstream: None,
             prepared: None,
+            peer_modules: None,
             liveness: None,
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
@@ -421,6 +425,7 @@ impl Engine {
             counters,
             streams,
             prepared,
+            peer_modules,
             // What holds no device state: bounds, step values, stamps and descriptions.
             limits: _,
             capacities: _,
@@ -482,10 +487,13 @@ impl Engine {
         for remote in &remotes {
             remote.close();
         }
+        if let Some(peer_modules) = &peer_modules {
+            peer_modules.close();
+        }
         if let Some(upstream) = &upstream {
             upstream.close();
         }
-        drop((remotes, liveness, prepared));
+        drop((remotes, liveness, prepared, peer_modules));
 
         // The weight binding holds the owners of every rank's device storage; a peer's
         // operations thread held it until its link closed.
@@ -938,6 +946,7 @@ fn start_peer(
         .context("responding to the scheduler node's session")?;
 
     let (prepared, preparations) = crossbeam_channel::unbounded();
+    let peer_modules = Arc::new(operations::PeerModules::default());
     // A peer runs no scheduler: its step values are the launch's until the scheduler node relays
     // a revision's, which its control thread takes (its watchdog's bound, its report period, its
     // NVTX ranges); it waits for its own preparation of a generation within their comparison
@@ -949,6 +958,7 @@ fn start_peer(
     let operate = operations::operator(
         (Arc::clone(&binding), workers.clone()),
         preparations,
+        Arc::clone(&peer_modules),
         Arc::clone(&tuning),
         launch.engine_config.clone(),
     );
@@ -992,6 +1002,7 @@ fn start_peer(
         remotes: Vec::new(),
         upstream: Some(upstream),
         prepared: Some(prepared),
+        peer_modules: Some(peer_modules),
         liveness: Some(liveness),
         counters: Arc::new(Mutex::new(counters)),
         streams: Arc::new(streams),

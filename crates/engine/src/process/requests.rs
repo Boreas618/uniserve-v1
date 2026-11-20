@@ -726,6 +726,7 @@ mod tests {
             remotes: Vec::new(),
             upstream: None,
             prepared: None,
+            peer_modules: None,
             liveness: None,
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),

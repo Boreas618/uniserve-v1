@@ -17,13 +17,14 @@
 //! and every key the process loads is reported to the daemon ([`loaded_keys`]), which adds it to
 //! the record.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use compile::{Build, Cache, Jobs, Key, Target};
 use ops::Image;
+use ops::compute::StagedModule;
 use platform::DeviceId;
 use proto::config::EngineArgs;
 
@@ -37,6 +38,31 @@ pub(crate) struct Compiler {
     recorded: BTreeSet<Key>,
     /// The key of every module the process loaded on any of its devices, which its reports state.
     loaded: Mutex<BTreeSet<Key>>,
+    /// Modules already loaded into each device's primary context, retained for the process
+    /// lifetime.
+    ///
+    /// Keeping a reference here serves two invariants during live updates on TP2+/TP4+:
+    /// 1. Dropping a rolled-back or discarded generation never triggers `cuLibraryUnload` on
+    ///    `cuda-reclaim` while NCCL collectives are running on the device (avoiding an AB-BA
+    ///    deadlock on the CUDA driver lock, matching `NativeLibrary`'s `RTLD_NODELETE` lifetime).
+    /// 2. Re-attaching a previously loaded module reuses the loaded image without touching CUDA.
+    images: Mutex<HashMap<(DeviceId, Key), Arc<Image>>>,
+}
+
+/// Modules staged on the host for one device: already-loaded images reused from the process cache
+/// plus newly compiled/read modules awaiting CUDA driver load ([`Compiler::finish_load`]).
+pub(crate) struct PreparedModules {
+    device: DeviceId,
+    cached: Vec<(Key, Arc<Image>)>,
+    staged: Vec<(Key, PathBuf, StagedModule)>,
+}
+
+impl PreparedModules {
+    /// Whether any module still needs a CUDA driver load (`cuLibraryLoadData` /
+    /// `cuKernelGetFunction`).
+    pub(crate) fn needs_load(&self) -> bool {
+        !self.staged.is_empty()
+    }
 }
 
 /// The source tree this executable was built from, when it holds a compile environment: what
@@ -150,6 +176,7 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
         jobs,
         recorded,
         loaded: Mutex::new(BTreeSet::new()),
+        images: Mutex::new(HashMap::new()),
     });
     // A process starts one epoch: its compiler is the one every later step of the start reads.
     let _ = COMPILER.set(Arc::clone(&compiler));
@@ -197,6 +224,106 @@ pub(crate) fn module_keys(keys: &Keys) -> Result<BTreeSet<Key>> {
 }
 
 impl Compiler {
+    /// Stages each module of `keys` for `device` on the host without touching CUDA: modules
+    /// already loaded on `device` are reused from the process cache, and any missing ones are
+    /// located or compiled through the compile cache and read from disk.
+    ///
+    /// Finish with [`Self::finish_load`]; during live serving, run [`Self::finish_load`] at a
+    /// batch boundary when no collective is in flight.
+    ///
+    /// # Errors
+    ///
+    /// A key outside the record that no profile run of this process computed, a compile job's
+    /// failure, or an unreadable/invalid module artifact on disk.
+    pub(crate) fn prepare_load(
+        &self,
+        device: DeviceId,
+        keys: &BTreeSet<Key>,
+    ) -> Result<PreparedModules> {
+        let mut cached = Vec::with_capacity(keys.len());
+        let mut missing = Vec::new();
+        {
+            let images = service::lock(&self.images);
+            for key in keys {
+                if let Some(image) = images.get(&(device, key.clone())) {
+                    cached.push((key.clone(), Arc::clone(image)));
+                } else {
+                    missing.push(key.clone());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(PreparedModules {
+                device,
+                cached,
+                staged: Vec::new(),
+            });
+        }
+
+        let directories = self
+            .directories(device, &missing, |key| {
+                ops::compute::request(key).with_context(|| {
+                    format!("module {key} was named by no profile run of this process")
+                })
+            })
+            .context("compiling the modules the profile runs name")?;
+
+        let staged = missing
+            .into_iter()
+            .zip(directories)
+            .map(|(key, directory)| {
+                let module = ops::compute::stage(&directory).with_context(|| {
+                    format!("reading module {key} from {}", directory.display())
+                })?;
+                Ok((key, directory, module))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(PreparedModules {
+            device,
+            cached,
+            staged,
+        })
+    }
+
+    /// Loads any uncached modules in `prepared` into their device's primary context, records them
+    /// in the process cache, and returns every `(Key, Arc<Image>)` requested.
+    ///
+    /// When [`PreparedModules::needs_load`] is false, this returns the cached images without
+    /// calling CUDA.
+    ///
+    /// # Errors
+    ///
+    /// A module the device refuses to load.
+    pub(crate) fn finish_load(&self, prepared: PreparedModules) -> Result<Vec<(Key, Arc<Image>)>> {
+        let PreparedModules {
+            device: device_id,
+            mut cached,
+            staged,
+        } = prepared;
+        if staged.is_empty() {
+            return Ok(cached);
+        }
+
+        let device = platform::Device::new(device_id)?;
+        let mut loaded_now = Vec::with_capacity(staged.len());
+        for (key, directory, module) in staged {
+            let image = ops::compute::load_staged(&device, &module).with_context(|| {
+                format!("loading module {key} from {}", directory.display())
+            })?;
+            loaded_now.push((key, Arc::new(image)));
+        }
+
+        {
+            let mut images = service::lock(&self.images);
+            for (key, image) in &loaded_now {
+                images.insert((device_id, key.clone()), Arc::clone(image));
+            }
+        }
+        cached.extend(loaded_now);
+        Ok(cached)
+    }
+
     /// Each module of `keys` loaded on `device`: a key the revision's record holds found in the
     /// cache's roots by the key alone, any other found there or compiled by a compile job first
     /// from the request a profile run of this process named for it.
@@ -210,25 +337,8 @@ impl Compiler {
         device: DeviceId,
         keys: &BTreeSet<Key>,
     ) -> Result<Vec<(Key, Arc<Image>)>> {
-        let keys: Vec<Key> = keys.iter().cloned().collect();
-        let directories = self
-            .directories(device, &keys, |key| {
-                ops::compute::request(key).with_context(|| {
-                    format!("module {key} was named by no profile run of this process")
-                })
-            })
-            .context("compiling the modules the profile runs name")?;
-
-        let device = platform::Device::new(device)?;
-        keys.into_iter()
-            .zip(directories)
-            .map(|(key, directory)| {
-                let image = ops::compute::load(&device, &directory).with_context(|| {
-                    format!("loading module {key} from {}", directory.display())
-                })?;
-                Ok((key, Arc::new(image)))
-            })
-            .collect()
+        let prepared = self.prepare_load(device, keys)?;
+        self.finish_load(prepared)
     }
 
     /// The modules of `sources`, each a source and its constants, loaded on `device`: what a

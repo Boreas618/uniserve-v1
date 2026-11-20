@@ -112,9 +112,157 @@ pub(crate) struct Options {
 pub(crate) fn kernels(
     workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
-    binding: &WeightBinding,
+    binding: &Arc<WeightBinding>,
+    peer_modules: Option<&Arc<super::operations::PeerModules>>,
+    boundary: &dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>,
     room: &dyn Fn(&BTreeSet<String>, &Shapes) -> Result<()>,
 ) -> Result<()> {
+    let staged = stage_kernels(workers, (generation, options), binding);
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(error) => {
+            if let Some(peer_modules) = peer_modules {
+                peer_modules.finish_early(generation, Err(format!("{error:#}")));
+            }
+            return Err(error);
+        }
+    };
+
+    let Some((held, shapes, reshaping, recaptured, prepared)) = staged else {
+        if let Some(peer_modules) = peer_modules {
+            peer_modules.finish_early(generation, Ok(()));
+            return Ok(());
+        }
+        // Even when the scheduler node's own ranks lack no modules, a peer (e.g. another pipeline
+        // stage) may need to load new modules inside the scheduler node's batch boundary.
+        if binding.has_peers() && binding.await_peer_modules(generation)? {
+            let peer_binding = Arc::clone(binding);
+            boundary(Box::new(move || {
+                peer_binding
+                    .load_peer_modules(generation)
+                    .map_err(anyhow::Error::from)
+            }))?;
+        }
+        return Ok(());
+    };
+
+    // Every uncached module's CUDA driver load (`cuLibraryLoadData` / `cuKernelGetFunction`) runs
+    // inside one brief batch boundary with zero NCCL collectives in flight on any rank (local or
+    // peer), avoiding AB-BA deadlocks on the CUDA driver lock during TP2+/TP4+ serving.
+    let compiler = crate::modules::kernels::compiler();
+    let local_needs_load = prepared
+        .iter()
+        .flatten()
+        .any(|(_, staged)| staged.needs_load());
+    let installed = if let Some(peer_modules) = peer_modules {
+        if !local_needs_load {
+            peer_modules.finish_early(generation, Ok(()));
+            finish_prepared(compiler, prepared)?
+        } else {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            peer_modules.stage_and_wait(
+                generation,
+                Box::new(move || {
+                    let loaded = finish_prepared(compiler, prepared)?;
+                    let _ = tx.send(loaded);
+                    Ok(())
+                }),
+            )?;
+            rx.recv()
+                .map_err(|_| anyhow!("peer module load returned no images"))?
+        }
+    } else {
+        // Wait for peers to finish compiling/reading off-boundary before pausing any scheduler.
+        let peers_need_load = binding.await_peer_modules(generation)?;
+        if !local_needs_load && !peers_need_load {
+            finish_prepared(compiler, prepared)?
+        } else {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let peer_binding = peers_need_load.then(|| Arc::clone(binding));
+            boundary(Box::new(move || {
+                let loaded = match peer_binding {
+                    Some(peer_binding) => std::thread::scope(|scope| {
+                        let peers = scope.spawn(|| {
+                            peer_binding
+                                .load_peer_modules(generation)
+                                .map_err(anyhow::Error::from)
+                        });
+                        let local = finish_prepared(compiler, prepared);
+                        let peers = peers
+                            .join()
+                            .map_err(|_| anyhow!("loading peer modules panicked"))?;
+                        peers?;
+                        local
+                    })?,
+                    None => finish_prepared(compiler, prepared)?,
+                };
+                let _ = tx.send(loaded);
+                Ok(())
+            }))?;
+            rx.recv()
+                .map_err(|_| anyhow!("boundary module load returned no images"))?
+        }
+    };
+
+    room(&recaptured, &shapes).context("making the room the generation's graphs take")?;
+    let reshapes = match options {
+        Some(options) if reshaping => {
+            // The model a generation of other drafts serves its shapes with loads into the room
+            // made for it, before any region is mapped.
+            let models = binding
+                .load_models(workers, generation, &options.runners)
+                .context("loading the model the generation serves with")?;
+            let reshapes = regions(workers, binding, generation, options, (&shapes, models));
+            if reshapes.is_err()
+                && let Err(error) = binding.release_models(generation)
+            {
+                tracing::warn!(%error, generation, "a generation's models were not given back");
+            }
+            reshapes?
+        }
+        _ => vec![None; workers.len()],
+    };
+
+    // One generation per device: a kernel belongs to the context that loaded it. Beginning a
+    // preparation runs no forward, so every worker begins at once.
+    let submitted = held
+        .iter()
+        .zip(installed)
+        .zip(workers.iter().zip(reshapes))
+        .map(|((kernels, modules), (worker, reshape))| {
+            let next = kernels.next(generation).with_modules(modules);
+            worker.prepare(Arc::new(next), reshape)
+        })
+        .collect();
+    if let Err(failure) = ended(submitted, &format!("preparing generation {generation}")) {
+        if let Err(error) = discard(&[], workers, binding, generation) {
+            tracing::warn!(%error, generation, "a preparation that failed was not given back");
+        }
+        return Err(failure);
+    }
+    Ok(())
+}
+
+/// Host-side staging for [`kernels`]: releases stale regions/models, measures reshaped options,
+/// resolves missing module keys, and compiles/reads uncached module artifacts from disk without
+/// calling CUDA. Returns `None` when the generation needs no kernel preparation on this process.
+#[expect(
+    clippy::type_complexity,
+    reason = "internal staging tuple unpacked immediately by `kernels`"
+)]
+fn stage_kernels(
+    workers: &[Arc<Worker>],
+    (generation, options): (u64, Option<&Options>),
+    binding: &WeightBinding,
+) -> Result<
+    Option<(
+        Vec<Arc<ops::Generation>>,
+        Shapes,
+        bool,
+        BTreeSet<String>,
+        Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
+    )>,
+> {
     // A region of a generation before this one that a peer's process could not give back as its
     // rollback was told, since its ranks still addressed it, is given back now.
     binding
@@ -160,68 +308,55 @@ pub(crate) fn kernels(
         .iter()
         .any(|kernels| wanted.iter().any(|key| kernels.module(key).is_none()));
     if !missing && !moved && !reshaping {
-        return Ok(());
+        return Ok(None);
     }
     // A generation that places the probes elsewhere or shapes the runners otherwise captures
     // every graph again; one that only adds modules captures the buckets that launch them.
     let recaptured: BTreeSet<String> = keys.keys().cloned().collect();
 
-    // Every device's modules are loaded, each in its own context, before any worker is given
-    // its generation, so a failed load leaves nothing to give back.
+    // Compile and read every missing module on the host before pausing any scheduler.
     let compiler = crate::modules::kernels::compiler();
-    let mut installed = Vec::with_capacity(workers.len());
+    let mut prepared = Vec::with_capacity(workers.len());
     for (worker, kernels) in workers.iter().zip(&held) {
         let lacking: BTreeSet<compile::Key> = wanted
             .iter()
             .filter(|key| kernels.module(key).is_none())
             .cloned()
             .collect();
-        installed.push(match (worker.device(), compiler) {
+        prepared.push(match (worker.device(), compiler) {
             (Some(device), Some(compiler)) if !lacking.is_empty() => {
-                compiler.load(device, &lacking).with_context(|| {
+                let staged = compiler.prepare_load(device, &lacking).with_context(|| {
+                    format!("staging the generation's modules for device {}", device.0)
+                })?;
+                Some((device, staged))
+            }
+            _ => None,
+        });
+    }
+    Ok(Some((held, shapes, reshaping, recaptured, prepared)))
+}
+
+/// One device's loaded module images, keyed by compile key.
+type DeviceModules = Vec<(compile::Key, Arc<ops::Image>)>;
+
+/// Finishes CUDA loading for every device's [`PreparedModules`] (no-op for entries whose modules
+/// were already in the process cache).
+fn finish_prepared(
+    compiler: Option<&'static crate::modules::kernels::Compiler>,
+    prepared: Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
+) -> Result<Vec<DeviceModules>> {
+    let mut installed = Vec::with_capacity(prepared.len());
+    for entry in prepared {
+        installed.push(match (entry, compiler) {
+            (Some((device, staged)), Some(compiler)) => {
+                compiler.finish_load(staged).with_context(|| {
                     format!("loading the generation's modules on device {}", device.0)
                 })?
             }
             _ => Vec::new(),
         });
     }
-    room(&recaptured, &shapes).context("making the room the generation's graphs take")?;
-    let reshapes = match options {
-        Some(options) if reshaping => {
-            // The model a generation of other drafts serves its shapes with loads into the room
-            // made for it, before any region is mapped.
-            let models = binding
-                .load_models(workers, generation, &options.runners)
-                .context("loading the model the generation serves with")?;
-            let reshapes = regions(workers, binding, generation, options, (&shapes, models));
-            if reshapes.is_err()
-                && let Err(error) = binding.release_models(generation)
-            {
-                tracing::warn!(%error, generation, "a generation's models were not given back");
-            }
-            reshapes?
-        }
-        _ => vec![None; workers.len()],
-    };
-
-    // One generation per device: a kernel belongs to the context that loaded it. Beginning a
-    // preparation runs no forward, so every worker begins at once.
-    let submitted = held
-        .iter()
-        .zip(installed)
-        .zip(workers.iter().zip(reshapes))
-        .map(|((kernels, modules), (worker, reshape))| {
-            let next = kernels.next(generation).with_modules(modules);
-            worker.prepare(Arc::new(next), reshape)
-        })
-        .collect();
-    if let Err(failure) = ended(submitted, &format!("preparing generation {generation}")) {
-        if let Err(error) = discard(&[], workers, binding, generation) {
-            tracing::warn!(%error, generation, "a preparation that failed was not given back");
-        }
-        return Err(failure);
-    }
-    Ok(())
+    Ok(installed)
 }
 
 /// Every worker's runners' shapes under `options`, in the workers' order ([`Worker::measure`]).

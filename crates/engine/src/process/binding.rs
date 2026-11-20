@@ -1062,6 +1062,34 @@ impl WeightBinding {
             .collect())
     }
 
+    /// Whether this epoch spans peer processes on other hosts.
+    pub(crate) fn has_peers(&self) -> bool {
+        !self.remotes.is_empty()
+    }
+
+    /// Waits for every peer to finish compiling and reading generation `generation`'s modules from
+    /// disk off-boundary, returning whether any peer needs a CUDA driver load inside the scheduler
+    /// node's batch boundary.
+    pub(crate) fn await_peer_modules(&self, generation: u64) -> Result<bool> {
+        if self.remotes.is_empty() {
+            return Ok(false);
+        }
+        let responses = self.ask_peers(None, || DataOperation::AwaitModules { generation })?;
+        Ok(decode_responses::<bool>(responses)?
+            .into_iter()
+            .any(|needs| needs))
+    }
+
+    /// Loads previously staged modules for generation `generation` on every peer while the
+    /// scheduler node holds a batch boundary.
+    pub(crate) fn load_peer_modules(&self, generation: u64) -> Result<()> {
+        if self.remotes.is_empty() {
+            return Ok(());
+        }
+        let responses = self.ask_peers(None, || DataOperation::LoadModules { generation })?;
+        decode_responses::<()>(responses).map(drop)
+    }
+
     /// Waits until every peer's own preparation of generation `generation` ended, which its
     /// daemon commands (`docs/architecture.md`, "Generations"): no shadow batch of the generation
     /// reaches a peer's ranks before they hold it.
