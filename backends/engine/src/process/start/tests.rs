@@ -546,6 +546,7 @@ fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {
         feature_bytes,
         encoder_identity: String::new(),
         call_window: 2,
+        ..Capacity::default()
     }
 }
 

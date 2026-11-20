@@ -743,7 +743,9 @@ impl Forward for StepRunner {
 impl Runner for StepRunner {
     fn serves(&self, shape: &BatchShape) -> bool {
         if self.vision.is_some() {
-            return shape.function == "encode_image";
+            // Vision runners use fixed encoder buckets owned by the base rather than a Wasm
+            // runner policy, so they never restrict other runners' shapes on the same worker.
+            return true;
         }
         lock(&self.policy).serves(shape)
     }
@@ -824,7 +826,9 @@ impl Runner for StepRunner {
         if self.vision.is_some() {
             return Ok(None);
         }
-        let model = model.unwrap_or(&self.model);
+        let Some(model) = model.map_or(Some(&self.model), crate::runner::model::Model::text) else {
+            return Ok(None);
+        };
 
         let shape = self.shape(options, model, false, |inputs| {
             self.graphs.measuring(self.graphs.kernels(), inputs)
@@ -862,7 +866,10 @@ impl Runner for StepRunner {
             ));
         }
 
-        let model = Arc::clone(model.unwrap_or(&self.model));
+        let Some(model) = model.map_or(Some(&self.model), crate::runner::model::Model::text) else {
+            return Ok(false);
+        };
+        let model = Arc::clone(model);
         let shape = self.shape(options, &model, true, |inputs| {
             self.graphs.over(kernels, region, inputs, values)
         })?;

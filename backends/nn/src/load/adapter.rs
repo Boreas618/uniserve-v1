@@ -568,3 +568,86 @@ pub(crate) fn fused(
     })?;
     Ok(ops::values::encode(dtype, &values)?)
 }
+
+/// FastVideo's v2 LoRA container (`adapter_model.safetensors`), fused into base weights at load
+/// time (`W = W_base + lora_B @ lora_A + diff`, or assigned via `.set_weight`).
+pub struct FastVideoLora;
+
+impl FastVideoLora {
+    /// The container's name, as its metadata's `format` states it.
+    pub const FORMAT: &'static str = "fastvideo-lora-v2";
+
+    /// The file an adapter directory holds the container as.
+    pub const FILE: &'static str = "adapter_model.safetensors";
+
+    /// Each suffix of the container, with the leaf of the parameter it edits and its role.
+    /// `.diff_b` is matched before `.diff`, whose name it ends with.
+    const SUFFIXES: [(&'static str, &'static str, Role); 5] = [
+        (".lora_A.weight", "weight", Role::Down),
+        (".lora_B.weight", "weight", Role::Up),
+        (".diff_b", "bias", Role::Diff),
+        (".diff", "weight", Role::Diff),
+        (".set_weight", "weight", Role::Assign),
+    ];
+}
+
+impl Format for FastVideoLora {
+    fn file(&self) -> &'static str {
+        Self::FILE
+    }
+
+    fn role(&self, name: &str) -> Option<(String, Role)> {
+        Self::SUFFIXES.iter().find_map(|(suffix, leaf, role)| {
+            name.strip_suffix(suffix)
+                .map(|module| (format!("{module}.{leaf}"), *role))
+        })
+    }
+
+    fn check(
+        &self,
+        metadata: &BTreeMap<String, String>,
+        contents: &Contents,
+    ) -> std::result::Result<(), String> {
+        match metadata.get("format") {
+            Some(format) if format == Self::FORMAT => {}
+            stated => {
+                return Err(format!(
+                    "the adapter states the format {stated:?}; this build fuses {} adapters, \
+                     whose reconstruction it implements",
+                    Self::FORMAT
+                ));
+            }
+        }
+
+        let count = |key: &str| -> std::result::Result<u64, String> {
+            let stated = metadata
+                .get(key)
+                .ok_or_else(|| format!("the adapter does not state `{key}`"))?;
+            stated
+                .parse()
+                .map_err(|_| format!("`{key}` is {stated:?}, not a count"))
+        };
+        for (key, carried) in [
+            ("low_rank_tensors", contents.low_rank),
+            ("diff_tensors", contents.diffs),
+            ("set_weight_tensors", contents.assigned),
+        ] {
+            let stated = count(key)?;
+            if stated != carried {
+                return Err(format!(
+                    "the adapter states {key} = {stated} and carries {carried}: it is incomplete"
+                ));
+            }
+        }
+
+        if metadata.contains_key("rank") {
+            let rank = count("rank")?;
+            if let Some(other) = contents.ranks.iter().find(|carried| **carried != rank) {
+                return Err(format!(
+                    "the adapter's factors have rank {other}, and it states rank {rank}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}

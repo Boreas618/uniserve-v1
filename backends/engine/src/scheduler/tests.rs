@@ -236,6 +236,7 @@ pub(crate) fn capacity() -> Capacity {
         feature_bytes: 0,
         encoder_identity: String::new(),
         call_window: 2,
+        ..Capacity::default()
     }
 }
 
@@ -273,6 +274,7 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
             .collect(),
         scheduled: BTreeMap::new(),
         completed: BTreeMap::new(),
+        plan: None,
         early: Vec::new(),
         blocks: vec![Blocks::default(); 2],
         queued: true,
@@ -291,6 +293,7 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         num_encoded_inputs: 0,
         encodings: Vec::new(),
         unpinned: Vec::new(),
+        crossings: Vec::new(),
         num_acknowledged_tokens: 0,
         terminal: None,
         event_credit: 64,

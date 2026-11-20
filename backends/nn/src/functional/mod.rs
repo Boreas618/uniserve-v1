@@ -34,7 +34,7 @@ pub use activation::Activation;
 pub use attention::dense::{kv_write_, paged_attention};
 pub use attention::indexed::{index_scores, indexed_attention};
 pub use embedding::embedding;
-pub use linear::{WeightOrder, linear};
+pub use linear::{WeightOrder, dynamic_scales, linear, linear_dequant, linear_fp8, linear_nvfp4};
 pub use moe::{
     EXPANDED_TO_PERMUTED, NUM_NON_EXITING_TILES, PERMUTED_TO_EXPANDED, PERMUTED_TO_TOKEN,
     SORT_MAPS, TILE_TO_EXPERT, TILE_TO_LIMIT, TOTAL_PADDED_TOKENS, expert_combine, expert_dispatch,

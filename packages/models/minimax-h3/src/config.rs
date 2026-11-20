@@ -111,6 +111,7 @@ pub(crate) struct TransformerConfig {
     pub(crate) audio_channels: u32,
     pub(crate) text_dim: u32,
     pub(crate) frequency_dim: u32,
+    pub(crate) time_hidden_dim: u32,
     pub(crate) time_dim: u32,
     pub(crate) rope_frequency_dim: u32,
     pub(crate) rope_theta: f32,
@@ -156,6 +157,10 @@ impl TransformerConfig {
             audio_channels: count(value, file, "audio_in_channels")?,
             text_dim: count(value, file, "text_dim")?,
             frequency_dim: count(value, file, "freq_dim")?,
+            time_hidden_dim: match value.get("time_embed_hidden_dim") {
+                Some(_) => count(value, file, "time_embed_hidden_dim")?,
+                None => count(value, file, "time_embed_dim")?,
+            },
             time_dim: count(value, file, "time_embed_dim")?,
             rope_frequency_dim: count(value, file, "rope_freq_dim")?,
             rope_theta: number(value, file, "rope_theta")? as f32,

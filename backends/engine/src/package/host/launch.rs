@@ -31,14 +31,12 @@ use uniserve::objects::{
     CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
 };
 
-use super::files::{
-    holds, host_tensor, read_bytes_of, read_select, read_shard, read_tensor,
-};
+use super::files::{concatenated, extents, holds, host_tensor, read_bytes_of, shard, staged};
 use super::{
-    MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Slot, StepArgs, TensorHost,
-    WINDOW, activation, adopt_slot, check_step_tensors_borrows, code, contiguous_strides,
-    derive_slot, dtype, expert_slots, held_experts, is_cuda_device, lend_slot, opened_key,
-    ordered_slots, record_field, ring_lanes, selected_key, slot_ref, state_axes,
+    MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Share, Slot, StepArgs,
+    StoredRead, TensorHost, WINDOW, activation, adopt_slot, check_step_tensors_borrows, code,
+    contiguous_strides, derive_slot, dtype, expert_slots, held_experts, is_cuda_device, lend_slot,
+    ordered_slots, rebind_slot, record_field, ring_lanes, slot_ref, state_axes,
     step_tensors_extra_borrows,
 };
 
@@ -353,12 +351,56 @@ impl TensorHost {
                 "load_format = \"dummy\" does not read checkpoint weight `{name}`"
             ));
         }
-        let key = opened_key(name, axis, split);
-        let tensor = self.opened(key, |loader| match split.parts {
-            1 => read_tensor(loader, name, None),
-            _ => read_shard(loader, name, (axis, split), None),
-        })?;
-        Ok(adopt_slot(handles, Slot::Bound(tensor), Access::Read))
+        let share = match split.parts {
+            1 => Share::Whole,
+            _ => Share::Split { axis, split },
+        };
+        if let Some(projection) = self.projection(name, share, None)? {
+            return Ok(adopt_slot(
+                handles,
+                Slot::Projection(projection),
+                Access::Read,
+            ));
+        }
+        let read = match split.parts {
+            1 => StoredRead::Whole(name.to_owned()),
+            _ => StoredRead::Shard(name.to_owned(), axis, split),
+        };
+        self.adopt_stored(handles, read, |loader| {
+            let (mut dims, dt) = extents(loader.checkpoint(), name)
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+            if split.parts > 1 {
+                let (_, selection) = shard(name, &dims, (axis, split))?;
+                for (axis, runs) in selection {
+                    dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
+                }
+            }
+            Ok((dims, dt))
+        })
+    }
+
+    fn adopt_stored(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        read: StoredRead,
+        inspect: impl FnOnce(&nn::WeightLoader<'static>) -> Result<(Vec<usize>, DType), String>,
+    ) -> Result<u32, String> {
+        let key = read.key(None);
+        let (shape, dtype) = if let Some(found) = self.extents.get(&key) {
+            found.clone()
+        } else if self.loader.is_none()
+            && let Some(cached) = self.opened.get(&key).cloned()
+        {
+            return Ok(adopt_slot(handles, Slot::Bound(cached), Access::Read));
+        } else {
+            let loader = self.loader()?;
+            let found = inspect(loader)?;
+            self.extents.insert(key, found.clone());
+            found
+        };
+        let handle = adopt_slot(handles, Slot::Stored { shape, dtype, read }, Access::Read);
+        self.track_stored(handle);
+        Ok(handle)
     }
 
     fn checkpoint_select(
@@ -369,9 +411,35 @@ impl TensorHost {
         if self.files.load_format() == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
         }
-        let key = selected_key(parts);
-        let tensor = self.opened(key, |loader| read_select(loader, parts, None))?;
-        Ok(adopt_slot(handles, Slot::Bound(tensor), Access::Read))
+        if let [(name, selection)] = parts
+            && let [(0, runs)] = selection.as_slice()
+            && let [(first, count)] = runs.as_slice()
+            && let Some(projection) = self.projection(
+                name,
+                Share::Rows {
+                    first: *first as usize,
+                    count: *count as usize,
+                },
+                None,
+            )?
+        {
+            return Ok(adopt_slot(
+                handles,
+                Slot::Projection(projection),
+                Access::Read,
+            ));
+        }
+        let read = StoredRead::Select(parts.to_vec());
+        self.adopt_stored(handles, read, |loader| {
+            let (stage, staged_parts) = staged(loader.checkpoint(), parts)?;
+            let (dims, _) = concatenated(&staged_parts, |name| {
+                extents(stage, name).map(|(dims, _)| dims)
+            })?;
+            let (first, _) = staged_parts.first().ok_or("a read of no parts")?;
+            let (_, dt) = extents(stage, first)
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
+            Ok((dims, dt))
+        })
     }
 
     fn checkpoint_mesh(&self, component: &str) -> Result<DeviceMesh, String> {
@@ -397,9 +465,10 @@ impl TensorHost {
     ) -> Result<Vec<u64>, String> {
         let shape = match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => tensor.dims().to_vec(),
-            Some(Slot::Declared { shape, .. }) => shape.clone(),
+            Some(Slot::Declared { shape, .. } | Slot::Stored { shape, .. }) => shape.clone(),
             Some(Slot::Packed { stack, .. }) => stack.values.dims().to_vec(),
             Some(Slot::WeightOnly(stack)) => stack.values.dims().to_vec(),
+            Some(Slot::Projection(projection)) => projection.shape.clone(),
             None => return Err(format!("no tensor is named {tensor}")),
         };
         Ok(shape.into_iter().map(|extent| extent as u64).collect())
@@ -408,9 +477,10 @@ impl TensorHost {
     fn tensor_dtype(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u32, String> {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => code(tensor.dtype()),
-            Some(Slot::Declared { dtype, .. }) => code(*dtype),
+            Some(Slot::Declared { dtype, .. } | Slot::Stored { dtype, .. }) => code(*dtype),
             Some(Slot::Packed { stack, .. }) => code(stack.values.dtype()),
             Some(Slot::WeightOnly(stack)) => code(stack.values.dtype()),
+            Some(Slot::Projection(projection)) => code(projection.dtype),
             None => Err(format!("no tensor is named {tensor}")),
         }
     }
@@ -422,9 +492,12 @@ impl TensorHost {
     ) -> Result<Vec<u64>, String> {
         let strides = match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => tensor.stride().to_vec(),
-            Some(Slot::Declared { shape, .. }) => contiguous_strides(shape),
+            Some(Slot::Declared { shape, .. } | Slot::Stored { shape, .. }) => {
+                contiguous_strides(shape)
+            }
             Some(Slot::Packed { stack, .. }) => stack.values.stride().to_vec(),
             Some(Slot::WeightOnly(stack)) => stack.values.stride().to_vec(),
+            Some(Slot::Projection(projection)) => contiguous_strides(&projection.shape),
             None => return Err(format!("no tensor is named {tensor}")),
         };
         Ok(strides.into_iter().map(|s| s as u64).collect())
@@ -433,12 +506,18 @@ impl TensorHost {
     fn tensor_offset(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u64, String> {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => Ok(tensor.layout().start_offset() as u64),
-            Some(Slot::Declared { .. } | Slot::Packed { .. } | Slot::WeightOnly(_)) => Ok(0),
+            Some(
+                Slot::Declared { .. }
+                | Slot::Stored { .. }
+                | Slot::Packed { .. }
+                | Slot::WeightOnly(_)
+                | Slot::Projection(_),
+            ) => Ok(0),
             None => Err(format!("no tensor is named {tensor}")),
         }
     }
 
-    fn tensor_temporary(
+    pub(super) fn tensor_temporary(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         shape: &[u64],
@@ -496,13 +575,32 @@ impl TensorHost {
         Ok(adopt_slot(handles, Slot::Bound(made), Access::Write))
     }
 
-    fn tensor_reshape(
+    pub(super) fn tensor_reshape(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
         shape: &[u64],
     ) -> Result<u32, String> {
         let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
+        // Preserve deferred checkpoint reads across shape-only views (e.g. `weight.reshape(...).to_dtype(...)`)
+        // so a subsequent cast still loads the converted dtype directly into retained storage.
+        if let Some(Slot::Stored {
+            shape: old_shape,
+            dtype,
+            read,
+        }) = slot_ref(handles, tensor).cloned()
+        {
+            let old_count: usize = old_shape.iter().product();
+            let new_count: usize = shape.iter().product();
+            if old_count != new_count {
+                return Err(format!(
+                    "reshaping tensor {tensor}: {old_shape:?} viewed as {shape:?}"
+                ));
+            }
+            let handle = derive_slot(handles, tensor, Slot::Stored { shape, dtype, read })?;
+            self.track_stored(handle);
+            return Ok(handle);
+        }
         let viewed = self
             .storage_or_read(handles, tensor)?
             .reshape(Shape::from(shape))
@@ -583,14 +681,16 @@ impl TensorHost {
     }
 
     fn tensor_read_bytes(
-        &self,
-        handles: &Handles<ObjectEntry>,
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
         tensor: u32,
     ) -> Result<Vec<u8>, String> {
-        read_bytes_of(self.tensor(handles, tensor)?)
+        let bound = self.resolve_tensor(handles, tensor)?;
+        read_bytes_of(&bound)
     }
 
-    /// Returns a bound `Tensor` for `handle`, materializing a `Declared` writable slot on demand.
+    /// Returns a bound `Tensor` for `handle`, materializing a `Declared` writable slot or a
+    /// deferred `Stored` checkpoint read on demand.
     fn storage_or_read(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -599,7 +699,7 @@ impl TensorHost {
         if matches!(slot_ref(handles, handle), Some(Slot::Declared { .. })) {
             return self.storage(handles, handle);
         }
-        self.tensor(handles, handle).cloned()
+        self.resolve_tensor(handles, handle)
     }
 
     fn copy(
@@ -608,7 +708,7 @@ impl TensorHost {
         to: u32,
         from: u32,
     ) -> Result<(), String> {
-        let src = self.tensor(handles, from)?.clone();
+        let src = self.resolve_tensor(handles, from)?;
         if let Some((present, kept)) = &mut self.rows
             && *present == to
         {
@@ -749,7 +849,7 @@ impl TensorHost {
 
     /// Bridges step-scoped runtime resources (KV cache blocks, recurrent state pools, runner
     /// sampling hook, expert exchange transport, and token history) for built-in wasm kernels.
-    fn step_tensors(
+    pub(super) fn step_tensors(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         kind: &str,
@@ -757,10 +857,71 @@ impl TensorHost {
     ) -> Result<Vec<u32>, String> {
         let (tag, payload) = kind.split_once(':').unwrap_or((kind, ""));
         match tag {
-            // Still invoked by `packages/kernels/builtin-kernels` (`core.rs` lines 205, 253, 682;
-            // `functional.rs` line 670) for meta-device shape discovery (`embedding`,
-            // `vocab_unpad`) and host-override probing (`gemm`, `linear`).
-            "embedding" | "vocab_unpad" | "gemm" | "linear" => Ok(Vec::new()),
+            "embedding" | "vocab_unpad" => Ok(Vec::new()),
+            "gemm" => {
+                let [x, weight, out] = args else {
+                    return Ok(Vec::new());
+                };
+                let Some(Slot::Projection(projection)) = slot_ref(handles, *weight as u32).cloned()
+                else {
+                    return Ok(Vec::new());
+                };
+                let x_tensor = self.resolve_tensor(handles, *x as u32)?;
+                let product = projection
+                    .forward(&x_tensor, None)
+                    .map_err(|error| format!("gemm: {error}"))?;
+                self.bind(handles, *out as u32, product)?;
+                self.launched += 1;
+                Ok(vec![1])
+            }
+            "linear" => {
+                let [x, weight, bias, out] = args else {
+                    return Ok(Vec::new());
+                };
+                let Some(Slot::Projection(projection)) = slot_ref(handles, *weight as u32).cloned()
+                else {
+                    return Ok(Vec::new());
+                };
+                let x_tensor = self.resolve_tensor(handles, *x as u32)?;
+                let bias_tensor = match *bias {
+                    0 => None,
+                    handle => Some(self.resolve_tensor(handles, handle as u32)?),
+                };
+                let product = projection
+                    .forward(&x_tensor, bias_tensor.as_ref())
+                    .map_err(|error| format!("linear: {error}"))?;
+                self.bind(handles, *out as u32, product)?;
+                self.launched += 1;
+                Ok(vec![1])
+            }
+            "cast" => {
+                let [x, target_code, out] = args else {
+                    return Ok(Vec::new());
+                };
+                match slot_ref(handles, *x as u32).cloned() {
+                    Some(Slot::Projection(projection)) => {
+                        let target = dtype(*target_code as u32)?;
+                        let cast = projection.with_dtype(target);
+                        rebind_slot(handles, *out as u32, Slot::Projection(cast))?;
+                        Ok(vec![1])
+                    }
+                    Some(Slot::Stored {
+                        shape,
+                        dtype: stored_dtype,
+                        read,
+                    }) => {
+                        // Load the checkpoint weight directly converted to `target` through the
+                        // Storage Server so it is shared read-only across epochs and small weights
+                        // are packed instead of allocating process-private writable tables.
+                        let target = dtype(*target_code as u32)?;
+                        let pinned = (target != stored_dtype).then_some(target);
+                        let loaded = self.load_stored(&read, &shape, pinned)?;
+                        self.bind(handles, *out as u32, loaded)?;
+                        Ok(vec![1])
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            }
             "sample" => {
                 let [logits, _sampling, tokens] = args else {
                     return Ok(Vec::new());
@@ -1288,7 +1449,7 @@ impl TensorHost {
         receive: u32,
     ) -> Result<(), String> {
         let (send, receive) = (
-            self.tensor(handles, send)?.clone(),
+            self.resolve_tensor(handles, send)?,
             self.storage(handles, receive)?,
         );
         self.along(axis, || nn::collective::all_gather(&send, &receive))
@@ -1303,7 +1464,7 @@ impl TensorHost {
         receive: u32,
     ) -> Result<(), String> {
         let (send, receive) = (
-            self.tensor(handles, send)?.clone(),
+            self.resolve_tensor(handles, send)?,
             self.storage(handles, receive)?,
         );
         self.along(axis, || nn::collective::all_to_all(&send, &receive))
@@ -1318,7 +1479,7 @@ impl TensorHost {
         root: u32,
     ) -> Result<u32, String> {
         let x = self
-            .tensor(handles, tensor)?
+            .resolve_tensor(handles, tensor)?
             .contiguous()
             .map_err(|error| format!("broadcast: {error}"))?;
         let mut received = None;
@@ -1339,7 +1500,7 @@ impl TensorHost {
         receive: u32,
     ) -> Result<u32, String> {
         let (send, receive) = (
-            self.tensor(handles, send)?.clone(),
+            self.resolve_tensor(handles, send)?,
             self.storage(handles, receive)?,
         );
         let mut started = 0;
@@ -1420,7 +1581,7 @@ impl TensorHost {
             let tensor = if written {
                 self.storage(handles, handle)?
             } else {
-                self.tensor(handles, handle)?.clone()
+                self.resolve_tensor(handles, handle)?
             };
             if matches!(tensor.device(), Device::Cpu)
                 && let Some(device) = &active_device
@@ -1728,6 +1889,7 @@ impl InterfaceBackend for TensorBackend {
                 reply(host.tensor_narrow(handles, handle, axis, start, len))
             }
             4 => {
+                host.release_stored(handle);
                 handles.release(handle);
                 ok_reply(&())
             }

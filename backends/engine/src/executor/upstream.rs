@@ -614,6 +614,7 @@ mod tests {
             feature_bytes: 0,
             encoder_identity: String::new(),
             call_window: 2,
+            ..Capacity::default()
         }
     }
 

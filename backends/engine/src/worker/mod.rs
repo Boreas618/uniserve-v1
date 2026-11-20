@@ -981,7 +981,22 @@ impl Worker {
         self.call("reading the shapes the runners serve", move |runners| {
             Ok(shapes
                 .into_iter()
-                .filter(|shape| runners.iter().all(|runner| runner.serves(shape)))
+                .filter(|shape| {
+                    let mut owners = runners
+                        .iter()
+                        .filter(|runner| {
+                            runner
+                                .functions()
+                                .iter()
+                                .any(|function| function == shape.function.as_ref())
+                        })
+                        .peekable();
+                    if owners.peek().is_some() {
+                        owners.all(|runner| runner.serves(shape))
+                    } else {
+                        runners.iter().all(|runner| runner.serves(shape))
+                    }
+                })
                 .collect())
         })
     }

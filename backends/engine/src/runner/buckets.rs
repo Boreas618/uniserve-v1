@@ -135,6 +135,98 @@ impl Bucket {
         }
     }
 
+    /// A video prompt text-encoding bucket of `rows` rows holding `tokens` tokens.
+    pub(crate) const fn encode(rows: u32, tokens: u32) -> Self {
+        Self {
+            function: Cow::Borrowed("text_encoding"),
+            mode: StepMode::DEFAULT,
+            rows,
+            tokens,
+            extent: Extent::None,
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// An eager vision-conditioned text-encoding bucket of `rows` rows holding `tokens` tokens.
+    pub(crate) const fn condition_encode(rows: u32, tokens: u32) -> Self {
+        Self {
+            function: Cow::Borrowed("condition_encoding"),
+            mode: StepMode::DEFAULT,
+            rows,
+            tokens,
+            extent: Extent::None,
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// A denoising bucket: one step over `rows` requests of `layout`.
+    pub(crate) const fn denoise(rows: u32, layout: proto::video::Layout) -> Self {
+        Self {
+            function: Cow::Borrowed("denoise"),
+            mode: StepMode::DEFAULT,
+            rows,
+            tokens: 0,
+            extent: Extent::Latents(layout),
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// An audio decode bucket: one track of `layout`'s audio, decoded to interleaved PCM.
+    pub(crate) const fn audio(rows: u32, layout: proto::video::Layout) -> Self {
+        Self {
+            function: Cow::Borrowed("audio_decode"),
+            mode: StepMode::DEFAULT,
+            rows,
+            tokens: 0,
+            extent: Extent::Latents(layout),
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// A video clip decode bucket: one clip of `frames` raster frames at `height` by `width`.
+    pub(crate) const fn clip(frames: u32, height: u32, width: u32) -> Self {
+        Self {
+            function: Cow::Borrowed("video_decode"),
+            mode: StepMode::DEFAULT,
+            rows: 1,
+            tokens: 0,
+            extent: Extent::Clip {
+                frames,
+                height,
+                width,
+            },
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// A host call's bucket for `function`, without a captured graph.
+    pub(crate) const fn host(function: &'static str, dealt: bool) -> Self {
+        Self {
+            function: Cow::Borrowed(function),
+            mode: if dealt {
+                StepMode::HOST_DEALT
+            } else {
+                StepMode::HOST
+            },
+            rows: 1,
+            tokens: 0,
+            extent: Extent::None,
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// The same bucket, stating the request `(frames, width, height)` it serves.
+    pub(crate) const fn serving(mut self, frames: u32, width: u32, height: u32) -> Self {
+        self.serves = Some((frames, width, height));
+        self
+    }
+
     /// Whether this bucket is a decode bucket.
     pub fn is_decode(&self) -> bool {
         self.function == "decode"
@@ -207,14 +299,16 @@ impl Bucket {
         let same = |served: (u32, u32, u32)| served == (frames, width, height);
         match (self.function.as_ref(), self.extent) {
             (
-                "decode_video",
+                "video_decode" | "decode_video",
                 Extent::Clip {
                     width: columns,
                     height: rows,
                     ..
                 },
             ) => (columns, rows) == (width, height),
-            ("decode_audio", _) => self.serves.is_none_or(|served| served.0 == frames),
+            ("audio_decode" | "decode_audio", _) => {
+                self.serves.is_none_or(|served| served.0 == frames)
+            }
             (_, Extent::Latents(layout)) => {
                 self.serves.is_none_or(same)
                     && layout.text_rows >= text_rows

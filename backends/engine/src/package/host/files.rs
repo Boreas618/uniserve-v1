@@ -75,6 +75,14 @@ impl Files {
         }
     }
 
+    /// These files without the checkpoint components `components`: a rank whose blocks compute
+    /// with none of them reads no file of theirs.
+    pub(crate) fn without<'a>(mut self, components: impl IntoIterator<Item = &'a str>) -> Self {
+        self.hidden
+            .extend(components.into_iter().map(str::to_owned));
+        self
+    }
+
     /// Whether the checkpoint holds the component `name` and the rank computes with it.
     pub(super) fn holds(&self, name: &str) -> bool {
         !self.hidden.contains(name)

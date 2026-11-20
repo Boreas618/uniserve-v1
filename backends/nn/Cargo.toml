@@ -32,6 +32,8 @@ sha2.workspace = true
 safetensors.workspace = true
 # A scalar's BF16 rounding on the host, as the tensor library computes it.
 half.workspace = true
+# Per-tensor FP8 and NVFP4 block-scale encoding on the host.
+float8.workspace = true
 
 [dev-dependencies]
 # The integration tests' checkpoints, meta forwards and values (`crates/nn/testing`).

@@ -1097,7 +1097,10 @@ impl Batch {
         ensure_valid!(
             self.shape.extent != Extent::None
                 || self.shape.mode.host
-                || self.shape.function == "encode",
+                || matches!(
+                    self.shape.function.as_ref(),
+                    "encode" | "text_encoding" | "condition_encoding"
+                ),
             "a {label} batch states no extent: its kernels are captured for one resolution, \
              and a batch cannot say which"
         );

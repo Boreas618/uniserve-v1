@@ -63,6 +63,7 @@ pub(crate) use stats::STATS_PERIOD;
 pub(crate) mod tests;
 mod types;
 mod update;
+mod video;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -343,6 +344,12 @@ impl Scheduler {
         let schedule =
             Schedule::new(module, config.schedule_fuel.get()).map_err(Error::Schedule)?;
         let budget = Budget::of(&tuning.load(), &bounds, &config);
+
+        // The groups of a media deployment serve parts of one pipeline, whose products the
+        // session classes in one order: the groups that state a pipeline state the same.
+        let stated = || workers.iter().map(|worker| &worker.capacity);
+        agreed(stated().map(|capacity| &capacity.pipeline))
+            .ok_or_else(|| differ("media pipelines"))?;
 
         // Owner numbers carry the data-parallel rank in their top 16 bits, so the schedulers of
         // one session never draw the same owner; the buffer pool takes an owner number only
@@ -1239,6 +1246,17 @@ impl Scheduler {
         };
         let idle = request.idle();
 
+        // A trajectory the scheduler cannot size leaves with no stored step.
+        if idle
+            && request.stores_trajectory()
+            && let Some(save) = self.save_of(request)
+        {
+            if !self.saving(&save) {
+                self.submit(save);
+            }
+            return;
+        }
+
         let held = match &request.terminal {
             Some(Event::Migratable { .. }) => !idle,
             Some(Event::Finished { .. }) => self.awaits_acknowledgement(request),
@@ -1304,6 +1322,41 @@ impl Scheduler {
                 after: Vec::new(),
             });
         }
+    }
+
+    /// Ends a preempted video request that saved its trajectory: `stored` when its `Save` was
+    /// responded to with `Saved`, and the request leaves with that step (`denoised_steps`, with
+    /// no layout: the key finds the trajectory under any layout); with any other response it
+    /// leaves with no stored step. Either way its terminal is sent, its blocks are given up and
+    /// it is forgotten.
+    pub(super) fn saved(&mut self, id: RequestId, stored: bool) {
+        let Some(request) = self.requests.get_mut(&id) else {
+            return;
+        };
+        let steps = if stored {
+            request.completed.get("denoise").copied().unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(Event::Migratable {
+            denoised_steps,
+            stored_layout,
+            ..
+        }) = &mut request.terminal
+        {
+            *denoised_steps = steps;
+            stored_layout.clear();
+        }
+
+        self.free(id);
+        if let Some(event) = self
+            .requests
+            .get_mut(&id)
+            .and_then(|request| request.terminal.take())
+        {
+            self.send(id, event);
+        }
+        self.forget(id);
     }
 
     /// Ends a request on the daemon's word (SD §3.8): a waiting one is gone at once, a running one
@@ -1436,6 +1489,9 @@ impl Scheduler {
                 encoding.1 = None;
             }
             request.unpinned.clear();
+            // A restored trajectory is restored again by the next admission.
+            request.scheduled.remove("denoise");
+            request.completed.remove("denoise");
         }
     }
 
@@ -1507,6 +1563,28 @@ impl Scheduler {
             .filter(|_| output > 0)
             .is_some_and(|&last| !request.publishes(last, Some(&end), &eos));
         output.saturating_sub(u32::from(unpublished)) > request.num_acknowledged_tokens
+    }
+
+    /// The `Save` of a preempted video request's trajectory at its committed step, for its owner
+    /// on the group that denoises it, sized in units of the host latent region.
+    fn save_of(&self, request: &Request) -> Option<runtime::Request> {
+        Some(runtime::Request::Save {
+            owner: request.owner_on("denoise")?,
+            key: request.trajectory_key(self.kv.latent_seed())?,
+            units: self.kv.trajectory_units(request, &self.groups)?,
+        })
+    }
+
+    /// Whether a `Save` for the owner `save` names is held or outstanding: one `Save` per request.
+    fn saving(&self, save: &runtime::Request) -> bool {
+        let runtime::Request::Save { owner, .. } = save else {
+            return false;
+        };
+        let of = |request: &runtime::Request| match request {
+            runtime::Request::Save { owner: other, .. } => other == owner,
+            _ => false,
+        };
+        self.held.iter().any(of) || self.outstanding.values().any(|(_, request, _)| of(request))
     }
 }
 

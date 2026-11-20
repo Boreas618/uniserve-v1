@@ -311,6 +311,7 @@ impl ModelRunner {
             // the rank start (`crate::process::ranks::capacities`).
             encoder_identity: String::new(),
             call_window: u32::try_from(window).unwrap_or(u32::MAX),
+            ..Capacity::default()
         })
     }
 }

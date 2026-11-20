@@ -49,6 +49,7 @@ mod room;
 mod router;
 mod shapes;
 pub(crate) mod start;
+pub(crate) mod video;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -406,6 +407,9 @@ pub(crate) struct MainProcess {
     /// Lazily loaded checkpoint tokenizer, chat template renderer, image processor, and output
     /// parser for `HandleBytes` / `FormatEvents` chat requests.
     chat: Option<Arc<chat::ChatEngine>>,
+    /// Lazily bound video request processor and conditioner tokenizer for `/v1/videos*` and
+    /// `/v1/capabilities`.
+    video: Option<Result<Arc<video::VideoEngine>, String>>,
     /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
     ending: Option<Result<()>>,
 }
@@ -484,6 +488,7 @@ impl MainProcess {
             handler: Arc::new(std::sync::Mutex::new(None)),
             router: Arc::new(std::sync::Mutex::new(router::Router::default())),
             chat: None,
+            video: None,
             ending: None,
         })
     }
@@ -532,6 +537,7 @@ impl MainProcess {
         let router_slot = Arc::clone(&self.router);
         let package = self.options.package.clone();
         let chat = self.chat_engine();
+        let video = self.video_engine();
         let limits = self.engine.as_ref().map(|e| e.limits.clone());
         let fallback_max_logprobs = self.options.max_logprobs;
         let engine_config = self.launch.engine_config.clone();
@@ -550,6 +556,7 @@ impl MainProcess {
                 };
                 if let Some(host) = guard.as_ref() {
                     host.set_context(context);
+                    host.set_video_engine(video);
                 } else {
                     let module = package
                         .as_ref()
@@ -558,6 +565,7 @@ impl MainProcess {
                         .map_err(|err| anyhow::anyhow!("{err}"))?;
                     let host = handlers::HandlerHost::new(module.as_ref(), "/", context)
                         .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    host.set_video_engine(video);
                     *guard = Some(host);
                 }
                 let host = guard

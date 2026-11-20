@@ -75,7 +75,8 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
     Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Resolved, bind,
-    capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
+    capacities, group_numbers, keep_warm_slots, kept_regions, layout, load_ranks, open_ranks,
+    served, spawn, standby,
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
@@ -583,10 +584,16 @@ pub(crate) fn start(
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
-    // Resolve checkpoint metadata dynamically without any hardcoded compiled-in family list.
+    // Resolve packaged video families first, then text families.
     let checkpoint = Path::new(&launch.engine_config.model.model);
-    let family = resolve_family(checkpoint)?;
-    let model_runner = ModelRunner::of(launch, family)?;
+    let (family, video_family) = match &launch.engine_config.package {
+        Some(package) => match crate::package::pipeline::family(package, checkpoint)? {
+            Some((request, video)) => (nn::family::Family { request }, Some(video)),
+            None => (resolve_family(checkpoint)?, None),
+        },
+        None => (resolve_family(checkpoint)?, None),
+    };
+    let model_runner = ModelRunner::of_with_video(launch, family, video_family)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
 
     // The built-in kernels as the base every generation resolves its calls in, keyed for the
@@ -719,6 +726,7 @@ pub(crate) fn start(
     // before it responded.
     let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
     if !standby(launch) {
+        keep_warm_slots(&mut ranks)?;
         // Beside a serving epoch that holds the quota, the warm processes may pass it by more
         // than this start's own segments give back: the serving epoch gives the rest first.
         epoch::ask_warm_room(&head, &binding, room.as_ref())?;
@@ -751,11 +759,20 @@ pub(crate) fn start(
     let mut capacities = capacities(&ranks, &open, (&peers, stated_by_peers))?;
     served(&mut capacities, (&ranks, &workers), &open)?;
 
+    for (region, units) in kept_regions(launch, &ranks, &open, &capacities)? {
+        head.keep_units(region, units)?;
+    }
     let (open, opened) = head
         .session()
         .map(|(open, opened)| (open.clone(), opened.clone()))
         .context("the session with the buffer pool is not open")?;
-    let video = Vec::new();
+    let video = ranks
+        .iter()
+        .filter_map(|rank| rank.video().ok())
+        .map(|video| &video.description)
+        .find(|description| !description.is_empty())
+        .cloned()
+        .unwrap_or_default();
     drop(ranks);
 
     let head = Arc::new(Mutex::new(head));
@@ -932,6 +949,10 @@ fn start_peer(
         Vec::new(),
     )?;
     warm_up(&workers)?;
+
+    if !standby(launch) {
+        keep_warm_slots(&mut ranks)?;
+    }
 
     let streams: Vec<(&'static str, platform::Stream)> = ranks
         .iter()
