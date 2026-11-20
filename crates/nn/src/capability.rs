@@ -2,8 +2,9 @@
 //! methods.
 //!
 //! Execution dispatches by capability, never by concrete model: a runner owns a
-//! `dyn Encoder`, `dyn Denoiser`, `dyn Decoder` or `dyn CausalLm` and calls only the methods
-//! declared here. Every method takes and returns tensors and small plain values: no request
+//! `dyn Encoder`, `dyn Denoiser` or `dyn Decoder` and calls only the methods declared here; a
+//! causal language model is a model package (`uniserve::model::Model`), which the base serves
+//! over the contexts it declares, with the index columns of [`TokenBatch`]. Every method takes and returns tensors and small plain values: no request
 //! identity, no sampling state, no pool slot, no context and no stream crosses this boundary
 //! (`AGENTS.md`, Model Library Boundary). The execution context a method computes under is the
 //! thread's, installed by execution around the call.
@@ -15,8 +16,9 @@
 //!   addresses from a graph's capture to each of its replays.
 //! - **Results** are returned: the hidden rows and the logits of a causal language model are
 //!   tensors of the context's allocator, valid until the next forward on the context.
-//! - **Persistent state** is a destination: key/value pages ([`KvCache`]), recurrent state
-//!   ([`RecurrentState`]), a request's latents, and the product buffers a later stage of the
+//! - **Persistent state** is a destination: a request's contexts (`specs/design.md` §6.2),
+//!   which the base lends a forward over their blocks, a request's latents, and the product
+//!   buffers a later stage of the
 //!   pipeline reads (an encoder's rows, a decoder's raster and waveform, an image's features)
 //!   are execution's memory, lent as external tensors that the model writes in place. These are
 //!   the only tensors a method writes without having made them.
@@ -75,9 +77,8 @@ pub struct TokenBatch {
     /// rows of an image ([`Vision`]); `None` when every row is text, whose coordinate on every
     /// axis is its entry of `positions`.
     pub rope_positions: Option<Tensor>,
-    /// The image rows of a prefill, lent to a model that computes its step whole
-    /// ([`CausalLm::step`]), which places them itself: execution places them in the embeddings
-    /// of every other model. `None` for a batch that holds no image rows.
+    /// The image rows of a prefill, lent to the model's forward, which places them itself.
+    /// `None` for a batch that holds no image rows.
     pub image_rows: Option<ImageRows>,
     /// `[1]` U32: the token rows of this batch that are live, when execution states them.
     ///
@@ -87,7 +88,7 @@ pub struct TokenBatch {
     pub live_tokens: Option<Tensor>,
     /// `[tokens]` U32: the token id of each packed token, as the request's prompt states it (a
     /// vision row holds its placeholder's id), for a model whose layers read token ids beside
-    /// the embeddings ([`crate::family::TextModel::token_history`]), such as an n-gram hash
+    /// the embeddings (the history the model states it reads), such as an n-gram hash
     /// embedding that hashes each token with the ones before it. `None` for every other model.
     pub token_ids: Option<Tensor>,
     /// `[rows, width]` U32: the `width` token ids before each row's first token, oldest first,
@@ -95,8 +96,51 @@ pub struct TokenBatch {
     /// token, `width` being the model's [`crate::family::TokenHistory::width`]. Present exactly
     /// when `token_ids` is: a row's first tokens read ids the batch does not hold, which
     /// execution reads from the request's token ids as it reads positions. It is an input,
+    /// It is an input,
     /// not state: nothing is kept, checkpointed or committed for it.
     pub token_history: Option<Tensor>,
+    /// `[state rows + 1]` U32: the packed offsets of each **state row**'s tokens, for a batch of
+    /// a model that declares an overwritten context (`specs/design.md` §6.2), whose kernels
+    /// advance one request's state over its consecutive tokens in order. The state rows are the
+    /// batch's rows except in a verification, whose tokens attend as one row each (a decode's
+    /// shape) while one state row covers them all. The four state columns are present together,
+    /// and absent for a batch of a model that declares no overwritten context.
+    pub state_offsets: Option<Tensor>,
+    /// `[state rows]` U32: the tokens each state row has seen, its new ones included.
+    pub state_lens: Option<Tensor>,
+    /// `[state rows]` U32: the slot of each state row in the overwritten context's live buffers;
+    /// [`NO_SLOT`] for a padding row, whose state is neither read nor written.
+    pub state_slots: Option<Tensor>,
+    /// `[state rows]` U32: the absolute token count after which each row's state is kept in the
+    /// checkpoint buffers, a block boundary inside the row's tokens or at its end; zero for a row
+    /// that keeps none.
+    pub checkpoints: Option<Tensor>,
+    /// `[state rows, Q]` U32: each state row's slots, for a deployment whose verifications copy
+    /// no state (vLLM's `state_indices`,
+    /// <https://github.com/vllm-project/vllm/blob/cdd09707378563a4228270bd0bb5b83bcb0d1acc/vllm/v1/attention/backends/gdn_attn.py#L463-L486>);
+    /// column zero is the row's entry of `state_slots`, and a padding row's entries are
+    /// [`NO_SLOT`]. Present exactly when `num_accepted` is.
+    ///
+    /// A request of a deployment that drafts `n` tokens owns `Q = n + 1` slots of a
+    /// matrix-valued field and one slot, its first, of every window field, whose windows are `n`
+    /// rows longer than the layer's history. A decode-phase row (a decode or a verification, at
+    /// most `Q` tokens) starts from the state `num_accepted` says stands and leaves the state
+    /// after each of its tokens where the next step can choose it:
+    ///
+    /// - a matrix-valued field is read from slot `state_indices[r, num_accepted[r] − 1]` and the
+    ///   state after the row's token `t` is written to slot `state_indices[r, t]`, the source
+    ///   read before any slot is written;
+    /// - a window field is read from row `num_accepted[r] − 1` of the window of slot
+    ///   `state_indices[r, 0]`, and left holding the inputs after the first one read, so the
+    ///   history before the row's token `t + 1` begins at window row `t`.
+    ///
+    /// A row of any other phase reads the same way and leaves the state after its last token in
+    /// slot `state_indices[r, 0]` and at window row zero, so the step after it states
+    /// `num_accepted = 1`. What a commit writes is `num_accepted` alone.
+    pub state_indices: Option<Tensor>,
+    /// `[state rows]` U32, in `1..=Q`: how many tokens of the row's previous step stand; one for
+    /// a row whose previous step was not of the decode phase.
+    pub num_accepted: Option<Tensor>,
 }
 
 /// The image rows of a prefill ([`TokenBatch::image_rows`]): the features each image row takes
@@ -244,6 +288,8 @@ impl TokenBatch {
             ));
         }
 
+        self.check_state()?;
+
         match (&self.token_ids, &self.token_history) {
             (None, None) => {}
             (Some(ids), Some(history))
@@ -265,279 +311,80 @@ impl TokenBatch {
         }
         Ok(())
     }
-}
 
-/// The key/value planes of one attention layer: external tensors over the layer's cache pages.
-///
-/// A plane is `[pages, page_size, kv_heads, head_dim]` with one initialization flag per page: a
-/// reader must not read a page before its flag is raised, and a page's owner zeroes only storage
-/// it created.
-#[derive(Clone)]
-pub struct KvPlanes {
-    /// `[pages, page_size, kv_heads, head_dim]` cached keys.
-    pub key: Tensor,
-    /// `[pages, page_size, kv_heads, head_dim]` cached values.
-    pub value: Tensor,
-    /// `[pages, 1, 1, 1]` **U8**, one flag per page of `key`.
-    ///
-    /// One byte, not four: the Storage Server holds one byte per page, and a wider flag would
-    /// write over its neighbours.
-    pub key_initialized: Tensor,
-    /// `[pages, 1, 1, 1]` **U8**, one flag per page of `value`.
-    pub value_initialized: Tensor,
-    /// `[pages, 1, 1, 1]` F32: each page's key scale, present exactly when `key` is FP8.
-    ///
-    /// An FP8 cache stores a page divided by its own scale and the attention kernel multiplies
-    /// it back in FP32. The scale is one layer's: two layers of one group keep their caches
-    /// apart and each has its own.
-    pub key_scale: Option<Tensor>,
-    /// `[pages, 1, 1, 1]` F32: each page's value scale, present exactly when `value` is FP8.
-    pub value_scale: Option<Tensor>,
-    /// `[pages, page_size / ratio, width]` index keys, for a layer whose attention reads the
-    /// tokens an indexer selects ([`crate::family::CacheShape::index_keys`]): row `g` of a page
-    /// is the compressed key of the page's group `g` of `ratio` consecutive tokens, written when
-    /// the group completes. It lies on the key/value page table, so a page reused from the
-    /// prefix cache brings its groups' keys. `None` for a layer that attends every key.
-    pub index_keys: Option<Tensor>,
-}
+    /// Checks the state columns against each other: the four of the state rows present together,
+    /// one U32 entry per state row each and the offsets one more, and the request slots, when
+    /// present, `[state rows, Q]` beside one accepted count per state row.
+    fn check_state(&self) -> Result<()> {
+        const OWNER: &str = "TokenBatch";
 
-/// The paged cache of one attention group, as execution lends it for one forward: how rows
-/// address pages and where each layer's pages are.
-///
-/// A model with one attention type has one group; a model whose layers attend differently has
-/// one per group, in the order its attention layers index them. The element type of a group's
-/// pages is its planes' own: BF16, or FP8 for a group whose layers state scales.
-#[derive(Clone)]
-pub struct KvCache {
-    /// `[rows, max_pages]` U32: each row's page ids.
-    pub block_tables: Tensor,
-    /// Tokens per page; the same as the batch's `page_size`.
-    pub page_size: u32,
-    /// One entry per layer that reads this group, in model order.
-    pub layers: Vec<KvPlanes>,
-    /// `[bytes]` U8: the paged-attention kernel's transient workspace, which execution reserves
-    /// for the forward at the size the loaded kernel needs. Its head holds the decode's arrival
-    /// counters, which the model clears once per forward.
-    pub workspace: Tensor,
-}
-
-impl KvCache {
-    /// The cache group of `shape`'s layers over `pages` pages of `page_size` tokens, its planes
-    /// in `dtype`, each tensor taken from `tensor` by its extents and element type.
-    ///
-    /// Each layer holds a key and a value plane `[pages, page_size, kv_heads, head_dim]` of
-    /// `dtype`, a U8 initialization flag per page of each, an F32 scale per page of each when
-    /// `dtype` is FP8, and, when `shape` keeps index keys, `[pages, page_size / ratio, width]`
-    /// index keys of `dtype`. `block_tables` (`[rows, max_pages]` U32) and `workspace`
-    /// (`[bytes]` U8) are the group's as the caller sized them. `tensor` decides where the memory
-    /// lies (zeroed host tensors, meta tensors, a pool's storage) and is called once per tensor,
-    /// layer after layer, in the order of the fields of [`KvPlanes`].
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Unsupported`] for an FP8 cache that keeps index keys: those are written in the
-    /// type the model computes in, which the planes' type does not state. [`Error::Shape`] for
-    /// index keys whose ratio does not divide the page. What `tensor` returns.
-    pub fn allocate(
-        shape: crate::family::CacheShape,
-        dtype: DType,
-        pages: usize,
-        page_size: u32,
-        block_tables: Tensor,
-        workspace: Tensor,
-        mut tensor: impl FnMut(Shape, DType) -> Result<Tensor>,
-    ) -> Result<Self> {
-        let scaled = dtype == DType::F8E4M3;
-        if scaled && shape.index_keys.is_some() {
-            return Err(Error::Unsupported(
-                "an FP8 cache keeps its index keys in the type the model computes in, which the \
-                 planes' type does not state"
-                    .to_owned(),
-            ));
-        }
-        if let Some(keys) = shape.index_keys
-            && (keys.ratio == 0 || !page_size.is_multiple_of(keys.ratio))
-        {
-            return Err(Error::shape(
-                "KvCache",
-                format!(
-                    "index keys of one per {} tokens do not divide a page of {page_size}",
-                    keys.ratio
-                ),
-            ));
-        }
-
-        let plane = Shape::from((
-            pages,
-            page_size as usize,
-            shape.kv_heads as usize,
-            shape.head_dim as usize,
-        ));
-        let flags = Shape::from((pages, 1, 1, 1));
-        let mut layers = Vec::with_capacity(shape.layers as usize);
-
-        for _ in 0..shape.layers {
-            layers.push(KvPlanes {
-                key: tensor(plane.clone(), dtype)?,
-                value: tensor(plane.clone(), dtype)?,
-                key_initialized: tensor(flags.clone(), DType::U8)?,
-                value_initialized: tensor(flags.clone(), DType::U8)?,
-                key_scale: scaled
-                    .then(|| tensor(flags.clone(), DType::F32))
-                    .transpose()?,
-                value_scale: scaled
-                    .then(|| tensor(flags.clone(), DType::F32))
-                    .transpose()?,
-                index_keys: match shape.index_keys {
-                    Some(keys) => {
-                        let groups = (page_size / keys.ratio) as usize;
-                        Some(tensor(
-                            Shape::from((pages, groups, keys.width as usize)),
-                            dtype,
-                        )?)
+        let rows = match (
+            &self.state_offsets,
+            &self.state_lens,
+            &self.state_slots,
+            &self.checkpoints,
+        ) {
+            (None, None, None, None) => {
+                return match (&self.state_indices, &self.num_accepted) {
+                    (None, None) => Ok(()),
+                    _ => Err(Error::shape(
+                        OWNER,
+                        "request slots without the state rows they address".to_owned(),
+                    )),
+                };
+            }
+            (Some(offsets), Some(lens), Some(slots), Some(checkpoints)) => {
+                let rows = lens.elem_count();
+                for (name, column, expected) in [
+                    ("state_offsets", offsets, rows + 1),
+                    ("state_slots", slots, rows),
+                    ("checkpoints", checkpoints, rows),
+                    ("state_lens", lens, rows),
+                ] {
+                    if column.elem_count() != expected || column.dtype() != DType::U32 {
+                        return Err(Error::shape(
+                            OWNER,
+                            format!(
+                                "{name} is {} {} elements, {expected} u32 expected for {rows} \
+                                 state rows",
+                                column.elem_count(),
+                                ops::abi::name(column.dtype())
+                            ),
+                        ));
                     }
-                    None => None,
-                },
-            });
-        }
+                }
+                rows
+            }
+            _ => {
+                return Err(Error::shape(
+                    OWNER,
+                    "state_offsets, state_lens, state_slots and checkpoints are present together"
+                        .to_owned(),
+                ));
+            }
+        };
 
-        Ok(Self {
-            block_tables,
-            page_size,
-            layers,
-            workspace,
-        })
-    }
-
-    /// The planes of `layer`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Shape`] for a layer the group does not hold.
-    pub fn layer(&self, layer: usize) -> Result<&KvPlanes> {
-        self.layers.get(layer).ok_or_else(|| {
-            Error::shape(
-                "KvCache",
+        match (&self.state_indices, &self.num_accepted) {
+            (None, None) => Ok(()),
+            (Some(indices), Some(accepted))
+                if matches!(indices.dims(), &[stated, owned] if stated == rows && owned > 0)
+                    && indices.dtype() == DType::U32
+                    && accepted.dims() == [rows]
+                    && accepted.dtype() == DType::U32 =>
+            {
+                Ok(())
+            }
+            (indices, accepted) => Err(Error::shape(
+                OWNER,
                 format!(
-                    "layer {layer} was asked for but the group holds {}",
-                    self.layers.len()
+                    "state_indices of {:?} and num_accepted of {:?} for {rows} state rows: \
+                     [{rows}, Q] and [{rows}] u32 expected, both or neither",
+                    indices.as_ref().map(Tensor::dims),
+                    accepted.as_ref().map(Tensor::dims)
                 ),
-            )
-        })
+            )),
+        }
     }
-}
-
-/// The recurrent state a batch's rows read and advance: external tensors over the per-slot state
-/// buffers of the layers that keep one ([`crate::family::StateShape`]).
-///
-/// Its rows are the batch's **state rows**: one request's consecutive tokens each, which advance
-/// one slot's state in order. They are the batch's attention rows ([`TokenBatch`]) except in a
-/// verification, whose tokens attend as one row each (a decode's shape, so each is evaluated as
-/// the decode step at its position would be) while one state row covers them all.
-///
-/// The live buffers hold every slot's state after its request's last computed token; the
-/// checkpoint buffers receive the state a row keeps for the prefix cache. Execution allocates
-/// both, restores a slot's live state from the cache before a row that resumes from a cached
-/// prefix, and moves a checkpoint into the cache afterwards; a model reads and writes the
-/// buffers only through its modules' operators.
-#[derive(Clone)]
-pub struct RecurrentState {
-    /// `[rows + 1]` U32: the packed offsets of each state row's tokens in the batch.
-    pub query_offsets: Tensor,
-    /// `[rows]` U32: the tokens each state row has seen, its new ones included.
-    pub seq_lens: Tensor,
-    /// `[rows]` U32: each row's request slot in the buffers; [`NO_SLOT`] for a padding row,
-    /// whose state is neither read nor written.
-    pub slots: Tensor,
-    /// `[rows]` U32: the absolute token count after which each row's state is kept in the
-    /// checkpoint buffers, a page boundary inside the row's tokens or at its end; zero for a row
-    /// that keeps none.
-    pub checkpoints: Tensor,
-    /// The live buffers: one entry per recurrent layer, in the model's order of them, each the
-    /// layer's fields in the order of its [`crate::family::StateShape`], `[slots, …]` in the
-    /// field's element type and extents. A model whose layers keep different fields states
-    /// them as runs of layers ([`crate::family::TextModel::state_layers`]), and the entries
-    /// follow the runs in order.
-    pub live: Vec<Vec<Tensor>>,
-    /// The checkpoint buffers, in the same order and extents. Empty for a drafter's state
-    /// ([`Drafter::state_layers`]), which execution keeps live alone: its `checkpoints` are then
-    /// zero.
-    pub checkpoint: Vec<Vec<Tensor>>,
-    /// The trail buffers of a batch that keeps one, in the same order: `[tokens, …]` per field,
-    /// row `t` receiving the layer's state after the batch's token `t`. A speculative
-    /// verification keeps one, because only after the forward does it learn after which of a
-    /// row's tokens the slot's state stands; `None` for every other batch.
-    pub trail: Option<Vec<Vec<Tensor>>>,
-    /// The slots of a deployment whose verifications copy no state ([`VerifySlots`]); `None`
-    /// for a deployment that keeps one slot per request, with or without a trail.
-    pub verify: Option<VerifySlots>,
-}
-
-impl RecurrentState {
-    /// One kind of buffer of every recurrent layer of `runs` (live, checkpoint or trail), in
-    /// the order [`Self::live`] holds them: the layers of the first run, then of the second,
-    /// each the layer's fields in its run's order, `[rows(field), …]` in the field's element
-    /// type and extents. `tensor` decides where the memory lies and is called once per buffer
-    /// in that order.
-    ///
-    /// `rows` states each field's leading extent: the request slots of a live or checkpoint
-    /// buffer, the further slots a request owns of a stepwise field
-    /// ([`crate::family::StateField::stepwise`]), or the tokens of a trail.
-    ///
-    /// # Errors
-    ///
-    /// What `tensor` returns.
-    pub fn buffers(
-        runs: &[crate::family::StateShape],
-        rows: impl Fn(&crate::family::StateField) -> usize,
-        mut tensor: impl FnMut(Shape, DType) -> Result<Tensor>,
-    ) -> Result<Vec<Vec<Tensor>>> {
-        let layers = runs
-            .iter()
-            .flat_map(|run| (0..run.layers).map(move |_| run.fields.as_slice()));
-
-        layers
-            .map(|fields| {
-                fields
-                    .iter()
-                    .map(|field| {
-                        let dims = [&[rows(field)][..], field.dims.as_slice()].concat();
-                        tensor(Shape::from(dims), field.dtype)
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-}
-
-/// The slots a request's rows read and write when acceptance copies no state (vLLM's
-/// `state_indices` and `num_accepted`,
-/// <https://github.com/vllm-project/vllm/blob/cdd09707378563a4228270bd0bb5b83bcb0d1acc/vllm/v1/attention/backends/gdn_attn.py#L463-L486>).
-///
-/// A request of a deployment that drafts `n` tokens owns `Q = n + 1` slots of a matrix-valued
-/// field and one slot, its first, of every window field, whose windows are `n` rows longer than
-/// the layer's history. A decode-phase row (a decode or a verification, at most `Q` tokens)
-/// starts from the state `num_accepted` says stands and leaves the state after each of its
-/// tokens where the next step can choose it:
-///
-/// - a matrix-valued field is read from slot `state_indices[r, num_accepted[r] − 1]` and the
-///   state after the row's token `t` is written to slot `state_indices[r, t]`, the source read
-///   before any slot is written;
-/// - a window field is read from row `num_accepted[r] − 1` of the window of slot
-///   `state_indices[r, 0]`, and left holding the inputs after the first one read, so the
-///   history before the row's token `t + 1` begins at window row `t`.
-///
-/// A row of any other phase reads the same way and leaves the state after its last token in
-/// slot `state_indices[r, 0]` and at window row zero, so the step after it states
-/// `num_accepted = 1`. What a commit writes is `num_accepted` alone.
-#[derive(Clone)]
-pub struct VerifySlots {
-    /// `[rows, Q]` U32: each state row's slots; column zero is the row's entry of
-    /// [`RecurrentState::slots`]. A padding row's entries are [`NO_SLOT`].
-    pub state_indices: Tensor,
-    /// `[rows]` U32, in `1..=Q`: how many tokens of the row's previous step stand; one for a
-    /// row whose previous step was not of the decode phase.
-    pub num_accepted: Tensor,
 }
 
 /// The rows of one expert-parallel exchange, as execution lends them to a model whose routed
@@ -1361,177 +1208,6 @@ pub trait Splicer {
     ) -> Result<Vec<(Tensor, u32)>>;
 }
 
-/// An autoregressive token model.
-///
-/// The batch is already in the layout the kernels read, so no method here converts or gathers
-/// on the host.
-pub trait CausalLm {
-    /// The embeddings of `ids`, a `[tokens]` U32 column: `[tokens, hidden]` in the model's
-    /// activation type.
-    ///
-    /// # Errors
-    ///
-    /// Ids the embedding refuses.
-    fn embed_input_ids(&self, ids: &Tensor) -> Result<Tensor>;
-
-    /// Runs the decoder stack over `hidden`, the batch's embeddings, and returns the final
-    /// normalized hidden state, `[tokens, hidden]`; a model that carries several residual
-    /// streams returns them side by side, `[tokens, stream_width]`
-    /// ([`crate::family::TextModel::stream_width`]), and reads them out in
-    /// [`Self::compute_logits`].
-    ///
-    /// `cache` holds the model's attention groups, in the order its attention layers index
-    /// them, whose pages the batch's slot mapping writes in place. `state` is the recurrent
-    /// state of a model whose [`crate::family::TextModel::state_layers`] declares one, advanced
-    /// in place, and `None` for a model that keeps none. `exchange` is lent to a model whose
-    /// routed experts are split across ranks, and is `None` otherwise.
-    ///
-    /// # Errors
-    ///
-    /// A batch or a cache a module refuses, or a recurrent layer run without its state.
-    fn forward(
-        &self,
-        batch: &TokenBatch,
-        cache: &[KvCache],
-        state: Option<&RecurrentState>,
-        exchange: Option<&ExpertExchange>,
-        hidden: &Tensor,
-    ) -> Result<Tensor>;
-
-    /// The logits of `hidden`, the rows of [`Self::forward`]'s result named by
-    /// [`TokenBatch::logits_rows`], which execution gathered: `[rows, vocabulary]` FP32.
-    ///
-    /// # Errors
-    ///
-    /// Rows the head refuses.
-    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor>;
-
-    /// One step computed whole by the model's own forward, for a model that does not compute
-    /// through [`Self::embed_input_ids`], [`Self::forward`] and [`Self::compute_logits`]: the
-    /// batch's token ids `ids` in, the last hidden states and each logits row's chosen token
-    /// out. The model chooses its tokens with `sample`, which execution supplies over `sampling`,
-    /// the batch's sampling parameters, and the logits of the hidden rows `logits` names: the
-    /// rows of [`TokenBatch::logits_rows`], or every token of a prefill that scores its prompt.
-    /// `state` is the recurrent state of a model that keeps one
-    /// ([`crate::family::TextModel::state_layers`]), and `exchange` the expert group's exchange
-    /// lent to a model whose routed experts are split across ranks, as [`Self::forward`] takes
-    /// them. `None` for a model of the three methods.
-    fn step(
-        &self,
-        batch: &TokenBatch,
-        (ids, logits, sampling): (&Tensor, &Tensor, &Tensor),
-        (cache, state, exchange): (&[KvCache], Option<&RecurrentState>, Option<&ExpertExchange>),
-        sample: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
-    ) -> Option<Result<(Tensor, Tensor)>> {
-        let _ = (batch, ids, logits, sampling, cache, state, exchange, sample);
-        None
-    }
-
-    /// Runs every expert layer of one step with no tokens of this rank's own.
-    ///
-    /// A rank of an expert group runs every step of the group, because its experts serve the
-    /// tokens its peers route to them.
-    ///
-    /// # Errors
-    ///
-    /// A model without split experts has nothing to join.
-    fn join_expert_step(&self, exchange: &ExpertExchange) -> Result<()> {
-        let _ = exchange;
-        Err(Error::Unsupported(
-            "this model splits no experts across ranks, so it has no expert step to join"
-                .to_owned(),
-        ))
-    }
-}
-
-/// A causal language model's own drafter: multi-token-prediction layers that propose the token
-/// after the next from the model's hidden state and the next token (DeepSeek-V3's and
-/// Qwen3-Next's MTP module, vLLM's and SGLang's `*MTP` drafters).
-///
-/// The drafter's entry at position `i` reads the model's final hidden state at `i` (the output
-/// of its [`CausalLm::forward`]) and the embedding of the token at `i + 1`; its own hidden
-/// state there is what [`CausalLm::compute_logits`] turns into the distribution of the token at
-/// `i + 2`, and what its next entry reads in place of the model's when it drafts further ahead.
-/// The drafter embeds its tokens with the model's [`CausalLm::embed_input_ids`] and projects
-/// with the model's head; its own layers attend over a key/value cache of their own, the draft
-/// cache, which execution allocates as it does the model's ([`KvCache`]).
-///
-/// Which positions a step evaluates, which drafts it proposes and how a verification accepts
-/// them are execution's: the drafter computes one forward over the rows it is given.
-pub trait Drafter: Send + Sync {
-    /// The key/value cache its layers read, the draft cache, as this rank holds it.
-    fn cache(&self) -> crate::family::CacheShape;
-
-    /// Runs the drafter over `batch`: `embedded [tokens, hidden]` holds the embedding of each
-    /// entry's next token and `hidden` the rows each entry reads, rows of the model's
-    /// [`crate::family::TextModel::stream_width`]; returns the drafter's own rows, of the same
-    /// width. `cache` is the draft cache's one attention group, which the batch's slot mapping
-    /// writes in place.
-    ///
-    /// `state` holds the live buffers of the drafter's layers ([`Self::state_layers`]),
-    /// advanced in place, with no checkpoint buffer, no trail and no verify slots; its rows are
-    /// the batch's. Execution lends it exactly when the drafter declares a state, and `None`
-    /// otherwise.
-    ///
-    /// # Errors
-    ///
-    /// Tensors a module refuses, a stateful drafter run without its state, or a stateless one
-    /// lent a state.
-    fn forward(
-        &self,
-        batch: &TokenBatch,
-        cache: &KvCache,
-        state: Option<&RecurrentState>,
-        embedded: &Tensor,
-        hidden: &Tensor,
-    ) -> Result<Tensor>;
-
-    /// The state its layers keep per request slot beside the draft cache, as runs of layers
-    /// that keep the same fields ([`crate::family::TextModel::state_layers`]), in the order
-    /// [`Self::forward`] is lent their buffers; empty for a drafter that keeps none.
-    ///
-    /// Execution keeps one live row of each field per request slot and nothing else: no field
-    /// is stepwise ([`crate::family::StateField::stepwise`]), and the state is neither kept in
-    /// the prefix cache's checkpoints nor restored from them. A request that resumes from a
-    /// cached prefix, or starts on a slot, runs the drafter from that page boundary over rows
-    /// that hold whatever the slot last held, and every forward advances the state over all
-    /// its rows, the entries a verification rejects and the proposals past the accepted
-    /// position included. A drafter therefore states only fields of which a forward whose
-    /// state rows start at a page boundary reads no row from before it, and that a forward
-    /// overwrites at a position before any later forward reads them there, such as a ring of
-    /// the recent rows of an index group the page divides; a field that summarizes every
-    /// earlier token, as a recurrent layer's does, has no place here.
-    fn state_layers(&self) -> Vec<crate::family::StateShape>;
-
-    /// The rows [`CausalLm::compute_logits`] reads of `hidden`, rows of the drafter's output:
-    /// the output itself, or what the drafter's own read of it computes when the model's head
-    /// projects another width than the drafter returns.
-    ///
-    /// # Errors
-    ///
-    /// Rows a module refuses.
-    fn logits_rows(&self, hidden: &Tensor) -> Result<Tensor> {
-        Ok(hidden.clone())
-    }
-
-    /// One draft step computed whole by the drafter's own forward, for a drafter that does not
-    /// compute through [`Self::forward`] and the model's head: `ids`, the token after each entry
-    /// of `batch`, and `hidden`, the rows each entry continues from, in; the drafter's own rows
-    /// and the chosen token of each of its rows `logits` names out. The drafter embeds the ids
-    /// and projects with the model's head itself, and chooses its tokens with `select`, which
-    /// execution supplies over their logits. `None` for a drafter of [`Self::forward`].
-    fn step(
-        &self,
-        batch: &TokenBatch,
-        (ids, hidden, logits): (&Tensor, &Tensor, &Tensor),
-        cache: &KvCache,
-        select: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
-    ) -> Option<Result<(Tensor, Tensor)>> {
-        let _ = (batch, ids, hidden, logits, cache, select);
-        None
-    }
-}
-
 /// The vision tower of a causal language model: images to rows of the model's hidden width,
 /// which a prefill writes into the request's context in place of the image's placeholder.
 ///
@@ -1623,6 +1299,12 @@ mod tests {
             live_tokens: None,
             token_ids: None,
             token_history: None,
+            state_offsets: None,
+            state_lens: None,
+            state_slots: None,
+            checkpoints: None,
+            state_indices: None,
+            num_accepted: None,
         }
     }
 
@@ -1697,28 +1379,5 @@ mod tests {
 
         assert_eq!(prefix_zero_row(&layout), 512 + 6144);
         assert_eq!(prefix_rows(&layout), 512 + 6144 + 1);
-    }
-
-    #[test]
-    fn a_cache_refuses_a_layer_its_group_does_not_hold() {
-        let plane = || column(DType::U8, 1);
-        let cache = KvCache {
-            block_tables: column(DType::U32, 4),
-            page_size: 64,
-            layers: vec![KvPlanes {
-                key: plane(),
-                value: plane(),
-                key_initialized: plane(),
-                value_initialized: plane(),
-                key_scale: None,
-                value_scale: None,
-                index_keys: None,
-            }],
-            workspace: plane(),
-        };
-
-        assert!(cache.layer(0).is_ok());
-        let error = cache.layer(2).err().unwrap().to_string();
-        assert!(error.contains("layer 2"), "{error}");
     }
 }

@@ -295,7 +295,10 @@ fn regions(
     binding: &WeightBinding,
     generation: u64,
     options: &Options,
-    (shapes, models): (&Shapes, Vec<Option<Arc<dyn nn::family::TextModel>>>),
+    (shapes, models): (
+        &Shapes,
+        Vec<Option<Arc<dyn crate::runner::model::TextModel>>>,
+    ),
 ) -> Result<Vec<Option<Arc<Reshape>>>> {
     let mut reshapes = Vec::with_capacity(workers.len());
     for ((worker, measured), model) in workers.iter().zip(shapes).zip(models) {

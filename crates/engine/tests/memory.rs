@@ -473,12 +473,18 @@ fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
     // A flag and a scale of unit 6, written through the serving epoch's tensors, are what the
     // target's tensors read.
     let address = |cache: &KvCacheMemory| {
-        let layer = cache.planes(0).unwrap().remove(1);
-        let scale = layer.value_scale.expect("an FP8 cache states its scales");
+        let none = ops::meta_tensor(&[1, 1], DType::U32).unwrap();
+        let blocks = cache.lend(0, none).unwrap();
+        let (key_initialized, _) = blocks.flags(1).unwrap();
+        let scale = blocks
+            .scales(1)
+            .unwrap()
+            .1
+            .expect("an FP8 cache states its scales");
         let start = |tensor: &Tensor| ops::operand(tensor).unwrap().ptr.address();
 
         // The cells of layer 1's column are `[units]`: a byte of flag, four of scale, per unit.
-        (start(&layer.key_initialized) + 6, start(&scale) + 6 * 4)
+        (start(&key_initialized) + 6, start(&scale) + 6 * 4)
     };
     let ((flag, scale), (their_flag, their_scale)) = (address(&first), address(&second));
     write_device(flag, &[1], &stream);

@@ -23,10 +23,9 @@ use proto::request::PrefixCacheDtype;
 
 use super::info::PrefixCacheInfo;
 use crate::batch::cache::{CacheGroup, CacheGroupKind};
-use nn::family::{IndexKeys, StateField, StateShape};
+use crate::memory::context::{IndexKeys, StateField};
 use tensor::DType;
 
-use crate::memory::state::layer_fields;
 use crate::worker::{Error, Result};
 
 /// One recurrent layer's checkpoint, packed into consecutive planes of a state page.
@@ -76,7 +75,7 @@ pub struct GroupLayout {
     /// The element type the group's layers compute in, through which a converted value rounds.
     pub compute_dtype: DType,
     /// The index keys each layer keeps beside its keys and values, in `compute_dtype`, as the
-    /// model states them ([`nn::family::CacheShape::index_keys`]); `None` for layers that
+    /// model states them ([`crate::memory::context::Backing::Pages`]); `None` for layers that
     /// attend every key.
     pub index_keys: Option<IndexKeys>,
 }
@@ -230,7 +229,7 @@ impl CacheLayout {
     }
 
     /// The layout whose attention layers keep the index keys `keys` the model states
-    /// ([`nn::family::CacheShape::index_keys`]): every cell gains one index-key plane beside
+    /// ([`crate::memory::context::Backing::Pages`]): every cell gains one index-key plane beside
     /// its key and value planes, `block_size / ratio` keys of `width` elements of the layers'
     /// compute type, whatever the cache stores its keys and values in. The plane has no flag
     /// and no scale: a reader reads the keys of completed groups alone, which their writer
@@ -270,7 +269,7 @@ impl CacheLayout {
 
     /// The shape of the index keys that `pages` pages of `tokens` tokens of one of `group`'s
     /// layers lend, `[pages, tokens / ratio, width]` in the group's compute type
-    /// ([`nn::KvPlanes::index_keys`]); `None` for a group that keeps none.
+    /// ([`crate::memory::cache::Blocks::index_keys`]); `None` for a group that keeps none.
     ///
     /// # Errors
     ///
@@ -544,11 +543,11 @@ impl CacheLayout {
         u64::from(group.units_per_page) * u64::from(self.columns)
     }
 
-    /// The cache of a model of `layers` attention layers and the recurrent state `runs`, the
-    /// runs of recurrent layers that keep the same fields in the model's order of them
-    /// (`nn::family::TextModel::state_layers`): one attention group as [`Self::dense`] lays it
-    /// out, its units holding keys and values alone, and the state group after it, whose page is
-    /// one unit of the state region holding every recurrent layer's checkpoint in that order.
+    /// The cache of a model of `layers` attention layers and the overwritten contexts' layers
+    /// `state`, each layer's fields in the model's order of them
+    /// ([`crate::memory::context::state_layers`]): one attention group as [`Self::dense`] lays
+    /// it out, its units holding keys and values alone, and the state group after it, whose page
+    /// is one unit of the state region holding every recurrent layer's checkpoint in that order.
     ///
     /// A checkpoint lays its layer's fields out in field order, each from a plane boundary over
     /// the whole planes its bytes fill ([`Self::state_planes`]), and the checkpoints follow each
@@ -560,20 +559,18 @@ impl CacheLayout {
     ///
     /// # Errors
     ///
-    /// No attention layer, no recurrent layer, a run whose layers keep no field, or a field of
-    /// no bytes.
+    /// No attention layer, no recurrent layer, a layer that keeps no field, or a field of no
+    /// bytes.
     pub fn hybrid(
         block_size: u32,
         layers: u32,
         kv_heads: u32,
         head_dim: u32,
         dtype: PrefixCacheDtype,
-        runs: &[StateShape],
+        state: &[Vec<StateField>],
     ) -> Result<Self> {
-        let recurrent: u32 = runs.iter().map(|run| run.layers).sum();
-        let fieldless = runs
-            .iter()
-            .any(|run| run.layers > 0 && run.fields.is_empty());
+        let recurrent = state.len() as u32;
+        let fieldless = state.iter().any(Vec::is_empty);
         if layers == 0 || recurrent == 0 || fieldless {
             return Err(Error::Invalid(format!(
                 "a hybrid cache of {layers} attention layers and {recurrent} recurrent layers, \
@@ -586,7 +583,7 @@ impl CacheLayout {
         // Every field starts at a plane boundary, so a copy moves whole planes, and every
         // layer's checkpoint starts where the one before it ends.
         let mut planes = 0_u64;
-        for fields in layer_fields(runs) {
+        for fields in state {
             let mut layer_planes = 0_u64;
             for field in fields {
                 let bytes = field.kept_bytes()?;
@@ -741,28 +738,29 @@ fn gcd(left: u32, right: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::context::Extent;
 
     /// A recurrent state of thirty layers: a 48 KiB convolution window and 2 MiB of state.
-    fn state() -> StateShape {
-        StateShape {
-            layers: 30,
-            fields: vec![
+    fn state() -> Vec<Vec<StateField>> {
+        vec![
+            vec![
                 StateField {
                     name: "conv",
                     dtype: DType::BF16,
                     dims: vec![3, 8192],
                     stepwise: false,
-                    rows: nn::family::StateRows::Whole,
+                    extent: Extent::Whole,
                 },
                 StateField {
                     name: "recurrent",
                     dtype: DType::F32,
                     dims: vec![32, 128, 128],
                     stepwise: false,
-                    rows: nn::family::StateRows::Whole,
+                    extent: Extent::Whole,
                 },
-            ],
-        }
+            ];
+            30
+        ]
     }
 
     /// A hybrid cache of ten attention layers and thirty recurrent ones lays every recurrent
@@ -771,14 +769,7 @@ mod tests {
     #[test]
     fn a_hybrid_cache_lays_each_checkpoint_field_from_a_plane_boundary() -> Result<()> {
         let state = state();
-        let layout = CacheLayout::hybrid(
-            64,
-            10,
-            2,
-            256,
-            PrefixCacheDtype::BFloat16,
-            std::slice::from_ref(&state),
-        )?;
+        let layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state)?;
 
         // A key plane is 64 tokens of two 256-wide BF16 heads: 64 KiB.
         assert_eq!(layout.plane_bytes, 64 << 10);
@@ -794,7 +785,7 @@ mod tests {
         assert_eq!(layout.groups[1].units_per_page, 1);
         assert_eq!(layout.state_bytes(), 990 * (64 << 10));
         assert_eq!(
-            layout.state_planes(2, &state.fields).unwrap(),
+            layout.state_planes(2, &state[2]).unwrap(),
             vec![(66, 48 << 10), (67, 2 << 20)]
         );
 
@@ -811,41 +802,36 @@ mod tests {
     /// drafts nothing, whatever the drafts.
     #[test]
     fn a_checkpoint_lays_out_the_same_planes_for_every_count_of_drafts() -> Result<()> {
-        let drafting = |drafts: usize| StateShape {
-            layers: 30,
-            fields: vec![
-                StateField {
-                    name: "conv",
-                    dtype: DType::BF16,
-                    dims: vec![3 + drafts, 8192],
-                    stepwise: false,
-                    rows: nn::family::StateRows::Window { history: 3 },
-                },
-                StateField {
-                    name: "recurrent",
-                    dtype: DType::F32,
-                    dims: vec![32, 128, 128],
-                    stepwise: drafts > 0,
-                    rows: nn::family::StateRows::Whole,
-                },
-                StateField {
-                    name: "ring",
-                    dtype: DType::BF16,
-                    dims: vec![(4 + drafts).next_multiple_of(4), 128],
-                    stepwise: false,
-                    rows: nn::family::StateRows::Ring { group: 4 },
-                },
-            ],
+        let drafting = |drafts: usize| -> Vec<Vec<StateField>> {
+            vec![
+                vec![
+                    StateField {
+                        name: "conv",
+                        dtype: DType::BF16,
+                        dims: vec![3 + drafts, 8192],
+                        stepwise: false,
+                        extent: Extent::Window { history: 3 },
+                    },
+                    StateField {
+                        name: "recurrent",
+                        dtype: DType::F32,
+                        dims: vec![32, 128, 128],
+                        stepwise: drafts > 0,
+                        extent: Extent::Whole,
+                    },
+                    StateField {
+                        name: "ring",
+                        dtype: DType::BF16,
+                        dims: vec![(4 + drafts).next_multiple_of(4), 128],
+                        stepwise: false,
+                        extent: Extent::Ring { group: 4 },
+                    },
+                ];
+                30
+            ]
         };
-        let hybrid = |runs: &StateShape| {
-            CacheLayout::hybrid(
-                64,
-                10,
-                2,
-                256,
-                PrefixCacheDtype::BFloat16,
-                std::slice::from_ref(runs),
-            )
+        let hybrid = |state: &[Vec<StateField>]| {
+            CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, state)
         };
 
         let none = hybrid(&drafting(0))?;
@@ -854,8 +840,8 @@ mod tests {
             let layout = hybrid(&runs)?;
             assert_eq!(layout.state_bytes(), none.state_bytes(), "{drafts} drafts");
             assert_eq!(
-                layout.state_planes(2, &runs.fields)?,
-                none.state_planes(2, &drafting(0).fields)?
+                layout.state_planes(2, &runs[2])?,
+                none.state_planes(2, &drafting(0)[2])?
             );
         }
         // The window's 48 KiB, the state's 2 MiB and the ring's 1 KiB: 1 + 32 + 1 planes.
@@ -868,7 +854,7 @@ mod tests {
     /// they were.
     #[test]
     fn a_draft_group_lies_over_the_columns_of_one_unit() -> Result<()> {
-        let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &[state()]);
+        let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state());
         let unit_bytes = hybrid()?.unit_bytes;
 
         let drafting = hybrid()?.with_draft(1, 2, 256)?;
@@ -954,20 +940,13 @@ mod tests {
 
         // The state group's pages hold checkpoints alone, in the planes they had.
         let state = state();
-        let hybrid = CacheLayout::hybrid(
-            64,
-            10,
-            2,
-            256,
-            PrefixCacheDtype::BFloat16,
-            std::slice::from_ref(&state),
-        )?;
+        let hybrid = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state)?;
         let keyed = hybrid.clone().with_index_keys(KEYS)?;
         assert_eq!(keyed.unit_bytes, hybrid.unit_bytes + 10 * index_plane);
         assert_eq!(keyed.groups[1].index_keys, None);
         assert_eq!(
-            keyed.state_planes(2, &state.fields).unwrap(),
-            hybrid.state_planes(2, &state.fields).unwrap()
+            keyed.state_planes(2, &state[2]).unwrap(),
+            hybrid.state_planes(2, &state[2]).unwrap()
         );
         assert_eq!(keyed.token_units(640), hybrid.token_units(640));
         assert_eq!(keyed.state_bytes(), hybrid.state_bytes());
@@ -978,7 +957,7 @@ mod tests {
     /// cache and the index keys the layout gains first.
     #[test]
     fn a_draft_group_keeps_the_index_keys_of_its_cells() -> Result<()> {
-        let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &[state()]);
+        let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state());
 
         let keyed_first = hybrid()?.with_index_keys(KEYS)?.with_draft(1, 2, 256)?;
         let draft_first = hybrid()?.with_draft(1, 2, 256)?.with_index_keys(KEYS)?;
@@ -1044,7 +1023,7 @@ mod tests {
     /// region or of the draft cache.
     #[test]
     fn a_token_capacity_counts_the_attention_pages_alone() -> Result<()> {
-        let layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &[state()])?
+        let layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state())?
             .with_draft(1, 2, 256)?;
 
         // 640 tokens are ten attention pages of one unit; a partial page takes none.
@@ -1056,8 +1035,7 @@ mod tests {
     /// A state group whose page spans more than one unit of the state region is refused.
     #[test]
     fn a_state_page_is_one_unit_of_the_state_region() -> Result<()> {
-        let mut layout =
-            CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &[state()])?;
+        let mut layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state())?;
         layout.groups[1].units_per_page = 2;
         assert!(layout.validated().is_err());
         Ok(())

@@ -1,4 +1,4 @@
-//! Attention: dense over packed sequences, and paged over the key/value cache.
+//! Attention: dense over packed sequences, and paged over an appended context's blocks.
 //!
 //! ```text
 //! s[i, j]   = softmax_scale · q[i, h] · k[j, g]          g = h / (q_heads / kv_heads)
@@ -15,16 +15,18 @@
 //! its own place in its sequence and after it, both counted from their sequence's start; a
 //! history window bounds how far back a query sees.
 //!
-//! [`paged_attention`] reads the keys and values a batch's rows address in the cache's pages.
-//! Row `r` holds `seq_lens[r]` keys, and its queries are its last ones, so the mask is causal
-//! by position; its key `p` is at
+//! [`paged_attention`] reads the keys and values a batch's rows address in the blocks of an
+//! appended context (`specs/design.md` §6.2), which the base lends a forward: one layer's planes
+//! over every block of the context, `[blocks, page_size, kv_heads, head_dim]` keys and values,
+//! and the rows' block tables. Row `r` holds `seq_lens[r]` keys, and its queries are its last
+//! ones, so the mask is causal by position; its key `p` is at
 //!
 //! ```text
 //! slot = block_tables[r, p / page_size] · page_size + p mod page_size
 //! ```
 //!
 //! [`kv_write_`] is the write that precedes it: it scatters a batch's keys and values into the
-//! slots the scheduler assigned them. A dense cache may hold another of BF16, F16 and F32 than
+//! slots of the step's positions, the context's present half. A dense cache may hold another of BF16, F16 and F32 than
 //! the projections, and the write rounds each element into it to nearest even. A cache whose
 //! planes are E4M3 holds each page divided by the page's own FP32 scale, which the write derives
 //! from the values it stores and the read multiplies back.
@@ -40,7 +42,7 @@ use tensor::{D, DType, Device, Shape, Tensor};
 use super::nvfp4::integer;
 use super::rotary::heads_of;
 use super::{ACCUMULATE, Fused, compute};
-use crate::capability::{KvCache, KvPlanes, NO_SLOT, TokenBatch};
+use crate::capability::{NO_SLOT, TokenBatch};
 use crate::error::{Error, Result};
 
 /// The floor under a page's largest magnitude, so a write of zeros still has a scale to divide
@@ -438,46 +440,41 @@ fn sequence_mask(
     }
 }
 
-/// The tokens one page of `cache` holds, which the batch's columns address too.
+/// The key/value heads, the head width and the page of a layer's `planes`, the keys and the
+/// values of one appended context's layer over its blocks, `[blocks, page, kv_heads, head_dim]`
+/// each, checked against each other and against the page the batch's columns address.
 ///
-/// The page size enters every key of the cache's kernels, and the cache is laid out in
-/// it, so a batch that states another one or a page of no tokens is refused before anything is
+/// The page size enters every key of the cache's kernels, and the planes are laid out in it,
+/// so a batch that states another one or a page of no tokens is refused before anything is
 /// addressed.
-fn page_size(owner: &'static str, batch: &TokenBatch, cache: &KvCache) -> Result<u32> {
-    let page = cache.page_size;
-
-    if page == 0 || batch.page_size != page {
-        return Err(Error::shape(
-            owner,
-            format!(
-                "the cache has {page} tokens per page and the batch {}",
-                batch.page_size
-            ),
-        ));
-    }
-    Ok(page)
-}
-
-/// The key/value heads and the head width of `planes`, `[pages, page, kv_heads, head_dim]`
-/// each, checked against the cache's page and against each other.
-fn plane_heads(owner: &'static str, planes: &KvPlanes, page: u32) -> Result<(u32, u32)> {
-    if let [_, tokens, heads, head_dim] = *planes.key.dims()
-        && let (Ok(heads), Ok(head_dim)) = (u32::try_from(heads), u32::try_from(head_dim))
-        && tokens == page as usize
+fn plane_heads(
+    owner: &'static str,
+    batch: &TokenBatch,
+    (key, value): (&Tensor, &Tensor),
+) -> Result<(u32, u32, u32)> {
+    if let [_, tokens, heads, head_dim] = *key.dims()
+        && let (Ok(page), Ok(heads), Ok(head_dim)) = (
+            u32::try_from(tokens),
+            u32::try_from(heads),
+            u32::try_from(head_dim),
+        )
+        && page > 0
+        && page == batch.page_size
         && heads > 0
         && head_dim > 0
-        && planes.value.dims() == planes.key.dims()
+        && value.dims() == key.dims()
     {
-        return Ok((heads, head_dim));
+        return Ok((page, heads, head_dim));
     }
 
     Err(Error::shape(
         owner,
         format!(
-            "the cache planes are {:?} keys and {:?} values, [pages, {page}, kv_heads, head_dim] \
+            "the cache planes are {:?} keys and {:?} values, [blocks, {}, kv_heads, head_dim] \
              expected of both",
-            planes.key.dims(),
-            planes.value.dims()
+            key.dims(),
+            value.dims(),
+            batch.page_size
         ),
     ))
 }
@@ -525,8 +522,14 @@ fn page_scale<'t>(plane: &Tensor, scale: Option<&'t Tensor>) -> Result<Option<&'
 }
 
 /// Paged attention of `query`, `[tokens, heads, head_dim]`, over the keys and values the batch's
-/// rows hold in layer `layer` of `cache`: `[tokens, heads, head_dim]` in the query's element
-/// type.
+/// rows hold in one layer of an appended context: `[tokens, heads, head_dim]` in the query's
+/// element type.
+///
+/// `planes` are the layer's keys and values over the context's blocks, `[blocks, page_size,
+/// kv_heads, head_dim]` each, and `scales` their `[blocks, 1, 1, 1]` F32 block scales, each
+/// present exactly when its plane is E4M3. `block_tables` is `[rows, blocks]` U32, each row's blocks in
+/// position order, and `workspace` the `[bytes]` U8 transient memory of the kernel, which the
+/// base reserves for the forward.
 ///
 /// A prefill's rows are packed by the batch's query offsets and each row's queries are the last
 /// tokens of its `seq_lens` keys; a decode has one query per row, its row's last token. The
@@ -538,15 +541,21 @@ fn page_scale<'t>(plane: &Tensor, scale: Option<&'t Tensor>) -> Result<Option<&'
 /// # Errors
 ///
 /// A batch whose columns disagree ([`TokenBatch::check`]) or whose phase is not an attention
-/// phase, a cache of another page size than the batch's or with a page longer than
-/// `max_kv_len`, a page table that is not one U32 row per row of the batch, an FP8 plane
-/// without its page scales or a scale on any other plane, heads the planes' do not group, or
+/// phase, planes of another page size than the batch's or with a page longer than
+/// `max_kv_len`, a block table that is not one U32 row per row of the batch, an FP8 plane
+/// without its block scales or a scale on any other plane, heads the planes' do not group, or
 /// the operator's refusal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the queries, the layer's planes of the context the base lends and the attention's \
+              parameters"
+)]
 pub fn paged_attention(
     query: &Tensor,
     batch: &TokenBatch,
-    cache: &KvCache,
-    layer: usize,
+    planes: (&Tensor, &Tensor),
+    scales: (Option<&Tensor>, Option<&Tensor>),
+    (block_tables, workspace): (&Tensor, &Tensor),
     softmax_scale: f32,
     window: Option<u32>,
     max_kv_len: u32,
@@ -556,7 +565,7 @@ pub fn paged_attention(
     // The batch's columns are read by address arithmetic inside the kernels, so they are
     // checked against each other once here, before any of them is addressed.
     batch.check()?;
-    let page = page_size(OWNER, batch, cache)?;
+    let (page, kv_heads, kv_dim) = plane_heads(OWNER, batch, planes)?;
     if max_kv_len < page {
         return Err(Error::shape(
             OWNER,
@@ -573,24 +582,24 @@ pub fn paged_attention(
         }
     };
 
-    let planes = cache.layer(layer)?;
     let (heads, head_dim) = heads_of(OWNER, "the query", query)?;
-    let (kv_heads, kv_dim) = plane_heads(OWNER, planes, page)?;
     let tokens = query.dims()[0];
     grouped(OWNER, (heads, head_dim), (kv_heads, kv_dim))?;
 
     // The kernel sees only the table, so a table of another rank or row count would have it
-    // read another batch's pages; the batch's rows are known here, and the refusal names them.
+    // read another batch's blocks; the batch's rows are known here, and the refusal names them.
     let rows = batch.rows();
-    let table = &cache.block_tables;
-    if table.rank() != 2 || table.dims()[0] != rows || table.dtype() != DType::U32 {
+    if block_tables.rank() != 2
+        || block_tables.dims()[0] != rows
+        || block_tables.dtype() != DType::U32
+    {
         return Err(Error::shape(
             OWNER,
             format!(
-                "the page table is {} {:?}, u32 [{rows}, pages] expected: one row per row of \
+                "the block table is {} {:?}, u32 [{rows}, blocks] expected: one row per row of \
                  this batch",
-                ops::abi::name(table.dtype()),
-                table.dims()
+                ops::abi::name(block_tables.dtype()),
+                block_tables.dims()
             ),
         ));
     }
@@ -603,14 +612,14 @@ pub fn paged_attention(
 
     // The plane's element type decides whether the call has scales, so a mismatch in either
     // direction is refused instead of read unscaled. The scales are this layer's own.
-    let key_scale = page_scale(&planes.key, planes.key_scale.as_ref())?;
-    let value_scale = page_scale(&planes.value, planes.value_scale.as_ref())?;
+    let key_scale = page_scale(planes.0, scales.0)?;
+    let value_scale = page_scale(planes.1, scales.1)?;
 
     compute(PagedAttentionCall {
         query,
         batch,
-        cache,
         planes,
+        tables: (block_tables, workspace),
         phase,
         softmax_scale,
         window,
@@ -618,13 +627,14 @@ pub fn paged_attention(
     })
 }
 
-/// A checked call of [`paged_attention`]: `planes` are the layer's, and `scales` their page
-/// scales when they are E4M3.
+/// A checked call of [`paged_attention`]: `planes` are the layer's keys and values, `tables`
+/// the rows' block tables and the kernel's workspace, and `scales` the planes' block scales
+/// when they are E4M3.
 struct PagedAttentionCall<'t> {
     query: &'t Tensor,
     batch: &'t TokenBatch,
-    cache: &'t KvCache,
-    planes: &'t KvPlanes,
+    planes: (&'t Tensor, &'t Tensor),
+    tables: (&'t Tensor, &'t Tensor),
     phase: Phase,
     softmax_scale: f32,
     window: Option<u32>,
@@ -643,27 +653,16 @@ impl Fused for PagedAttentionCall<'_> {
     }
 
     fn cpu(self) -> Result<Tensor> {
-        let Self {
-            query,
-            batch,
-            cache,
-            planes,
-            phase,
-            softmax_scale,
-            window,
-            ..
-        } = self;
-
-        let attended = paged_formula(query, batch, cache, planes, phase, softmax_scale, window)?;
-        Ok(attended.to_dtype(query.dtype())?)
+        let attended = paged_formula(&self)?;
+        Ok(attended.to_dtype(self.query.dtype())?)
     }
 
     fn launch(self) -> Result<Tensor> {
         let Self {
             query,
             batch,
-            cache,
-            planes,
+            planes: (key, value),
+            tables: (block_tables, workspace),
             phase,
             softmax_scale,
             window,
@@ -676,15 +675,15 @@ impl Fused for PagedAttentionCall<'_> {
         // a kernel is compiled for.
         ops::call::<PagedAttention>(Args {
             query: ops::operand(query)?,
-            key: ops::operand(&planes.key)?,
-            value: ops::operand(&planes.value)?,
+            key: ops::operand(key)?,
+            value: ops::operand(value)?,
             key_scale: key_scale.map(ops::operand).transpose()?,
             value_scale: value_scale.map(ops::operand).transpose()?,
-            page_table: ops::operand(&cache.block_tables)?,
+            page_table: ops::operand(block_tables)?,
             seq_lens: ops::operand(&batch.seq_lens)?,
             cum_seq_lens_q: ops::operand(&batch.query_offsets)?,
             out: ops::operand(&out)?,
-            workspace: ops::operand(&cache.workspace)?,
+            workspace: ops::operand(workspace)?,
             phase,
             scale: softmax_scale,
             window_left: window_left(window),
@@ -694,26 +693,27 @@ impl Fused for PagedAttentionCall<'_> {
     }
 }
 
-/// The FP32 result of [`paged_attention`] on CPU tensors, before its one rounding.
-fn paged_formula(
-    query: &Tensor,
-    batch: &TokenBatch,
-    cache: &KvCache,
-    planes: &KvPlanes,
-    phase: Phase,
-    softmax_scale: f32,
-    window: Option<u32>,
-) -> Result<Tensor> {
+/// The FP32 result of a checked [`paged_attention`] on CPU tensors, before its one rounding.
+fn paged_formula(call: &PagedAttentionCall<'_>) -> Result<Tensor> {
+    let &PagedAttentionCall {
+        query,
+        batch,
+        planes: (key, value),
+        tables: (block_tables, _),
+        phase,
+        softmax_scale,
+        window,
+        scales: (key_scale, value_scale),
+    } = call;
     let (tokens, rows) = (query.dims()[0], batch.rows());
-    let page = cache.page_size;
-    let capacity = cache.block_tables.dims()[1] * page as usize;
+    let page = batch.page_size;
+    let capacity = block_tables.dims()[1] * page as usize;
 
     // 1. The slot of every key a row may hold: its page's entry of the table, then the place
     //    within the page. A place the row has not stored reads slot zero and is never visible.
     let place = Tensor::arange(0_u32, capacity as u32, &Device::Cpu)?;
     let page_slot = integer(page, &place)?;
-    let slots = cache
-        .block_tables
+    let slots = block_tables
         .index_select(&place.broadcast_div(&page_slot)?, 1)?
         .broadcast_mul(&page_slot)?
         .broadcast_add(&place.broadcast_remainder(&integer(page, &place)?)?)?;
@@ -764,8 +764,8 @@ fn paged_formula(
             .reshape((rows, capacity, kv_heads, head_dim))?
             .index_select(&row, 0)?)
     };
-    let key = gathered(&planes.key, planes.key_scale.as_ref())?;
-    let value = gathered(&planes.value, planes.value_scale.as_ref())?;
+    let key = gathered(key, key_scale)?;
+    let value = gathered(value, value_scale)?;
 
     // 4. A query sees the keys up to its own position, which its row has stored.
     let mut visible = causal_mask(&position, &place.to_dtype(DType::I64)?, window)?;
@@ -782,9 +782,12 @@ fn paged_formula(
     )
 }
 
-/// Writes the batch's `key` and `value`, `[tokens, kv_heads, head_dim]` each, into layer
-/// `layer` of `cache`, in place: token `t` into slot `slot_mapping[t]` of both planes, raising
-/// the flag of every page that receives a row. A slot of [`NO_SLOT`] writes nothing.
+/// Writes the batch's `key` and `value`, `[tokens, kv_heads, head_dim]` each, into one layer of an
+/// appended context, in place: token `t` into slot `slot_mapping[t]` of both of the layer's
+/// `planes`, `[blocks, page_size, kv_heads, head_dim]` keys and values, raising the flag of every
+/// block that receives a row in `flags`, `[blocks, 1, 1, 1]` U8 of each plane. `scales` are the
+/// planes' `[blocks, 1, 1, 1]` F32 block scales, each present exactly when its plane is E4M3. A slot
+/// of [`NO_SLOT`] writes nothing.
 ///
 /// The planes' element type decides the write. Dense planes, BF16, F16 or F32 in both, receive
 /// the rows rounded once into their type, to nearest even, both planes in one launch: planes of
@@ -810,17 +813,16 @@ fn paged_formula(
 /// tensor's first element) or that differ in type, planes that are neither one dense type in
 /// both nor E4M3 in both, an E4M3 plane without its page scales, or the operator's refusal.
 pub fn kv_write_(
-    cache: &KvCache,
-    layer: usize,
     batch: &TokenBatch,
+    planes: (&Tensor, &Tensor),
+    flags: (&Tensor, &Tensor),
+    scales: (Option<&Tensor>, Option<&Tensor>),
     key: &Tensor,
     value: &Tensor,
 ) -> Result<()> {
     const OWNER: &str = KvWriteCall::OWNER;
 
-    let page = page_size(OWNER, batch, cache)?;
-    let planes = cache.layer(layer)?;
-    let (heads, head_dim) = plane_heads(OWNER, planes, page)?;
+    let (page, heads, head_dim) = plane_heads(OWNER, batch, planes)?;
     let row = [batch.tokens(), heads as usize, head_dim as usize];
 
     for (name, projection) in [("key", key), ("value", value)] {
@@ -878,8 +880,10 @@ pub fn kv_write_(
     // planes' type, and E4M3 planes are the quantizing write. Planes of two types, or of a type
     // that is neither, have no kernel that fills them and no reader that could interpret them.
     let dense = |dtype| matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
-    match (planes.key.dtype(), planes.value.dtype()) {
-        (DType::F8E4M3, DType::F8E4M3) => return write_scaled(planes, slots, page, key, value),
+    match (planes.0.dtype(), planes.1.dtype()) {
+        (DType::F8E4M3, DType::F8E4M3) => {
+            return write_scaled(planes, flags, scales, slots, page, key, value);
+        }
         (keys, values) if keys == values && dense(keys) => {}
         (keys, values) => {
             return Err(Error::shape(
@@ -897,6 +901,7 @@ pub fn kv_write_(
 
     compute(KvWriteCall {
         planes,
+        flags,
         slots,
         page,
         projections: (key, value),
@@ -906,7 +911,8 @@ pub fn kv_write_(
 /// A checked call of [`kv_write_`] into dense planes of one type: `projections` are the keys and
 /// the values written.
 struct KvWriteCall<'t> {
-    planes: &'t KvPlanes,
+    planes: (&'t Tensor, &'t Tensor),
+    flags: (&'t Tensor, &'t Tensor),
     slots: &'t Tensor,
     page: u32,
     projections: (&'t Tensor, &'t Tensor),
@@ -926,16 +932,13 @@ impl Fused for KvWriteCall<'_> {
     fn cpu(self) -> Result<()> {
         let Self {
             planes,
+            flags,
             slots,
             page,
             projections: (key, value),
-            ..
         } = self;
 
-        for (plane, flags, rows) in [
-            (&planes.key, &planes.key_initialized, key),
-            (&planes.value, &planes.value_initialized, value),
-        ] {
+        for (plane, flags, rows) in [(planes.0, flags.0, key), (planes.1, flags.1, value)] {
             // The kernel's store: each element rounded once, to nearest even, from its exact
             // value into the plane's type, which leaves a row of the plane's own type as it is.
             scatter_rows(plane, slots, &rows.to_dtype(plane.dtype())?)?;
@@ -947,6 +950,7 @@ impl Fused for KvWriteCall<'_> {
     fn launch(self) -> Result<()> {
         let Self {
             planes,
+            flags,
             slots,
             projections: (key, value),
             ..
@@ -955,20 +959,22 @@ impl Fused for KvWriteCall<'_> {
         ops::call::<KvWrite>(kv::Args {
             key: ops::operand(key)?,
             value: ops::operand(value)?,
-            key_cache: ops::operand(&planes.key)?,
-            value_cache: ops::operand(&planes.value)?,
+            key_cache: ops::operand(planes.0)?,
+            value_cache: ops::operand(planes.1)?,
             slots: ops::operand(slots)?,
-            key_initialized: ops::operand(&planes.key_initialized)?,
-            value_initialized: ops::operand(&planes.value_initialized)?,
+            key_initialized: ops::operand(flags.0)?,
+            value_initialized: ops::operand(flags.1)?,
         })?;
         Ok(())
     }
 }
 
-/// The quantizing write into E4M3 planes: one launch per plane, each with the page scales its
-/// reader multiplies back.
+/// The quantizing write into E4M3 `planes`, with their `flags` and `scales`: one launch per
+/// plane, each with the block scales its reader multiplies back.
 fn write_scaled(
-    planes: &KvPlanes,
+    planes: (&Tensor, &Tensor),
+    flags: (&Tensor, &Tensor),
+    scales: (Option<&Tensor>, Option<&Tensor>),
     slots: &Tensor,
     page: u32,
     key: &Tensor,
@@ -977,24 +983,12 @@ fn write_scaled(
     let (tokens, heads, head_dim) = key.dims3()?;
 
     for (name, plane, scale, flags, source) in [
-        (
-            "key",
-            &planes.key,
-            &planes.key_scale,
-            &planes.key_initialized,
-            key,
-        ),
-        (
-            "value",
-            &planes.value,
-            &planes.value_scale,
-            &planes.value_initialized,
-            value,
-        ),
+        ("key", planes.0, scales.0, flags.0, key),
+        ("value", planes.1, scales.1, flags.1, value),
     ] {
         // A reader of an E4M3 plane multiplies by a scale this write must have stored, in the
         // reader's own buffer.
-        let scale = scale.as_ref().ok_or_else(|| {
+        let scale = scale.ok_or_else(|| {
             Error::shape(
                 ScaledWriteCall::OWNER,
                 format!(

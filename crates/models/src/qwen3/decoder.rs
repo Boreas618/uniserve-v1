@@ -9,7 +9,6 @@
 //! residual None:     residual = hidden;            x = input_layernorm(hidden)
 //! residual Some(r):  x, residual = input_layernorm(hidden, r)       add, then normalize
 //! mixer:             hidden = self_attn(x)          q/k RMSNorm fused into the rotation
-//!                 or hidden = linear_attn(x)        a gated delta network over the slot's state
 //!                    x, residual = post_attention_layernorm(hidden, residual)
 //! feed-forward:      hidden = mlp(x)                gated MLP, or routed experts and a shared one
 //! ```
@@ -25,11 +24,10 @@
 use nn::family::{ExpertOrder, TextPlacement};
 use nn::functional::Rounding;
 use nn::modules::{
-    Attention, AttentionConfig, GateUp, GatedDeltaNet, GatedDeltaNetConfig, Mlp, MlpConfig, MoE,
-    QkNorm, QkvBias, QkvLinearConfig, QkvNames, RmsNorm, RmsNormConfig, SharedExpert,
-    SharedExpertConfig,
+    Attention, AttentionConfig, GateUp, Mlp, MlpConfig, MoE, QkNorm, QkvBias, QkvLinearConfig,
+    QkvNames, RmsNorm, RmsNormConfig, SharedExpert, SharedExpertConfig,
 };
-use nn::{ExpertExchange, KvCache, RecurrentState, Result, Split, Tensor, TokenBatch, VarBuilder};
+use nn::{ExpertExchange, Result, Split, Tensor, VarBuilder};
 
 use crate::qwen3::ID;
 use crate::qwen3::config::{Config, TextConfig};
@@ -38,8 +36,7 @@ use crate::qwen3::config::{Config, TextConfig};
 /// range patterns select (`docs/profiling.md`).
 pub const LAYER: &str = "models.qwen3.transformer.TransformerLayer";
 
-/// The profiler class of a layer's token mixer, at path `<layer>.self_attn` or
-/// `<layer>.linear_attn`.
+/// The profiler class of a layer's token mixer, at path `<layer>.self_attn`.
 pub const ATTENTION: &str = "models.qwen3.transformer.Attention";
 
 /// The profiler class of a layer's feed-forward block, at path `<layer>.mlp`.
@@ -78,14 +75,12 @@ pub(crate) fn stream_norm(text: &TextConfig) -> RmsNormConfig {
 
 /// One decoder layer, its modules named as the checkpoint names them.
 ///
-/// A layer mixes its tokens with `self_attn` or with `linear_attn`, and feeds them forward
-/// through `mlp` or through `experts` (with `shared_expert` beside them when the checkpoint
-/// has one): exactly one of each pair is loaded, as the references construct one of each
-/// (`qwen3_next.py:525-560`).
+/// A layer mixes its tokens with `self_attn` and feeds them forward through `mlp` or through
+/// `experts` (with `shared_expert` beside them when the checkpoint has one): exactly one of the
+/// pair is loaded, as the references construct one (`qwen3_next.py:525-560`).
 pub struct DecoderLayer {
     input_layernorm: RmsNorm,
-    self_attn: Option<Attention>,
-    linear_attn: Option<GatedDeltaNet>,
+    self_attn: Attention,
     post_attention_layernorm: RmsNorm,
     mlp: Option<Mlp>,
     experts: Option<MoE>,
@@ -99,7 +94,8 @@ impl DecoderLayer {
     /// states: its rank of the tensor-parallel group, its attention exchanging its rows over the
     /// Ulysses sequence split ([`nn::family::SequenceSplit::WHOLE`] for none).
     ///
-    /// `linear` loads a gated delta network as the mixer in place of attention. `routed` loads
+    /// `linear` states a layer whose mixer is a gated delta network, which is refused: its
+    /// recurrent state is a context of the model package that computes it. `routed` loads
     /// routed experts (and the shared expert the configuration states) in place of the dense
     /// MLP, held at the placement's share of them (its window of the expert group's slots, or
     /// of the tensor group's when that group holds whole experts). `stack` is the layer's index
@@ -109,7 +105,7 @@ impl DecoderLayer {
     ///
     /// # Errors
     ///
-    /// A linear layer or a routed layer of a configuration that states neither network, a
+    /// A linear layer, a routed layer of a configuration that states no routed experts, a
     /// module the loader refuses, or a split that does not divide what it shards.
     pub fn load(
         config: &Config,
@@ -124,20 +120,14 @@ impl DecoderLayer {
         let norm = stream_norm(text);
         let refuse = |missing: &str| ID.config(format!("{} states no {missing}", vb.path()));
 
-        let (self_attn, linear_attn) = if linear {
-            let network = text
-                .gated_delta_net
-                .ok_or_else(|| refuse("gated delta network"))?;
-            let network = GatedDeltaNetConfig {
-                split: tensor,
-                ..network
-            };
-
-            (
-                None,
-                Some(GatedDeltaNet::load(&network, vb.pp("linear_attn"))?),
-            )
-        } else {
+        if linear {
+            return Err(ID.config(format!(
+                "{} mixes its tokens with a gated delta network, whose state the layer computed \
+                 over its rows alone does not keep",
+                vb.path()
+            )));
+        }
+        let self_attn = {
             let attention = AttentionConfig {
                 qkv: QkvLinearConfig {
                     hidden: text.hidden_size,
@@ -167,7 +157,7 @@ impl DecoderLayer {
                 sequence,
             };
 
-            (Some(Attention::load(&attention, vb.pp("self_attn"))?), None)
+            Attention::load(&attention, vb.pp("self_attn"))?
         };
 
         let (mlp, routed_experts, shared_expert) = if routed {
@@ -197,19 +187,12 @@ impl DecoderLayer {
         Ok(Self {
             input_layernorm: RmsNorm::load(&norm, vb.pp("input_layernorm"))?,
             self_attn,
-            linear_attn,
             post_attention_layernorm: RmsNorm::load(&norm, vb.pp("post_attention_layernorm"))?,
             mlp,
             experts: routed_experts,
             shared_expert,
             path: vb.path().to_owned(),
         })
-    }
-
-    /// Whether the layer's mixer is a gated delta network, which reads the recurrent state
-    /// and not the key/value cache.
-    pub const fn is_linear(&self) -> bool {
-        self.linear_attn.is_some()
     }
 
     /// The layer's routed experts, when it routes.
@@ -220,59 +203,6 @@ impl DecoderLayer {
     /// The layer's module path in the checkpoint.
     pub fn path(&self) -> &str {
         &self.path
-    }
-
-    /// The layer over the rows of `batch`: `(hidden, residual)`, the feed-forward output and
-    /// the residual stream it is not yet added to.
-    ///
-    /// `hidden` is `[tokens, hidden]`, with the stream it is not yet added to (`None` for a
-    /// stack's first layer, whose `hidden` becomes the stream). `rope` is the forward's
-    /// `(cos, sin)` factor tables. An attention layer writes its keys and values into layer
-    /// `ordinal` of `cache` and attends them; a linear layer reads and advances recurrent
-    /// layer `ordinal` of `state`. `exchange` is the expert group's exchange, lent when the
-    /// layer's experts are split over one.
-    ///
-    /// # Errors
-    ///
-    /// A linear layer run without a state, or tensors a module refuses.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tensors a decoder layer reads and the state execution lends it"
-    )]
-    pub fn forward(
-        &self,
-        hidden: &Tensor,
-        residual: Option<&Tensor>,
-        rope: (&Tensor, &Tensor),
-        batch: &TokenBatch,
-        cache: Option<&KvCache>,
-        state: Option<&RecurrentState>,
-        exchange: Option<&ExpertExchange>,
-        ordinal: usize,
-    ) -> Result<(Tensor, Tensor)> {
-        nn::profiler::range(LAYER, &self.path, || {
-            let (normalized, residual) = self.normalize(hidden, residual)?;
-
-            let mixed = match (&self.self_attn, &self.linear_attn) {
-                (Some(attention), _) => {
-                    let cache = cache.ok_or_else(|| ID.unlent(&self.path, "key/value cache"))?;
-
-                    nn::profiler::range(ATTENTION, &format!("{}.self_attn", self.path), || {
-                        attention.forward_paged(&normalized, Some(rope), batch, cache, ordinal)
-                    })?
-                }
-                (None, Some(network)) => {
-                    let state = state.ok_or_else(|| ID.unlent(&self.path, "recurrent state"))?;
-
-                    nn::profiler::range(ATTENTION, &format!("{}.linear_attn", self.path), || {
-                        network.forward(&normalized, batch, state, ordinal)
-                    })?
-                }
-                (None, None) => return Err(ID.unlent(&self.path, "token mixer")),
-            };
-
-            self.feed_forward(&mixed, &residual, batch.live_tokens.as_ref(), exchange)
-        })
     }
 
     /// The layer over rows that attend as the variable-length sequences `offsets` names, with
@@ -296,10 +226,7 @@ impl DecoderLayer {
         nn::profiler::range(LAYER, &self.path, || {
             let (normalized, residual) = self.normalize(hidden, residual)?;
 
-            let attention = self
-                .self_attn
-                .as_ref()
-                .ok_or_else(|| ID.unlent(&self.path, "attention over its own rows"))?;
+            let attention = &self.self_attn;
             let mixed =
                 nn::profiler::range(ATTENTION, &format!("{}.self_attn", self.path), || {
                     attention.forward_varlen(

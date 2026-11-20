@@ -19,7 +19,8 @@
 //!   tier read and write.
 //!
 //! A model reads and writes none of this directly: the runner that holds the cache lends it for
-//! a forward as `nn::KvPlanes` and page-table tensors, external tensors over this memory.
+//! a forward as the blocks of the model's appended context ([`Blocks`]): every layer's planes,
+//! external tensors over this memory, and the rows' block tables.
 //!
 //! ## Two forms
 //!
@@ -64,6 +65,7 @@
 //! column of a shadow forward, which its runner numbers over the scratch set's pages, holds
 //! `nn::NO_SLOT` where a token writes nothing, as the slot column of a served batch does.
 
+mod blocks;
 pub(crate) mod host;
 pub(crate) mod info;
 pub(crate) mod layout;
@@ -76,11 +78,11 @@ mod tables;
 use std::sync::Arc;
 
 use self::info::PrefixCacheInfo;
-use nn::{KvCache, KvPlanes};
 use platform::{DeviceId, Event, Stream};
 use storage::runtime::Run;
 use tensor::{DType, Tensor};
 
+pub use self::blocks::Blocks;
 use self::host::{HostPage, HostTier};
 pub use self::layout::{CacheLayout, Checkpoint, GroupLayout};
 use self::planes::Planes;
@@ -337,40 +339,6 @@ impl KvCacheMemory {
             .ok_or_else(|| Error::Invalid("the cache keeps no draft group".into()))
     }
 
-    /// The planes of attention group `group`'s layers, in model order: each layer's keys and
-    /// values `[units, block_size, kv_heads, head_dim]` in the group's stored type, its flags
-    /// `[units, 1, 1, 1]` U8, for an FP8 cache its scales `[units, 1, 1, 1]` F32, and for a
-    /// cache that keeps index keys its index keys `[units, block_size / ratio, width]` in the
-    /// group's compute type. A page id of the group is a unit id.
-    ///
-    /// The tensors are over the cache's memory: they are used only while the cache lives.
-    ///
-    /// # Errors
-    ///
-    /// A group that is no attention group of the cache.
-    pub fn planes(&self, group: usize) -> Result<Vec<KvPlanes>> {
-        let layout = self.attention(group)?;
-
-        (0..layout.layers.len())
-            .map(|layer| self.planes.layer(layout, layer))
-            .collect()
-    }
-
-    /// The planes of the draft group's layers, in the drafter's order, as its attention reads
-    /// them: pages of `block_size / span` tokens, `[span · units, …]`, page `c · units + u`
-    /// holding the `c`-th run of the draft page in unit `u`.
-    ///
-    /// # Errors
-    ///
-    /// A cache that keeps no draft group.
-    pub(crate) fn draft_planes(&self) -> Result<Vec<KvPlanes>> {
-        let (layout, span) = self.draft()?;
-
-        (0..layout.layers.len())
-            .map(|layer| self.planes.draft_layer(layout, layer, span))
-            .collect()
-    }
-
     /// The pooled page table of attention group `group`, `[slots + 1, width]` U32: row `s - 1`
     /// of request slot `s` names the unit of each of its logical pages, and the last row, the
     /// padding row, and every page a slot does not hold name unit 0. A forward gathers its
@@ -412,37 +380,33 @@ impl KvCacheMemory {
         }
     }
 
-    /// Attention group `group` as a forward is lent it: `block_tables` is the batch's rows
-    /// gathered from [`Self::page_table`], `[rows, width]` U32.
+    /// Attention group `group` as a forward is lent it ([`Blocks`]): every layer's planes over
+    /// the group's blocks, a block being a unit, with `tables`, the rows' blocks gathered from
+    /// [`Self::page_table`] (`[rows, width]` U32), and the attention workspace.
+    ///
+    /// The planes are over the cache's memory: they are used only while the cache lives.
     ///
     /// # Errors
     ///
     /// A group that is no attention group of the cache.
-    pub(crate) fn lend(&self, group: usize, block_tables: Tensor) -> Result<KvCache> {
-        Ok(KvCache {
-            block_tables,
-            page_size: self.attention(group)?.block_size,
-            layers: self.planes(group)?,
-            workspace: self.workspace()?,
-        })
+    pub fn lend(&self, group: usize, tables: Tensor) -> Result<Blocks> {
+        let layout = self.attention(group)?;
+        self.planes.blocks(layout, tables, self.workspace()?)
     }
 
-    /// The draft cache as a drafter's forward is lent it: `block_tables` names, per row, the
-    /// drafter's pages ([`Self::draft_planes`]), which a speculative step states from the
-    /// draft group's entries of the rank's device block table.
+    /// The draft group as a drafter's forward is lent it: `tables` names, per row, the
+    /// drafter's blocks, which a speculative step states from the draft group's entries of the
+    /// rank's device block table. Its blocks hold `block_size / span` positions, `[span · units,
+    /// …]` of each layer, block `c · units + u` holding the `c`-th run of the draft page in unit
+    /// `u`.
     ///
     /// # Errors
     ///
     /// A cache that keeps no draft group.
-    pub(crate) fn lend_draft(&self, block_tables: Tensor) -> Result<KvCache> {
+    pub(crate) fn lend_draft(&self, tables: Tensor) -> Result<Blocks> {
         let (layout, span) = self.draft()?;
-
-        Ok(KvCache {
-            block_tables,
-            page_size: layout.block_size / span,
-            layers: self.draft_planes()?,
-            workspace: self.workspace()?,
-        })
+        self.planes
+            .draft_blocks(layout, span, tables, self.workspace()?)
     }
 
     /// The cache as the rank reports it to the engine: its layout, units, plane runs and
@@ -1028,19 +992,15 @@ impl KvCacheMemory {
         self.scratch.as_ref().map_or(0, ScratchPages::pages)
     }
 
-    /// The planes of attention group `group`'s layers over the scratch pages, in the shape
-    /// [`Self::planes`] has with the set's pages in place of the pool's units.
+    /// Attention group `group` over the scratch pages, in the shape [`Self::lend`] lends it with
+    /// the set's pages in place of the pool's units and `tables` its rows' pages.
     ///
     /// # Errors
     ///
     /// A cache whose scratch pages are not open, or a group that is no attention group.
-    pub(crate) fn scratch_planes(&self, group: usize) -> Result<Vec<KvPlanes>> {
+    pub(crate) fn lend_scratch(&self, group: usize, tables: Tensor) -> Result<Blocks> {
         let layout = self.attention(group)?;
-        let scratch = self.scratch()?;
-
-        (0..layout.layers.len())
-            .map(|layer| scratch.layer(layout, layer))
-            .collect()
+        self.scratch()?.blocks(layout, tables, self.workspace()?)
     }
 
     /// The scratch set's page table, `[pages, width]` U32, for every attention group: row `i`
@@ -1145,7 +1105,8 @@ impl KvCacheMemory {
 
 #[cfg(test)]
 mod tests {
-    use nn::family::{StateField, StateShape};
+    use crate::memory::context::Extent;
+    use crate::memory::context::StateField;
     use proto::request::PrefixCacheDtype;
 
     use super::*;
@@ -1160,17 +1121,17 @@ mod tests {
     /// of two layers and a drafter of one layer, over sixteen units, a state region of eight
     /// checkpoints, two request slots and rows of four pages.
     fn config() -> KvCacheConfig {
-        let state = StateShape {
-            layers: 2,
-            fields: vec![StateField {
+        let state = vec![
+            vec![StateField {
                 name: "state",
                 dtype: DType::U8,
                 dims: vec![40],
                 stepwise: false,
-                rows: nn::family::StateRows::Whole,
-            }],
-        };
-        let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::Float8E4m3Fn, &[state])
+                extent: Extent::Whole,
+            }];
+            2
+        ];
+        let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::Float8E4m3Fn, &state)
             .and_then(|layout| layout.with_draft(1, 1, 4))
             .expect("a hybrid layout with a draft group");
 
@@ -1242,30 +1203,29 @@ mod tests {
         );
 
         // The attention group: one column per layer, FP8 with a scale and a flag per unit.
-        let planes = cache.planes(0)?;
-        assert_eq!(planes.len(), 2);
-        for layer in &planes {
-            assert_eq!(layer.key.dims(), [16, 4, 1, 4]);
-            assert_eq!(layer.value.dims(), [16, 4, 1, 4]);
-            assert_eq!(layer.key.dtype(), DType::F8E4M3);
-            assert_eq!(layer.key_initialized.dims(), [16, 1, 1, 1]);
-            assert_eq!(layer.key_initialized.dtype(), DType::U8);
-            let scale = layer
-                .value_scale
-                .as_ref()
-                .expect("an FP8 cache states scales");
+        let blocks = cache.lend(0, cache.page_table(0)?)?;
+        assert_eq!((blocks.block_size, blocks.layers()), (4, 2));
+        for layer in 0..2 {
+            let (key, value) = blocks.planes(layer)?;
+            assert_eq!(key.dims(), [16, 4, 1, 4]);
+            assert_eq!(value.dims(), [16, 4, 1, 4]);
+            assert_eq!(key.dtype(), DType::F8E4M3);
+            let (key_initialized, _) = blocks.flags(layer)?;
+            assert_eq!(key_initialized.dims(), [16, 1, 1, 1]);
+            assert_eq!(key_initialized.dtype(), DType::U8);
+            let scale = blocks.scales(layer)?.1.expect("an FP8 cache states scales");
             assert_eq!(
                 (scale.dims(), scale.dtype()),
                 (&[16, 1, 1, 1][..], DType::F32)
             );
         }
 
-        // The draft group: one layer over the two columns of a unit, pages of an attention
-        // page's tokens.
-        let draft = cache.draft_planes()?;
-        assert_eq!(draft.len(), 1);
-        assert_eq!(draft[0].key.dims(), [2 * 16, 4, 1, 4]);
-        assert_eq!(draft[0].key_initialized.dims(), [2 * 16, 1, 1, 1]);
+        // The draft group: one layer over the two columns of a unit, blocks of an attention
+        // block's positions.
+        let draft = cache.lend_draft(cache.page_table(0)?)?;
+        assert_eq!((draft.block_size, draft.layers()), (4, 1));
+        assert_eq!(draft.planes(0)?.0.dims(), [2 * 16, 4, 1, 4]);
+        assert_eq!(draft.flags(0)?.0.dims(), [2 * 16, 1, 1, 1]);
 
         // The pooled table and the workspace.
         let table = cache.page_table(0)?;
@@ -1278,12 +1238,7 @@ mod tests {
 
         // The draft and state groups have no pooled table and no attention planes.
         assert!(cache.page_table(1).is_err());
-        assert!(cache.planes(2).is_err());
-
-        // What a forward is lent.
-        let lent = cache.lend(0, cache.page_table(0)?)?;
-        assert_eq!((lent.page_size, lent.layers.len()), (4, 2));
-        assert_eq!(cache.lend_draft(cache.page_table(0)?)?.page_size, 4);
+        assert!(cache.lend(2, cache.page_table(0)?).is_err());
         Ok(())
     }
 
@@ -1293,10 +1248,10 @@ mod tests {
         let mut cache = KvCacheMemory::meta(two_groups())?;
 
         for group in 0..2 {
-            assert_eq!(cache.planes(group)?.len(), 2);
+            assert_eq!(cache.lend(group, cache.page_table(group)?)?.layers(), 2);
             assert_eq!(cache.page_table(group)?.dims(), [3, 4]);
         }
-        assert!(cache.draft_planes().is_err());
+        assert!(cache.lend_draft(cache.page_table(0)?).is_err());
 
         // The groups' rows are apart: slot 1 holds other units in each.
         let changes = [allocated(1, 0, &[3, 4]), allocated(1, 1, &[9])].concat();
@@ -1457,15 +1412,15 @@ mod tests {
     fn scratch_pages_have_the_caches_page_shape() -> Result<()> {
         let mut cache = KvCacheMemory::meta(two_groups())?;
         assert_eq!(cache.scratch_capacity(), 0);
-        assert!(cache.scratch_planes(0).is_err());
+        assert!(cache.lend_scratch(0, cache.page_table(0)?).is_err());
 
         cache.open_scratch(12, None)?;
         assert_eq!(cache.scratch_capacity(), 12);
         assert!(cache.open_scratch(12, None).is_err());
 
-        let planes = cache.scratch_planes(1)?;
-        assert_eq!(planes.len(), 2);
-        assert_eq!(planes[0].key.dims(), [12, 4, 1, 4]);
+        let blocks = cache.lend_scratch(1, cache.scratch_table()?)?;
+        assert_eq!(blocks.layers(), 2);
+        assert_eq!(blocks.planes(0)?.0.dims(), [12, 4, 1, 4]);
 
         // A table row for every page of the set, as wide as the set or the pooled tables.
         let width = cache.config().width.min(12) as usize;
@@ -1538,7 +1493,10 @@ mod tests {
             ops::meta().location()
         );
         assert!(cache.mapped_bytes() > 0);
-        assert_eq!(cache.planes(0)?[1].key.dims(), [16, 4, 1, 4]);
+        assert_eq!(
+            cache.lend(0, cache.page_table(0)?)?.planes(1)?.0.dims(),
+            [16, 4, 1, 4]
+        );
 
         cache.set_regions(regions(2))?;
         cache.apply(&allocated(1, 0, &[3, 4]), Some(&stream))?;
@@ -1583,7 +1541,7 @@ mod tests {
         assert_eq!(device_row, cache.host_table(0)?[..4]);
 
         // A unit a forward initialized is reset when the buffer pool gives it again.
-        let flags = cache.planes(0)?[0].key_initialized.clone();
+        let flags = cache.lend(0, cache.page_table(0)?)?.flags(0)?.0;
         let unit = |unit: u64| -> Result<u8> {
             let mut flag = [0_u8; 1];
             // SAFETY: the flag of `unit` in column 0 is one byte of the cache's flag storage,
@@ -1700,12 +1658,14 @@ mod tests {
             stream.synchronize()?;
             Ok(copied)
         };
-        for (layer, planes) in cache.scratch_planes(0)?.iter().enumerate() {
+        let blocks = cache.lend_scratch(0, cache.scratch_table()?)?;
+        for layer in 0..blocks.layers() {
+            let ((key, value), (key_initialized, value_initialized)) =
+                (blocks.planes(layer)?, blocks.flags(layer)?);
             let layer = layer as u32;
-            for (field, values, flags) in [
-                (0, &planes.key, &planes.key_initialized),
-                (1, &planes.value, &planes.value_initialized),
-            ] {
+            for (field, values, flags) in
+                [(0, &key, &key_initialized), (1, &value, &value_initialized)]
+            {
                 assert!(
                     read(values, PAGES as usize * plane)? == pattern(field, layer),
                     "field {field} of layer {layer} differs in the scratch pages"

@@ -24,8 +24,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::runner::model::TextModel;
 use nn::WeightKey;
-use nn::family::TextModel;
 use service::lock;
 
 use super::{Target, WeightBinding};

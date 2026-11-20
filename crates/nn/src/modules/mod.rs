@@ -14,7 +14,6 @@ mod codec;
 mod conv;
 mod embedding;
 mod frame;
-mod gated_delta_net;
 mod head;
 mod linear;
 mod mlp;
@@ -24,7 +23,6 @@ mod rotary;
 
 pub use attention::{Attention, AttentionConfig, QkNorm};
 pub use embedding::{Embedding, EmbeddingConfig};
-pub use gated_delta_net::{GatedDeltaNet, GatedDeltaNetConfig};
 mod timestep;
 pub mod ulysses;
 mod vocoder;

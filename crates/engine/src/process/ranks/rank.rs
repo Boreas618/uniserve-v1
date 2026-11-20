@@ -32,6 +32,7 @@ pub(crate) mod report;
 pub(crate) mod text;
 pub(crate) mod video;
 
+use crate::runner::model::TextModel;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -43,7 +44,7 @@ use crate::runner::causal_lm::experts::{JoinHook, Member};
 use crate::runner::thread_pool::ThreadPool;
 use anyhow::{Context as _, Result, bail};
 use nn::Split;
-use nn::family::{ExpertOrder, Family, Model, Projection, SequenceSplit, TextModel, TextPlacement};
+use nn::family::{ExpertOrder, Family, Model, Projection, SequenceSplit, TextPlacement};
 use platform::DeviceId;
 use proto::config::{
     BlockConfig, EngineArgs, SequenceParallel, WorkerGroupConfig, WorkerGroupRole,
@@ -818,7 +819,10 @@ impl ModelRunner {
         // mesh. A model package serves the checkpoint as its export declares it stored, and no
         // other precision policy.
         let architecture = crate::package::architecture(&opened)?;
-        nn::quantization::own_representation(&architecture, &self.engine_config().model.quantization)?;
+        nn::quantization::own_representation(
+            &architecture,
+            &self.engine_config().model.quantization,
+        )?;
         let placement = self.mapping.text_placement(drafts)?;
         let package = self.engine_config().package.as_ref();
         let module = package.map(crate::package::module).transpose()?;
@@ -829,22 +833,27 @@ impl ModelRunner {
         Ok(crate::package::load(
             module.as_ref(),
             (&architecture, &self.family.request),
-            (&opened, crate::package::mesh(&placement, self.union.is_some()), experts),
+            (
+                &opened,
+                crate::package::mesh(&placement, self.union.is_some()),
+                experts,
+            ),
             &loader,
             &crate::probes::module_functions(package),
         )?)
     }
 
-    /// The draft cache of the drafter this rank's checkpoint carries, as a placement that loads
-    /// it holds it (`nn::Drafter::cache`): what the rank's cache lays out whether or not the
-    /// deployment speculates, so a kernel generation of other drafts verifies over it in place.
+    /// The context of the drafter this rank's checkpoint carries, as a placement that loads it
+    /// holds it ([`crate::memory::context::draft_pages`]), `(layers, kv_heads, head_dim,
+    /// index_keys)`: what the rank's cache lays out whether or not the deployment speculates, so
+    /// a kernel generation of other drafts verifies over it in place.
     /// `None` for a checkpoint that carries no drafter, and for one whose drafter this rank's
     /// placement does not load, which no generation speculates with either.
     ///
     /// # Errors
     ///
     /// A checkpoint that cannot be read, or a media checkpoint.
-    pub(crate) fn drafter_cache(&self) -> Result<Option<nn::family::CacheShape>> {
+    pub(crate) fn drafter_cache(&self) -> Result<Option<crate::memory::context::KeyValues>> {
         if !matches!(self.family.model, Model::Text) {
             bail!(
                 "{} is a media model, which keeps no draft cache",
@@ -856,7 +865,7 @@ impl ModelRunner {
         // model that computes no draft function states none.
         let drafts = self.engine_config().speculative.num_draft_tokens.max(1);
         match self.load_drafting(&nn::MetaWeights::new(), &self.experts(), drafts) {
-            Ok(model) => Ok(model.drafter().map(|drafter| drafter.cache())),
+            Ok(model) => Ok(crate::memory::context::draft_pages(&model.contexts())),
             Err(why) => {
                 tracing::info!(
                     why = format!("{why:#}"),

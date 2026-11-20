@@ -35,7 +35,7 @@
 //! | [`Column::Points`] | I32 `[R]` | the span a verification accepted | `0` |
 //! | [`Column::LiveTokens`] | U32 `[1]` | the tokens the batch itself holds | |
 //! | [`Column::NextContext`] | U32 `[R, w]` | where the `w` token ids its slot's next row continues from lie in the id history | the row's own context |
-//! | [`Column::StateIndices`] | U32 `[R, D + 1]` | each row's slots of a stepwise state field (`nn::VerifySlots::state_indices`) | [`NO_SLOT`] |
+//! | [`Column::StateIndices`] | U32 `[R, D + 1]` | each row's slots of a stepwise state field (`nn::TokenBatch::state_indices`) | [`NO_SLOT`] |
 //!
 //! A runner that speculates lays out the columns of its verifications and of the drafter's
 //! forward behind them, which `speculation` states and fills. `D` is the drafts a verification
@@ -76,7 +76,7 @@
 //!
 //! ## Token ids
 //!
-//! A model whose layers read token ids (`nn::family::TextModel::token_history`) reads the `w`
+//! A model whose layers read token ids (`crate::runner::model::TextModel::token_history`) reads the `w`
 //! ids before each row's first token its history declares (`nn::TokenBatch::token_history`),
 //! which the request slots keep (`slots`). A forward reads them from its **id history**,
 //! `[w · rows + tokens]` U32: the context of each of the bucket's rows, gathered by its slot,
@@ -91,7 +91,7 @@
 //! ## Verify slots
 //!
 //! A runner that speculates over a model whose state keeps a slot per verified token
-//! (`nn::family::StateField::stepwise`) gives each request `Q = D + 1` slots of such a field
+//! (`crate::memory::context::StateField::stepwise`) gives each request `Q = D + 1` slots of such a field
 //! (`StateMemory`): request slot `s` owns its home row `s - 1` and the rows
 //! `slots + (s - 1)(Q - 1) .. slots + s(Q - 1)`. [`Column::StateIndices`] states them for each
 //! state row, its home row first ([`state_indices`]).
@@ -860,7 +860,7 @@ fn next_contexts(offsets: &[u32], width: u32) -> Vec<u32> {
 }
 
 /// Each state row's slots of a stepwise state field whose requests own `owned` slots each
-/// (`nn::VerifySlots::state_indices`; module documentation, verify slots), `[homes, owned]`
+/// (`nn::TokenBatch::state_indices`; module documentation, verify slots), `[homes, owned]`
 /// row-major, for a runner of `slots` request slots.
 ///
 /// `homes` holds each row's home row (`slot_row` of its request slot), or [`NO_SLOT`] for a

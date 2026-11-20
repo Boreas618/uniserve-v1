@@ -163,7 +163,7 @@ pub(crate) trait ModelLoad: Send + Sync {
         &self,
         target: &Target,
         weights: &dyn nn::RetainedWeights,
-    ) -> std::result::Result<Arc<dyn nn::family::TextModel>, String>;
+    ) -> std::result::Result<Arc<dyn crate::runner::model::TextModel>, String>;
 
     /// The routed expert layers this rank's model holds, by module path, each with the experts its
     /// router names. A model without routed experts states none.

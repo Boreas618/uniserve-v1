@@ -1,6 +1,6 @@
 //! `CausalLmRunner`: the runner of every causal language model.
 //!
-//! The runner holds its model through `nn::family::TextModel` and never names a concrete one.
+//! The runner holds its model through `crate::runner::model::TextModel` and never names a concrete one.
 //! It owns the input tensors its forwards read, the request slots' device state and the
 //! sampler over it, and its [`Graphs`]; it borrows the key/value cache and the recurrent state
 //! as tensors their owners lend.
@@ -12,10 +12,10 @@
 //! over the input tensors alone:
 //!
 //! ```text
-//! pooled page tables [slots + 1, width] ─ index_select(slot rows) → KvCache::block_tables
+//! pooled page tables [slots + 1, width] ─ index_select(slot rows) → Blocks::block_tables
 //! next input tokens  [slots + 1, …]     ─ index_select(slot rows) → a decode's input ids
 //! contexts           [slots + 1, w]     ─ index_select(slot rows) → TokenBatch::token_history
-//! accepted counts    [slots + 1]        ─ index_select(slot rows) → VerifySlots::num_accepted
+//! accepted counts    [slots + 1]        ─ index_select(slot rows) → TokenBatch::num_accepted
 //! input ids                             → embed_input_ids         → hidden [tokens, hidden]
 //! hidden, batch, cache, state           → forward                 → hidden [tokens, hidden]
 //! hidden                                ─ index_select(logits rows) → compute_logits
@@ -38,8 +38,8 @@
 //! forward embeds and the `w` ids before each row its history declares, which its slot keeps
 //! and the forward advances to the row's last `w` (`columns`, token ids). A runner that
 //! speculates over a
-//! model whose state keeps a slot per verified token (`nn::family::StateField::stepwise`) lends
-//! every forward its state rows' verify slots (`nn::VerifySlots`; `columns`, verify slots):
+//! model whose state keeps a slot per verified token (`crate::memory::context::StateField::stepwise`) lends
+//! every forward its state rows' verify slots (`nn::TokenBatch::state_indices`; `columns`, verify slots):
 //! their slots, which an input column states, and how many tokens of their slots' last steps
 //! stand, which the slots keep. A forward of a prompt or a decode leaves one standing, and a
 //! verification its accepted tokens (`speculation`). A paired forward advances neither.
@@ -166,9 +166,9 @@
 //! its samples agree with and commits them, and the drafter's, which writes the draft cache
 //! and proposes each row's next drafts. Nothing is read back between them: what the second
 //! graph and the completion read of the first is kept in the runner's memory. A drafter whose
-//! layers keep a state (`nn::Drafter::state_layers`) is lent its live rows by each of its forwards,
+//! layers keep a state (`crate::runner::model::Drafter::state_layers`) is lent its live rows by each of its forwards,
 //! and every proposal is the argmax of the model's head over the drafter's own read of its
-//! output (`nn::Drafter::logits_rows`).
+//! output (`crate::runner::model::Drafter::logits_rows`).
 
 mod columns;
 pub(crate) mod experts;
@@ -190,8 +190,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, Phase, Shape as BatchShape, TimingCounters, Variant};
-use nn::family::{StateField, StateShape, TextModel};
-use nn::{KvCache, RecurrentState, TokenBatch, VerifySlots};
+use nn::TokenBatch;
 use platform::{Event, Stream};
 use proto::module::commit::COMMIT_FIELDS;
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE};
@@ -205,12 +204,14 @@ use self::readback::{Pending, Readback};
 use self::slots::Slots;
 use self::speculation::{DraftPool, DraftTable, Entry, Kept, Speculation};
 use crate::memory::buffers::BufferMemory;
-use crate::memory::cache::{CacheLayout, scratch};
+use crate::memory::cache::{Blocks, CacheLayout, scratch};
+use crate::memory::context::{self, StateField, state_layers};
 use crate::memory::state::{StateConfig, StateMemory, Tensors as StateTensors, layer_fields};
 use crate::memory::tables::{BlockCopy, BlockTables, Change};
 use crate::runner::DeviceCopy;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
+use crate::runner::model::{Buffers, TextModel};
 use crate::runner::policy::{self, Decision, Policy};
 use crate::runner::sampler::{self, Sampler, SamplerConfig};
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
@@ -286,10 +287,7 @@ pub enum PageWork<'a> {
     BeforeShadow(&'a Batch, &'a [u32]),
 }
 
-/// The buffers of a recurrent state, as `nn::RecurrentState` lays them out: one entry per
-/// recurrent layer, in the model's order of them, each the layer's fields as `[slots, …]`
-/// tensors.
-pub(crate) type StateBuffers = Vec<Vec<Tensor>>;
+pub(crate) use crate::runner::model::StateBuffers;
 
 /// The seam through which the rank's cache issues a batch's page work on the runner's stream
 /// ([`CausalLmRunner::set_page_work`]).
@@ -308,7 +306,7 @@ pub struct CausalLmRunner {
     sampler: Sampler,
     /// The model's attention groups, as the cache lends them: each group's `block_tables` is
     /// the group's pooled page table.
-    cache: Vec<KvCache>,
+    cache: Vec<Blocks>,
     /// The live and the checkpoint buffers of the recurrent state, when the model keeps one.
     state: Option<(StateBuffers, StateBuffers)>,
     /// The rank's recurrent state, which a shape of other drafts or buckets lays out anew and
@@ -321,7 +319,7 @@ pub struct CausalLmRunner {
     page_work: Option<PageWorkHook>,
     /// The scratch page set of paired forwards, group for group as `cache`; empty for a
     /// runner that was lent none.
-    scratch: Vec<KvCache>,
+    scratch: Vec<Blocks>,
     /// Whether the prepared inputs are a paired forward's: the forward then computes over
     /// `scratch`. Set by [`CausalLmRunner::prepare_shadow_inputs`] and cleared by every other
     /// fill of the input block, so no capture and no replay computes over the scratch set.
@@ -352,7 +350,7 @@ pub struct CausalLmRunner {
     /// The draft cache as the rank's cache lends it, for a cache that lays one out
     /// ([`CausalLmRunner::set_draft_cache`]): what a shape that verifies drafts computes its
     /// drafter's forwards over, whether or not the serving shape speculates.
-    draft_cache: Option<KvCache>,
+    draft_cache: Option<Blocks>,
     /// The stream the graphs replay on; `None` for graphs that hold no device.
     stream: Option<Stream>,
     /// The feature buffer of prefills with image rows, for a runner lent one.
@@ -494,7 +492,7 @@ impl CausalLmRunner {
         // the runner has none of for a model whose layers or drafter keep a recurrent state, and
         // refuses: such a runner serves no refill, and a request whose draft cache lags verifies
         // without drafts.
-        let stateless = model.state_layers().is_empty()
+        let stateless = state_layers(&model.contexts()).is_empty()
             && model
                 .drafter()
                 .is_none_or(|drafter| drafter.state_layers().is_empty());
@@ -589,8 +587,8 @@ impl CausalLmRunner {
     ///   `slot` holding the pages of the request on that slot and the last row naming the
     ///   padding unit alone. A forward gathers its rows' tables from it.
     /// - `state` is the `(live, checkpoint)` buffers of the recurrent state, in the layout of
-    ///   `nn::RecurrentState`, for a model that keeps one: a buffer per field of every layer of
-    ///   the model's runs (`TextModel::state_layers`), the live buffer of a field that keeps a
+    ///   `crate::runner::model::Buffers`, for a model that keeps one: a buffer per field of every layer of
+    ///   the model's runs (`crate::memory::context::state_layers`), the live buffer of a field that keeps a
     ///   slot per verified token holding `drafts + 1` rows a request slot when the config
     ///   states drafts (`StateMemory`).
     ///
@@ -611,7 +609,7 @@ impl CausalLmRunner {
         config: CausalLmConfig,
         graphs: Graphs,
         stream: Option<Stream>,
-        cache: Vec<KvCache>,
+        cache: Vec<Blocks>,
         state: Option<(StateBuffers, StateBuffers)>,
     ) -> Result<Self> {
         for bucket in config.buckets.iter() {
@@ -748,11 +746,11 @@ impl CausalLmRunner {
     ///   of the draft pool's page size, and the workspace. Its `block_tables` is not read: a
     ///   forward states each row's pages as an input column.
     /// - `trail` is the trail buffers of the recurrent state, in the layout of
-    ///   `nn::RecurrentState::trail`, with a row for each token of the largest verification
+    ///   `crate::runner::model::Buffers`' trail, with a row for each token of the largest verification
     ///   bucket. A runner whose forwards lend verify slots keeps the state after each token in
     ///   its requests' slots, and is lent none.
-    /// - `drafter` is the live buffers of the drafter's state (`nn::Drafter::state_layers`), in the
-    ///   layout of `nn::RecurrentState::live`, a home row per request slot of each field
+    /// - `drafter` is the live buffers of the drafter's state (`crate::runner::model::Drafter::state_layers`), in the
+    ///   layout of `crate::runner::model::Buffers`' live buffers, a home row per request slot of each field
     ///   (`StateMemory::drafter`); `None` for a drafter that keeps no state. The drafter's
     ///   forwards are lent them and advance them in place.
     ///
@@ -767,7 +765,7 @@ impl CausalLmRunner {
     /// slots.
     pub fn set_draft_cache(
         &mut self,
-        draft: KvCache,
+        draft: Blocks,
         trail: Option<StateBuffers>,
         drafter: Option<StateBuffers>,
     ) -> Result<()> {
@@ -776,10 +774,10 @@ impl CausalLmRunner {
                 "a draft cache lent to a runner whose config states no draft pool".into(),
             ));
         };
-        if draft.page_size != pool.page {
+        if draft.block_size != pool.page {
             return Err(Error::Invalid(format!(
                 "a draft cache over pages of {} tokens, and the draft pool's are of {}",
-                draft.page_size, pool.page
+                draft.block_size, pool.page
             )));
         }
         if self.speculation.is_none() {
@@ -808,7 +806,7 @@ impl CausalLmRunner {
             .map(|bucket| bucket.tokens as usize)
             .max()
             .unwrap_or(0);
-        let runs = self.model.state_layers();
+        let runs = state_layers(&self.model.contexts());
         let layers: Vec<&[StateField]> = layer_fields(&runs).collect();
         let trails = !layers.is_empty() && self.slots.accepted().is_none();
 
@@ -961,7 +959,7 @@ impl CausalLmRunner {
         Ok(())
     }
 
-    /// Lends the scratch page set paired forwards compute over: one `KvCache` per attention
+    /// Lends the scratch page set paired forwards compute over: one `Blocks` per attention
     /// group, in the order and with the layers of the runner's cache, over the config's
     /// `scratch_pages` pages, whose `block_tables` is the set's own page table: `[pages, width]`
     /// U32, row `i` naming the pages `i, i + 1, …` of the set's planes and the set's last page
@@ -979,21 +977,21 @@ impl CausalLmRunner {
     ///
     /// [`Error::Invalid`] for a config that states no scratch pages, or a set that is not the
     /// cache's groups and layers over the config's page size and scratch pages.
-    pub(crate) fn set_scratch(&mut self, scratch: Vec<KvCache>) -> Result<()> {
+    pub(crate) fn set_scratch(&mut self, scratch: Vec<Blocks>) -> Result<()> {
         let pages = self.config.scratch_pages as usize;
         let same_groups = scratch.len() == self.cache.len()
             && scratch
                 .iter()
                 .zip(&self.cache)
-                .all(|(lent, group)| lent.layers.len() == group.layers.len());
+                .all(|(lent, group)| lent.layers() == group.layers());
 
         let tabled = scratch.iter().zip(&self.cache).all(|(lent, group)| {
-            let table = &lent.block_tables;
-            let width = pages.min(group.block_tables.dims().get(1).copied().unwrap_or(0));
+            let table = &lent.tables;
+            let width = pages.min(group.tables.dims().get(1).copied().unwrap_or(0));
 
             table.dims() == [pages, width]
                 && table.dtype() == DType::U32
-                && lent.page_size == self.config.page_size
+                && lent.block_size == self.config.page_size
         });
         if pages == 0 || !same_groups || !tabled {
             return Err(Error::Invalid(format!(
@@ -2005,41 +2003,46 @@ impl CausalLmRunner {
         })
     }
 
-    /// The attention groups of a forward: each group's page-table rows gathered by
+    /// The appended context of a forward: its group's page-table rows gathered by
     /// `table_rows`, from the pooled table of the serving cache or, in a paired forward, from
     /// the scratch set's table.
-    fn gathered_cache(&self, table_rows: &Tensor) -> Result<Vec<KvCache>> {
+    fn gathered_pages(&self, table_rows: &Tensor) -> Result<Blocks> {
         let groups = if self.paired.get() {
             &self.scratch
         } else {
             &self.cache
         };
 
-        groups
-            .iter()
-            .map(|group| {
-                Ok(KvCache {
-                    block_tables: group.block_tables.index_select(table_rows, 0)?,
-                    ..group.clone()
-                })
-            })
-            .collect()
+        // The model declares one appended context of its attention layers' keys and values
+        // (`crate::package::layout`), which the cache lays out as one attention group.
+        let [group] = groups.as_slice() else {
+            return Err(Error::Invariant(format!(
+                "a causal forward over {} attention groups, and the model's keys and values are \
+                 one context",
+                groups.len()
+            )));
+        };
+        Ok(group.gathered(table_rows)?)
     }
 
-    /// The verify slots of a forward's `rows` state rows (`nn::VerifySlots`): their slots, an
-    /// input column, and their slots' accepted counts, gathered by `slot_rows`, each row's row
-    /// of the slot state (the padding row for a row on no slot). `None` for a runner whose
-    /// forwards lend none.
-    fn verify_slots(&self, slot_rows: &Tensor, rows: usize) -> Result<Option<VerifySlots>> {
+    /// The request slots of a forward's `rows` state rows (`nn::TokenBatch::state_indices`):
+    /// their slots, an input column, and their slots' accepted counts, gathered by `slot_rows`,
+    /// each row's row of the slot state (the padding row for a row on no slot). `(None, None)`
+    /// for a runner whose forwards state none.
+    fn verify_slots(
+        &self,
+        slot_rows: &Tensor,
+        rows: usize,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let Some(accepted) = self.slots.accepted() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let owned = self.layout.drafts() + 1;
 
-        Ok(Some(VerifySlots {
-            state_indices: self.column(Column::StateIndices, (rows, owned))?,
-            num_accepted: accepted.index_select(slot_rows, 0)?,
-        }))
+        Ok((
+            Some(self.column(Column::StateIndices, (rows, owned))?),
+            Some(accepted.index_select(slot_rows, 0)?),
+        ))
     }
 
     /// Scores every token of a scoring bucket against its target: `[logprobs, ranks]`, then
@@ -2148,7 +2151,8 @@ impl Forward for CausalLmRunner {
 
         let slots = self.column(Column::Slots, rows)?;
         let slot_rows = self.column(Column::SlotRows, rows)?;
-        let cache = self.gathered_cache(&self.column(Column::TableRows, rows)?)?;
+        // The model's appended context of keys and values, its blocks over the rows' tables.
+        let pages = self.gathered_pages(&self.column(Column::TableRows, rows)?)?;
 
         // A decode row's input token is the one the step before it committed into its slot.
         let ids = if decode {
@@ -2173,6 +2177,14 @@ impl Forward for CausalLmRunner {
         let images = self.features.as_ref().filter(|_| !decode);
         let positions = self.column(Column::Positions, tokens)?;
 
+        // A batch's state rows are its attention rows.
+        let (state_indices, num_accepted) = match &self.state {
+            Some(_) => self.verify_slots(&slot_rows, rows)?,
+            None => (None, None),
+        };
+        let query_offsets = self.column(Column::QueryOffsets, rows + 1)?;
+        let seq_lens = self.column(Column::SeqLens, rows)?;
+        let stateful = self.state.is_some();
         let batch = TokenBatch {
             token_ids: contexts.as_ref().map(|_| ids.clone()),
             token_history: contexts.clone(),
@@ -2186,8 +2198,10 @@ impl Forward for CausalLmRunner {
             },
             positions,
             slot_mapping: self.column(Column::SlotMapping, tokens)?,
-            seq_lens: self.column(Column::SeqLens, rows)?,
-            query_offsets: self.column(Column::QueryOffsets, rows + 1)?,
+            state_offsets: stateful.then(|| query_offsets.clone()),
+            state_lens: stateful.then(|| seq_lens.clone()),
+            seq_lens,
+            query_offsets,
             logits_rows: self.column(Column::LogitsRows, rows)?,
             phase: if decode {
                 Phase::Decode
@@ -2199,23 +2213,20 @@ impl Forward for CausalLmRunner {
             max_kv_len: self.config.max_kv_len,
             draft_lens: None,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
+            state_slots: stateful.then(|| slots.clone()),
+            checkpoints: match stateful {
+                true => Some(self.column(Column::Checkpoints, rows)?),
+                false => None,
+            },
+            state_indices,
+            num_accepted,
         };
         batch.check()?;
 
-        // A batch's state rows are its attention rows.
-        let state = match &self.state {
-            Some((live, checkpoint)) => Some(RecurrentState {
-                verify: self.verify_slots(&slot_rows, rows)?,
-                query_offsets: batch.query_offsets.clone(),
-                seq_lens: batch.seq_lens.clone(),
-                slots: slots.clone(),
-                checkpoints: self.column(Column::Checkpoints, rows)?,
-                live: live.clone(),
-                checkpoint: checkpoint.clone(),
-                trail: None,
-            }),
-            None => None,
-        };
+        let state: Option<Buffers<'_>> = self
+            .state
+            .as_ref()
+            .map(|(live, checkpoint)| (live, checkpoint, None));
 
         // ---- The selection of one token per row ----
 
@@ -2319,7 +2330,7 @@ impl Forward for CausalLmRunner {
         let stepped = self.model.step(
             &batch,
             (&ids, &logits_rows, &parameters),
-            (&cache, state.as_ref(), exchange.as_ref()),
+            (&pages, state, exchange.as_ref()),
             &mut select,
         );
         in_step.set(false);
@@ -2331,13 +2342,9 @@ impl Forward for CausalLmRunner {
                     Some(features) => features.merge(&embedded, tokens)?,
                     None => embedded,
                 };
-                let hidden = self.model.forward(
-                    &batch,
-                    &cache,
-                    state.as_ref(),
-                    exchange.as_ref(),
-                    &embedded,
-                )?;
+                let hidden =
+                    self.model
+                        .forward(&batch, &pages, state, exchange.as_ref(), &embedded)?;
 
                 let gathered = hidden.index_select(&batch.logits_rows, 0)?;
                 let logits = self.model.compute_logits(&gathered)?;
@@ -3130,32 +3137,32 @@ fn refuse_drawn_rows(variant: Variant, parameters: &[f32], logits_rows: &[i32]) 
     Ok(())
 }
 
-/// Refuses a cache that is not `model`'s layers over `config`'s page size and slots.
-fn check_cache(model: &dyn TextModel, config: &CausalLmConfig, cache: &[KvCache]) -> Result<()> {
-    let shape = model.cache();
+/// Refuses a cache that is not `model`'s layers over `config`'s page size and slots: the
+/// blocks of the appended context the model declares of its attention layers' keys and values.
+fn check_cache(model: &dyn TextModel, config: &CausalLmConfig, cache: &[Blocks]) -> Result<()> {
+    let declared = context::pages(&model.contexts()).map_or(0, |(layers, ..)| layers);
 
-    let layers: usize = cache.iter().map(|group| group.layers.len()).sum();
-    if layers != shape.layers as usize {
+    let layers: usize = cache.iter().map(Blocks::layers).sum();
+    if layers != declared as usize {
         return Err(Error::Invalid(format!(
             "the cache lends {layers} layers in {} groups, and the model's layers store keys \
-             and values in {}",
+             and values in {declared}",
             cache.len(),
-            shape.layers
         )));
     }
 
     for (index, group) in cache.iter().enumerate() {
-        let table = &group.block_tables;
+        let table = &group.tables;
         let pooled = table.rank() == 2
             && table.dims()[0] == config.slots as usize + 1
             && table.dtype() == DType::U32;
-        if !pooled || group.page_size != config.page_size {
+        if !pooled || group.block_size != config.page_size {
             return Err(Error::Invalid(format!(
                 "group {index} of the cache lends a page table {:?} over pages of {} tokens, \
                  and the runner gathers u32 rows of {} slots and the padding row over pages of \
                  {}",
                 table.dims(),
-                group.page_size,
+                group.block_size,
                 config.slots,
                 config.page_size
             )));
@@ -3165,16 +3172,16 @@ fn check_cache(model: &dyn TextModel, config: &CausalLmConfig, cache: &[KvCache]
 }
 
 /// The slots a request owns of each stepwise field of `model`'s state under `config`
-/// (`nn::family::StateField::stepwise`): `drafts + 1` when the config states drafts and a field
-/// is stepwise, the forwards then lending verify slots (`nn::VerifySlots`), and `None` when no
-/// field is stepwise.
+/// ([`StateField::stepwise`]): `drafts + 1` when the config states drafts and a field is
+/// stepwise, the forwards then stating request slots (`nn::TokenBatch::state_indices`), and
+/// `None` when no field is stepwise.
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`] for a stepwise field under a config that states no drafts: the model was
 /// loaded for a deployment that speculates.
 fn owned_slots(model: &dyn TextModel, config: &CausalLmConfig) -> Result<Option<u32>> {
-    let runs = model.state_layers();
+    let runs = state_layers(&model.contexts());
     let stepwise = layer_fields(&runs).flatten().any(|field| field.stepwise);
 
     match (stepwise, config.drafts) {
@@ -3189,7 +3196,7 @@ fn owned_slots(model: &dyn TextModel, config: &CausalLmConfig) -> Result<Option<
 }
 
 /// Refuses recurrent state buffers that are not `model`'s over `config`'s request slots: a
-/// buffer per field of every layer of the model's runs (`TextModel::state_layers`), in order,
+/// buffer per field of every layer of the model's overwritten contexts, in order,
 /// whose live buffers hold every row a forward addresses: a home row per slot, and `owned`
 /// rows a slot of a stepwise field when the forwards lend verify slots ([`owned_slots`]).
 fn check_state(
@@ -3198,7 +3205,7 @@ fn check_state(
     owned: Option<u32>,
     state: Option<&(StateBuffers, StateBuffers)>,
 ) -> Result<()> {
-    let runs = model.state_layers();
+    let runs = state_layers(&model.contexts());
     let layers: Vec<&[StateField]> = layer_fields(&runs).collect();
 
     let (live, checkpoint) = match (layers.is_empty(), state) {
@@ -3231,23 +3238,26 @@ fn check_state(
 
 /// Refuses `draft`, a draft cache a runner of `model` verifies over, when it is not the
 /// drafter's layers: a model that loaded no drafter reads none.
-fn check_draft_cache(model: &dyn TextModel, draft: &KvCache) -> Result<()> {
-    let layers = model.drafter().map(|drafter| drafter.cache().layers);
-    if Some(draft.layers.len() as u32) != layers {
+fn check_draft_cache(model: &dyn TextModel, draft: &Blocks) -> Result<()> {
+    let layers = model
+        .drafter()
+        .and(context::draft_pages(&model.contexts()))
+        .map(|(layers, ..)| layers);
+    if Some(draft.layers() as u32) != layers {
         return Err(Error::Invalid(format!(
             "a draft cache of {} layers, and the drafter's {layers:?} layers read it",
-            draft.layers.len()
+            draft.layers()
         )));
     }
     Ok(())
 }
 
 /// Refuses the live buffers of a drafter's state that are not those of `runs`, the drafter's
-/// (`nn::Drafter::state_layers`), over `slots` request slots: a home row per slot of each field of
+/// (`crate::runner::model::Drafter::state_layers`), over `slots` request slots: a home row per slot of each field of
 /// every layer of the runs, and nothing for a drafter that keeps no state. A drafter's field
 /// keeps one slot per request, so a field that keeps one per verified token is refused.
 fn check_drafter_state(
-    runs: &[StateShape],
+    runs: &[Vec<StateField>],
     slots: u32,
     state: Option<&StateBuffers>,
 ) -> Result<()> {

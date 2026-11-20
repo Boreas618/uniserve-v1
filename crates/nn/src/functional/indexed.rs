@@ -2,7 +2,7 @@
 //! of them, and the attention over the tokens a selection names.
 //!
 //! A sparse attention layer keeps one compressed index key per `ratio` consecutive tokens beside
-//! its pages of keys and values ([`KvPlanes::index_keys`](crate::KvPlanes::index_keys)). A query
+//! its blocks of keys and values in the appended context that holds them. A query
 //! row scores the keys of the groups it may see ([`index_scores`]), keeps the best
 //! ([`super::top_k`]), and attends the tokens of those groups and of its own unfinished group
 //! ([`indexed_attention`]):
@@ -13,7 +13,7 @@
 //!                                                                  n ∈ selection[t], n ≥ 0
 //! ```
 //!
-//! The scoring and the attention read a request's pages through the cache's page table:
+//! The scoring and the attention read a request's blocks through the rows' block tables:
 //! `rows[t]` names the table row of token `t`, which is the token's own row in a batch of one
 //! token per row and its request's row in a prefill.
 
@@ -21,7 +21,6 @@ use ops::attention::{IndexScores, IndexScoresArgs, IndexedAttention, IndexedAtte
 use tensor::{DType, Device, Tensor};
 
 use super::{ACCUMULATE, Fused, compute};
-use crate::capability::KvCache;
 use crate::error::{Error, Result};
 
 /// The values of `column`, a U32 index column of a CPU batch.
@@ -48,9 +47,10 @@ fn check_rows(owner: &'static str, rows: &Tensor, tokens: usize) -> Result<()> {
 /// FP32, entry `g` of a row the score of its request's group `g` and `−inf` from the row's
 /// visible count on.
 ///
-/// `query` is `[tokens, heads, width]`, the rows' index queries. Layer `layer` of `cache` holds
-/// the index keys, `[pages, groups, width]`, and `rows`, `[tokens]` U32, names each token's row
-/// of the cache's page table. `visible`, `[tokens]` U32, is the number of leading groups of its
+/// `query` is `[tokens, heads, width]`, the rows' index queries. `index_keys` are the layer's index
+/// keys over the context's blocks, `[blocks, groups, width]`, `block_tables` the `[rows,
+/// max_blocks]` U32 block tables of the step's rows, and `rows`, `[tokens]` U32, names each
+/// token's row of them. `visible`, `[tokens]` U32, is the number of leading groups of its
 /// request a token scores: the groups complete before it.
 ///
 /// # Errors
@@ -59,28 +59,24 @@ fn check_rows(owner: &'static str, rows: &Tensor, tokens: usize) -> Result<()> {
 /// entry per token, or the operator's refusal.
 pub fn index_scores(
     query: &Tensor,
-    cache: &KvCache,
-    layer: usize,
+    keys: &Tensor,
+    block_tables: &Tensor,
     rows: &Tensor,
     visible: &Tensor,
 ) -> Result<Tensor> {
     const OWNER: &str = IndexScoresCall::OWNER;
 
-    let keys =
-        cache.layer(layer)?.index_keys.as_ref().ok_or_else(|| {
-            Error::shape(OWNER, format!("cache layer {layer} holds no index keys"))
-        })?;
     let (&[tokens, heads, width], &[_, groups, key_width], &[_, max_pages]) =
-        (query.dims(), keys.dims(), cache.block_tables.dims())
+        (query.dims(), keys.dims(), block_tables.dims())
     else {
         return Err(Error::shape(
             OWNER,
             format!(
-                "queries of {:?}, index keys of {:?} and a page table of {:?}: [tokens, heads, \
-                 width], [pages, groups, width] and [rows, max_pages] expected",
+                "queries of {:?}, index keys of {:?} and a block table of {:?}: [tokens, heads, \
+                 width], [blocks, groups, width] and [rows, max_blocks] expected",
                 query.dims(),
                 keys.dims(),
-                cache.block_tables.dims()
+                block_tables.dims()
             ),
         ));
     };
@@ -104,7 +100,7 @@ pub fn index_scores(
 
     compute(IndexScoresCall {
         query,
-        cache,
+        block_tables,
         keys,
         rows,
         visible,
@@ -118,7 +114,7 @@ pub fn index_scores(
 /// A checked call of [`index_scores`]: `keys` are the layer's index keys.
 struct IndexScoresCall<'t> {
     query: &'t Tensor,
-    cache: &'t KvCache,
+    block_tables: &'t Tensor,
     keys: &'t Tensor,
     rows: &'t Tensor,
     visible: &'t Tensor,
@@ -142,7 +138,7 @@ impl Fused for IndexScoresCall<'_> {
     fn cpu(self) -> Result<Self::Output> {
         let Self {
             query,
-            cache,
+            block_tables,
             keys,
             rows,
             visible,
@@ -152,7 +148,7 @@ impl Fused for IndexScoresCall<'_> {
             columns,
             ..
         } = self;
-        let table = cache.block_tables.to_vec2::<u32>()?;
+        let table = block_tables.to_vec2::<u32>()?;
         let (rows, visible) = (column(rows)?, column(visible)?);
         let queries = query.to_dtype(ACCUMULATE)?;
         let keys = keys.to_dtype(ACCUMULATE)?;
@@ -190,7 +186,7 @@ impl Fused for IndexScoresCall<'_> {
     fn launch(self) -> Result<Self::Output> {
         let Self {
             query,
-            cache,
+            block_tables,
             keys,
             rows,
             visible,
@@ -202,7 +198,7 @@ impl Fused for IndexScoresCall<'_> {
         ops::call::<IndexScores>(IndexScoresArgs {
             query: ops::operand(query)?,
             keys: ops::operand(keys)?,
-            page_table: ops::operand(&cache.block_tables)?,
+            page_table: ops::operand(block_tables)?,
             rows: ops::operand(rows)?,
             visible: ops::operand(visible)?,
             out: ops::operand(&out)?,
@@ -211,18 +207,19 @@ impl Fused for IndexScoresCall<'_> {
     }
 }
 
-/// Attention of each query row over the tokens its selection names, through the cache's pages:
+/// Attention of each query row over the tokens its selection names, through the rows' blocks:
 /// `[tokens, heads, head_dim]` in the queries' element type.
 ///
-/// `query` is `[tokens, heads, head_dim]`. Layer `layer` of `cache` holds the keys and values,
-/// `[pages, page_size, kv_heads, head_dim]` each in a 16-bit or FP32 type, each key/value head
-/// serving `heads / kv_heads` consecutive query heads. `rows`, `[tokens]` U32, names each
-/// token's row of the cache's page table, and `selection`, `[tokens, columns]` I32, the
+/// `query` is `[tokens, heads, head_dim]`. `planes` are the layer's keys and values over the
+/// context's blocks, `[blocks, page_size, kv_heads, head_dim]` each in a 16-bit or FP32 type,
+/// each key/value head serving `heads / kv_heads` consecutive query heads, and `block_tables`
+/// the rows' `[rows, max_blocks]` U32 block tables. `rows`, `[tokens]` U32, names each token's
+/// row of them, and `selection`, `[tokens, columns]` I32, the
 /// positions the token attends in its request's token order, a negative entry naming none. A
 /// row that names no token is zeros.
 ///
 /// The scores (times `scale`), the softmax and the sum are FP32; each probability is rounded
-/// into the cache's element type before it multiplies its value, and the output rounds once.
+/// into the planes' element type before it multiplies its value, and the output rounds once.
 ///
 /// # Errors
 ///
@@ -231,16 +228,14 @@ impl Fused for IndexScoresCall<'_> {
 /// one entry per token, or the operator's refusal.
 pub fn indexed_attention(
     query: &Tensor,
-    cache: &KvCache,
-    layer: usize,
+    (key, value): (&Tensor, &Tensor),
+    block_tables: &Tensor,
     rows: &Tensor,
     selection: &Tensor,
     scale: f32,
 ) -> Result<Tensor> {
     const OWNER: &str = IndexedAttentionCall::OWNER;
 
-    let planes = cache.layer(layer)?;
-    let (key, value) = (&planes.key, &planes.value);
     let (&[tokens, heads, head_dim], &[pages, page, kv_heads, key_dim]) =
         (query.dims(), key.dims())
     else {
@@ -259,19 +254,16 @@ pub fn indexed_attention(
         || key_dim != head_dim
         || kv_heads == 0
         || !heads.is_multiple_of(kv_heads)
-        || page != cache.page_size as usize
         || matches!(key.dtype(), DType::F8E4M3 | DType::U8)
     {
         return Err(Error::shape(
             OWNER,
             format!(
-                "{heads} query heads of {head_dim} over {} keys of {:?} and {} values of {:?}, \
-                 in pages of {}",
+                "{heads} query heads of {head_dim} over {} keys of {:?} and {} values of {:?}",
                 ops::abi::name(key.dtype()),
                 key.dims(),
                 ops::abi::name(value.dtype()),
-                value.dims(),
-                cache.page_size
+                value.dims()
             ),
         ));
     }
@@ -298,7 +290,7 @@ pub fn indexed_attention(
 
     compute(IndexedAttentionCall {
         query,
-        cache,
+        block_tables,
         key,
         value,
         rows,
@@ -316,7 +308,7 @@ pub fn indexed_attention(
 /// A checked call of [`indexed_attention`]: `key` and `value` are the layer's planes.
 struct IndexedAttentionCall<'t> {
     query: &'t Tensor,
-    cache: &'t KvCache,
+    block_tables: &'t Tensor,
     key: &'t Tensor,
     value: &'t Tensor,
     rows: &'t Tensor,
@@ -344,7 +336,7 @@ impl Fused for IndexedAttentionCall<'_> {
     fn cpu(self) -> Result<Self::Output> {
         let Self {
             query,
-            cache,
+            block_tables,
             key,
             value,
             rows,
@@ -358,7 +350,7 @@ impl Fused for IndexedAttentionCall<'_> {
             kv_heads,
             ..
         } = self;
-        let table = cache.block_tables.to_vec2::<u32>()?;
+        let table = block_tables.to_vec2::<u32>()?;
         let rows = column(rows)?;
         let selected = selection.to_vec2::<i32>()?;
         let group = heads / kv_heads;
@@ -412,7 +404,7 @@ impl Fused for IndexedAttentionCall<'_> {
     fn launch(self) -> Result<Self::Output> {
         let Self {
             query,
-            cache,
+            block_tables,
             key,
             value,
             rows,
@@ -428,7 +420,7 @@ impl Fused for IndexedAttentionCall<'_> {
             query: ops::operand(query)?,
             key: ops::operand(key)?,
             value: ops::operand(value)?,
-            page_table: ops::operand(&cache.block_tables)?,
+            page_table: ops::operand(block_tables)?,
             rows: ops::operand(rows)?,
             selection: ops::operand(selection)?,
             out: ops::operand(&out)?,

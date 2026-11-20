@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape as BatchShape, Variant};
 use nn::functional::{WeightOrder, embedding, rms_norm};
 use nn::modules::Linear;
-use nn::{CausalLm, ExpertExchange, KvCache, RecurrentState, TokenBatch};
+use nn::{ExpertExchange, TokenBatch};
+
+use crate::memory::cache::Blocks;
+use crate::runner::model::{Buffers, CausalLm};
 use ops::fill;
 use ops::norm::{RmsNorm, RmsNormArgs};
 use ops::{Generation, Image};
@@ -68,6 +71,26 @@ impl Tiny {
     }
 }
 
+/// An appended context the test model attends over none of: one meta block of one layer.
+fn unread() -> Blocks {
+    let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
+    Blocks {
+        tables: meta(&[1, 1], DType::U32),
+        block_size: 1,
+        planes: [
+            meta(&[1, 1, 1, 1, 1], DType::BF16),
+            meta(&[1, 1, 1, 1, 1], DType::BF16),
+        ],
+        flags: [
+            meta(&[1, 1, 1, 1, 1], DType::U8),
+            meta(&[1, 1, 1, 1, 1], DType::U8),
+        ],
+        scales: None,
+        index_keys: None,
+        workspace: meta(&[1], DType::U8),
+    }
+}
+
 impl CausalLm for Tiny {
     fn embed_input_ids(&self, ids: &Tensor) -> nn::Result<Tensor> {
         embedding(ids, &self.table, 0)
@@ -76,8 +99,8 @@ impl CausalLm for Tiny {
     fn forward(
         &self,
         batch: &TokenBatch,
-        _cache: &[KvCache],
-        _state: Option<&RecurrentState>,
+        _pages: &Blocks,
+        _state: Option<Buffers<'_>>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -152,12 +175,18 @@ impl Forward for TinyRunner {
             rope_positions: None,
             image_rows: None,
             live_tokens: None,
+            state_offsets: None,
+            state_lens: None,
+            state_slots: None,
+            checkpoints: None,
+            state_indices: None,
+            num_accepted: None,
         };
         batch.check()?;
 
         let ids = self.column(IDS, rows, DType::U32)?;
         let hidden = self.model.embed_input_ids(&ids)?;
-        let hidden = self.model.forward(&batch, &[], None, None, &hidden)?;
+        let hidden = self.model.forward(&batch, &unread(), None, None, &hidden)?;
         Ok(vec![self.model.compute_logits(&hidden)?])
     }
 

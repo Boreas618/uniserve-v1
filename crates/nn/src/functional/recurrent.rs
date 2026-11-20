@@ -17,11 +17,12 @@
 //!
 //! ## Rows, slots and checkpoints
 //!
-//! Both read the state rows of a [`RecurrentState`]: `query_offsets` packs each row's new
-//! tokens and `seq_lens` counts every token the row has seen, so a row's new tokens sit at the
-//! absolute positions `seq_lens[r] − count[r] .. seq_lens[r]`. A row that starts at position
-//! zero begins from a zero state; every other row continues from the state its slot holds in
-//! the live buffer, and leaves there the state after its last token. A row whose slot is
+//! Both read the batch's state rows ([`TokenBatch::state_offsets`] and the columns beside it):
+//! `state_offsets` packs each row's new tokens and `state_lens` counts every token the row has
+//! seen, so a row's new tokens sit at the absolute positions `state_lens[r] − count[r] ..
+//! state_lens[r]`. A row that starts at position zero begins from a zero state; every other row
+//! continues from the state its slot (`state_slots`) holds in the live buffer, and leaves there
+//! the state after its last token. A row whose slot is
 //! [`NO_SLOT`] is padding: it reads and writes no state and its output rows are zeros, so a
 //! bucket wider than its batch holds finite values.
 //!
@@ -32,16 +33,19 @@
 //!
 //! ## Request slots
 //!
-//! A state that lends [`VerifySlots`] is a deployment's whose verifications copy no state: a
+//! A batch that states `state_indices` and `num_accepted` is a deployment's whose verifications
+//! copy no state: a
 //! request owns `Q` slots of the delta rule's field, whose checkpoint buffer keeps one slot per
 //! request, and one window of `Q − 1` rows more than the convolution's history, and a row starts from what its previous step left for the tokens
-//! that stand ([`VerifySlots`] states the rule; vLLM's `state_indices` and `num_accepted`). A
+//! that stand ([`TokenBatch::state_indices`] states the rule; vLLM's `state_indices` and
+//! `num_accepted`). A
 //! decode-phase batch then leaves the state after each of a row's tokens for the next step to
 //! choose from, and every other batch the state after a row's last token in the row's first
 //! slot. Such a state keeps no trail.
 //!
-//! The buffers are execution's, lent for the forward and written in place; a function reads
-//! and writes one field of one recurrent layer of them.
+//! The buffers are an overwritten context's (`specs/design.md` §6.2), which the base lends a
+//! forward and the function writes in place: one field of one layer of the context, as its live
+//! buffer, the buffer its checkpoints go to and the trail of a batch that keeps one.
 
 use std::ops::Range;
 
@@ -54,7 +58,7 @@ use proto::module::Phase;
 use tensor::{D, DType, Device, Tensor};
 
 use super::{ACCUMULATE, Fused, compute, vector};
-use crate::capability::{NO_SLOT, RecurrentState, TokenBatch, VerifySlots};
+use crate::capability::{NO_SLOT, TokenBatch};
 use crate::error::{Error, Result};
 
 /// The floor under the square root of a query's or a key's normalization.
@@ -62,29 +66,6 @@ const L2_EPS: f64 = 1e-6;
 
 /// The input above which the softplus is its argument, as PyTorch evaluates it.
 const SOFTPLUS_LINEAR: f64 = 20.0;
-
-/// The buffer of field `field` of recurrent layer `layer` among `buffers`, a state's live,
-/// checkpoint or trail buffers.
-fn buffer<'s>(
-    owner: &'static str,
-    buffers: &'s [Vec<Tensor>],
-    layer: usize,
-    field: usize,
-) -> Result<&'s Tensor> {
-    buffers
-        .get(layer)
-        .and_then(|fields| fields.get(field))
-        .ok_or_else(|| {
-            Error::shape(
-                owner,
-                format!(
-                    "field {field} of recurrent layer {layer} was asked for, and the state holds \
-                     {} layers",
-                    buffers.len()
-                ),
-            )
-        })
-}
 
 /// Checks that `buffer`, the `name` buffer of a field, holds `dtype` rows of `dims`, and
 /// returns its row count.
@@ -141,14 +122,49 @@ fn check_buffers(
     Ok(())
 }
 
-/// The row columns a recurrent kernel reads: the state's rows.
-fn row_columns(state: &RecurrentState) -> Result<RowColumns> {
+/// The state rows' columns of `batch`: their packed offsets, the tokens each has seen, their
+/// slots and their checkpoints.
+///
+/// # Errors
+///
+/// [`Error::Shape`] for a batch that states no state rows: a batch of a model that keeps no
+/// overwritten context.
+fn state_rows<'b>(owner: &'static str, batch: &'b TokenBatch) -> Result<[&'b Tensor; 4]> {
+    match (
+        &batch.state_offsets,
+        &batch.state_lens,
+        &batch.state_slots,
+        &batch.checkpoints,
+    ) {
+        (Some(offsets), Some(lens), Some(slots), Some(checkpoints)) => {
+            Ok([offsets, lens, slots, checkpoints])
+        }
+        _ => Err(Error::shape(
+            owner,
+            "the batch states no state rows: its model keeps no overwritten context".to_owned(),
+        )),
+    }
+}
+
+/// The row columns a recurrent kernel reads: the batch's state rows.
+fn row_columns(owner: &'static str, batch: &TokenBatch) -> Result<RowColumns> {
+    let [offsets, lens, slots, checkpoints] = state_rows(owner, batch)?;
+
     Ok(RowColumns {
-        query_offsets: ops::operand(&state.query_offsets)?,
-        seq_lens: ops::operand(&state.seq_lens)?,
-        slots: ops::operand(&state.slots)?,
-        checkpoints: ops::operand(&state.checkpoints)?,
+        query_offsets: ops::operand(offsets)?,
+        seq_lens: ops::operand(lens)?,
+        slots: ops::operand(slots)?,
+        checkpoints: ops::operand(checkpoints)?,
     })
+}
+
+/// The request slots `batch` states, its state rows' slots and how many tokens of each one's
+/// previous step stand; `None` for a batch of a deployment that keeps one slot per request.
+fn verify_slots(batch: &TokenBatch) -> Option<(&Tensor, &Tensor)> {
+    batch
+        .state_indices
+        .as_ref()
+        .zip(batch.num_accepted.as_ref())
 }
 
 /// The trail argument of a launch.
@@ -161,21 +177,22 @@ fn column(column: &Tensor) -> Result<Vec<u32>> {
     Ok(column.flatten_all()?.to_vec1::<u32>()?)
 }
 
-/// The slots operand of a launch: the two columns of a state that lends request slots.
-fn slots_operand(verify: Option<&VerifySlots>) -> Result<Option<RequestSlots>> {
+/// The slots operand of a launch: the two columns of a batch that states request slots.
+fn slots_operand(verify: Option<(&Tensor, &Tensor)>) -> Result<Option<RequestSlots>> {
     verify
-        .map(|verify| {
+        .map(|(state_indices, num_accepted)| {
             Ok(RequestSlots {
-                state_indices: ops::operand(&verify.state_indices)?,
-                num_accepted: ops::operand(&verify.num_accepted)?,
+                state_indices: ops::operand(state_indices)?,
+                num_accepted: ops::operand(num_accepted)?,
             })
         })
         .transpose()
 }
 
-/// The slots a request owns under `verify`, checked against `rows` state rows.
-fn owned_slots(owner: &'static str, verify: &VerifySlots, rows: usize) -> Result<usize> {
-    let (indices, accepted) = (&verify.state_indices, &verify.num_accepted);
+/// The slots a request owns under `verify`, a batch's state indices and accepted counts,
+/// checked against `rows` state rows.
+fn owned_slots(owner: &'static str, verify: (&Tensor, &Tensor), rows: usize) -> Result<usize> {
+    let (indices, accepted) = verify;
 
     match indices.dims() {
         &[stated, owned]
@@ -204,13 +221,16 @@ fn owned_slots(owner: &'static str, verify: &VerifySlots, rows: usize) -> Result
 type HostSlots = (Vec<Vec<u32>>, Vec<u32>);
 
 /// The request slots of a CPU state, read to the host.
-fn request_slots(owner: &'static str, verify: Option<&VerifySlots>) -> Result<Option<HostSlots>> {
-    let Some(verify) = verify else {
+fn request_slots(
+    owner: &'static str,
+    verify: Option<(&Tensor, &Tensor)>,
+) -> Result<Option<HostSlots>> {
+    let Some((state_indices, num_accepted)) = verify else {
         return Ok(None);
     };
 
-    let accepted = column(&verify.num_accepted)?;
-    let indices = verify.state_indices.to_vec2::<u32>()?;
+    let accepted = column(num_accepted)?;
+    let indices = state_indices.to_vec2::<u32>()?;
     let owned = indices.first().map_or(0, Vec::len) as u32;
     if let Some(row) = accepted
         .iter()
@@ -227,19 +247,20 @@ fn request_slots(owner: &'static str, verify: Option<&VerifySlots>) -> Result<Op
     Ok(Some((indices, accepted)))
 }
 
-/// Runs `advance(row, tokens, slot, start, checkpoint)` over each state row of a CPU `state`
+/// Runs `advance(row, tokens, slot, start, checkpoint)` over each state row of a CPU `batch`
 /// that names a slot, in row order: `tokens` are the row's packed tokens, `start` the absolute
 /// position of the first of them, and `checkpoint` the absolute token count the row keeps its
 /// state at, zero for none.
 fn for_each_row(
     owner: &'static str,
-    state: &RecurrentState,
+    batch: &TokenBatch,
     mut advance: impl FnMut(usize, Range<usize>, usize, usize, usize) -> Result<()>,
 ) -> Result<()> {
-    let offsets = column(&state.query_offsets)?;
-    let seq_lens = column(&state.seq_lens)?;
-    let slots = column(&state.slots)?;
-    let checkpoints = column(&state.checkpoints)?;
+    let [offsets, seq_lens, slots, checkpoints] = state_rows(owner, batch)?;
+    let offsets = column(offsets)?;
+    let seq_lens = column(seq_lens)?;
+    let slots = column(slots)?;
+    let checkpoints = column(checkpoints)?;
 
     let rows = seq_lens.len();
     if offsets.len() != rows + 1 || slots.len() != rows || checkpoints.len() != rows {
@@ -290,32 +311,26 @@ fn for_each_row(
 /// `(width − 1) · dilation` inputs. With `activation` the FP32 sum passes through its SiLU
 /// before it rounds; without, the sum rounds once.
 ///
-/// The field `field` of recurrent layer `layer` of `state` holds each slot's window,
-/// `[slots, window, channels]` in `x`'s element type, oldest first: the history, and one row
-/// more per slot a request owns beyond its first (module documentation, Request slots). It is
-/// read for a row that continues and written in place: with the row's last inputs from window
-/// row zero, or, for a decode-phase `batch` of a state that lends request slots, with the
-/// inputs after the first one read. The checkpoint buffer receives the inputs before a row's
-/// checkpoint from window row zero, and the trail the inputs up to and including each token.
+/// `buffers` are the context's field of this layer: `live` holds each slot's window, `[slots,
+/// window, channels]` in `x`'s element type, oldest first: the history, and one row more per
+/// slot a request owns beyond its first (module documentation, Request slots). It is read for a
+/// row that continues and written in place: with the row's last inputs from window row zero, or,
+/// for a decode-phase `batch` that states request slots, with the inputs after the first one
+/// read. `checkpoint`, of the same extents, receives the inputs before a row's checkpoint from
+/// window row zero, and `trail`, `[tokens, history, channels]`, the inputs up to and including
+/// each token.
 ///
 /// # Errors
 ///
-/// Taps that are not a matrix over `x`'s channels, a state that does not hold the field or
-/// holds another extent or element type, a window that is not the history and the request's
-/// further slots, a trail beside request slots, or the operator's refusal.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the convolution's operands and the state execution lends it"
-)]
+/// Taps that are not a matrix over `x`'s channels, a batch that states no state rows, buffers of
+/// another extent or element type, a window that is not the history and the request's further
+/// slots, a trail beside request slots, or the operator's refusal.
 pub fn causal_conv1d(
     x: &Tensor,
     weight: &Tensor,
-    dilation: u32,
-    activation: bool,
+    (dilation, activation): (u32, bool),
     batch: &TokenBatch,
-    state: &RecurrentState,
-    layer: usize,
-    field: usize,
+    (live, checkpoint, trail): (&Tensor, &Tensor, Option<&Tensor>),
 ) -> Result<Tensor> {
     const OWNER: &str = CausalConv1dCall::OWNER;
 
@@ -341,21 +356,16 @@ pub fn causal_conv1d(
         ));
     }
 
-    let live = buffer(OWNER, &state.live, layer, field)?;
-    let checkpoint = buffer(OWNER, &state.checkpoint, layer, field)?;
-    let trail = match &state.trail {
-        Some(trail) => Some(buffer(OWNER, trail, layer, field)?),
-        None => None,
-    };
-
     // The window is the history and a row per slot a request owns beyond its first.
+    let [_, state_lens, _, _] = state_rows(OWNER, batch)?;
     let history = (width - 1) * dilation.max(1) as usize;
-    let owned = match &state.verify {
-        Some(verify) => owned_slots(OWNER, verify, state.seq_lens.elem_count())?,
+    let verify = verify_slots(batch);
+    let owned = match verify {
+        Some(verify) => owned_slots(OWNER, verify, state_lens.elem_count())?,
         None => 1,
     };
     let window = history + owned - 1;
-    if dilation == 0 || (state.verify.is_some() && trail.is_some()) {
+    if dilation == 0 || (verify.is_some() && trail.is_some()) {
         return Err(Error::shape(
             OWNER,
             format!(
@@ -387,13 +397,13 @@ pub fn causal_conv1d(
 
     // A decode-phase batch of a state that lends request slots leaves its window for a step
     // that chooses how many of a row's tokens stand.
-    let stepwise = state.verify.is_some() && batch.phase == Phase::Decode;
+    let stepwise = verify.is_some() && batch.phase == Phase::Decode;
 
     compute(CausalConv1dCall {
         x,
         weight,
         form: (dilation, activation, stepwise),
-        state,
+        batch,
         buffers: (live, checkpoint, trail),
     })
 }
@@ -405,7 +415,7 @@ struct CausalConv1dCall<'t> {
     x: &'t Tensor,
     weight: &'t Tensor,
     form: (u32, bool, bool),
-    state: &'t RecurrentState,
+    batch: &'t TokenBatch,
     buffers: (&'t Tensor, &'t Tensor, Option<&'t Tensor>),
 }
 
@@ -427,7 +437,7 @@ impl Fused for CausalConv1dCall<'_> {
             self.x,
             self.weight,
             (dilation as usize, activation, stepwise),
-            self.state,
+            self.batch,
             self.buffers,
         )
     }
@@ -437,7 +447,7 @@ impl Fused for CausalConv1dCall<'_> {
             x,
             weight,
             form: (dilation, activation, stepwise),
-            state,
+            batch,
             buffers: (live, checkpoint, trail),
         } = self;
         let (tokens, channels) = x.dims2()?;
@@ -447,11 +457,11 @@ impl Fused for CausalConv1dCall<'_> {
             x: ops::operand(x)?,
             weight: ops::operand(weight)?,
             out: ops::operand(&out)?,
-            rows: row_columns(state)?,
+            rows: row_columns(Self::OWNER, batch)?,
             state: ops::operand(live)?,
             checkpoint: ops::operand(checkpoint)?,
             trail: trail_operand(trail)?,
-            slots: slots_operand(state.verify.as_ref())?,
+            slots: slots_operand(verify_slots(batch))?,
             dilation,
             activation,
             stepwise,
@@ -467,7 +477,7 @@ fn conv_formula(
     x: &Tensor,
     weight: &Tensor,
     (dilation, activation, stepwise): (usize, bool, bool),
-    state: &RecurrentState,
+    batch: &TokenBatch,
     (live, checkpoint, trail): (&Tensor, &Tensor, Option<&Tensor>),
 ) -> Result<Tensor> {
     const OWNER: &str = CausalConv1dCall::OWNER;
@@ -478,9 +488,9 @@ fn conv_formula(
     let window = live.dims()[1];
     let taps = weight.to_dtype(ACCUMULATE)?;
     let out = Tensor::zeros((tokens, channels), x.dtype(), &Device::Cpu)?;
-    let slots = request_slots(OWNER, state.verify.as_ref())?;
+    let slots = request_slots(OWNER, verify_slots(batch))?;
 
-    for_each_row(OWNER, state, |row, tokens, slot, start, keep| {
+    for_each_row(OWNER, batch, |row, tokens, slot, start, keep| {
         let count = tokens.len();
 
         // The window row the row's history begins at: past the tokens of its previous step
@@ -575,10 +585,10 @@ fn per_value_head(heads: &Tensor, group: usize) -> Result<Tensor> {
 ///
 /// `a` and `b`, `[tokens, value_heads]`, are the inputs of the decay and of the step size, and
 /// `a_log` and `dt_bias`, `[value_heads]`, each head's log decay rate and time-step bias. A key
-/// head serves `value_heads / key_heads` consecutive value heads. The field `field` of
-/// recurrent layer `layer` of `state` holds each slot's FP32 state, `[slots, value_heads,
-/// key_dim, value_dim]`, or `[slots, value_heads, value_dim, key_dim]` under
-/// [`StateAxes::ValueKey`], read and written in place with its checkpoint and trail buffers
+/// head serves `value_heads / key_heads` consecutive value heads. `buffers` are the context's
+/// field of this layer: `live` holds each slot's FP32 state, `[slots, value_heads, key_dim,
+/// value_dim]`, or `[slots, value_heads, value_dim, key_dim]` under [`StateAxes::ValueKey`],
+/// read and written in place with its `checkpoint` and `trail` buffers of the same extents
 /// (module documentation).
 ///
 /// A decode-phase batch (a decode, or a verification) advances its rows one token at a time
@@ -591,9 +601,9 @@ fn per_value_head(heads: &Tensor, group: usize) -> Result<Tensor> {
 /// # Errors
 ///
 /// Heads of other token counts or widths, value heads the key heads do not group, gate inputs
-/// or parameters that are not one per value head, a state that does not hold the field or
-/// holds another extent, a trail kept by a batch that advances in chunks or beside request
-/// slots, a page that is not whole chunks, or the operator's refusal.
+/// or parameters that are not one per value head, a batch that states no state rows, buffers of
+/// another extent, a trail kept by a batch that advances in chunks or beside request slots, a
+/// page that is not whole chunks, or the operator's refusal.
 #[expect(
     clippy::too_many_arguments,
     reason = "the operands of the rule, as the reference's kernel takes them"
@@ -608,9 +618,7 @@ pub fn gated_delta_rule(
     dt_bias: &Tensor,
     axes: StateAxes,
     batch: &TokenBatch,
-    state: &RecurrentState,
-    layer: usize,
-    field: usize,
+    (live, checkpoint, trail): (&Tensor, &Tensor, Option<&Tensor>),
 ) -> Result<Tensor> {
     const OWNER: &str = GatedDeltaRuleCall::OWNER;
 
@@ -659,18 +667,13 @@ pub fn gated_delta_rule(
     vector(OWNER, "A_log", a_log, value_heads as u32)?;
     vector(OWNER, "dt_bias", dt_bias, value_heads as u32)?;
 
-    let live = buffer(OWNER, &state.live, layer, field)?;
-    let checkpoint = buffer(OWNER, &state.checkpoint, layer, field)?;
-    let trail = match &state.trail {
-        Some(trail) => Some(buffer(OWNER, trail, layer, field)?),
-        None => None,
-    };
     let dims = match axes {
         StateAxes::KeyValue => [value_heads, key_dim, value_dim],
         StateAxes::ValueKey => [value_heads, value_dim, key_dim],
     };
-    let owned = match &state.verify {
-        Some(verify) => owned_slots(OWNER, verify, state.seq_lens.elem_count())?,
+    let [_, state_lens, _, _] = state_rows(OWNER, batch)?;
+    let owned = match verify_slots(batch) {
+        Some(verify) => owned_slots(OWNER, verify, state_lens.elem_count())?,
         None => 0,
     };
     check_buffers(
@@ -720,7 +723,7 @@ pub fn gated_delta_rule(
         gates: (a, b),
         parameters: (a_log, dt_bias),
         form: (axes, form),
-        state,
+        batch,
         buffers: (live, checkpoint, trail),
     })
 }
@@ -734,7 +737,7 @@ struct GatedDeltaRuleCall<'t> {
     gates: (&'t Tensor, &'t Tensor),
     parameters: (&'t Tensor, &'t Tensor),
     form: (StateAxes, Form),
-    state: &'t RecurrentState,
+    batch: &'t TokenBatch,
     buffers: (&'t Tensor, &'t Tensor, Option<&'t Tensor>),
 }
 
@@ -757,7 +760,7 @@ impl Fused for GatedDeltaRuleCall<'_> {
             self.gates,
             self.parameters,
             (axes, form == Form::Recurrent),
-            self.state,
+            self.batch,
             self.buffers,
         )
     }
@@ -768,7 +771,7 @@ impl Fused for GatedDeltaRuleCall<'_> {
             gates: (a, b),
             parameters: (a_log, dt_bias),
             form: (axes, form),
-            state,
+            batch,
             buffers: (live, checkpoint, trail),
         } = self;
         let (tokens, _, _) = query.dims3()?;
@@ -783,12 +786,12 @@ impl Fused for GatedDeltaRuleCall<'_> {
             b: ops::operand(b)?,
             a_log: ops::operand(a_log)?,
             dt_bias: ops::operand(dt_bias)?,
-            rows: row_columns(state)?,
+            rows: row_columns(Self::OWNER, batch)?,
             state: ops::operand(live)?,
             checkpoint: ops::operand(checkpoint)?,
             trail: trail_operand(trail)?,
             out: ops::operand(&out)?,
-            slots: slots_operand(state.verify.as_ref())?,
+            slots: slots_operand(verify_slots(batch))?,
             form,
             axes,
         };
@@ -809,7 +812,7 @@ fn rule_formula(
     (a, b): (&Tensor, &Tensor),
     (a_log, dt_bias): (&Tensor, &Tensor),
     (axes, stepwise): (StateAxes, bool),
-    state: &RecurrentState,
+    batch: &TokenBatch,
     (live, checkpoint, trail): (&Tensor, &Tensor, Option<&Tensor>),
 ) -> Result<Tensor> {
     const OWNER: &str = GatedDeltaRuleCall::OWNER;
@@ -837,7 +840,7 @@ fn rule_formula(
         &Device::Cpu,
     )?;
     let per_head = (value_heads, 1, 1);
-    let slots = request_slots(OWNER, state.verify.as_ref())?;
+    let slots = request_slots(OWNER, verify_slots(batch))?;
 
     // A state as it is stored, `[1, …]`, and a stored state as the recurrence reads it.
     let stored = |memory: &Tensor| -> Result<Tensor> {
@@ -853,7 +856,7 @@ fn rule_formula(
         })
     };
 
-    for_each_row(OWNER, state, |row, tokens, slot, start, keep| {
+    for_each_row(OWNER, batch, |row, tokens, slot, start, keep| {
         // A row starts from the state its previous step left for the tokens that stand, read
         // before any of the row's slots is written.
         let owned = slots.as_ref().map(|(indices, _)| indices[row].as_slice());

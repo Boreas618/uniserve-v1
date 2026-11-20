@@ -1,9 +1,10 @@
 //! The recurrent state a causal language model keeps per request slot: its buffers, and the
 //! copies between them and the units of the state region.
 //!
-//! A model whose layers keep a recurrent state states the fields each layer keeps, as runs of
-//! layers that keep the same ones (`nn::family::TextModel::state_layers`). [`StateMemory`]
-//! owns, for every field of every such layer, in the runs' order:
+//! A model that declares an overwritten context (`specs/design.md` §6.2) keeps it here: the base
+//! derives the fields each of its layers keeps from what the model's kernels wrote
+//! ([`crate::memory::context::state_layers`]). [`StateMemory`] owns, for every field of every
+//! such layer, in the layers' order:
 //!
 //! - the **live** buffer: each slot's state after its request's last computed token, which
 //!   every row of a batch reads and advances in place;
@@ -20,7 +21,7 @@
 //!
 //! ## The drafter's state
 //!
-//! A deployment that speculates with a drafter whose layers keep a state (`nn::Drafter::state_layers`)
+//! A deployment that speculates with a drafter whose layers keep a state (`crate::runner::model::Drafter::state_layers`)
 //! keeps it here too ([`StateConfig::drafter`], [`StateMemory::drafter`]): one **live** buffer
 //! per field of every drafter layer, a home row per request slot, which the drafter's forwards
 //! read and advance in place. It has no checkpoint, no trail and no verify slots, and no copy
@@ -30,9 +31,10 @@
 //! ## Verify slots
 //!
 //! A field that keeps the state after each token of a decode-phase row in a slot of its own
-//! (`nn::family::StateField::stepwise`) lets a deployment that speculates verify without a
+//! ([`StateField::stepwise`]) lets a deployment that speculates verify without a
 //! trail: a request owns `Q` slots of it ([`StateConfig::owned`], the tokens a verification
-//! holds), and a verification's acceptance chooses the slot that stands (`nn::VerifySlots`).
+//! holds), and a verification's acceptance chooses the slot that stands
+//! (`nn::TokenBatch::state_indices`).
 //! The live buffer of such a field holds `slots · Q` rows: rows `0..slots` are the home rows,
 //! and request slot `s` owns rows `slots + (s − 1)(Q − 1) .. slots + s(Q − 1)` beside its
 //! home row. Every other field's live buffer, and every checkpoint buffer, holds `slots` rows,
@@ -56,7 +58,7 @@
 //! A checkpoint lays each layer's fields out in field order from plane boundaries
 //! ([`CacheLayout::state_planes`]); plane `p` of state unit `u` is row
 //! `u · checkpoint_planes + p` of the units (`KvCacheMemory::state_rows`). It keeps of each field
-//! the rows the field holds at zero drafts (`nn::family::StateField::kept_bytes`), the leading
+//! the rows the field holds at zero drafts ([`StateField::kept_bytes`]), the leading
 //! part of the slot's row that a keep gathers and a restore scatters: what a forward from a block
 //! boundary reads. The state region's units are thus the same whatever the deployment drafts.
 //!
@@ -83,7 +85,7 @@
 //! ([`StateMemory::switch_back`]) before the generation's are given back
 //! ([`StateMemory::release`]).
 //!
-//! A slot's state moves field by field ([`nn::family::StateRows`]): a whole field from the row
+//! A slot's state moves field by field ([`Extent`]): a whole field from the row
 //! that stands, which for a stepwise field is the slot `num_accepted − 1` its verify slots name;
 //! a window's history from the row `num_accepted − 1` of the slot's window into its row zero; a
 //! ring's positions before the slot's verified length, each into its row of the other ring. The
@@ -95,7 +97,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::batch::{StateDirection, Variant};
-use nn::family::{StateField, StateRows, StateShape, TextModel};
+use crate::memory::context::{Extent, StateField, state_layers};
+use crate::runner::model::TextModel;
 use ops::block_copy::{CacheBlockScatter, CacheBlockSnapshot, ScatterArgs, SnapshotArgs};
 use platform::{
     Allocator, Buffer, CopyBatch, DeviceId, DevicePtr, DeviceRange, Event, EventFlags, PoolKind,
@@ -117,10 +120,9 @@ const RING: usize = 4;
 /// rank resolved for them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateConfig {
-    /// The runs of recurrent layers that keep the same fields, in the model's order of them
-    /// (`nn::family::TextModel::state_layers`): every layer of the first run, then of the
-    /// second.
-    pub shapes: Vec<StateShape>,
+    /// The fields of every layer of the model's overwritten contexts, in the model's order of
+    /// them ([`crate::memory::context::state_layers`]).
+    pub shapes: Vec<Vec<StateField>>,
     /// Request slots: the home rows of every live buffer, and the rows of every checkpoint
     /// buffer.
     pub slots: u32,
@@ -134,18 +136,16 @@ pub struct StateConfig {
     /// the tokens a verification holds, `draft_tokens + 1`, for a deployment that speculates,
     /// and one for every other.
     pub owned: u32,
-    /// The runs of the drafter's layers that keep a state (`nn::Drafter::state_layers`), in its order
+    /// The runs of the drafter's layers that keep a state (`crate::runner::model::Drafter::state_layers`), in its order
     /// of them: a live home row per request slot of each field, and nothing else (module
     /// documentation, the drafter's state). Empty for a deployment that does not speculate or
     /// whose drafter keeps none.
-    pub drafter: Vec<StateShape>,
+    pub drafter: Vec<Vec<StateField>>,
 }
 
-/// Each recurrent layer's fields, in the order the state's buffers follow: the layers of the
-/// first of `runs`, then of the second (`nn::family::TextModel::state_layers`).
-pub(crate) fn layer_fields(runs: &[StateShape]) -> impl Iterator<Item = &[StateField]> {
-    runs.iter()
-        .flat_map(|run| (0..run.layers).map(move |_| run.fields.as_slice()))
+/// Each recurrent layer's fields of `layers`, in the order the state's buffers follow.
+pub(crate) fn layer_fields(layers: &[Vec<StateField>]) -> impl Iterator<Item = &[StateField]> {
+    layers.iter().map(Vec::as_slice)
 }
 
 impl StateConfig {
@@ -159,7 +159,7 @@ impl StateConfig {
     /// its verifications are then lent verify slots and keep no trail; any other speculating
     /// deployment keeps a trail of the tokens of its largest verification.
     pub fn of(model: &dyn TextModel, slots: u32, buckets: &Buckets, drafts: u32) -> Option<Self> {
-        let shapes = model.state_layers();
+        let shapes = state_layers(&model.contexts());
         if shapes.is_empty() {
             return None;
         }
@@ -238,7 +238,7 @@ impl StateConfig {
     }
 
     /// Whether a request owns several slots of a field: the deployment's forwards then lend
-    /// `nn::VerifySlots`.
+    /// `nn::TokenBatch::state_indices`.
     pub(crate) fn verifies(&self) -> bool {
         self.owned > 1
             && layer_fields(&self.shapes)
@@ -310,7 +310,7 @@ impl Buffers {
 
 /// What a slot's last step left of its state, which a switch to a state of other drafts moves
 /// it by ([`StateMemory::switch`]): how many tokens of that step stand
-/// (`nn::VerifySlots::num_accepted`; one for a runner whose forwards lend no verify slots), and
+/// (`nn::TokenBatch::num_accepted`; one for a runner whose forwards lend no verify slots), and
 /// the tokens the slot's cache holds, its verified length, which the next forward starts at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
@@ -322,7 +322,7 @@ pub struct Standing {
 
 /// The tensors a state lends a runner's forwards ([`StateMemory::lent`]): the live and the
 /// checkpoint buffers, the trail of a state that keeps one, and the drafter's live buffers of a
-/// drafter that keeps a state, each in the order and extents `nn::RecurrentState` holds them.
+/// drafter that keeps a state, each in the order and extents `crate::runner::model::Buffers` holds them.
 pub struct Tensors {
     pub live: Vec<Vec<Tensor>>,
     pub checkpoint: Vec<Vec<Tensor>>,
@@ -504,20 +504,21 @@ impl StateMemory {
     ) -> Result<Buffers> {
         // One buffer per field of every layer of `runs`, of the rows `rows` states for the
         // field.
-        let mut take =
-            |runs: &[StateShape], rows: &dyn Fn(&StateField) -> u32| -> Result<Vec<Vec<Buffer>>> {
-                layer_fields(runs)
-                    .map(|fields| {
-                        fields
-                            .iter()
-                            .map(|field| {
-                                let bytes = u64::from(rows(field)) * field.bytes()?;
-                                Ok(allocator.allocate(PoolKind::Resident, bytes as usize)?)
-                            })
-                            .collect()
-                    })
-                    .collect()
-            };
+        let mut take = |runs: &[Vec<StateField>],
+                        rows: &dyn Fn(&StateField) -> u32|
+         -> Result<Vec<Vec<Buffer>>> {
+            layer_fields(runs)
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .map(|field| {
+                            let bytes = u64::from(rows(field)) * field.bytes()?;
+                            Ok(allocator.allocate(PoolKind::Resident, bytes as usize)?)
+                        })
+                        .collect()
+                })
+                .collect()
+        };
         let live = take(&config.shapes, &|field| config.live_rows(field))?;
         let checkpoint = take(&config.shapes, &|_| config.slots)?;
         let trail = if config.trail > 0 {
@@ -675,7 +676,7 @@ impl StateMemory {
     /// The tensors of the state of `config` whose memory is `device`.
     fn lent_of(&self, config: &StateConfig, device: Option<&Buffers>) -> Result<Tensors> {
         let slots = |_: &StateField| config.slots;
-        let tensors = |runs: &[StateShape],
+        let tensors = |runs: &[Vec<StateField>],
                        rows: &dyn Fn(&StateField) -> u32,
                        buffers: &dyn Fn(&Buffers) -> &Vec<Vec<Buffer>>| {
             self.field_tensors(device, runs, rows, false, buffers)
@@ -978,7 +979,7 @@ impl StateMemory {
     fn field_tensors(
         &self,
         device: Option<&Buffers>,
-        runs: &[StateShape],
+        runs: &[Vec<StateField>],
         rows: &dyn Fn(&StateField) -> u32,
         raw: bool,
         buffers: &dyn Fn(&Buffers) -> &Vec<Vec<Buffer>>,
@@ -1015,7 +1016,7 @@ impl StateMemory {
     }
 
     /// The live buffers: one entry per recurrent layer of every run, in the runs' order, each
-    /// the layer's fields in the order of its run's `StateShape`, `[rows, …]`: a home row per
+    /// the layer's fields in the order of its fields, `[rows, …]`: a home row per
     /// slot, and the further slots of a stepwise field ([`StateConfig::live_rows`]).
     pub fn live(&self) -> Result<Vec<Vec<Tensor>>> {
         Ok(self.lent()?.live)
@@ -1035,7 +1036,7 @@ impl StateMemory {
 
     /// The drafter's live buffers (module documentation, the drafter's state): one entry per
     /// layer of the drafter's runs ([`StateConfig::drafter`]), each the layer's fields,
-    /// `[slots, …]`, as `nn::RecurrentState::live` holds them for the drafter's forwards;
+    /// `[slots, …]`, as `crate::runner::model::Buffers` holds them for the drafter's forwards;
     /// `None` for a drafter that keeps no state.
     pub(crate) fn drafter(&self) -> Result<Option<Vec<Vec<Tensor>>>> {
         Ok(self.lent()?.drafter)
@@ -1362,7 +1363,7 @@ fn moves(
 ) -> Result<Vec<(u64, u64, u64)>> {
     if field.name != into.name
         || field.dtype != into.dtype
-        || field.rows != into.rows
+        || field.extent != into.extent
         || field.dims.get(1..) != into.dims.get(1..)
     {
         return Err(Error::Invalid(format!(
@@ -1394,8 +1395,8 @@ fn moves(
         };
         let (source, destination) = (stands * bytes, slot * target);
 
-        match field.rows {
-            StateRows::Whole => {
+        match field.extent {
+            Extent::Whole => {
                 if bytes != target {
                     return Err(Error::Invalid(format!(
                         "the state's field {} of {:?} moves into one of {:?}",
@@ -1404,7 +1405,7 @@ fn moves(
                 }
                 moves.push((destination, source, bytes));
             }
-            StateRows::Window { history } => {
+            Extent::Window { history } => {
                 let (first, history) = (accepted - 1, history as u64);
                 if first + history > held || history > holds {
                     return Err(Error::Invalid(format!(
@@ -1414,7 +1415,7 @@ fn moves(
                 }
                 moves.push((destination, source + first * row, history * row));
             }
-            StateRows::Ring { .. } => {
+            Extent::Ring { .. } => {
                 let end = u64::from(standing.verified);
                 let mut position = end.saturating_sub(held.min(holds));
                 while position < end {
@@ -1437,33 +1438,33 @@ mod tests {
     use super::*;
 
     /// A recurrent state of two layers: a 12-byte window and 40 bytes of state.
-    fn shape() -> StateShape {
-        StateShape {
-            layers: 2,
-            fields: vec![
+    fn shape() -> Vec<Vec<StateField>> {
+        vec![
+            vec![
                 StateField {
                     name: "conv",
                     dtype: DType::BF16,
                     dims: vec![2, 3],
                     stepwise: false,
-                    rows: nn::family::StateRows::Whole,
+                    extent: Extent::Whole,
                 },
                 StateField {
                     name: "recurrent",
                     dtype: DType::F32,
                     dims: vec![10],
                     stepwise: false,
-                    rows: nn::family::StateRows::Whole,
+                    extent: Extent::Whole,
                 },
-            ],
-        }
+            ];
+            2
+        ]
     }
 
     /// The cache of two attention layers of 4-token pages of one 8-wide BF16 head beside that
     /// state: planes of 64 bytes, so a layer's checkpoint is two planes and a state unit four,
     /// in a state region of eight units.
     fn cache() -> KvCacheConfig {
-        let layout = CacheLayout::hybrid(4, 2, 1, 8, PrefixCacheDtype::BFloat16, &[shape()])
+        let layout = CacheLayout::hybrid(4, 2, 1, 8, PrefixCacheDtype::BFloat16, &shape())
             .expect("a hybrid layout");
         assert_eq!(layout.plane_bytes, 64);
         assert_eq!(layout.groups[1].units_per_page, 1);
@@ -1481,7 +1482,7 @@ mod tests {
 
     fn config(trail: u32) -> StateConfig {
         StateConfig {
-            shapes: vec![shape()],
+            shapes: shape(),
             slots: 3,
             rows: 2,
             trail,
@@ -1611,20 +1612,21 @@ mod tests {
 
     /// The runs of a state whose layers keep different fields: the two layers of [`shape`],
     /// then one layer whose one field keeps a slot per verified token, 16 bytes.
-    fn runs() -> Vec<StateShape> {
-        vec![
+    fn runs() -> Vec<Vec<StateField>> {
+        [
             shape(),
-            StateShape {
-                layers: 1,
-                fields: vec![StateField {
+            vec![
+                vec![StateField {
                     name: "steps",
                     dtype: DType::F32,
                     dims: vec![4],
                     stepwise: true,
-                    rows: nn::family::StateRows::Whole,
-                }],
-            },
+                    extent: Extent::Whole,
+                }];
+                1
+            ],
         ]
+        .concat()
     }
 
     /// The cache of three attention layers beside [`runs`]: three columns of 64-byte planes,
@@ -1697,26 +1699,26 @@ mod tests {
 
     /// A drafter's state of one layer: a ring of four 8-wide BF16 keys and their three I32
     /// coordinates, 64 and 48 bytes a slot.
-    fn ring() -> StateShape {
-        StateShape {
-            layers: 1,
-            fields: vec![
+    fn ring() -> Vec<Vec<StateField>> {
+        vec![
+            vec![
                 StateField {
                     name: "index_ring",
                     dtype: DType::BF16,
                     dims: vec![4, 8],
                     stepwise: false,
-                    rows: nn::family::StateRows::Whole,
+                    extent: Extent::Whole,
                 },
                 StateField {
                     name: "index_ring_positions",
                     dtype: DType::I32,
                     dims: vec![4, 3],
                     stepwise: false,
-                    rows: nn::family::StateRows::Whole,
+                    extent: Extent::Whole,
                 },
-            ],
-        }
+            ];
+            1
+        ]
     }
 
     /// A drafter's state is a live home row per slot of each of its fields, beside the model's
@@ -1725,7 +1727,7 @@ mod tests {
     #[test]
     fn a_drafters_state_is_one_live_row_per_slot() -> Result<()> {
         let drafting = StateConfig {
-            drafter: vec![ring()],
+            drafter: ring(),
             ..config(0)
         };
         let state = StateMemory::meta(drafting.clone(), &cache())?;
@@ -1754,10 +1756,10 @@ mod tests {
         assert_eq!(state.keys()?, plain.keys()?);
 
         let mut stepwise = ring();
-        stepwise.fields[0].stepwise = true;
+        stepwise[0][0].stepwise = true;
         let refused = StateMemory::meta(
             StateConfig {
-                drafter: vec![stepwise],
+                drafter: stepwise,
                 ..config(0)
             },
             &cache(),

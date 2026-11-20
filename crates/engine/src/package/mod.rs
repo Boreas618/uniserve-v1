@@ -14,7 +14,7 @@
 //!   forward runs once per captured bucket and is replayed from then on.
 //!
 //! A step is the model's own forward, whole: token ids in, each row's token out, the base's
-//! `sample` kernel being the runner's selection ([`nn::CausalLm::step`]).
+//! `sample` kernel being the runner's selection ([`crate::runner::model::CausalLm::step`]).
 //!
 //! A model that declares a context keyed by content takes images: the context is its encoder's
 //! output, which the base lays out as the rank's encoder outputs, keyed by the image's digest
@@ -36,14 +36,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use nn::family::{
-    CacheShape, ExpertOrder, ExpertShape, IndexKeys, StateField, StateRows, StateShape, TextModel,
-    TextPlacement, TokenHistory,
-};
-use nn::{
-    CausalLm, ExpertExchange, KvCache, PatchFormat, PixelNorm, RecurrentState, TokenBatch, Vision,
-    WeightLoader,
-};
+use nn::family::{ExpertOrder, ExpertShape, TextPlacement, TokenHistory};
+use nn::{ExpertExchange, PatchFormat, PixelNorm, TokenBatch, Vision, WeightLoader};
 use processing::ImageProcessor;
 use registry::{Budget, Builtin, Host, Instance, Module, Registry};
 use service::lock;
@@ -53,6 +47,9 @@ use uniserve::mesh::{DeviceMesh, Projection, Split};
 use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
 
+use crate::memory::cache::Blocks;
+use crate::memory::context::{self, Backing, Extent, IndexKeys, StateField};
+use crate::runner::model::{Buffers, CausalLm, Drafter, TextModel};
 use host::{ExchangedLayer, Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
@@ -454,7 +451,10 @@ pub(crate) fn load(
     let routed_blocks = host.routed_blocks.clone();
 
     // An expert order names routed blocks of the model alone.
-    if let Some(stray) = order.keys().find(|block| !routed_blocks.contains_key(*block)) {
+    if let Some(stray) = order
+        .keys()
+        .find(|block| !routed_blocks.contains_key(*block))
+    {
         return Err(refused(format!(
             "{stray} is not a routed expert layer of {architecture}"
         )));
@@ -507,24 +507,12 @@ pub(crate) fn load(
         "the deployment's model package serves the checkpoint's architecture"
     );
 
-    let cache = backings
-        .iter()
-        .find_map(|(_, backing)| match backing {
-            Backing::Pages(cache) => Some(*cache),
-            _ => None,
-        })
-        .ok_or_else(|| refused("it declares no context of every layer's keys and values"))?;
-    let draft = backings.iter().find_map(|(_, backing)| match backing {
-        Backing::DraftPages(cache) => Some(*cache),
-        _ => None,
-    });
-    let states = backings
-        .iter()
-        .flat_map(|(_, backing)| match backing {
-            Backing::State(runs) => runs.clone(),
-            _ => Vec::new(),
-        })
-        .collect();
+    if context::pages(&backings).is_none() {
+        return Err(refused(
+            "it declares no context of every layer's keys and values",
+        ));
+    }
+    let drafts = context::draft_pages(&backings).is_some();
 
     // The rules encode through the model that holds them.
     Ok(Arc::new_cyclic(|this| PackageModel {
@@ -547,9 +535,7 @@ pub(crate) fn load(
         hidden: table.get(1).copied().unwrap_or(0) as u32,
         vocabulary: vocabulary as u32,
         dtype,
-        cache,
-        draft,
-        states,
+        drafts,
         history,
         backings,
         images: images.map(|rules| Images {
@@ -730,28 +716,6 @@ fn forward_one_token(
     Ok(contexts)
 }
 
-/// What backs one context a model declares: the memory the base lays out for it and what it
-/// lends a forward of it.
-#[derive(Clone, Debug, PartialEq)]
-enum Backing {
-    /// The model's cache: the pages of every attention layer's keys and values, which the
-    /// model's forward writes.
-    Pages(CacheShape),
-    /// The drafter's cache: the pages of the keys and values its draft function writes and the
-    /// model's forward does not.
-    DraftPages(CacheShape),
-    /// A step's last hidden rows, which the model's forward keeps and the next draft reads:
-    /// the rows the runner keeps of every step.
-    Rows,
-    /// A recurrent state a request keeps, its runs of layers, written in place by every step,
-    /// whose snapshots the base keeps at block boundaries as checkpoints.
-    State(Vec<StateShape>),
-    /// The encoder outputs of a request's images: rows of the model's width, which the model's
-    /// `encode` writes and a prefill places at the image's tokens. The rank keeps them as its
-    /// encoder outputs, keyed by the image's digest.
-    Content,
-}
-
 /// What the base lays out for the contexts a model declares (`specs/design.md` §6.2), in the
 /// order it declares them, from what a forward of one token and a draft of one token wrote of
 /// them: `keys` the forward's attention layers wrote, `draft_keys` the draft's, `recorded` each
@@ -764,10 +728,9 @@ enum Backing {
 /// - An appended context the forward copies its hidden rows into is the rows the runner keeps
 ///   of a step, which the next draft reads: a position is one row of them.
 /// - An overwritten context is a state a request keeps, written in place by every step, whose
-///   snapshots the base keeps at block boundaries as checkpoints ([`nn::family::StateShape`]).
-///   Its layers are the ones the forward's recurrent operators wrote, each with the fields they
-///   wrote (a convolution's window, a delta rule's matrices), in runs of layers of the same
-///   fields; together they are the context's declared bytes. A context the forward wrote
+///   snapshots the base keeps at block boundaries as checkpoints. Its layers are the ones the
+///   forward's recurrent operators wrote, each with the fields they wrote (a convolution's
+///   window, a delta rule's matrices); together they are the context's declared bytes. A context the forward wrote
 ///   through no such operator is one field of its bytes.
 /// - An appended context keyed by content is the encoder outputs of the request's images, one
 ///   row of the model's width, `row` bytes, a position; a model has at most one.
@@ -806,9 +769,23 @@ fn layout(
         } else if !context.appends() {
             Backing::State(overwritten(name, bytes, recorded.get(name))?)
         } else if let Some(layers) = keys.get(name) {
-            Backing::Pages(pages(name, bytes, layers, index_keys.get(name))?)
+            let (layers, kv_heads, head_dim, index_keys) =
+                pages(name, bytes, layers, index_keys.get(name))?;
+            Backing::Pages {
+                layers,
+                kv_heads,
+                head_dim,
+                index_keys,
+            }
         } else if let Some(layers) = draft_keys.get(name) {
-            Backing::DraftPages(pages(name, bytes, layers, index_keys.get(name))?)
+            let (layers, kv_heads, head_dim, index_keys) =
+                pages(name, bytes, layers, index_keys.get(name))?;
+            Backing::DraftPages {
+                layers,
+                kv_heads,
+                head_dim,
+                index_keys,
+            }
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
             let row = width * dtype.size_in_bytes().unwrap_or(0);
@@ -841,7 +818,7 @@ fn layout(
 
     let caches = backings
         .iter()
-        .filter(|(_, backing)| matches!(backing, Backing::Pages(_)))
+        .filter(|(_, backing)| matches!(backing, Backing::Pages { .. }))
         .count();
     if caches != 1 {
         return Err(refused(format!(
@@ -852,15 +829,16 @@ fn layout(
     Ok(backings)
 }
 
-/// The cache of the appended context `name` of `bytes` a position whose attention layers write
-/// the keys `layers`, by the layer's index in it, and keep beside them the index keys `index`
-/// states, `(width, ratio)`: one key of `width` elements for every `ratio` positions.
+/// The appended context `name` of `bytes` a position whose attention layers write the keys
+/// `layers`, by the layer's index in it, and keep beside them the index keys `index` states,
+/// `(width, ratio)`: one key of `width` elements for every `ratio` positions. `(layers,
+/// kv_heads, head_dim, index_keys)` as [`Backing::Pages`] holds them.
 fn pages(
     name: &str,
     bytes: usize,
     layers: &BTreeMap<usize, (Vec<usize>, DType)>,
     index: Option<&(usize, usize)>,
-) -> nn::Result<CacheShape> {
+) -> nn::Result<context::KeyValues> {
     let count = layers.len();
     let Some((key, dtype)) = layers.values().next() else {
         return Err(refused(format!(
@@ -891,36 +869,33 @@ fn pages(
              {written} bytes a token"
         )));
     }
-    Ok(CacheShape {
-        layers: count as u32,
-        kv_heads: kv_heads as u32,
-        head_dim: head_dim as u32,
-        index_keys: index.map(|&(width, ratio)| IndexKeys {
+    Ok((
+        count as u32,
+        kv_heads as u32,
+        head_dim as u32,
+        index.map(|&(width, ratio)| IndexKeys {
             width: width as u32,
             ratio: ratio as u32,
         }),
-    })
+    ))
 }
 
-/// The runs of layers an overwritten context `name` of `bytes` is laid out as: the layers
-/// `written` states, in order, consecutive layers of the same fields one run; one field of its
-/// bytes when the forward wrote it through no recurrent operator.
+/// The layers an overwritten context `name` of `bytes` is laid out as: the layers `written`
+/// states, in order, each with its fields; one layer of one field of its bytes when the forward
+/// wrote it through no recurrent operator.
 fn overwritten(
     name: &str,
     bytes: usize,
     written: Option<&BTreeMap<usize, Vec<StateField>>>,
-) -> nn::Result<Vec<StateShape>> {
+) -> nn::Result<Vec<Vec<StateField>>> {
     let Some(layers) = written.filter(|layers| !layers.is_empty()) else {
-        return Ok(vec![StateShape {
-            layers: 1,
-            fields: vec![StateField {
-                name: "overwritten",
-                dtype: DType::U8,
-                dims: vec![bytes],
-                stepwise: false,
-                rows: StateRows::Whole,
-            }],
-        }]);
+        return Ok(vec![vec![StateField {
+            name: "overwritten",
+            dtype: DType::U8,
+            dims: vec![bytes],
+            stepwise: false,
+            extent: Extent::Whole,
+        }]]);
     };
     if layers.keys().copied().ne(0..layers.len()) {
         return Err(refused(format!(
@@ -930,36 +905,26 @@ fn overwritten(
         )));
     }
 
-    let mut runs: Vec<StateShape> = Vec::new();
-    for fields in layers.values() {
-        match runs.last_mut() {
-            Some(run) if run.fields == *fields => run.layers += 1,
-            _ => runs.push(StateShape {
-                layers: 1,
-                fields: fields.clone(),
-            }),
-        }
-    }
-
-    let laid: usize = runs
+    let layers: Vec<Vec<StateField>> = layers.values().cloned().collect();
+    let laid: u64 = layers
         .iter()
-        .map(|run| {
-            run.layer_bytes()
-                .map(|layer| layer as usize * run.layers as usize)
-        })
-        .sum::<nn::Result<usize>>()?;
-    if laid != bytes {
+        .map(|fields| context::layer_bytes(fields))
+        .sum::<crate::worker::Result<u64>>()
+        .map_err(refused)?;
+    if laid != bytes as u64 {
         return Err(refused(format!(
             "its context `{name}` declares {bytes} bytes and its layers write {laid}"
         )));
     }
-    Ok(runs)
+    Ok(layers)
 }
 
-/// The names of the fields of the layers of the runs `runs`, which every layer keeps alike.
-fn field_names(runs: &[StateShape]) -> Vec<&'static str> {
-    runs.first()
-        .map(|run| run.fields.iter().map(|field| field.name).collect())
+/// The names of the fields of the layers `layers`, which every layer of an overwritten context
+/// a kernel addresses by name keeps alike.
+fn field_names(layers: &[Vec<StateField>]) -> Vec<&'static str> {
+    layers
+        .first()
+        .map(|fields| fields.iter().map(|field| field.name).collect())
         .unwrap_or_default()
 }
 
@@ -1003,12 +968,9 @@ struct PackageModel {
     hidden: u32,
     vocabulary: u32,
     dtype: DType,
-    cache: CacheShape,
-    /// The drafter's cache, when the model computes a draft function.
-    draft: Option<CacheShape>,
-    /// The recurrent state of the overwritten contexts: their runs of layers, the first
-    /// context's first. A verification keeps the state after each of its tokens in the trail.
-    states: Vec<StateShape>,
+    /// Whether the model computes a draft function, over a context of its own
+    /// ([`Backing::DraftPages`]).
+    drafts: bool,
     /// The ids before each entry the model's forward reads, which every step lends it.
     history: Option<TokenHistory>,
     /// What backs each context the model declares, by name, in its order.
@@ -1019,14 +981,15 @@ struct PackageModel {
 }
 
 /// What one call of the model's function computes over: the batch, its token ids, the rows
-/// whose logits it computes and its sampling parameters, the cache its attention layers read
-/// with the expert group's exchange of a model whose experts it exchanges, the recurrent state
-/// of a model that keeps one, and the rows a draft continues from.
+/// whose logits it computes and its sampling parameters, the appended context its attention
+/// layers read with the expert group's exchange of a model whose experts it exchanges, the
+/// buffers of the overwritten contexts of a model that declares any, and the rows a draft
+/// continues from.
 type Over<'a> = (
     &'a TokenBatch,
     (&'a Tensor, &'a Tensor, &'a Tensor),
-    (&'a [KvCache], Option<&'a ExpertExchange>),
-    Option<&'a RecurrentState>,
+    (&'a Blocks, Option<&'a ExpertExchange>),
+    Option<Buffers<'a>>,
     Option<&'a Tensor>,
 );
 
@@ -1150,7 +1113,7 @@ impl PackageModel {
         &self,
         loaded: &mut (Implementation<TensorHost>, u64),
         function: &str,
-        (batch, (ids, logits, sampling), (cache, exchange), state, rows): Over<'_>,
+        (batch, (ids, logits, sampling), (pages, exchange), state, rows): Over<'_>,
         select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
         let (instance, model) = (&mut loaded.0, loaded.1);
@@ -1165,17 +1128,24 @@ impl PackageModel {
             host.lend(sampling.clone()),
         ];
 
-        // Each declared context's two halves. An appended context of keys and values is
-        // addressed through the batch's page tables and slot mapping, which the base's attention
-        // kernel reads over the cache lent to the call; an overwritten context is its rows'
-        // slots and the live state they index, written in place, whose snapshots the base keeps
-        // and restores around the step; a context of rows is the rows a draft continues from,
-        // and what a forward keeps in it is the step's last hidden states, which the runner
-        // keeps; a context keyed by content is a prefill's image rows and their marks, and
-        // neither half for a step without them.
+        // Each declared context's two halves. The appended context of keys and values the call
+        // writes (the forward's, or the draft's in a draft) is each row's length, the positions
+        // written before and this step's, and the batch's slot mapping, the positions this step
+        // writes; the base's kernels read and write it over the context's blocks lent to the
+        // call, which they find by that present half; an
+        // overwritten context is its state rows' slots and the live buffers they index, written
+        // in place, whose snapshots the base keeps and restores around the step; a context of
+        // rows is the rows a draft continues from, and what a forward keeps in it is the step's
+        // last hidden states, which the runner keeps; a context keyed by content is a prefill's
+        // image rows and their marks, and neither half for a step without them.
+        let written = match function {
+            "draft" => |backing: &Backing| matches!(backing, Backing::DraftPages { .. }),
+            _ => |backing: &Backing| matches!(backing, Backing::Pages { .. }),
+        };
         let mut first = 0;
         let mut overwritten = Vec::new();
         let mut kept = None;
+        let mut appended = None;
         let mut contexts: Vec<(String, u32, u32)> = Vec::with_capacity(self.backings.len());
         for (name, backing) in &self.backings {
             let inert = || (batch.seq_lens.clone(), batch.slot_mapping.clone());
@@ -1191,36 +1161,43 @@ impl PackageModel {
                     contexts.push((name.clone(), lent.0, lent.1));
                     continue;
                 }
-                Backing::Pages(_) | Backing::DraftPages(_) => inert(),
+                backing @ (Backing::Pages { .. } | Backing::DraftPages { .. }) => {
+                    if !written(backing) {
+                        inert()
+                    } else {
+                        let past = host.lend(batch.seq_lens.clone());
+                        let present = host.lend(batch.slot_mapping.clone());
+                        appended = Some(present);
+                        contexts.push((name.clone(), past, present));
+                        continue;
+                    }
+                }
                 Backing::Rows => match rows {
                     Some(rows) => (rows.clone(), rows.clone()),
                     None => inert(),
                 },
-                Backing::State(runs) => {
+                Backing::State(layers) => {
                     let layer = first;
-                    first += runs.iter().map(|run| run.layers as usize).sum::<usize>();
-                    match state {
-                        Some(state) => {
-                            let live = state
-                                .live
+                    first += layers.len();
+                    match (state, &batch.state_slots) {
+                        (Some((live, _, _)), Some(slots)) => {
+                            let live = live
                                 .get(layer)
                                 .and_then(|fields| fields.first())
                                 .cloned()
                                 .ok_or_else(|| {
-                                    refused(format!(
-                                        "no live state is lent for its context `{name}`"
-                                    ))
-                                })?;
+                                refused(format!("no live state is lent for its context `{name}`"))
+                            })?;
                             let present = host.lend(live);
                             overwritten.push(Overwritten {
                                 present,
                                 first: layer,
-                                fields: field_names(runs),
+                                fields: field_names(layers),
                             });
-                            contexts.push((name.clone(), host.lend(state.slots.clone()), present));
+                            contexts.push((name.clone(), host.lend(slots.clone()), present));
                             continue;
                         }
-                        None => inert(),
+                        _ => inert(),
                     }
                 }
             };
@@ -1231,9 +1208,21 @@ impl PackageModel {
             contexts.push((name.clone(), host.lend(past), present));
         }
 
-        // SAFETY: the batch, the cache, the state and the selection outlive the call below,
+        let present = appended.ok_or_else(|| {
+            refused(format!(
+                "it declares no context of the keys and values its {function} writes"
+            ))
+        })?;
+        // SAFETY: the batch, the context, the buffers and the selection outlive the call below,
         // after which the lending ends.
-        unsafe { host.lend_step(batch, (cache, exchange), (state, overwritten), select) };
+        unsafe {
+            host.lend_step(
+                batch,
+                ((present, pages), exchange),
+                (state, overwritten),
+                select,
+            );
+        }
         host.lend_rows(kept);
         let computed: Result<Outputs, _> = instance.call(
             &self.architecture,
@@ -1289,8 +1278,8 @@ impl CausalLm for PackageModel {
     fn forward(
         &self,
         _batch: &TokenBatch,
-        _cache: &[KvCache],
-        _state: Option<&RecurrentState>,
+        _pages: &Blocks,
+        _state: Option<Buffers<'_>>,
         _exchange: Option<&ExpertExchange>,
         _hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -1305,12 +1294,12 @@ impl CausalLm for PackageModel {
         &self,
         batch: &TokenBatch,
         inputs: (&Tensor, &Tensor, &Tensor),
-        (cache, state, exchange): (&[KvCache], Option<&RecurrentState>, Option<&ExpertExchange>),
+        (pages, state, exchange): (&Blocks, Option<Buffers<'_>>, Option<&ExpertExchange>),
         select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
     ) -> Option<nn::Result<(Tensor, Tensor)>> {
         Some(self.call(
             "forward",
-            (batch, inputs, (cache, exchange), state, None),
+            (batch, inputs, (pages, exchange), state, None),
             select,
         ))
     }
@@ -1331,26 +1320,22 @@ impl CausalLm for PackageModel {
 }
 
 /// The model's draft function as the speculating runner's drafter: one draft step over the
-/// drafter's cache and the rows it continues from, its proposals chosen by the runner's
+/// drafter's context and the rows it continues from, its proposals chosen by the runner's
 /// selection.
-impl nn::Drafter for PackageModel {
-    fn cache(&self) -> CacheShape {
-        self.draft.unwrap_or(self.cache)
-    }
-
+impl Drafter for PackageModel {
     fn forward(
         &self,
         _batch: &TokenBatch,
-        _cache: &KvCache,
-        _state: Option<&RecurrentState>,
+        _pages: &Blocks,
+        _state: Option<Buffers<'_>>,
         _embedded: &Tensor,
         _hidden: &Tensor,
     ) -> nn::Result<Tensor> {
         Err(self.whole())
     }
 
-    /// The draft function's layers attend over its cache alone and keep no state.
-    fn state_layers(&self) -> Vec<StateShape> {
+    /// The draft function's layers attend over its context alone and keep no state.
+    fn state_layers(&self) -> Vec<Vec<StateField>> {
         Vec::new()
     }
 
@@ -1358,18 +1343,12 @@ impl nn::Drafter for PackageModel {
         &self,
         batch: &TokenBatch,
         (ids, hidden, logits): (&Tensor, &Tensor, &Tensor),
-        cache: &KvCache,
+        pages: &Blocks,
         select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
     ) -> Option<nn::Result<(Tensor, Tensor)>> {
         // A draft chooses by the selection alone: the ids stand for its sampling parameters,
         // which it reads none of.
-        let over = (
-            batch,
-            (ids, logits, ids),
-            (std::slice::from_ref(cache), None),
-            None,
-            Some(hidden),
-        );
+        let over = (batch, (ids, logits, ids), (pages, None), None, Some(hidden));
         Some(self.call("draft", over, select))
     }
 }
@@ -1387,12 +1366,8 @@ impl TextModel for PackageModel {
         self.dtype
     }
 
-    fn cache(&self) -> CacheShape {
-        self.cache
-    }
-
-    fn state_layers(&self) -> Vec<StateShape> {
-        self.states.clone()
+    fn contexts(&self) -> Vec<(String, Backing)> {
+        self.backings.clone()
     }
 
     fn experts(&self) -> Option<ExpertShape> {
@@ -1403,8 +1378,8 @@ impl TextModel for PackageModel {
         self.routed_blocks.clone()
     }
 
-    fn drafter(&self) -> Option<&dyn nn::Drafter> {
-        self.draft.map(|_| self as &dyn nn::Drafter)
+    fn drafter(&self) -> Option<&dyn crate::runner::model::Drafter> {
+        self.drafts.then_some(self as &dyn Drafter)
     }
 
     fn token_history(&self) -> Option<TokenHistory> {
@@ -1516,14 +1491,14 @@ mod tests {
                 dtype: DType::BF16,
                 dims: vec![3, 64],
                 stepwise: false,
-                rows: StateRows::Window { history: 3 },
+                extent: Extent::Window { history: 3 },
             },
             StateField {
                 name: host::MATRICES,
                 dtype: DType::F32,
                 dims: vec![4, 16, 16],
                 stepwise: false,
-                rows: StateRows::Whole,
+                extent: Extent::Whole,
             },
         ];
         let written = (0..layers).map(|layer| (layer, fields.clone())).collect();
@@ -1558,17 +1533,28 @@ mod tests {
         )
         .unwrap();
 
-        let [(_, Backing::Pages(cache)), (_, Backing::State(runs))] = &backings[..] else {
+        let [
+            (
+                _,
+                Backing::Pages {
+                    layers,
+                    kv_heads,
+                    head_dim,
+                    ..
+                },
+            ),
+            (_, Backing::State(state)),
+        ] = &backings[..]
+        else {
             panic!("{backings:?}");
         };
-        assert_eq!((cache.layers, cache.kv_heads, cache.head_dim), (4, 8, 128));
-        let [run] = &runs[..] else {
-            panic!("{runs:?}");
-        };
-        assert_eq!(run.layers, 3);
-        let names: Vec<&str> = run.fields.iter().map(|field| field.name).collect();
-        assert_eq!(names, [host::WINDOW, host::MATRICES]);
-        assert_eq!(run.layer_bytes().unwrap() as usize, GATED_DELTA);
+        assert_eq!((*layers, *kv_heads, *head_dim), (4, 8, 128));
+        assert_eq!(state.len(), 3);
+        for fields in state {
+            let names: Vec<&str> = fields.iter().map(|field| field.name).collect();
+            assert_eq!(names, [host::WINDOW, host::MATRICES]);
+            assert_eq!(context::layer_bytes(fields).unwrap() as usize, GATED_DELTA);
+        }
     }
 
     /// An overwritten context whose declared bytes are not what its layers write refuses the
@@ -1601,14 +1587,13 @@ mod tests {
             (&contexts, ROW),
         )
         .unwrap();
-        let [_, (_, Backing::State(runs))] = &backings[..] else {
+        let [_, (_, Backing::State(state))] = &backings[..] else {
             panic!("{backings:?}");
         };
-        let [state] = &runs[..] else {
-            panic!("{runs:?}");
+        let [fields] = &state[..] else {
+            panic!("{state:?}");
         };
-        assert_eq!(state.layers, 1);
-        assert_eq!(state.layer_bytes().unwrap(), 4096);
+        assert_eq!(context::layer_bytes(fields).unwrap(), 4096);
     }
 
     /// A model with a drafter declares the drafter's keys and values, which only its draft
@@ -1633,10 +1618,10 @@ mod tests {
         .unwrap();
 
         let kinds: Vec<&Backing> = backings.iter().map(|(_, backing)| backing).collect();
-        assert!(matches!(kinds[0], Backing::Pages(cache) if cache.layers == 4));
+        assert!(matches!(kinds[0], Backing::Pages { layers: 4, .. }));
         assert!(matches!(kinds[1], Backing::State(_)));
         assert_eq!(kinds[2], &Backing::Rows);
-        assert!(matches!(kinds[3], Backing::DraftPages(cache) if cache.layers == 1));
+        assert!(matches!(kinds[3], Backing::DraftPages { layers: 1, .. }));
     }
 
     /// A model that takes images declares its encoder's output, appended rows of its width keyed
@@ -1655,7 +1640,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(backings[0].1, Backing::Pages(_)));
+        assert!(matches!(backings[0].1, Backing::Pages { .. }));
         assert_eq!(backings[1], ("image".to_owned(), Backing::Content));
     }
 

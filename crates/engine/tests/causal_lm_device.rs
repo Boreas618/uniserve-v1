@@ -28,21 +28,20 @@ use engine::batch::{
     Batch, BatchId, Columns, DraftWork, NewSlot, Phase, Row, Rows, Shape as BatchShape, StateCopy,
     StateDirection, Variant,
 };
-use engine::memory::cache::{CacheLayout, KvCacheConfig};
+use engine::memory::cache::{Blocks, CacheLayout, KvCacheConfig};
+use engine::memory::context::{Backing, Extent, StateField};
 use engine::memory::state::{StateConfig, StateMemory};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Buckets;
 use engine::runner::causal_lm::speculation::DraftPool;
 use engine::runner::causal_lm::{CausalLmConfig, PageWork};
 use engine::runner::graphs::Graphs;
+use engine::runner::model::{Buffers, CausalLm, Drafter, TextModel};
 use engine::runner::{CausalLmRunner, Forward, GraphOptions, Runner};
-use nn::capability::Drafter;
-use nn::family::{
-    CacheShape, ExpertShape, StateField, StateRows, StateShape, TextModel, TokenHistory,
-};
+use nn::family::{ExpertShape, TokenHistory};
 use nn::functional::{WeightOrder, embedding, rms_norm};
 use nn::modules::Linear;
-use nn::{CausalLm, ExpertExchange, KvCache, RecurrentState, TokenBatch};
+use nn::{ExpertExchange, TokenBatch};
 use ops::Generation;
 use platform::{Budget, DeviceAllocation, DeviceId, DeviceRange, PoolKind, Stream};
 use proto::module::commit::{COMMIT_FIELDS, column, mode};
@@ -101,24 +100,15 @@ struct TinyDrafter {
 }
 
 impl Drafter for TinyDrafter {
-    fn cache(&self) -> CacheShape {
-        CacheShape {
-            index_keys: None,
-            layers: 0,
-            kv_heads: 0,
-            head_dim: 0,
-        }
-    }
-
-    fn state_layers(&self) -> Vec<StateShape> {
+    fn state_layers(&self) -> Vec<Vec<StateField>> {
         Vec::new()
     }
 
     fn forward(
         &self,
         _batch: &TokenBatch,
-        _cache: &KvCache,
-        _state: Option<&RecurrentState>,
+        _pages: &Blocks,
+        _state: Option<Buffers<'_>>,
         embedded: &Tensor,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -202,8 +192,8 @@ impl CausalLm for Tiny {
     fn forward(
         &self,
         _batch: &TokenBatch,
-        _cache: &[KvCache],
-        _state: Option<&RecurrentState>,
+        _pages: &Blocks,
+        _state: Option<Buffers<'_>>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -228,41 +218,52 @@ impl TextModel for Tiny {
         DType::F32
     }
 
-    fn cache(&self) -> CacheShape {
-        CacheShape {
-            index_keys: None,
-            layers: 0,
-            kv_heads: 0,
-            head_dim: 0,
+    /// An appended context of no layer, which nothing reads; the drafter's beside it for a model
+    /// that drafts; and for a model [`Tiny::stated`] an overwritten context of one layer: a
+    /// window of one input of four FP32 channels with a row per draft, and four FP32 elements
+    /// that keep a slot per verified token when the model drafts.
+    fn contexts(&self) -> Vec<(String, Backing)> {
+        let mut contexts = vec![(
+            "kv".to_owned(),
+            Backing::Pages {
+                layers: 0,
+                kv_heads: 0,
+                head_dim: 0,
+                index_keys: None,
+            },
+        )];
+        if self.drafter.is_some() {
+            contexts.push((
+                "draft".to_owned(),
+                Backing::DraftPages {
+                    layers: 0,
+                    kv_heads: 0,
+                    head_dim: 0,
+                    index_keys: None,
+                },
+            ));
         }
-    }
-
-    /// A state of one layer for a model [`Tiny::stated`]: a window of one input of four FP32
-    /// channels with a row per draft, and four FP32 elements that keep a slot per verified token
-    /// when the model drafts.
-    fn state_layers(&self) -> Vec<StateShape> {
         let Some(drafts) = self.drafts else {
-            return Vec::new();
+            return contexts;
         };
-        vec![StateShape {
-            layers: 1,
-            fields: vec![
-                StateField {
-                    name: "conv",
-                    dtype: DType::F32,
-                    dims: vec![1 + drafts as usize, 4],
-                    stepwise: false,
-                    rows: StateRows::Window { history: 1 },
-                },
-                StateField {
-                    name: "recurrent",
-                    dtype: DType::F32,
-                    dims: vec![4],
-                    stepwise: drafts > 0,
-                    rows: StateRows::Whole,
-                },
-            ],
-        }]
+        let state = vec![vec![
+            StateField {
+                name: "conv",
+                dtype: DType::F32,
+                dims: vec![1 + drafts as usize, 4],
+                stepwise: false,
+                extent: Extent::Window { history: 1 },
+            },
+            StateField {
+                name: "recurrent",
+                dtype: DType::F32,
+                dims: vec![4],
+                stepwise: drafts > 0,
+                extent: Extent::Whole,
+            },
+        ]];
+        contexts.push(("state".to_owned(), Backing::State(state)));
+        contexts
     }
 
     fn experts(&self) -> Option<ExpertShape> {
@@ -275,6 +276,27 @@ impl TextModel for Tiny {
 
     fn token_history(&self) -> Option<TokenHistory> {
         None
+    }
+}
+
+/// An appended context of no layer over blocks of `block_size` positions, its tables `tables`:
+/// what a model that attends over nothing is lent, every other tensor of it meta.
+fn unread_pages(tables: Tensor, block_size: u32) -> Blocks {
+    let none = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).expect("a meta tensor");
+    Blocks {
+        tables,
+        block_size,
+        planes: [
+            none(&[0, 1, block_size as usize, 1, 1], DType::F32),
+            none(&[0, 1, block_size as usize, 1, 1], DType::F32),
+        ],
+        flags: [
+            none(&[0, 1, 1, 1, 1], DType::U8),
+            none(&[0, 1, 1, 1, 1], DType::U8),
+        ],
+        scales: None,
+        index_keys: None,
+        workspace: none(&[1], DType::U8),
     }
 }
 
@@ -384,12 +406,11 @@ impl Bench {
         let inputs = CausalLmRunner::input_bytes(&config, &model(Tiny::meta(drafts > 0)?))?;
 
         // The draft cache of a drafter that reads none: no layer, and tensors nothing reads.
-        let draft = |unread: Tensor| KvCache {
-            block_tables: unread.clone(),
-            page_size: POOL.page,
-            layers: Vec::new(),
-            workspace: unread,
-        };
+        let draft = |unread: Tensor| unread_pages(unread, POOL.page);
+        // The model's appended context, of no layer, over a pooled table nothing names a block
+        // of.
+        let width = (MAX_KV_LEN / PAGE) as usize;
+        let pooled = [SLOTS as usize + 1, width];
 
         // The profile run states the keys and the peaks before anything touches the device,
         // under the base keyed for it.
@@ -413,7 +434,10 @@ impl Bench {
             config.clone(),
             Graphs::meta(Arc::new(Generation::new(0)), inputs),
             None,
-            Vec::new(),
+            vec![unread_pages(
+                ops::retained(0x6_0000, &pooled, DType::U32, &ops::meta())?,
+                PAGE,
+            )],
             meta_state.as_ref().map(lent).transpose()?,
         )?;
         if config.draft_pool.is_some() {
@@ -462,12 +486,16 @@ impl Bench {
             .as_ref()
             .map(|state| lent(&state.memory.lock().unwrap()))
             .transpose()?;
+        let (table_memory, table) =
+            device::weight(&stream, &vec![0.0; pooled.iter().product()], &pooled)?;
+        memory.push(table_memory);
+        let table = table.view(DType::U32)?;
         let mut runner = CausalLmRunner::new(
             Arc::new(model(Tiny::on_device(&stream, drafts > 0)?)),
             config,
             graphs,
             Some(stream.clone()),
-            Vec::new(),
+            vec![unread_pages(table, PAGE)],
             lent,
         )?;
         if let Some(state) = &state {
@@ -657,7 +685,7 @@ impl Bench {
 
 /// The cache whose state region holds the checkpoints of the recurrent state `runs` over one
 /// attention layer of pages of the bench's tokens, which the runner reads none of.
-fn state_cache(runs: &[StateShape]) -> TestResult<KvCacheConfig> {
+fn state_cache(runs: &[Vec<StateField>]) -> TestResult<KvCacheConfig> {
     let layout = CacheLayout::hybrid(PAGE, 1, 1, 8, PrefixCacheDtype::BFloat16, runs)?;
 
     Ok(KvCacheConfig {

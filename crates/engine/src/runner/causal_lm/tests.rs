@@ -15,13 +15,16 @@ use crate::batch::{
     Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, NewSlot, Phase, Row,
     Rows, Shape as BatchShape, StateCopy, StateDirection, Variant,
 };
-use nn::capability::Drafter;
-use nn::family::{CacheShape, ExpertShape, StateField, StateShape, TextModel, TokenHistory};
+use nn::family::{ExpertShape, TokenHistory};
 use nn::functional::{
     WeightOrder, embedding, kv_write_, paged_attention, rms_norm, zero_arrival_counters_,
 };
 use nn::modules::Linear;
-use nn::{CausalLm, ExpertExchange, KvCache, KvPlanes, NO_SLOT, RecurrentState, TokenBatch};
+use nn::{ExpertExchange, NO_SLOT, TokenBatch};
+
+use crate::memory::cache::Blocks;
+use crate::memory::context::{Backing, Extent, StateField};
+use crate::runner::model::{Buffers, CausalLm, Drafter, TextModel};
 use ops::Generation;
 use ops::moe::exchange::{Mode, TransportShape};
 use proto::module::commit::{COMMIT_FIELDS, column, mode};
@@ -153,17 +156,17 @@ struct TinyDrafter {
 }
 
 /// The state of a drafter that keeps one: a ring of four hidden rows a request slot.
-fn drafter_ring() -> StateShape {
-    StateShape {
-        layers: 1,
-        fields: vec![StateField {
+fn drafter_ring() -> Vec<Vec<StateField>> {
+    vec![
+        vec![StateField {
             name: "ring",
             dtype: DType::BF16,
             dims: vec![4, HIDDEN],
             stepwise: false,
-            rows: nn::family::StateRows::Whole,
-        }],
-    }
+            extent: Extent::Whole,
+        }];
+        1
+    ]
 }
 
 impl TinyDrafter {
@@ -189,31 +192,22 @@ impl TinyDrafter {
     fn attend(
         &self,
         batch: &TokenBatch,
-        cache: &KvCache,
+        pages: &Blocks,
         embedded: &Tensor,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
         let tokens = batch.tokens();
         let fused = embedded.add(hidden)?;
 
-        zero_arrival_counters_(&cache.workspace, batch.rows(), HEADS as u32)?;
         let heads = |projected: Tensor| projected.reshape((tokens, HEADS, DIM));
-        kv_write_(
-            cache,
-            0,
+        let attended = attend(
             batch,
-            &heads(self.key.forward(&fused)?)?,
-            &heads(self.value.forward(&fused)?)?,
-        )?;
-
-        let attended = paged_attention(
+            pages,
             &heads(fused.clone())?,
-            batch,
-            cache,
-            0,
-            0.35,
-            None,
-            batch.max_kv_len,
+            (
+                &heads(self.key.forward(&fused)?)?,
+                &heads(self.value.forward(&fused)?)?,
+            ),
         )?;
         rms_norm(
             &attended.reshape((tokens, HIDDEN))?,
@@ -226,18 +220,9 @@ impl TinyDrafter {
 }
 
 impl Drafter for TinyDrafter {
-    fn cache(&self) -> CacheShape {
-        CacheShape {
-            index_keys: None,
-            layers: 1,
-            kv_heads: HEADS as u32,
-            head_dim: DIM as u32,
-        }
-    }
-
-    fn state_layers(&self) -> Vec<StateShape> {
+    fn state_layers(&self) -> Vec<Vec<StateField>> {
         if self.stateful {
-            vec![drafter_ring()]
+            drafter_ring()
         } else {
             Vec::new()
         }
@@ -249,8 +234,8 @@ impl Drafter for TinyDrafter {
     fn forward(
         &self,
         batch: &TokenBatch,
-        cache: &KvCache,
-        state: Option<&RecurrentState>,
+        pages: &Blocks,
+        state: Option<Buffers<'_>>,
         embedded: &Tensor,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -260,29 +245,30 @@ impl Drafter for TinyDrafter {
                     "the drafter keeps no state, and was lent one".to_owned(),
                 ));
             }
-            return self.attend(batch, cache, embedded, hidden);
+            return self.attend(batch, pages, embedded, hidden);
         }
 
         let rows = batch.rows();
-        let lent = state.is_some_and(|state| {
-            let [layer] = state.live.as_slice() else {
+        let dims = |column: &Option<Tensor>| column.as_ref().map(|column| column.dims().to_vec());
+        let lent = state.is_some_and(|(live, checkpoint, trail)| {
+            let [layer] = live.as_slice() else {
                 return false;
             };
 
             matches!(layer.as_slice(), [ring] if ring.dims() == [SLOTS as usize, 4, HIDDEN])
-                && state.slots.dims() == [rows]
-                && state.checkpoints.dims() == [rows]
-                && state.query_offsets.dims() == [rows + 1]
-                && state.checkpoint.is_empty()
-                && state.trail.is_none()
-                && state.verify.is_none()
+                && dims(&batch.state_slots) == Some(vec![rows])
+                && dims(&batch.checkpoints) == Some(vec![rows])
+                && dims(&batch.state_offsets) == Some(vec![rows + 1])
+                && checkpoint.is_empty()
+                && trail.is_none()
+                && batch.state_indices.is_none()
         });
         if !lent {
             return Err(nn::Error::Unsupported(
                 "the drafter's state is not its live ring over the batch's rows".to_owned(),
             ));
         }
-        self.attend(batch, cache, embedded, hidden)
+        self.attend(batch, pages, embedded, hidden)
     }
 
     /// A drafter that keeps a state reads its rows through its own norm for their logits.
@@ -302,15 +288,20 @@ impl CausalLm for Tiny {
     fn forward(
         &self,
         batch: &TokenBatch,
-        cache: &[KvCache],
-        state: Option<&RecurrentState>,
+        pages: &Blocks,
+        state: Option<Buffers<'_>>,
         exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
         // The state's rows are the batch's, or a verification's sequences, which keep a trail
-        // or are lent their verify slots.
-        let lent = state.is_some_and(|state| {
-            state.slots.dims() == [batch.rows()] || state.trail.is_some() || state.verify.is_some()
+        // or are stated their verify slots.
+        let lent = state.is_some_and(|(_, _, trail)| {
+            batch
+                .state_slots
+                .as_ref()
+                .is_some_and(|slots| slots.dims() == [batch.rows()])
+                || trail.is_some()
+                || batch.state_indices.is_some()
         });
         if self.stateful != lent {
             return Err(nn::Error::Unsupported(
@@ -320,14 +311,21 @@ impl CausalLm for Tiny {
 
         // A stepwise field reads each state row's slots, `DRAFTS + 1` of them, and its count of
         // standing tokens; the token ids beside the embeddings are read as the batch's pair.
-        let verified = state.and_then(|state| state.verify.as_ref().map(|verify| (state, verify)));
-        let slotted = verified.is_some_and(|(state, verify)| {
-            let rows = state.seq_lens.elem_count();
+        let slotted = match (
+            state,
+            &batch.state_lens,
+            &batch.state_indices,
+            &batch.num_accepted,
+        ) {
+            (Some((_, _, trail)), Some(lens), Some(indices), Some(accepted)) => {
+                let rows = lens.elem_count();
 
-            verify.state_indices.dims() == [rows, DRAFTS as usize + 1]
-                && verify.num_accepted.dims() == [rows]
-                && state.trail.is_none()
-        });
+                indices.dims() == [rows, DRAFTS as usize + 1]
+                    && accepted.dims() == [rows]
+                    && trail.is_none()
+            }
+            _ => false,
+        };
         if self.stepwise != slotted {
             return Err(nn::Error::Unsupported(
                 "the model's stepwise state reads its rows' verify slots (verify)".to_owned(),
@@ -339,9 +337,6 @@ impl CausalLm for Tiny {
                     .to_owned(),
             ));
         }
-        let [group] = cache else {
-            return Err(nn::Error::Unsupported("one attention group".to_owned()));
-        };
         if self.routed != exchange.is_some_and(|exchange| exchange.step_rows > 0) {
             return Err(nn::Error::Unsupported(
                 "the model's expert exchange is not the step's".to_owned(),
@@ -356,24 +351,15 @@ impl CausalLm for Tiny {
             .to_dtype(hidden.dtype())?;
         let hidden = hidden.broadcast_add(&bound)?;
 
-        zero_arrival_counters_(&group.workspace, batch.rows(), HEADS as u32)?;
         let heads = |projected: Tensor| projected.reshape((tokens, HEADS, DIM));
-        kv_write_(
-            group,
-            0,
+        let attended = attend(
             batch,
-            &heads(self.key.forward(&hidden)?)?,
-            &heads(self.value.forward(&hidden)?)?,
-        )?;
-
-        let attended = paged_attention(
+            pages,
             &heads(hidden.clone())?,
-            batch,
-            group,
-            0,
-            0.35,
-            None,
-            batch.max_kv_len,
+            (
+                &heads(self.key.forward(&hidden)?)?,
+                &heads(self.value.forward(&hidden)?)?,
+            ),
         )?;
         rms_norm(
             &attended.reshape((tokens, HIDDEN))?,
@@ -406,21 +392,48 @@ impl TextModel for Tiny {
         DType::BF16
     }
 
-    fn cache(&self) -> CacheShape {
-        CacheShape {
-            index_keys: None,
+    /// One appended context of its one layer's keys and values, the drafter's beside it when it
+    /// loaded one, and an overwritten context of the layers it keeps a state of.
+    fn contexts(&self) -> Vec<(String, Backing)> {
+        let pages = || Backing::Pages {
             layers: 1,
             kv_heads: HEADS as u32,
             head_dim: DIM as u32,
+            index_keys: None,
+        };
+        let mut contexts = vec![("kv".to_owned(), pages())];
+        if self.drafter.is_some() {
+            let Backing::Pages {
+                layers,
+                kv_heads,
+                head_dim,
+                index_keys,
+            } = pages()
+            else {
+                unreachable!("the pages are pages")
+            };
+            contexts.push((
+                "draft".to_owned(),
+                Backing::DraftPages {
+                    layers,
+                    kv_heads,
+                    head_dim,
+                    index_keys,
+                },
+            ));
         }
-    }
 
-    fn state_layers(&self) -> Vec<StateShape> {
-        let mut runs: Vec<StateShape> = self.stateful.then(state_shape).into_iter().collect();
-        if self.stepwise {
-            runs.push(stepwise_shape());
+        let mut state = Vec::new();
+        if self.stateful {
+            state.extend(state_shape());
         }
-        runs
+        if self.stepwise {
+            state.extend(stepwise_shape());
+        }
+        if !state.is_empty() {
+            contexts.push(("state".to_owned(), Backing::State(state)));
+        }
+        contexts
     }
 
     fn token_history(&self) -> Option<TokenHistory> {
@@ -444,23 +457,49 @@ impl TextModel for Tiny {
     }
 }
 
-/// One attention group of one layer over `pages` meta pages, with the page table `table`.
-fn group(pages: usize, table: Tensor) -> KvCache {
-    let plane = || meta((pages, PAGE as usize, HEADS, DIM), DType::BF16);
-    let flags = || meta((pages, 1, 1, 1), DType::U8);
+/// Writes `key` and `value` into the one layer of `pages` at the batch's positions, then attends
+/// `query` over it, after the arrival counters of the forward's first attention are cleared.
+fn attend(
+    batch: &TokenBatch,
+    pages: &Blocks,
+    query: &Tensor,
+    (key, value): (&Tensor, &Tensor),
+) -> nn::Result<Tensor> {
+    let (planes, flags, scales) = (pages.planes(0)?, pages.flags(0)?, pages.scales(0)?);
 
-    KvCache {
-        block_tables: table,
-        page_size: PAGE,
-        layers: vec![KvPlanes {
-            index_keys: None,
-            key: plane(),
-            value: plane(),
-            key_initialized: flags(),
-            value_initialized: flags(),
-            key_scale: None,
-            value_scale: None,
-        }],
+    zero_arrival_counters_(&pages.workspace, batch.rows(), HEADS as u32)?;
+    kv_write_(
+        batch,
+        (&planes.0, &planes.1),
+        (&flags.0, &flags.1),
+        (scales.0.as_ref(), scales.1.as_ref()),
+        key,
+        value,
+    )?;
+    paged_attention(
+        query,
+        batch,
+        (&planes.0, &planes.1),
+        (scales.0.as_ref(), scales.1.as_ref()),
+        (&pages.tables, &pages.workspace),
+        0.35,
+        None,
+        batch.max_kv_len,
+    )
+}
+
+/// One appended context of one layer over `pages` meta blocks, with the block tables `table`.
+fn group(pages: usize, table: Tensor) -> Blocks {
+    let plane = || meta((1, pages, PAGE as usize, HEADS, DIM), DType::BF16);
+    let flags = || meta((1, pages, 1, 1, 1), DType::U8);
+
+    Blocks {
+        tables: table,
+        block_size: PAGE,
+        planes: [plane(), plane()],
+        flags: [flags(), flags()],
+        scales: None,
+        index_keys: None,
         workspace: meta(1 << 16, DType::U8),
     }
 }
@@ -2399,32 +2438,32 @@ fn a_union_is_joined_by_a_runner_whose_model_routes_experts() {
 // ---- The runner over the rank's cache and state -------------------------------------------------
 
 /// The recurrent state the stateful test model keeps.
-fn state_shape() -> StateShape {
-    StateShape {
-        layers: 1,
-        fields: vec![StateField {
+fn state_shape() -> Vec<Vec<StateField>> {
+    vec![
+        vec![StateField {
             name: "state",
             dtype: DType::BF16,
             dims: vec![HIDDEN],
             stepwise: false,
-            rows: nn::family::StateRows::Whole,
-        }],
-    }
+            extent: Extent::Whole,
+        }];
+        1
+    ]
 }
 
 /// The second run of the stepwise test model's state: one layer whose field keeps a slot per
 /// verified token.
-fn stepwise_shape() -> StateShape {
-    StateShape {
-        layers: 1,
-        fields: vec![StateField {
+fn stepwise_shape() -> Vec<Vec<StateField>> {
+    vec![
+        vec![StateField {
             name: "steps",
             dtype: DType::F32,
             dims: vec![HIDDEN],
             stepwise: true,
-            rows: nn::family::StateRows::Whole,
-        }],
-    }
+            extent: Extent::Whole,
+        }];
+        1
+    ]
 }
 
 /// The rank's cache of the test model: one attention layer of the model's heads over
@@ -2434,7 +2473,7 @@ fn cache_config(stateful: bool) -> KvCacheConfig {
     let (heads, dim) = (HEADS as u32, DIM as u32);
     let dtype = proto::request::PrefixCacheDtype::BFloat16;
     let layout = if stateful {
-        CacheLayout::hybrid(PAGE, 1, heads, dim, dtype, &[state_shape()])
+        CacheLayout::hybrid(PAGE, 1, heads, dim, dtype, &state_shape())
     } else {
         CacheLayout::dense(PAGE, 1, heads, dim, dtype).validated()
     };
@@ -2762,7 +2801,7 @@ fn a_runner_over_the_rank_s_cache_and_state_profiles_and_captures_every_bucket()
     let cache = KvCacheMemory::meta(config.clone()).unwrap();
     let state = StateMemory::meta(
         StateConfig {
-            shapes: vec![state_shape()],
+            shapes: state_shape(),
             slots: SLOTS,
             rows: 4,
             trail: 0,
@@ -3035,7 +3074,7 @@ fn a_state_checkpoint_is_read_and_written_at_the_run_its_position_names() {
     let cache = KvCacheMemory::meta(config.clone()).unwrap();
     let state = StateMemory::meta(
         StateConfig {
-            shapes: vec![state_shape()],
+            shapes: state_shape(),
             slots: SLOTS,
             rows: 4,
             trail: 0,
@@ -3176,23 +3215,18 @@ fn speculating_config() -> CausalLmConfig {
 }
 
 /// The draft cache of the test drafter: one layer over the pool's runs.
-fn draft_cache() -> KvCache {
+fn draft_cache() -> Blocks {
     let pages = (POOL.span * POOL.units) as usize;
-    let plane = || meta((pages, POOL.page as usize, HEADS, DIM), DType::BF16);
-    let flags = || meta((pages, 1, 1, 1), DType::U8);
+    let plane = || meta((1, pages, POOL.page as usize, HEADS, DIM), DType::BF16);
+    let flags = || meta((1, pages, 1, 1, 1), DType::U8);
 
-    KvCache {
-        block_tables: meta((1, 1), DType::U32),
-        page_size: POOL.page,
-        layers: vec![KvPlanes {
-            index_keys: None,
-            key: plane(),
-            value: plane(),
-            key_initialized: flags(),
-            value_initialized: flags(),
-            key_scale: None,
-            value_scale: None,
-        }],
+    Blocks {
+        tables: meta((1, 1), DType::U32),
+        block_size: POOL.page,
+        planes: [plane(), plane()],
+        flags: [flags(), flags()],
+        scales: None,
+        index_keys: None,
         workspace: meta(1 << 16, DType::U8),
     }
 }
@@ -4168,7 +4202,7 @@ fn a_draft_page_is_read_as_runs_of_the_pool_s_pages() {
 fn a_speculating_runner_is_built_over_the_rank_s_draft_group_and_trail() {
     let (heads, dim) = (HEADS as u32, DIM as u32);
     let dtype = proto::request::PrefixCacheDtype::BFloat16;
-    let layout = CacheLayout::hybrid(PAGE, 1, heads, dim, dtype, &[state_shape()])
+    let layout = CacheLayout::hybrid(PAGE, 1, heads, dim, dtype, &state_shape())
         .and_then(|layout| layout.with_draft(1, heads, dim))
         .unwrap();
     let cache_config = KvCacheConfig {
@@ -4191,7 +4225,7 @@ fn a_speculating_runner_is_built_over_the_rank_s_draft_group_and_trail() {
     let state = |trail: u32| {
         StateMemory::meta(
             StateConfig {
-                shapes: vec![state_shape()],
+                shapes: state_shape(),
                 slots: SLOTS,
                 rows: 4,
                 trail,
@@ -4241,12 +4275,12 @@ fn a_speculating_runner_is_built_over_the_rank_s_draft_group_and_trail() {
     // keeps none for it serves no such drafter.
     let ringed = StateMemory::meta(
         StateConfig {
-            shapes: vec![state_shape()],
+            shapes: state_shape(),
             slots: SLOTS,
             rows: 4,
             trail: 12,
             owned: 1,
-            drafter: vec![drafter_ring()],
+            drafter: drafter_ring(),
         },
         &cache_config,
     )
@@ -4597,7 +4631,7 @@ fn a_runner_over_stepwise_state_lends_verify_slots_to_every_forward_and_keeps_no
         reads: true,
         ..Tiny::drafting(true)
     };
-    let runs = model.state_layers();
+    let runs = crate::memory::context::state_layers(&model.contexts());
     let model = Arc::new(model);
 
     let (heads, dim) = (HEADS as u32, DIM as u32);
