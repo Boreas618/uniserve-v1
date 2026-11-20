@@ -15,8 +15,8 @@
 //! | Another function of a package | Its demangled symbol, `qwen3::model::DecoderLayer::forward` ([`Module::functions`]) | A copy of the module calls the base at its entry and exit ([`Module::probed`]) |
 //! | A kernel | `kernel::<operator>`, `kernel::add_rms_norm` ([`kernel_function`]) | The graphs that launch it are captured again with a `range_marker` call at either side |
 //!
-//! A span's fields beyond its times and step (its request, queue, batch, tokens, record and
-//! reference) are read by the probe through the base while `on_close` runs: the embedder's host
+//! A span's fields beyond its times and step (its request, queue, batch, tokens, candidates,
+//! record and reference) are read by the probe through the base while `on_close` runs: the embedder's host
 //! returns `Host::span_field` for the span it closes.
 
 use std::collections::BTreeMap;
@@ -175,6 +175,9 @@ pub struct Closed {
     pub records: Vec<Record>,
     /// The tokens the call chose (`Model::forward`'s).
     pub tokens: Vec<u32>,
+    /// The most likely tokens at each position of `tokens`, most likely first; empty when the
+    /// call states none.
+    pub candidates: Vec<Vec<u32>>,
     /// What the function's `range_marker` kernel wrote.
     pub record: Vec<u8>,
     /// The same call computed by the other side of an update.
@@ -194,6 +197,7 @@ impl Closed {
             batch: None,
             records: Vec::new(),
             tokens: Vec::new(),
+            candidates: Vec::new(),
             record: Vec::new(),
             reference: None,
         }
@@ -315,6 +319,7 @@ impl Host for Observer {
             },
             5 => closed.queue.as_ref().map(|q| encode(q)).unwrap_or_default(),
             6 => closed.batch.as_ref().map(|b| encode(b)).unwrap_or_default(),
+            7 => encode(&closed.candidates),
             _ => Vec::new(),
         }
     }

@@ -1169,6 +1169,8 @@ pub(crate) enum SpanField {
     Queue = 5,
     /// The batch's message (`crate::schedule::Batch`).
     Batch = 6,
+    /// The most likely tokens at each position, `Vec<Vec<u32>>`'s message.
+    Candidates = 7,
 }
 
 /// The bytes of the field `field` of the span `span`.

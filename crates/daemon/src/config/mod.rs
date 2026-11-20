@@ -977,6 +977,13 @@ impl Config {
                 );
             }
         }
+        for (name, bound) in &rollback.metrics {
+            anyhow::ensure!(
+                bound.is_finite() && *bound >= 0.0,
+                "invalid `update_config.rollback.metrics.{name}`: {bound} must be a number, zero \
+                 or more"
+            );
+        }
         // The shorthand puts its ranks, in rank order, on the CUDA devices
         // the order names (the engine refuses two ranks of a host on one).
         let devices = &self.device_config.devices;

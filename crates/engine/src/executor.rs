@@ -41,22 +41,34 @@
 //! scheduler serves (`worker::Worker::shadow`). The scheduler does not know of it: the engine's
 //! control thread opens a pass of the prepared generation on a [`Shadow`], and while the pass is
 //! open `submit` also hands the route each batch whose group and shape the pass has not shadowed
-//! yet as a shadow batch of that generation, right after the batch itself. The pass responds once
-//! every shadow batch it started has ended.
+//! yet as a shadow batch of that generation. The pass responds once every shadow batch it started
+//! has ended.
+//!
+//! A shadow batch of a prompt goes right after the batch it shadows; one of a decode or a
+//! verification right before it: its paired forward reads the requests' state as the step finds
+//! it, and writes only what the served step writes again after it (`runner::causal_lm`, paired
+//! forwards), so a model that keeps a recurrent state pairs its verifications too.
+//!
+//! While a generation is on trial and a probe judges `Model::forward` (`agreement`), the engine
+//! keeps a trial open on the [`Shadow`] ([`Shadow::trial`]): a decode or a verification of each
+//! group is shadowed once every [`TRIAL_PERIOD`], and its paired forward is computed by the kept
+//! generation and by the one on trial, whose tokens the probe compares. A trial's shadow batch
+//! answers no pass; its failure is logged.
 
 pub mod peers;
 pub(crate) mod route;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use service::lock;
 use storage::runtime::{self, Completion, GroupId};
 
 pub use self::route::Route;
-use crate::batch::{Batch, BatchOutput, Shape};
+use crate::batch::{Batch, BatchOutput, Phase, Shape};
 use crate::scheduler::{Error, Message};
 use crate::worker::completion::{Status, Submission};
 
@@ -236,17 +248,30 @@ impl Executor for WorkerExecutor {
     /// for its `Message::Output`; the ranks take a copy.
     fn submit(&self, batch: Batch) {
         let group = batch.group;
-        let submission = self.hand(group, |route| route.submit(batch.clone()));
+        let shadow = lock(&self.shadow).shadow(&batch);
+        let before = matches!(batch.phase, Phase::Decode | Phase::Verify);
 
-        let shadow = match &submission {
-            Ok(_) => lock(&self.shadow).shadow(&batch),
-            Err(_) => None,
+        // A decode's or a verification's shadow batch computes before the batch, on the state
+        // the batch finds (module documentation).
+        let shadowed = |executor: &Self, shadow: Option<(u64, Batch)>| {
+            if let Some((pass, shadow)) = shadow {
+                let submission = executor.hand(group, |route| route.shadow(shadow));
+                executor.send(group, Wait::Shadow(pass, submission));
+            }
         };
-        self.send(group, Wait::Batch(batch, submission));
+        let shadow = match before {
+            true => {
+                shadowed(self, shadow);
+                None
+            }
+            false => shadow,
+        };
 
-        if let Some((pass, shadow)) = shadow {
-            let submission = self.hand(group, |route| route.shadow(shadow));
-            self.send(group, Wait::Shadow(pass, submission));
+        let submission = self.hand(group, |route| route.submit(batch.clone()));
+        let served = submission.is_ok();
+        self.send(group, Wait::Batch(batch, submission));
+        if served {
+            shadowed(self, shadow);
         }
     }
 
@@ -312,6 +337,11 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, shadow:
                 let result = returned(submission)
                     .map(|_| ())
                     .map_err(|(failure, _)| failure);
+                if pass == TRIAL_PASS
+                    && let Err(failure) = &result
+                {
+                    tracing::warn!(group = group.0, %failure, "a trial's paired batch failed");
+                }
                 lock(shadow).ended(pass, result);
             }
 
@@ -379,6 +409,9 @@ fn returned(
 /// forms them are shadowed together.
 #[derive(Default)]
 pub struct Shadow {
+    /// The generation on trial whose batches are paired ([`Shadow::trial`]), and when each group
+    /// last had one shadowed; `None` outside such a trial.
+    trial: Option<(u64, HashMap<GroupId, Instant>)>,
     /// The number of the last pass opened, which is the open pass when one is: each shadow batch
     /// names its pass by it.
     passes: u64,
@@ -416,10 +449,39 @@ impl Shadow {
         self.pass = None;
     }
 
+    /// Keeps the trial of `generation`, which serves, paired from the next batch on: a decode or
+    /// a verification of each group every [`TRIAL_PERIOD`] while a probe attaches to
+    /// `Model::forward`, until [`Shadow::end_trial`].
+    pub fn trial(&mut self, generation: u64) {
+        self.trial = Some((generation, HashMap::new()));
+    }
+
+    /// Ends the trial [`Shadow::trial`] keeps, if any.
+    pub fn end_trial(&mut self) {
+        self.trial = None;
+    }
+
     /// The shadow batch of `batch` with the number of the open pass, when a pass is open and has
     /// not shadowed a batch of its group and shape: the batch as it is, for the pass's
-    /// generation. It counts as in flight from here.
+    /// generation. It counts as in flight from here. Outside a pass, the trial's shadow batch of
+    /// a decode or a verification, numbered [`TRIAL_PASS`], when its group's last is
+    /// [`TRIAL_PERIOD`] ago and a probe judges the trial.
     fn shadow(&mut self, batch: &Batch) -> Option<(u64, Batch)> {
+        if self.pass.is_none() {
+            let (generation, last) = self.trial.as_mut()?;
+            let judged = matches!(batch.phase, Phase::Decode | Phase::Verify)
+                && batch.kernels == *generation
+                && crate::probes::attached(MODEL_FORWARD);
+            let due = last
+                .get(&batch.group)
+                .is_none_or(|at| at.elapsed() >= TRIAL_PERIOD);
+            if !(judged && due) {
+                return None;
+            }
+            last.insert(batch.group, Instant::now());
+            return Some((TRIAL_PASS, batch.clone()));
+        }
+
         let (generation, _) = self.pass.as_ref()?;
         let generation = *generation;
         if !self.shadowed.insert((batch.group, batch.shape)) {
@@ -460,6 +522,17 @@ impl Shadow {
         }
     }
 }
+
+/// How often a trial pairs a batch of each group ([`Shadow::trial`]): each pair is two eager
+/// forwards of a batch beside the served steps, so the probe judges a trial on a sample of its
+/// steps rather than slowing every one.
+pub const TRIAL_PERIOD: Duration = Duration::from_secs(1);
+
+/// The number a trial's shadow batches carry in place of a pass's: no pass is ever numbered so.
+const TRIAL_PASS: u64 = u64::MAX;
+
+/// The function a trial's pairs are judged at (`worker`'s `MODEL_FORWARD`).
+const MODEL_FORWARD: &str = "Model::forward";
 
 #[cfg(test)]
 pub(crate) mod tests;

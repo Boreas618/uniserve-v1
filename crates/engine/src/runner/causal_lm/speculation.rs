@@ -75,12 +75,24 @@
 //! The drafter's output is the rows its next chained step reads; the model's head projects the
 //! drafter's own read of them (`crate::runner::model::Drafter::logits_rows`), whose argmax is the proposal.
 //!
+//! ## Paired verifications
+//!
+//! An update's paired forward of a verification ([`CausalLmRunner::prepare_paired_verification`])
+//! computes the target's verification twice, once by each side, before the served step, over
+//! the step's own inputs: its tokens write the positions of their requests' pages the served
+//! step writes again after it, the commit table is inert, and the slots' token contexts are not
+//! continued. The recurrent state is read where the step finds it, in each request's live
+//! block, which neither side writes: before each side computes, the live block's frames are
+//! copied into the block that keeps the state after the verification's last token
+//! (`columns::paired_state`), and the side advances that block in the live block's place; it keeps no
+//! checkpoint and copies nothing into the live block after its acceptance. Every block a side
+//! writes the served step writes again, and the acceptance (`accept`) is computed by both sides
+//! too, so a changed `accept` is compared on a verification's real inputs.
+//!
 //! ## What is refused
 //!
-//! A runner that speculates joins no expert union, serves no paired forward of a verification
-//! (its token rows share one request's pages, and the scratch set gives each row its own), and
-//! refuses a draft cache refill of a model whose layers keep a recurrent state,
-//! which would need a scratch state per refill row.
+//! A runner that speculates joins no expert union, and refuses a draft cache refill of a model
+//! whose layers keep a recurrent state, which would need a scratch state per refill row.
 
 use crate::memory::cache::Blocks;
 use std::sync::Arc;
@@ -475,6 +487,9 @@ pub(crate) struct Speculation {
 /// Every operation is one between tensors, so the same launches serve any batch of the
 /// bucket.
 ///
+/// This is the base's kernel of the `accept` operator (`uniserve::speculative::Accept`), which a
+/// model package's deployment may replace ([`crate::runner::model::CausalLm::accept`]).
+///
 /// # Errors
 ///
 /// Columns of another shape or element type.
@@ -483,7 +498,7 @@ pub(crate) fn accept(
     drafts: &Tensor,
     windows: &Tensor,
     firsts: &Tensor,
-) -> Result<(Tensor, Tensor)> {
+) -> nn::Result<(Tensor, Tensor)> {
     let (rows, width) = windows.dims2()?;
 
     // One where a token's sample is the draft after it. A row's last token names no draft,
@@ -1143,6 +1158,76 @@ pub(crate) fn propose(
 }
 
 impl CausalLmRunner {
+    /// Prepares the inputs of a paired forward of `batch`, a verification of `bucket` the
+    /// runner serves next (module documentation, paired verifications): the step's own columns
+    /// over `tables`, with an inert commit table and, for a model that keeps a recurrent state,
+    /// each state row's state read from its live block through a copy into the block of its
+    /// last token's state ([`columns::paired_state`]). A call one of whose tokens names a cache
+    /// entry that is missing or read-only has no paired forward: the graphs are told so
+    /// (`Graphs::unpaired`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Runner::prepare_inputs`](crate::runner::Runner::prepare_inputs).
+    pub(super) fn prepare_paired_verification(
+        &mut self,
+        batch: &Batch,
+        bucket: Bucket,
+        tables: &BlockTables,
+    ) -> Result<Bucket> {
+        let (mapping, refused) = self.slot_mapping(batch, tables)?;
+        if let Some((_, reason)) = refused.first() {
+            self.paired.set(false);
+            self.graphs
+                .unpaired(&bucket, format!("batch {}: {reason}", batch.id.0));
+            return Ok(bucket);
+        }
+        self.fill_inputs(batch, &bucket, tables, &mapping, None)?;
+
+        // A paired forward commits nothing: the slots' state is the serving requests'.
+        let calls = batch.columns.rows.calls.len();
+        let inert =
+            sampler::commit_table(&sampler::inert_commit(calls), calls, self.layout.rows())?;
+        self.layout.put(&mut self.inputs, Column::Commit, &inert)?;
+
+        if let Some(class) = self.config.state_class {
+            columns::paired_state(
+                &self.layout,
+                tables,
+                (class, self.config.state_frames as usize),
+                &batch.columns,
+                &bucket,
+                &mut self.inputs,
+            )?;
+        }
+        self.write_inputs(&bucket)?;
+        self.verification.set(true);
+        Ok(bucket)
+    }
+
+    /// Copies the recurrent state of each state row's live block into the block a paired
+    /// verification advances in its place (`columns::paired_state`): what each side's forward
+    /// begins with.
+    fn copy_paired_state(&self, rows: usize) -> Result<()> {
+        let Some(views) = &self.state else {
+            return Ok(());
+        };
+        let frames = self.config.state_frames as usize;
+        let live = self.column(Column::LiveFrames, (rows, frames))?;
+        let advanced = self.column(Column::AdvancedFrames, (rows, frames))?;
+
+        // Each field spans as many frames of a block as its state holds; a row on no block
+        // names no frame, which the gather reads as zero and the scatter skips.
+        let fields = crate::memory::context::state_layers(&self.model.contexts());
+        for (view, field) in views.iter().flatten().zip(fields.iter().flatten()) {
+            let held = field_frames(view, field);
+            let from = live.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
+            let into = advanced.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
+            write_rows(view, &into, &view.index_select(&from, 0)?)?;
+        }
+        Ok(())
+    }
+
     /// The speculation of a runner whose buckets verify or draft.
     fn speculating(&self) -> Result<&Speculation> {
         self.speculation.as_ref().ok_or_else(|| {
@@ -1161,8 +1246,14 @@ impl CausalLmRunner {
 
         // ---- The model: each token an attention row, each verification a state row ----
 
+        // A paired forward begins from the live state, copied into the block it advances.
+        let paired = self.verification.get();
+        if paired {
+            self.copy_paired_state(rows)?;
+        }
+
         let slots = self.column(Column::Slots, tokens)?;
-        let pages = self.gathered_pages(&self.column(Column::TableRows, tokens)?)?;
+        let pages = self.verified_pages(&self.column(Column::TableRows, tokens)?)?;
         let ids = self.column(Column::InputIds, tokens)?;
 
         // A model that reads token ids reads the two ids before each token: its request's
@@ -1307,14 +1398,14 @@ impl CausalLmRunner {
 
         // ---- The acceptance, and the recurrent state after the accepted prefix ----
 
-        let (agreed, last) = accept(
+        let (agreed, last) = self.model.accept(
             &chosen,
             &self.column(Column::Drafts, tokens)?,
             &self.column(Column::Windows, (rows, drafts + 1))?,
             &self.column(Column::Firsts, rows)?,
         )?;
 
-        if let Some(views) = &self.state {
+        if let Some(views) = self.state.as_ref().filter(|_| !paired) {
             // A request's live block takes the state its verification left after the last
             // token it accepted: each field's frames, from the block of `last` into the live
             // block. A row on no slot names no frame, which the gather reads as zero and the
@@ -1395,7 +1486,7 @@ impl CausalLmRunner {
         // Its next row follows the token its acceptance ends on: the two ids before that row
         // are the one before that token and the token itself, and the tokens of this step
         // that stand are the agreed drafts and the token before them.
-        if let (Some(table), Some(contexts)) = (self.slots.context(), &contexts) {
+        if let (Some(table), Some(contexts), false) = (self.slots.context(), &contexts, paired) {
             write_rows(table, &state_slots, &continued(contexts, &ids, &last)?)?;
         }
 

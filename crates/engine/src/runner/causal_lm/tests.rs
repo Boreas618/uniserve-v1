@@ -1915,14 +1915,31 @@ fn a_shadow_batch_of_a_generation_that_changes_no_function_issues_no_page_work()
     worker.close().unwrap();
 }
 
+/// A prompt of a model that keeps a recurrent state has no scratch state to advance: it has no
+/// paired forward, and the comparison its bucket is asked for reports it uncompared.
 #[test]
-fn a_model_that_keeps_a_recurrent_state_has_no_paired_forward() {
+fn a_prompt_of_a_model_that_keeps_a_recurrent_state_is_reported_uncompared() {
     let mut runner = runner(true);
+    runner.graphs().profile_run(&runner).unwrap();
+    for bucket in runner.buckets() {
+        crate::runner::graphs::tests::warm(&runner, &bucket).unwrap();
+    }
 
-    let refused = runner
-        .prepare_shadow_inputs(&decode(&[1, 2], &[0.0, 0.0]), &held(&[1, 2]))
-        .unwrap_err();
-    assert!(refused.to_string().contains("recurrent state"), "{refused}");
+    let bucket = runner
+        .prepare_shadow_inputs(&prefill(Variant::PrefillOutput), &held(&[2, 4]))
+        .unwrap();
+    let compared = runner
+        .graphs()
+        .compare(&runner, &bucket, (&["rms_norm".to_owned()], 0.016))
+        .unwrap();
+    assert_eq!(compared, None);
+    let uncompared = runner.graphs().uncompared();
+    assert!(
+        uncompared
+            .iter()
+            .any(|reason| reason.contains("recurrent state")),
+        "{uncompared:?}"
+    );
 }
 
 // ---- The completion -----------------------------------------------------------------------------
@@ -3847,11 +3864,17 @@ fn a_speculating_runner_serves_a_verification_from_its_verification_bucket() {
         .to_string();
     assert!(message.contains("mixes prompt rows"), "{message}");
 
-    // A verification's token rows share their request's pages: it has no paired forward.
-    assert!(matches!(
-        runner.prepare_shadow_inputs(&verification(0.0), &tables),
-        Err(Error::Unsupported(_))
-    ));
+    // A verification is paired over its requests' own blocks, before the step that serves it:
+    // its columns are the step's, with a commit table that commits nothing.
+    let bucket = runner
+        .prepare_shadow_inputs(&verification(0.0), &tables)
+        .unwrap();
+    assert!(super::verifies(bucket.variant));
+    assert!(runner.verification.get());
+    let rows = runner.layout.rows();
+    let table = read::<i32>(&runner.layout, &runner.inputs, Column::Commit, COMMIT_FIELDS * rows);
+    assert!(table[column::SLOT * rows..][..rows].iter().all(|slot| *slot == -1));
+    assert!(table[column::TASK * rows..][..rows].iter().all(|task| *task == -1));
 
     // Graphs that hold no device replay nothing: the step is refused at its replay, after
     // both graphs' columns were padded.

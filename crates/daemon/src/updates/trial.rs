@@ -26,6 +26,13 @@
 //!   trial began that failed (`crate::leader::request_counts`): it needs no
 //!   window, and it decides nothing before a request ended.
 //!
+//! - **A metric's threshold** (`rollback.metrics`) bounds what any series of the deployment's
+//!   time series adds up over the trial ([`Stats`], the observation store's `stats` table):
+//!   the sum of its buckets that start once the trial began (the store keeps a bucket a
+//!   second), a counter's increase over the trial. A probe judges an update with it: the `agreement` probe counts the chosen tokens the
+//!   code on trial departs from the kept code's in, and a bound of zero rolls back the first.
+//!   It needs no window, and it decides nothing while the series holds no bucket of the trial.
+//!
 //! A threshold left unset decides nothing, so a deployment that states none has
 //! the trial of the operator's commit alone. An epoch with no batch in its
 //! baseline has nothing to be compared with: its regressions decide nothing, and
@@ -47,6 +54,7 @@ use proto::admin::{
     Failure, FailureKind, Rates, ReplicaReading, RollbackConfig, Threshold, TrialReport,
 };
 
+use crate::observation::Stats;
 use crate::observe::Observer;
 
 /// One replica's reports a trial reads: the epoch the update serves it from,
@@ -96,6 +104,9 @@ struct Reading {
 pub(crate) struct Trial {
     thresholds: RollbackConfig,
     baselines: Vec<Baseline>,
+    /// The deployment's time series, which the metrics' thresholds read; `None` for a trial
+    /// read without them.
+    stats: Option<Stats>,
     /// When the trial began: reports and request counts start from here.
     began: Instant,
     /// The requests that had ended, and those of them that had failed, when the trial began.
@@ -116,10 +127,17 @@ impl Trial {
         Self {
             thresholds,
             baselines,
+            stats: None,
             began: Instant::now(),
             counts,
             reading: None,
         }
+    }
+
+    /// The same trial, its metrics' thresholds read over `stats`, the deployment's time series.
+    pub(crate) fn over(mut self, stats: Stats) -> Self {
+        self.stats = Some(stats);
+        self
     }
 
     /// Reads the engines' reports once, `counts` being the requests counted
@@ -165,6 +183,27 @@ impl Trial {
                          failure rate {rate}"
                     ),
                 ));
+            }
+        }
+
+        // A metric's series over the trial so far: its buckets that start once the trial began,
+        // which the store keeps a second each.
+        if let Some(stats) = &self.stats {
+            let trial = reading.at.saturating_duration_since(self.began);
+            for (name, bound) in &self.thresholds.metrics {
+                let Some(added) = stats.series(name).window(trial).sum() else {
+                    continue;
+                };
+                if added > *bound {
+                    return Some(failure(
+                        Threshold::Metrics,
+                        format!(
+                            "{name} added {added} over the trial's {:.1} s, past its bound \
+                             {bound}",
+                            trial.as_secs_f64()
+                        ),
+                    ));
+                }
             }
         }
 
@@ -441,6 +480,48 @@ mod tests {
         let mut trial = Trial::begin(thresholds, vec![replica], (0, 0));
         observer.record(2, 0, &stats(9_000, 100, 10_000));
         assert_eq!(trial.read((0, 0)), None);
+    }
+
+    /// A metric's threshold bounds what its series adds up over the trial: a counter that
+    /// added no more than its bound decides nothing, one past it rolls the trial back naming
+    /// the metric, and what the series held before the trial began is no part of it.
+    #[test]
+    fn a_metric_past_its_bound_over_the_trial_rolls_it_back() {
+        use crate::observation::{Labels, Retention, Store, System};
+
+        let store = Store::new(Arc::new(System), Retention::default()).unwrap();
+        let departed = "departed_tokens_total";
+        let thresholds = RollbackConfig {
+            metrics: [(departed.to_owned(), 1.0)].into(),
+            ..RollbackConfig::default()
+        };
+
+        // Departures before the trial began are the code it replaced.
+        store.add(departed, &Labels::new(), 1, 5.0).unwrap();
+        std::thread::sleep(Duration::from_millis(1_100));
+
+        let mut trial = Trial::begin(thresholds, Vec::new(), (0, 0)).over(store.stats());
+        assert_eq!(
+            trial.read((0, 0)),
+            None,
+            "the series holds nothing of the trial"
+        );
+
+        // The store keeps a bucket a second: what the trial writes from its next one is its.
+        std::thread::sleep(Duration::from_millis(1_100));
+        store.add(departed, &Labels::new(), 2, 1.0).unwrap();
+        assert_eq!(
+            trial.read((0, 0)),
+            None,
+            "one departure is within the bound"
+        );
+
+        store.add(departed, &Labels::new(), 2, 2.0).unwrap();
+        let failure = trial
+            .read((0, 0))
+            .expect("three departures are past the bound");
+        assert_eq!(failure.kind, FailureKind::Threshold(Threshold::Metrics));
+        assert!(failure.reason.starts_with(departed), "{}", failure.reason);
     }
 
     /// An epoch that ran no batch before the switch has no baseline, so its

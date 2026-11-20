@@ -139,6 +139,15 @@ impl Span {
             .collect()
     }
 
+    /// The most likely tokens at each position of [`Span::tokens`], most likely first, for a
+    /// model's function whose step states them (the tokens a request may ask the log
+    /// probabilities of, `max_logprobs` of them); empty otherwise. What a judge of an update
+    /// reads a near tie from: two choices that differ where each is among the other side's
+    /// most likely tokens.
+    pub fn candidates(&self) -> Vec<Vec<u32>> {
+        crate::abi::decode(&base::span_field(self, SpanField::Candidates)).unwrap_or_default()
+    }
+
     /// What the function's probe point wrote on the device: the `range_marker` kernel's record.
     pub fn record(&self) -> Vec<u8> {
         base::span_field(self, SpanField::Record)

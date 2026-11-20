@@ -164,6 +164,13 @@ pub struct RollbackConfig {
     /// promotion and during the trial; required with either regression.
     #[serde(with = "values::optional_duration")]
     pub window: Option<Duration>,
+    /// Thresholds on any metric of the deployment's time series, by the metric's name: the most
+    /// its series may add up over the trial (a counter's increase, a histogram's sum of
+    /// observations, a gauge's sum of readings), past which the trial rolls back. A probe's
+    /// metric judges an update this way: `departed_tokens_total = 0` rolls back the first
+    /// chosen token the `agreement` probe finds the update departing from the code it replaces.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub metrics: std::collections::BTreeMap<String, f64>,
 }
 
 /// Average step time and throughput of one epoch over a span.
@@ -252,6 +259,9 @@ pub enum Threshold {
     /// The new epoch's token throughput against the previous one's
     /// (`throughput_regression`).
     ThroughputRegression,
+    /// What a metric of the deployment's time series added up over the trial, against its bound
+    /// (`metrics`); the failure's reason names the metric.
+    Metrics,
 }
 
 impl Threshold {
@@ -261,6 +271,7 @@ impl Threshold {
             Self::FailureRate => "failure_rate",
             Self::StepTimeRegression => "step_time_regression",
             Self::ThroughputRegression => "throughput_regression",
+            Self::Metrics => "metrics",
         }
     }
 }
@@ -301,7 +312,7 @@ pub enum FailureKind {
 impl FailureKind {
     /// Every kind, each of which has a name of its own: what reading a kind by its name
     /// searches.
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 29] = [
         Self::Fault(FaultKind::Device),
         Self::Fault(FaultKind::Weights),
         Self::Fault(FaultKind::ProcessExit),
@@ -328,6 +339,7 @@ impl FailureKind {
         Self::Threshold(Threshold::FailureRate),
         Self::Threshold(Threshold::StepTimeRegression),
         Self::Threshold(Threshold::ThroughputRegression),
+        Self::Threshold(Threshold::Metrics),
         Self::Deadline,
         Self::Decision,
     ];

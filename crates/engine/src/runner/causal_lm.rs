@@ -101,12 +101,20 @@
 //!
 //! ## Paired forwards
 //!
-//! Before a generation switch the worker computes a served batch again as a paired forward
-//! (`Graphs::shadow`), whose inputs [`CausalLmRunner::prepare_shadow_inputs`] writes. It is the
-//! same forward over other pages: the rows write and read the scratch page set the cache lends
+//! While a generation update prepares, and while it is on trial when a probe judges
+//! `Model::forward`, the worker computes a served batch again as a paired forward
+//! (`Graphs::shadow`, `Graphs::agreement`), whose inputs
+//! [`CausalLmRunner::prepare_shadow_inputs`] writes. A prompt's is the same forward over other
+//! pages: the rows write and read the scratch page set the cache lends
 //! ([`CausalLmRunner::set_scratch`]), the commit table is inert and no slot is started, so
-//! nothing a serving request reads is written. A model that keeps a recurrent state has no
-//! scratch state to advance, and its paired forwards are refused.
+//! nothing a serving request reads is written. A prompt of a model that keeps a recurrent state
+//! has no scratch state to advance and has no paired forward: it is reported uncompared.
+//!
+//! A verification's paired forward computes before the served step (`crate::executor`) over its
+//! requests' own blocks: it writes the positions and the per-token state blocks the served step
+//! writes again after it, its commit table is inert, and the state it reads is the live block's,
+//! which each side copies into the block of its last token's state and advances there, so the
+//! live block is never written (`speculation`, paired verifications).
 //!
 //! The scratch page set is one set the rows of a batch share: `ceil(T / page) + R` pages for
 //! the `T` tokens and `R` rows of the runner's largest bucket
@@ -302,10 +310,14 @@ pub struct CausalLmRunner {
     /// The scratch page set of paired forwards, group for group as `cache`; empty for a
     /// runner that was lent none.
     scratch: Vec<Blocks>,
-    /// Whether the prepared inputs are a paired forward's: the forward then computes over
-    /// `scratch`. Set by [`CausalLmRunner::prepare_shadow_inputs`] and cleared by every other
-    /// fill of the input block, so no capture and no replay computes over the scratch set.
+    /// Whether the prepared inputs are a prompt's paired forward's: the forward then computes
+    /// over `scratch`. Set by [`CausalLmRunner::prepare_shadow_inputs`] and cleared by every
+    /// other fill of the input block, so no capture and no replay computes over the scratch set.
     paired: Cell<bool>,
+    /// Whether the prepared inputs are a verification's paired forward's: the forward then
+    /// computes over its requests' own blocks, its recurrent state copied from the live blocks
+    /// first, and writes none a later step reads (`speculation`). Set and cleared as `paired`.
+    verification: Cell<bool>,
     /// The buckets the runner states: the config's, or their capacity classes and the join
     /// bucket for a member of an expert union. These are the shapes the base prepares; the
     /// runner package captures those it replays ([`Policy`]).
@@ -701,6 +713,7 @@ impl CausalLmRunner {
             page_work: None,
             scratch: Vec::new(),
             paired: Cell::new(false),
+            verification: Cell::new(false),
             union: None,
             regions: None,
             stream,
@@ -1115,7 +1128,12 @@ impl CausalLmRunner {
             speculation,
             features: self.features.clone(),
         };
-        Ok(Box::new(self.instance(shape)))
+
+        // The side computes over the inputs the runner prepared for the pair.
+        let instance = self.instance(shape);
+        instance.paired.set(self.paired.get());
+        instance.verification.set(self.verification.get());
+        Ok(Box::new(instance))
     }
 
     /// A forward instance of the runner computing with `shape` (`Runner::capturer`): the model,
@@ -1148,6 +1166,7 @@ impl CausalLmRunner {
             page_work: None,
             scratch: self.scratch.clone(),
             paired: Cell::new(false),
+            verification: Cell::new(false),
             buckets,
             policy,
             eager: Cell::new(false),
@@ -1525,6 +1544,7 @@ impl CausalLmRunner {
         // The meta forward that writes the host values computes over the serving cache: a
         // forward's host values follow from the bucket alone.
         self.paired.set(false);
+        self.verification.set(false);
 
         self.graphs.prepare_inputs(self, bucket, |block| {
             block[..self.inputs.len()].copy_from_slice(&self.inputs);
@@ -1818,10 +1838,22 @@ impl CausalLmRunner {
         } else {
             &self.cache
         };
+        self.pages_of(groups, table_rows)
+    }
 
+    /// The appended context of a verification, which a paired one computes over too: its
+    /// group's page-table rows of the serving cache gathered by `table_rows`
+    /// (`speculation`, paired verifications).
+    fn verified_pages(&self, table_rows: &Tensor) -> Result<Blocks> {
+        self.pages_of(&self.cache, table_rows)
+    }
+
+    /// The appended context of a forward over `groups`, the serving cache's or the scratch
+    /// set's: its group's page-table rows gathered by `table_rows`.
+    fn pages_of(&self, groups: &[Blocks], table_rows: &Tensor) -> Result<Blocks> {
         // The model declares one appended context of its attention layers' keys and values
         // (`crate::package::layout`), which the cache lays out as one attention group.
-        let [group] = groups.as_slice() else {
+        let [group] = groups else {
             return Err(Error::Invariant(format!(
                 "a causal forward over {} attention groups, and the model's keys and values are \
                  one context",
@@ -2413,6 +2445,22 @@ impl Runner for CausalLmRunner {
         outputs.first().cloned()
     }
 
+    fn candidates(&self, outputs: &[Tensor]) -> Option<Tensor> {
+        // The step's outputs are the kept tensors in their order: the most likely tokens are
+        // `Entry::TopIds`'s.
+        outputs.get(speculation::Entry::TopIds as usize).cloned()
+    }
+
+    fn kept(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+        let Some((_, kept)) = &self.kept else {
+            return Ok(None);
+        };
+        if Arc::ptr_eq(&kept.model, &self.model) {
+            return Ok(None);
+        }
+        Ok(Some(self.paired(Arc::clone(&kept.model), graphs)?))
+    }
+
     fn compared(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
         let Some((_, prepared)) = &self.prepared else {
             return Ok(None);
@@ -2525,12 +2573,16 @@ impl Runner for CausalLmRunner {
     /// told it has no paired forward (`Graphs::unpaired`), and each paired forward the worker
     /// then asks of the bucket reports its operator uncompared.
     ///
+    /// A verification computes over its requests' own blocks instead
+    /// ([`CausalLmRunner::prepare_paired_verification`]). A prompt of a model that keeps a
+    /// recurrent state has no scratch state to advance and prepares nothing, as an oversized
+    /// batch does.
+    ///
     /// # Errors
     ///
-    /// As [`Runner::prepare_inputs`]; [`Error::Unsupported`] for a model that keeps a
-    /// recurrent state, which has no scratch state to advance, for a member of an expert
-    /// union, whose exchange launches wait for the other members', for a verification, and
-    /// for a runner that was lent no scratch page set.
+    /// As [`Runner::prepare_inputs`]; [`Error::Unsupported`] for a member of an expert union,
+    /// whose exchange launches wait for the other members', and for a runner that was lent no
+    /// scratch page set.
     fn prepare_shadow_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
         if self.union.is_some() {
             return Err(Error::Unsupported(
@@ -2539,24 +2591,25 @@ impl Runner for CausalLmRunner {
                     .into(),
             ));
         }
+        let bucket = self.choose(batch)?;
+        if verifies(bucket.variant) {
+            return self.prepare_paired_verification(batch, bucket, tables);
+        }
         if self.state.is_some() {
-            return Err(Error::Unsupported(
-                "a paired forward of a model that keeps a recurrent state has no scratch state \
-                 to advance"
-                    .into(),
-            ));
+            self.paired.set(false);
+            self.graphs.unpaired(
+                &bucket,
+                format!(
+                    "batch {}: a prompt's paired forward of a model that keeps a recurrent \
+                     state has no scratch state to advance",
+                    batch.id.0
+                ),
+            );
+            return Ok(bucket);
         }
         if self.scratch.is_empty() {
             return Err(Error::Unsupported(
                 "the runner was lent no scratch page set to compute a paired forward over".into(),
-            ));
-        }
-        let bucket = self.choose(batch)?;
-        if verifies(bucket.variant) {
-            return Err(Error::Unsupported(
-                "a paired forward of a verification: its token rows share one request's pages, \
-                 and the scratch page set gives each row its own"
-                    .into(),
             ));
         }
         if !batch.columns.vision.is_empty() {

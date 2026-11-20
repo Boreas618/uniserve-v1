@@ -98,6 +98,26 @@ pub trait CausalLm {
         None
     }
 
+    /// The acceptance of a verification step (`uniserve::speculative::Accept`): each request's
+    /// agreed drafts and the token its accepted prefix ends on, `(agreed, last)`, both `[rows]`
+    /// U32, from the tokens the verification chose and its columns
+    /// (`crate::runner::causal_lm::speculation::accept`, whose composition of tensor operations
+    /// is the base's kernel). A model package computes it with the kernel its deployment's module
+    /// registers at `accept` when it registers one.
+    ///
+    /// # Errors
+    ///
+    /// Columns of another shape or element type, or a kernel that fails.
+    fn accept(
+        &self,
+        chosen: &Tensor,
+        drafts: &Tensor,
+        windows: &Tensor,
+        firsts: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        crate::runner::causal_lm::speculation::accept(chosen, drafts, windows, firsts)
+    }
+
     /// Runs every expert layer of one step with no tokens of this rank's own.
     ///
     /// A rank of an expert group runs every step of the group, because its experts serve the

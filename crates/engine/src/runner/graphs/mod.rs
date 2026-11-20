@@ -1678,41 +1678,41 @@ impl Graphs {
         Ok(Some(compared))
     }
 
-    /// The tokens the step of `bucket` chooses over the prepared inputs when each side of the
-    /// generation being prepared computes it whole: the reference, `reference` (a paired forward
-    /// of the serving model) with the serving generation's kernels, and the candidate,
-    /// `candidate` (one of the prepared model, the serving one when the generation changes no
-    /// model) with the prepared generation's (`specs/design.md` §5.4, §9). A kernel a deployment's
-    /// module registers belongs to its model, so each side runs its own model's forward. `chosen`
-    /// reads a forward's chosen tokens from its outputs. Returns `(candidate, reference)`, or
-    /// `None` when the step has no paired inputs or the runner chooses no token.
+    /// What the step of `bucket` chooses over the prepared inputs when each side of an update
+    /// computes it whole (`specs/design.md` §5.4, §9): the reference `reference` with the kernels
+    /// `kernels.0` and the candidate `candidate` with `kernels.1`. While a generation is
+    /// prepared, the reference is a paired forward of the serving model with the serving
+    /// generation's kernels and the candidate one of the prepared model (the serving one when the
+    /// generation changes no model) with the prepared generation's; while one is on trial, the
+    /// reference is a forward of the kept model (the serving one when the generation changed no
+    /// model) with the kept generation's kernels and the candidate one of the serving model with
+    /// the serving generation's. A kernel a deployment's module registers belongs to its model,
+    /// so each side runs its own model's forward. `read` takes a forward's chosen tokens and its
+    /// most likely tokens at each position from its outputs. Returns `(candidate, reference)`,
+    /// or `None` when the step has no paired inputs or the runner chooses no token.
     ///
     /// # Errors
     ///
-    /// When no generation is being prepared, a forward fails, or the device cannot be read.
+    /// When a forward fails, or the device cannot be read.
     pub(crate) fn agreement(
         &self,
         (reference, candidate): (&dyn Forward, &dyn Forward),
+        kernels: (Arc<Generation>, Arc<Generation>),
         bucket: &Bucket,
-        chosen: &dyn Fn(&[Tensor]) -> Option<Tensor>,
-    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        read: &Read<'_>,
+    ) -> Result<Option<(Chosen, Chosen)>> {
         let slot = match self.take_step(bucket)? {
             Prepared::Inputs(_, slot, _) => slot,
             Prepared::Unpaired(..) => return Ok(None),
         };
         let cuda = self.cuda()?;
-        let (serving, next) = {
-            let state = self.state.borrow();
-            let Update::Preparing { next, .. } = &state.update else {
-                return Err(Error::State("no generation is being prepared"));
-            };
-            (Arc::clone(&state.serving), Arc::clone(next))
-        };
+        let serving = Arc::clone(&self.state.borrow().serving);
 
         // The reference first, then the candidate, each over the same inputs issued again: a
-        // paired forward writes scratch memory only, so the second reads what the first read.
-        let mut sides = Vec::with_capacity(2);
-        for (forward, kernels) in [(reference, Arc::clone(&serving)), (candidate, next)] {
+        // paired forward writes nothing the other side reads, so the second reads what the
+        // first read.
+        let mut chosen = Vec::with_capacity(2);
+        for (forward, kernels) in [(reference, kernels.0), (candidate, kernels.1)] {
             self.with_buffer(|buffer| {
                 buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
             })?;
@@ -1721,24 +1721,32 @@ impl Graphs {
             cuda.launching.set_expert_load(None);
             cuda.launching.set_kernels(kernels);
             cuda.launching.reset();
-            let outputs = {
+            // The side's choices are read on the host under the same context, once the stream
+            // passed the forward: the other side's forward reuses the outputs' memory.
+            let side = {
                 let _guard = cuda.launching.enter();
-                forward.forward(bucket)
+                forward.forward(bucket).and_then(|outputs| {
+                    cuda.stream.synchronize()?;
+                    match read(&outputs) {
+                        Some((tokens, candidates)) => Ok(Some(Chosen {
+                            tokens: host_tokens(&tokens)?,
+                            candidates: candidates
+                                .map(|top| host_rows(&top))
+                                .transpose()?
+                                .unwrap_or_default(),
+                        })),
+                        None => Ok(None),
+                    }
+                })
             };
             cuda.launching.set_kernels(Arc::clone(&serving));
             cuda.launching.set_expert_load(load);
-            let outputs = outputs?;
-            cuda.stream.synchronize()?;
-            sides.push(
-                chosen(&outputs)
-                    .map(|tokens| host_tokens(&tokens))
-                    .transpose()?,
-            );
+            chosen.push(side?);
         }
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
         cuda.done.record(&cuda.stream)?;
 
-        match (sides.pop().flatten(), sides.pop().flatten()) {
+        match (chosen.pop().flatten(), chosen.pop().flatten()) {
             (Some(candidate), Some(reference)) => Ok(Some((candidate, reference))),
             _ => Ok(None),
         }
@@ -2112,6 +2120,29 @@ fn split_region(region: DeviceRange, inputs: u64) -> Result<(u64, DeviceRange)> 
 /// # Errors
 ///
 /// A tensor of no integer element type, or a device that cannot be read.
+/// What reads a forward's chosen tokens, and its most likely tokens at each position when the
+/// runner states them, from the forward's outputs ([`Graphs::agreement`]).
+pub(crate) type Read<'a> = dyn Fn(&[Tensor]) -> Option<(Tensor, Option<Tensor>)> + 'a;
+
+/// What one side of a paired forward chose ([`Graphs::agreement`]): the token at each position,
+/// and the most likely tokens at each, most likely first (empty when the runner states none).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Chosen {
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) candidates: Vec<Vec<u32>>,
+}
+
+/// The rows of `rows`, a `[positions, k]` tensor of token ids, on the host.
+fn host_rows(rows: &Tensor) -> Result<Vec<Vec<u32>>> {
+    let read = match rows.dtype() {
+        tensor::DType::U32 => rows.to_vec2::<u32>(),
+        _ => rows
+            .to_dtype(tensor::DType::U32)
+            .and_then(|rows| rows.to_vec2::<u32>()),
+    };
+    read.map_err(|error| Error::Invalid(format!("reading the most likely tokens: {error}")))
+}
+
 fn host_tokens(tokens: &Tensor) -> Result<Vec<u32>> {
     let read = match tokens.dtype() {
         tensor::DType::U32 => tokens.to_vec1::<u32>(),
