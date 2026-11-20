@@ -130,14 +130,45 @@ fn filter_events_json(data: &[u8], kinds: &[String], after_id: u64, limit: u32) 
     serde_json::to_vec(&filtered).unwrap_or_else(|_| b"[]".to_vec())
 }
 
+/// Default maximum HTTP request header block size (64 KiB).
+const DEFAULT_MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// Per-request listener, authentication, and HTTP framing policy enforced by [`HandlerHost`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestPolicy {
+    /// Whether the connection arrived on the local admin Unix socket (`ADMIN_LISTENER`).
+    /// When `false`, `/admin` and `/admin/*` paths are rejected with `404 Not Found`.
+    pub is_admin: bool,
+    /// Optional Bearer token required on `/v1/*` endpoints (`server_config.api_key`).
+    pub api_key: Option<String>,
+    /// Maximum permitted HTTP request body size in bytes (`0` disables the body size cap).
+    pub max_request_body: usize,
+    /// Maximum permitted HTTP request header block size in bytes (`0` uses 64 KiB default).
+    pub max_request_head: usize,
+}
+
+impl Default for RequestPolicy {
+    fn default() -> Self {
+        Self {
+            is_admin: true,
+            api_key: None,
+            max_request_body: 0,
+            max_request_head: 0,
+        }
+    }
+}
+
 /// Outcome of passing raw connection bytes through [`HandlerHost::accept`].
 #[derive(Debug)]
 pub enum AcceptedFrame {
     /// Incomplete wire frame; keep buffering inbound bytes.
     NeedMore,
     /// Immediate wire reply (e.g., `/health`, `/version`, `/v1/models`, `/metrics`, `/admin/query`,
-    /// or a 4xx/401/404 response).
+    /// or a 4xx/401/404 response) that keeps the connection open.
     Reply { consumed: usize, bytes: Vec<u8> },
+    /// Immediate wire reply followed by closing the connection (e.g., malformed HTTP `400`,
+    /// oversized headers `431`, oversized payload `413`, or a response carrying `connection: close`).
+    Close { consumed: usize, bytes: Vec<u8> },
     /// Complete compute request parsed from `bytes[..consumed]`; caller runs inference and passes
     /// emitted [`Output`]s to [`HandlerHost::respond`] using `key`.
     Compute {
@@ -145,6 +176,166 @@ pub enum AcceptedFrame {
         key: String,
         request: Request,
     },
+}
+
+fn is_admin_path(path: &str) -> bool {
+    path == "/admin" || path.starts_with("/admin/")
+}
+
+fn requires_api_key(path: &str) -> bool {
+    path == "/v1" || path.starts_with("/v1/")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    diff == 0
+}
+
+fn is_http_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn validate_request_line(line: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(line)
+        .map_err(|error| format!("HTTP request line is not UTF-8: {error}"))?;
+    let mut parts = text.split(' ');
+    let method = parts
+        .next()
+        .filter(|part| !part.is_empty() && part.bytes().all(is_http_token))
+        .ok_or_else(|| "invalid HTTP method".to_owned())?;
+    let target = parts
+        .next()
+        .filter(|part| !part.is_empty() && !part.bytes().any(|b| b.is_ascii_control()))
+        .ok_or_else(|| "invalid HTTP request target".to_owned())?;
+    let version = parts
+        .next()
+        .ok_or_else(|| "missing HTTP version".to_owned())?;
+    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(format!("unsupported HTTP version {version:?}"));
+    }
+    let _ = (method, target);
+    Ok(())
+}
+
+/// Inspects raw HTTP headers before full body buffering to catch malformed headers, invalid
+/// `Content-Length`, oversized declared bodies, and chunked transfer encoding early.
+fn inspect_headers(head: &str) -> Result<(Option<usize>, bool), String> {
+    let mut lines = head.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP request line".to_owned())?;
+    validate_request_line(request_line.as_bytes())?;
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| format!("malformed HTTP header {line:?}"))?;
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || !trimmed_name.bytes().all(is_http_token) {
+            return Err(format!("invalid HTTP header name {name:?}"));
+        }
+        let trimmed_value = value.trim();
+        if trimmed_name.eq_ignore_ascii_case("content-length") {
+            let parsed: usize = trimmed_value
+                .parse()
+                .map_err(|error| format!("invalid Content-Length {trimmed_value:?}: {error}"))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err("conflicting Content-Length headers".to_owned());
+            }
+            content_length = Some(parsed);
+        } else if trimmed_name.eq_ignore_ascii_case("transfer-encoding")
+            && trimmed_value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+    Ok((content_length, chunked))
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => uniserve::handler::http::reason_phrase(status),
+    }
+}
+
+fn http_error_response(status: u16, code: &str, message: &str, close: bool) -> Vec<u8> {
+    let error_type = match status {
+        401 => "authentication_error",
+        500..=599 => "server_error",
+        _ => "invalid_request_error",
+    };
+    let body = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": serde_json::Value::Null,
+            "code": code,
+        }
+    })
+    .to_string();
+    let close_hdr = if close { "connection: close\r\n" } else { "" };
+    format!(
+        "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\n{close_hdr}content-length: {}\r\n\r\n{body}",
+        reason_phrase(status),
+        body.len(),
+    )
+    .into_bytes()
+}
+
+fn response_requests_close(wire: &[u8]) -> bool {
+    let head_len = wire
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(wire.len());
+    let Ok(head) = std::str::from_utf8(&wire[..head_len]) else {
+        return false;
+    };
+    head.split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("connection")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    })
 }
 
 /// Extracts the normalized request path from an HTTP/1.x request line (`METHOD /path?q HTTP/1.1\r\n`)
@@ -219,15 +410,32 @@ impl HandlerHost {
     /// `/v1/videos*`, `/metrics`, `/admin/query`), dispatches to that path; otherwise falls back
     /// to `self.key` (typically `"/"`, where `http-api` serves `/health`, `/version`, and 404s).
     fn resolve_key(&self, bytes: &[u8]) -> String {
-        if let Some(path) = extract_http_path(bytes)
-            && self.registry.resolves(INTERFACE, path)
-        {
-            return path.to_owned();
+        if let Some(path) = extract_http_path(bytes) {
+            return self.resolve_key_for(path, true);
         }
         self.key.clone()
     }
 
-    /// Feeds unread connection `bytes` into `Handler::accept` at the resolved handler key.
+    fn resolve_key_for(&self, path: &str, is_admin: bool) -> String {
+        if (!is_admin && is_admin_path(path)) || !self.registry.resolves(INTERFACE, path) {
+            return self.key.clone();
+        }
+        path.to_owned()
+    }
+
+    /// Feeds unread connection `bytes` into `Handler::accept` using default (unrestricted admin)
+    /// policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] if the underlying handler itself refuses the frame or fails.
+    pub fn accept(&mut self, bytes: &[u8]) -> registry::Result<AcceptedFrame> {
+        self.accept_with(bytes, &RequestPolicy::default())
+    }
+
+    /// Feeds unread connection `bytes` into `Handler::accept` under `policy`, enforcing HTTP/1.1
+    /// framing, header/body size limits, listener isolation for `/admin/*`, and Bearer API-key
+    /// authentication for `/v1/*` before dispatching to any built-in or deployment handler.
     ///
     /// If a deployment override traps or faults, it is unregistered so the underlying built-in
     /// handler processes the same buffered bytes without failing the connection.
@@ -235,17 +443,240 @@ impl HandlerHost {
     /// # Errors
     ///
     /// Returns [`RegistryError`] if the underlying handler itself refuses the frame or fails.
-    pub fn accept(&mut self, bytes: &[u8]) -> registry::Result<AcceptedFrame> {
+    pub fn accept_with(
+        &mut self,
+        bytes: &[u8],
+        policy: &RequestPolicy,
+    ) -> registry::Result<AcceptedFrame> {
+        if self.key == "/" && !self.registry.resolves_in_deployment(INTERFACE, "/") {
+            return self.accept_http_guarded(bytes, policy);
+        }
         let key = self.resolve_key(bytes);
-        let result = self.call_accept(&key, bytes);
+        self.dispatch_accept(&key, bytes, false)
+    }
+
+    fn accept_http_guarded(
+        &mut self,
+        bytes: &[u8],
+        policy: &RequestPolicy,
+    ) -> registry::Result<AcceptedFrame> {
+        if bytes.is_empty() {
+            return Ok(AcceptedFrame::NeedMore);
+        }
+        let head_limit = if policy.max_request_head > 0 {
+            policy.max_request_head
+        } else {
+            DEFAULT_MAX_HEAD_BYTES
+        };
+
+        let Some(head_len) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+            if bytes.len() > head_limit {
+                return Ok(AcceptedFrame::Close {
+                    consumed: 0,
+                    bytes: http_error_response(
+                        431,
+                        "request_header_fields_too_large",
+                        "HTTP request headers exceed maximum size",
+                        true,
+                    ),
+                });
+            }
+            if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+                if nl == 0 || bytes[nl - 1] != b'\r' {
+                    return Ok(AcceptedFrame::Close {
+                        consumed: 0,
+                        bytes: http_error_response(
+                            400,
+                            "bad_request",
+                            "malformed HTTP request line",
+                            true,
+                        ),
+                    });
+                }
+                if let Err(msg) = validate_request_line(&bytes[..nl - 1]) {
+                    return Ok(AcceptedFrame::Close {
+                        consumed: 0,
+                        bytes: http_error_response(400, "bad_request", &msg, true),
+                    });
+                }
+            }
+            return Ok(AcceptedFrame::NeedMore);
+        };
+
+        if head_len > head_limit {
+            return Ok(AcceptedFrame::Close {
+                consumed: 0,
+                bytes: http_error_response(
+                    431,
+                    "request_header_fields_too_large",
+                    "HTTP request headers exceed maximum size",
+                    true,
+                ),
+            });
+        }
+        let head_str = match std::str::from_utf8(&bytes[..head_len]) {
+            Ok(head) => head,
+            Err(error) => {
+                return Ok(AcceptedFrame::Close {
+                    consumed: 0,
+                    bytes: http_error_response(
+                        400,
+                        "bad_request",
+                        &format!("HTTP headers are not UTF-8: {error}"),
+                        true,
+                    ),
+                });
+            }
+        };
+        let (declared_length, chunked) = match inspect_headers(head_str) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return Ok(AcceptedFrame::Close {
+                    consumed: 0,
+                    bytes: http_error_response(400, "bad_request", &msg, true),
+                });
+            }
+        };
+        if policy.max_request_body > 0 {
+            if let Some(len) = declared_length
+                && len > policy.max_request_body
+            {
+                return Ok(AcceptedFrame::Close {
+                    consumed: 0,
+                    bytes: http_error_response(
+                        413,
+                        "payload_too_large",
+                        &format!(
+                            "Request body exceeds maximum size of {} bytes",
+                            policy.max_request_body
+                        ),
+                        true,
+                    ),
+                });
+            }
+            let raw_body_len = bytes.len().saturating_sub(head_len + 4);
+            let chunked_cap = policy
+                .max_request_body
+                .saturating_add(policy.max_request_body / 8)
+                .saturating_add(4096);
+            if chunked && raw_body_len > chunked_cap {
+                return Ok(AcceptedFrame::Close {
+                    consumed: 0,
+                    bytes: http_error_response(
+                        413,
+                        "payload_too_large",
+                        &format!(
+                            "Request body exceeds maximum size of {} bytes",
+                            policy.max_request_body
+                        ),
+                        true,
+                    ),
+                });
+            }
+        }
+
+        let (consumed, req) = match uniserve::handler::http::parse_request(bytes) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(AcceptedFrame::NeedMore),
+            Err(error) => {
+                return Ok(AcceptedFrame::Close {
+                    consumed: 0,
+                    bytes: http_error_response(400, "bad_request", &error.to_string(), true),
+                });
+            }
+        };
+        if policy.max_request_body > 0 && req.body().len() > policy.max_request_body {
+            return Ok(AcceptedFrame::Close {
+                consumed: 0,
+                bytes: http_error_response(
+                    413,
+                    "payload_too_large",
+                    &format!(
+                        "Request body exceeds maximum size of {} bytes",
+                        policy.max_request_body
+                    ),
+                    true,
+                ),
+            });
+        }
+
+        let client_close = req.header("connection").is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        });
+        let path = req.path_only();
+
+        // Listener isolation: `/admin` and `/admin/*` are served exclusively on `ADMIN_LISTENER`.
+        if !policy.is_admin && is_admin_path(path) {
+            let reply = http_error_response(
+                404,
+                "route_not_found",
+                &format!("no route serves {} {path}", req.method()),
+                client_close,
+            );
+            return Ok(if client_close {
+                AcceptedFrame::Close {
+                    consumed,
+                    bytes: reply,
+                }
+            } else {
+                AcceptedFrame::Reply {
+                    consumed,
+                    bytes: reply,
+                }
+            });
+        }
+
+        // Bearer authentication on `/v1/*` routes runs before path-key dispatch so neither direct
+        // built-in routes nor deployment overrides can bypass `server_config.api_key`.
+        if let Some(expected) = policy.api_key.as_deref().filter(|key| !key.is_empty())
+            && requires_api_key(path)
+        {
+            let authorized = req
+                .header("authorization")
+                .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+                .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()));
+            if !authorized {
+                let reply = http_error_response(
+                    401,
+                    "invalid_api_key",
+                    "Incorrect or missing API key",
+                    client_close,
+                );
+                return Ok(if client_close {
+                    AcceptedFrame::Close {
+                        consumed,
+                        bytes: reply,
+                    }
+                } else {
+                    AcceptedFrame::Reply {
+                        consumed,
+                        bytes: reply,
+                    }
+                });
+            }
+        }
+
+        let key = self.resolve_key_for(path, policy.is_admin);
+        self.dispatch_accept(&key, &bytes[..consumed], client_close)
+    }
+
+    fn dispatch_accept(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        client_close: bool,
+    ) -> registry::Result<AcceptedFrame> {
+        let result = self.call_accept(key, bytes);
         let accepted = match result {
             Ok(ok) => ok,
             Err(err @ (RegistryError::Fault(_) | RegistryError::Ended(_)))
-                if self.registry.resolves_in_deployment(INTERFACE, &key) =>
+                if self.registry.resolves_in_deployment(INTERFACE, key) =>
             {
-                if self.registry.unregister(INTERFACE, &key) {
+                if self.registry.unregister(INTERFACE, key) {
                     self.unregistered += 1;
-                    self.call_accept(&key, bytes)?
+                    self.call_accept(key, bytes)?
                 } else {
                     return Err(err);
                 }
@@ -257,14 +688,21 @@ impl HandlerHost {
             return Ok(AcceptedFrame::NeedMore);
         };
         if let Some(Action::Reply(reply)) = request.action() {
+            let reply_bytes = reply.clone();
+            if client_close || response_requests_close(&reply_bytes) {
+                return Ok(AcceptedFrame::Close {
+                    consumed,
+                    bytes: reply_bytes,
+                });
+            }
             return Ok(AcceptedFrame::Reply {
                 consumed,
-                bytes: reply.clone(),
+                bytes: reply_bytes,
             });
         }
         Ok(AcceptedFrame::Compute {
             consumed,
-            key,
+            key: key.to_owned(),
             request,
         })
     }
@@ -449,5 +887,158 @@ mod tests {
         let parsed_ev: Vec<serde_json::Value> = serde_json::from_slice(&filtered_events).unwrap();
         assert_eq!(parsed_ev.len(), 1);
         assert_eq!(parsed_ev[0]["id"], 3);
+    }
+
+    #[test]
+    fn request_policy_isolates_admin_enforces_api_key_limits_and_rejects_malformed_http() {
+        let mut host = HandlerHost::new(
+            None,
+            "/",
+            HandlerContext {
+                models: vec!["qwen3-test".to_owned()],
+                capabilities: br#"{"video":{},"video_jobs":{}}"#.to_vec(),
+                stats_json: br#"[{"time":1,"name":"request_success_total","instrument":"counter","labels":{},"value":7.0,"histogram":null,"revision":1}]"#.to_vec(),
+                events_json: br#"[{"id":1,"time":10,"kind":"step","labels":{},"fields":{},"revision":1}]"#.to_vec(),
+            },
+        )
+        .expect("instantiate HandlerHost");
+
+        let public_policy = RequestPolicy {
+            is_admin: false,
+            api_key: Some("top-secret".to_owned()),
+            max_request_body: 128,
+            max_request_head: 1024,
+        };
+        let admin_policy = RequestPolicy {
+            is_admin: true,
+            api_key: Some("top-secret".to_owned()),
+            max_request_body: 128,
+            max_request_head: 1024,
+        };
+
+        // 1. Listener isolation: `/admin/query` is 404 on public listener, 200 on admin listener.
+        let sql_body = b"SELECT name, value FROM stats";
+        let sql_req = format!(
+            "POST /admin/query HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            sql_body.len(),
+            std::str::from_utf8(sql_body).unwrap()
+        );
+        match host.accept_with(sql_req.as_bytes(), &public_policy).unwrap() {
+            AcceptedFrame::Reply { consumed, bytes } => {
+                assert_eq!(consumed, sql_req.len());
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
+            }
+            other => panic!("expected 404 on public /admin/query, got {other:?}"),
+        }
+        match host.accept_with(sql_req.as_bytes(), &admin_policy).unwrap() {
+            AcceptedFrame::Reply { consumed, bytes } => {
+                assert_eq!(consumed, sql_req.len());
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+                assert!(text.contains("request_success_total"), "{text}");
+            }
+            other => panic!("expected 200 on admin /admin/query, got {other:?}"),
+        }
+
+        // 2. API key enforcement on `/v1/*` routes (both direct built-in paths and chat compute),
+        //    while `/health` and `/metrics` remain accessible without a key.
+        match host
+            .accept_with(b"GET /v1/models HTTP/1.1\r\nHost: local\r\n\r\n", &public_policy)
+            .unwrap()
+        {
+            AcceptedFrame::Reply { bytes, .. } => {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{text}");
+            }
+            other => panic!("expected 401 for missing api_key on /v1/models, got {other:?}"),
+        }
+        match host
+            .accept_with(
+                b"GET /v1/models HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer wrong\r\n\r\n",
+                &public_policy,
+            )
+            .unwrap()
+        {
+            AcceptedFrame::Reply { bytes, .. } => {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{text}");
+            }
+            other => panic!("expected 401 for wrong api_key, got {other:?}"),
+        }
+        match host
+            .accept_with(
+                b"GET /v1/models HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer top-secret\r\n\r\n",
+                &public_policy,
+            )
+            .unwrap()
+        {
+            AcceptedFrame::Reply { bytes, .. } => {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+                assert!(text.contains("qwen3-test"), "{text}");
+            }
+            other => panic!("expected 200 for valid Bearer token, got {other:?}"),
+        }
+        let chat_body = br#"{"model":"qwen3-test","messages":[{"role":"user","content":"hi"}]}"#;
+        let chat_no_auth = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            chat_body.len(),
+            std::str::from_utf8(chat_body).unwrap()
+        );
+        match host.accept_with(chat_no_auth.as_bytes(), &public_policy).unwrap() {
+            AcceptedFrame::Reply { bytes, .. } => {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{text}");
+            }
+            other => panic!("expected 401 for unauthenticated chat, got {other:?}"),
+        }
+        for open_req in [
+            b"GET /health HTTP/1.1\r\nHost: local\r\n\r\n".as_slice(),
+            b"GET /metrics HTTP/1.1\r\nHost: local\r\n\r\n".as_slice(),
+        ] {
+            match host.accept_with(open_req, &public_policy).unwrap() {
+                AcceptedFrame::Reply { bytes, .. } => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+                }
+                other => panic!("expected 200 on unauthenticated probe route, got {other:?}"),
+            }
+        }
+
+        // 3. Malformed HTTP returns `AcceptedFrame::Close` with 400 Bad Request + connection: close.
+        for bad in [
+            b"GARBAGE\r\n".as_slice(),
+            b"GARBAGE\r\n\r\n".as_slice(),
+            b"GET /health HTTP/9.9\r\n\r\n".as_slice(),
+            b"GET /health HTTP/1.1\r\nBrokenHeaderNoColon\r\n\r\n".as_slice(),
+            b"POST /health HTTP/1.1\r\nContent-Length: abc\r\n\r\n".as_slice(),
+        ] {
+            match host.accept_with(bad, &public_policy).unwrap() {
+                AcceptedFrame::Close { consumed, bytes } => {
+                    assert_eq!(consumed, 0);
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(
+                        text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                        "expected 400 for {bad:?}, got:\n{text}"
+                    );
+                    assert!(text.contains("connection: close"), "{text}");
+                }
+                other => panic!("expected Close(400) for {bad:?}, got {other:?}"),
+            }
+        }
+
+        // 4. Oversized body (declared Content-Length > max_request_body) returns Close(413)
+        //    immediately even before body bytes arrive.
+        let huge_req = b"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer top-secret\r\nContent-Length: 9999\r\n\r\n";
+        match host.accept_with(huge_req, &public_policy).unwrap() {
+            AcceptedFrame::Close { consumed, bytes } => {
+                assert_eq!(consumed, 0);
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "{text}");
+                assert!(text.contains("connection: close"), "{text}");
+            }
+            other => panic!("expected Close(413) for oversized Content-Length, got {other:?}"),
+        }
     }
 }

@@ -14,14 +14,43 @@
 //! and a document with reasoning carries no token metadata at all.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uniserve::handler::{Failure, Handler, Logprob, Output, Stop, Usage, http, models};
 use uniserve::request::Request;
+#[cfg(target_arch = "wasm32")]
 use uniserve::time::Instant;
 
 use crate::error::{document, failure, refusal};
+
+/// Monotonic per-instance sequence mixed with the wall-clock timestamp so generated completion IDs
+/// stay unique even when multiple requests arrive within the same nanosecond.
+static COMPLETION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_nanos() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Instant::now().as_nanos()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+    }
+}
+
+/// Builds the OpenAI `chatcmpl-...` identifier from a non-empty `x-request-id` header or, when
+/// absent/empty, generates a unique non-empty wasm32-safe identifier.
+fn completion_id(header: Option<&str>, now_ns: u64) -> String {
+    if let Some(req_id) = header.map(str::trim).filter(|id| !id.is_empty()) {
+        return format!("chatcmpl-{req_id}");
+    }
+    let seq = COMPLETION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("chatcmpl-{now_ns:016x}{seq:08x}")
+}
 
 /// The chat completion endpoint.
 pub struct ChatCompletions;
@@ -95,6 +124,16 @@ impl Fields {
 impl ChatCompletions {
     /// Parses one HTTP request into a chat completion [`Request`] or immediate HTTP refusal.
     pub fn accept_http(&self, http: &http::Request) -> Result<Request, http::Response> {
+        let served = models();
+        self.accept_http_with(http, &served, now_nanos())
+    }
+
+    fn accept_http_with(
+        &self,
+        http: &http::Request,
+        served_models: &[String],
+        now_ns: u64,
+    ) -> Result<Request, http::Response> {
         if http.method() != "POST" {
             return Err(failure(&refusal(
                 405,
@@ -115,7 +154,7 @@ impl ChatCompletions {
 
         // A request names the served model or a LoRA adapter the workers hold.
         if let Some(model) = body.get("model").and_then(Value::as_str)
-            && !models().iter().any(|name| name == model)
+            && !served_models.iter().any(|name| name == model)
         {
             return Err(failure(&Failure {
                 status: 404,
@@ -125,11 +164,8 @@ impl ChatCompletions {
             }));
         }
 
-        let id = format!(
-            "chatcmpl-{}",
-            http.header("x-request-id").unwrap_or_default()
-        );
-        let created = Instant::now().as_nanos() / 1_000_000_000;
+        let id = completion_id(http.header("x-request-id"), now_ns);
+        let created = now_ns / 1_000_000_000;
         let fields = Fields::of(&body, id, created);
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
@@ -815,5 +851,92 @@ impl CompletionUsage {
                 cached_tokens: usage.cached_tokens,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat_http_request(headers: Vec<(String, String)>, stream: bool) -> http::Request {
+        let body = serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": stream,
+        })
+        .to_string()
+        .into_bytes();
+        http::Request::new("POST", "/v1/chat/completions", headers, body)
+    }
+
+    fn finished_outputs(text: &str) -> Vec<Output> {
+        vec![
+            Output::Text(text.to_owned()),
+            Output::Finished {
+                reason: "stop".to_owned(),
+                stop: None,
+                tool_calls: 0,
+                usage: Usage {
+                    prompt_tokens: 3,
+                    completion_tokens: 2,
+                    cached_tokens: 0,
+                },
+            },
+        ]
+    }
+
+    fn http_json_body(wire: &[u8]) -> Value {
+        let split = wire
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("HTTP response separator");
+        serde_json::from_slice(&wire[split + 4..]).expect("JSON response body")
+    }
+
+    #[test]
+    fn missing_or_empty_request_id_generates_unique_non_empty_completion_ids() {
+        let served = vec!["qwen3-test".to_owned()];
+
+        let req1 = ChatCompletions
+            .accept_http_with(&chat_http_request(Vec::new(), false), &served, 1_700_000_000_000_000_000)
+            .expect("accept without x-request-id");
+        let req2 = ChatCompletions
+            .accept_http_with(
+                &chat_http_request(vec![("x-request-id".to_owned(), "   ".to_owned())], false),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept with blank x-request-id");
+
+        let body1 = http_json_body(&ChatCompletions.respond(&req1, &finished_outputs("one")));
+        let body2 = http_json_body(&ChatCompletions.respond(&req2, &finished_outputs("two")));
+
+        let id1 = body1["id"].as_str().expect("string completion id");
+        let id2 = body2["id"].as_str().expect("string completion id");
+        assert!(id1.starts_with("chatcmpl-") && id1.len() > "chatcmpl-".len(), "{id1}");
+        assert!(id2.starts_with("chatcmpl-") && id2.len() > "chatcmpl-".len(), "{id2}");
+        assert_ne!(id1, id2, "consecutive generated IDs must be unique");
+    }
+
+    #[test]
+    fn explicit_request_id_is_preserved_in_document_and_stream_chunks() {
+        let served = vec!["qwen3-test".to_owned()];
+        let headers = vec![("x-request-id".to_owned(), "req-42".to_owned())];
+
+        let doc_req = ChatCompletions
+            .accept_http_with(&chat_http_request(headers.clone(), false), &served, 1_700_000_000_000_000_000)
+            .expect("accept document");
+        let doc_body = http_json_body(&ChatCompletions.respond(&doc_req, &finished_outputs("ok")));
+        assert_eq!(doc_body["id"], "chatcmpl-req-42");
+
+        let stream_req = ChatCompletions
+            .accept_http_with(&chat_http_request(headers, true), &served, 1_700_000_000_000_000_000)
+            .expect("accept stream");
+        let chunk_wire = ChatCompletions.respond(&stream_req, &finished_outputs("ok"));
+        let chunk_text = String::from_utf8(chunk_wire).expect("UTF-8 SSE stream");
+        assert!(
+            chunk_text.contains("\"id\":\"chatcmpl-req-42\""),
+            "streamed chunks must carry completion id: {chunk_text}"
+        );
     }
 }

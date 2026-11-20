@@ -820,6 +820,10 @@ impl Runner for StepRunner {
         options: &GraphOptions,
         model: Option<&crate::runner::model::Model>,
     ) -> Result<Option<Measure>> {
+        // Vision runners keep their own fixed encoder buckets rather than causal graph options.
+        if self.vision.is_some() {
+            return Ok(None);
+        }
         let model = model.unwrap_or(&self.model);
 
         let shape = self.shape(options, model, false, |inputs| {
@@ -849,6 +853,9 @@ impl Runner for StepRunner {
         kernels: Arc<ops::Generation>,
         (region, values): (Option<platform::DeviceRange>, u64),
     ) -> Result<bool> {
+        if self.vision.is_some() {
+            return Ok(false);
+        }
         if self.prepared.is_some() || self.kept.is_some() {
             return Err(Error::State(
                 "a runner prepares one shape at a time: a generation's shape is held",
@@ -898,11 +905,17 @@ impl Runner for StepRunner {
     }
 
     fn chosen(&self, outputs: &[Tensor]) -> Option<Tensor> {
+        if self.vision.is_some() {
+            return None;
+        }
         // A step's first output is the token each of its rows chose (`Entry::Chosen`).
         outputs.first().cloned()
     }
 
     fn candidates(&self, outputs: &[Tensor]) -> Option<Tensor> {
+        if self.vision.is_some() {
+            return None;
+        }
         // The step's outputs are the kept tensors in their order: the most likely tokens are
         // `Entry::TopIds`'s.
         outputs.get(speculation::Entry::TopIds as usize).cloned()
@@ -931,6 +944,9 @@ impl Runner for StepRunner {
     }
 
     fn reference(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+        if self.vision.is_some() {
+            return Ok(None);
+        }
         Ok(Some(self.paired(Arc::clone(&self.model), graphs)?))
     }
 
@@ -1189,6 +1205,10 @@ impl Runner for StepRunner {
     /// What the hook refuses; [`Error::Invalid`] for changes given to a runner that was given
     /// nothing that writes its tables.
     fn write_tables(&mut self, changes: &[Change]) -> Result<()> {
+        // Vision runners hold no KV page tables; encoder outputs live in media memory.
+        if self.vision.is_some() {
+            return Ok(());
+        }
         match self.page_work.as_mut() {
             Some(hook) => hook(PageWork::Tables(changes)),
             None if changes.is_empty() => Ok(()),

@@ -88,6 +88,10 @@ pub enum EngineOp {
         stats_json: Vec<u8>,
         events_json: Vec<u8>,
         slots: Vec<wire::ReplicaSlot>,
+        is_admin: bool,
+        api_key: Option<String>,
+        max_request_body: u64,
+        max_request_head: u64,
     },
     /// Formats one or more timestamped scheduler events for a compute request through the engine's
     /// `ChatEngine`, `Handler::respond` probes, and wasm protocol `Handler`.
@@ -601,6 +605,11 @@ impl EngineClient {
         self.shared.state.borrow().clone()
     }
 
+    /// Whether the engine is currently in [`EngineState::Serving`].
+    pub fn is_serving(&self) -> bool {
+        self.state() == EngineState::Serving
+    }
+
     /// The engine's state, observed as it changes.
     pub fn states(&self) -> watch::Receiver<EngineState> {
         self.shared.state.subscribe()
@@ -922,6 +931,10 @@ impl EngineClient {
                 stats_json,
                 events_json,
                 slots,
+                is_admin,
+                api_key,
+                max_request_body,
+                max_request_head,
             } => {
                 self.handle_bytes(
                     connection,
@@ -931,6 +944,10 @@ impl EngineClient {
                     stats_json,
                     events_json,
                     slots,
+                    is_admin,
+                    api_key,
+                    max_request_body,
+                    max_request_head,
                 )
                 .await
             }
@@ -953,6 +970,10 @@ impl EngineClient {
         stats_json: Vec<u8>,
         events_json: Vec<u8>,
         slots: Vec<wire::ReplicaSlot>,
+        is_admin: bool,
+        api_key: Option<String>,
+        max_request_body: u64,
+        max_request_head: u64,
     ) -> Result<EngineReply, String> {
         match self
             .ask(move |id| {
@@ -965,6 +986,10 @@ impl EngineClient {
                     stats_json,
                     events_json,
                     slots,
+                    is_admin,
+                    api_key,
+                    max_request_body,
+                    max_request_head,
                 })
             })
             .await?

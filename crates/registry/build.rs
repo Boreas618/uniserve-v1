@@ -17,38 +17,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(Path::parent)
         .ok_or("crates/registry lives two levels under workspace root")?;
 
-    // Watch every crate that goes into `uniserve-builtins.wasm`.
-    for relative in [
-        "crates/core/src",
-        "crates/core/Cargo.toml",
-        "crates/uniserve/src",
-        "crates/uniserve/Cargo.toml",
-        "crates/uniserve/macros/src",
-        "crates/uniserve/macros/Cargo.toml",
-        "crates/layers/src",
-        "crates/layers/Cargo.toml",
-        "crates/kernels/src",
-        "packages/accept/src",
-        "packages/builtin-kernels/src",
-        "packages/builtin-kernels/Cargo.toml",
+    // Watch every workspace crate compiled into `uniserve-builtins.wasm` (both `src/` and its
+    // `Cargo.toml` manifest).
+    for crate_root in [
+        "crates/core",
+        "crates/uniserve",
+        "crates/uniserve/macros",
+        "crates/layers",
+        "packages/arrival",
+        "packages/builtin-kernels",
         "packages/builtins",
-        "packages/arrival/src",
-        "packages/dynamo/src",
-        "packages/graph-runner/src",
-        "packages/http-api/src",
-        "packages/kv-events/src",
-        "packages/openai/src",
-        "packages/processors/src",
-        "packages/qwen3/src",
-        "packages/qwen3-vl/src",
-        "packages/qwen36/src",
-        "packages/qwen36-mtp/src",
-        "packages/qwen4-exp/src",
-        "packages/sql-query/src",
-        "packages/step-probes/src",
-        "packages/request-probes/src",
-        "packages/telemetry/src",
+        "packages/dynamo",
+        "packages/graph-runner",
+        "packages/http-api",
+        "packages/kv-events",
+        "packages/openai",
+        "packages/processors",
+        "packages/qwen3",
+        "packages/qwen3-vl",
+        "packages/qwen36",
+        "packages/qwen36-mtp",
+        "packages/qwen4-exp",
+        "packages/request-probes",
+        "packages/sql-query",
+        "packages/step-probes",
+        "packages/telemetry",
     ] {
+        let dir = workspace_root.join(crate_root);
+        println!("cargo:rerun-if-changed={}", dir.join("src").display());
+        println!("cargo:rerun-if-changed={}", dir.join("Cargo.toml").display());
+    }
+
+    // Watch external source directories embedded via `include_str!` inside `builtin-kernels`.
+    for relative in ["crates/kernels/src", "packages/accept/src"] {
         println!(
             "cargo:rerun-if-changed={}",
             workspace_root.join(relative).display()

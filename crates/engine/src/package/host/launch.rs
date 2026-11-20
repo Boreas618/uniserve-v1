@@ -27,7 +27,7 @@ use super::{
     MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Slot, TensorHost, WINDOW,
     activation, adopt_slot, code, contiguous_strides, derive_slot, dtype, expert_slots,
     held_experts, is_cuda_device, lend_slot, opened_key, ordered_slots, record_field, ring_lanes,
-    selected_key, slot_ref, stack_key, state_axes,
+    selected_key, slot_ref, state_axes,
 };
 
 fn axis_of(code: u32) -> Result<Axis, String> {
@@ -386,6 +386,8 @@ impl TensorHost {
         let shape = match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => tensor.dims().to_vec(),
             Some(Slot::Declared { shape, .. }) => shape.clone(),
+            Some(Slot::Packed { stack, .. }) => stack.values.dims().to_vec(),
+            Some(Slot::WeightOnly(stack)) => stack.values.dims().to_vec(),
             None => return Err(format!("no tensor is named {tensor}")),
         };
         Ok(shape.into_iter().map(|extent| extent as u64).collect())
@@ -395,6 +397,8 @@ impl TensorHost {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => code(tensor.dtype()),
             Some(Slot::Declared { dtype, .. }) => code(*dtype),
+            Some(Slot::Packed { stack, .. }) => code(stack.values.dtype()),
+            Some(Slot::WeightOnly(stack)) => code(stack.values.dtype()),
             None => Err(format!("no tensor is named {tensor}")),
         }
     }
@@ -407,6 +411,8 @@ impl TensorHost {
         let strides = match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => tensor.stride().to_vec(),
             Some(Slot::Declared { shape, .. }) => contiguous_strides(shape),
+            Some(Slot::Packed { stack, .. }) => stack.values.stride().to_vec(),
+            Some(Slot::WeightOnly(stack)) => stack.values.stride().to_vec(),
             None => return Err(format!("no tensor is named {tensor}")),
         };
         Ok(strides.into_iter().map(|s| s as u64).collect())
@@ -415,7 +421,7 @@ impl TensorHost {
     fn tensor_offset(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u64, String> {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => Ok(tensor.layout().start_offset() as u64),
-            Some(Slot::Declared { .. }) => Ok(0),
+            Some(Slot::Declared { .. } | Slot::Packed { .. } | Slot::WeightOnly(_)) => Ok(0),
             None => Err(format!("no tensor is named {tensor}")),
         }
     }
@@ -960,15 +966,25 @@ impl TensorHost {
                 let [hidden, up_gate, ids, maps, act] = args else {
                     return Ok(Vec::new());
                 };
-                let (hidden, up_gate, ids, maps) = (
+                let (hidden, ids, maps) = (
                     self.tensor(handles, *hidden as u32)?.clone(),
-                    self.tensor(handles, *up_gate as u32)?.clone(),
                     self.tensor(handles, *ids as u32)?.clone(),
                     self.tensor(handles, *maps as u32)?.clone(),
                 );
                 let act = activation(*act)?;
-                let gated = f::gather_gemm(&hidden, &up_gate, &ids, &maps, act)
-                    .map_err(|e| e.to_string())?;
+                let gated = match slot_ref(handles, *up_gate as u32) {
+                    Some(Slot::Bound(up_gate)) => f::gather_gemm(&hidden, up_gate, &ids, &maps, act),
+                    Some(Slot::Packed { stack, .. }) => {
+                        let top = ids.dims().get(1).copied().unwrap_or(0) as u32;
+                        f::gather_gemm_nvfp4(&hidden, stack, &maps, act, top)
+                    }
+                    Some(Slot::WeightOnly(stack)) => {
+                        let top = ids.dims().get(1).copied().unwrap_or(0);
+                        f::gather_dequant_gemm(&hidden, stack, &maps, act, top)
+                    }
+                    _ => return Err(format!("no expert up_gate stack is named {}", *up_gate as u32)),
+                }
+                .map_err(|e| e.to_string())?;
                 self.launched += 1;
                 Ok(vec![adopt_slot(handles, Slot::Bound(gated), Access::Write)])
             }
@@ -976,14 +992,26 @@ impl TensorHost {
                 let [gated, down, ids, maps] = args else {
                     return Ok(Vec::new());
                 };
-                let (gated, down, ids, maps) = (
+                let (gated, ids, maps) = (
                     self.tensor(handles, *gated as u32)?.clone(),
-                    self.tensor(handles, *down as u32)?.clone(),
                     self.tensor(handles, *ids as u32)?.clone(),
                     self.tensor(handles, *maps as u32)?.clone(),
                 );
-                let products = f::route_gemm(&gated, &down, &ids, &maps)
-                    .map_err(|e| e.to_string())?;
+                let products = match slot_ref(handles, *down as u32) {
+                    Some(Slot::Bound(down)) => f::route_gemm(&gated, down, &ids, &maps),
+                    Some(Slot::Packed { stack, .. }) => {
+                        let tokens = ids.dims().first().copied().unwrap_or(0);
+                        let top = ids.dims().get(1).copied().unwrap_or(0) as u32;
+                        f::route_gemm_nvfp4(&gated, stack, &maps, tokens, top)
+                    }
+                    Some(Slot::WeightOnly(stack)) => {
+                        let tokens = ids.dims().first().copied().unwrap_or(0);
+                        let top = ids.dims().get(1).copied().unwrap_or(0);
+                        f::route_dequant_gemm(&gated, stack, &maps, (tokens, top))
+                    }
+                    _ => return Err(format!("no expert down stack is named {}", *down as u32)),
+                }
+                .map_err(|e| e.to_string())?;
                 self.launched += 1;
                 Ok(vec![adopt_slot(
                     handles,
@@ -1010,29 +1038,61 @@ impl TensorHost {
                 let [hidden, ids, weights, up_gate, down, experts, act, out] = args else {
                     return Err("expert_exchange expects 8 args".to_owned());
                 };
-                let (hidden, ids, weights, up_gate, down) = (
+                let (hidden, ids, weights) = (
                     self.tensor(handles, *hidden as u32)?.clone(),
                     self.tensor(handles, *ids as u32)?.clone(),
                     self.tensor(handles, *weights as u32)?.clone(),
-                    self.tensor(handles, *up_gate as u32)?.clone(),
-                    self.tensor(handles, *down as u32)?.clone(),
                 );
+                let up_slot = slot_ref(handles, *up_gate as u32).cloned();
+                let down_slot = slot_ref(handles, *down as u32).cloned();
                 let act = activation(*act)?;
                 let exchange = self.exchange()?;
                 let live = self.batch.and_then(|b| {
                     // SAFETY: set by `lend_step` for the step in progress.
                     live_tokens(unsafe { &*b }, &self.mesh)
                 });
-                let routed = self
-                    .exchange_dense(
+                let routed = match (up_slot, down_slot) {
+                    (
+                        Some(Slot::Packed {
+                            stack: gated,
+                            fused: Some(tables),
+                        }),
+                        Some(Slot::Packed {
+                            stack: projected, ..
+                        }),
+                    ) => super::exchange_fused(
                         (&hidden, &ids, &weights),
-                        (&up_gate, &down),
-                        *experts as usize,
-                        act,
+                        (&gated, &projected, &tables),
+                        *experts as u32,
                         live,
                         exchange,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    ),
+                    (Some(Slot::WeightOnly(gated)), Some(Slot::WeightOnly(projected))) => self
+                        .exchange_routes(
+                            (&hidden, &ids, &weights),
+                            super::Stacks::WeightOnly(&gated, &projected),
+                            *experts as usize,
+                            act,
+                            live,
+                            exchange,
+                        ),
+                    (Some(Slot::Bound(gated)), Some(Slot::Bound(projected))) => self
+                        .exchange_routes(
+                            (&hidden, &ids, &weights),
+                            super::Stacks::Dense(&gated, &projected),
+                            *experts as usize,
+                            act,
+                            live,
+                            exchange,
+                        ),
+                    _ => {
+                        return Err(
+                            "expert_exchange received mismatched or uninitialized expert stacks"
+                                .to_owned(),
+                        );
+                    }
+                }
+                .map_err(|e| e.to_string())?;
                 self.bind(handles, *out as u32, routed)?;
                 self.launched += 1;
                 Ok(vec![1])
@@ -1042,7 +1102,7 @@ impl TensorHost {
                 let [list, projections, block] = parts.as_slice() else {
                     return Err(format!("invalid experts tag `{payload}`"));
                 };
-                let [_experts, first, held, first_column, columns, _hidden, _dt] = args else {
+                let [experts, first, held, first_column, columns, _hidden, _dt] = args else {
                     return Err("experts expects 7 args".to_owned());
                 };
                 let proj: Vec<&str> = projections.split(',').collect();
@@ -1051,48 +1111,32 @@ impl TensorHost {
                 };
                 let window = held_experts(&self.order, block, *first as usize, *held as usize);
                 let col_range = (*first_column as u32)..(*first_column as u32 + *columns as u32);
-                let up_gate_key = stack_key(list, "up_gate", &window, &col_range);
-                let down_key = stack_key(list, "down", &window, &col_range);
-                let up_gate = self.opened(up_gate_key, |loader| {
-                    let parts: Vec<uniserve::base::Part> = window
-                        .iter()
-                        .flat_map(|e| {
-                            let sel = vec![(0u32, vec![(*first_column, *columns)])];
-                            [
-                                (format!("{list}.{e}.{up_name}.weight"), sel.clone()),
-                                (format!("{list}.{e}.{gate_name}.weight"), sel),
-                            ]
-                        })
-                        .collect();
-                    let flat = read_select(loader, &parts, None)?;
-                    let hidden = flat.dims().last().copied().unwrap_or(0);
-                    flat.reshape(Shape::from(vec![
-                        window.len(),
-                        2 * (*columns as usize),
-                        hidden,
-                    ]))
-                    .map_err(|e| e.to_string())
-                })?;
-                let down = self.opened(down_key, |loader| {
-                    let parts: Vec<uniserve::base::Part> = window
-                        .iter()
-                        .map(|e| {
-                            let sel = vec![(1u32, vec![(*first_column, *columns)])];
-                            (format!("{list}.{e}.{down_name}.weight"), sel)
-                        })
-                        .collect();
-                    let flat = read_select(loader, &parts, None)?;
-                    let hidden = flat.dims().first().copied().unwrap_or(0) / window.len().max(1);
-                    flat.reshape(Shape::from(vec![
-                        window.len(),
-                        hidden,
-                        *columns as usize,
-                    ]))
-                    .map_err(|e| e.to_string())
-                })?;
+                let (up_slot, down_slot) = match self.opened_experts(
+                    list,
+                    [up_name, gate_name, down_name],
+                    &window,
+                    (*experts as u32, col_range),
+                )? {
+                    super::ExpertStacks::Dense(up_gate, down) => {
+                        (Slot::Bound(up_gate), Slot::Bound(down))
+                    }
+                    super::ExpertStacks::Packed(up_gate, down, fused) => (
+                        Slot::Packed {
+                            stack: up_gate,
+                            fused,
+                        },
+                        Slot::Packed {
+                            stack: down,
+                            fused: None,
+                        },
+                    ),
+                    super::ExpertStacks::WeightOnly(up_gate, down) => {
+                        (Slot::WeightOnly(up_gate), Slot::WeightOnly(down))
+                    }
+                };
                 Ok(vec![
-                    adopt_slot(handles, Slot::Bound(up_gate), Access::Read),
-                    adopt_slot(handles, Slot::Bound(down), Access::Read),
+                    adopt_slot(handles, up_slot, Access::Read),
+                    adopt_slot(handles, down_slot, Access::Read),
                 ])
             }
             "index_keys" => {
@@ -1171,19 +1215,28 @@ impl TensorHost {
                 )])
             }
             "ring" => {
-                let [_past, present, layer, capacity, _group, width, _dt, axes] = args else {
+                let [_past, present, layer, _capacity, _group, width, _dt, axes] = args else {
                     return Err("ring expects 8 args".to_owned());
                 };
+                // Each recurrent view has shape `[frames, frame_elements]`, where a frame holds
+                // `frame_elements / row_width` contiguous rows so a request's ring starts at
+                // row `block * rows_per_frame` of the flattened rows.
+                let rows = |view: &Tensor, row_width: usize| -> Result<Tensor, String> {
+                    let row_width = row_width.max(1);
+                    let (frames, elements) = (view.dims()[0], view.dims()[1]);
+                    if !elements.is_multiple_of(row_width) {
+                        return Err(format!(
+                            "ring: a frame of {elements} elements holds no whole rows of \
+                             {row_width}"
+                        ));
+                    }
+                    view.reshape((frames, elements / row_width, row_width))
+                        .map_err(|error| format!("ring: {error}"))
+                };
                 let (_, keys_view) = self.recurrent(*present as u32, *layer, RING_KEYS)?;
+                let keys = rows(&keys_view.clone(), *width as usize)?;
                 let (_, pos_view) = self.recurrent(*present as u32, *layer, RING_POSITIONS)?;
-                let frames = keys_view.dims()[0];
-                let keys = keys_view
-                    .reshape(Shape::from(vec![frames, *capacity as usize, *width as usize]))
-                    .map_err(|e| e.to_string())?;
-                let lanes = ring_lanes(*axes as usize);
-                let positions = pos_view
-                    .reshape(Shape::from(vec![frames, *capacity as usize, lanes]))
-                    .map_err(|e| e.to_string())?;
+                let positions = rows(&pos_view.clone(), ring_lanes(*axes as usize))?;
                 Ok(vec![
                     lend_slot(handles, Slot::Bound(keys), Access::Write),
                     lend_slot(handles, Slot::Bound(positions), Access::Write),
@@ -1377,9 +1430,9 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         key: &str,
         arguments: &[Argument],
-    ) -> Result<bool, String> {
+    ) -> Result<Option<&'static str>, String> {
         let Some(replaced) = self.replaced.as_ref().and_then(std::sync::Weak::upgrade) else {
-            return Ok(false);
+            return Ok(None);
         };
         replaced.launch_reference(key, arguments, handles, &mut self.launched)
     }
@@ -1502,9 +1555,9 @@ impl TensorHost {
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
         let written = &self.outputs(written);
 
-        if !self.launch_replaced(handles, key, arguments)? {
+        let Some(reference) = self.launch_replaced(handles, key, arguments)? else {
             return Err(format!("no replaced reference kernel covers `{key}`"));
-        }
+        };
 
         let saved_planes = std::mem::take(&mut self.saved_planes);
         let mut ref_snapshots: Vec<Tensor> = Vec::new();
@@ -1520,7 +1573,7 @@ impl TensorHost {
             }
         }
         let result = ops::comparison::lock(&comparison)
-            .compare(key, "module", &references, &stream)
+            .compare(key, reference, &references, &stream)
             .map_err(|error| error.to_string());
         drop(ref_snapshots);
         drop(saved_planes);

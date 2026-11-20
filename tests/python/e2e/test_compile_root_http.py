@@ -1,28 +1,30 @@
-"""A module root built ahead of serving, which a start reads first.
+"""A module root populated by ``uniserve serve``, reused read-only by a next.
 
 The case of ``specs/design.md`` §7 (sharing, hosts without a toolchain) and
 §14.2 stage 2.
 
-``uniserve compile <package> <root>`` starts the dense Qwen3 deployment on
-the case's GPU with the compile cache's roots replaced by ``root`` alone and
-ends once it serves: ``root`` then holds every module the deployment's start
-loads, each a committed directory named by its key, and the ``toolchain``
-record. A second deployment of the same options names ``root`` in
-``compile_config.read_only_roots`` and a writable root of its own; it serves
-a request, and its writable root holds no module and no compile job's log:
-every module its start loaded was found in the shipped root.
+A first ``uniserve serve`` starts the dense Qwen3 deployment on the case's GPU
+with ``compile_config.read_only_roots`` empty and
+``compile_config.writable_root`` set to ``shipped``, then shuts down cleanly
+once serving: ``shipped`` holds every module the deployment's start loads, each
+a committed directory named by its key, and the ``toolchain`` record. A second
+``uniserve serve`` of the same options mounts ``shipped`` in
+``compile_config.read_only_roots`` with a fresh writable root of its own; it
+starts with ``compiled=0`` (finding every module in the read-only root), serves
+a request, and leaves its own writable root empty with no compile job logs.
 """
 
 from __future__ import annotations
 
-import subprocess
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 from uniserve_testing import chat
 from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments, runtime_directory
+from uniserve_testing.deployments import Deployments
+from uniserve_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -37,9 +39,20 @@ NAME = "qwen3-dense"
 #: (``compile::COMMITTED``).
 COMMITTED = ".committed"
 
-#: A bound on the command, in seconds (scaled): a start that compiles every
+#: A bound on the first start, in seconds (scaled): a start that compiles every
 #: kernel of the model, several minutes on one host's compile jobs.
 COMPILE_S = 3600.0
+
+#: The engine's compile-cache summary line for one device's start.
+FOUND = re.compile(
+    r"found the modules in the compile cache.*modules=(?P<modules>\d+)"
+    r".*by_record=(?P<by_record>\d+)"
+    r".*found_outside_record=(?P<found_outside_record>\d+)"
+    r".*compiled=(?P<compiled>\d+)"
+)
+
+#: The ANSI escapes of a log's colored fields.
+ESCAPES = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def options(compile_config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -65,47 +78,58 @@ def modules(root: Path) -> list[str]:
     )
 
 
-def test_a_start_reads_a_root_built_ahead_and_compiles_nothing(
+def found_summaries(server: Server) -> list[dict[str, str]]:
+    """Every compile-cache summary line in `server`'s log, in log order."""
+    assert server.log_path is not None
+    text = ESCAPES.sub("", server.log_path.read_text(errors="replace"))
+    return [match.groupdict() for match in FOUND.finditer(text)]
+
+
+def test_a_start_reads_a_root_populated_ahead_and_compiles_nothing(
     deployments: Deployments,
 ) -> None:
-    """A root `uniserve compile` built holds every module the deployment's
-    start loads: a start that reads it first serves with nothing compiled
-    into its own writable root.
+    """A root populated by a first ``uniserve serve`` holds every module the
+    deployment's start loads: a second ``uniserve serve`` that mounts it in
+    ``read_only_roots`` starts with ``compiled=0`` and writes nothing to its
+    own writable root.
     """  # noqa: D205
     shipped = deployments.directory / "shipped"
-    package = deployments.package("qwen3-ahead", options())
-    log = deployments.directory / "compile.log"
-    with (
-        runtime_directory() as runtime,
-        log.open("wb") as out,
-    ):
-        ended = subprocess.run(
-            [str(deployments.uniserve), "compile", str(package), str(shipped)],
-            env=deployments.environment(runtime),
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            timeout=COMPILE_S * deployments.settings.time_scale,
-            check=False,
-        )
-    assert ended.returncode == 0, log.read_text(errors="replace")[-4000:]
+    populate = {"read_only_roots": [], "writable_root": str(shipped)}
+    with deployments.serve(
+        options(populate),
+        name="qwen3-ahead",
+        timeout_s=COMPILE_S,
+    ) as first:
+        pass
+    assert first.process.returncode == 0
+
     built = modules(shipped)
-    assert built, "the command compiled no module"
+    assert built, "the first serve compiled no module"
     assert (shipped / "toolchain").read_text().strip()
 
     local = deployments.directory / "local"
-    roots = {"read_only_roots": [str(shipped)], "writable_root": str(local)}
+    reuse = {"read_only_roots": [str(shipped)], "writable_root": str(local)}
     with deployments.serve(
-        options(roots),
+        options(reuse),
         name="qwen3-shipped",
     ) as server:
         reply = chat.complete(
             server.base_url,
             chat.body(NAME, "Name three prime numbers.", 16, temperature=0.0),
         )
+        summaries = found_summaries(server)
     assert reply["usage"]["completion_tokens"] > 0, reply
+    assert summaries, "the second start logged no compile-cache summary"
+    for summary in summaries:
+        loaded = int(summary["modules"])
+        found_in_root = int(summary["found_outside_record"])
+        assert loaded > 0, summary
+        assert int(summary["compiled"]) == 0, summary
+        assert int(summary["by_record"]) + found_in_root == loaded, summary
 
-    print(f"{len(built)} modules built ahead; the second start compiled none")
+    print(
+        f"{len(built)} modules populated ahead; the second start compiled none"
+    )
     assert modules(local) == []
     assert list((local / ".logs").iterdir()) == []
     # The shipped root was read, never written: it holds the modules it held.

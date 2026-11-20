@@ -40,12 +40,59 @@ pub(crate) struct Change {
     pub(crate) force: bool,
 }
 
+/// Stop-string acknowledgement progress preserved across daemon `exec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcknowledgementHandoff {
+    pub(crate) received_tokens: u64,
+    pub(crate) acknowledged_tokens: u64,
+}
+
+impl From<proto::handoff::Acknowledgement> for AcknowledgementHandoff {
+    fn from(value: proto::handoff::Acknowledgement) -> Self {
+        Self {
+            received_tokens: value.received_tokens,
+            acknowledged_tokens: value.acknowledged_tokens,
+        }
+    }
+}
+
+impl From<AcknowledgementHandoff> for proto::handoff::Acknowledgement {
+    fn from(value: AcknowledgementHandoff) -> Self {
+        Self {
+            received_tokens: value.received_tokens,
+            acknowledged_tokens: value.acknowledged_tokens,
+        }
+    }
+}
+
+/// One in-flight compute response (streaming SSE or accumulated JSON body) preserved across
+/// daemon `exec` so the next image takes over the engine request stream and finishes writing to
+/// the inherited client connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StreamHandoff {
+    pub(crate) conn_id: u64,
+    pub(crate) replica: usize,
+    pub(crate) engine_request: u64,
+    pub(crate) consumed: u64,
+    pub(crate) acknowledgement: Option<AcknowledgementHandoff>,
+    pub(crate) record: Option<Vec<u8>>,
+    pub(crate) session: Vec<u8>,
+    pub(crate) streamed: bool,
+    pub(crate) has_stop_strings: bool,
+    pub(crate) return_logprobs: bool,
+    /// Prost-encoded `wire::TimedEvent`s already consumed from the engine before `exec` (for
+    /// non-streaming responses accumulating events or a lookahead event from logprob pairing).
+    #[serde(default)]
+    pub(crate) buffered_events: Vec<Vec<u8>>,
+}
+
 /// Plain snapshot of the live node state passed into [`exec`].
 pub(crate) struct ExecContext {
     pub(crate) address: AdminConfig,
     pub(crate) deployment: String,
     pub(crate) instance: PathBuf,
     pub(crate) connections: Arc<ConnectionManager>,
+    pub(crate) active_streams: Arc<crate::node::serve::ActiveStreams>,
     pub(crate) listeners: [(ListenerHandoff, Vec<OwnedFd>); 3],
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
@@ -63,6 +110,7 @@ pub(crate) struct Resumed {
     pub(crate) ready: Ready,
     pub(crate) leader: Arc<Leader>,
     pub(crate) connections: Arc<ConnectionManager>,
+    pub(crate) streams: Vec<StreamHandoff>,
     pub(crate) daemon: Daemon,
     pub(crate) listener: Listener,
     pub(crate) admin: Listener,
@@ -105,6 +153,8 @@ struct Handoff {
     /// Three descriptor indices `(socket_fd, rx_memfd, tx_memfd)` per connection in
     /// `connections.connections`.
     connection_fds: Vec<[usize; 3]>,
+    #[serde(default)]
+    streams: Vec<StreamHandoff>,
     then: Option<Change>,
     admissions_paused: bool,
     previous: Option<usize>,
@@ -186,6 +236,7 @@ pub(crate) async fn exec(
         deployment,
         instance,
         connections,
+        active_streams,
         listeners,
         leader,
         daemon,
@@ -194,6 +245,10 @@ pub(crate) async fn exec(
 
     let _quiet = leader.quiesce().await;
     leader.end_standbys().await;
+    // Pause in-flight compute streams at clean event boundaries while engines and sockets are
+    // still live, then flush any outbound socket writes before freezing `Connections`.
+    let streams = active_streams.pause_all().await;
+    connections.flush_outbound().await;
     let engines = leader.engine_handoff()?;
     let serving = engines[0].config.clone();
     let options = config.unwrap_or_else(|| serving.clone());
@@ -319,6 +374,7 @@ pub(crate) async fn exec(
         commanded,
         connections: connections_handoff,
         connection_fds,
+        streams,
         then,
         admissions_paused: leader.paused(),
         previous,
@@ -550,6 +606,7 @@ async fn restore(
         commanded,
         connections,
         connection_fds,
+        streams,
         then,
         admissions_paused,
         previous,
@@ -769,6 +826,7 @@ async fn restore(
         pid = std::process::id(),
         build = proto::BUILD,
         connections = conn_count,
+        streams = streams.len(),
         "this image goes on with the deployment the exec handed over"
     );
 
@@ -782,6 +840,7 @@ async fn restore(
         ready,
         leader,
         connections,
+        streams,
         daemon,
         listener: listener_resumed,
         admin,

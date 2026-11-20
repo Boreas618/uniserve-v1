@@ -6,7 +6,6 @@
 //! dispatching to the native implementation registered for that handle or interface.
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use uniserve::abi::Argument;
@@ -242,23 +241,52 @@ pub fn module_extra_borrows(
     Ok(vec![(<dyn TensorObject as Interface>::NAME, borrows)])
 }
 
+/// Stack capacity for the common case of operator calls with at most 16 tensor handles.
+const INLINE_BORROWS: usize = 16;
+
+/// Fast interface-name equality that short-circuits on identical `&'static str` constants before
+/// falling back to byte comparison.
+#[inline]
+fn interface_eq(registered: &'static str, candidate: &str) -> bool {
+    (std::ptr::eq(registered.as_ptr(), candidate.as_ptr()) && registered.len() == candidate.len())
+        || registered == candidate
+}
+
 /// Verifies every tensor handle referenced by an operator call `arguments`.
 pub fn check_operator_arguments(
     handles: &Handles<ObjectEntry>,
     arguments: &[Argument],
 ) -> std::result::Result<(), Fault> {
-    let borrows: Vec<(Handle, Access)> = arguments
-        .iter()
-        .filter_map(|arg| match arg {
-            Argument::Read(h) => Some((*h, Access::Read)),
-            Argument::Write(h) => Some((*h, Access::Write)),
-            _ => None,
-        })
-        .collect();
-    if borrows.is_empty() {
-        return Ok(());
+    let mut inline = [(0 as Handle, Access::Read); INLINE_BORROWS];
+    let mut count = 0usize;
+    let mut overflow: Option<Vec<(Handle, Access)>> = None;
+
+    for arg in arguments {
+        let borrow = match arg {
+            Argument::Read(h) => (*h, Access::Read),
+            Argument::Write(h) => (*h, Access::Write),
+            _ => continue,
+        };
+        if let Some(vec) = overflow.as_mut() {
+            vec.push(borrow);
+        } else if count < INLINE_BORROWS {
+            inline[count] = borrow;
+            count += 1;
+        } else {
+            let mut vec = Vec::with_capacity(arguments.len());
+            vec.extend_from_slice(&inline);
+            vec.push(borrow);
+            overflow = Some(vec);
+        }
     }
-    handles.borrow(<dyn TensorObject as Interface>::NAME, &borrows)
+
+    if let Some(vec) = overflow {
+        handles.borrow(<dyn TensorObject as Interface>::NAME, &vec)
+    } else if count == 0 {
+        Ok(())
+    } else {
+        handles.borrow(<dyn TensorObject as Interface>::NAME, &inline[..count])
+    }
 }
 
 /// The base objects and native interface backends held by one [`crate::Registry`] or
@@ -268,8 +296,12 @@ pub fn check_operator_arguments(
 /// actually provides, and every call from a package is checked against `uniserve_core::Handles`.
 pub struct Objects {
     handles: Handles<ObjectEntry>,
-    services: BTreeMap<&'static str, Handle>,
-    backends: BTreeMap<&'static str, Box<dyn InterfaceBackend>>,
+    /// Ambient service handles (resolved when a package passes `handle == 0`), stored inline in a
+    /// compact slice because an instance typically registers only 1–6 ambient services.
+    services: Vec<(&'static str, Handle)>,
+    /// Handle-backed interface backends, stored in a compact slice so `dispatch_object` can
+    /// split-borrow `&mut self.backends` and `&mut self.handles` without removing and reinserting.
+    backends: Vec<(&'static str, Box<dyn InterfaceBackend>)>,
     operators: Option<Box<dyn OperatorBackend>>,
     probe: Option<Box<dyn FnMut(u32, bool) + Send>>,
 }
@@ -293,10 +325,36 @@ impl Objects {
     pub fn empty() -> Self {
         Self {
             handles: Handles::new(),
-            services: BTreeMap::new(),
-            backends: BTreeMap::new(),
+            services: Vec::new(),
+            backends: Vec::new(),
             operators: None,
             probe: None,
+        }
+    }
+
+    /// Inserts or replaces the ambient service handle for `interface`.
+    fn set_service(&mut self, interface: &'static str, handle: Handle) {
+        if let Some((_, existing)) = self
+            .services
+            .iter_mut()
+            .find(|(name, _)| interface_eq(name, interface))
+        {
+            *existing = handle;
+        } else {
+            self.services.push((interface, handle));
+        }
+    }
+
+    /// Inserts or replaces the interface backend for `interface`.
+    fn set_backend(&mut self, interface: &'static str, backend: Box<dyn InterfaceBackend>) {
+        if let Some((_, existing)) = self
+            .backends
+            .iter_mut()
+            .find(|(name, _)| interface_eq(name, interface))
+        {
+            *existing = backend;
+        } else {
+            self.backends.push((interface, backend));
         }
     }
 
@@ -308,13 +366,14 @@ impl Objects {
         access: Access,
     ) -> Handle {
         let handle = self.adopt_object::<I>(implementation, access);
-        self.services.insert(I::NAME, handle);
+        self.set_service(I::NAME, handle);
         handle
     }
 
     /// Registers a handle-backed [`InterfaceBackend`] for `backend.interface()`.
     pub fn register_backend<B: InterfaceBackend>(&mut self, backend: B) {
-        self.backends.insert(backend.interface(), Box::new(backend));
+        let interface = backend.interface();
+        self.set_backend(interface, Box::new(backend));
     }
 
     /// Registers an ambient service handle (used when a package passes `handle == 0` for
@@ -325,9 +384,11 @@ impl Objects {
         access: Access,
     ) -> Handle {
         let interface = backend.interface();
-        self.backends.insert(interface, Box::new(backend));
-        let handle = self.handles.adopt(interface, ObjectEntry::Payload(Box::new(())), access);
-        self.services.insert(interface, handle);
+        self.set_backend(interface, Box::new(backend));
+        let handle = self
+            .handles
+            .adopt(interface, ObjectEntry::Payload(Box::new(())), access);
+        self.set_service(interface, handle);
         handle
     }
 
@@ -424,6 +485,11 @@ impl Objects {
         &mut self.handles
     }
 
+    /// Whether an operator profiler/comparison backend is installed.
+    pub(crate) fn has_operators(&self) -> bool {
+        self.operators.is_some()
+    }
+
     /// Mutable access to the operator backend, if registered.
     pub(crate) fn operators_mut(&mut self) -> Option<&mut (dyn OperatorBackend + 'static)> {
         self.operators.as_deref_mut()
@@ -461,8 +527,9 @@ impl Objects {
     ) -> std::result::Result<PackageResult<Vec<u8>>, Fault> {
         let resolved = if handle == 0 {
             self.services
-                .get(interface)
-                .copied()
+                .iter()
+                .find(|(name, _)| interface_eq(name, interface))
+                .map(|(_, service_handle)| *service_handle)
                 .ok_or(Fault::NoHandle(0))?
         } else {
             handle
@@ -472,7 +539,7 @@ impl Objects {
             .handles
             .interface_of(resolved)
             .ok_or(Fault::NoHandle(resolved))?;
-        if found_interface != interface {
+        if !interface_eq(found_interface, interface) {
             return Err(Fault::WrongInterface {
                 handle: resolved,
                 expected: interface.to_owned(),
@@ -480,26 +547,20 @@ impl Objects {
             });
         }
 
-        // Handle-backed interface backend path.
-        if self.backends.contains_key(found_interface) {
-            let (required, extra) = {
-                let backend = &self.backends[found_interface];
-                (
-                    backend.access(method),
-                    backend.extra_borrows(resolved, method, input)?,
-                )
-            };
+        // Handle-backed interface backend path: `found_interface` is `'static`, so `self.backends`
+        // and `self.handles` split-borrow disjointly with zero remove/reinsert churn.
+        if let Some((_, backend)) = self
+            .backends
+            .iter_mut()
+            .find(|(name, _)| interface_eq(name, found_interface))
+        {
+            let required = backend.access(method);
+            let extra = backend.extra_borrows(resolved, method, input)?;
             self.handles.check(resolved, found_interface, required)?;
             for (arg_interface, borrows) in extra {
                 self.handles.borrow(arg_interface, &borrows)?;
             }
-
-            let Some(mut backend) = self.backends.remove(found_interface) else {
-                return Err(Fault::NoHandle(resolved));
-            };
-            let reply = backend.call(&mut self.handles, resolved, method, input);
-            self.backends.insert(found_interface, backend);
-            return Ok(reply);
+            return Ok(backend.call(&mut self.handles, resolved, method, input));
         }
 
         // Standalone `NativeObject` path.
@@ -538,4 +599,102 @@ pub fn ok_reply<T: serde::Serialize>(value: &T) -> PackageResult<Vec<u8>> {
 pub fn reply<T: serde::Serialize>(value: std::result::Result<T, String>) -> PackageResult<Vec<u8>> {
     let value = value.map_err(PackageError::new)?;
     uniserve::interface::output(&value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CounterBackend {
+        calls: u32,
+    }
+
+    impl InterfaceBackend for CounterBackend {
+        fn interface(&self) -> &'static str {
+            Objects::TENSOR_INTERFACE
+        }
+
+        fn access(&self, method: u32) -> Access {
+            if method == 0 {
+                Access::Read
+            } else {
+                Access::Write
+            }
+        }
+
+        fn call(
+            &mut self,
+            handles: &mut Handles<ObjectEntry>,
+            handle: Handle,
+            method: u32,
+            _input: &[u8],
+        ) -> PackageResult<Vec<u8>> {
+            self.calls += 1;
+            let value = handles
+                .check(handle, self.interface(), Access::Read)
+                .ok()
+                .and_then(ObjectEntry::downcast_ref::<u32>)
+                .copied()
+                .unwrap_or(0);
+            if method == 1
+                && let Ok(entry) = handles.check_mut(handle, self.interface(), Access::Write)
+                && let Some(slot) = entry.downcast_mut::<u32>()
+            {
+                *slot = value + self.calls;
+            }
+            ok_reply(&(value, self.calls))
+        }
+    }
+
+    #[test]
+    fn backend_dispatch_reuses_registered_backend_without_removal() {
+        let mut objects = Objects::empty();
+        objects.register_backend(CounterBackend { calls: 0 });
+        let handle = objects.adopt_payload(Objects::TENSOR_INTERFACE, 10u32, Access::Write);
+
+        let first = objects
+            .dispatch_object(handle, Objects::TENSOR_INTERFACE, 1, &[])
+            .unwrap()
+            .unwrap();
+        let second = objects
+            .dispatch_object(handle, Objects::TENSOR_INTERFACE, 0, &[])
+            .unwrap()
+            .unwrap();
+
+        let (v1, c1): (u32, u32) = uniserve::abi::decode(&first[1..]).unwrap();
+        let (v2, c2): (u32, u32) = uniserve::abi::decode(&second[1..]).unwrap();
+        assert_eq!((v1, c1), (10, 1));
+        assert_eq!((v2, c2), (11, 2));
+
+        // Replacing an existing backend preserves single-entry overwrite semantics.
+        objects.register_backend(CounterBackend { calls: 100 });
+        let third = objects
+            .dispatch_object(handle, Objects::TENSOR_INTERFACE, 0, &[])
+            .unwrap()
+            .unwrap();
+        let (v3, c3): (u32, u32) = uniserve::abi::decode(&third[1..]).unwrap();
+        assert_eq!((v3, c3), (11, 101));
+    }
+
+    #[test]
+    fn check_operator_arguments_handles_inline_and_overflow_counts() {
+        let mut objects = Objects::empty();
+        let mut args = Vec::new();
+        for i in 0..20u32 {
+            let h = objects.adopt_payload(Objects::TENSOR_INTERFACE, i, Access::Read);
+            args.push(Argument::Read(h));
+        }
+        assert_eq!(check_operator_arguments(objects.handles(), &args[..4]), Ok(()));
+        assert_eq!(check_operator_arguments(objects.handles(), &args), Ok(()));
+
+        // Write-aliasing a read-only handle faults past the inline stack threshold too.
+        args[18] = Argument::Write(match args[0] {
+            Argument::Read(h) => h,
+            _ => unreachable!(),
+        });
+        assert!(matches!(
+            check_operator_arguments(objects.handles(), &args),
+            Err(Fault::ReadOnly(_))
+        ));
+    }
 }

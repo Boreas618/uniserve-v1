@@ -10,8 +10,7 @@ use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, base, compute, register};
 
-use crate::tensor::launch_scatter;
-use crate::triton::{I32_ARG, I64_ARG, dtype_of, ptr_unaligned};
+use crate::triton::{I32_ARG, I32_PTR_UNALIGNED, I64_ARG, U32_ARG, dtype_of, ptr_unaligned};
 
 const TOP_K_SOURCE: Source = Source::Triton {
     files: &[File {
@@ -22,6 +21,16 @@ const TOP_K_SOURCE: Source = Source::Triton {
     kernel: "_top_k_kernel",
 };
 
+const ROWS_SOURCE: Source = Source::Triton {
+    files: &[File {
+        path: "rows.py",
+        text: include_str!("../../../crates/kernels/src/sequence/rows/rows.py"),
+    }],
+    module: "rows",
+    kernel: "_rows_kernel",
+};
+
+const ROWS_MAX_BLOCK: usize = 1024;
 const TOP_K_TILE: usize = 2048;
 const TOP_K_BINS: usize = 16;
 
@@ -66,7 +75,7 @@ impl Kernel<IndexKeys> for BuiltinIndexKeys {
             *a.slots = Tensor::from_handle_raw(*slots);
             return Ok(());
         }
-        *a.keys = Tensor::temporary(&[1, a.width], DType::Bf16);
+        *a.keys = Tensor::temporary(&[1, 1, a.width], DType::Bf16);
         *a.tables = Tensor::temporary(&[1, 1], DType::U32);
         *a.slots = Tensor::temporary(&[1], DType::U32);
         Ok(())
@@ -220,7 +229,44 @@ impl Kernel<TopK> for BuiltinTopK {
 struct BuiltinIndexPut;
 impl Kernel<IndexPut> for BuiltinIndexPut {
     fn launch(&self, a: IndexPutArgs<'_>) -> Result<()> {
-        launch_scatter(a.source, a.at, a.into, 0, false)
+        let src_shape = a.source.shape();
+        let [count, columns] = src_shape.as_slice() else {
+            return Err(Error::new(format!(
+                "index_put expects 2-D source [count, columns], got {src_shape:?}"
+            )));
+        };
+        if *count == 0 || *columns == 0 {
+            return Ok(());
+        }
+        let dtype = a.source.dtype();
+        let block = columns.next_power_of_two().clamp(16, ROWS_MAX_BLOCK);
+        let constants: [Constant; 12] = [
+            ("source_ptr", ptr_unaligned(dtype)),
+            ("destination_ptr", ptr_unaligned(dtype)),
+            ("indices_ptr", I32_PTR_UNALIGNED),
+            ("count", U32_ARG),
+            ("columns", U32_ARG),
+            ("block", U32_ARG),
+            ("COLUMNS", Value::from(*columns)),
+            ("REPLACE", Value::Bool(true)),
+            ("BLOCK", Value::from(block)),
+            ("PDL", Value::Bool(false)),
+            ("SKIP", Value::Bool(true)),
+            ("num_warps", Value::Integer(if block >= 1024 { 8 } else { 4 })),
+        ];
+        let program = compute::module(ROWS_SOURCE, &constants)?;
+        compute::launch(
+            &program,
+            Grid::new([*count, columns.div_ceil(block), 1]),
+            &mut [
+                Arg::Read(a.source),
+                Arg::Write(a.into),
+                Arg::Read(a.at),
+                Arg::Integer(*count),
+                Arg::Integer(*columns),
+                Arg::Integer(block),
+            ],
+        )
     }
 }
 

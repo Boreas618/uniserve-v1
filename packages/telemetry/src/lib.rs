@@ -102,6 +102,23 @@ impl Prometheus {
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
             .body(body)
     }
+
+    /// Decodes a JSON observation stats snapshot and builds the Prometheus HTTP response, returning
+    /// `500 Internal Server Error` if deserialization fails rather than silently serving empty
+    /// metrics.
+    pub fn handle_http_raw(&self, req: &http::Request, raw: &[u8]) -> http::Response {
+        if req.method() != "GET" {
+            return http::Response::new(405)
+                .header("content-type", "text/plain")
+                .body(format!("{} {} is not served\n", req.method(), req.path_only()).into_bytes());
+        }
+        match serde_json::from_slice::<Vec<MetricPoint>>(raw) {
+            Ok(points) => self.handle_http(req, &points),
+            Err(error) => http::Response::new(500)
+                .header("content-type", "text/plain; charset=utf-8")
+                .body(format!("failed to decode observation stats: {error}\n").into_bytes()),
+        }
+    }
 }
 
 impl Handler for Prometheus {
@@ -109,11 +126,16 @@ impl Handler for Prometheus {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
-        let points = uniserve::base::observation_stats(&[])
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Vec<MetricPoint>>(&raw).ok())
-            .unwrap_or_default();
-        let resp = self.handle_http(&req, &points);
+        let resp = if req.method() != "GET" {
+            self.handle_http(&req, &[])
+        } else {
+            match uniserve::base::observation_stats(&[]) {
+                Ok(raw) => self.handle_http_raw(&req, &raw),
+                Err(error) => http::Response::new(500)
+                    .header("content-type", "text/plain; charset=utf-8")
+                    .body(format!("failed to read observation stats: {error}\n").into_bytes()),
+            }
+        };
         Ok(Some((consumed, Request::reply(resp.to_http1_bytes()))))
     }
 
@@ -184,14 +206,45 @@ impl Probe for OtlpProbe {
     }
 
     fn on_close(&mut self, span: &Span) {
-        let points = uniserve::base::observation_stats(&[])
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Vec<MetricPoint>>(&raw).ok())
-            .unwrap_or_default();
-        let events = uniserve::base::observation_events(&[], self.cursor.after_event_id, 65_536)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Vec<EventRecord>>(&raw).ok())
-            .unwrap_or_default();
+        let points: Vec<MetricPoint> = match uniserve::base::observation_stats(&[]) {
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(points) => points,
+                Err(error) => {
+                    uniserve::base::log(
+                        uniserve::abi::Level::Warn,
+                        &format!("telemetry.otlp failed to decode observation stats: {error}"),
+                    );
+                    return;
+                }
+            },
+            Err(error) => {
+                uniserve::base::log(
+                    uniserve::abi::Level::Warn,
+                    &format!("telemetry.otlp failed to read observation stats: {error}"),
+                );
+                return;
+            }
+        };
+        let events: Vec<EventRecord> =
+            match uniserve::base::observation_events(&[], self.cursor.after_event_id, 65_536) {
+                Ok(raw) => match serde_json::from_slice(&raw) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        uniserve::base::log(
+                            uniserve::abi::Level::Warn,
+                            &format!("telemetry.otlp failed to decode observation events: {error}"),
+                        );
+                        return;
+                    }
+                },
+                Err(error) => {
+                    uniserve::base::log(
+                        uniserve::abi::Level::Warn,
+                        &format!("telemetry.otlp failed to read observation events: {error}"),
+                    );
+                    return;
+                }
+            };
         self.push_if_due(span.end().as_nanos(), &points, &events);
     }
 }
@@ -337,19 +390,45 @@ mod tests {
 
     #[test]
     fn metric_point_and_event_record_deserialize_daemon_snapshot_time_field() {
-        let stats_json = br#"[{"time":1700000000000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
+        let stats_json = br#"[{"time":1700000000000000000,"end_ns":1700000001000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
+        let req = http::Request::new("GET", "/metrics", vec![], vec![]);
+        let resp = Prometheus.handle_http_raw(&req, stats_json);
+        assert_eq!(resp.status(), 200);
+        let body = std::str::from_utf8(resp.bytes()).unwrap();
+        assert!(body.contains("request_success_total 12\n"), "{body}");
+
         let points: Vec<MetricPoint> =
             serde_json::from_slice(stats_json).expect("deserialize stats snapshot");
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(points[0].end_ns, 1_700_000_001_000_000_000);
         assert_eq!(points[0].name, "request_success_total");
         assert_eq!(points[0].value, 12.0);
-        assert!(exposition(&points).contains("request_success_total 12\n"));
+
+        let mut cursor = ExportCursor::default();
+        let (pending, _) = cursor.select(&points, &[]);
+        assert_eq!(pending.len(), 1);
+        cursor.advance(&pending, &[]);
+        let (after, _) = cursor.select(&points, &[]);
+        assert!(after.is_empty(), "ExportCursor must advance past end_ns");
 
         let events_json = br#"[{"id":1,"time":1700000000000000000,"kind":"revision","labels":{},"fields":{"status":"ok"},"revision":1}]"#;
         let events: Vec<EventRecord> =
             serde_json::from_slice(events_json).expect("deserialize events snapshot");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].time_ns, 1_700_000_000_000_000_000);
+    }
+
+    #[test]
+    fn prometheus_returns_500_instead_of_silent_empty_on_decode_error() {
+        let req = http::Request::new("GET", "/metrics", vec![], vec![]);
+        let malformed = br#"[{"wrong_field": 1}]"#;
+        let resp = Prometheus.handle_http_raw(&req, malformed);
+        assert_eq!(resp.status(), 500);
+        let body = std::str::from_utf8(resp.bytes()).unwrap();
+        assert!(
+            body.contains("failed to decode observation stats"),
+            "expected explicit decode error, got: {body}"
+        );
     }
 }

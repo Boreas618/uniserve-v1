@@ -29,6 +29,7 @@ pub struct HistogramValue {
 /// One row of the `stats` observation table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StatRow {
+    #[serde(alias = "start_ns")]
     pub time: i64,
     pub name: String,
     pub labels: BTreeMap<String, String>,
@@ -43,6 +44,7 @@ pub struct StatRow {
 pub struct EventRow {
     #[serde(default)]
     pub id: u64,
+    #[serde(alias = "time_ns")]
     pub time: i64,
     pub kind: String,
     pub labels: BTreeMap<String, String>,
@@ -211,18 +213,159 @@ fn append_wildcard(
     }
 }
 
+fn eval_scalar_subquery(
+    sub: &SelectStmt,
+    snapshot: &Snapshot,
+    now_ns: i64,
+) -> Result<Value, String> {
+    let rows = exec_select(sub, snapshot, now_ns)?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .and_then(|v| match v {
+            Value::Object(map) => map.into_values().next(),
+            other => Some(other),
+        })
+        .unwrap_or(Value::Null))
+}
+
+fn value_to_expr(value: Value) -> Expr {
+    match value {
+        Value::Null => Expr::Null,
+        Value::Bool(b) => Expr::Bool(b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Expr::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i) = i64::try_from(u) {
+                    Expr::Int(i)
+                } else {
+                    Expr::Float(u as f64)
+                }
+            } else {
+                Expr::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => Expr::String(s),
+        other => Expr::String(other.to_string()),
+    }
+}
+
+/// Pre-evaluates every uncorrelated [`Expr::ScalarSubquery`] once before row iteration so queries
+/// such as `WHERE time = (SELECT max(time) FROM stats WHERE ...)` run in linear time instead of
+/// re-scanning the table per row.
+fn resolve_subqueries(expr: &Expr, snapshot: &Snapshot, now_ns: i64) -> Result<Expr, String> {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::String(_)
+        | Expr::Ident(_) => Ok(expr.clone()),
+        Expr::ScalarSubquery(sub) => {
+            let value = eval_scalar_subquery(sub, snapshot, now_ns)?;
+            Ok(value_to_expr(value))
+        }
+        Expr::MapIndex { map, key } => Ok(Expr::MapIndex {
+            map: Box::new(resolve_subqueries(map, snapshot, now_ns)?),
+            key: Box::new(resolve_subqueries(key, snapshot, now_ns)?),
+        }),
+        Expr::Unary { op, expr } => Ok(Expr::Unary {
+            op: *op,
+            expr: Box::new(resolve_subqueries(expr, snapshot, now_ns)?),
+        }),
+        Expr::Binary { left, op, right } => Ok(Expr::Binary {
+            left: Box::new(resolve_subqueries(left, snapshot, now_ns)?),
+            op: *op,
+            right: Box::new(resolve_subqueries(right, snapshot, now_ns)?),
+        }),
+        Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
+            expr: Box::new(resolve_subqueries(expr, snapshot, now_ns)?),
+            negated: *negated,
+        }),
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let resolved_expr = resolve_subqueries(expr, snapshot, now_ns)?;
+            let mut resolved_list = Vec::with_capacity(list.len());
+            for item in list {
+                resolved_list.push(resolve_subqueries(item, snapshot, now_ns)?);
+            }
+            Ok(Expr::InList {
+                expr: Box::new(resolved_expr),
+                list: resolved_list,
+                negated: *negated,
+            })
+        }
+        Expr::Cast { expr, target } => Ok(Expr::Cast {
+            expr: Box::new(resolve_subqueries(expr, snapshot, now_ns)?),
+            target: target.clone(),
+        }),
+        Expr::Call {
+            name,
+            args,
+            wildcard,
+        } => {
+            let mut resolved_args = Vec::with_capacity(args.len());
+            for arg in args {
+                resolved_args.push(resolve_subqueries(arg, snapshot, now_ns)?);
+            }
+            Ok(Expr::Call {
+                name: name.clone(),
+                args: resolved_args,
+                wildcard: *wildcard,
+            })
+        }
+    }
+}
+
 fn exec_select(
     select: &SelectStmt,
     snapshot: &Snapshot,
     now_ns: i64,
 ) -> Result<Vec<Value>, String> {
+    // Evaluate all uncorrelated scalar subqueries once up front (including nested ones, since
+    // each inner `exec_select` runs the same pass) before scanning `raw_rows`.
+    let filter = select
+        .filter
+        .as_ref()
+        .map(|expr| resolve_subqueries(expr, snapshot, now_ns))
+        .transpose()?;
+    let mut projection = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard => projection.push(SelectItem::Wildcard),
+            SelectItem::Expr { expr, alias } => projection.push(SelectItem::Expr {
+                expr: resolve_subqueries(expr, snapshot, now_ns)?,
+                alias: alias.clone(),
+            }),
+        }
+    }
+    let mut group_by = Vec::with_capacity(select.group_by.len());
+    for expr in &select.group_by {
+        group_by.push(resolve_subqueries(expr, snapshot, now_ns)?);
+    }
+    // Preserve whether each ORDER BY item was syntactically an integer column ordinal before
+    // substituting scalar subqueries that might evaluate to an integer constant.
+    let mut order_by = Vec::with_capacity(select.order_by.len());
+    for item in &select.order_by {
+        let ordinal = match item.expr {
+            Expr::Int(n) => Some(n),
+            _ => None,
+        };
+        let resolved = resolve_subqueries(&item.expr, snapshot, now_ns)?;
+        order_by.push((ordinal, resolved, item.desc));
+    }
+
     let raw_rows = match &select.from {
         Some(table) => table_rows(table, snapshot)?,
         None => vec![Map::new()],
     };
     let mut filtered = Vec::new();
     for row in raw_rows {
-        let keep = match &select.filter {
+        let keep = match &filter {
             Some(filter) => truthy(&eval_scalar(filter, &row, snapshot, now_ns)?),
             None => true,
         };
@@ -231,20 +374,20 @@ fn exec_select(
         }
     }
 
-    let is_grouped = !select.group_by.is_empty()
-        || select.projection.iter().any(|item| match item {
+    let is_grouped = !group_by.is_empty()
+        || projection.iter().any(|item| match item {
             SelectItem::Wildcard => false,
             SelectItem::Expr { expr, .. } => has_aggregate(expr),
         });
 
     let mut projected: Vec<ProjectedRow> = if is_grouped {
         let mut groups: BTreeMap<String, Vec<Map<String, Value>>> = BTreeMap::new();
-        if select.group_by.is_empty() {
+        if group_by.is_empty() {
             groups.insert(String::new(), filtered);
         } else {
             for row in filtered {
-                let mut key_parts = Vec::with_capacity(select.group_by.len());
-                for expr in &select.group_by {
+                let mut key_parts = Vec::with_capacity(group_by.len());
+                for expr in &group_by {
                     key_parts.push(eval_scalar(expr, &row, snapshot, now_ns)?.to_string());
                 }
                 groups.entry(key_parts.join("\x1f")).or_default().push(row);
@@ -254,7 +397,7 @@ fn exec_select(
         for (_, group_rows) in groups {
             let mut obj = Map::new();
             let mut cols = Vec::new();
-            for (idx, item) in select.projection.iter().enumerate() {
+            for (idx, item) in projection.iter().enumerate() {
                 match item {
                     SelectItem::Wildcard => {
                         if let Some(first) = group_rows.first() {
@@ -287,7 +430,7 @@ fn exec_select(
         for row in &filtered {
             let mut obj = Map::new();
             let mut cols = Vec::new();
-            for (idx, item) in select.projection.iter().enumerate() {
+            for (idx, item) in projection.iter().enumerate() {
                 match item {
                     SelectItem::Wildcard => {
                         append_wildcard(row, select.from.as_deref(), &mut obj, &mut cols);
@@ -315,9 +458,9 @@ fn exec_select(
         out
     };
 
-    if !select.order_by.is_empty() {
-        for item in &select.order_by {
-            if let Expr::Int(ordinal) = item.expr {
+    if !order_by.is_empty() {
+        for (ordinal, _, _) in &order_by {
+            if let Some(ordinal) = *ordinal {
                 if ordinal < 1 {
                     return Err(format!("ORDER BY ordinal {ordinal} must be >= 1"));
                 }
@@ -334,8 +477,8 @@ fn exec_select(
             }
         }
         projected.sort_by(|a, b| {
-            for item in &select.order_by {
-                let (va, vb) = if let Expr::Int(ordinal) = item.expr {
+            for (ordinal, expr, desc) in &order_by {
+                let (va, vb) = if let Some(ordinal) = *ordinal {
                     let idx = usize::try_from(ordinal - 1).unwrap_or(usize::MAX);
                     (
                         a.cols.get(idx).cloned().unwrap_or(Value::Null),
@@ -343,14 +486,12 @@ fn exec_select(
                     )
                 } else {
                     (
-                        eval_scalar(&item.expr, &a.order_ctx, snapshot, now_ns)
-                            .unwrap_or(Value::Null),
-                        eval_scalar(&item.expr, &b.order_ctx, snapshot, now_ns)
-                            .unwrap_or(Value::Null),
+                        eval_scalar(expr, &a.order_ctx, snapshot, now_ns).unwrap_or(Value::Null),
+                        eval_scalar(expr, &b.order_ctx, snapshot, now_ns).unwrap_or(Value::Null),
                     )
                 };
                 let ord = compare_values(&va, &vb);
-                let ord = if item.desc { ord.reverse() } else { ord };
+                let ord = if *desc { ord.reverse() } else { ord };
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -609,17 +750,7 @@ fn eval_scalar(
             }
             other => Err(format!("unsupported SQL function `{other}`")),
         },
-        Expr::ScalarSubquery(sub) => {
-            let rows = exec_select(sub, snapshot, now_ns)?;
-            Ok(rows
-                .into_iter()
-                .next()
-                .and_then(|v| match v {
-                    Value::Object(map) => map.into_values().next(),
-                    other => Some(other),
-                })
-                .unwrap_or(Value::Null))
-        }
+        Expr::ScalarSubquery(sub) => eval_scalar_subquery(sub, snapshot, now_ns),
     }
 }
 

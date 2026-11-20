@@ -35,9 +35,29 @@ pub(crate) const U32_PTR: Value = Value::Type {
     aligned: true,
 };
 
+pub(crate) const I32_PTR_UNALIGNED: Value = Value::Type {
+    name: "*i32",
+    aligned: false,
+};
+
+pub(crate) const I32_PTR: Value = Value::Type {
+    name: "*i32",
+    aligned: true,
+};
+
+pub(crate) const I64_PTR_UNALIGNED: Value = Value::Type {
+    name: "*i64",
+    aligned: false,
+};
+
 pub(crate) const F32_PTR: Value = Value::Type {
     name: "*fp32",
     aligned: true,
+};
+
+pub(crate) const F32_PTR_UNALIGNED: Value = Value::Type {
+    name: "*fp32",
+    aligned: false,
 };
 
 /// Maximum strided traversal rank (`s0..s5`, `d1..d5`) matching `uniserve_kernels.strided`.
@@ -198,6 +218,34 @@ pub(crate) fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
+/// Native C ABI element-type code matching `ops::abi::ElementType` (`uniserve_abi.h`).
+pub(crate) const fn native_dtype_code(dtype: DType) -> usize {
+    match dtype {
+        DType::U8 => 0,
+        DType::I32 => 1,
+        DType::I64 => 2,
+        DType::F16 => 3,
+        DType::Bf16 => 4,
+        DType::F32 => 5,
+        DType::Fp8 => 6,
+        DType::U32 => 9,
+    }
+}
+
+/// Element-type spelling expected by native/CuTe-DSL compile constants (`ops::abi::name`).
+pub(crate) const fn abi_dtype_name(dtype: DType) -> &'static str {
+    match dtype {
+        DType::Bf16 => "bf16",
+        DType::F16 => "f16",
+        DType::F32 => "f32",
+        DType::Fp8 => "f8e4m3",
+        DType::I32 => "i32",
+        DType::I64 => "i64",
+        DType::U32 => "u32",
+        DType::U8 => "u8",
+    }
+}
+
 /// Returns the cuBLASLt CUDA data type constant string for `dtype`.
 pub(crate) fn cublas_type(dtype: DType) -> Result<&'static str> {
     match dtype {
@@ -217,16 +265,45 @@ pub(crate) fn dtype_of(code: usize) -> Result<DType> {
         .ok_or_else(|| Error::new(format!("unknown element type code {code}")))
 }
 
-/// Parses a comma-separated list of integer extents.
+/// Parses a comma- or semicolon-separated list of integer extents.
 pub(crate) fn parse_extents(text: &str) -> Result<Vec<usize>> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split([',', ';'])
+        .map(|part| {
+            part.trim()
+                .parse::<usize>()
+                .map_err(|_| Error::new(format!("invalid extent list `{text}`")))
+        })
+        .collect()
+}
+
+/// Parses a comma-separated list of `start..end` integer ranges.
+pub(crate) fn parse_ranges(text: &str) -> Result<Vec<(usize, usize)>> {
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
     text.split(',')
         .map(|part| {
-            part.trim()
+            let trimmed = part.trim();
+            let (start, end) = trimmed
+                .split_once("..")
+                .ok_or_else(|| Error::new(format!("invalid range `{trimmed}` in `{text}`")))?;
+            let start = start
+                .trim()
                 .parse::<usize>()
-                .map_err(|_| Error::new(format!("invalid extent list `{text}`")))
+                .map_err(|_| Error::new(format!("invalid range start in `{text}`")))?;
+            let end = end
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| Error::new(format!("invalid range end in `{text}`")))?;
+            if end < start {
+                return Err(Error::new(format!(
+                    "inverted range `{start}..{end}` in `{text}`"
+                )));
+            }
+            Ok((start, end))
         })
         .collect()
 }
@@ -364,6 +441,71 @@ pub(crate) fn launch_gemm(
             ],
         ),
     }
+}
+
+/// Embedded `scaled_add.py` Triton kernel (`target <- beta * target + alpha * source` in FP32).
+pub(crate) const SCALED_ADD_SOURCE: Source = Source::Triton {
+    files: &[File {
+        path: "scaled_add.py",
+        text: include_str!("../../../crates/kernels/src/element/residual/scaled_add.py"),
+    }],
+    module: "scaled_add",
+    kernel: "_scaled_add_kernel",
+};
+
+/// Shared rotary-factor Triton source files (`_rotary_factors_kernel` and `_rotary_factors_sectioned_kernel`).
+pub(crate) const ROTARY_FACTORS_FILES: &[File] = &[File {
+    path: "rotary_factors.py",
+    text: include_str!("../../../crates/kernels/src/sequence/rope/rotary_factors.py"),
+}];
+
+/// Single-axis rotary factors Triton kernel (`_rotary_factors_kernel`).
+pub(crate) const ROTARY_FACTORS_SOURCE: Source = Source::Triton {
+    files: ROTARY_FACTORS_FILES,
+    module: "rotary_factors",
+    kernel: "_rotary_factors_kernel",
+};
+
+/// Multi-axis sectioned rotary factors Triton kernel (`_rotary_factors_sectioned_kernel`).
+pub(crate) const ROTARY_FACTORS_SECTIONED_SOURCE: Source = Source::Triton {
+    files: ROTARY_FACTORS_FILES,
+    module: "rotary_factors",
+    kernel: "_rotary_factors_sectioned_kernel",
+};
+
+/// Updates `target <- beta * target + alpha * source` in FP32 via `scaled_add.py._scaled_add_kernel`.
+pub(crate) fn launch_scaled_add(
+    target: &mut Tensor,
+    source: &Tensor,
+    alpha: f32,
+    beta: f32,
+) -> Result<()> {
+    const BLOCK: usize = 1024;
+    let count = numel(&target.shape());
+    if count == 0 {
+        return Ok(());
+    }
+    let constants: [Constant; 7] = [
+        ("target_ptr", ptr_unaligned(target.dtype())),
+        ("source_ptr", ptr_unaligned(source.dtype())),
+        ("alpha", F32_ARG),
+        ("beta", F32_ARG),
+        ("elements", I64_ARG),
+        ("BLOCK", Value::from(BLOCK)),
+        ("num_warps", Value::Integer(8)),
+    ];
+    let program = compute::module(SCALED_ADD_SOURCE, &constants)?;
+    compute::launch(
+        &program,
+        Grid::linear(count.div_ceil(BLOCK)),
+        &mut [
+            Arg::Write(target),
+            Arg::Read(source),
+            Arg::Float(alpha),
+            Arg::Float(beta),
+            Arg::Integer(count),
+        ],
+    )
 }
 
 /// Embedded `fill.py` Triton kernel used by `Zeros` and fill utilities.

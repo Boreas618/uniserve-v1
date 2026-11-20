@@ -99,14 +99,15 @@ impl Leader {
             })
     }
 
-    /// Waits for a serving replica and returns its `EngineClient`.
+    /// Waits for a currently serving replica and returns its live `EngineClient`.
     pub(crate) async fn wait_client(&self) -> Result<Arc<EngineClient>, SubmitError> {
-        if let Some(client) = self.any_client() {
+        if let Some(client) = self.any_client().filter(|client| client.is_serving()) {
             return Ok(client);
         }
         let replica = self.replicas.wait_ready().await?;
         replica
             .client()
+            .filter(|client| client.is_serving())
             .ok_or_else(|| SubmitError::Unavailable("serving replica has no engine client".to_owned()))
     }
 
@@ -642,6 +643,23 @@ impl Leader {
         request: Request,
     ) -> Result<(RequestEvents, (u32, Option<u32>)), SubmitError> {
         self.submit_routed(request, None, None).await
+    }
+
+    /// Takes over an in-flight engine request stream adopted across a daemon `exec` on `replica`.
+    pub(crate) fn take_over(
+        &self,
+        replica: usize,
+        engine_request: proto::request::RequestId,
+        consumed: u64,
+        acknowledgement: Option<&proto::handoff::Acknowledgement>,
+        record: Option<Request>,
+    ) -> Result<RequestEvents, SubmitError> {
+        let replicas = self.replicas();
+        let target = replicas
+            .get(replica)
+            .or_else(|| replicas.first())
+            .ok_or_else(|| SubmitError::Unavailable("no replica available for takeover".to_owned()))?;
+        target.take_over(engine_request, consumed, acknowledgement, record)
     }
 
     /// The spans every process of the deployment keeps in its rings within `span_window`.

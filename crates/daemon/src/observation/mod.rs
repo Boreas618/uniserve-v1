@@ -203,6 +203,7 @@ impl Store {
                         Instrument::Histogram => "histogram",
                     });
                 let histogram = row.bucket.value.histogram().map(|h| {
+                    let exp = h.exponential();
                     let buckets: Vec<serde_json::Value> = h
                         .buckets()
                         .map(|(lower, upper, count)| {
@@ -214,11 +215,18 @@ impl Store {
                         "sum": h.sum(),
                         "min": h.min(),
                         "max": h.max(),
+                        "scale": proto::histogram::EXPONENTIAL_SCALE,
+                        "zero_count": exp.zero_count,
+                        "positive_offset": exp.positive.0,
+                        "positive_counts": exp.positive.1,
+                        "negative_offset": exp.negative.0,
+                        "negative_counts": exp.negative.1,
                         "buckets": buckets,
                     })
                 });
                 rows.push(serde_json::json!({
                     "time": row.bucket.start,
+                    "end_ns": row.bucket.start.saturating_add(1_000_000_000),
                     "name": row.name,
                     "instrument": instrument,
                     "labels": row.labels,

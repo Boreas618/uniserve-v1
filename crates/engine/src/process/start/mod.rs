@@ -518,6 +518,52 @@ impl Engine {
     }
 }
 
+/// Resolves the checkpoint's model family from `registry`, falling back to built-in
+/// [`processing::qwen`] families (so vision/hybrid checkpoints like Qwen3.6 and Qwen4-Exp retain
+/// their image processor and tool/reasoning profiles even when `registry` is empty) before
+/// falling back to a generic `"package"` family.
+pub(crate) fn resolve_family(
+    registry: &nn::family::Registry,
+    checkpoint: &Path,
+) -> Result<nn::family::Family> {
+    if let Ok(family) = crate::process::family::resolve(registry, checkpoint) {
+        return Ok(family);
+    }
+
+    let config_path = checkpoint.join(processing::RootFile::Config.name());
+    if let Ok(config_text) = std::fs::read_to_string(&config_path)
+        && let Ok(builtin_claims) = processing::Registry::new([
+            processing::qwen::QWEN3,
+            processing::qwen::QWEN3_5_MOE,
+            processing::qwen::QWEN4_EXP,
+        ])
+        && let Ok(request) =
+            builtin_claims.resolve([(processing::RootFile::Config, config_text.as_str())])
+    {
+        return Ok(nn::family::Family { request });
+    }
+
+    let _architecture = crate::package::architecture(checkpoint)?;
+    Ok(nn::family::Family {
+        request: processing::Family {
+            id: "package",
+            root: processing::RootFile::Config,
+            classes: &[],
+            serving: processing::Serving::Chat(processing::ChatProfile {
+                reasoning: None,
+                tool_calls: None,
+                images: None,
+                checkpoint: processing::ChatCheckpoint {
+                    context_length: &["max_position_embeddings"],
+                    chat_template: processing::ChatTemplate::FileOrTokenizerConfig(
+                        "chat_template.jinja",
+                    ),
+                },
+            }),
+        },
+    })
+}
+
 /// Starts the epoch `launch` describes on this node: its ranks, the session with the buffer
 /// pool, the workers and the schedulers (module documentation). Its checkpoint is served by
 /// the family of `registry` that claims the class it declares, its ranks' storage is at the
@@ -550,30 +596,7 @@ pub(crate) fn start(
     // Resolve checkpoint metadata dynamically without any hardcoded compiled-in family list
     // (`specs/core.md` C4, C6).
     let checkpoint = Path::new(&launch.engine_config.model.model);
-    let family = match crate::process::family::resolve(registry, checkpoint) {
-        Ok(family) => family,
-        Err(_) => {
-            let _architecture = crate::package::architecture(checkpoint)?;
-            nn::family::Family {
-                request: processing::Family {
-                    id: "package",
-                    root: processing::RootFile::Config,
-                    classes: &[],
-                    serving: processing::Serving::Chat(processing::ChatProfile {
-                        reasoning: None,
-                        tool_calls: None,
-                        images: None,
-                        checkpoint: processing::ChatCheckpoint {
-                            context_length: &["max_position_embeddings"],
-                            chat_template: processing::ChatTemplate::FileOrTokenizerConfig(
-                                "chat_template.jinja",
-                            ),
-                        },
-                    }),
-                },
-            }
-        }
-    };
+    let family = resolve_family(registry, checkpoint)?;
     let model_runner = ModelRunner::of(launch, family)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
 

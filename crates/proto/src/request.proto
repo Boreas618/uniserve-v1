@@ -545,6 +545,10 @@ message HandleBytes {
   bytes stats_json = 6;
   bytes events_json = 7;
   repeated ReplicaSlot slots = 8;
+  bool is_admin = 9;
+  optional string api_key = 10;
+  uint64 max_request_body = 11;
+  uint64 max_request_head = 12;
 }
 
 // Wire response produced by the engine's wasm protocol `Handler`.

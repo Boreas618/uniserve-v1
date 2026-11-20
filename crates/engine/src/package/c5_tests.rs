@@ -362,3 +362,211 @@ fn reload_under_meta_context_preserves_opened_device_tensors() {
         "reload under meta context left meta tensors bound: {meta_handles:?}"
     );
 }
+
+#[test]
+fn vision_hybrid_family_resolution_handles_qwen36_qwen4_and_package_fallback() {
+    let empty_registry = nn::family::Registry::new([]).expect("empty family registry");
+
+    // 1. Qwen3.6 (`Qwen3_5MoeForConditionalGeneration`) resolves to built-in `qwen3_5_moe`
+    //    with `images: Some(...)` even when `nn::family::Registry` is empty.
+    let qwen36_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        qwen36_dir.path().join("config.json"),
+        r#"{"architectures":["Qwen3_5MoeForConditionalGeneration"]}"#,
+    )
+    .expect("write qwen36 config");
+    let qwen36_family = crate::process::start::resolve_family(&empty_registry, qwen36_dir.path())
+        .expect("resolve qwen3.6 family");
+    assert_eq!(qwen36_family.request.id, "qwen3_5_moe");
+    assert!(
+        matches!(
+            qwen36_family.request.serving,
+            processing::Serving::Chat(processing::ChatProfile {
+                images: Some(_),
+                ..
+            })
+        ),
+        "qwen3.6 must resolve with image support"
+    );
+
+    // 2. Qwen4-Exp (`Qwen4ExpForConditionalGeneration`) resolves to built-in `qwen4_exp`
+    //    with `images: Some(...)` even when `nn::family::Registry` is empty.
+    let qwen4_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        qwen4_dir.path().join("config.json"),
+        r#"{"architectures":["Qwen4ExpForConditionalGeneration"]}"#,
+    )
+    .expect("write qwen4 config");
+    let qwen4_family = crate::process::start::resolve_family(&empty_registry, qwen4_dir.path())
+        .expect("resolve qwen4 family");
+    assert_eq!(qwen4_family.request.id, "qwen4_exp");
+    assert!(
+        matches!(
+            qwen4_family.request.serving,
+            processing::Serving::Chat(processing::ChatProfile {
+                images: Some(_),
+                ..
+            })
+        ),
+        "qwen4_exp must resolve with image support"
+    );
+
+    // 3. Text-only Qwen3 (`Qwen3MoeForCausalLM`) resolves to `qwen3` (`images: None`), and
+    //    `images()` preserves the explicit refusal when a non-vision family encodes images.
+    let qwen3_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        qwen3_dir.path().join("config.json"),
+        r#"{"architectures":["Qwen3MoeForCausalLM"]}"#,
+    )
+    .expect("write qwen3 config");
+    let qwen3_family = crate::process::start::resolve_family(&empty_registry, qwen3_dir.path())
+        .expect("resolve qwen3 family");
+    assert_eq!(qwen3_family.request.id, "qwen3");
+    let qwen3_ckpt = nn::Checkpoint::config_only(qwen3_dir.path());
+    let err = super::images(&qwen3_family.request, &qwen3_ckpt, tensor::DType::BF16)
+        .err()
+        .expect("explicit non-vision family must reject image encoding");
+    assert!(
+        err.to_string()
+            .contains("it encodes images, and the family qwen3 takes none"),
+        "unexpected error: {err}"
+    );
+
+    // 4. Generic `"package"` fallback binds `ImageRules::parse` directly when the checkpoint
+    //    carries Qwen-VL processor configs.
+    let custom_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        custom_dir.path().join("config.json"),
+        r#"{"architectures":["CustomVisionModelForConditionalGeneration"]}"#,
+    )
+    .expect("write custom config");
+    std::fs::write(
+        custom_dir.path().join("preprocessor_config.json"),
+        r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"size":{"shortest_edge":65536,"longest_edge":16777216}}"#,
+    )
+    .expect("write preprocessor_config.json");
+    std::fs::write(
+        custom_dir.path().join("video_preprocessor_config.json"),
+        r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"size":{"shortest_edge":4096,"longest_edge":25165824}}"#,
+    )
+    .expect("write video_preprocessor_config.json");
+    let custom_family = crate::process::start::resolve_family(&empty_registry, custom_dir.path())
+        .expect("resolve generic package family");
+    assert_eq!(custom_family.request.id, "package");
+    let custom_ckpt = nn::Checkpoint::config_only(custom_dir.path());
+    super::images(&custom_family.request, &custom_ckpt, tensor::DType::BF16)
+        .expect("package fallback binds ImageRules when processor configs exist");
+}
+
+#[test]
+fn replaced_resolves_builtin_base_and_deployment_module_references() {
+    use registry::Argument;
+
+    use super::host::Replaced as _;
+
+    // Builtins-only serving model (`module = None`).
+    let builtin_ckpt =
+        nn::Checkpoint::open(&testkit::fixtures::qwen3_moe_bf16()).expect("open fixture");
+    let builtin_store = MetaWeights::new();
+    let builtin_loader = loader(&builtin_ckpt, &builtin_store).expect("safetensors loader");
+    let builtin_model = load_with_format(
+        None,
+        ("Qwen3MoeForCausalLM", &processing::qwen::QWEN3),
+        (&builtin_ckpt, DeviceMesh::WHOLE, &ExpertOrder::new()),
+        &builtin_loader,
+        &[],
+        "safetensors",
+    )
+    .expect("open builtins-only qwen3");
+
+    assert!(builtin_model.instance.has_reference("add_rms_norm"));
+    assert!(builtin_model.instance.has_reference("accept"));
+    assert!(!builtin_model.instance.has_reference("nonexistent_kernel"));
+
+    // Deployment-overridden serving model (`qwen3_mock_module` overrides `"accept"` in the
+    // deployment module while inheriting `"add_rms_norm"` from `uniserve-builtins`).
+    let mock_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::copy(
+        testkit::fixtures::qwen3_moe_bf16().join("config.json"),
+        mock_dir.path().join("config.json"),
+    )
+    .expect("copy config.json");
+    let mock_ckpt = nn::Checkpoint::config_only(mock_dir.path());
+    let mock_store = MetaWeights::new();
+    let mock_loader = loader(&mock_ckpt, &mock_store).expect("dummy loader");
+    let mock_model = load_with_format(
+        Some(qwen3_mock_module()),
+        ("Qwen3MoeForCausalLM", &processing::qwen::QWEN3),
+        (&mock_ckpt, DeviceMesh::WHOLE, &ExpertOrder::new()),
+        &mock_loader,
+        &[],
+        "dummy",
+    )
+    .expect("open deployment-overridden qwen3");
+
+    assert!(mock_model.instance.has_reference("add_rms_norm"));
+    assert!(mock_model.instance.has_reference("accept"));
+    assert!(!mock_model.instance.has_reference("nonexistent_kernel"));
+
+    // Launch zero-row `accept` through both `Replaced` instances to verify `"base"` vs `"module"`
+    // attribution without requiring a GPU.
+    let (mut caller_objects, _, _) =
+        TensorHost::new(Files::of(&Arc::new(builtin_ckpt))).into_objects();
+    let alloc_u32 = |objects: &mut Objects, shape: Vec<u64>| -> u32 {
+        call_obj(
+            objects,
+            0,
+            <dyn DeviceObject as Interface>::NAME,
+            2, // tensor_host
+            &encode(&(shape, dtype_code(DType::U32), Vec::<u8>::new())).unwrap(),
+        )
+        .expect("empty U32 host tensor")
+    };
+    let chosen = alloc_u32(&mut caller_objects, vec![0]);
+    let drafts = alloc_u32(&mut caller_objects, vec![0]);
+    let windows = alloc_u32(&mut caller_objects, vec![0, 2]);
+    let firsts = alloc_u32(&mut caller_objects, vec![0]);
+    let agreed = alloc_u32(&mut caller_objects, vec![0]);
+    let last = alloc_u32(&mut caller_objects, vec![0]);
+    let args = [
+        Argument::Read(chosen),
+        Argument::Read(drafts),
+        Argument::Read(windows),
+        Argument::Read(firsts),
+        Argument::Write(agreed),
+        Argument::Write(last),
+    ];
+
+    let mut launched = 0u64;
+    assert_eq!(
+        builtin_model
+            .instance
+            .launch_reference("accept", &args, caller_objects.handles_mut(), &mut launched)
+            .expect("launch builtin accept reference"),
+        Some("base")
+    );
+    assert_eq!(launched, 1);
+
+    assert_eq!(
+        builtin_model
+            .instance
+            .launch_reference(
+                "nonexistent_kernel",
+                &args,
+                caller_objects.handles_mut(),
+                &mut launched
+            )
+            .expect("launch missing kernel"),
+        None
+    );
+    assert_eq!(launched, 1);
+
+    assert_eq!(
+        mock_model
+            .instance
+            .launch_reference("accept", &args, caller_objects.handles_mut(), &mut launched)
+            .expect("launch deployment accept reference"),
+        Some("module")
+    );
+    assert_eq!(launched, 2);
+}

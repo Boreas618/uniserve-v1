@@ -49,7 +49,7 @@ mod requests;
 mod room;
 mod router;
 mod shapes;
-mod start;
+pub(crate) mod start;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -567,7 +567,13 @@ impl MainProcess {
                 let host = guard
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("handler host missing"))?;
-                let accepted = match host.accept(&req.input) {
+                let policy = handlers::RequestPolicy {
+                    is_admin: req.is_admin,
+                    api_key: req.api_key,
+                    max_request_body: usize::try_from(req.max_request_body).unwrap_or(0),
+                    max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
+                };
+                let accepted = match host.accept_with(&req.input, &policy) {
                     Ok(frame) => frame,
                     Err(err) => {
                         if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_)) {
@@ -591,6 +597,13 @@ impl MainProcess {
                         consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
                         response: bytes,
                         close_after: false,
+                        compute: None,
+                    },
+                    handlers::AcceptedFrame::Close { consumed, bytes } => wire::HandledBytes {
+                        need_more: false,
+                        consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                        response: bytes,
+                        close_after: true,
                         compute: None,
                     },
                     handlers::AcceptedFrame::Compute {

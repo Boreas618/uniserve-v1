@@ -1,6 +1,7 @@
 //! A request, as packages see it: a read-only view of the record the base holds.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -79,9 +80,36 @@ impl Call {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub u64);
 
+/// Lazy guest-side cache for request metadata that is immutable for the life of a request.
+///
+/// Mutable per-step fields (`generated`, `pending`, `emitted_at`, `admitted_at`) are never cached
+/// here so callers always observe live host state.
+#[derive(Debug, Default)]
+struct ImmutableFields {
+    priority: OnceLock<i32>,
+    arrived_at: OnceLock<Instant>,
+    prompt: OnceLock<u32>,
+}
+
+impl Clone for ImmutableFields {
+    fn clone(&self) -> Self {
+        let cloned = Self::default();
+        if let Some(&priority) = self.priority.get() {
+            let _ = cloned.priority.set(priority);
+        }
+        if let Some(&arrived_at) = self.arrived_at.get() {
+            let _ = cloned.arrived_at.set(arrived_at);
+        }
+        if let Some(&prompt) = self.prompt.get() {
+            let _ = cloned.prompt.set(prompt);
+        }
+        cloned
+    }
+}
+
 /// A request. The record itself (its inputs, the tokens it generated, its seed) stays in the
 /// base; these methods read it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub(crate) id: RequestId,
     pub(crate) group: Option<GroupId>,
@@ -99,6 +127,21 @@ pub struct Request {
     /// The extra fields the handler that accepted the request stored with it.
     #[serde(default)]
     pub(crate) extras: Vec<(String, String)>,
+    /// Lazily populated immutable metadata (`priority`, `arrived_at`, `prompt`), omitted on the
+    /// wire to preserve identical postcard/JSON layout.
+    #[serde(skip)]
+    cached: ImmutableFields,
+}
+
+impl PartialEq for Request {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.group == other.group
+            && self.action == other.action
+            && self.streamed == other.streamed
+            && self.background == other.background
+            && self.extras == other.extras
+    }
 }
 
 impl Request {
@@ -111,6 +154,7 @@ impl Request {
             streamed: false,
             background: false,
             extras: Vec::new(),
+            cached: ImmutableFields::default(),
         }
     }
 
@@ -220,12 +264,16 @@ impl Request {
 
     /// The priority the client stated; lower is served first.
     pub fn priority(&self) -> i32 {
-        base::request_field(self.id.0, RequestField::Priority) as i64 as i32
+        *self.cached.priority.get_or_init(|| {
+            base::request_field(self.id.0, RequestField::Priority) as i64 as i32
+        })
     }
 
     /// When the request arrived.
     pub fn arrived_at(&self) -> Instant {
-        Instant::from_nanos(base::request_field(self.id.0, RequestField::ArrivedAt))
+        *self.cached.arrived_at.get_or_init(|| {
+            Instant::from_nanos(base::request_field(self.id.0, RequestField::ArrivedAt))
+        })
     }
 
     /// When the request last emitted output, or when it arrived if it has emitted none.
@@ -240,7 +288,10 @@ impl Request {
 
     /// The tokens of the request's prompt.
     pub fn prompt(&self) -> u32 {
-        base::request_field(self.id.0, RequestField::Prompt) as u32
+        *self
+            .cached
+            .prompt
+            .get_or_init(|| base::request_field(self.id.0, RequestField::Prompt) as u32)
     }
 
     /// When the request was admitted, its first step computed; when it arrived if it waits.
@@ -273,5 +324,111 @@ impl Request {
     /// with [`Outputs::with`](crate::model::Outputs::with); empty when the step stated none.
     pub fn output(&self, name: &str) -> Vec<f32> {
         base::request_output(self.id.0, name)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+    use crate::abi;
+    use crate::base::test_objects::{Dispatcher, scope};
+    use crate::interface::output;
+
+    struct CountingRequestStore {
+        calls: Arc<[AtomicU32; 7]>,
+        generated: Arc<AtomicU32>,
+        pending: Arc<AtomicU32>,
+    }
+
+    impl Dispatcher for CountingRequestStore {
+        fn call(
+            &mut self,
+            _handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> crate::Result<Vec<u8>> {
+            assert_eq!(interface, "RequestStore");
+            assert_eq!(method, 0);
+            let (_request_id, field): (u64, u32) = abi::decode(input)?;
+            self.calls[field as usize].fetch_add(1, Ordering::Relaxed);
+            let value: u64 = match field {
+                0 => (-5i64) as u64,                                    // priority
+                1 => 1_234_567,                                          // arrived_at
+                2 => 2_000_000 + u64::from(self.generated.load(Ordering::Relaxed)), // emitted_at
+                3 => u64::from(self.generated.load(Ordering::Relaxed)),  // generated
+                4 => u64::from(self.pending.load(Ordering::Relaxed)),    // pending
+                5 => 512,                                                // prompt
+                6 => 1_500_000 + u64::from(self.generated.load(Ordering::Relaxed)), // admitted_at
+                _ => 0,
+            };
+            output(&value)
+        }
+    }
+
+    #[test]
+    fn immutable_fields_cache_while_mutable_fields_read_live() {
+        let calls = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
+        let generated = Arc::new(AtomicU32::new(1));
+        let pending = Arc::new(AtomicU32::new(8));
+
+        let _ = scope(
+            Box::new(CountingRequestStore {
+                calls: Arc::clone(&calls),
+                generated: Arc::clone(&generated),
+                pending: Arc::clone(&pending),
+            }),
+            || {
+                let req = Request::new(RequestId(9), Some(0));
+                let unqueried = Request::new(RequestId(9), Some(0));
+
+                // Immutable fields cross once and cache.
+                assert_eq!(req.priority(), -5);
+                assert_eq!(req.priority(), -5);
+                assert_eq!(req.arrived_at(), Instant::from_nanos(1_234_567));
+                assert_eq!(req.arrived_at(), Instant::from_nanos(1_234_567));
+                assert_eq!(req.prompt(), 512);
+                assert_eq!(req.prompt(), 512);
+
+                // PartialEq ignores guest cache state.
+                assert_eq!(req, unqueried);
+
+                // Mutable fields always observe updated host values.
+                assert_eq!(req.generated(), 1);
+                assert_eq!(req.pending(), 8);
+                assert_eq!(req.emitted_at(), Instant::from_nanos(2_000_001));
+                assert_eq!(req.admitted_at(), Instant::from_nanos(1_500_001));
+
+                generated.store(2, Ordering::Relaxed);
+                pending.store(1, Ordering::Relaxed);
+
+                assert_eq!(req.generated(), 2);
+                assert_eq!(req.pending(), 1);
+                assert_eq!(req.emitted_at(), Instant::from_nanos(2_000_002));
+                assert_eq!(req.admitted_at(), Instant::from_nanos(1_500_002));
+
+                // Cloning preserves immutable cached entries without extra boundary crossings.
+                let cloned = req.clone();
+                assert_eq!(cloned.priority(), -5);
+                assert_eq!(cloned.arrived_at(), Instant::from_nanos(1_234_567));
+                assert_eq!(cloned.prompt(), 512);
+
+                // Wire encoding skips the cache and round-trips cleanly.
+                let wire = abi::encode(&req).unwrap();
+                let decoded: Request = abi::decode(&wire).unwrap();
+                assert_eq!(decoded, req);
+            },
+        );
+
+        assert_eq!(calls[0].load(Ordering::Relaxed), 1, "priority cached");
+        assert_eq!(calls[1].load(Ordering::Relaxed), 1, "arrived_at cached");
+        assert_eq!(calls[2].load(Ordering::Relaxed), 2, "emitted_at live");
+        assert_eq!(calls[3].load(Ordering::Relaxed), 2, "generated live");
+        assert_eq!(calls[4].load(Ordering::Relaxed), 2, "pending live");
+        assert_eq!(calls[5].load(Ordering::Relaxed), 1, "prompt cached");
+        assert_eq!(calls[6].load(Ordering::Relaxed), 2, "admitted_at live");
     }
 }

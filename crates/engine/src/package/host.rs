@@ -17,9 +17,12 @@ use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 use nn::family::ExpertOrder;
-use nn::functional::{Activation, StateAxes};
-use nn::quantization::{Nvfp4Stack, WeightOnlyStack};
+use nn::functional::{self as f, Activation, StateAxes};
+use nn::quantization::{Nvfp4Share, Nvfp4Stack, Scheme, StackShare, WeightOnlyStack};
+use nn::weights::{PartBlock, WeightLayout, WeightSource};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
+use ops::moe::ExpertExchange as ExchangeOp;
+use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT, packed_width};
 use registry::{Access, Argument, Handle, Handles, ObjectEntry, Objects};
 use tensor::{DType, Shape, Tensor};
 use uniserve::abi;
@@ -96,19 +99,21 @@ pub(super) fn take_slot(handles: &mut Handles<ObjectEntry>, handle: Handle) -> R
 /// A serving model instance that an update's prepared model runs its compared reference kernels
 /// in (`specs/design.md` §5.4).
 pub(crate) trait Replaced: Send + Sync {
-    /// Whether the replaced model's module registers a kernel covering `key`.
+    /// Whether the replaced model's registry (its deployment module or `uniserve-builtins`)
+    /// registers a kernel covering `key`.
     fn has_reference(&self, key: &str) -> bool;
 
-    /// Runs the kernel `key` registered by the replaced model's module over `arguments`, lending
-    /// tensor slots from `tensors` and advancing `launched`; returns `false` when no covering
-    /// kernel is registered.
+    /// Runs the kernel `key` resolved by the replaced model's registry over `arguments`, lending
+    /// tensor slots from `tensors` and advancing `launched`; returns `Ok(Some("module"))` when
+    /// served by the replaced deployment module, `Ok(Some("base"))` when served by
+    /// `uniserve-builtins`, or `Ok(None)` when no covering kernel is registered.
     fn launch_reference(
         &self,
         key: &str,
         arguments: &[Argument],
         tensors: &mut Handles<ObjectEntry>,
         launched: &mut u64,
-    ) -> Result<bool, String>;
+    ) -> Result<Option<&'static str>, String>;
 }
 
 /// The element type of a boundary code.
@@ -155,12 +160,106 @@ pub(super) fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// What a handle of a [`TensorHost`] names: a bound tensor or a declared temporary whose storage
-/// is allocated on first write.
+/// The three `[held]` FP32 tables the expert exchange's fused NVFP4 launch reads.
+pub(super) type FusedTables = [Tensor; 3];
+
+/// The tables of [`FusedTables`], in their order.
+pub(super) const FUSED_TABLES: [&str; 3] = ["up_gate_alpha", "down_alpha", "gated_scale"];
+
+/// Cache key for a fused exchange scale table paired with `up_gate`.
+pub(super) fn fused_key(up_gate: &str, table: &str) -> String {
+    format!("{up_gate}.{table}")
+}
+
+/// The two stacks of a routed block's experts opened on a rank: dense, packed NVFP4, or
+/// weight-only quantized.
+pub(super) enum ExpertStacks {
+    Dense(Tensor, Tensor),
+    Packed(Box<Nvfp4Stack>, Box<Nvfp4Stack>, Option<Box<FusedTables>>),
+    WeightOnly(Box<WeightOnlyStack>, Box<WeightOnlyStack>),
+}
+
+/// Borrowed dense or weight-only expert stacks for two-launch expert exchange.
+#[derive(Clone, Copy)]
+pub(super) enum Stacks<'a> {
+    Dense(&'a Tensor, &'a Tensor),
+    WeightOnly(&'a WeightOnlyStack, &'a WeightOnlyStack),
+}
+
+impl Stacks<'_> {
+    fn extents(&self) -> (usize, usize) {
+        let up_gate = match self {
+            Self::Dense(up_gate, _) => *up_gate,
+            Self::WeightOnly(up_gate, _) => &up_gate.values,
+        };
+        (up_gate.dims()[0], up_gate.dims()[1] / 2)
+    }
+
+    fn gather(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        maps: &Tensor,
+        act: Activation,
+    ) -> nn::Result<Tensor> {
+        match self {
+            Self::Dense(up_gate, _) => f::gather_gemm(x, up_gate, ids, maps, act),
+            Self::WeightOnly(up_gate, _) => {
+                f::gather_dequant_gemm(x, up_gate, maps, act, ids.dims()[1])
+            }
+        }
+    }
+
+    fn route(&self, gated: &Tensor, ids: &Tensor, maps: &Tensor) -> nn::Result<Tensor> {
+        match self {
+            Self::Dense(_, down) => f::route_gemm(gated, down, ids, maps),
+            Self::WeightOnly(_, down) => {
+                f::route_dequant_gemm(gated, down, maps, (ids.dims()[0], ids.dims()[1]))
+            }
+        }
+    }
+}
+
+/// Runs packed NVFP4 experts over an expert group's fused one-launch `exchange`.
+pub(super) fn exchange_fused(
+    (x, ids, weights): (&Tensor, &Tensor, &Tensor),
+    (gated, projected, tables): (&Nvfp4Stack, &Nvfp4Stack, &FusedTables),
+    experts: u32,
+    live_tokens: Option<&Tensor>,
+    exchange: &ExpertExchange,
+) -> nn::Result<Tensor> {
+    if !exchange.fused {
+        return Err(nn::Error::Unsupported(
+            "packed experts run in the exchange's one launch, and the exchange lent is of \
+             two launches"
+                .to_owned(),
+        ));
+    }
+    let [up_gate_alpha, down_alpha, gated_scale] = tables;
+    f::expert_exchange_fused(
+        x,
+        ids,
+        weights,
+        live_tokens,
+        exchange,
+        gated,
+        projected,
+        [up_gate_alpha, down_alpha, gated_scale],
+        experts,
+    )
+}
+
+/// What a handle of a [`TensorHost`] names: a bound tensor, a declared temporary whose storage
+/// is allocated on first write, or an encoded expert weight stack.
 #[derive(Clone, Debug)]
 pub(super) enum Slot {
     Declared { shape: Vec<usize>, dtype: DType },
     Bound(Tensor),
+    Packed {
+        stack: Box<Nvfp4Stack>,
+        fused: Option<Box<FusedTables>>,
+    },
+    WeightOnly(Box<WeightOnlyStack>),
 }
 
 /// The view of field `name` (at `index`) in `layer` of the overwritten contexts.
@@ -657,6 +756,9 @@ impl TensorHost {
             Some(Slot::Declared { .. }) => Err(format!(
                 "tensor {handle} is read before any kernel wrote it"
             )),
+            Some(Slot::Packed { .. } | Slot::WeightOnly(_)) => Err(format!(
+                "tensor {handle} is an encoded expert stack and cannot be read as a dense tensor"
+            )),
             None => Err(format!("no tensor is named {handle}")),
         }
     }
@@ -730,6 +832,9 @@ impl TensorHost {
         match take_slot(handles, handle)? {
             Slot::Bound(tensor) => Ok(tensor),
             Slot::Declared { .. } => Err(format!("output {handle} was never written")),
+            Slot::Packed { .. } | Slot::WeightOnly(_) => {
+                Err(format!("output {handle} is an encoded expert stack"))
+            }
         }
     }
 
@@ -861,6 +966,280 @@ impl TensorHost {
         Ok(())
     }
 
+    /// Loads or replays cached expert stacks for `window` under checkpoint module `list`
+    /// (`[up, gate, down]`) over intermediate columns `columns`: packed NVFP4 (with fused exchange
+    /// scale tables when `self.mesh.exchanges_experts()`), weight-only quantized, or dense.
+    pub(super) fn opened_experts(
+        &mut self,
+        list: &str,
+        [up, gate, down]: [&str; 3],
+        window: &[u32],
+        (experts, columns): (u32, Range<u32>),
+    ) -> Result<ExpertStacks, String> {
+        let exchanged = self.mesh.exchanges_experts();
+        let key = |stack: &str| stack_key(list, stack, window, &columns);
+        let tables = FUSED_TABLES.map(|table| fused_key(&key("up_gate"), table));
+        if let (Some(up_gate), Some(down)) = (
+            self.opened_stacks.get(&key("up_gate")),
+            self.opened_stacks.get(&key("down")),
+        ) {
+            let fused = match exchanged {
+                true => Some(Box::new(
+                    tables
+                        .iter()
+                        .map(|name| {
+                            self.opened
+                                .get(name)
+                                .cloned()
+                                .ok_or_else(|| format!("the model's open read no table `{name}`"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                        .try_into()
+                        .map_err(|_| "three tables of the exchange".to_owned())?,
+                )),
+                false => None,
+            };
+            return Ok(ExpertStacks::Packed(
+                Box::new(up_gate.clone()),
+                Box::new(down.clone()),
+                fused,
+            ));
+        }
+        if let (Some(up_gate), Some(down)) = (
+            self.opened_weight_only.get(&key("up_gate")),
+            self.opened_weight_only.get(&key("down")),
+        ) {
+            return Ok(ExpertStacks::WeightOnly(
+                Box::new(up_gate.clone()),
+                Box::new(down.clone()),
+            ));
+        }
+        if let (Some(up_gate), Some(down)) = (
+            self.opened.get(&key("up_gate")),
+            self.opened.get(&key("down")),
+        ) {
+            return Ok(ExpertStacks::Dense(up_gate.clone(), down.clone()));
+        }
+
+        let loader = self.loader()?;
+        let fail = |error: nn::Error| format!("the experts of `{list}`: {error}");
+        let first = window.first().copied().unwrap_or(0);
+        let weight = |expert: u32, module: &str| format!("{list}.{expert}.{module}.weight");
+        let checkpoint = loader.checkpoint();
+        let dims = |name: String| {
+            checkpoint
+                .tensor(&name)
+                .map(|stored| stored.shape.dims().to_vec())
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))
+        };
+
+        let up_dims = dims(weight(first, up))?;
+        let &[intermediate, _] = up_dims.as_slice() else {
+            return Err(format!(
+                "the experts of `{list}`: an up projection of {up_dims:?}"
+            ));
+        };
+        if columns.is_empty() || columns.end as usize > intermediate {
+            return Err(format!(
+                "the experts of `{list}`: columns {columns:?} of an intermediate width of \
+                 {intermediate}"
+            ));
+        }
+        let shared = columns.len() < intermediate;
+        let scheme = loader.scheme(&weight(first, up));
+        let packed = scheme == Scheme::Nvfp4;
+
+        if matches!(scheme, Scheme::Nvfp4WeightOnly | Scheme::Fp8BlockWeightOnly) {
+            let (first_column, count) = (
+                u64::from(columns.start),
+                u64::from(columns.end - columns.start),
+            );
+            let (rows, cols) = match shared {
+                true => (
+                    Some(StackShare::Rows {
+                        first: first_column,
+                        count,
+                    }),
+                    Some(StackShare::Columns {
+                        first: first_column,
+                        count,
+                    }),
+                ),
+                false => (None, None),
+            };
+            let names = loader.names();
+            let stack = |name: &str, projections: &[&str], share| {
+                loader
+                    .weight_only_stack(name, list, projections, window, scheme, names, share)
+                    .map_err(fail)
+            };
+            let up_gate = stack(&key("up_gate"), &[up, gate], rows)?;
+            let down = stack(&key("down"), &[down], cols)?;
+
+            self.opened_weight_only
+                .insert(key("up_gate"), up_gate.clone());
+            self.opened_weight_only.insert(key("down"), down.clone());
+            return Ok(ExpertStacks::WeightOnly(Box::new(up_gate), Box::new(down)));
+        }
+
+        if packed {
+            let representation = loader.names();
+            let count = u64::from(columns.end - columns.start);
+            let padded = u64::from(packed_width(columns.end - columns.start));
+            if shared && (exchanged || !count.is_multiple_of(16)) {
+                return Err(format!(
+                    "the experts of `{list}`: packed experts split into blocks of {count} \
+                     columns hold whole block scales of sixteen, and no expert group beside the \
+                     split exchanges them"
+                ));
+            }
+            let (rows, cols) = match shared {
+                true => (
+                    Some(Nvfp4Share::Rows {
+                        first: u64::from(columns.start),
+                        count,
+                        padded,
+                    }),
+                    Some(Nvfp4Share::Columns {
+                        first: u64::from(columns.start),
+                        count,
+                        padded,
+                    }),
+                ),
+                false => (None, None),
+            };
+            let (gated_layout, down_layout) = match exchanged {
+                true => (
+                    (ExchangeOp::FUSED_UP_GATE_VALUES, ExchangeOp::FUSED_SCALES),
+                    (ExchangeOp::FUSED_DOWN_VALUES, ExchangeOp::FUSED_SCALES),
+                ),
+                false => (
+                    (GatherGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+                    (RouteGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+                ),
+            };
+            let stack = |name: &str, projections: &[&str], layout, share| {
+                loader
+                    .nvfp4_stack_share(
+                        name,
+                        list,
+                        projections,
+                        window,
+                        experts,
+                        representation,
+                        layout,
+                        true,
+                        share,
+                    )
+                    .map_err(fail)
+            };
+            let (up_gate, up_scales) = stack(&key("up_gate"), &[up, gate], gated_layout, rows)?;
+            let (down_stack, down_scales) = stack(&key("down"), &[down], down_layout, cols)?;
+
+            let fused = match exchanged {
+                true => {
+                    let values = [
+                        up_scales
+                            .chunks(2)
+                            .map(|scales| scales[0] * up_gate.activation_scale)
+                            .collect::<Vec<f32>>(),
+                        down_scales
+                            .iter()
+                            .map(|scale| scale * down_stack.activation_scale)
+                            .collect(),
+                        vec![down_stack.activation_scale.recip(); window.len()],
+                    ];
+                    let mut made = Vec::with_capacity(3);
+                    for (name, values) in tables.iter().zip(values) {
+                        let table = loader
+                            .root()
+                            .constant(name, DType::F32, window.len(), &values)
+                            .map_err(fail)?;
+                        made.push(table);
+                    }
+                    for (name, table) in tables.iter().zip(&made) {
+                        self.opened.insert(name.clone(), table.clone());
+                    }
+                    Some(Box::new(
+                        made.try_into()
+                            .map_err(|_| "three tables of the exchange".to_owned())?,
+                    ))
+                }
+                false => None,
+            };
+            self.opened_stacks.insert(key("up_gate"), up_gate.clone());
+            self.opened_stacks.insert(key("down"), down_stack.clone());
+            return Ok(ExpertStacks::Packed(
+                Box::new(up_gate),
+                Box::new(down_stack),
+                fused,
+            ));
+        }
+
+        let down_dims = dims(weight(first, down))?;
+        let (&[hidden, _], count) = (down_dims.as_slice(), window.len()) else {
+            return Err(format!(
+                "the experts of `{list}`: a down projection of {down_dims:?}"
+            ));
+        };
+        let (start, width) = (
+            u64::from(columns.start),
+            u64::from(columns.end - columns.start),
+        );
+        let (hidden_u, intermediate_u) = (hidden as u64, intermediate as u64);
+        let up_gate_shape = Shape::from(vec![count, 2 * width as usize, hidden]);
+        let down_shape = Shape::from(vec![count, hidden, width as usize]);
+        let rows_of = PartBlock {
+            start: start * hidden_u,
+            rows: width,
+            columns: hidden_u,
+            row_stride: hidden_u,
+        };
+        let columns_of = PartBlock {
+            start,
+            rows: hidden_u,
+            columns: width,
+            row_stride: intermediate_u,
+        };
+
+        let up_gate_source = WeightSource::Parts {
+            parts: window
+                .iter()
+                .flat_map(|&expert| [weight(expert, up), weight(expert, gate)])
+                .collect(),
+            shape: up_gate_shape.clone(),
+            block: shared.then_some(rows_of),
+        };
+        let down_source = WeightSource::Parts {
+            parts: window.iter().map(|&expert| weight(expert, down)).collect(),
+            shape: down_shape.clone(),
+            block: shared.then_some(columns_of),
+        };
+        let root = loader.root();
+        let up_gate = root
+            .load(
+                &key("up_gate"),
+                &up_gate_source,
+                WeightLayout::UP_GATE,
+                &up_gate_shape,
+                false,
+            )
+            .map_err(fail)?;
+        let down = root
+            .load(
+                &key("down"),
+                &down_source,
+                WeightLayout::DOWN,
+                &down_shape,
+                false,
+            )
+            .map_err(fail)?;
+
+        self.opened.insert(key("up_gate"), up_gate.clone());
+        self.opened.insert(key("down"), down.clone());
+        Ok(ExpertStacks::Dense(up_gate, down))
+    }
+
     /// Runs every exchanged layer for an expert-group step with zero local tokens.
     pub(crate) fn join(
         &self,
@@ -875,15 +1254,50 @@ impl TensorHost {
         };
         let none = |rows: &Tensor| rows.narrow(0, 0, 0);
         for (up_gate, down, experts, act_code) in layers {
+            if let (Some(gated), Some(projected)) = (
+                self.opened_stacks.get(&up_gate.0),
+                self.opened_stacks.get(&down.0),
+            ) {
+                let table = |table: &str| -> nn::Result<Tensor> {
+                    let name = fused_key(&up_gate.0, table);
+                    self.opened.get(&name).cloned().ok_or_else(|| {
+                        nn::Error::Unsupported(format!("the model's open read no table `{name}`"))
+                    })
+                };
+                let [first, second, third] = FUSED_TABLES;
+                let tables = [table(first)?, table(second)?, table(third)?];
+                exchange_fused(
+                    (
+                        &none(&exchange.states)?,
+                        &none(&exchange.ids)?,
+                        &none(&exchange.weights)?,
+                    ),
+                    (gated, projected, &tables),
+                    *experts as u32,
+                    None,
+                    exchange,
+                )?;
+                continue;
+            }
             let act = activation(*act_code).map_err(nn::Error::Unsupported)?;
-            let (up_gate, down) = (stack(up_gate)?, stack(down)?);
-            self.exchange_dense(
+            let (dense_up_gate, dense_down);
+            let stacks = match (
+                self.opened_weight_only.get(&up_gate.0),
+                self.opened_weight_only.get(&down.0),
+            ) {
+                (Some(gated), Some(projected)) => Stacks::WeightOnly(gated, projected),
+                _ => {
+                    (dense_up_gate, dense_down) = (stack(up_gate)?, stack(down)?);
+                    Stacks::Dense(&dense_up_gate, &dense_down)
+                }
+            };
+            self.exchange_routes(
                 (
                     &none(&exchange.states)?,
                     &none(&exchange.ids)?,
                     &none(&exchange.weights)?,
                 ),
-                (&up_gate, &down),
+                stacks,
                 *experts,
                 act,
                 None,
@@ -893,17 +1307,17 @@ impl TensorHost {
         Ok(())
     }
 
-    /// Dense expert-group dispatch, grouped products, and combine over `exchange`.
-    pub(super) fn exchange_dense(
+    /// Dense or weight-only expert-group dispatch, grouped products, and combine over `exchange`.
+    pub(super) fn exchange_routes(
         &self,
         (x, ids, weights): (&Tensor, &Tensor, &Tensor),
-        (up_gate, down): (&Tensor, &Tensor),
+        stacks: Stacks<'_>,
         experts: usize,
         act: Activation,
         live_tokens: Option<&Tensor>,
         exchange: &ExpertExchange,
     ) -> nn::Result<Tensor> {
-        let (held, intermediate) = (up_gate.dims()[0], up_gate.dims()[1] / 2);
+        let (held, intermediate) = stacks.extents();
         let local = self.mesh.experts.range(experts);
         if local.len() != held {
             return Err(nn::Error::shape(
@@ -916,7 +1330,7 @@ impl TensorHost {
         }
         let local = local.start as u32..local.end as u32;
         let (experts, intermediate) = (experts as u32, intermediate as u32);
-        nn::functional::expert_dispatch(
+        f::expert_dispatch(
             x,
             ids,
             weights,
@@ -930,23 +1344,23 @@ impl TensorHost {
             let states = exchange.states.narrow(0, 0, received)?;
             let received_ids = exchange.ids.narrow(0, 0, received)?;
             let received_weights = exchange.weights.narrow(0, 0, received)?;
-            let maps = nn::functional::moe_sort(
+            let maps = f::moe_sort(
                 &received_ids,
                 &received_weights,
                 experts,
                 local,
                 Some(&exchange.live),
             )?;
-            let gated = nn::functional::gather_gemm(&states, up_gate, &received_ids, &maps, act)?;
-            let products = nn::functional::route_gemm(&gated, down, &received_ids, &maps)?;
-            nn::functional::moe_unpermute(
+            let gated = stacks.gather(&states, &received_ids, &maps, act)?;
+            let products = stacks.route(&gated, &received_ids, &maps)?;
+            f::moe_unpermute(
                 &products,
                 &maps,
                 &received_weights,
                 Some(&exchange.combined.narrow(0, 0, received)?),
             )?;
         }
-        nn::functional::expert_combine(x.dims()[0], live_tokens, exchange, experts, intermediate)
+        f::expert_combine(x.dims()[0], live_tokens, exchange, experts, intermediate)
     }
 }
 
