@@ -155,8 +155,27 @@ impl<H: Host> Module<H> {
     /// of another signature.
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
         let mut linker = wasmtime::Linker::new(engine()?);
-        host::log(&mut linker)?;
+        instance::link_log(&mut linker)?;
         Self::link(bytes, &linker, &[Kind::Kv])
+    }
+
+    /// Instantiates this pre-linked module in a fresh store bound to `context` and `fuel`.
+    pub(crate) fn instantiate(
+        &self,
+        context: instance::Context<H>,
+        fuel: u64,
+    ) -> Result<(wasmtime::Store<instance::Context<H>>, wasmtime::Instance), Error> {
+        let mut store = wasmtime::Store::new(self.pre.module().engine(), context);
+        store.limiter(|context| context as &mut dyn wasmtime::ResourceLimiter);
+        store
+            .set_fuel(fuel)
+            .map_err(|error| Error::Load(format!("the engine meters no fuel: {error}")))?;
+
+        let instance = self
+            .pre
+            .instantiate(&mut store)
+            .map_err(|error| Error::Load(format!("the module does not instantiate: {error}")))?;
+        Ok((store, instance))
     }
 
     fn link(

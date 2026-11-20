@@ -21,7 +21,7 @@ use serde::de::{self, DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::program::Program;
+use crate::program::{Input, Kind, Program};
 use crate::time::Instant;
 
 /// A page's content key: the digest of the chain of pages before it, its cache group, its
@@ -200,6 +200,20 @@ impl<'de, H: DeserializeOwned, T: DeserializeOwned> Deserialize<'de> for Args<H,
             tiering: T::deserialize(&table).map_err(de::Error::custom)?,
         })
     }
+}
+
+impl Input for Hook {
+    const KIND: Kind = Kind::Kv;
+}
+
+/// A KV program's handoff hook is a program of its own inside the KV program ([`Kv`]).
+impl Input for Handoff {
+    const KIND: Kind = Kind::Kv;
+}
+
+/// A KV program's tiering hook is a program of its own inside the KV program ([`Kv`]).
+impl Input for Tiering {
+    const KIND: Kind = Kind::Kv;
 }
 
 impl<H, T> Program for Kv<H, T>

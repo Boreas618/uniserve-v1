@@ -340,7 +340,7 @@ impl Jobs {
             .stdout(log)
             .stderr(errors);
         let mut child = command.spawn().map_err(|error| Error::Job {
-            key: request.key.clone(),
+            key: request.key.to_string(),
             name: request.source.name(),
             log: format!("the compile environment's interpreter cannot be run: {error}"),
         })?;
@@ -365,7 +365,7 @@ impl Jobs {
             .collect::<Vec<_>>()
             .join("\n");
         Err(Error::Job {
-            key: request.key.clone(),
+            key: request.key.to_string(),
             name: request.source.name(),
             log: format!("{status}; {}:\n{tail}", log_path.display()),
         })

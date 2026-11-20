@@ -29,11 +29,8 @@ use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{CodeSection, EntityType, FunctionSection, ImportSection, Instruction};
 use wasmparser::{FuncType, Name, Parser, Payload, TypeRef};
 
-use crate::instance::Module;
+use crate::instance::{Module, PROBE};
 use crate::{Error, Result};
-
-/// The name of the base's function a rewritten function calls at its entry and exit.
-pub const PROBE: &str = "probe";
 
 /// What a module's functions are, read once from its bytes: the count of imported functions, the
 /// type of every defined function and every function's name.

@@ -9,7 +9,6 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::fd::AsRawFd as _;
 use std::ptr;
 
-use crate::codec::Encoder;
 use crate::{Error, Result};
 
 /// An encoder as the shim's `UsvEncoder` lays it out.
@@ -21,15 +20,18 @@ struct RawEncoder {
     bit_rate: i64,
 }
 
+/// The parameters of an FFmpeg encoder passed into the shim: `(name, options, threads, bit_rate)`.
+pub(crate) type EncoderSpec = (&'static CStr, &'static CStr, u32, u32);
+
 impl RawEncoder {
-    /// The shim's view of `encoder`; its strings are static, so the view
-    /// stays valid for any call.
-    fn new(encoder: &Encoder) -> Self {
+    /// The shim's view of an encoder's static parameters; its strings are static,
+    /// so the view stays valid for any call.
+    fn new((name, options, threads, bit_rate): EncoderSpec) -> Self {
         Self {
-            name: encoder.name.as_ptr(),
-            options: encoder.options.as_ptr(),
-            threads: c_int::try_from(encoder.threads).unwrap_or(c_int::MAX),
-            bit_rate: i64::from(encoder.bit_rate),
+            name: name.as_ptr(),
+            options: options.as_ptr(),
+            threads: c_int::try_from(threads).unwrap_or(c_int::MAX),
+            bit_rate: i64::from(bit_rate),
         }
     }
 }
@@ -233,7 +235,7 @@ unsafe fn take_bytes(data: *mut u8, size: usize) -> Vec<u8> {
 }
 
 /// Verifies that the FFmpeg runtime provides and opens both encoders.
-pub(crate) fn require_codecs(video: &Encoder, audio: &Encoder) -> Result<()> {
+pub(crate) fn require_codecs(video: EncoderSpec, audio: EncoderSpec) -> Result<()> {
     let (video, audio) = (RawEncoder::new(video), RawEncoder::new(audio));
     // SAFETY: both descriptions point at static strings that outlive the call.
     check(unsafe { usv_require_codecs(&video, &audio) })
@@ -241,7 +243,7 @@ pub(crate) fn require_codecs(video: &Encoder, audio: &Encoder) -> Result<()> {
 
 /// Encodes `frames` RGB24 frames into a self-contained MP4 with `encoder`.
 pub(crate) fn encode_video_unit(
-    encoder: &Encoder,
+    encoder: EncoderSpec,
     rgb24: &[u8],
     frames: u32,
     height: u32,
@@ -276,7 +278,7 @@ pub(crate) fn encode_video_unit(
 /// Encodes interleaved stereo int16 samples into a self-contained MP4 with
 /// `encoder`.
 pub(crate) fn encode_audio_track(
-    encoder: &Encoder,
+    encoder: EncoderSpec,
     pcm: &[i16],
     samples: u32,
     rate: u32,
@@ -492,13 +494,16 @@ pub(crate) fn probe_media(data: &[u8], formats: &str, timeout_ms: i64) -> Result
     })
 }
 
-/// Decodes `clip` of the reference video `source` holds into `rgb24`, which
-/// must be exactly the clip's RGB24 frames. Returns the clip frames the video
-/// produced, fewer than the clip's when the video ends first. The file's
-/// offset is not moved.
+/// Decodes `frames` frames starting at `start_frame` (at `frame_rate` and `resolution`) of the
+/// reference video `source` holds into `rgb24`, which must be exactly the clip's RGB24 frames.
+/// Returns the clip frames the video produced, fewer than `frames` when the video ends first.
+/// The file's offset is not moved.
 pub(crate) fn decode_video(
     source: &std::fs::File,
-    clip: &crate::read::VideoClip,
+    frame_rate: u32,
+    start_frame: u32,
+    frames: u32,
+    resolution: (u32, u32),
     rgb24: &mut [u8],
 ) -> Result<u32> {
     let int = |value: u32, what: &str| {
@@ -515,11 +520,11 @@ pub(crate) fn decode_video(
     let code = unsafe {
         usv_decode_video(
             source.as_raw_fd(),
-            int(clip.frame_rate, "frame rate")?,
-            int(clip.start_frame, "start frame")?,
-            int(clip.frames, "frame count")?,
-            int(clip.resolution.0, "width")?,
-            int(clip.resolution.1, "height")?,
+            int(frame_rate, "frame rate")?,
+            int(start_frame, "start frame")?,
+            int(frames, "frame count")?,
+            int(resolution.0, "width")?,
+            int(resolution.1, "height")?,
             rgb24.as_mut_ptr(),
             rgb24.len(),
             &mut decoded,

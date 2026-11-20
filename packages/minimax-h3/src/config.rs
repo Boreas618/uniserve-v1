@@ -219,13 +219,13 @@ fn time_shift(value: f64, shift: f64) -> f64 {
 /// endpoint.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ScheduleConfig {
-    pub(crate) video_sigmas: Vec<f32>,
-    pub(crate) audio_sigmas: Vec<f32>,
+    video_sigmas: Vec<f32>,
+    audio_sigmas: Vec<f32>,
     /// The schedulers' shifts `(video, audio)`.
     pub(crate) shifts: (f32, f32),
     /// A parallel-decoding student's block boundaries on its fine grid, from zero to its
     /// interval count; empty for a network with one head per evaluation.
-    pub(crate) nodes: Vec<u32>,
+    nodes: Vec<u32>,
     /// The fixed point of both shifts on a parallel-decoding student's fine grid; one where
     /// there is no such grid.
     pub(crate) max_t: f32,
@@ -338,6 +338,34 @@ impl ScheduleConfig {
     /// The evaluations of the schedule.
     pub(crate) fn num_steps(&self) -> usize {
         self.video_sigmas.len().saturating_sub(1)
+    }
+
+    /// The `(sigma, sigma_next)` pair of the video trajectory at evaluation `step`.
+    pub(crate) fn video_step(&self, step: usize) -> (f32, f32) {
+        (self.video_sigmas[step], self.video_sigmas[step + 1])
+    }
+
+    /// The `(sigma, sigma_next)` pair of the audio trajectory at evaluation `step`.
+    pub(crate) fn audio_step(&self, step: usize) -> (f32, f32) {
+        (self.audio_sigmas[step], self.audio_sigmas[step + 1])
+    }
+
+    /// The `(video, audio)` sigma levels entering evaluation `step`.
+    pub(crate) fn step_sigmas(&self, step: usize) -> (f32, f32) {
+        (self.video_sigmas[step], self.audio_sigmas[step])
+    }
+
+    /// The video trajectory's `(index, sigma, sigma_next)` steps in schedule order.
+    pub(crate) fn video_steps(&self) -> impl Iterator<Item = (u32, f32, f32)> + '_ {
+        self.video_sigmas
+            .windows(2)
+            .zip(0u32..)
+            .map(|(pair, index)| (index, pair[0], pair[1]))
+    }
+
+    /// The interval count of a parallel-decoding schedule, or `None` for a single-head schedule.
+    pub(crate) fn parallel_intervals(&self) -> Option<u32> {
+        self.nodes.last().copied()
     }
 
     /// The levels `(video, audio)` a fresh draw is scaled to before the first evaluation: a
@@ -459,7 +487,7 @@ impl DenoiserConfig {
         };
 
         // Only a parallel-decoding schedule has more than one head, one for each interval.
-        let intervals = schedule.nodes.last().copied();
+        let intervals = schedule.parallel_intervals();
         if intervals != (transformer.output_heads > 1).then_some(transformer.output_heads) {
             return Err(Error::new(format!(
                 "{file} states {} output heads for a schedule of {intervals:?} parallel-decoding \

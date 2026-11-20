@@ -1,8 +1,9 @@
 //! The fields of `config.json` the model reads.
 
 use serde::Deserialize;
-use uniserve::nn::GatedDeltaConfig;
+use uniserve::nn::{GatedDeltaConfig, Rotary};
 use uniserve::ops::axes;
+use uniserve::prelude::{Error, Result};
 
 /// A Qwen3.8 Flash Next checkpoint's configuration (`Qwen4ExpConfig`), whose language model's
 /// fields are under `text_config`.
@@ -90,9 +91,47 @@ pub struct TextConfig {
 }
 
 impl TextConfig {
+    /// Checks that the declared layer types match `num_hidden_layers`.
+    pub fn validate(&self) -> Result<()> {
+        if self.layer_types.len() != self.num_hidden_layers {
+            return Err(Error::new(format!(
+                "{} layer types for {} layers",
+                self.layer_types.len(),
+                self.num_hidden_layers
+            )));
+        }
+        Ok(())
+    }
+
+    /// Each decoder layer's `(index, kind, ordinal, ple)`, where `ordinal` counts earlier layers
+    /// of the same kind and `ple` is its dense PLE layer id, if any.
+    pub fn layer_kinds(&self) -> Vec<(usize, LayerType, usize, Option<usize>)> {
+        let mut ordinals = [0usize; 2];
+        self.layer_types
+            .iter()
+            .enumerate()
+            .map(|(index, &kind)| {
+                let ordinal = ordinals[kind as usize];
+                ordinals[kind as usize] += 1;
+                (index, kind, ordinal, self.ple(index))
+            })
+            .collect()
+    }
+
     /// The channels of a head the rotary embedding turns.
     pub fn rotary_dim(&self) -> usize {
         (self.head_dim as f32 * self.rope_parameters.partial_rotary_factor) as usize
+    }
+
+    /// The number of M-RoPE coordinate axes.
+    pub fn mrope_axes(&self) -> usize {
+        self.rope_parameters.mrope_section.len()
+    }
+
+    /// The sectioned interleaved M-RoPE rotary table for this configuration.
+    pub fn rotary(&self) -> Result<Rotary> {
+        let rope = &self.rope_parameters;
+        Rotary::interleaved(rope.rope_theta, self.rotary_dim(), &rope.mrope_section)
     }
 
     /// The decoder layers of `kind`.

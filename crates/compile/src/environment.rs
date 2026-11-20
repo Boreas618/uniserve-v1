@@ -183,14 +183,11 @@ impl Environment {
                 String::from_utf8_lossy(&described.stderr).trim()
             )));
         }
-        let mut toolchain: Toolchain =
-            serde_json::from_slice(&described.stdout).map_err(|error| {
-                missing(format!(
-                    "{PROGRAM} printed no toolchain description: {error}"
-                ))
-            })?;
-        toolchain.identity = toolchain.digest();
-        Ok(toolchain)
+        Toolchain::from_json(&described.stdout).map_err(|error| {
+            missing(format!(
+                "{PROGRAM} printed no toolchain description: {error}"
+            ))
+        })
     }
 
     /// The command of a compile job: the environment's interpreter running the compile driver.
@@ -286,6 +283,14 @@ pub struct Toolchain {
 }
 
 impl Toolchain {
+    /// Parses a JSON toolchain description printed by the compile environment and computes its
+    /// [`Self::identity`].
+    fn from_json(bytes: &[u8]) -> std::result::Result<Self, serde_json::Error> {
+        let mut toolchain: Self = serde_json::from_slice(bytes)?;
+        toolchain.identity = toolchain.digest();
+        Ok(toolchain)
+    }
+
     /// What every module compiled through this environment is compiled by, as one digest: the
     /// compile driver, the kernel sources' shared library, the version of every compiler and
     /// library the environment describes, and its distributions. A build module may use any of

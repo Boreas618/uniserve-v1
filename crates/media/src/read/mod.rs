@@ -383,7 +383,14 @@ pub fn read_video(source: &std::fs::File, clip: &VideoClip, out: &mut [u8]) -> R
             "a reference video's rows disagree with its clip".to_owned(),
         ));
     }
-    let decoded = ffi::decode_video(source, clip, out)?;
+    let decoded = ffi::decode_video(
+        source,
+        clip.frame_rate,
+        clip.start_frame,
+        clip.frames,
+        clip.resolution,
+        out,
+    )?;
     if decoded != clip.frames {
         return Err(Error::Invalid(format!(
             "a reference video decoded to {decoded} frames, its clip states {}",

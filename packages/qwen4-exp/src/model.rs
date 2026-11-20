@@ -268,7 +268,7 @@ impl Qwen4Exp {
         if positions.shape().len() == 2 {
             return positions.reshape(&positions.shape());
         }
-        let axes = self.config.rope_parameters.mrope_section.len();
+        let axes = self.config.mrope_axes();
         let tokens = positions.len();
         let row = positions.reshape(&[1, tokens])?;
 
@@ -343,13 +343,7 @@ impl Model for Qwen4Exp {
         let config: Config = checkpoint.config()?;
         let text = config.text_config;
         let weights = checkpoint.weights().at("model").at("language_model");
-        if text.layer_types.len() != text.num_hidden_layers {
-            return Err(Error::new(format!(
-                "{} layer types for {} layers",
-                text.layer_types.len(),
-                text.num_hidden_layers
-            )));
-        }
+        text.validate()?;
 
         // The layers are split over tensor and expert ranks alone: the hyper-connected streams
         // and the recurrent scans read every row of a request on one stage. Over a tensor split
@@ -366,28 +360,22 @@ impl Model for Qwen4Exp {
 
         // A layer's ordinal counts the layers of its own kind before it: its layer of the
         // contexts its mixer reads.
-        let mut ordinals = [0usize; 2];
         let layers = text
-            .layer_types
-            .iter()
-            .enumerate()
-            .map(|(index, &kind)| {
-                let ordinal = &mut ordinals[kind as usize];
-                let layer = DecoderLayer::new(
+            .layer_kinds()
+            .into_iter()
+            .map(|(index, kind, ordinal, ple)| {
+                DecoderLayer::new(
                     &text,
                     weights.at("layers").at(index),
                     mesh,
-                    (kind, *ordinal, text.ple(index)),
+                    (kind, ordinal, ple),
                     format!("layers.{index}.mlp.experts"),
-                );
-                *ordinal += 1;
-                layer
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let embed_tokens =
             Embedding::vocab_parallel(weights.at("embed_tokens"), text.vocab_size, mesh.tensor)?;
         let element = embed_tokens.dtype().size();
-        let rope = &text.rope_parameters;
         // The key/value heads a rank holds: its share, or the one head its consecutive ranks
         // share when the split exceeds them. The gated delta layers' state is the rank's share
         // of their heads; the PLE windows and the rings are every rank's whole.
@@ -407,7 +395,7 @@ impl Model for Qwen4Exp {
                 text.vocab_size,
                 mesh.tensor,
             )?,
-            rotary: Rotary::interleaved(rope.rope_theta, text.rotary_dim(), &rope.mrope_section)?,
+            rotary: text.rotary()?,
             bytes: [
                 text.attention_bytes(kv_heads, element),
                 text.gated_delta_bytes(parts, element),

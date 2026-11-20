@@ -631,19 +631,17 @@ impl MinimaxH3 {
         let (video_velocity, audio_velocity) = velocities;
 
         // Each modality's velocity rows in its own order, and the Euler step of its latents.
-        let (sigma, sigma_next) = (schedule.video_sigmas[step], schedule.video_sigmas[step + 1]);
         let velocity =
             Transformer::unpatchify(&video_velocity.take(&video_places, 0)?, &video_dims)?;
         let (_, video) = batch.state.video.split();
-        let advanced = euler_step(video, &velocity, (sigma, sigma_next))?;
+        let advanced = euler_step(video, &velocity, schedule.video_step(step))?;
         video.slice_set(&advanced, 0, 0)?;
 
-        let (sigma, sigma_next) = (schedule.audio_sigmas[step], schedule.audio_sigmas[step + 1]);
         let velocity = audio_velocity
             .take(&audio_places, 0)?
             .reshape(&audio_shape)?;
         let (_, audio) = batch.state.audio.split();
-        let advanced = euler_step(audio, &velocity, (sigma, sigma_next))?;
+        let advanced = euler_step(audio, &velocity, schedule.audio_step(step))?;
         audio.slice_set(&advanced, 0, 0)?;
 
         Ok(Outputs::default())

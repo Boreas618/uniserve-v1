@@ -4,8 +4,9 @@ use std::ops::Range;
 
 use serde::Deserialize;
 use uniserve::mesh::DeviceMesh;
-use uniserve::nn::GatedDeltaConfig;
+use uniserve::nn::{GatedDeltaConfig, Rotary};
 use uniserve::ops::axes;
+use uniserve::prelude::{Error, Result};
 
 /// A Qwen3.6 checkpoint's configuration: Hugging Face's `Qwen3_5MoeConfig`, whose language
 /// model's fields are under `text_config`.
@@ -83,9 +84,51 @@ fn gated() -> bool {
 }
 
 impl TextConfig {
+    /// Checks that the declared layer types match `num_hidden_layers`.
+    pub fn validate(&self) -> Result<()> {
+        if self.layer_types.len() != self.num_hidden_layers {
+            return Err(Error::new(format!(
+                "{} layer types for {} layers",
+                self.layer_types.len(),
+                self.num_hidden_layers
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether decoder layer `layer` uses full attention.
+    pub fn is_full_attention(&self, layer: usize) -> bool {
+        self.layer_types[layer] == LayerType::FullAttention
+    }
+
+    /// Each held decoder layer's `(index, kind, ordinal)`, where `ordinal` counts earlier layers
+    /// of the same kind within `held`.
+    pub fn layer_kinds(&self, held: Range<usize>) -> Vec<(usize, LayerType, usize)> {
+        let mut ordinals = [0usize; 2];
+        self.layer_types[held.clone()]
+            .iter()
+            .zip(held)
+            .map(|(&kind, index)| {
+                let ordinal = ordinals[kind as usize];
+                ordinals[kind as usize] += 1;
+                (index, kind, ordinal)
+            })
+            .collect()
+    }
+
     /// The channels of a head the rotary embedding turns.
     pub fn rotary_dim(&self) -> usize {
         (self.head_dim as f32 * self.rope_parameters.partial_rotary_factor) as usize
+    }
+
+    /// The default and interleaved M-RoPE rotary tables for this configuration.
+    pub fn rotaries(&self) -> Result<(Rotary, Rotary)> {
+        let rope = &self.rope_parameters;
+        let dim = self.rotary_dim();
+        Ok((
+            Rotary::new(rope.rope_theta, dim)?,
+            Rotary::interleaved(rope.rope_theta, dim, &rope.mrope_section)?,
+        ))
     }
 
     /// The decoder layers of `kind` among `layers`.

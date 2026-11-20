@@ -353,6 +353,18 @@ impl Ring {
             .map(|(_, time, word)| Record::of(time, word))
             .collect()
     }
+
+    /// Claims this ring for exclusive writes if no thread currently holds it.
+    fn try_claim(&self) -> bool {
+        self.claimed
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Releases this ring so another thread may claim it.
+    fn release(&self) {
+        self.claimed.store(false, Ordering::Release);
+    }
 }
 
 /// `words` atomic words, zeroed.
@@ -373,7 +385,7 @@ impl Claim {
         let free = lock(&RINGS)
             .iter()
             .copied()
-            .find(|ring| ring.capacity() == THREAD_RECORDS && claim(ring));
+            .find(|ring| ring.capacity() == THREAD_RECORDS && ring.try_claim());
         let ring = match free {
             Some(ring) => {
                 ring.label(Label::None);
@@ -386,17 +398,10 @@ impl Claim {
     }
 }
 
-/// Claims `ring` if no thread writes it.
-fn claim(ring: &Ring) -> bool {
-    ring.claimed
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-}
-
 impl Drop for Claim {
     fn drop(&mut self) {
         if let Some(ring) = self.0.get() {
-            ring.claimed.store(false, Ordering::Release);
+            ring.release();
         }
     }
 }

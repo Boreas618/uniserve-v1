@@ -148,14 +148,14 @@ pub struct Qwen36 {
 }
 
 impl Qwen36 {
-    /// The model's embedding table, which a drafter reads too.
-    pub fn embedding(&self) -> &Embedding {
-        &self.embed_tokens
+    /// Embeds token ids with the model's embedding table, which a drafter shares.
+    pub fn embed_input_ids(&self, ids: &Tensor) -> Result<Tensor> {
+        self.embed_tokens.forward(ids)
     }
 
-    /// The model's head, which a drafter projects with too.
-    pub fn head(&self) -> &Head {
-        &self.lm_head
+    /// Projects the selected normalized hidden states into vocabulary logits, which a drafter shares.
+    pub fn project_logits(&self, hidden: &Tensor, selected: &Tensor) -> Result<Tensor> {
+        self.lm_head.forward(hidden, selected)
     }
 
     /// The batch's rotation factors, every layer's: of each token's position, `[tokens]`, or of
@@ -199,13 +199,7 @@ impl Model for Qwen36 {
         let config: Config = checkpoint.config()?;
         let text = &config.text_config;
         let weights = checkpoint.weights().at("model").at("language_model");
-        if text.layer_types.len() != text.num_hidden_layers {
-            return Err(Error::new(format!(
-                "{} layer types for {} layers",
-                text.layer_types.len(),
-                text.num_hidden_layers
-            )));
-        }
+        text.validate()?;
 
         // A recurrent scan reads every row of a request in order, so no member of a sequence
         // split holds a share of them.
@@ -222,24 +216,20 @@ impl Model for Qwen36 {
         // layer of the context its mixer reads.
         let pipeline = Pipeline::new(mesh.pipeline);
         let held = pipeline.layers(text.num_hidden_layers, |layer| {
-            text.layer_types[layer] == LayerType::FullAttention
+            text.is_full_attention(layer)
         })?;
-        let mut ordinals = [0usize; 2];
-        let layers = text.layer_types[held.clone()]
-            .iter()
-            .zip(held.clone())
-            .map(|(&kind, index)| {
-                let ordinal = &mut ordinals[kind as usize];
-                let layer = DecoderLayer::new(
+        let layers = text
+            .layer_kinds(held.clone())
+            .into_iter()
+            .map(|(index, kind, ordinal)| {
+                DecoderLayer::new(
                     text,
                     weights.at("layers").at(index),
                     mesh,
                     kind,
-                    *ordinal,
+                    ordinal,
                     format!("layers.{index}.mlp.experts"),
-                );
-                *ordinal += 1;
-                layer
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let embed_tokens =
@@ -255,13 +245,13 @@ impl Model for Qwen36 {
         let vision = VisionConfig::read(checkpoint, "config.json")?;
         let image_bytes = vision.out_hidden * element;
         let visual = VisionTower::new(vision, &checkpoint.weights().at("model").at("visual"))?;
-        let rope = &text.rope_parameters;
+        let (rotary, mrope) = text.rotaries()?;
 
         Ok(Self {
             lm_head: Head::vocab_parallel(head, text.vocab_size, mesh.tensor)?,
             norm: RmsNorm::centred(weights.at("norm"), text.rms_norm_eps)?,
-            rotary: Rotary::new(rope.rope_theta, text.rotary_dim())?,
-            mrope: Rotary::interleaved(rope.rope_theta, text.rotary_dim(), &rope.mrope_section)?,
+            rotary,
+            mrope,
             visual,
             kv_bytes: text.attention_bytes(held.clone(), mesh, element),
             gdn_bytes: text.gated_delta_bytes(held, mesh, element),

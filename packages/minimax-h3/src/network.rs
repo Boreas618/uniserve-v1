@@ -82,6 +82,41 @@ const INPUTS: [&str; 4] = ["to_q", "to_k", "to_v", "to_gate_compress"];
 /// The index of the compression gate among [`INPUTS`].
 const GATE: usize = 3;
 
+/// One interval of attended rows returning across the sequence axis, owning its send buffer until
+/// the in-flight all-to-all completes.
+struct ReturningInterval {
+    interval: std::ops::Range<usize>,
+    _payload: Tensor,
+    received: Tensor,
+    work: Work,
+}
+
+impl ReturningInterval {
+    /// Waits for this interval's exchange to complete, releases its send buffer, and returns
+    /// `(interval, received)`.
+    fn receive(self) -> Result<(std::ops::Range<usize>, Tensor)> {
+        self.work.wait()?;
+        drop(self._payload);
+        Ok((self.interval, self.received))
+    }
+}
+
+/// Input rows handed to [`Attention::start_exchanged`]: borrowed when pre-gathered across
+/// blocks, or owned when normalized locally so the temporary can be dropped before attention.
+enum InputRows<'a> {
+    Gathered(&'a Tensor),
+    Own(Tensor),
+}
+
+impl InputRows<'_> {
+    fn as_tensor(&self) -> &Tensor {
+        match self {
+            Self::Gathered(tensor) => tensor,
+            Self::Own(tensor) => tensor,
+        }
+    }
+}
+
 /// One block's attention: the projections of this rank's heads, the queries' and keys'
 /// normalization and rotation, the attention and the output projection.
 struct Attention {
@@ -389,6 +424,91 @@ impl Attention {
 
         self.return_rows(&attended)
     }
+
+    /// Starts sparse attention across a sequence split and returns the in-flight interval
+    /// exchanges whose received payloads are projected by [`Self::finish_exchanged`].
+    ///
+    /// Releases an owned local input tensor immediately after projecting Q/K/V/gate so its device
+    /// memory is freed before attention allocates temporaries.
+    fn start_exchanged(
+        &self,
+        input: InputRows<'_>,
+        own: usize,
+        factors: (&Tensor, &Tensor),
+        (tables, max_rows): (&[Tensor], usize),
+    ) -> Result<Vec<ReturningInterval>> {
+        let Mixer::Sparse(vsa) = &self.mixer else {
+            return Err(Error::new("a dense block returns its rows in one exchange"));
+        };
+        let [sizes, segments, keep] = tables else {
+            return Err(Error::new(
+                "a sparse attention reads the tiles' sizes, their segments and the kept tiles",
+            ));
+        };
+        let members = self.members();
+
+        // Under the exchange projection a projection's send buffer belongs to its exchange
+        // until it is waited for, so each is kept until then; the gate is projected last and
+        // travels beside the attention.
+        let mut sent = Vec::new();
+        let mut travelling: Option<Work> = None;
+        let mut projections = Vec::with_capacity(INPUTS.len());
+        let input_ref = input.as_tensor();
+        for index in 0..INPUTS.len() {
+            if self.projection == Projection::Gather {
+                projections.push(self.project(index, input_ref)?);
+                continue;
+            }
+
+            let send = self.member_blocks(index, input_ref)?;
+            let (received, work) = start_exchange(&send)?;
+            if let Some(previous) = travelling.replace(work) {
+                previous.wait()?;
+            }
+            sent.push(send);
+            projections.push(received);
+        }
+        drop(input);
+        let [query, key, value, gate]: [Tensor; 4] = projections
+            .try_into()
+            .map_err(|_| Error::new("a sparse block projects four inputs"))?;
+
+        let (fine, compressed) = vsa.attend(
+            (query, key, value),
+            factors,
+            (sizes, segments, keep),
+            max_rows,
+        )?;
+        if let Some(work) = travelling {
+            work.wait()?;
+        }
+        drop(sent);
+
+        // Every member's rows of this rank's heads leave in intervals of each owner's rows, one
+        // exchange after another. The composition folds one tile's compression into each kernel
+        // block of an owner's rows, so the intervals are whole blocks of rows the layout made
+        // whole blocks on every rank.
+        let intervals = return_intervals(own);
+        let mut returning = Vec::with_capacity(intervals.len());
+        for interval in intervals {
+            let payload = vsa.compose(&fine, &compressed, &gate, interval.clone(), members)?;
+            let (received, work) = start_exchange(&payload)?;
+            returning.push(ReturningInterval {
+                interval,
+                _payload: payload,
+                received,
+                work,
+            });
+        }
+        Ok(returning)
+    }
+
+    /// Merges one received return interval of `count` rows across sequence members and projects
+    /// it through the attention output projection.
+    fn finish_exchanged(&self, received: &Tensor, count: usize) -> Result<Tensor> {
+        let width = self.heads * self.head_dim;
+        self.output.forward(&self.merged(received, count, width)?)
+    }
 }
 
 /// Every rank's `rows` along `axis` of `ranks` ranks, `[rows, ...]` on each, in rank order:
@@ -484,98 +604,33 @@ impl Block {
         (table, rows): (&Tensor, &Tensor),
         hidden: &Tensor,
         factors: (&Tensor, &Tensor),
-        (tables, max_rows): (&[Tensor], usize),
-        (ahead, next): (Option<&mut Ahead>, Option<(&Block, &Tensor)>),
+        tables: (&[Tensor], usize),
+        (mut ahead, next): (Option<&mut Ahead>, Option<(&Block, &Tensor)>),
     ) -> Result<Tensor> {
-        let attention = &self.attention;
-        let Mixer::Sparse(vsa) = &attention.mixer else {
-            return Err(Error::new("a dense block returns its rows in one exchange"));
-        };
-        let [sizes, segments, keep] = tables else {
-            return Err(Error::new(
-                "a sparse attention reads the tiles' sizes, their segments and the kept tiles",
-            ));
-        };
         let own = hidden.len();
-        let members = attention.members();
-        let rank = attention.sequence.index as usize;
+        let rank = self.attention.sequence.index as usize;
 
         // The rows the projections read: the whole sequence's, once every gather of them has
         // arrived, or this rank's own under the exchange projection.
-        let own_input = match &ahead {
-            Some(_) => None,
-            None => Some(self.adaln.attention_input(table, rows, hidden)?),
-        };
-        let mut ahead = ahead;
-        let input = match (&mut ahead, &own_input) {
-            (Some(ahead), _) => {
-                for work in ahead.arriving.drain(..) {
-                    work.wait()?;
+        let returning = {
+            let input = match &mut ahead {
+                Some(ahead) => {
+                    for work in ahead.arriving.drain(..) {
+                        work.wait()?;
+                    }
+                    InputRows::Gathered(&ahead.sequence)
                 }
-                &ahead.sequence
-            }
-            (None, Some(own)) => own,
-            (None, None) => return Err(Error::new("a block reads no rows")),
+                None => InputRows::Own(self.adaln.attention_input(table, rows, hidden)?),
+            };
+            self.attention
+                .start_exchanged(input, own, factors, tables)?
         };
 
-        // Under the exchange projection a projection's send buffer belongs to its exchange
-        // until it is waited for, so each is kept until then; the gate is projected last and
-        // travels beside the attention.
-        let mut sent = Vec::new();
-        let mut travelling: Option<Work> = None;
-        let mut projections = Vec::with_capacity(INPUTS.len());
-        for index in 0..INPUTS.len() {
-            if attention.projection == Projection::Gather {
-                projections.push(attention.project(index, input)?);
-                continue;
-            }
-
-            let send = attention.member_blocks(index, input)?;
-            let (received, work) = start_exchange(&send)?;
-            if let Some(previous) = travelling.replace(work) {
-                previous.wait()?;
-            }
-            sent.push(send);
-            projections.push(received);
-        }
-        drop(own_input);
-        let [query, key, value, gate]: [Tensor; 4] = projections
-            .try_into()
-            .map_err(|_| Error::new("a sparse block projects four inputs"))?;
-
-        let (fine, compressed) = vsa.attend(
-            (query, key, value),
-            factors,
-            (sizes, segments, keep),
-            max_rows,
-        )?;
-        if let Some(work) = travelling {
-            work.wait()?;
-        }
-        drop(sent);
-
-        // Every member's rows of this rank's heads leave in intervals of each owner's rows, one
-        // exchange after another. The composition folds one tile's compression into each kernel
-        // block of an owner's rows, so the intervals are whole blocks of rows the layout made
-        // whole blocks on every rank.
-        let intervals = return_intervals(own);
-        let mut returning = Vec::with_capacity(intervals.len());
-        for interval in intervals {
-            let payload = vsa.compose(&fine, &compressed, &gate, interval.clone(), members)?;
-            let (received, work) = start_exchange(&payload)?;
-            returning.push((interval, payload, received, work));
-        }
-        drop((fine, compressed, gate));
-
-        let width = attention.heads * attention.head_dim;
         let mut outputs = Vec::with_capacity(returning.len());
-        for (interval, payload, received, work) in returning {
+        for returning in returning {
+            let (interval, received) = returning.receive()?;
             let (first, count) = (interval.start, interval.len());
-            work.wait()?;
-            drop(payload);
-            let update = attention
-                .output
-                .forward(&attention.merged(&received, count, width)?)?;
+            let update = self.attention.finish_exchanged(&received, count)?;
             drop(received);
 
             let interval_rows = rows.narrow(0, first, count)?;
@@ -1056,8 +1111,9 @@ pub(crate) fn levels(schedule: &ScheduleConfig, conditioned: bool) -> Vec<Vec<f3
 
     (0..steps)
         .map(|step| {
-            let video = time(schedule.video_sigmas[step]);
-            let mut row = vec![video, time(schedule.audio_sigmas[step])];
+            let (video_sigma, audio_sigma) = schedule.step_sigmas(step);
+            let video = time(video_sigma);
+            let mut row = vec![video, time(audio_sigma)];
             if conditioned {
                 row.extend([video.max(VISUAL_CONDITION_TIME), AUDIO_CONDITION_TIME]);
             }

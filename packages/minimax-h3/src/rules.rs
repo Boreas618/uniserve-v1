@@ -1319,16 +1319,15 @@ impl Video for MinimaxH3Pipeline {
                 self.tasks
             )));
         }
-        let sigmas = &denoiser.schedule.video_sigmas;
-        let count = sigmas.len().saturating_sub(1) as u32;
-        Ok(sigmas
-            .windows(2)
-            .zip(0..)
-            .map(|(pair, index)| Step {
+        let count = denoiser.schedule.num_steps() as u32;
+        Ok(denoiser
+            .schedule
+            .video_steps()
+            .map(|(index, sigma, sigma_next)| Step {
                 index,
                 count,
-                sigma: pair[0],
-                sigma_next: pair[1],
+                sigma,
+                sigma_next,
             })
             .collect())
     }

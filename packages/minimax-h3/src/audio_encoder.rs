@@ -295,10 +295,8 @@ impl AudioEncoder {
                 config.latents_std.len()
             )));
         }
-        let like = mean_proj.weight();
-        let statistic = |values: &[f32]| -> Result<Tensor> {
-            Tensor::host(values, &[channels])?.to_device(like)
-        };
+        let statistic =
+            |values: &[f32]| -> Result<Tensor> { mean_proj.device_tensor(values, &[channels]) };
 
         Ok(Self {
             input,

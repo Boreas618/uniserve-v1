@@ -118,6 +118,10 @@ impl Convolution {
         })
     }
 
+    fn device_tensor(&self, values: &[f32], shape: &[usize]) -> Result<Tensor> {
+        Tensor::host(values, shape)?.to_device(&self.weight)
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let [t, h, w] = self.stride;
         let config = format!("{t},{h},{w};0,0,0;1,1,1");
@@ -273,7 +277,7 @@ impl VideoEncoder {
         let conv_in = Convolution::new(&encoder.at("conv_in"), [1; 3])?;
         let channels = config.latent_channels;
         let statistic = |values: &[f32]| -> Result<Tensor> {
-            Tensor::host(values, &[channels, 1, 1, 1])?.to_device(&conv_in.weight)
+            conv_in.device_tensor(values, &[channels, 1, 1, 1])
         };
 
         Ok(Self {
