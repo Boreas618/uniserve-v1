@@ -78,11 +78,11 @@ hf download MiniMaxAI/MiniMax-H3 --revision <base_model_revision> \
 
 ## Start the server
 
-A server serves a deployment package ([Configuration](../configuration.md#package)): a crate whose `Cargo.toml` names the deployment and states the checkpoint, the server's options and the layout in `[package.metadata.uniserve]`. The crates of `configs/minimax_h3` state a checkpoint and a layout each; a deployment copies one into a directory of its own, gives it the deployment's name and adds its options beside the checkpoint. FastH3 text-to-video and keyframe requests:
+A server serves a deployment package ([Configuration](../configuration.md#package)): a crate whose `Cargo.toml` names the deployment, depends on the packages it is composed of and states the checkpoint, the server's options and the layout in `[package.metadata.uniserve]`. Every MiniMax-H3 deployment is composed of the interface crate `crates/uniserve` and the model package `packages/minimax-h3`, whose module serves the whole pipeline ([The MiniMax-H3 package](#the-minimax-h3-package)). The crates of `configs/minimax_h3` state both dependencies by their paths in the repository, a checkpoint and a layout each; a deployment copies one into a directory of its own, gives it the deployment's name, states its dependencies' paths from there and adds its options beside the checkpoint. FastH3 text-to-video and keyframe requests:
 
 ```bash
 cp -r configs/minimax_h3/ulysses4 fasth3
-sed -i -e 's/^name = .*/name = "fasth3"/' -e '/^served_model_name/a\
+sed -i -e 's/^name = .*/name = "fasth3"/' -e "s|\.\./\.\./\.\./|$PWD/|" -e '/^served_model_name/a\
 max_running_requests = 2\
 max_model_len = 2048\
 admin_config = { host = "0.0.0.0", port = 8000 }' fasth3/Cargo.toml
@@ -133,7 +133,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/capabilities | python -m json.too
 
 ### Deployments
 
-The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` whose `[package.metadata.uniserve]` states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.uniserve.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `rank-2/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
+The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` that depends on `crates/uniserve` and `packages/minimax-h3`, a `src/main.rs` that registers the package (`minimax_h3::register()`), and a `[package.metadata.uniserve]` that states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.uniserve.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `rank-2/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
 
 | Package | GPUs | Denoiser | Text encoder |
 | --- | --- | --- | --- |
@@ -182,7 +182,7 @@ The two-host packages list their hosts in `hosts`, the leader first, as `rank-1`
 ```bash
 # on rank-1, then on rank-2, from the repository root of each: the deployment's crate
 cp -r configs/minimax_h3/ulysses8-two-host fasth3-two-host
-sed -i -e 's/^name = .*/name = "fasth3-two-host"/' -e '/^served_model_name/a\
+sed -i -e 's/^name = .*/name = "fasth3-two-host"/' -e "s|\.\./\.\./\.\./|$PWD/|" -e '/^served_model_name/a\
 max_running_requests = 2\
 admin_config = { host = "0.0.0.0", port = 8000 }' fasth3-two-host/Cargo.toml
 uniserve serve fasth3-two-host
@@ -276,7 +276,7 @@ Every request generates one video.
 
 ## The MiniMax-H3 package
 
-MiniMax-H3 is also a model package, `packages/minimax-h3`: a library crate whose `register` registers its `Model` for the pipeline class `MiniMaxH3ModularPipeline`. A deployment that composes it computes every stage of the pipeline in its module instead of the engine's own family ([Model packages](../architecture.md#model-packages)):
+MiniMax-H3 and its FastH3 students are the model package `packages/minimax-h3`, a library crate whose `register` registers, for the pipeline class `MiniMaxH3ModularPipeline`, its model and the rules of its pipeline (`uniserve::register::video`). Every deployment of `configs/minimax_h3` composes it, and the engine serves the class with what the module states; the engine holds no MiniMax-H3 code ([Model packages](../architecture.md#model-packages)). A deployment of it on one GPU:
 
 ```toml
 # fasth3/Cargo.toml
@@ -322,7 +322,20 @@ fn main() {
 }
 ```
 
-The model reads its checkpoint itself: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 student's `fastvideo_inference.json` (a DMD ladder or a parallel-decoding block grid, and its attention, dense or video sparse); the base release runs its 50-point grid. The checkpoint a rank opens presents the network it denoises with (`transformer`, or `transformer_ref` for `ref2va`), an export's components from the base release it continues, and an adapter's contract from the adapter's directory, whose edits are fused into the network's weights as they are read ([FastH3 adapters](#fasth3-adapters)). A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the functions a request computes in turn and their calls: `encode`, `condition` (the latent preparation), the schedule's `denoise` steps, `decode_audio` and one `decode_video` per media unit; the scheduler plans the request's calls from these answers. Its `forward` computes the function each call of the pipeline names:
+The rules (`MinimaxH3Pipeline`, the package's `uniserve::video::Video`) state the pipeline to the engine:
+
+| Rule | States |
+| --- | --- |
+| Composition | Which source holds each component: the checkpoint, the base release an export continues (the `base_model_revision` of its `fastvideo_inference.json`) for the components the export omits, and an adapter whose edits are fused into `transformer`; and the precision each component's projections are read in under the deployment's `quantization` or a packed ModelOpt export's manifest ([Precision](#precision)) |
+| Pipeline | The phases, the products they pass and the blocks: `text_encoder`, `transformer`, `transformer_ref`, `video_decoder`, `audio_decoder` and `latent_encoder`, each with the components its ranks compute with, so a rank reads the weights of its own blocks alone |
+| Tasks and capacities | The kinds of request the placed network serves (`t2va` and `fl2va` on `transformer`, `ref2va` on `transformer_ref`), the resolutions, the timelines a duration admits, the rows a condition set takes and the largest references a layout holds |
+| Layout and schedule | A request's packed layout, its denoising steps (the base release's 50-point grid, a student's DMD ladder or parallel-decoding block grid) and its condition pieces |
+| Media | The pixel and audio formats conditions are read in, the vision tokens and patch grid of an image or a video, the clip windows the decoders read and the splices that fade a clip against its predecessor |
+| Description | What request processing binds the placed denoiser's video processor with |
+
+The rules run in an instance of the module of their own over the composed checkpoint's files and read no weight; request-level facts that request processing also states (the output clock, the frame and resolution rules, the reference limits) come from `processing::minimax_h3`, so both sides apply one statement.
+
+The model reads its checkpoint itself, each component from the source the composition names: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 student's `fastvideo_inference.json` (a DMD ladder or a parallel-decoding block grid, and its attention, dense or video sparse); the base release runs its 50-point grid. The checkpoint a rank opens presents the network it denoises with (`transformer`, or `transformer_ref` for `ref2va`), an export's components from the base release it continues, and an adapter's contract from the adapter's directory, whose edits are fused into the network's weights as they are read ([FastH3 adapters](#fasth3-adapters)). A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the functions a request computes in turn and their calls: `encode`, `condition` (the latent preparation), the schedule's `denoise` steps, `decode_audio` and one `decode_video` per media unit; the scheduler plans the request's calls from these answers. Its `forward` computes the function each call of the pipeline names:
 
 | Function | Computes |
 | --- | --- |
@@ -336,7 +349,7 @@ The model reads its checkpoint itself: the network's `transformer/config.json`, 
 | `decode_audio` | The track's waveform from the BigVGAN vocoder |
 | `splice` | A decoded clip's runs on the timeline, its first frames faded against its predecessor |
 
-A deployment of the package serves every request and checkpoint of the table above: text-to-video (`t2va`), keyframe (`fl2va`) and reference (`ref2va`) requests, on the base release's `transformer` and `transformer_ref`, the FastH3 DMD students, the OmniRef exports (their 128-row tiles of 4 latent frames by 4 by 8 tokens, their parallel-decoding block grid) and an adapter fused over the base release. Each component reads its weights in the representation the deployment's `quantization` or a packed ModelOpt export declares for it ([Precision](#precision)): a projection whose representation encodes its weight is loaded by the engine as that projection, and the package's product over it is the engine's FP8 or NVFP4 product. A deployment that splits the network (Ulysses, an all-gather degree, a tensor or layer split) or its text encoder over ranks is refused when the rank loads.
+A deployment of the package serves every request and checkpoint of the table above: text-to-video (`t2va`), keyframe (`fl2va`) and reference (`ref2va`) requests, on the base release's `transformer` and `transformer_ref`, the FastH3 DMD students, the OmniRef exports (their 128-row tiles of 4 latent frames by 4 by 8 tokens, their parallel-decoding block grid) and an adapter fused over the base release, in every layout of `configs/minimax_h3`: the network split over a Ulysses group, an all-gather degree, a tensor or a layer split, and the text encoder over a tensor split. Each component reads its weights in the representation the deployment's `quantization` or a packed ModelOpt export declares for it ([Precision](#precision)): a projection whose representation encodes its weight is loaded by the engine as that projection, and the package's product over it is the engine's FP8 or NVFP4 product.
 
 ## Precision
 

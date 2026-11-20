@@ -941,9 +941,9 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
         }];
         config
     };
-    // Both groups serve parts of MiniMax-H3's pipeline, whose video decoder block they place.
+    // Both groups serve parts of a video pipeline, whose video decoder block they place.
     let media = |phase: Phase| Capacity {
-        pipeline: Some(models::minimax_h3::family::pipeline()),
+        pipeline: Some(testkit::layouts::pipeline()),
         ..serving(phase)
     };
     let decoder = (

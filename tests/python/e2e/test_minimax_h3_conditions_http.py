@@ -123,7 +123,8 @@ def _serve(
                 "media_config": {"directory": str(inputs)},
             },
             options,
-        )
+        ),
+        **packages.minimax_h3(repository),
     )
 
 

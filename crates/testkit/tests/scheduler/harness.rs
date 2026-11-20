@@ -81,13 +81,13 @@ pub(crate) const STEPS: u32 = 4;
 /// (`Capacity::latent_seed`), which keys the trajectories it stores.
 pub(crate) const LATENT_SEED: u64 = 0x5eed;
 
-/// The media pipeline a video deployment's groups serve and state (`Capacity::pipeline`):
-/// MiniMax-H3's, as its family declares it. Its phases are every phase of a video request, which
+/// The media pipeline a video deployment's groups serve and state (`Capacity::pipeline`), of the
+/// blocks the engine's media layouts place. Its phases are every phase of a video request, which
 /// a video deployment of one group serves; its products are the classes a session states between
 /// the encoder outputs and the stored trajectories, which the scheduler finds as the classes just
 /// before the stored trajectories'.
 pub(crate) fn pipeline() -> uniserve::video::Pipeline {
-    models::minimax_h3::family::pipeline()
+    testkit::layouts::pipeline()
 }
 
 /// The raster and timeline of every video request of the harness, which the denoising shapes of a

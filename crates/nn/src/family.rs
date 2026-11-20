@@ -44,7 +44,6 @@ use tensor::DType;
 use crate::capability::{ConditionShape, Decoder, Denoiser, Encoder, MediaFormat, Splicer};
 use crate::collective::Split;
 use crate::quantization::Declaration;
-use crate::vae::Tiling;
 use crate::{Checkpoint, Result, Sources, WeightLoader};
 
 pub use uniserve::video::{
@@ -295,12 +294,6 @@ pub struct VideoPlacement {
     pub dtype: DType,
     /// The rows execution sizes the denoiser's layouts for.
     pub capacity: LayoutCapacity,
-    /// The spatial tiles the VAEs encode and decode a raster in.
-    pub tiling: Tiling,
-    /// The seed the condition encoder samples a condition's posterior under: the deployment's
-    /// and not the request's, so a condition encodes to the same latent whatever a request's
-    /// seed draws.
-    pub posterior_seed: u64,
 }
 
 /// The collective axes of a partitioned denoiser's forward, in the order execution states their
@@ -387,15 +380,6 @@ impl DenoiserSplit {
     /// holds.
     pub const fn sequence(&self) -> Split {
         self.gather.nest(self.ulysses.split)
-    }
-
-    /// The blocks of a stack of `blocks` this rank's stage holds, as `first..end`.
-    pub const fn stage_blocks(&self, blocks: u32) -> std::ops::Range<u32> {
-        let (stages, stage) = (self.layers.size(), self.layers.rank());
-        let (share, extra) = (blocks / stages, blocks % stages);
-        let first = stage * share + if stage < extra { stage } else { extra };
-        let count = share + if stage < extra { 1 } else { 0 };
-        first..first + count
     }
 }
 

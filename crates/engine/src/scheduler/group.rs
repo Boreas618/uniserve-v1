@@ -492,10 +492,9 @@ mod tests {
         }
     }
 
-    /// The media pipeline of the video groups of the cases: MiniMax-H3's, as its family declares
-    /// it.
+    /// The media pipeline of the video groups of the cases.
     fn pipeline() -> uniserve::video::Pipeline {
-        models::minimax_h3::family::pipeline()
+        testkit::layouts::pipeline()
     }
 
     /// Workers that state `phases`, each served by a stage of `rows` requests, over 8 slots; a

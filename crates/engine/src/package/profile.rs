@@ -954,25 +954,26 @@ const FASTH3_8_STEP: Release = Release {
     revision: "3da2ddfe1954d9cda4c05b643dc0f26007a655c5",
 };
 
-/// A video scheduler's model: the MiniMax-H3 package, opened over the pipeline its family
-/// composes from `release`'s sources, as a video deployment's scheduler opens it
-/// (`package::Next`), names a request's functions in turn with their calls, `steps` denoising
-/// steps among them, until it ends the request.
+/// A video scheduler's model: the MiniMax-H3 package, opened over the pipeline the family the
+/// engine makes of the package composes from `release`'s sources, as a video deployment's
+/// scheduler opens it (`package::Next`), names a request's functions in turn with their calls,
+/// `steps` denoising steps among them, until it ends the request.
 fn video_functions(release: Release, steps: u32) {
-    let registry = nn::family::Registry::new(models::FAMILIES.iter().copied()).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/deployments/minimax-h3");
+    let deployment = proto::config::Package {
+        directory: root.to_string_lossy().into_owned(),
+        digest: String::new(),
+    };
     let source = release.snapshot();
-    let family = crate::process::family::resolve(&registry, &source).unwrap();
+    let family = super::pipeline::family(&deployment, &source)
+        .unwrap_or_else(|error| panic!("{release}: {error}"))
+        .expect("the package registers the pipeline's model");
     let nn::family::Model::Video(video) = family.model else {
         panic!("{release} is no video pipeline");
     };
     let (checkpoint, _) = video
         .open(&release.sources(), &Default::default())
         .unwrap_or_else(|error| panic!("{release}: {error}"));
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/deployments/minimax-h3");
-    let deployment = proto::config::Package {
-        directory: root.to_string_lossy().into_owned(),
-        digest: String::new(),
-    };
     let module = super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"));
     let mut next = super::Next::open(Some(&module), Arc::new(checkpoint))
         .unwrap_or_else(|error| panic!("{release}: {error}"))

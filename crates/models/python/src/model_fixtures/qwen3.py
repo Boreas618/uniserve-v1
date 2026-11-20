@@ -1,4 +1,4 @@
-"""Generates the reference vectors of the qwen3 family's tests.
+"""Generates the tiny Qwen3 checkpoints the engine's tests load.
 
 Each fixture is a tiny random checkpoint (`model/config.json` and
 `model/model.safetensors`, FP32) and the outputs the reference implementation
@@ -16,9 +16,6 @@ computes from it (`reference.safetensors`), under `--out`:
   `Qwen3_5MoeDecoderLayer` and `Qwen3_5MoeRMSNorm`, and the layer's
   `(hidden, residual)` pair is the sum transformers' layer returns. Nothing
   else differs: no device string, no arithmetic.
-- `qwen3_vl`: transformers' `Qwen3VLModel` with DeepStack features, the model
-  a pipeline uses as its text encoder, whole and truncated before its final
-  norm.
 
 The reference is the Transformers release of this project's `reference`
 dependency group. The generator draws from `--seed` and runs on `--device`
@@ -40,8 +37,6 @@ from transformers import (
     Qwen3_5MoeForConditionalGeneration,
     Qwen3MoeConfig,
     Qwen3MoeForCausalLM,
-    Qwen3VLConfig,
-    Qwen3VLModel,
 )
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeDecoderLayer,
@@ -394,109 +389,9 @@ def qwen3_5_moe(out: Path, device: torch.device, seed: int) -> None:
     write(out, "qwen3_5_moe", config, weights, reference, processor=True)
 
 
-def qwen3_vl(out: Path, device: torch.device, seed: int) -> None:
-    """Qwen3-VL: a prompt with an image and a video through `Qwen3VLModel`."""
-    text = {
-        "vocab_size": 32,
-        "hidden_size": 16,
-        "intermediate_size": 32,
-        "num_hidden_layers": 3,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": 8,
-        "hidden_act": "silu",
-        "max_position_embeddings": 64,
-        "rms_norm_eps": 1e-6,
-        "attention_bias": False,
-        "rope_parameters": {
-            "mrope_interleaved": True,
-            "mrope_section": [2, 1, 1],
-            "rope_theta": 10000.0,
-            "rope_type": "default",
-        },
-    }
-    vision = {
-        "depth": 2,
-        "hidden_size": 8,
-        "intermediate_size": 16,
-        "num_heads": 2,
-        "hidden_act": "gelu_pytorch_tanh",
-        "in_channels": 3,
-        "patch_size": 2,
-        "temporal_patch_size": 2,
-        "spatial_merge_size": 2,
-        "out_hidden_size": 16,
-        "num_position_embeddings": 16,
-        "deepstack_visual_indexes": [0, 1],
-    }
-    config = {
-        "text_config": text,
-        "vision_config": vision,
-        "image_token_id": IMAGE_TOKEN,
-        "video_token_id": VIDEO_TOKEN,
-    }
-    model = Qwen3VLModel(Qwen3VLConfig(**config)).eval().to(device)
-    randomize(model, seed + 4)
-    weights = {
-        f"model.{name}": value for name, value in model.state_dict().items()
-    }
-
-    # Two text tokens, an image of six merged rows, a text token, and a
-    # video of two time steps of two merged rows, each behind its timestamp.
-    image_grid, video_grid = [1, 4, 6], [2, 2, 4]
-    ids = token_ids(15, seed + 40).to(device)
-    ids[0, 2:8] = IMAGE_TOKEN
-    ids[0, 9:11] = VIDEO_TOKEN
-    ids[0, 12:14] = VIDEO_TOKEN
-    kinds = (ids == IMAGE_TOKEN).int() + 2 * (ids == VIDEO_TOKEN).int()
-
-    tubelet = 3 * 2 * 2 * 2
-    image = pixels(image_grid, tubelet, seed + 41).to(device)
-    video = pixels(video_grid, tubelet, seed + 42).to(device)
-    image_grid_thw = torch.tensor([image_grid], device=device)
-    inputs = {
-        "input_ids": ids,
-        "pixel_values": image,
-        "image_grid_thw": image_grid_thw,
-        "pixel_values_videos": video,
-        "video_grid_thw": torch.tensor([video_grid], device=device),
-        "mm_token_type_ids": kinds,
-    }
-
-    reference = {
-        "prompt.ids": ids[0],
-        "image.pixels": image,
-        "video.pixels": video,
-    }
-    with torch.no_grad():
-        # The tower's rows of the image: its merged features, then each
-        # DeepStack feature, side by side as vLLM's tower returns them
-        # (vLLM's `qwen3_vl.py#L905-L906` at the revision `MultiTokenPredictor`
-        # cites).
-        tower = model.visual(image, grid_thw=image_grid_thw)
-        reference["image.features"] = torch.cat(
-            [tower.pooler_output, *tower.deepstack_features], dim=1
-        )
-
-        encoded = model(**inputs).last_hidden_state[0]
-        reference["prompt.encoded"] = encoded
-
-        # A pipeline reads the state after a prefix of the layers, before
-        # the final norm.
-        truncated = copy.deepcopy(model)
-        truncated.language_model.layers = truncated.language_model.layers[:2]
-        truncated.language_model.config.num_hidden_layers = 2
-        truncated.language_model.norm = nn.Identity()
-        state = truncated(**inputs).last_hidden_state[0]
-        reference["prompt.truncated"] = state
-
-    config["architectures"] = ["Qwen3VLForConditionalGeneration"]
-    write(out, "qwen3_vl", config, weights, reference, processor=True)
-
-
 def main() -> None:
     arguments = run.options(__doc__.splitlines()[0], seed=0)
-    for fixture in (qwen3_moe, qwen3_5_moe, qwen3_vl):
+    for fixture in (qwen3_moe, qwen3_5_moe):
         fixture(arguments.out, arguments.device, arguments.seed)
 
 

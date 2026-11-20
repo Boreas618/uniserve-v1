@@ -15,8 +15,8 @@ that continues it:
   denoises the steps left;
 - by an epoch change whose denoising computes the same (a change of the
   room of the main process's media pool, ``worker_config.host_queue_depth``,
-  which starts a new epoch, applied with ``uniserve serve`` run again): the switch
-  promotes the target and drains the serving engine with the deadline of
+  which starts a new epoch, applied with ``uniserve serve`` run again): the
+  switch promotes the target and drains the serving engine with the deadline of
   zero its package states (``update_config.drain_s``), which ends the
   request in flight at its next step boundary with its trajectory saved; the
   daemon resubmits it to the target, which restores it and continues
@@ -74,7 +74,7 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, assets, client, media
+from uniserve_testing import admin, assets, client, media, packages
 from uniserve_testing.deployments import Deployments
 from uniserve_testing.packages import merged
 from uniserve_testing.servers import Server
@@ -155,10 +155,11 @@ def _layout(
 
 
 def _serve(
-    deployments: Deployments, layout: dict[str, Any]
+    deployments: Deployments, repository: Path, layout: dict[str, Any]
 ) -> AbstractContextManager[Server]:
-    """The deployment `layout` places, admitting one request of up to
-    :data:`SECONDS` at :data:`SIZE`.
+    """The deployment of the MiniMax-H3 package in the tree `repository`
+    that `layout` places, admitting one request of up to :data:`SECONDS` at
+    :data:`SIZE`.
     """  # noqa: D205
     return deployments.serve(
         merged(
@@ -178,7 +179,8 @@ def _serve(
             },
             UPDATES,
             layout,
-        )
+        ),
+        **packages.minimax_h3(repository),
     )
 
 
@@ -256,8 +258,9 @@ def _change_under_a_denoising_request(
 @pytest.mark.gpus(2)
 def test_a_preempted_video_request_continues_its_trajectory_exactly(
     deployments: Deployments,
+    repository: Path,
 ) -> None:
-    with _serve(deployments, _layout()) as server:
+    with _serve(deployments, repository, _layout()) as server:
         reference = _reference(server)
 
         # A sleep preempts the request at a step boundary; the wake resumes
@@ -285,9 +288,11 @@ def test_a_preempted_video_request_continues_its_trajectory_exactly(
 
 @pytest.mark.gpus(2)
 def test_a_video_request_continues_under_another_parallel_configuration(
-    deployments: Deployments, tmp_path: Path
+    deployments: Deployments, repository: Path, tmp_path: Path
 ) -> None:
-    with _serve(deployments, _layout(fraction=CHANGE_FRACTION)) as server:
+    with _serve(
+        deployments, repository, _layout(fraction=CHANGE_FRACTION)
+    ) as server:
         reference = _reference(server)
 
         # The drain ends the Ulysses-2 epoch's request at a step boundary, as

@@ -27,6 +27,9 @@ import tomli_w
 #: The package's manifest.
 MANIFEST = "Cargo.toml"
 
+#: The package's lock file: the versions its dependencies resolve at.
+LOCK = "Cargo.lock"
+
 #: A configuration tree: what a package's ``[package.metadata.uniserve]``
 #: states.
 Config = Mapping[str, Any]
@@ -34,6 +37,10 @@ Config = Mapping[str, Any]
 #: The ``main`` of a package that registers nothing: every package it runs
 #: is built in.
 EMPTY_MAIN = "fn main() {}\n"
+
+#: The ``main`` of a deployment of the MiniMax-H3 package, which registers
+#: its model and its pipeline's rules for ``MiniMaxH3ModularPipeline``.
+MINIMAX_H3_MAIN = "fn main() {\n    minimax_h3::register();\n}\n"
 
 
 def merged(*configs: Config) -> dict[str, Any]:
@@ -95,6 +102,30 @@ def manifest(
     return tomli_w.dumps(tree)
 
 
+def minimax_h3(repository: Path) -> dict[str, Any]:
+    """What a deployment of MiniMax-H3 is composed of, as :func:`write` and
+    ``Deployments.serve`` take it: the interface crate and the tree's
+    ``packages/minimax-h3`` as its ``dependencies``, the ``main`` that
+    registers the package (:data:`MINIMAX_H3_MAIN`), and the tree's lock
+    file as its ``lock``, so that the deployment's registry dependencies
+    resolve offline at the versions the tree builds with.
+    """  # noqa: D205
+    return {
+        "dependencies": {
+            "minimax-h3": {"path": str(repository / "packages" / "minimax-h3")},
+            "uniserve": {"path": str(repository / "crates" / "uniserve")},
+        },
+        "main": MINIMAX_H3_MAIN,
+        "lock": repository / LOCK,
+    }
+
+
+def dependencies(package: Path) -> dict[str, Any]:
+    """The ``[dependencies]`` of the package in the directory `package`."""
+    tree = tomllib.loads((package / MANIFEST).read_text())
+    return dict(tree.get("dependencies", {}))
+
+
 def read(package: Path) -> dict[str, Any]:
     """The options of the package in the directory `package`."""
     tree = tomllib.loads((package / MANIFEST).read_text())
@@ -108,12 +139,15 @@ def write(
     *,
     dependencies: Mapping[str, Any] | None = None,
     main: str | None = None,
+    lock: Path | None = None,
 ) -> Path:
     """Write the package of `config`'s options into the directory
     `package`, created when missing, its name the directory's: its
-    manifest, with `dependencies` as its ``[dependencies]`` when given, and
-    its ``src/main.rs``, `main` when given and kept as it is otherwise. The
-    directory.
+    manifest, with `dependencies` as its ``[dependencies]`` when given, its
+    ``src/main.rs``, `main` when given and kept as it is otherwise, and its
+    lock file, a copy of the file `lock` when given. Cargo keeps the
+    versions a lock states for the dependencies the package has and drops
+    its other entries. The directory.
     """  # noqa: D205
     package.mkdir(parents=True, exist_ok=True)
     stated = dependencies
@@ -126,6 +160,8 @@ def write(
     if main is not None or not source.exists():
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text(main if main is not None else EMPTY_MAIN)
+    if lock is not None:
+        (package / LOCK).write_text(lock.read_text())
     return package
 
 

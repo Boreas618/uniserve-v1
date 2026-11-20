@@ -27,6 +27,8 @@ media.workspace = true
 service.workspace = true
 storage.workspace = true
 storage-server.workspace = true
+# The video pipeline the media layouts place blocks of (`layouts::pipeline`).
+uniserve.workspace = true
 # The policy's parameters and limits; a test engine's policy module is loaded with the
 # engine's own policy host (`engine::scheduler::policy`).
 scheduling.workspace = true
@@ -48,11 +50,7 @@ wasmtime.workspace = true
 [dev-dependencies]
 # The step values a scheduler of the harness reads at every step, which a case replaces.
 arc-swap.workspace = true
-# The media pipeline a video deployment's groups state: MiniMax-H3's, as its family declares it
-# (`uniserve::video::Pipeline`).
-models.workspace = true
 nn.workspace = true
-uniserve.workspace = true
 # The scheduler's records in a case's output, filtered by `RUST_LOG`: its step trace.
 tracing-subscriber.workspace = true
 # The deployment module the scheduler's suite builds its schedule from.

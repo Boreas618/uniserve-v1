@@ -1908,9 +1908,9 @@ mod tests {
             ..BlockConfig::parallel(vec![0, 1])
         };
         config.blocks.insert("video_decoder".to_owned(), decoder);
-        // The group serves MiniMax-H3's pipeline, whose blocks it places.
+        // The group serves a video pipeline, whose blocks it places.
         let mut capacity = served.capacity.clone();
-        capacity.pipeline = Some(models::minimax_h3::family::pipeline());
+        capacity.pipeline = Some(testkit::layouts::pipeline());
         scheduler.groups[0] =
             crate::scheduler::WorkerGroup::new(config, capacity, served.layout.clone()).unwrap();
         scheduler.requests.insert(RequestId(1), video(1));

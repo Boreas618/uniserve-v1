@@ -1,21 +1,17 @@
-//! The model families, one module each, as vLLM's or candle's model files hold them: the
-//! configuration read from a checkpoint, a module tree whose `forward`s compose tensor operations
-//! and [`nn`] modules, the checkpoint's names, and the family values execution loads and request
-//! processing serves.
+//! The model families the engine executable registers: each family's value, its request side
+//! and the model execution loads for it ([`nn::family::Family`]).
 //!
-//! - [`qwen3`]: the Qwen3-VL encoder and vision tower, and the Qwen text families' registrations,
-//!   whose causal language models are the base's built-in model packages;
-//! - [`minimax_h3`]: MiniMax-H3 and FastH3, whose text encoder is [`qwen3`]'s Qwen3-VL model.
+//! - [`qwen3`]: the Qwen text families' registrations, whose causal language models are the
+//!   base's built-in model packages.
+//!
+//! MiniMax-H3 and FastH3 are the package `packages/minimax-h3`, whose family the engine makes of
+//! the deployment's module.
 //!
 //! The development feature `fixtures` adds the module `fixtures`, the paths of the tiny
-//! checkpoints this crate's tests hold, for the tests of the crates that serve them.
-//!
-//! A family owns no device, stream, buffer, scheduler or request state (`AGENTS.md`, Model
-//! Library Boundary): the crate depends on `nn`, the tensor library and `processing` only.
+//! checkpoints this crate holds, for the tests of the crates that serve them.
 
 #[cfg(feature = "fixtures")]
 pub mod fixtures;
-pub mod minimax_h3;
 pub mod qwen3;
 
 /// Every model family this library holds, the one registration of them: the engine executable
@@ -26,7 +22,6 @@ pub const FAMILIES: &[nn::family::Family] = &[
     qwen3::family::FAMILY,
     qwen3::family::HYBRID_FAMILY,
     qwen3::family::QWEN4_EXP_FAMILY,
-    minimax_h3::family::FAMILY,
 ];
 
 #[cfg(test)]

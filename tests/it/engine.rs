@@ -703,6 +703,7 @@ fn media_two_host_launch(
     let config = &mut launch.engine_config;
     config.model.model = checkpoint.to_string_lossy().into_owned();
     config.model.max_model_len = 256;
+    config.package = Some(testkit::layouts::package());
     config.parallel.engine_host = "rank-0".to_owned();
     config.parallel.worker_groups = groups;
     config.video = proto::config::VideoConfig {

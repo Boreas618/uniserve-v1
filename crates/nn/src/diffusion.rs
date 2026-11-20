@@ -1,16 +1,10 @@
-//! Flow-matching schedules, the solver formulas a diffusion trajectory advances with, and the
-//! sinusoidal embedding of a time.
+//! The solver formulas a flow-matching trajectory advances with, and the sinusoidal embedding of
+//! a time.
 //!
-//! A schedule is host arithmetic over a checkpoint's fixed statement: the sigma points one
-//! modality's trajectory visits, from its noise level down to the clean endpoint `0`. A model
-//! states them to execution as [`Step`]s ([`steps`]), and each step's forward computes the solver
-//! formula on the latents:
+//! A model states its schedule to execution as [`Step`]s, and each step's forward computes the
+//! solver formula on the latents:
 //!
 //! ```text
-//! time_shift(u, s)   s u / (1 + (s − 1) u)                      the rectified-flow time shift
-//! uniform_sigmas     u_i = linspace(1, 0, points);  sigma_i = time_shift(u_i) in FP32, deduplicated
-//! ladder_sigmas      u_i = rung_i / train_steps in FP64;  sigma_i = time_shift(u_i) in FP64,
-//!                    rounded once to FP32, then the clean endpoint 0
 //! euler_step         x + v · (sigma_i − sigma_{i+1})
 //! scale_noise        x + x · (sigma − 1)                        a fresh draw at the first level
 //! add_noise          t · x + (1 − t) · noise                    a condition's anchor
@@ -19,12 +13,8 @@
 //!
 //! ## Precision
 //!
-//! The precision of each grid is the released schedulers' and is part of the result: the uniform
-//! grid evaluates its shift in FP32 (the released grid is an FP32 tensor), the ladder in FP64
-//! with one rounding at the end. Consecutive equal FP32 values of a uniform grid collapse into
-//! one point, as `torch.unique_consecutive` collapses them; a ladder keeps one point per rung,
-//! because each rung is one trained evaluation. Every solver formula forms its products and its
-//! sum in FP32 and rounds once into the sample's element type.
+//! Every solver formula forms its products and its sum in FP32 and rounds once into the sample's
+//! element type.
 //!
 //! ## Host values in a step
 //!
@@ -40,104 +30,6 @@ use crate::error::{Error, Result};
 
 /// The base of the sinusoidal embedding's frequencies: `10000^(−i / half)`.
 const MAX_PERIOD: f32 = 10_000.0;
-
-/// The rectified-flow time shift `s u / (1 + (s − 1) u)`, evaluated in `T`.
-///
-/// The precision is the caller's statement: a uniform grid shifts in FP32 and a ladder in FP64,
-/// and the two differ in the last bits of the resulting sigma.
-pub fn time_shift<T>(value: T, shift: T) -> T
-where
-    T: Copy
-        + From<u8>
-        + std::ops::Add<Output = T>
-        + std::ops::Sub<Output = T>
-        + std::ops::Mul<Output = T>
-        + std::ops::Div<Output = T>,
-{
-    let one = T::from(1);
-    shift * value / (one + (shift - one) * value)
-}
-
-/// `linspace(start, end, count)` in FP64: `start + i · (end − start) / (count − 1)`.
-///
-/// Both endpoints are exact: the clean end of a schedule must be zero and not the residue that
-/// `start + n · step` leaves, which would scale the final sample by it. A `count` below two is
-/// the start alone.
-pub fn linspace(start: f64, end: f64, count: usize) -> Vec<f64> {
-    if count < 2 {
-        return vec![start; count];
-    }
-    let step = (end - start) / (count - 1) as f64;
-
-    (0..count)
-        .map(|index| match index {
-            0 => start,
-            last if last == count - 1 => end,
-            _ => start + index as f64 * step,
-        })
-        .collect()
-}
-
-/// `values` with consecutive bitwise-equal entries dropped, as `torch.unique_consecutive` drops
-/// them.
-pub fn dedup(values: Vec<f32>) -> Vec<f32> {
-    let mut points: Vec<f32> = Vec::with_capacity(values.len());
-
-    for value in values {
-        if points
-            .last()
-            .is_none_or(|previous| previous.to_bits() != value.to_bits())
-        {
-            points.push(value);
-        }
-    }
-    points
-}
-
-/// The sigma points of a uniform grid under `shift`, decreasing to the clean endpoint `0`:
-/// `points` points of a descending `linspace(1, 0, points)`, shifted in FP32 and deduplicated.
-pub fn uniform_sigmas(points: u32, shift: f32) -> Vec<f32> {
-    dedup(
-        linspace(1.0, 0.0, points as usize)
-            .into_iter()
-            .map(|value| time_shift(value as f32, shift))
-            .collect(),
-    )
-}
-
-/// The sigma points of a distilled student's trained rungs under `shift`: the unshifted levels
-/// `rung / train_steps` of a `train_steps`-step training schedule, shifted in FP64 and rounded
-/// once, then the clean endpoint `0`.
-///
-/// A ladder is not deduplicated: its length is its trained evaluations, and two rungs that
-/// round to one FP32 sigma are still two evaluations.
-pub fn ladder_sigmas(rungs: &[u32], train_steps: f64, shift: f32) -> Vec<f32> {
-    let shift = f64::from(shift);
-
-    let mut sigmas: Vec<f32> = rungs
-        .iter()
-        .map(|rung| time_shift(f64::from(*rung) / train_steps, shift) as f32)
-        .collect();
-    sigmas.push(0.0);
-    sigmas
-}
-
-/// The steps of a trajectory through `sigmas`: step `i` starts at `sigmas[i]` and ends at
-/// `sigmas[i + 1]`. Fewer than two points take no step.
-pub fn steps(sigmas: &[f32]) -> Vec<Step> {
-    let count = sigmas.len().saturating_sub(1) as u32;
-
-    sigmas
-        .windows(2)
-        .zip(0..)
-        .map(|(pair, index)| Step {
-            index,
-            count,
-            sigma: pair[0],
-            sigma_next: pair[1],
-        })
-        .collect()
-}
 
 /// `value` as a one-element FP32 tensor on `like`'s device: a host value a forward reads.
 fn host_scalar(value: f32, like: &Tensor) -> Result<Tensor> {
@@ -260,84 +152,6 @@ pub fn sinusoidal(times: &Tensor, dim: u32) -> Result<Tensor> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn a_shift_of_one_is_the_identity_and_the_endpoints_are_fixed() {
-        for value in [0.0_f64, 0.25, 0.5, 1.0] {
-            assert_eq!(time_shift(value, 1.0), value);
-        }
-        assert_eq!(time_shift(1.0_f32, 12.0), 1.0);
-        assert_eq!(time_shift(0.0_f32, 12.0), 0.0);
-
-        // A stronger shift moves an interior point towards the noisy end.
-        assert!(time_shift(0.5_f32, 12.0) > time_shift(0.5_f32, 3.0));
-    }
-
-    #[test]
-    fn linspace_hits_both_endpoints_exactly() {
-        let grid = linspace(0.999, 0.0, 33);
-        assert_eq!(grid.len(), 33);
-        assert_eq!(grid[0], 0.999);
-        assert_eq!(grid[32], 0.0);
-        assert!(grid.windows(2).all(|pair| pair[0] > pair[1]));
-        assert_eq!(linspace(1.0, 0.0, 1), vec![1.0]);
-    }
-
-    #[test]
-    fn dedup_drops_only_consecutive_repeats() {
-        assert_eq!(
-            dedup(vec![1.0, 1.0, 0.5, 0.5, 0.25, 0.5]),
-            vec![1.0, 0.5, 0.25, 0.5]
-        );
-
-        // Bitwise: a negative zero is not a zero.
-        assert_eq!(dedup(vec![0.0, -0.0]).len(), 2);
-    }
-
-    #[test]
-    fn a_uniform_grid_shifts_in_single_precision_and_collapses_equal_points() {
-        assert_eq!(uniform_sigmas(5, 1.0), vec![1.0, 0.75, 0.5, 0.25, 0.0]);
-
-        let shifted = uniform_sigmas(50, 12.0);
-        assert_eq!(shifted.len(), 50);
-        assert_eq!(shifted[1], time_shift((1.0 - 1.0 / 49.0_f64) as f32, 12.0));
-
-        // `s u / (1 + (s − 1) u)` tends to one as `s` grows, so the interior points collapse.
-        assert_eq!(uniform_sigmas(4, 1e30), vec![1.0, 0.0]);
-    }
-
-    #[test]
-    fn a_ladder_shifts_in_double_precision_and_keeps_every_rung() {
-        let sigmas = ladder_sigmas(&[999, 874, 749, 624, 500, 375, 250, 125], 1000.0, 10.0);
-        assert_eq!(sigmas.len(), 9);
-        assert_eq!(sigmas[0], time_shift(0.999_f64, 10.0) as f32);
-        assert_eq!(sigmas[8], 0.0);
-
-        // Two rungs that round to one FP32 sigma stay two evaluations.
-        let close = ladder_sigmas(&[1_000_000_000, 999_999_999], 1e9, 12.0);
-        assert_eq!(close.len(), 3);
-        assert_eq!(close[0], close[1]);
-    }
-
-    #[test]
-    fn the_steps_follow_the_sigma_intervals_down_to_zero() {
-        let sigmas = uniform_sigmas(50, 12.0);
-        let trajectory = steps(&sigmas);
-        assert_eq!(trajectory.len(), 49);
-
-        for (index, step) in trajectory.iter().enumerate() {
-            assert_eq!((step.index, step.count), (index as u32, 49));
-            assert_eq!(
-                (step.sigma, step.sigma_next),
-                (sigmas[index], sigmas[index + 1])
-            );
-            assert!(step.sigma > step.sigma_next);
-        }
-        assert_eq!(trajectory[48].sigma_next, 0.0);
-        assert!(steps(&[1.0]).is_empty());
-    }
-
     #[test]
     fn the_clean_sample_form_closes_to_the_euler_step() {
         let (sigma, sigma_next) = (0.75_f32, 0.25_f32);

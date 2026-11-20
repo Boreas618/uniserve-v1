@@ -68,7 +68,8 @@ def test_base_text_to_video_at_every_768p_size(
                         "text_capacities": [1024],
                     },
                 },
-            )
+            ),
+            **packages.minimax_h3(repository),
         ) as server,
         media.api(server) as api,
     ):
@@ -152,7 +153,8 @@ def test_a_fasth3_adapter_over_the_base_release_serves_its_student(
                         "text_capacities": [1024],
                     },
                 },
-            )
+            ),
+            **packages.minimax_h3(repository),
         ) as server,
         media.api(server) as api,
     ):

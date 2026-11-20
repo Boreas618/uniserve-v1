@@ -6,6 +6,13 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# The packages the deployment is composed of: the interface crate and the MiniMax-H3 package,
+# whose model and pipeline serve the checkpoint (`src/main.rs`), each a directory of the UniServe
+# repository.
+[dependencies]
+uniserve = { path = "../../../crates/uniserve" }
+minimax-h3 = { path = "../../../packages/minimax-h3" }
+
 # The deployment's options.
 [package.metadata.uniserve]
 model = "FastVideo/FastVideo-FastH3-8-Step-V2"

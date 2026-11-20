@@ -1263,9 +1263,9 @@ mod tests {
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 32;
 
-    /// The pipeline the fixture's groups serve: MiniMax-H3's, as its family declares it.
+    /// The pipeline the fixture's groups serve.
     fn pipeline() -> Pipeline {
-        models::minimax_h3::family::pipeline()
+        testkit::layouts::pipeline()
     }
 
     /// Every phase of a video request, in the order the pipeline offers them.
