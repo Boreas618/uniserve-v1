@@ -259,6 +259,25 @@ operator! {
 }
 
 operator! {
+    /// One row interval of every member's gated rows, member by member: the send buffer of a
+    /// sequence split's return. `fine` and `gate` hold every member's rows of this member's
+    /// heads, `[members · owner rows, heads, head_dim]`, and `compressed` the compressed branch
+    /// of every tile; `out` is `[members, count, heads, head_dim]`, block `m` holding
+    /// `fine + gate · compressed[tile of the row]` over rows `m · owner rows + first` and the
+    /// `count` after. On the device the owner rows and the interval are whole 16-row blocks.
+    VsaComposeGatedRows, VsaComposeGatedRowsArgs = "vsa_compose_gated_rows" {
+        fine: read,
+        compressed: read,
+        gate: read,
+        tile_rows: integer,
+        first: integer,
+        count: integer,
+        members: integer,
+        out: output,
+    }
+}
+
+operator! {
     /// `out = rms_norm(x) · weight` written in the element type `dtype` (a boundary code): a
     /// stream normalized into the type its next projection reads.
     RmsNormAs, RmsNormAsArgs = "rms_norm_as" {
