@@ -3,7 +3,8 @@
 use uniserve::compute::collective;
 use uniserve::nn::{Embedding, RmsNorm, sample};
 use uniserve::ops::{
-    IndexSelect, IndexSelectArgs, PagedAttention, PagedAttentionArgs, VocabUnpad, VocabUnpadArgs,
+    IndexKeys, IndexKeysArgs, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs, VocabUnpad,
+    VocabUnpadArgs,
 };
 use uniserve::prelude::*;
 
@@ -17,17 +18,15 @@ use crate::moe::Experts;
 /// What one request keeps on the device.
 #[derive(State)]
 pub struct DeepseekV41State {
-    /// Every layer's attention state and the engram history (`attention::Layout`), overwritten
-    /// by every step.
-    pub state: Context,
-    /// The keys the base's paged attention keeps: a row of [`MARK`] channels a position,
-    /// written by one call of `paged_attention` over the embeddings' leading channels. The
-    /// base lays a model's memory out only around such a context (the attention state is
-    /// the one above).
-    pub marks: Context,
+    /// One row a position, appended: the attention state of every layer at the position
+    /// ([`Layout`]), held as the index keys of the context's one layer (one key of the row's
+    /// width a position), beside a key and value head of [`MARK`] channels, the embedding's
+    /// leading ones, which the base's flags of written pages follow. The base pages it, shares a
+    /// common prefix's pages and offloads them to the host tier.
+    pub rows: Context,
 }
 
-/// The channels of a position's row in [`DeepseekV41State::marks`].
+/// The channels of a position's key and value head in [`DeepseekV41State::rows`].
 const MARK: usize = 64;
 
 /// One block: an optional engram lookup, then attention and the feed-forward experts, each
@@ -166,7 +165,7 @@ impl Model for DeepseekV41 {
             true => None,
             false => Some(Hashing::new(&config, &weights)?),
         };
-        let layout = Layout::new(&config, hashing.as_ref().map_or(0, Hashing::history_bytes))?;
+        let layout = Layout::new(&config)?;
         let rope = Rope::new(&config)?;
         let eps = config.rms_norm_eps;
         let blocks = (0..config.num_hidden_layers)
@@ -226,8 +225,7 @@ impl Model for DeepseekV41 {
 
     fn state(&self) -> DeepseekV41State {
         DeepseekV41State {
-            state: Context::overwrite(self.layout.bytes()),
-            marks: Context::append(2 * MARK * DType::Bf16.size()),
+            rows: Context::append((2 * MARK + self.layout.width) * DType::Bf16.size()),
         }
     }
 
@@ -243,27 +241,24 @@ impl Model for DeepseekV41 {
         let (ids, logits_rows, sampling) = (batch.ids, batch.logits, batch.sampling);
         let (positions, offsets) = (batch.positions, batch.offsets);
         let embedded = self.embed.forward(ids)?;
-        self.mark(&embedded, &mut batch.state.marks)?;
+        let (tables, slots, rows) = self.place(&embedded, &mut batch.state.rows)?;
         let mut h = self.streams.expand(&embedded)?;
         drop(embedded);
 
-        // The state's frames of the base's pool and each request's block of them (`past`),
-        // written in place.
-        let (slots, state) = batch.state.state.split();
         let mut step = Step {
             lent: Lent {
                 positions,
                 offsets,
+                tables,
                 slots,
-                state: std::cell::RefCell::new(state),
+                rows: std::cell::RefCell::new(rows),
             },
             rope: &self.rope,
             hashes: None,
             selection: None,
         };
         if let Some(hashing) = &self.hashing {
-            step.hashes = Some(hashing.hash(ids, &step.lent, self.layout.history)?);
-            hashing.record(ids, &step.lent, self.layout.history)?;
+            step.hashes = Some(hashing.hash(ids, positions, offsets)?);
         }
 
         let mut pre = None;
@@ -293,28 +288,38 @@ impl Model for DeepseekV41 {
 }
 
 impl DeepseekV41 {
-    /// Writes each position's row of the marks context: the leading [`MARK`] channels of its
-    /// embedding as one key and value head, through the base's paged attention, whose output
-    /// nothing reads.
-    fn mark(&self, embedded: &Tensor, marks: &mut Context) -> Result<()> {
+    /// The step's place in the rows context: each token's key and value head of [`MARK`]
+    /// channels written (the leading channels of its embedding), then the rows of every
+    /// position, `[pages, page, width]` BF16, with each request's pages `[requests, pitch]` U32
+    /// and each token's slot `[tokens]` I32, as the base lends them: `(tables, slots, rows)`.
+    fn place(&self, embedded: &Tensor, rows: &mut Context) -> Result<(Tensor, Tensor, Tensor)> {
         let tokens = embedded.len();
         let key = embedded
             .narrow(1, 0, MARK)?
             .contiguous()?
             .reshape(&[tokens, 1, MARK])?;
-        let mut out = key.like();
-        let (past, present) = marks.split();
-
-        call::<PagedAttention>(PagedAttentionArgs {
-            query: &key,
+        let (past, present) = rows.split();
+        call::<KvWrite>(KvWriteArgs {
             key: &key,
             value: &key,
             past,
             present,
             layer: 0,
-            scale: 1.0 / (MARK as f32).sqrt(),
-            max_kv_len: self.layout.positions,
-            out: &mut out,
-        })
+        })?;
+
+        let (mut plane, mut tables, mut slots) =
+            (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
+        let (past, present) = rows.split();
+        call::<IndexKeys>(IndexKeysArgs {
+            past,
+            present,
+            layer: 0,
+            width: self.layout.width,
+            ratio: 1,
+            keys: &mut plane,
+            tables: &mut tables,
+            slots: &mut slots,
+        })?;
+        Ok((tables, slots, plane))
     }
 }
