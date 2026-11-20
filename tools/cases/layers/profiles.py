@@ -66,7 +66,12 @@ def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
     out: list[str] = []
     previous = None
 
-    def entry(name: str, command: list[str], configuration: str | None) -> None:
+    def entry(
+        name: str,
+        command: list[str],
+        configuration: str | None,
+        trial_configuration: str | None = None,
+    ) -> None:
         nonlocal previous
         out.append(f"[[benchmarks.{point}.changes]]")
         out.append(f'name = "{name}"')
@@ -77,6 +82,8 @@ def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
             out.append("delay_s = 60.0")
         if configuration:
             out.append(f'configuration = "{configuration}"')
+        if trial_configuration:
+            out.append(f'trial_configuration = "{trial_configuration}"')
         if through:
             # A development point goes on past a change that fails: the
             # command's status is in its output, and it ends with status 0.
@@ -123,10 +130,10 @@ def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
             ]
             commit = [serve, "serve", f"{packages}/{package}"]
         if kind in ("update", "executable", "raised"):
-            # A rollback leaves the serving configuration unchanged; only the
-            # committed nvfp4 change moves subsequent requests to the NVFP4
-            # control.
-            entry(f"{name}-rollback", rollback, configuration)
+            # For nvfp4-rollback, requests during its 30 s trial may end on
+            # NVFP4 while the deployment returns to BF16 afterwards.
+            trial_cfg = "nvfp4" if name == "nvfp4" else None
+            entry(f"{name}-rollback", rollback, configuration, trial_cfg)
         if name == "nvfp4":
             configuration = "nvfp4"
         entry(name, commit, configuration)

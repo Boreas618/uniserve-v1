@@ -226,8 +226,14 @@ def write_variants(tree: Path) -> None:
     var_a.mkdir(parents=True)
     (var_a / "accept.py").write_text(accept_src.replace(old_a, new_a, 1))
 
-    # (b) drafter forward trapping on first call (OOB index into layer weights).
+    # (b) drafter forward trapping on live trial execution (OOB index into its
+    # layer weights) paired with eager draft execution so Prepare and Switch
+    # succeed into Trial, where the first post-profile live draft step launches
+    # kernels and hits `self.layers[1]`, triggering automatic rollback on trial.
     mtp_src = (tree / "packages" / "qwen36-mtp" / "src" / "mtp.rs").read_text()
+    old_b_import = (
+        "use qwen36::{Config, DecoderLayer, LayerType, Qwen36, Qwen36State};"
+    )
     old_b_field = "    layer: DecoderLayer,"
     old_b_init = (
         "            layer: DecoderLayer::new(\n"
@@ -241,12 +247,23 @@ def write_variants(tree: Path) -> None:
     )
     old_b_call = "        let output = self.layer.forward("
     assert (
-        old_b_field in mtp_src
+        old_b_import in mtp_src
+        and old_b_field in mtp_src
         and old_b_init in mtp_src
         and old_b_call in mtp_src
     ), "packages/qwen36-mtp/src/mtp.rs structure changed; update wrong-b-trap"
     mtp_b = (
-        mtp_src.replace(old_b_field, "    layers: Vec<DecoderLayer>,", 1)
+        mtp_src.replace(
+            old_b_import,
+            "use std::sync::atomic::{AtomicUsize, Ordering};\n\n"
+            + old_b_import,
+            1,
+        )
+        .replace(
+            old_b_field,
+            "    layers: Vec<DecoderLayer>,\n    calls: AtomicUsize,",
+            1,
+        )
         .replace(
             old_b_init,
             "            layers: vec![DecoderLayer::new(\n"
@@ -256,20 +273,74 @@ def write_variants(tree: Path) -> None:
             "                LayerType::FullAttention,\n"
             "                0,\n"
             "                String::new(),\n"
-            "            )?],",
+            "            )?],\n"
+            "            calls: AtomicUsize::new(0),",
             1,
         )
         .replace(
             old_b_call,
-            "        // Operator wrong change (b): OOB index into drafter\n"
-            "        // layer weights on the first forward call.\n"
-            "        let output = self.layers[1].forward(",
+            "        // Operator wrong change (b): past Prepare's meta "
+            "profile_run\n"
+            "        // buckets (<= 32 calls), trap on live trial drafting "
+            "with an\n"
+            "        // OOB index into layer weights after pre_fc_norm/fc "
+            "launched\n"
+            "        // so PackageModel::guarded fails the trial step "
+            "immediately.\n"
+            "        let call_n = self.calls.fetch_add(1, Ordering::Relaxed);\n"
+            "        let layer_idx = usize::from(call_n >= 48);\n"
+            "        let output = self.layers[layer_idx].forward(",
             1,
         )
     )
     var_b = variants / "wrong-b-trap"
     var_b.mkdir(parents=True)
     (var_b / "mtp.rs").write_text(mtp_b)
+    (var_b / "graph_runner.rs").write_text(
+        "\n".join(
+            [
+                "//! Operator wrong change (b) runner: keeps CUDA graphs for",
+                "//! target verification and prefill while executing `draft`",
+                "//! eagerly so `Mtp::draft` runs live on Trial.",
+                "",
+                "use uniserve::Result;",
+                "use uniserve::model::{Batch, Call};",
+                "use uniserve::register;",
+                "use uniserve::runner::{GraphRunner, Runner};",
+                "use uniserve::schedule::Bucket;",
+                "use uniserve::speculative::SpeculativeRunner;",
+                "",
+                "#[derive(Default)]",
+                "struct DraftEager {",
+                "    inner: GraphRunner,",
+                "}",
+                "",
+                "impl Runner for DraftEager {",
+                "    fn warm_up(&mut self, prepared: &[Bucket]) "
+                "-> Result<Vec<Bucket>> {",
+                "        let non_draft: Vec<Bucket> = prepared",
+                "            .iter()",
+                '            .filter(|b| b.function != "draft")',
+                "            .cloned()",
+                "            .collect();",
+                "        self.inner = GraphRunner::new(non_draft);",
+                "        self.inner.warm_up(prepared)",
+                "    }",
+                "",
+                "    fn run(&mut self, call: &Call, batch: &mut Batch<'_>) "
+                "-> Result<()> {",
+                "        self.inner.run(call, batch)",
+                "    }",
+                "}",
+                "",
+                "pub fn register() {",
+                "    register::runner(SpeculativeRunner::over("
+                "DraftEager::default()));",
+                "}",
+                "",
+            ]
+        )
+    )
 
     # (c) verification accepting every draft regardless of target logits.
     old_c = "\n".join(

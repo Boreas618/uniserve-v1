@@ -320,7 +320,10 @@ fn rate_out<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S
 /// a closed loop's streams disconnected by the client at once, the earliest
 /// issued or, with `cancel_order = "newest"`, the latest. `configuration` names
 /// the configuration the deployment serves once the change ended, which
-/// `check-change` compares the requests after it with.
+/// `check-change` and `check-case` compare requests after it with;
+/// `trial_configuration` names a configuration served only during the change's
+/// window (such as a rolled-back update's trial) without changing what serves
+/// after it ends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
@@ -349,6 +352,8 @@ pub struct Change {
     pub cancel_order: String,
     #[serde(default)]
     pub configuration: Option<String>,
+    #[serde(default)]
+    pub trial_configuration: Option<String>,
 }
 
 fn oldest() -> String {
@@ -439,6 +444,14 @@ impl Change {
         ensure!(
             self.configuration.as_deref() != Some(""),
             "configuration must be a non-empty name"
+        );
+        ensure!(
+            self.trial_configuration.as_deref() != Some(""),
+            "trial_configuration must be a non-empty name"
+        );
+        ensure!(
+            self.configuration.is_none() || self.trial_configuration.is_none(),
+            "a change states at most one of configuration and trial_configuration"
         );
         Ok(())
     }

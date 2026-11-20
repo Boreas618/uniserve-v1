@@ -28,18 +28,38 @@ import os
 import re
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 REPO = Path("/workspace/dev/uniserve-v1")
 WORK = REPO / "target" / "agents" / "cases" / "iteration"
 
-TARGETS = {
-    "wrong-a-accept": ("accept/src/accept.py", "wrong-a-accept/accept.py"),
-    "wrong-b-trap": ("qwen36-mtp/src/mtp.rs", "wrong-b-trap/mtp.rs"),
-    "wrong-c-verify": ("qwen36-mtp/src/mtp.rs", "wrong-c-verify/mtp.rs"),
+TARGETS: dict[str, list[tuple[str, str]]] = {
+    "wrong-a-accept": [("accept/src/accept.py", "wrong-a-accept/accept.py")],
+    "wrong-b-trap": [
+        ("qwen36-mtp/src/mtp.rs", "wrong-b-trap/mtp.rs"),
+        ("graph-runner/src/lib.rs", "wrong-b-trap/graph_runner.rs"),
+    ],
+    "wrong-c-verify": [("qwen36-mtp/src/mtp.rs", "wrong-c-verify/mtp.rs")],
 }
 
 CONVERGED_RE = re.compile(r"^uniserve: revision \d+ converged", re.MULTILINE)
+
+
+def wait_healthy(
+    url: str = "http://127.0.0.1:18791/health", timeout_s: float = 180.0
+) -> bool:
+    """Waits until `/health` answers 200 after a rollback or relaunch."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(2.0)
+    return False
 
 
 def classify_outcome(output: str, returncode: int) -> str:
@@ -68,11 +88,13 @@ def main() -> int:
     parser.add_argument("--timeout-s", type=float, default=900.0)
     args = parser.parse_args()
 
-    rel_target, rel_variant = TARGETS[args.name]
-    target_path = args.checkout / rel_target
-    variant_path = args.variants_dir / rel_variant
-    if not variant_path.is_file():
-        raise SystemExit(f"missing variant file: {variant_path}")
+    pairs = TARGETS[args.name]
+    resolved: list[tuple[Path, Path]] = []
+    for rel_target, rel_variant in pairs:
+        variant_path = args.variants_dir / rel_variant
+        if not variant_path.is_file():
+            raise SystemExit(f"missing variant file: {variant_path}")
+        resolved.append((args.checkout / rel_target, variant_path))
 
     out_dir = WORK / "run" / "operator"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -117,10 +139,11 @@ def main() -> int:
 
     with lock_path.open("w") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        original = target_path.read_bytes()
+        originals = [(dst, dst.read_bytes()) for dst, _ in resolved]
         edit_ts = time.time()
         try:
-            target_path.write_bytes(variant_path.read_bytes())
+            for dst, src in resolved:
+                dst.write_bytes(src.read_bytes())
             # Retry only on 409/in-progress if an update was just settling.
             output = ""
             returncode = -1
@@ -145,19 +168,22 @@ def main() -> int:
                     continue
                 break
         finally:
-            target_path.write_bytes(original)
+            for dst, data in originals:
+                dst.write_bytes(data)
+        healthy = wait_healthy()
         end_ts = time.time()
 
     verdict = classify_outcome(output, returncode)
     record = {
         "name": args.name,
-        "target": rel_target,
+        "targets": [rel_t for rel_t, _ in pairs],
         "edit_ts": edit_ts,
         "end_ts": end_ts,
         "duration_s": end_ts - edit_ts,
         "returncode": returncode,
         "verdict": verdict,
         "converged": verdict == "converged",
+        "healthy_after": healthy,
     }
     (out_dir / f"{args.name}.log").write_text(output)
     (out_dir / f"{args.name}.json").write_text(json.dumps(record, indent=2))
