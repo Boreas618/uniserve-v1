@@ -3,16 +3,14 @@
 use layers::ops::{
     ExpertExchange, ExpertExchangeArgs, Experts, ExpertsArgs, GatherGemm, GatherGemmArgs, MoeSort,
     MoeSortArgs, MoeUnpermute, MoeUnpermuteArgs, RouteGemm, RouteGemmArgs, SigmoidGatedAdd,
-    SigmoidGatedAddArgs, TopkSoftmax, TopkSoftmaxArgs,
+    SigmoidGatedAddArgs, SmallMoe, SmallMoeArgs, TopkSoftmax, TopkSoftmaxArgs,
 };
 use uniserve::compute::{Arg, Constant, File, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, base, compute, register};
 
-use crate::triton::{
-    dtype_of, launch_fill, native_dtype_code, numel, ptr, ptr_name, row_stride,
-};
+use crate::triton::{dtype_of, launch_fill, native_dtype_code, numel, ptr, ptr_name, row_stride};
 
 /// MMA tile rows per expert group in `moe_sort` (`ops::moe::TILE.0`).
 const MOE_TILE: usize = 128;
@@ -52,7 +50,9 @@ fn topk_storage_kind(dtype: DType) -> Result<usize> {
 const SIGMOID_GATED_ADD_SOURCE: Source = Source::Triton {
     files: &[File {
         path: "sigmoid_gated_add.py",
-        text: include_str!("../../../../backends/kernels/src/element/residual/sigmoid_gated_add.py"),
+        text: include_str!(
+            "../../../../backends/kernels/src/element/residual/sigmoid_gated_add.py"
+        ),
     }],
     module: "sigmoid_gated_add",
     kernel: "_sigmoid_gated_add_kernel",
@@ -365,7 +365,7 @@ impl Kernel<SigmoidGatedAdd> for BuiltinSigmoidGatedAdd {
                 aligned: false,
             }
         };
-        let constants: [Constant; 6] = [
+        let constants: [Constant; 7] = [
             ("target_ptr", ptr(a.target.dtype())),
             ("update_ptr", ptr(a.update.dtype())),
             (
@@ -376,6 +376,7 @@ impl Kernel<SigmoidGatedAdd> for BuiltinSigmoidGatedAdd {
                 },
             ),
             ("columns", columns_type),
+            ("gate_stride", crate::triton::I64_ARG),
             ("BLOCK", Value::from(block)),
             ("num_warps", Value::Integer(4)),
         ];
@@ -388,6 +389,7 @@ impl Kernel<SigmoidGatedAdd> for BuiltinSigmoidGatedAdd {
                 Arg::Read(a.update),
                 Arg::Read(a.gate),
                 Arg::Integer(columns),
+                Arg::Integer(row_stride(a.gate)),
             ],
         )
     }
@@ -424,6 +426,87 @@ impl Kernel<Experts> for BuiltinExperts {
     }
 }
 
+const SMALL_MOE_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        File {
+            path: "small_moe_build.py",
+            text: include_str!("small_moe_build.py"),
+        },
+        File {
+            path: "small_moe_cuda.cu",
+            text: include_str!("small_moe_cuda.cu"),
+        },
+    ],
+    module: "small_moe_build",
+};
+
+struct BuiltinSmallMoe;
+impl Kernel<SmallMoe> for BuiltinSmallMoe {
+    fn launch(&self, a: SmallMoeArgs<'_>) -> Result<()> {
+        let tokens = a.hidden.len();
+        let hidden = a.hidden.width();
+        let top = a.ids.width();
+        let down_shape = a.down.shape();
+        let intermediate = down_shape.get(2).copied().unwrap_or(0);
+        if tokens == 0 || hidden == 0 || top == 0 || intermediate == 0 {
+            return Ok(());
+        }
+
+        let total_routes = tokens * top;
+        let mut gated = Tensor::temporary(&[total_routes, intermediate], DType::Bf16);
+        let fc1_shared = hidden * 2;
+        let fc1_mod = compute::module(
+            SMALL_MOE_CUDA_SOURCE,
+            &[
+                ("KERNEL", Value::Text("uniserve_small_moe_fc1_bf16")),
+                ("SHARED", Value::from(fc1_shared)),
+            ],
+        )?;
+        compute::launch(
+            &fc1_mod,
+            Grid::new([intermediate.div_ceil(8), total_routes, 1]),
+            &mut [
+                Arg::Read(a.hidden),
+                Arg::Read(a.up_gate),
+                Arg::Read(a.ids),
+                Arg::Write(&mut gated),
+                Arg::Integer(tokens),
+                Arg::Integer(top),
+                Arg::Integer(hidden),
+                Arg::Integer(intermediate),
+                Arg::Integer(a.first),
+                Arg::Integer(a.held),
+            ],
+        )?;
+
+        let fc2_shared = (top * intermediate * 2 + top * 8 + 15) & !15;
+        let fc2_mod = compute::module(
+            SMALL_MOE_CUDA_SOURCE,
+            &[
+                ("KERNEL", Value::Text("uniserve_small_moe_fc2_bf16")),
+                ("SHARED", Value::from(fc2_shared)),
+            ],
+        )?;
+        compute::launch(
+            &fc2_mod,
+            Grid::new([hidden.div_ceil(16), tokens, 1]),
+            &mut [
+                Arg::Read(&gated),
+                Arg::Read(a.down),
+                Arg::Read(a.ids),
+                Arg::Read(a.weights),
+                Arg::Write(a.out),
+                Arg::Integer(tokens),
+                Arg::Integer(top),
+                Arg::Integer(hidden),
+                Arg::Integer(intermediate),
+                Arg::Integer(a.first),
+                Arg::Integer(a.held),
+            ],
+        )
+    }
+}
+
 pub(crate) fn register() {
     register::kernel::<TopkSoftmax>("", BuiltinTopkSoftmax);
     register::kernel::<MoeSort>("", BuiltinMoeSort);
@@ -432,5 +515,6 @@ pub(crate) fn register() {
     register::kernel::<MoeUnpermute>("", BuiltinMoeUnpermute);
     register::kernel::<ExpertExchange>("", BuiltinExpertExchange);
     register::kernel::<SigmoidGatedAdd>("", BuiltinSigmoidGatedAdd);
+    register::kernel::<SmallMoe>("", BuiltinSmallMoe);
     register::kernel::<Experts>("", BuiltinExperts);
 }

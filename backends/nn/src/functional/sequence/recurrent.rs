@@ -590,10 +590,36 @@ impl Fused for GatedDeltaRuleCall<'_> {
             batch,
             state,
         } = self;
-        let (tokens, _, _) = query.dims3()?;
+        let (tokens, _, key_dim) = query.dims3()?;
         let (_, value_heads, value_dim) = value.dims3()?;
 
         let out = ops::empty((tokens, value_heads, value_dim), query.dtype())?;
+        // Allocate transient chunk-preparation buffers for chunked prefill so Stage 1 computes
+        // triangular inversions and WY factors in parallel across all chunks and SMs. When the
+        // packed per-chunk state table fits within 512 slots, also allocate `chunk_states` to run
+        // the 3-stage FLA split (2-matmul state scan + fully chunk-parallel output).
+        let (chunk_w, chunk_u, chunk_gamma, chunk_states) = if form == Form::Chunked {
+            let rows = batch.state_lens.as_ref().map_or(1, |t| t.dims()[0]);
+            let chunk_slots = (tokens / DELTA_RULE_CHUNK as usize) + 2 * rows;
+            // Cap transient `chunk_states` by total head-slots (~512 MiB max at 128x128 BF16) so
+            // both TP4 wide prefill buckets and TP1 16K prefill buckets stay on the 3-stage path.
+            let states = if chunk_slots.saturating_mul(value_heads) <= 16_384 {
+                Some(ops::empty(
+                    (chunk_slots, value_heads, key_dim, value_dim),
+                    query.dtype(),
+                )?)
+            } else {
+                None
+            };
+            (
+                Some(ops::empty((tokens, value_heads, key_dim), query.dtype())?),
+                Some(ops::empty((tokens, value_heads, value_dim), query.dtype())?),
+                Some(ops::empty((tokens, value_heads), DType::F32)?),
+                states,
+            )
+        } else {
+            (None, None, None, None)
+        };
         let args = GatedDeltaRuleArgs {
             query: ops::operand(query)?,
             key: ops::operand(key)?,
@@ -605,6 +631,10 @@ impl Fused for GatedDeltaRuleCall<'_> {
             rows: row_columns(Self::OWNER, batch)?,
             state: ops::operand(state)?,
             token_blocks: token_blocks_operand(batch)?,
+            chunk_w: chunk_w.as_ref().map(ops::operand).transpose()?,
+            chunk_u: chunk_u.as_ref().map(ops::operand).transpose()?,
+            chunk_gamma: chunk_gamma.as_ref().map(ops::operand).transpose()?,
+            chunk_states: chunk_states.as_ref().map(ops::operand).transpose()?,
             out: ops::operand(&out)?,
             form,
             axes,

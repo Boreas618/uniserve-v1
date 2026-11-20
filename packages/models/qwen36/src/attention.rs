@@ -9,18 +9,22 @@
 //! out         = o_proj(o)
 //! ```
 
+use std::ops::Range;
+
 use layers::nn::{Heads, Linear, RmsNorm};
 use layers::ops::{
-    ActAndMul, ActAndMulArgs, Contiguous, ContiguousArgs, PagedAttention, PagedAttentionArgs,
-    QkNormRope, QkNormRopeArgs, activation,
+    ActAndMul, ActAndMulArgs, PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs,
+    activation,
 };
 use layers::prelude::*;
 
 /// Causal self-attention over the request's appended keys and values, its heads gated.
 pub struct GatedAttention {
-    query: Linear,
-    key: Linear,
-    value: Linear,
+    /// Fused `[Q (local_heads) | Gate (local_heads) | K (local_kv_heads) | V (local_kv_heads)]`
+    /// input projection with `q_proj`'s interleaved `[q_h | g_h]` pairs de-interleaved at load
+    /// time so Q, Gate, K, and V are each contiguous within a token's row (zero `Contiguous`
+    /// copy and 1 GEMM instead of 3).
+    qkv_gate: Linear,
     output: Linear,
     query_norm: RmsNorm,
     key_norm: RmsNorm,
@@ -57,26 +61,50 @@ impl GatedAttention {
         }
         let kv = tensor.over(heads.kv_heads)?;
 
-        let column = |split: Split| match split.parts {
-            1 => Parallel::None,
-            _ => Parallel::Column(split),
-        };
         let reduce = match parts {
             1 => Parallel::None,
             _ => Parallel::Row(tensor),
         };
-        let full_query = heads.heads * heads.head_dim;
-        let full_kv = heads.kv_heads * heads.head_dim;
+        let head_dim = heads.head_dim;
+        let full_query = heads.heads * head_dim;
+        let local_heads = heads.heads / parts;
+        let local_kv_heads = heads.kv_heads / kv.parts as usize;
+
+        // De-interleave `q_proj` (`[q_0, g_0, q_1, g_1, ...]`) at load time and concatenate
+        // `[Q | Gate | K | V]` along axis 0 into a single fused input projection.
+        let q_head_range = tensor.range(heads.heads);
+        let q_runs: Vec<Range<usize>> = q_head_range
+            .clone()
+            .map(|h| (h * 2 * head_dim)..(h * 2 * head_dim + head_dim))
+            .collect();
+        let g_runs: Vec<Range<usize>> = q_head_range
+            .map(|h| (h * 2 * head_dim + head_dim)..(h * 2 * head_dim + 2 * head_dim))
+            .collect();
+        let kv_head_range = kv.range(heads.kv_heads);
+        let kv_run = (kv_head_range.start * head_dim)..(kv_head_range.end * head_dim);
+        let q_sel: [(usize, &[Range<usize>]); 1] = [(0, q_runs.as_slice())];
+        let g_sel: [(usize, &[Range<usize>]); 1] = [(0, g_runs.as_slice())];
+        let kv_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&kv_run))];
+        let total_rows = (2 * local_heads + 2 * local_kv_heads) * head_dim;
+        let q_weight = weights.at("q_proj").at("weight");
+        let fused_weight = Weights::concat(
+            &[total_rows, hidden],
+            &[
+                (q_weight.clone(), q_sel.as_slice()),
+                (q_weight, g_sel.as_slice()),
+                (weights.at("k_proj").at("weight"), kv_sel.as_slice()),
+                (weights.at("v_proj").at("weight"), kv_sel.as_slice()),
+            ],
+        )?;
+
         let heads = Heads {
-            heads: heads.heads / parts,
-            kv_heads: heads.kv_heads / kv.parts as usize,
+            heads: local_heads,
+            kv_heads: local_kv_heads,
             ..heads
         };
 
         Ok(Self {
-            query: Linear::new(weights.at("q_proj"), hidden, 2 * full_query, column(tensor))?,
-            key: Linear::new(weights.at("k_proj"), hidden, full_kv, column(kv))?,
-            value: Linear::new(weights.at("v_proj"), hidden, full_kv, column(kv))?,
+            qkv_gate: Linear::from_weight(fused_weight, Parallel::None),
             output: Linear::new(weights.at("o_proj"), full_query, hidden, reduce)?,
             query_norm: RmsNorm::centred(weights.at("q_norm"), heads.head_dim, eps)?,
             key_norm: RmsNorm::centred(weights.at("k_norm"), heads.head_dim, eps)?,
@@ -103,27 +131,16 @@ impl GatedAttention {
             head_dim,
             max_kv_len,
         } = self.heads;
+        let total_heads = 2 * heads + 2 * kv_heads;
 
-        let projected = self.query.forward(x)?;
-        let mut key = self
-            .key
-            .forward(x)?
-            .reshape(&[tokens, kv_heads, head_dim])?;
-        let value = self
-            .value
-            .forward(x)?
-            .reshape(&[tokens, kv_heads, head_dim])?;
-
-        // A head's query and gate sit side by side in its row: the queries are packed for the
-        // normalization and rotation, and the gates are read where the projection wrote them.
-        let pairs = projected.reshape(&[tokens * heads, 2 * head_dim])?;
-        let mut packed = Tensor::unbound();
-        call::<Contiguous>(ContiguousArgs {
-            x: &pairs.narrow(1, 0, head_dim)?,
-            out: &mut packed,
-        })?;
-        let mut query = packed.reshape(&[tokens, heads, head_dim])?;
-        let gate = pairs.narrow(1, head_dim, head_dim)?;
+        // Single fused GEMM producing `[tokens, (2*heads + 2*kv_heads) * head_dim]`:
+        // slice zero-copy strided views for Q, Gate, K, and V.
+        let projected = self.qkv_gate.forward(x)?;
+        let heads_view = projected.reshape(&[tokens, total_heads, head_dim])?;
+        let mut query = heads_view.narrow(1, 0, heads)?;
+        let gate = projected.narrow(1, heads * head_dim, heads * head_dim)?;
+        let mut key = heads_view.narrow(1, 2 * heads, kv_heads)?;
+        let value = heads_view.narrow(1, 2 * heads + kv_heads, kv_heads)?;
 
         call::<QkNormRope>(QkNormRopeArgs {
             query: &mut query,
@@ -150,20 +167,19 @@ impl GatedAttention {
             max_kv_len,
             out: &mut attended,
         })?;
-        drop((query, key, value));
+        drop((query, key, value, heads_view));
 
         // Each attended head scaled by the sigmoid of its own gate, rounded once.
         let mut gated = Tensor::unbound();
         call::<ActAndMul>(ActAndMulArgs {
             gate: &gate,
-            value: &attended.reshape(&[tokens * heads, head_dim])?,
+            value: &attended.reshape(&[tokens, heads * head_dim])?,
             activation: activation::SIGMOID,
             stepwise: 0,
             out: &mut gated,
         })?;
-        drop((attended, gate, pairs, projected));
+        drop((attended, gate, projected));
 
-        self.output
-            .forward(&gated.reshape(&[tokens, heads * head_dim])?)
+        self.output.forward(&gated)
     }
 }

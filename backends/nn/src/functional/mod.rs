@@ -48,4 +48,4 @@ pub use sampling::{
 };
 pub use sequence::recurrent::{StateAxes, causal_conv1d, gated_delta_rule};
 pub use state::commit::slot_commit_;
-pub use state::rows::place_rows_;
+pub use state::rows::{copy_rows_, place_rows_};

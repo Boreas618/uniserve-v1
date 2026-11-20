@@ -165,6 +165,19 @@ pub struct GatedDeltaRuleArgs {
     /// `[tokens]` u32: the block receiving the state after each token, in a verification;
     /// `u32::MAX` for none. Only [`Form::Recurrent`] keeps them.
     pub token_blocks: Option<Operand>,
+    /// Optional FP32 `[tokens, value_heads, key_dim]` scratch for 2-stage parallel chunked prefill.
+    #[written]
+    pub chunk_w: Option<Operand>,
+    /// Optional FP32 `[tokens, value_heads, value_dim]` scratch for 2-stage parallel chunked prefill.
+    #[written]
+    pub chunk_u: Option<Operand>,
+    /// Optional FP32 `[tokens, value_heads]` cumulative decay scratch for 2/3-stage parallel chunked prefill.
+    #[written]
+    pub chunk_gamma: Option<Operand>,
+    /// Optional `[chunk_slots, value_heads, key_dim, value_dim]` per-chunk initial state scratch for
+    /// 3-stage FLA parallel chunked prefill (Stage 2 writes `S_before`, Stage 3 computes `O` in parallel).
+    #[written]
+    pub chunk_states: Option<Operand>,
     /// `[tokens, value_heads, value_dim]`, contiguous: receives `q̂ᵀS` after each token.
     #[written]
     pub out: Operand,

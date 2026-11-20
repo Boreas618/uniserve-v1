@@ -91,6 +91,7 @@ fn rows_replace_and_add_as_their_modes_state() {
                 source: ops::operand(&source)?,
                 destination: ops::operand(&target)?,
                 indices: ops::operand(&indices)?,
+                source_indices: None,
                 mode,
             })?)
         });
@@ -100,6 +101,55 @@ fn rows_replace_and_add_as_their_modes_state() {
             support::max_difference(&written, &expected),
             0.0,
             "{mode:?}"
+        );
+    }
+}
+
+/// Direct row-to-row copy matches the CPU for distinct buffers, in-place copies, self-copies,
+/// and negative (skipped) indices across element types and aligned/unaligned widths.
+#[test]
+fn copy_rows_matches_the_cpu() {
+    let Some(mut bench) = support::Bench::open() else {
+        return;
+    };
+
+    for (rows, columns, dtype) in [
+        (16, 4096, DType::F32),
+        (12, 2048, DType::BF16),
+        (10, 77, DType::I32),
+    ] {
+        let source = values(&[rows, columns], 1.0, dtype);
+        let destination = values(&[rows, columns], 0.0, dtype);
+        let src_idx = Tensor::from_vec(vec![5_i32, 0, -1, 2, 7], 5, &nn::Device::Cpu).unwrap();
+        let dst_idx = Tensor::from_vec(vec![1_i32, -1, 3, 2, 4], 5, &nn::Device::Cpu).unwrap();
+
+        let expected = destination.copy().unwrap();
+        nn::functional::copy_rows_(&expected, &dst_idx, &source, &src_idx).unwrap();
+
+        let gpu_dst = bench.upload(&destination);
+        let gpu_src = bench.upload(&source);
+        let gpu_src_idx = bench.upload(&src_idx);
+        let gpu_dst_idx = bench.upload(&dst_idx);
+        bench.run(|| nn::functional::copy_rows_(&gpu_dst, &gpu_dst_idx, &gpu_src, &gpu_src_idx));
+        let got = bench.download(&gpu_dst);
+        assert_eq!(
+            support::max_difference(&got, &expected),
+            0.0,
+            "distinct {rows}x{columns} {dtype:?}"
+        );
+
+        // In-place disjoint copy (including a self-copy index 2 -> 2).
+        let inplace_expected = source.copy().unwrap();
+        nn::functional::copy_rows_(&inplace_expected, &dst_idx, &source, &src_idx).unwrap();
+        let gpu_inplace = bench.upload(&source);
+        bench.run(|| {
+            nn::functional::copy_rows_(&gpu_inplace, &gpu_dst_idx, &gpu_inplace, &gpu_src_idx)
+        });
+        let got_inplace = bench.download(&gpu_inplace);
+        assert_eq!(
+            support::max_difference(&got_inplace, &inplace_expected),
+            0.0,
+            "inplace {rows}x{columns} {dtype:?}"
         );
     }
 }

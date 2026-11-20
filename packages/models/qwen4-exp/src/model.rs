@@ -29,6 +29,7 @@ pub struct Qwen4ExpState {
 }
 
 /// What a decoder layer mixes its tokens with.
+#[allow(clippy::large_enum_variant)]
 enum Mixer {
     Attention(Attention),
     Linear(GatedDeltaNet),
@@ -227,7 +228,12 @@ fn sparse_moe(
 
     Ok(SparseMoe::new(
         Moe::new(
-            Linear::new(weights.at("gate"), config.hidden_size, experts, Parallel::None)?,
+            Linear::new(
+                weights.at("gate"),
+                config.hidden_size,
+                experts,
+                Parallel::None,
+            )?,
             stacks,
             routing,
             mesh,
@@ -320,7 +326,8 @@ impl Qwen4Exp {
             false => None,
         };
 
-        let mut residual = HyperStreams::new(streams, self.config.hidden_size).expand_flat(&hidden)?;
+        let mut residual =
+            HyperStreams::new(streams, self.config.hidden_size).expand_flat(&hidden)?;
         drop(hidden);
         let mut pending: Option<(Tensor, Tensor)> = None;
         for layer in &self.layers {

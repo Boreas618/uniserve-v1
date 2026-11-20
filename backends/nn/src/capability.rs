@@ -215,13 +215,14 @@ impl TokenBatch {
             }
         }
 
-        // Each row names at most one hidden row for its logits, and a row that names none is a
-        // row the sampler does not see.
-        if self.logits_rows.elem_count() > rows || self.logits_rows.dtype() != DType::U32 {
+        // Each row names at most one hidden row for its logits in ordinary steps, and a
+        // speculative verification names one logits row per query token (`rows * (drafts + 1)`).
+        if self.logits_rows.elem_count() > tokens || self.logits_rows.dtype() != DType::U32 {
             return Err(Error::shape(
                 OWNER,
                 format!(
-                    "logits_rows is {} {} elements for {rows} rows, not at most one u32 per row",
+                    "logits_rows is {} {} elements for {tokens} tokens, not at most one u32 per \
+                     token",
                     self.logits_rows.elem_count(),
                     ops::abi::name(self.logits_rows.dtype())
                 ),

@@ -23,7 +23,7 @@
 
 use std::ops::Range;
 
-use layers::nn::{Linear, Mlp, Moe, Routing, SparseMoe};
+use layers::nn::{Linear, Moe, Routing, SparseMoe};
 use layers::prelude::*;
 
 use crate::config::TextConfig;
@@ -104,29 +104,61 @@ pub fn sparse_moe(
         )?,
     };
 
-    // The shared expert is split as every dense layer is, over the whole tensor group.
-    let shared = match mesh.tensor.parts {
+    // Fuse the MoE router (`[experts, hidden]`), shared-expert gate padded to 8 rows (`[8, hidden]`
+    // so `N` and every strided output slice stay 16-byte aligned for Blackwell `tcgen05` GEMM,
+    // `topk_softmax`, and `silu_and_mul`), and shared-expert `gate_proj` + `up_proj`
+    // (`[2 * local_shared, hidden]`) into a single input projection.
+    let shared_rows = mesh.tensor.range(config.shared_expert_intermediate_size);
+    let local_shared = shared_rows.len();
+    let gate_stride = (experts + 1).next_multiple_of(8) - experts;
+    let gate_run = 0..experts;
+    let shared_gate_runs: Vec<Range<usize>> = (0..gate_stride).map(|_| 0..1).collect();
+    let gate_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&gate_run))];
+    let shared_gate_sel: [(usize, &[Range<usize>]); 1] = [(0, shared_gate_runs.as_slice())];
+    let shared_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&shared_rows))];
+    let shared_weights = weights.at("shared_expert");
+    let fused_weight = Weights::concat(
+        &[experts + gate_stride + 2 * local_shared, config.hidden_size],
+        &[
+            (weights.at("gate").at("weight"), gate_sel.as_slice()),
+            (
+                weights.at("shared_expert_gate").at("weight"),
+                shared_gate_sel.as_slice(),
+            ),
+            (
+                shared_weights.at("gate_proj").at("weight"),
+                shared_sel.as_slice(),
+            ),
+            (
+                shared_weights.at("up_proj").at("weight"),
+                shared_sel.as_slice(),
+            ),
+        ],
+    )?;
+    let router_view = fused_weight.narrow(0, 0, experts)?;
+    let fused_in = Linear::from_weight(fused_weight, Parallel::None);
+
+    // The shared expert's down projection reduces over the whole tensor group.
+    let shared_reduce = match mesh.tensor.parts {
         1 => Parallel::None,
-        _ => Parallel::Column(mesh.tensor),
+        _ => Parallel::Row(mesh.tensor),
     };
-    Ok(SparseMoe::new(
+    let shared_down = Linear::new(
+        shared_weights.at("down_proj"),
+        config.shared_expert_intermediate_size,
+        config.hidden_size,
+        shared_reduce,
+    )?;
+    Ok(SparseMoe::fused_with_shared(
         Moe::new(
-            Linear::new(weights.at("gate"), config.hidden_size, experts, Parallel::None)?,
+            Linear::from_weight(router_view, Parallel::None),
             (up_gate, down),
             routing,
             mesh,
         ),
-        Mlp::new(
-            weights.at("shared_expert"),
-            config.hidden_size,
-            config.shared_expert_intermediate_size,
-            shared,
-        )?,
-        Linear::new(
-            weights.at("shared_expert_gate"),
-            config.hidden_size,
-            1,
-            Parallel::None,
-        )?,
+        fused_in,
+        gate_stride,
+        local_shared,
+        shared_down,
     ))
 }

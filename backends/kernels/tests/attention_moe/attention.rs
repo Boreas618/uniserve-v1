@@ -159,11 +159,7 @@ impl Paged {
         };
         let (key, key_scale) = plane(11);
         let (value, value_scale) = plane(12);
-        let tokens: u32 = if decode {
-            rows as u32
-        } else {
-            queries.iter().sum()
-        };
+        let tokens: u32 = queries.iter().sum();
         let mut offsets = vec![0_u32];
         for count in queries {
             offsets.push(offsets.last().unwrap() + count);
@@ -270,15 +266,7 @@ fn paged_attention_on_trtllm_gen_matches_the_cpu() {
     };
     let lengths: Vec<u32> = (0..8).map(|row| 3000 + row * 137).collect();
     for dtype in [DType::BF16, DType::F16] {
-        let decode = Paged::new(
-            true,
-            &lengths,
-            &[1; 8],
-            (32, 4, 128),
-            64,
-            dtype,
-            dtype,
-        );
+        let decode = Paged::new(true, &lengths, &[1; 8], (32, 4, 128), 64, dtype, dtype);
         check_paged(&mut bench, &format!("{dtype:?} decode"), &decode);
     }
     let prefill = Paged::new(
@@ -301,6 +289,325 @@ fn paged_attention_on_trtllm_gen_matches_the_cpu() {
         DType::BF16,
     );
     check_paged(&mut bench, "BF16 decode, heads of 64, pages of 16", &narrow);
+
+    // Multi-token speculative verification (`max_q_len = 4`, Qwen3.6 head_dim=256, GQA 16/2 & 4/1)
+    // runs trtllm-gen grouped-Q generation FMHA in a single KV pass.
+    let verify = Paged::new(
+        true,
+        &[3000, 3137, 512, 129, 33, 36, 42, 28],
+        &[4; 8],
+        (16, 2, 256),
+        64,
+        DType::BF16,
+        DType::BF16,
+    );
+    check_paged(
+        &mut bench,
+        "BF16 multi-Q verify decode TP1 (q_len=4, 16/2, head_dim=256, page=64)",
+        &verify,
+    );
+    let verify_tp4 = Paged::new(
+        true,
+        &[3000, 3137, 512, 129, 33, 36, 42, 28],
+        &[4; 8],
+        (4, 1, 256),
+        64,
+        DType::BF16,
+        DType::BF16,
+    );
+    check_paged(
+        &mut bench,
+        "BF16 multi-Q verify decode TP4 (q_len=4, 4/1, head_dim=256, page=64)",
+        &verify_tp4,
+    );
+}
+
+/// Dynamic GPU-side Cascade Prefix-Sharing Attention (`batch >= 16`): verifies BOTH the shared
+/// prefix fast path (with padding rows `seq_len = 0` and grouped-Q `q_len = 4`) AND the dynamic
+/// fallback to `trtllm-gen` when rows share no prefix.
+#[test]
+fn paged_attention_cascade_shared_prefix_and_fallback_match_the_cpu() {
+    let Some(mut bench) = support::Bench::open() else {
+        return;
+    };
+
+    // Case 1: 16 rows (14 active + 2 padded seq_len=0) sharing 8 prefix pages (512 tokens)
+    // plus distinct per-row suffixes, q_len = 4 (Qwen3.6 TP4: 4/1 heads, head_dim=256, page=64).
+    let page = 64_u32;
+    let shared_pages = 8_usize;
+    let suffix_pages = 3_usize;
+    let width = shared_pages + suffix_pages;
+    let rows = 16_usize;
+    let q_len = 4_u32;
+    let seq_lens: Vec<u32> = (0..rows)
+        .map(|r| {
+            if r >= 14 {
+                0
+            } else {
+                (shared_pages as u32) * page + 12 + (r as u32 * 13)
+            }
+        })
+        .collect();
+    let total_pages = shared_pages + rows * suffix_pages;
+    let mut table = Vec::with_capacity(rows * width);
+    for r in 0..rows {
+        for p in 0..shared_pages {
+            table.push(p as u32);
+        }
+        for s in 0..suffix_pages {
+            table.push((shared_pages + r * suffix_pages + s) as u32);
+        }
+    }
+    let queries = vec![q_len; rows];
+    let tokens: u32 = queries.iter().sum();
+    let mut offsets = vec![0_u32];
+    for c in &queries {
+        offsets.push(offsets.last().unwrap() + c);
+    }
+    let shared_case = Paged {
+        batch: TokenBatch {
+            positions: Tensor::zeros(tokens as usize, DType::I32, &Device::Cpu).unwrap(),
+            slot_mapping: column(&vec![0; tokens as usize]),
+            seq_lens: column(&seq_lens),
+            query_offsets: column(&offsets),
+            logits_rows: column(&vec![0; rows]),
+            decode: true,
+            page_size: page,
+            num_tokens: tokens,
+            max_kv_len: (width as u32) * page,
+            draft_lens: None,
+            rope_positions: None,
+            image_rows: None,
+            live_tokens: None,
+            token_ids: None,
+            token_history: None,
+            state_offsets: None,
+            state_lens: None,
+            state_blocks: None,
+            checkpoints: None,
+            checkpoint_blocks: None,
+            token_blocks: None,
+        },
+        cache: Layer {
+            block_tables: column(&table).reshape((rows, width)).unwrap(),
+            key: random(&[total_pages, page as usize, 1, 256], 41, 1.0, DType::BF16),
+            value: random(&[total_pages, page as usize, 1, 256], 42, 1.0, DType::BF16),
+            key_scale: None,
+            value_scale: None,
+            index_keys: None,
+            workspace: Tensor::zeros(512 << 20, DType::U8, &Device::Cpu).unwrap(),
+        },
+        query: random(&[tokens as usize, 4, 256], 43, 1.0, DType::BF16),
+    };
+    check_paged(
+        &mut bench,
+        "Cascade shared-prefix TP4 verify (B=16, 14 active + 2 pad, 8 shared pages, q_len=4)",
+        &shared_case,
+    );
+
+    // Case 2: 8 rows (7 active + 1 pad) sharing 8 prefix pages, TP1 (`16/2` heads, `kv_heads > 1`
+    // exercising the Q permute + 2-way grouped-Gen merge), `q_len = 4`, AND a strided query view
+    // (`q_stride_tokens > q_heads * head_dim`, matching fused QKV+Gate projections).
+    {
+        let rows = 8_usize;
+        let q_len = 4_u32;
+        let seq_lens: Vec<u32> = (0..rows)
+            .map(|r| {
+                if r == 7 {
+                    0
+                } else {
+                    (shared_pages as u32) * page + 16 + (r as u32 * 19)
+                }
+            })
+            .collect();
+        let total_pages = shared_pages + rows * suffix_pages;
+        let mut table = Vec::with_capacity(rows * width);
+        for r in 0..rows {
+            for p in 0..shared_pages {
+                table.push(p as u32);
+            }
+            for s in 0..suffix_pages {
+                table.push((shared_pages + r * suffix_pages + s) as u32);
+            }
+        }
+        let queries = vec![q_len; rows];
+        let tokens: u32 = queries.iter().sum();
+        let mut offsets = vec![0_u32];
+        for c in &queries {
+            offsets.push(offsets.last().unwrap() + c);
+        }
+        // Fused layout `[tokens, 36, 256]` (16 Q + 16 Gate + 2 K + 2 V); slice leading 16 Q heads.
+        let fused_qkvg = random(&[tokens as usize, 36, 256], 53, 1.0, DType::BF16);
+        let strided_query = fused_qkvg.narrow(1, 0, 16).unwrap();
+        let tp1_case = Paged {
+            batch: TokenBatch {
+                positions: Tensor::zeros(tokens as usize, DType::I32, &Device::Cpu).unwrap(),
+                slot_mapping: column(&vec![0; tokens as usize]),
+                seq_lens: column(&seq_lens),
+                query_offsets: column(&offsets),
+                logits_rows: column(&vec![0; rows]),
+                decode: true,
+                page_size: page,
+                num_tokens: tokens,
+                max_kv_len: (width as u32) * page,
+                draft_lens: None,
+                rope_positions: None,
+                image_rows: None,
+                live_tokens: None,
+                token_ids: None,
+                token_history: None,
+                state_offsets: None,
+                state_lens: None,
+                state_blocks: None,
+                checkpoints: None,
+                checkpoint_blocks: None,
+                token_blocks: None,
+            },
+            cache: Layer {
+                block_tables: column(&table).reshape((rows, width)).unwrap(),
+                key: random(&[total_pages, page as usize, 2, 256], 51, 1.0, DType::BF16),
+                value: random(&[total_pages, page as usize, 2, 256], 52, 1.0, DType::BF16),
+                key_scale: None,
+                value_scale: None,
+                index_keys: None,
+                workspace: Tensor::zeros(512 << 20, DType::U8, &Device::Cpu).unwrap(),
+            },
+            query: strided_query,
+        };
+        let expected = tp1_case.attend().unwrap();
+        let device_fused = bench.upload(&fused_qkvg);
+        let device_q = device_fused.narrow(1, 0, 16).unwrap();
+        let device = Paged {
+            batch: TokenBatch {
+                positions: bench.upload(&tp1_case.batch.positions),
+                slot_mapping: bench.upload(&tp1_case.batch.slot_mapping),
+                seq_lens: bench.upload(&tp1_case.batch.seq_lens),
+                query_offsets: bench.upload(&tp1_case.batch.query_offsets),
+                logits_rows: bench.upload(&tp1_case.batch.logits_rows),
+                ..tp1_case.batch.clone()
+            },
+            cache: tp1_case.cache.upload(&mut bench),
+            query: device_q,
+        };
+        let attended = bench.run(|| device.attend());
+        assert_close(
+            "Cascade shared-prefix TP1 verify with strided Q (B=8, 7 active + 1 pad, 16/2, q_len=4)",
+            &bench.download(&attended),
+            &expected,
+        );
+    }
+
+    // Case 2b: 16 rows (15 active + 1 pad) sharing 12 prefix pages on TP1 (`16/2`, `num_groups=4`,
+    // exercising Fast Path B Context Split-KV + parallel `cascade_find_common_kernel` + parallel
+    // `q_tiled` copy on a strided fused-QKV+Gate query view).
+    {
+        let rows = 16_usize;
+        let q_len = 4_u32;
+        let sp = 12_usize;
+        let suf = 3_usize;
+        let w = sp + suf;
+        let seq_lens: Vec<u32> = (0..rows)
+            .map(|r| {
+                if r == 15 {
+                    0
+                } else {
+                    (sp as u32) * page + 10 + (r as u32 * 9)
+                }
+            })
+            .collect();
+        let total_pages = sp + rows * suf;
+        let mut table = Vec::with_capacity(rows * w);
+        for r in 0..rows {
+            for p in 0..sp {
+                table.push(p as u32);
+            }
+            for s in 0..suf {
+                table.push((sp + r * suf + s) as u32);
+            }
+        }
+        let queries = vec![q_len; rows];
+        let tokens: u32 = queries.iter().sum();
+        let mut offsets = vec![0_u32];
+        for c in &queries {
+            offsets.push(offsets.last().unwrap() + c);
+        }
+        let fused_qkvg = random(&[tokens as usize, 36, 256], 63, 1.0, DType::BF16);
+        let strided_query = fused_qkvg.narrow(1, 0, 16).unwrap();
+        let ctx_case = Paged {
+            batch: TokenBatch {
+                positions: Tensor::zeros(tokens as usize, DType::I32, &Device::Cpu).unwrap(),
+                slot_mapping: column(&vec![0; tokens as usize]),
+                seq_lens: column(&seq_lens),
+                query_offsets: column(&offsets),
+                logits_rows: column(&vec![0; rows]),
+                decode: true,
+                page_size: page,
+                num_tokens: tokens,
+                max_kv_len: (w as u32) * page,
+                draft_lens: None,
+                rope_positions: None,
+                image_rows: None,
+                live_tokens: None,
+                token_ids: None,
+                token_history: None,
+                state_offsets: None,
+                state_lens: None,
+                state_blocks: None,
+                checkpoints: None,
+                checkpoint_blocks: None,
+                token_blocks: None,
+            },
+            cache: Layer {
+                block_tables: column(&table).reshape((rows, w)).unwrap(),
+                key: random(&[total_pages, page as usize, 2, 256], 61, 1.0, DType::BF16),
+                value: random(&[total_pages, page as usize, 2, 256], 62, 1.0, DType::BF16),
+                key_scale: None,
+                value_scale: None,
+                index_keys: None,
+                workspace: Tensor::zeros(512 << 20, DType::U8, &Device::Cpu).unwrap(),
+            },
+            query: strided_query,
+        };
+        let expected = ctx_case.attend().unwrap();
+        let device_fused = bench.upload(&fused_qkvg);
+        let device_q = device_fused.narrow(1, 0, 16).unwrap();
+        let device = Paged {
+            batch: TokenBatch {
+                positions: bench.upload(&ctx_case.batch.positions),
+                slot_mapping: bench.upload(&ctx_case.batch.slot_mapping),
+                seq_lens: bench.upload(&ctx_case.batch.seq_lens),
+                query_offsets: bench.upload(&ctx_case.batch.query_offsets),
+                logits_rows: bench.upload(&ctx_case.batch.logits_rows),
+                ..ctx_case.batch.clone()
+            },
+            cache: ctx_case.cache.upload(&mut bench),
+            query: device_q,
+        };
+        let attended = bench.run(|| device.attend());
+        assert_close(
+            "Cascade Context Split-KV TP1 verify with strided Q (B=16, 15 active + 1 pad, 16/2, q_len=4)",
+            &bench.download(&attended),
+            &expected,
+        );
+    }
+
+    // Case 3: 16 rows with NO shared prefix (every row owns disjoint pages -> use_cascade = 0,
+    // dynamically falls back to trtllm-gen).
+    let no_shared_lens: Vec<u32> = (0..16).map(|r| 320 + r * 37).collect();
+    let fallback_case = Paged::new(
+        true,
+        &no_shared_lens,
+        &[4; 16],
+        (4, 1, 256),
+        64,
+        DType::BF16,
+        DType::BF16,
+    );
+    check_paged(
+        &mut bench,
+        "Cascade fallback to trtllm-gen when no shared prefix (B=16, q_len=4)",
+        &fallback_case,
+    );
 }
 
 /// The Triton programs for the caches trtllm-gen's kernels do not read: an E4M3 page with one
@@ -331,6 +638,18 @@ fn paged_attention_on_the_triton_programs_matches_the_cpu() {
             cache,
         );
         check_paged(&mut bench, &format!("{cache:?} prefill"), &prefill);
+        // Multi-query speculative verification (`q_len = 4`, batch > 1) routes through the
+        // prefill Triton program in unpacked mode with `max_q_len = tokens / batch`.
+        let verify = Paged::new(
+            true,
+            &[513, 192, 64, 12],
+            &[4; 4],
+            (8, 1, 256),
+            64,
+            DType::BF16,
+            cache,
+        );
+        check_paged(&mut bench, &format!("{cache:?} multi-Q verify"), &verify);
     }
 }
 
@@ -403,11 +722,7 @@ impl Dense {
                 let (ks, ke) = (k_bounds[seq] as usize, k_bounds[seq + 1] as usize);
                 for (q_pos, q_row) in q[qs..qe].iter().enumerate() {
                     let qi = qs + q_pos;
-                    let k_hi = if causal {
-                        (ks + q_pos + 1).min(ke)
-                    } else {
-                        ke
-                    };
+                    let k_hi = if causal { (ks + q_pos + 1).min(ke) } else { ke };
                     let k_lo = match (causal, window) {
                         (true, Some(w)) => ks + q_pos.saturating_sub(w as usize),
                         _ => ks,
@@ -417,11 +732,7 @@ impl Dense {
                         let mut scores = Vec::with_capacity(k_hi.saturating_sub(k_lo));
                         let mut peak = f32::NEG_INFINITY;
                         for k_row in &k[k_lo..k_hi] {
-                            let dot: f32 = q_head
-                                .iter()
-                                .zip(&k_row[g])
-                                .map(|(a, b)| a * b)
-                                .sum();
+                            let dot: f32 = q_head.iter().zip(&k_row[g]).map(|(a, b)| a * b).sum();
                             let s = dot * scale;
                             peak = peak.max(s);
                             scores.push(s);
@@ -642,8 +953,10 @@ impl Sparse {
                     }
                 }
             }
-            return Ok(Tensor::from_vec(out, (rows, heads, head_dim), &Device::Cpu)?
-                .to_dtype(DType::BF16)?);
+            return Ok(
+                Tensor::from_vec(out, (rows, heads, head_dim), &Device::Cpu)?
+                    .to_dtype(DType::BF16)?,
+            );
         }
         let out = ops::empty(self.query.shape(), DType::BF16)?;
         ops::call::<ops::attention::SparseAttention>(ops::attention::SparseArgs {

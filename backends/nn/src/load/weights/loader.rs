@@ -175,6 +175,24 @@ impl<'a> WeightLoader<'a> {
         let files = self.identities(&names)?;
         let source_dtype = self.checkpoint_dtype(&names)?;
         let dtype = self.target_dtype(&names, pinned)?;
+        let provenance = match source {
+            WeightSource::Blocks { parts, .. } => {
+                // Digest every selected block coordinate so two permutations of a stacked tensor
+                // (even when slot 0 is unchanged) produce distinct retained keys while remaining
+                // pairable during live expert redistribution (`memory::reload::paired`).
+                let mut desc = Vec::with_capacity(parts.len() * 48);
+                for (part_name, block) in parts {
+                    desc.extend_from_slice(&(part_name.len() as u64).to_le_bytes());
+                    desc.extend_from_slice(part_name.as_bytes());
+                    desc.extend_from_slice(&block.start.to_le_bytes());
+                    desc.extend_from_slice(&block.rows.to_le_bytes());
+                    desc.extend_from_slice(&block.columns.to_le_bytes());
+                    desc.extend_from_slice(&block.row_stride.to_le_bytes());
+                }
+                Some(Provenance::computed("nn::Blocks", &desc))
+            }
+            _ => None,
+        };
         let key = WeightKey {
             files,
             dtype,
@@ -183,7 +201,7 @@ impl<'a> WeightLoader<'a> {
             start,
             shape: source_shape,
             stride,
-            provenance: None,
+            provenance,
         };
 
         // The bytes the source names, computed from the headers: every bound below is checked
@@ -709,11 +727,10 @@ pub(crate) fn source_region(source: &WeightSource) -> (u64, Shape, Option<u64>) 
         ),
         WeightSource::Blocks { parts, shape } => {
             let first = parts.first().map(|(_, block)| *block);
-            (
-                first.map_or(0, |block| block.start),
-                shape.clone(),
-                first.map(|block| block.row_stride),
-            )
+            // Individual block coordinates are digested into `WeightKey::provenance`, so `start`
+            // stays 0 and two expert-order permutations of the same stacked tensor remain pairable
+            // while still receiving distinct storage keys.
+            (0, shape.clone(), first.map(|block| block.row_stride))
         }
     }
 }

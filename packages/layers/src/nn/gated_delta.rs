@@ -43,10 +43,11 @@ impl GatedDeltaConfig {
 
 /// A gated delta network on one rank.
 pub struct GatedDeltaNet {
-    in_proj_qkv: Linear,
-    in_proj_z: Linear,
-    in_proj_b: Linear,
-    in_proj_a: Linear,
+    /// Fused `[in_proj_qkv | in_proj_z | in_proj_b | in_proj_a]` projection: collapses 4 GEMMs
+    /// into 1 per linear-attention layer (-90 GEMMs/step on Qwen3.6).
+    in_proj: Linear,
+    channels: usize,
+    value_width: usize,
     conv1d: Tensor,
     a_log: Tensor,
     dt_bias: Tensor,
@@ -82,24 +83,36 @@ impl GatedDeltaNet {
             key_width + rank * own_key..key_width + (rank + 1) * own_key,
             2 * key_width + rank * own_value..2 * key_width + (rank + 1) * own_value,
         ];
+        let z_run = rank * own_value..(rank + 1) * own_value;
         let heads = mesh.tensor.range(value_heads);
+        let own_v_heads = heads.len();
 
-        let (split, reduce) = match parts {
-            1 => (Parallel::None, Parallel::None),
-            _ => (Parallel::Column(mesh.tensor), Parallel::Row(mesh.tensor)),
+        let reduce = match parts {
+            1 => Parallel::None,
+            _ => Parallel::Row(mesh.tensor),
         };
         let whole = parts == 1;
 
-        let in_proj_qkv = match whole {
-            true => Linear::new(weights.at("in_proj_qkv"), hidden, full_channels, Parallel::None)?,
-            false => Linear::from_weight(
-                weights
-                    .at("in_proj_qkv")
-                    .at("weight")
-                    .select(&[channels, hidden], &[(0, &runs)])?,
-                Parallel::None,
-            ),
+        let full_qkv_run = 0..full_channels;
+        let qkv_sel: [(usize, &[Range<usize>]); 1] = match whole {
+            true => [(0, std::slice::from_ref(&full_qkv_run))],
+            false => [(0, runs.as_slice())],
         };
+        let z_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&z_run))];
+        let head_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&heads))];
+        let total_rows = channels + own_value + 2 * own_v_heads;
+        let in_proj = Linear::from_weight(
+            Weights::concat(
+                &[total_rows, hidden],
+                &[
+                    (weights.at("in_proj_qkv").at("weight"), qkv_sel.as_slice()),
+                    (weights.at("in_proj_z").at("weight"), z_sel.as_slice()),
+                    (weights.at("in_proj_b").at("weight"), head_sel.as_slice()),
+                    (weights.at("in_proj_a").at("weight"), head_sel.as_slice()),
+                ],
+            )?,
+            Parallel::None,
+        );
 
         let conv1d = match whole {
             true => weights
@@ -122,10 +135,9 @@ impl GatedDeltaNet {
         };
 
         Ok(Self {
-            in_proj_qkv,
-            in_proj_z: Linear::new(weights.at("in_proj_z"), hidden, value_width, split)?,
-            in_proj_b: Linear::new(weights.at("in_proj_b"), hidden, value_heads, split)?,
-            in_proj_a: Linear::new(weights.at("in_proj_a"), hidden, value_heads, split)?,
+            in_proj,
+            channels,
+            value_width: own_value,
             conv1d,
             a_log: per_head("A_log", DType::F32)?,
             dt_bias: per_head("dt_bias", weights.dtype())?,
@@ -134,7 +146,7 @@ impl GatedDeltaNet {
                 .at("weight")
                 .tensor(&[config.value_dim], Parallel::None)?,
             out_proj: Linear::new(weights.at("out_proj"), value_width, hidden, reduce)?,
-            heads: (key_heads / parts, value_heads / parts),
+            heads: (key_heads / parts, own_v_heads),
             config,
         })
     }
@@ -144,13 +156,18 @@ impl GatedDeltaNet {
         let (key_heads, value_heads) = self.heads;
         let (key_dim, value_dim) = (self.config.key_dim, self.config.value_dim);
 
-        let qkv = self.in_proj_qkv.forward(x)?;
-        let z = self.in_proj_z.forward(x)?;
-        let b = self.in_proj_b.forward(x)?;
-        let a = self.in_proj_a.forward(x)?;
+        let fused = self.in_proj.forward(x)?;
+        let qkv = fused.narrow(1, 0, self.channels)?;
+        let z = fused.narrow(1, self.channels, self.value_width)?;
+        let b = fused.narrow(1, self.channels + self.value_width, value_heads)?;
+        let a = fused.narrow(
+            1,
+            self.channels + self.value_width + value_heads,
+            value_heads,
+        )?;
 
         let (past, present) = context.split();
-        let mut mixed = qkv.like();
+        let mut mixed = Tensor::temporary(&[tokens, self.channels], fused.dtype());
         call::<CausalConv1d>(CausalConv1dArgs {
             x: &qkv,
             weight: &self.conv1d,
@@ -186,17 +203,16 @@ impl GatedDeltaNet {
         })?;
         drop((query, key, value, mixed, a, b));
 
-        let heads = [tokens * value_heads, value_dim];
-        let mut normed = Tensor::temporary(&heads, core.dtype());
+        let mut normed = Tensor::temporary(&[tokens, value_heads, value_dim], core.dtype());
         call::<GatedRmsNorm>(GatedRmsNormArgs {
-            x: &core.reshape(&heads)?,
-            gate: &z.reshape(&heads)?,
+            x: &core,
+            gate: &z,
             weight: &self.norm,
             eps: self.config.eps,
             sigmoid: self.config.sigmoid_gate,
             out: &mut normed,
         })?;
-        drop((core, z));
+        drop((core, z, fused));
 
         self.out_proj
             .forward(&normed.reshape(&[tokens, value_heads * value_dim])?)

@@ -12,18 +12,20 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["columns"])
+@triton.jit(do_not_specialize=["columns", "gate_stride"])
 def _sigmoid_gated_add_kernel(
     target_ptr,
     update_ptr,
     gate_ptr,
     columns,
+    gate_stride,
     BLOCK: tl.constexpr,  # noqa: N803
 ):
     """Add one block of one row's gated update into the target.
 
     Grid: ``(ceil(columns / BLOCK), rows)``. ``target`` and ``update`` are
-    contiguous ``[rows, columns]`` and ``gate`` is ``[rows, 1]``.
+    contiguous ``[rows, columns]`` and ``gate`` is ``[rows, 1]`` with row stride
+    ``gate_stride`` (1 when contiguous, larger when sliced from a fused projection).
     """
     block = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
@@ -31,7 +33,7 @@ def _sigmoid_gated_add_kernel(
     mask = offsets < columns
     base = row * columns
 
-    logit = tl.load(gate_ptr + row).to(tl.float32)
+    logit = tl.load(gate_ptr + row * gate_stride).to(tl.float32)
     gate = 1.0 / (1.0 + tl.exp(-logit))
     target = tl.load(target_ptr + base + offsets, mask=mask, other=0.0).to(tl.float32)
     update = tl.load(update_ptr + base + offsets, mask=mask, other=0.0).to(tl.float32)

@@ -165,6 +165,11 @@ impl Qwen36 {
         self.lm_head.forward(hidden, selected)
     }
 
+    /// Pure-greedy distributed argmax over the selected normalized hidden states, shared with the drafter.
+    pub fn greedy_tokens(&self, hidden: &Tensor, selected: &Tensor) -> Result<Tensor> {
+        self.lm_head.greedy_argmax(hidden, selected)
+    }
+
     /// The batch's rotation factors, every layer's: of each token's position, `[tokens]`, or of
     /// its coordinates on the three M-RoPE axes, `[3, tokens]`, for a step that places image
     /// rows.
@@ -256,8 +261,7 @@ impl Model for Qwen36 {
 
         let vision = VisionConfig::read(checkpoint, "config.json")?;
         let image_bytes = vision.out_hidden * element;
-        let visual =
-            VisionTower::new(vision, &checkpoint.weights(dtype).at("model").at("visual"))?;
+        let visual = VisionTower::new(vision, &checkpoint.weights(dtype).at("model").at("visual"))?;
         let (rotary, mrope) = text.rotaries()?;
 
         Ok(Self {
@@ -309,8 +313,12 @@ impl Model for Qwen36 {
         let normalized = self.decode(hidden, (&cos, &sin), batch.state)?;
         drop((cos, sin));
 
-        let logits = self.lm_head.forward(&normalized, batch.logits)?;
-        let tokens = sample(&logits, batch.sampling)?;
+        let tokens = if batch.sampling.width() == 0 {
+            self.lm_head.greedy_argmax(&normalized, batch.logits)?
+        } else {
+            let logits = self.lm_head.forward(&normalized, batch.logits)?;
+            sample(&logits, batch.sampling)?
+        };
 
         Ok(Outputs::tokens(tokens).hidden(normalized))
     }

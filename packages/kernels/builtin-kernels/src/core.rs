@@ -3,9 +3,10 @@
 use layers::ops::{
     ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, Cat, CatArgs, Contiguous,
     ContiguousArgs, Embedding, EmbeddingArgs, GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs,
-    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, Mxfp8Gemm, Mxfp8GemmArgs, PagedAttention,
-    PagedAttentionArgs, QkNormRope, QkNormRopeArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs,
-    Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs, activation,
+    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm,
+    Mxfp8GemmArgs, PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
+    ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, Sample, SampleArgs, SiluAndMul,
+    SiluAndMulArgs, VocabUnpad, VocabUnpadArgs, activation,
 };
 use uniserve::compute::{Arg, Constant, File, Grid, Source, Value};
 use uniserve::kernel::Kernel;
@@ -71,13 +72,13 @@ const QK_NORM_ROPE_FILES: &[File] = &[File {
 const QK_NORM_ROPE_SOURCE: Source = Source::Triton {
     files: QK_NORM_ROPE_FILES,
     module: "qk_norm_rope",
-    kernel: "_qk_norm_rope_kernel",
+    kernel: "_qk_norm_rope_inplace_kernel",
 };
 
 const QK_NORM_ROPE_NARROWED_SOURCE: Source = Source::Triton {
     files: QK_NORM_ROPE_FILES,
     module: "qk_norm_rope",
-    kernel: "_qk_norm_rope_narrowed_kernel",
+    kernel: "_qk_norm_rope_narrowed_inplace_kernel",
 };
 
 const LOGITS_GATHER_SOURCE: Source = Source::Triton {
@@ -105,6 +106,20 @@ const ARGMAX_SOURCE: Source = Source::Triton {
     }],
     module: "argmax",
     kernel: "_argmax_kernel",
+};
+
+const LOCAL_ARGMAX_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        File {
+            path: "local_argmax_cuda.cu",
+            text: include_str!("local_argmax_cuda.cu"),
+        },
+        File {
+            path: "local_argmax_build.py",
+            text: include_str!("local_argmax_build.py"),
+        },
+    ],
+    module: "local_argmax_build",
 };
 
 const MXFP8_GEMM_SOURCE: Source = Source::Cuda {
@@ -579,6 +594,20 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         }
         let (tokens, q_heads, head_dim) = (q_shape[0], q_shape[1], q_shape[2]);
         let k_heads = k_shape[1];
+        let q_strides = a.query.strides();
+        let k_strides = a.key.strides();
+        if q_strides[2] != 1 || (q_heads > 1 && q_strides[1] != head_dim) {
+            return Err(Error::new(format!(
+                "qk_norm_rope: query must be contiguous within each token's heads, got strides {q_strides:?}"
+            )));
+        }
+        if k_strides[2] != 1 || (k_heads > 1 && k_strides[1] != head_dim) {
+            return Err(Error::new(format!(
+                "qk_norm_rope: key must be contiguous within each token's heads, got strides {k_strides:?}"
+            )));
+        }
+        let q_token_stride = q_strides[0];
+        let k_token_stride = k_strides[0];
         let pairs = a.cos.width();
         let rotated = 2 * pairs;
         if tokens == 0 {
@@ -590,8 +619,6 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
             )));
         }
         let narrowed = rotated != head_dim;
-        let mut q_out = a.query.like();
-        let mut k_out = a.key.like();
 
         let mut constants: Vec<Constant> = vec![
             ("query_ptr", ptr_unaligned(a.query.dtype())),
@@ -600,9 +627,9 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
             ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
             ("cosine_ptr", ptr_unaligned(a.cos.dtype())),
             ("sine_ptr", ptr_unaligned(a.sin.dtype())),
-            ("q_out_ptr", ptr_unaligned(q_out.dtype())),
-            ("k_out_ptr", ptr_unaligned(k_out.dtype())),
             ("tokens", I64_ARG),
+            ("q_token_stride", I64_ARG),
+            ("k_token_stride", I64_ARG),
             ("epsilon", F32_ARG),
         ];
         if narrowed {
@@ -630,23 +657,21 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         let programs =
             (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
         let mut arguments = vec![
-            Arg::Read(a.query),
-            Arg::Read(a.key),
+            Arg::Write(a.query),
+            Arg::Write(a.key),
             Arg::Read(a.query_weight),
             Arg::Read(a.key_weight),
             Arg::Read(a.cos),
             Arg::Read(a.sin),
-            Arg::Write(&mut q_out),
-            Arg::Write(&mut k_out),
             Arg::Integer(tokens),
+            Arg::Integer(q_token_stride),
+            Arg::Integer(k_token_stride),
             Arg::Float(a.eps),
         ];
         if narrowed {
             arguments.push(Arg::Integer(rotated));
         }
-        compute::launch(&program, Grid::linear(programs), &mut arguments)?;
-        base::copy(a.query.handle(), q_out.handle())?;
-        base::copy(a.key.handle(), k_out.handle())
+        compute::launch(&program, Grid::linear(programs), &mut arguments)
     }
 }
 
@@ -753,13 +778,25 @@ impl Kernel<GatedRmsNorm> for BuiltinGatedRmsNorm {
         if num_rows == 0 || columns == 0 {
             return Ok(());
         }
+        let gate_shape = a.gate.shape();
+        let (heads, gate_token_stride, gate_ptr) = if shape.len() == 3
+            && gate_shape.len() == 2
+            && gate_shape[0] == shape[0]
+            && gate_shape[1] == shape[1] * columns
+        {
+            (shape[1], row_stride(a.gate), ptr_unaligned(a.gate.dtype()))
+        } else {
+            (1, columns, ptr(a.gate.dtype()))
+        };
         let tile = row_tile(columns);
-        let constants: [Constant; 9] = [
+        let constants: [Constant; 11] = [
             ("x_ptr", ptr(a.x.dtype())),
-            ("gate_ptr", ptr(a.gate.dtype())),
+            ("gate_ptr", gate_ptr),
             ("w_ptr", ptr(a.weight.dtype())),
             ("y_ptr", ptr(a.out.dtype())),
             ("columns", extent(columns)),
+            ("heads", U32_ARG),
+            ("gate_token_stride", I64_ARG),
             ("eps", F32_ARG),
             ("BLOCK", Value::from(tile)),
             ("SIGMOID", Value::Bool(a.sigmoid)),
@@ -775,7 +812,69 @@ impl Kernel<GatedRmsNorm> for BuiltinGatedRmsNorm {
                 Arg::Read(a.weight),
                 Arg::Write(a.out),
                 Arg::Integer(columns),
+                Arg::Integer(heads),
+                Arg::Integer(gate_token_stride),
                 Arg::Float(a.eps),
+            ],
+        )
+    }
+}
+
+struct BuiltinLocalArgmax;
+impl Kernel<LocalArgmax> for BuiltinLocalArgmax {
+    fn launch(&self, a: LocalArgmaxArgs<'_>) -> Result<()> {
+        let rows = a.out_best.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let kernel = match a.local_logits.dtype() {
+            DType::Bf16 => "uniserve_local_argmax_bf16",
+            DType::F16 => "uniserve_local_argmax_fp16",
+            DType::F32 => "uniserve_local_argmax_fp32",
+            other => {
+                return Err(Error::new(format!(
+                    "local_argmax supports bf16/f16/f32 logits, got {}",
+                    other.name()
+                )));
+            }
+        };
+        let shard_stride = a.local_logits.width();
+        let program =
+            compute::module(LOCAL_ARGMAX_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+        compute::launch(
+            &program,
+            Grid::linear(rows),
+            &mut [
+                Arg::Read(a.local_logits),
+                Arg::Write(a.out_best),
+                Arg::Integer(shard_stride),
+                Arg::Integer(a.valid_cols),
+                Arg::Integer(a.rank_base),
+            ],
+        )
+    }
+}
+
+struct BuiltinReduceArgmax;
+impl Kernel<ReduceArgmax> for BuiltinReduceArgmax {
+    fn launch(&self, a: ReduceArgmaxArgs<'_>) -> Result<()> {
+        let rows = a.out_tok.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let program = compute::module(
+            LOCAL_ARGMAX_CUDA_SOURCE,
+            &[("KERNEL", Value::Text("uniserve_reduce_argmax"))],
+        )?;
+        compute::launch(
+            &program,
+            Grid::linear(rows.div_ceil(32)),
+            &mut [
+                Arg::Read(a.all_best),
+                Arg::Write(a.out_tok),
+                Arg::Integer(rows),
+                Arg::Integer(a.ranks),
+                Arg::Integer(a.vocab),
             ],
         )
     }
@@ -797,6 +896,8 @@ pub(crate) fn register() {
     register::kernel::<QkNormRope>("", BuiltinQkNormRope);
     register::kernel::<PagedAttention>("", BuiltinPagedAttention);
     register::kernel::<VocabUnpad>("", BuiltinVocabUnpad);
+    register::kernel::<LocalArgmax>("", BuiltinLocalArgmax);
+    register::kernel::<ReduceArgmax>("", BuiltinReduceArgmax);
     register::kernel::<Contiguous>("", BuiltinContiguous);
     register::kernel::<ActAndMul>("", BuiltinActAndMul);
     register::kernel::<GatedRmsNorm>("", BuiltinGatedRmsNorm);

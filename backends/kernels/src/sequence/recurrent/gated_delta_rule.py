@@ -100,6 +100,28 @@ def _product(left, right):
 
 
 @triton.jit
+def _dot(left, right, FAST_TF32: tl.constexpr):  # noqa: N803
+    """Matrix product: single-pass TF32 for 16-bit inputs, 3-pass split TF32 for FP32."""
+    if FAST_TF32:
+        return tl.dot(left, right, input_precision="tf32")
+    return _product(left, right)
+
+
+@triton.jit
+def _dot_tc(left, right, DOT_MODE: tl.constexpr):  # noqa: N803
+    """Tensor-core matmul with FP32 accumulator: BF16 (1), FP16 (2), or 3-pass split TF32 (0).
+
+    Matches FLA / vLLM ``chunk_gated_delta_rule`` on 16-bit activations for 2x Blackwell MMA
+    throughput while preserving FP32 accumulation and exact 3-pass TF32 for FP32 inputs.
+    """
+    if DOT_MODE == 1:
+        return tl.dot(left.to(tl.bfloat16), right.to(tl.bfloat16), out_dtype=tl.float32)
+    if DOT_MODE == 2:
+        return tl.dot(left.to(tl.float16), right.to(tl.float16), out_dtype=tl.float32)
+    return _product(left, right)
+
+
+@triton.jit
 def _decay_and_step(a, b, a_log, dt_bias):
     """``(g, β)`` of FP32 projections ``a`` and ``b`` for one head's FP32 ``A_log``, ``dt_bias``."""
     x = a + dt_bias
@@ -318,6 +340,440 @@ def _chunked(
             kept = tl.load(kept_block_ptr).to(tl.int64)
             tl.store(head_ptr + kept * block_stride + tile, state)
     return state
+
+
+@triton.jit(do_not_specialize=["row_stride", "gate_stride"])
+def _gdn_chunk_prepare_kernel(
+    key_ptr,
+    value_ptr,
+    a_ptr,
+    b_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    offsets_ptr,
+    seq_lens_ptr,
+    blocks_ptr,
+    w_ptr,
+    u_ptr,
+    gamma_ptr,
+    row_stride,
+    gate_stride,
+    KEY_HEADS: tl.constexpr,  # noqa: N803
+    VALUE_HEADS: tl.constexpr,  # noqa: N803
+    KEY_DIM: tl.constexpr,  # noqa: N803
+    VALUE_DIM: tl.constexpr,  # noqa: N803
+    CHUNK: tl.constexpr,  # noqa: N803
+    LEVELS: tl.constexpr,  # noqa: N803
+    FAST_TF32: tl.constexpr,  # noqa: N803
+    DOT_MODE: tl.constexpr,  # noqa: N803
+):
+    """Stage 1 of parallel chunked GDN prefill: computes WY factors (W, U, gamma) per chunk in parallel.
+
+    Grid: ``(max_chunks, VALUE_HEADS, rows)``.
+    """
+    chunk_idx = tl.program_id(0)
+    head = tl.program_id(1)
+    row = tl.program_id(2)
+
+    block_id = tl.load(blocks_ptr + row)
+    if block_id < 0:
+        return
+
+    first = tl.load(offsets_ptr + row)
+    count = tl.load(offsets_ptr + row + 1) - first
+    end = tl.load(seq_lens_ptr + row)
+    start = end - count
+    aligned = (start // CHUNK) * CHUNK
+    base = aligned + chunk_idx * CHUNK
+    if base >= end:
+        return
+
+    key_head = head // (VALUE_HEADS // KEY_HEADS)
+    lanes = tl.arange(0, CHUNK)
+    keys = tl.arange(0, KEY_DIM)
+    vals = tl.arange(0, VALUE_DIM)
+    position = base + lanes
+    valid = (position >= start) & (position < end)
+    token = (first + position - start).to(tl.int64)
+
+    k = tl.load(
+        key_ptr + token[:, None] * row_stride + key_head * KEY_DIM + keys[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    v = tl.load(
+        value_ptr + token[:, None] * row_stride + head * VALUE_DIM + vals[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    a = tl.load(a_ptr + token * gate_stride + head, mask=valid, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + token * gate_stride + head, mask=valid, other=0.0).to(tl.float32)
+    a_log = tl.load(a_log_ptr + head).to(tl.float32)
+    dt_bias = tl.load(dt_bias_ptr + head).to(tl.float32)
+
+    g, beta = _decay_and_step(a, b, a_log, dt_bias)
+    g = tl.where(valid, g, 0.0)
+    beta = tl.where(valid, beta, 0.0)
+    k = _normalized(k, 1)
+    gamma = tl.cumsum(g, axis=0)
+
+    lower = lanes[:, None] >= lanes[None, :]
+    strictly_lower = lanes[:, None] > lanes[None, :]
+    identity = tl.where(lanes[:, None] == lanes[None, :], 1.0, 0.0)
+    gap = tl.where(lower, gamma[:, None] - gamma[None, :], 0.0)
+    decay = tl.where(lower, tl.exp(gap), 0.0)
+
+    kk = _dot_tc(k, tl.trans(k), DOT_MODE)
+    coupling = tl.where(strictly_lower, beta[:, None] * kk * decay, 0.0)
+
+    # Level 0 (2x2 diagonal blocks) needs zero matmuls: (I + O_1)^-1 = I - O_1.
+    pair0 = ((lanes[:, None] // 2) == (lanes[None, :] // 2)) & ((lanes[:, None] % 2) == 1) & ((lanes[None, :] % 2) == 0)
+    inverse = identity - tl.where(pair0, coupling, 0.0)
+    for level in tl.static_range(1, LEVELS):
+        width = 1 << level
+        within = (lanes[:, None] // (2 * width)) == (lanes[None, :] // (2 * width))
+        pair = within & ((lanes[:, None] // width) % 2 == 1) & ((lanes[None, :] // width) % 2 == 0)
+        partial = _dot(inverse, tl.where(pair, coupling, 0.0), FAST_TF32)
+        inverse = inverse - _dot(partial, inverse, FAST_TF32)
+
+    w = _dot_tc(inverse, k * (beta * tl.exp(gamma))[:, None], DOT_MODE)
+    u = _dot_tc(inverse, v * beta[:, None], DOT_MODE)
+
+    tl.store(
+        w_ptr + (token[:, None] * VALUE_HEADS + head) * KEY_DIM + keys[None, :],
+        w,
+        mask=valid[:, None],
+    )
+    tl.store(
+        u_ptr + (token[:, None] * VALUE_HEADS + head) * VALUE_DIM + vals[None, :],
+        u,
+        mask=valid[:, None],
+    )
+    tl.store(gamma_ptr + token * VALUE_HEADS + head, gamma, mask=valid)
+
+
+@triton.jit(do_not_specialize=["row_stride", "block_stride"])
+def _gdn_chunk_recurrence_kernel(
+    query_ptr,
+    key_ptr,
+    w_ptr,
+    u_ptr,
+    gamma_ptr,
+    offsets_ptr,
+    seq_lens_ptr,
+    blocks_ptr,
+    checkpoints_ptr,
+    checkpoint_blocks_ptr,
+    state_ptr,
+    out_ptr,
+    row_stride,
+    block_stride,
+    scale,
+    KEY_HEADS: tl.constexpr,  # noqa: N803
+    VALUE_HEADS: tl.constexpr,  # noqa: N803
+    KEY_DIM: tl.constexpr,  # noqa: N803
+    VALUE_DIM: tl.constexpr,  # noqa: N803
+    BLOCK: tl.constexpr,  # noqa: N803
+    CHUNK: tl.constexpr,  # noqa: N803
+    VALUE_ROWS: tl.constexpr,  # noqa: N803
+    DOT_MODE: tl.constexpr,  # noqa: N803
+):
+    """Stage 2 of parallel chunked GDN prefill: lightweight 5-matmul state scan using precomputed W, U, gamma.
+
+    Grid: ``(VALUE_DIM / BLOCK, VALUE_HEADS, rows)``.
+    """
+    block = tl.program_id(0)
+    head = tl.program_id(1)
+    row = tl.program_id(2)
+    key_head = head // (VALUE_HEADS // KEY_HEADS)
+    columns = block * BLOCK + tl.arange(0, BLOCK)
+    keys = tl.arange(0, KEY_DIM)
+
+    first = tl.load(offsets_ptr + row)
+    count = tl.load(offsets_ptr + row + 1) - first
+    end = tl.load(seq_lens_ptr + row)
+    start = end - count
+    block_id = tl.load(blocks_ptr + row)
+    checkpoint = tl.load(checkpoints_ptr + row)
+
+    if block_id < 0:
+        for index in range(0, count):
+            token = (first + index).to(tl.int64)
+            tl.store(
+                out_ptr + (token * VALUE_HEADS + head) * VALUE_DIM + columns,
+                tl.zeros((BLOCK,), dtype=tl.float32),
+            )
+        return
+
+    if VALUE_ROWS:
+        tile = keys[:, None] + columns[None, :] * KEY_DIM
+    else:
+        tile = keys[:, None] * VALUE_DIM + columns[None, :]
+    head_ptr = state_ptr + head.to(tl.int64) * (KEY_DIM * VALUE_DIM)
+    held_ptr = head_ptr + block_id.to(tl.int64) * block_stride
+    if start > 0:
+        state = tl.load(held_ptr + tile)
+    else:
+        state = tl.zeros((KEY_DIM, BLOCK), dtype=tl.float32)
+
+    lanes = tl.arange(0, CHUNK)
+    lower = lanes[:, None] >= lanes[None, :]
+    aligned = (start // CHUNK) * CHUNK
+    for base in range(aligned, end, CHUNK):
+        position = base + lanes
+        valid = (position >= start) & (position < end)
+        token = (first + position - start).to(tl.int64)
+
+        q = tl.load(
+            query_ptr + token[:, None] * row_stride + key_head * KEY_DIM + keys[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        k = tl.load(
+            key_ptr + token[:, None] * row_stride + key_head * KEY_DIM + keys[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        w = tl.load(
+            w_ptr + (token[:, None] * VALUE_HEADS + head) * KEY_DIM + keys[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        u = tl.load(
+            u_ptr + (token[:, None] * VALUE_HEADS + head) * VALUE_DIM + columns[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        gamma = tl.load(gamma_ptr + token * VALUE_HEADS + head, mask=valid, other=0.0).to(tl.float32)
+
+        q = _normalized(q, 1) * scale
+        k = _normalized(k, 1)
+        chunk_end = tl.minimum(base + CHUNK, end)
+        last_lane = (chunk_end - 1) - base
+        last = tl.sum(tl.where(lanes == last_lane, gamma, 0.0), axis=0)
+
+        pair_valid = lower & valid[:, None] & valid[None, :]
+        gap = tl.where(pair_valid, gamma[:, None] - gamma[None, :], 0.0)
+        decay = tl.where(pair_valid, tl.exp(gap), 0.0)
+
+        scores = _dot_tc(q, tl.trans(k), DOT_MODE) * decay
+        fresh = u - _dot_tc(w, state, DOT_MODE)
+        q_decayed = q * tl.exp(tl.where(valid, gamma, 0.0))[:, None]
+        out = _dot_tc(q_decayed, state, DOT_MODE) + _dot_tc(scores, fresh, DOT_MODE)
+        tl.store(
+            out_ptr + (token[:, None] * VALUE_HEADS + head) * VALUE_DIM + columns[None, :],
+            out,
+            mask=valid[:, None],
+        )
+
+        carried = k * tl.exp(tl.where(valid, last - gamma, 0.0))[:, None]
+        state = state * tl.exp(last) + _dot_tc(tl.trans(carried), fresh, DOT_MODE)
+        if checkpoint == chunk_end:
+            kept = tl.load(checkpoint_blocks_ptr + row).to(tl.int64)
+            tl.store(head_ptr + kept * block_stride + tile, state)
+
+    tl.store(held_ptr + tile, state)
+
+
+@triton.jit(do_not_specialize=["row_stride", "block_stride"])
+def _gdn_chunk_state_kernel(
+    key_ptr,
+    w_ptr,
+    u_ptr,
+    gamma_ptr,
+    offsets_ptr,
+    seq_lens_ptr,
+    blocks_ptr,
+    checkpoints_ptr,
+    checkpoint_blocks_ptr,
+    state_ptr,
+    chunk_states_ptr,
+    row_stride,
+    block_stride,
+    KEY_HEADS: tl.constexpr,  # noqa: N803
+    VALUE_HEADS: tl.constexpr,  # noqa: N803
+    KEY_DIM: tl.constexpr,  # noqa: N803
+    VALUE_DIM: tl.constexpr,  # noqa: N803
+    BLOCK: tl.constexpr,  # noqa: N803
+    CHUNK: tl.constexpr,  # noqa: N803
+    VALUE_ROWS: tl.constexpr,  # noqa: N803
+    DOT_MODE: tl.constexpr,  # noqa: N803
+):
+    """Stage 2 of 3-stage FLA parallel chunked GDN prefill: state-only scan (2 matmuls/chunk).
+
+    Stores each chunk's pre-state ``S_before`` into ``chunk_states`` at packed slot
+    ``(offsets[row] // CHUNK) + 2 * row + chunk_idx`` and overwrites ``u_ptr`` in-place with
+    ``v_new = u - W @ S_before`` so Stage 3 computes all chunks' outputs in parallel.
+
+    Grid: ``(VALUE_DIM / BLOCK, VALUE_HEADS, rows)`` with ``BLOCK = 32`` for 4x higher SM parallelism.
+    """
+    block = tl.program_id(0)
+    head = tl.program_id(1)
+    row = tl.program_id(2)
+    block_id = tl.load(blocks_ptr + row)
+    if block_id < 0:
+        return
+
+    key_head = head // (VALUE_HEADS // KEY_HEADS)
+    columns = block * BLOCK + tl.arange(0, BLOCK)
+    keys = tl.arange(0, KEY_DIM)
+
+    first = tl.load(offsets_ptr + row)
+    count = tl.load(offsets_ptr + row + 1) - first
+    end = tl.load(seq_lens_ptr + row)
+    start = end - count
+    checkpoint = tl.load(checkpoints_ptr + row)
+
+    if VALUE_ROWS:
+        tile = keys[:, None] + columns[None, :] * KEY_DIM
+    else:
+        tile = keys[:, None] * VALUE_DIM + columns[None, :]
+    head_ptr = state_ptr + head.to(tl.int64) * (KEY_DIM * VALUE_DIM)
+    held_ptr = head_ptr + block_id.to(tl.int64) * block_stride
+    if start > 0:
+        state = tl.load(held_ptr + tile)
+    else:
+        state = tl.zeros((KEY_DIM, BLOCK), dtype=tl.float32)
+
+    lanes = tl.arange(0, CHUNK)
+    aligned = (start // CHUNK) * CHUNK
+    base_slot = (first // CHUNK).to(tl.int64) + 2 * row.to(tl.int64)
+    state_tile = keys[:, None] * VALUE_DIM + columns[None, :]
+    head_stride = KEY_DIM * VALUE_DIM
+
+    chunk_idx = 0
+    for base in range(aligned, end, CHUNK):
+        slot = base_slot + chunk_idx
+        tl.store(
+            chunk_states_ptr + (slot * VALUE_HEADS + head.to(tl.int64)) * head_stride + state_tile,
+            state,
+        )
+
+        position = base + lanes
+        valid = (position >= start) & (position < end)
+        token = (first + position - start).to(tl.int64)
+
+        k = tl.load(
+            key_ptr + token[:, None] * row_stride + key_head * KEY_DIM + keys[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        w = tl.load(
+            w_ptr + (token[:, None] * VALUE_HEADS + head) * KEY_DIM + keys[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        u_ptrs = u_ptr + (token[:, None] * VALUE_HEADS + head) * VALUE_DIM + columns[None, :]
+        u = tl.load(u_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)
+        gamma = tl.load(gamma_ptr + token * VALUE_HEADS + head, mask=valid, other=0.0).to(tl.float32)
+
+        k = _normalized(k, 1)
+        fresh = u - _dot_tc(w, state, DOT_MODE)
+        tl.store(u_ptrs, fresh, mask=valid[:, None])
+
+        chunk_end = tl.minimum(base + CHUNK, end)
+        last_lane = (chunk_end - 1) - base
+        last = tl.sum(tl.where(lanes == last_lane, gamma, 0.0), axis=0)
+        carried = k * tl.exp(tl.where(valid, last - gamma, 0.0))[:, None]
+        state = state * tl.exp(last) + _dot_tc(tl.trans(carried), fresh, DOT_MODE)
+
+        if checkpoint == chunk_end:
+            kept = tl.load(checkpoint_blocks_ptr + row).to(tl.int64)
+            tl.store(head_ptr + kept * block_stride + tile, state)
+        chunk_idx += 1
+
+    tl.store(held_ptr + tile, state)
+
+
+@triton.jit(do_not_specialize=["row_stride"])
+def _gdn_chunk_output_kernel(
+    query_ptr,
+    key_ptr,
+    v_new_ptr,
+    gamma_ptr,
+    chunk_states_ptr,
+    offsets_ptr,
+    seq_lens_ptr,
+    blocks_ptr,
+    out_ptr,
+    row_stride,
+    scale,
+    KEY_HEADS: tl.constexpr,  # noqa: N803
+    VALUE_HEADS: tl.constexpr,  # noqa: N803
+    KEY_DIM: tl.constexpr,  # noqa: N803
+    VALUE_DIM: tl.constexpr,  # noqa: N803
+    BLOCK: tl.constexpr,  # noqa: N803
+    CHUNK: tl.constexpr,  # noqa: N803
+    DOT_MODE: tl.constexpr,  # noqa: N803
+):
+    """Stage 3 of 3-stage FLA parallel chunked GDN prefill: fully chunk-parallel output.
+
+    Grid: ``(max_chunks * (VALUE_DIM / BLOCK), VALUE_HEADS, rows)``.
+    """
+    n_vblocks: tl.constexpr = VALUE_DIM // BLOCK
+    pid0 = tl.program_id(0)
+    chunk_idx = pid0 // n_vblocks
+    vblock = pid0 % n_vblocks
+    head = tl.program_id(1)
+    row = tl.program_id(2)
+
+    first = tl.load(offsets_ptr + row)
+    count = tl.load(offsets_ptr + row + 1) - first
+    end = tl.load(seq_lens_ptr + row)
+    start = end - count
+    aligned = (start // CHUNK) * CHUNK
+    base = aligned + chunk_idx * CHUNK
+    if base >= end:
+        return
+
+    lanes = tl.arange(0, CHUNK)
+    columns = vblock * BLOCK + tl.arange(0, BLOCK)
+    position = base + lanes
+    valid = (position >= start) & (position < end)
+    token = (first + position - start).to(tl.int64)
+
+    block_id = tl.load(blocks_ptr + row)
+    out_ptrs = out_ptr + (token[:, None] * VALUE_HEADS + head) * VALUE_DIM + columns[None, :]
+    if block_id < 0:
+        tl.store(out_ptrs, tl.zeros((CHUNK, BLOCK), dtype=tl.float32), mask=valid[:, None])
+        return
+
+    key_head = head // (VALUE_HEADS // KEY_HEADS)
+    keys = tl.arange(0, KEY_DIM)
+    q = tl.load(
+        query_ptr + token[:, None] * row_stride + key_head * KEY_DIM + keys[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    k = tl.load(
+        key_ptr + token[:, None] * row_stride + key_head * KEY_DIM + keys[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    fresh = tl.load(
+        v_new_ptr + (token[:, None] * VALUE_HEADS + head) * VALUE_DIM + columns[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    gamma = tl.load(gamma_ptr + token * VALUE_HEADS + head, mask=valid, other=0.0).to(tl.float32)
+
+    slot = (first // CHUNK).to(tl.int64) + 2 * row.to(tl.int64) + chunk_idx.to(tl.int64)
+    state_tile = keys[:, None] * VALUE_DIM + columns[None, :]
+    state = tl.load(
+        chunk_states_ptr + (slot * VALUE_HEADS + head.to(tl.int64)) * (KEY_DIM * VALUE_DIM) + state_tile
+    ).to(tl.float32)
+
+    q = _normalized(q, 1) * scale
+    k = _normalized(k, 1)
+    lower = lanes[:, None] >= lanes[None, :]
+    pair_valid = lower & valid[:, None] & valid[None, :]
+    gap = tl.where(pair_valid, gamma[:, None] - gamma[None, :], 0.0)
+    decay = tl.where(pair_valid, tl.exp(gap), 0.0)
+
+    scores = _dot_tc(q, tl.trans(k), DOT_MODE) * decay
+    q_decayed = q * tl.exp(tl.where(valid, gamma, 0.0))[:, None]
+    out = _dot_tc(q_decayed, state, DOT_MODE) + _dot_tc(scores, fresh, DOT_MODE)
+    tl.store(out_ptrs, out, mask=valid[:, None])
 
 
 @triton.jit(do_not_specialize=["row_stride", "gate_stride", "block_stride", "per_token"])

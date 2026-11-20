@@ -188,7 +188,7 @@ def _paged_attention_decode_kernel(
     accumulator = tl.zeros((HEAD_DIM,), tl.float32)
 
     for index in range(0, pages):
-        page = tl.load(page_table_ptr + row * max_pages + index)
+        page = tl.load(page_table_ptr + row * max_pages + index).to(tl.int64)
         key_offsets = (
             key_ptr
             + page * k_stride_pages
@@ -622,9 +622,9 @@ def _paged_attention_prefill_kernel(
     if row == rows:
         # A tile of the padding: the tokens from `first(rows)` to `tokens`,
         # written as zero.
-        token = first + start + offset
+        token = (first + start + offset).to(tl.int64)
         padded = in_group & (token < tokens)
-        out_rows = token * o_stride_tokens + head * o_stride_heads
+        out_rows = token * o_stride_tokens + head.to(tl.int64) * o_stride_heads
         zeros = tl.zeros(
             (BLOCK_M, HEAD_DIM), tl.bfloat16 if OUT_BF16 else tl.float32
         )
@@ -645,12 +645,14 @@ def _paged_attention_prefill_kernel(
     context = seq_len - length
     position = start + offset
     live = in_group & (position < length)
-    token = first + position
+    token = (first + position).to(tl.int64)
     # Each pair's own key, the last it sees.
     own = context + position
     query = tl.load(
         query_ptr
-        + (token * q_stride_tokens + head * q_stride_heads)[:, None]
+        + (token * q_stride_tokens + head.to(tl.int64) * q_stride_heads)[
+            :, None
+        ]
         + dims[None, :],
         mask=live[:, None],
         other=0.0,

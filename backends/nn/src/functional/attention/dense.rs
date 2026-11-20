@@ -314,10 +314,10 @@ pub fn paged_attention(
             ),
         ));
     }
-    if phase == Phase::Decode && tokens != rows {
+    if phase == Phase::Decode && (rows == 0 || !tokens.is_multiple_of(rows)) {
         return Err(Error::shape(
             OWNER,
-            format!("a decode has one query per row: {tokens} queries for {rows} rows"),
+            format!("a decode has a uniform query count per row: {tokens} queries for {rows} rows"),
         ));
     }
 
@@ -439,11 +439,23 @@ fn paged_formula(call: &PagedAttentionCall<'_>) -> Result<Tensor> {
     //    tokens; a token past the last row is the bucket's padding and sees nothing.
     let seq_lens = batch.seq_lens.to_dtype(DType::I64)?;
     let (row, position, live) = match phase {
-        Phase::Decode => (
-            Tensor::arange(0_i64, rows as i64, &Device::Cpu)?,
-            (seq_lens - 1.0)?,
-            None,
-        ),
+        Phase::Decode => {
+            let q_len = (tokens / rows) as i64;
+            if q_len == 1 {
+                (
+                    Tensor::arange(0_i64, rows as i64, &Device::Cpu)?,
+                    (seq_lens - 1.0)?,
+                    None,
+                )
+            } else {
+                let token = Tensor::arange(0_i64, tokens as i64, &Device::Cpu)?;
+                let q_len_t = Tensor::full(q_len, tokens, &Device::Cpu)?;
+                let row = token.broadcast_div(&q_len_t)?;
+                let offset_in_row = token.broadcast_remainder(&q_len_t)?;
+                let position = (seq_lens.index_select(&row, 0)? - q_len as f64 + offset_in_row)?;
+                (row, position, None)
+            }
+        }
         Phase::Prefill => {
             let offsets = batch.query_offsets.to_dtype(DType::I64)?;
             let ends = offsets.narrow(0, 1, rows)?;
@@ -548,15 +560,16 @@ pub fn kv_write_(
             ));
         }
 
-        // Both writes address a token's row from the tensor's first element and are given no
-        // stride, so a strided projection would be read as packed rows and land in the wrong
-        // slots.
-        if !projection.is_contiguous() {
+        // Each token's `heads * head_dim` elements must be contiguous within its row; the token
+        // stride along axis 0 may exceed `heads * head_dim` (for example a slice of a fused
+        // QKV+gate projection).
+        let strides = projection.stride();
+        if strides[2] != 1 || (heads > 1 && strides[1] != head_dim as usize) {
             return Err(Error::shape(
                 OWNER,
                 format!(
-                    "the {name} is a strided view of {:?}: the cache write reads packed rows of \
-                     {heads} heads of {head_dim}",
+                    "the {name} of {:?} has strides {strides:?}: each token's {heads} heads of \
+                     {head_dim} must be contiguous",
                     projection.dims()
                 ),
             ));
@@ -652,7 +665,7 @@ impl Fused for KvWriteCall<'_> {
         for (plane, flags, rows) in [(planes.0, flags.0, key), (planes.1, flags.1, value)] {
             // The kernel's store: each element rounded once, to nearest even, from its exact
             // value into the plane's type, which leaves a row of the plane's own type as it is.
-            scatter_rows(plane, slots, &rows.to_dtype(plane.dtype())?)?;
+            scatter_rows(plane, slots, &rows.contiguous()?.to_dtype(plane.dtype())?)?;
             raise_flags(flags, &pages_of(slots, page)?)?;
         }
         Ok(())
@@ -708,7 +721,13 @@ fn write_scaled(
                 ),
             )
         })?;
-        let rows = source.reshape((tokens, heads * head_dim))?;
+        // Pass 3D `[tokens, heads, head_dim]` directly when strided on axis 0 (for example from a
+        // fused QKV projection) to avoid a D2D copy; contiguous tensors keep the 2D shape.
+        let rows = if source.is_contiguous() {
+            source.reshape((tokens, heads * head_dim))?
+        } else {
+            source.clone()
+        };
 
         compute(ScaledWriteCall {
             plane,
@@ -723,7 +742,8 @@ fn write_scaled(
 }
 
 /// A checked quantizing write of [`kv_write_`] into one E4M3 plane: `rows` are its projection's
-/// `[tokens, width]` rows, and `scale` and `flags` the plane's page scales and flags.
+/// `[tokens, width]` or `[tokens, heads, head_dim]` rows, and `scale` and `flags` the plane's
+/// page scales and flags.
 struct ScaledWriteCall<'t> {
     plane: &'t Tensor,
     scale: &'t Tensor,
@@ -745,8 +765,16 @@ impl Fused for ScaledWriteCall<'_> {
     }
 
     fn cpu(self) -> Result<()> {
+        let rows = if self.rows.rank() == 2 {
+            self.rows.contiguous()?
+        } else {
+            let (tokens, heads, head_dim) = self.rows.dims3()?;
+            self.rows
+                .contiguous()?
+                .reshape((tokens, heads * head_dim))?
+        };
         write_scaled_formula(
-            self.plane, self.scale, self.flags, self.slots, self.rows, self.page,
+            self.plane, self.scale, self.flags, self.slots, &rows, self.page,
         )
     }
 

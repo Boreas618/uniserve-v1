@@ -439,7 +439,6 @@ impl Kernel<SigmoidGatedAdd> for SigmoidGatedAddTriton {
         for (name, view, width) in [
             ("target", &args.target, columns),
             ("update", &args.update, columns),
-            ("gate", &args.gate, 1),
         ] {
             view.require_shape(NAME, &[rows, width])
                 .map_err(|error| Error::argument(NAME, format!("{name}: {error}")))?;
@@ -452,6 +451,11 @@ impl Kernel<SigmoidGatedAdd> for SigmoidGatedAddTriton {
                 ));
             }
         }
+        args.gate
+            .require_shape(NAME, &[rows, 1])
+            .and_then(|()| args.gate.require_row(NAME, dtype, 1))
+            .map_err(|error| Error::argument(NAME, format!("gate: {error}")))?;
+        let gate_stride = args.gate.stride(0);
         if rows * columns > i32::MAX as u64 {
             return Err(Error::argument(
                 NAME,
@@ -468,6 +472,7 @@ impl Kernel<SigmoidGatedAdd> for SigmoidGatedAddTriton {
                 ("update_ptr", pointer(dtype, true)),
                 ("gate_ptr", pointer(dtype, false)),
                 ("columns", extent(columns)),
+                ("gate_stride", Value::of("i64")),
                 ("BLOCK", block.into()),
                 ("num_warps", 4_i64.into()),
             ],
@@ -481,6 +486,7 @@ impl Kernel<SigmoidGatedAdd> for SigmoidGatedAddTriton {
                 Arg::Read(&args.update),
                 Arg::Read(&args.gate),
                 Arg::U32(columns as u32),
+                Arg::I64(gate_stride as i64),
             ],
         )
     }
