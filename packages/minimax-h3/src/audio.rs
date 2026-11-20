@@ -138,9 +138,17 @@ impl Convolution {
         })
     }
 
-    /// The convolution's weight, `[out, in, taps]`.
-    pub(crate) fn weight(&self) -> &Tensor {
-        &self.weight
+    /// A transposed biased convolution at `weights`, for upsampling stages.
+    pub(crate) fn transposed(weights: &Weights<'_>, config: (usize, usize, usize)) -> Result<Self> {
+        Ok(Self {
+            transposed: true,
+            ..Self::biased(weights, config)?
+        })
+    }
+
+    /// Uploads host `values` with `shape` onto the same device as this convolution's weights.
+    pub(crate) fn device_tensor(&self, values: &[f32], shape: &[usize]) -> Result<Tensor> {
+        Tensor::host(values, shape)?.to_device(&self.weight)
     }
 
     /// The convolution of `x`, `[batch, channels, length]`.
@@ -249,11 +257,10 @@ impl AudioDecoder {
             .zip(&config.kernels)
             .enumerate()
             .map(|(index, (&rate, &kernel))| {
-                let mut upsample = Convolution::biased(
+                let upsample = Convolution::transposed(
                     &decoder.at("ups").at(index).at(0),
                     (rate as usize, ((kernel - rate) / 2) as usize, 1),
                 )?;
-                upsample.transposed = true;
 
                 let blocks = config
                     .resblock_kernels
@@ -293,16 +300,15 @@ impl AudioDecoder {
             .collect::<Result<Vec<_>>>()?;
 
         let dec_in_proj = Convolution::biased(&weights.at("dec_in_proj"), (1, 0, 1))?;
-        let like = &dec_in_proj.weight;
         let channels = config.latent_channels as usize;
         let statistic = |values: &[f32]| -> Result<Tensor> {
-            Tensor::host(values, &[values.len(), 1])?.to_device(like)
+            dec_in_proj.device_tensor(values, &[values.len(), 1])
         };
 
         Ok(Self {
             latents_mean: statistic(&config.latents_mean)?,
             latents_std: statistic(&config.latents_std)?,
-            average: Tensor::host(&[1.0 / kernels as f32], &[1])?.to_device(like)?,
+            average: dec_in_proj.device_tensor(&[1.0 / kernels as f32], &[1])?,
             conv_pre: Convolution::biased(&decoder.at("conv_pre"), (1, 3, 1))?,
             stages,
             activation_post: Activation::new(&decoder.at("activation_post"))?,

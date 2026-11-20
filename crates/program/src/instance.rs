@@ -2,12 +2,13 @@
 
 use std::fmt;
 
-use scheduling::program::name;
+use scheduling::program::{IMPORTS, Level, PANIC, name};
 use scheduling::wire::{decode, encode, unpack};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasmtime::{
-    ExternType, Memory, ResourceLimiter, Store, Trap, TypedFunc, WasmParams, WasmResults,
+    Caller, Extern, ExternType, Linker, Memory, ResourceLimiter, Store, Trap, TypedFunc,
+    WasmParams, WasmResults,
 };
 
 use crate::{Host, Module};
@@ -198,12 +199,55 @@ pub(crate) fn check(module: &wasmtime::Module, exports: &[&str]) -> Result<(), c
     Ok(())
 }
 
+/// Links `uniserve.log`.
+pub(crate) fn link_log<H: Host>(linker: &mut Linker<Context<H>>) -> Result<(), Error> {
+    linker
+        .func_wrap(
+            IMPORTS,
+            name::LOG,
+            |mut caller: Caller<'_, Context<H>>, level: u32, ptr: u32, len: u32| {
+                let text = read_memory(&mut caller, ptr, len)?;
+                let text = String::from_utf8_lossy(&text);
+
+                // A panic's text is the reason the trap that follows ends the instance.
+                if level == PANIC {
+                    caller.data_mut().panic = Some(text.into_owned());
+                    return Ok(());
+                }
+
+                let level = Level::from_wire(level)
+                    .ok_or_else(|| Fault::error(format!("{level} is not a log level")))?;
+                caller.data_mut().host.log(level, &text);
+                Ok(())
+            },
+        )
+        .map_err(|error| Error::Load(format!("cannot link the host functions: {error}")))?;
+    Ok(())
+}
+
+/// The `len` bytes at `ptr` of the module's memory, a fault when they lie outside it.
+fn read_memory<H>(
+    caller: &mut Caller<'_, Context<H>>,
+    ptr: u32,
+    len: u32,
+) -> wasmtime::Result<Vec<u8>> {
+    let memory = caller
+        .get_export(name::MEMORY)
+        .and_then(Extern::into_memory)
+        .ok_or_else(|| Fault::error("the module exports no memory"))?;
+    let mut bytes = vec![0; len as usize];
+    memory
+        .read(&*caller, ptr as usize, &mut bytes)
+        .map_err(|_| Fault::error(format!("the message {ptr}+{len} lies outside the memory")))?;
+    Ok(bytes)
+}
+
 /// What every instance of a module is: its store, its memory and buffer exports, and how a
 /// call into it ends. A program's [`Instance`] adds the exports of its interface.
 ///
 /// Once a call ends it ([`Error::Ended`]), every later call returns the same reason.
 pub(crate) struct Core<H: 'static> {
-    pub(crate) store: Store<Context<H>>,
+    store: Store<Context<H>>,
     memory: Memory,
     alloc: TypedFunc<u32, u32>,
     free: TypedFunc<(u32, u32), ()>,
@@ -226,16 +270,7 @@ impl<H: Host> Core<H> {
             memory,
             exceeded: false,
         };
-        let mut store = Store::new(module.pre.module().engine(), context);
-        store.limiter(|context| context as &mut dyn ResourceLimiter);
-        store
-            .set_fuel(fuel)
-            .map_err(|error| Error::Load(format!("the engine meters no fuel: {error}")))?;
-
-        let instance = module
-            .pre
-            .instantiate(&mut store)
-            .map_err(|error| Error::Load(format!("the module does not instantiate: {error}")))?;
+        let (mut store, instance) = module.instantiate(context, fuel)?;
         let memory = instance
             .get_memory(&mut store, name::MEMORY)
             .ok_or_else(|| Error::Load("the module exports no memory".into()))?;
@@ -422,6 +457,16 @@ impl<H: Host> Core<H> {
     pub(crate) fn usage(&self) -> Usage {
         self.usage
     }
+
+    /// The embedder stored in this instance.
+    pub(crate) fn host(&self) -> &H {
+        &self.store.data().host
+    }
+
+    /// The embedder stored in this instance, to change between calls.
+    pub(crate) fn host_mut(&mut self) -> &mut H {
+        &mut self.store.data_mut().host
+    }
 }
 
 /// A program's instance: one program, its own linear memory, called one call at a time.
@@ -529,12 +574,12 @@ impl<H: Host> Instance<H> {
 
     /// The embedder.
     pub fn host(&self) -> &H {
-        &self.core.store.data().host
+        self.core.host()
     }
 
     /// The embedder, to change between calls.
     pub fn host_mut(&mut self) -> &mut H {
-        &mut self.core.store.data_mut().host
+        self.core.host_mut()
     }
 
     /// Instantiates `module` in a store of its own and binds the exports.

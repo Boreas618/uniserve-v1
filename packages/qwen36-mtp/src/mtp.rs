@@ -83,7 +83,7 @@ impl Mtp {
     /// One draft step: the drafter's hidden state of each entry, and the token the target's head
     /// chooses from it.
     fn draft(&self, target: &Qwen36, batch: &mut Batch<MtpState>) -> Result<Outputs> {
-        let embedded = target.embedding().forward(batch.ids)?;
+        let embedded = target.embed_input_ids(batch.ids)?;
         let (hidden, _) = batch.state.hidden.split();
 
         // The two normalized inputs side by side: the embedding's in the first half of `fc`'s
@@ -115,7 +115,7 @@ impl Mtp {
             residual.ok_or_else(|| Error::new("the drafter's layer opens its residual stream"))?;
         let normalized = self.norm.add(&output, &mut residual)?;
 
-        let logits = target.head().forward(&normalized, batch.logits)?;
+        let logits = target.project_logits(&normalized, batch.logits)?;
         let drafts = sample(&logits, batch.sampling)?;
         Ok(Outputs::tokens(drafts).hidden(normalized))
     }

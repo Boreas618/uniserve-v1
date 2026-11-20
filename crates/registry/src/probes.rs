@@ -202,18 +202,18 @@ impl Closed {
             reference: None,
         }
     }
+}
 
-    /// The span message a probe receives, numbered `id`.
-    fn span(&self, id: u64) -> Span {
-        use uniserve::time::Instant;
+/// The span message a probe receives for `closed`, numbered `id`.
+fn span_of(closed: &Closed, id: u64) -> Span {
+    use uniserve::time::Instant;
 
-        Span::new(
-            id,
-            Instant::from_nanos(self.start),
-            Instant::from_nanos(self.end),
-            self.step,
-        )
-    }
+    Span::new(
+        id,
+        Instant::from_nanos(closed.start),
+        Instant::from_nanos(closed.end),
+        closed.step,
+    )
 }
 
 /// The kinds of metric a probe writes, in `uniserve::base::MetricKind`'s order.
@@ -292,6 +292,21 @@ impl Observer {
             .get(series.checked_sub(1)? as usize)
             .map(String::as_str)
     }
+
+    /// Begins observing `closed` for the duration of the attached probes' `on_close` calls.
+    fn begin_close(&mut self, closed: std::sync::Arc<Closed>) {
+        self.closing = Some(closed);
+    }
+
+    /// Ends the current span observation once every attached probe has run.
+    fn end_close(&mut self) {
+        self.closing = None;
+    }
+
+    /// Moves every metric sample written since the last drain into `out`.
+    fn drain_samples(&mut self, out: &mut Vec<Sample>) {
+        out.append(&mut self.samples);
+    }
 }
 
 impl Host for Observer {
@@ -314,7 +329,7 @@ impl Host for Observer {
                 .collect(),
             3 => closed.record.clone(),
             4 => match (span, &closed.reference) {
-                (1, Some(reference)) => encode(&reference.span(2)),
+                (1, Some(reference)) => encode(&span_of(reference, 2)),
                 _ => Vec::new(),
             },
             5 => closed.queue.as_ref().map(|q| encode(q)).unwrap_or_default(),
@@ -440,28 +455,21 @@ impl Runtime {
             return Ok(());
         }
         let function = closed.function.name().to_owned();
-        let span = closed.span(1);
+        let span = span_of(&closed, 1);
         let closed = std::sync::Arc::new(closed);
 
-        self.registry.host_mut().closing = Some(std::sync::Arc::clone(&closed));
-        if let Some(module) = self.registry.module() {
-            module.host_mut().closing = Some(closed);
-        }
+        self.registry
+            .each_host_mut(|observer| observer.begin_close(std::sync::Arc::clone(&closed)));
         let result = self.probes.close(&mut self.registry, &function, &span);
-
-        self.registry.host_mut().closing = None;
-        if let Some(module) = self.registry.module() {
-            module.host_mut().closing = None;
-        }
+        self.registry.each_host_mut(Observer::end_close);
         result
     }
 
     /// The metrics the probes wrote since the last call, in the order written.
     pub fn take(&mut self) -> Vec<Sample> {
-        let mut samples = std::mem::take(&mut self.registry.host_mut().samples);
-        if let Some(module) = self.registry.module() {
-            samples.append(&mut module.host_mut().samples);
-        }
+        let mut samples = Vec::new();
+        self.registry
+            .each_host_mut(|observer| observer.drain_samples(&mut samples));
         samples
     }
 }

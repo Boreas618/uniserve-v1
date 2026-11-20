@@ -111,20 +111,6 @@ pub trait Input: DeserializeOwned {
     const KIND: Kind;
 }
 
-impl Input for crate::kv::Hook {
-    const KIND: Kind = Kind::Kv;
-}
-
-/// A KV program's handoff hook is a program of its own inside the KV program ([`crate::kv::Kv`]).
-impl Input for crate::kv::Handoff {
-    const KIND: Kind = Kind::Kv;
-}
-
-/// A KV program's tiering hook is a program of its own inside the KV program ([`crate::kv::Kv`]).
-impl Input for crate::kv::Tiering {
-    const KIND: Kind = Kind::Kv;
-}
-
 /// The version of the program interface of the KV program: the exports, the host functions and
 /// the messages of this module and of [`crate::kv`]. Every change that is not an addition raises
 /// it.

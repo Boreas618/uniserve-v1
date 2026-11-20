@@ -85,6 +85,15 @@ impl Rgb24Frames<'_> {
     }
 }
 
+fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderSpec {
+    (
+        encoder.name,
+        encoder.options,
+        encoder.threads,
+        encoder.bit_rate,
+    )
+}
+
 /// Verifies that the linked FFmpeg runtime provides [`VIDEO_ENCODER`] and
 /// [`AUDIO_ENCODER`] and opens both with their declared options, as the
 /// encodes open them.
@@ -95,7 +104,7 @@ impl Rgb24Frames<'_> {
 /// provide, [`crate::Error::Codec`] when a provided encoder cannot open or
 /// does not take one of its options.
 pub fn require_codecs() -> crate::Result<()> {
-    crate::ffi::require_codecs(&VIDEO_ENCODER, &AUDIO_ENCODER)
+    crate::ffi::require_codecs(encoder_spec(&VIDEO_ENCODER), encoder_spec(&AUDIO_ENCODER))
 }
 
 /// Encodes one media unit into a self-contained MP4 starting at a keyframe.
@@ -131,7 +140,7 @@ pub fn encode_video_unit(frames: Rgb24Frames<'_>, frame_rate: u32) -> crate::Res
     }
     let count = count as u32;
     crate::ffi::encode_video_unit(
-        &VIDEO_ENCODER,
+        encoder_spec(&VIDEO_ENCODER),
         frames.pixels,
         count,
         frames.height,
@@ -169,7 +178,7 @@ pub fn encode_audio_track(pcm: &[i16], samples: usize, rate: u32) -> crate::Resu
     let available = pcm.len() / channels;
     if available >= samples {
         crate::ffi::encode_audio_track(
-            &AUDIO_ENCODER,
+            encoder_spec(&AUDIO_ENCODER),
             &pcm[..samples * channels],
             samples as u32,
             rate,
@@ -178,7 +187,7 @@ pub fn encode_audio_track(pcm: &[i16], samples: usize, rate: u32) -> crate::Resu
         let mut padded = Vec::with_capacity(samples * channels);
         padded.extend_from_slice(pcm);
         padded.resize(samples * channels, 0);
-        crate::ffi::encode_audio_track(&AUDIO_ENCODER, &padded, samples as u32, rate)
+        crate::ffi::encode_audio_track(encoder_spec(&AUDIO_ENCODER), &padded, samples as u32, rate)
     }
 }
 

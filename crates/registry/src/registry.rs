@@ -77,6 +77,15 @@ impl<H: Host> Registry<H> {
         self.module.as_mut()
     }
 
+    /// Calls `f` on every host backing this registry: the built-in host, and the deployment
+    /// module's host when a deployment module is loaded.
+    pub fn each_host_mut(&mut self, mut f: impl FnMut(&mut H)) {
+        f(&mut self.host);
+        if let Some(module) = self.module.as_mut() {
+            f(module.host_mut());
+        }
+    }
+
     /// Whether an implementation of `interface` covers `key`.
     pub fn resolves(&self, interface: &str, key: &str) -> bool {
         self.builtins.resolve(interface, key).is_some()

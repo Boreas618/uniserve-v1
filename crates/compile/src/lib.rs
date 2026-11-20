@@ -54,7 +54,11 @@ pub enum Error {
 
     /// A compile job failed.
     #[error("compiling {name} ({key}) failed: {log}")]
-    Job { key: Key, name: String, log: String },
+    Job {
+        key: String,
+        name: String,
+        log: String,
+    },
 }
 
 impl Error {

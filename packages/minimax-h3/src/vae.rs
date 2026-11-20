@@ -225,14 +225,14 @@ impl DecoderBlock {
     }
 
     /// The block over the FP32 stream `hidden`, the update of the block before folded in by its
-    /// scale (`pending`): the stream and the block's feed-forward update.
+    /// scale (`pending`): the stream, the block's feed-forward update, and its residual scale.
     fn forward(
         &self,
         hidden: Tensor,
         pending: Option<(&Tensor, &Tensor)>,
         (cos, sin): (&Tensor, &Tensor),
         (offsets, sequence): (&Tensor, usize),
-    ) -> Result<(Tensor, Tensor)> {
+    ) -> Result<(Tensor, Tensor, &Tensor)> {
         let rows = hidden.len();
         let (normalized, hidden) = match pending {
             None => {
@@ -298,7 +298,7 @@ impl DecoderBlock {
             })
         })?;
         drop(packed);
-        Ok((hidden, self.down.forward(&gated)?))
+        Ok((hidden, self.down.forward(&gated)?, &self.scale2))
     }
 }
 
@@ -502,14 +502,14 @@ impl VideoDecoder {
         // final normalization folds the last block's.
         let mut pending: Option<(Tensor, &Tensor)> = None;
         for block in &self.blocks {
-            let (stream, update) = block.forward(
+            let (stream, update, scale) = block.forward(
                 hidden,
                 pending.as_ref().map(|(update, scale)| (update, *scale)),
                 (&cos, &sin),
                 (&offsets, sequence),
             )?;
             hidden = stream;
-            pending = Some((update, &block.scale2));
+            pending = Some((update, scale));
         }
         let (update, scale) =
             pending.ok_or_else(|| Error::new("the video decoder has no transformer block"))?;

@@ -15,6 +15,9 @@ use crate::table::{Entry, Table};
 use crate::{Error, Result};
 use uniserve::host::{Argument, Host};
 
+/// The name of the base's function a rewritten function calls at its entry and exit.
+pub const PROBE: &str = "probe";
+
 /// A deployment's module, compiled once and instantiated any number of times.
 #[derive(Clone)]
 pub struct Module {
@@ -44,6 +47,17 @@ impl Module {
             module,
             bytes: bytes.into(),
         })
+    }
+
+    /// Instantiates this compiled module against `linker` in `store`.
+    fn instantiate<H>(
+        &self,
+        linker: &Linker<State<H>>,
+        store: &mut Store<State<H>>,
+    ) -> Result<wasmtime::Instance> {
+        linker
+            .instantiate(store, &self.module)
+            .map_err(|error| Error::Load(format!("the module does not instantiate: {error}")))
     }
 }
 
@@ -177,9 +191,7 @@ impl<H: Host> Instance<H> {
             .set_fuel(budget.fuel)
             .map_err(|error| Error::Load(format!("the engine meters no fuel: {error}")))?;
 
-        let instance = linker
-            .instantiate(&mut store, &module.module)
-            .map_err(|error| Error::Load(format!("the module does not instantiate: {error}")))?;
+        let instance = module.instantiate(&linker, &mut store)?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| Error::Load("the module exports no memory".to_owned()))?;
@@ -1179,7 +1191,7 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
 
     linker.func_wrap(
         M,
-        crate::rewrite::PROBE,
+        PROBE,
         |mut caller: Caller<'_, State<H>>, function: u32, exit: u32| {
             caller.data_mut().host.probe(function, exit != 0);
         },

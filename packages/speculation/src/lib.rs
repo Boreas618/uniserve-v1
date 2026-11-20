@@ -73,6 +73,14 @@ impl Acceptance {
         }
         self.granted = None;
     }
+
+    /// Records a step's total granted `work` (one certain token plus any drafts) at `generated`
+    /// tokens, finishing any pending measurement first.
+    fn record_work(&mut self, generated: u32, work: u32) {
+        self.measure(generated);
+        self.generated = generated;
+        self.granted = Some(work.saturating_sub(1));
+    }
 }
 
 /// One plus the drafts likely to survive.
@@ -226,9 +234,10 @@ impl Schedule for Speculation {
             batches[group].push(request, work);
             free[group] = free[group].saturating_sub(work);
 
-            let measured = self.measured.entry(request.id()).or_default();
-            measured.generated = request.generated();
-            measured.granted = Some(work - 1);
+            self.measured
+                .entry(request.id())
+                .or_default()
+                .record_work(request.generated(), work);
         }
 
         for request in queue.running().filter(|request| request.generated() == 0) {
