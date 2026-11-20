@@ -253,21 +253,24 @@ impl Supervisor {
             serde_json::from_slice(&spawn.launch).map_err(|error| {
                 format!("reading the launch of engine {}: {error}", spawn.generation)
             })?;
-        // The engine builds the deployment's module from this node's copy of the package, which
-        // holds the same source as the one the launch names wherever it lies.
-        if let Some(named) = launch.engine_config.package.as_mut() {
+        // The engine builds the deployment's module from the directory the launch names when
+        // this node holds it (the leader's own, a shared file system), and otherwise from this
+        // node's copy of the package, which must hold the same source.
+        if let Some(named) = launch.engine_config.package.as_mut()
+            && !std::path::Path::new(&named.directory).is_dir()
+        {
             let own = self.package.as_ref().ok_or_else(|| {
                 format!(
-                    "engine {} builds the deployment's module, and this node serves no copy of \
-                     its package",
-                    spawn.generation
+                    "engine {} builds the deployment's module from {}, which this node does not \
+                     hold, and this node serves no copy of the package",
+                    spawn.generation, named.directory
                 )
             })?;
             if own.digest != named.digest {
                 return Err(format!(
-                    "engine {} builds the module of source {}, and this node's copy of the \
-                     package at {} is of source {}",
-                    spawn.generation, named.digest, own.directory, own.digest
+                    "engine {} builds the module of source {} from {}, which this node does not \
+                     hold, and this node's copy of the package at {} is of source {}",
+                    spawn.generation, named.digest, named.directory, own.directory, own.digest
                 ));
             }
             named.directory.clone_from(&own.directory);
@@ -607,6 +610,7 @@ impl Supervisor {
                 processes,
                 reservations,
                 next_reservation: self.next_reservation,
+                package: self.package.clone(),
             },
             descriptors,
         ))
@@ -643,6 +647,7 @@ impl Supervisor {
             host,
             super::gpus::Gpus::adopt(handoff.gpus, registration),
             PathBuf::from(super::RUNNING_IMAGE),
+            handoff.package,
         )?;
         let mut adopted = Vec::with_capacity(handoff.processes.len());
         for process in handoff.processes {
@@ -708,6 +713,10 @@ pub(crate) struct ProcessesHandoff {
     pub(crate) processes: Vec<ProcessHandoff>,
     pub(crate) reservations: Vec<ReservationHandoff>,
     pub(crate) next_reservation: u64,
+    /// This node's copy of the deployment's root package, which the next image's engines build
+    /// the module from.
+    #[serde(default)]
+    pub(crate) package: Option<proto::config::Package>,
 }
 
 /// One process of the handoff: its key and process id.
