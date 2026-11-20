@@ -1,9 +1,15 @@
-# Environment of the baseline servers: the pinned installs on Lustre, caches on Lustre.
-CASES=/workspace/dev/uniserve-v1/artifacts/cases
-ENVS=/workspace/dev/uniserve-v1/target/agents/cases/envs
+# Environment of the baseline servers: the pinned installs and caches.
+# Override UNISERVE_ROOT, UNISERVE_ARTIFACTS_DIR, UNISERVE_CASES_WORK, or
+# UNISERVE_MODELS_DIR to relocate paths off the default workspace layout.
+UNISERVE_ROOT=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+UNISERVE_ARTIFACTS_DIR=${UNISERVE_ARTIFACTS_DIR:-$UNISERVE_ROOT/artifacts}
+UNISERVE_CASES_WORK=${UNISERVE_CASES_WORK:-$UNISERVE_ROOT/target/agents/cases}
+UNISERVE_MODELS_DIR=${UNISERVE_MODELS_DIR:-/workspace/models}
+CASES=$UNISERVE_ARTIFACTS_DIR/cases
+ENVS=$UNISERVE_CASES_WORK/envs
 VLLM=$ENVS/vllm-0.34.0
 SGLANG=$ENVS/sglang-0.5.23
-CACHE=/workspace/dev/uniserve-v1/target/agents/cases/cache/$(hostname)
+CACHE=$UNISERVE_CASES_WORK/cache/$(hostname)
 mkdir -p "$CACHE"
 export VLLM_CACHE_ROOT=$CACHE/vllm
 export TORCHINDUCTOR_CACHE_DIR=$CACHE/inductor
@@ -13,7 +19,7 @@ export SGLANG_CACHE_DIR=$CACHE/sglang
 export XDG_CACHE_HOME=$CACHE/xdg
 export HF_HUB_OFFLINE=1
 export MAX_JOBS=16
-export CUDA_HOME=/usr/local/cuda
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export PATH=$CUDA_HOME/bin:$PATH
-QWEN=/workspace/models/Qwen3.6-35B-A3B
-QWEN_NVFP4=/workspace/models/Qwen3.6-35B-A3B-NVFP4
+QWEN=$UNISERVE_MODELS_DIR/Qwen3.6-35B-A3B
+QWEN_NVFP4=$UNISERVE_MODELS_DIR/Qwen3.6-35B-A3B-NVFP4

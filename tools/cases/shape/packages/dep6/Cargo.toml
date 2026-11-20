@@ -1,4 +1,4 @@
-# Case 2 of specs/design.md §13.2 (artifacts/cases/shape/protocol-2.md): DEP6: six schedulers of one GPU sharing their experts.
+# Case 2 of the architecture documentation (artifacts/cases/shape/protocol-2.md): DEP6: six schedulers of one GPU sharing their experts.
 [package]
 name = "shape"
 version = "0.1.0"

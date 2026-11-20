@@ -17,14 +17,20 @@
 # point leaves on its GPUs.
 set -uo pipefail
 
-REPO=/workspace/dev/uniserve-v1
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
 TREE=${UNISERVE_TREE:?the export of the tree under test}
 BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
-WORK=$REPO/target/agents/cases/memory
-PEER=rank-4
+WORK=$CASES_WORK/memory
+if [ -n "${UNISERVE_HOSTS:-}" ]; then
+  IFS=',' read -r _primary _secondary <<< "$UNISERVE_HOSTS"
+  RANK4=${RANK4:-$_primary}
+fi
+PEER=${UNISERVE_PEER:-${RANK4:-rank-4}}
 NAME=memory
 CALIBRATION=/var/tmp/cases-memory/transfer-calibration.json
-MOONCAKE_MASTER=/workspace/uniserve-v1/artifacts/native/mooncake-0.3.13.post1/bin/mooncake_master
+MOONCAKE_MASTER=${UNISERVE_MOONCAKE_MASTER:-/workspace/uniserve-v1/artifacts/native/mooncake-0.3.13.post1/bin/mooncake_master}
 
 [ "${1:-}" = serve ] && [ -n "${2:-}" ] || { echo "usage: serve.sh serve <package> [--ready-fd N]" >&2; exit 2; }
 package=$(realpath "$2")
@@ -35,7 +41,7 @@ host=$(uname -n)
 # a runtime directory on the host's own storage (Unix sockets), state, caches and temporary files
 # on Lustre.
 environment() {
-  echo "PATH=/root/.cargo/bin:/workspace/tools/uv:$TREE/.venv/bin:/usr/local/bin:/usr/bin:/bin" \
+  echo "PATH=$TOOLS_BIN:$TREE/.venv/bin:/usr/local/bin:/usr/bin:/bin" \
     "TMPDIR=$WORK/tmp/$1" \
     "XDG_RUNTIME_DIR=/tmp/cases-memory-run" \
     "XDG_STATE_HOME=$WORK/state/$1" \

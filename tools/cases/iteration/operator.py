@@ -31,8 +31,15 @@ import time
 import urllib.request
 from pathlib import Path
 
-REPO = Path("/workspace/dev/uniserve-v1")
-WORK = REPO / "target" / "agents" / "cases" / "iteration"
+HERE = Path(__file__).resolve().parent
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+CASES_WORK = Path(
+    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+)
+TOOLS_BIN = os.environ.get(
+    "UNISERVE_TOOLS_BIN", "/root/.cargo/bin:/workspace/tools/uv"
+)
+WORK = CASES_WORK / "iteration"
 
 TARGETS: dict[str, list[tuple[str, str]]] = {
     "wrong-a-accept": [("accept/src/accept.py", "wrong-a-accept/accept.py")],
@@ -107,10 +114,7 @@ def main() -> int:
     env = os.environ.copy()
     env.update(
         {
-            "PATH": (
-                "/root/.cargo/bin:/workspace/tools/uv:"
-                "/usr/local/bin:/usr/bin:/bin"
-            ),
+            "PATH": f"{TOOLS_BIN}:/usr/local/bin:/usr/bin:/bin",
             "TMPDIR": str(WORK / "tmp"),
             "XDG_RUNTIME_DIR": "/tmp/cases-iteration-run",
             "XDG_STATE_HOME": str(WORK / "state"),

@@ -15,7 +15,9 @@
 # <output root>/<selection>.driver.log. The runner ends when every line is done and the file
 # `serial.stop` exists; otherwise it waits for more lines.
 set -uo pipefail
-C=/workspace/dev/uniserve-v1/artifacts/cases
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+ARTIFACTS=${UNISERVE_ARTIFACTS_DIR:-$REPO/artifacts}
+C=$ARTIFACTS/cases
 log=$C/serial.log
 
 # One runner on the cluster: a second one, or one started while an earlier runner's point still
@@ -43,7 +45,7 @@ free() {
   IFS=';' read -r -a list <<< "$1"
   for entry in "${list[@]}"; do
     h=${entry%%:*}; gpus=${entry#*:}
-    [ -e /workspace/dev/uniserve-v1/artifacts/hosts/stop-$h ] && return 1
+    [ -e "$ARTIFACTS/hosts/stop-$h" ] && return 1
     # A host another track's window holds (`hold-<host>` beside the queues) takes no point.
     [ -e "$C/hold-$h" ] && return 1
     n=$(ssh -n "$h" "nvidia-smi -i $gpus --query-compute-apps=pid --format=csv,noheader | wc -l")
@@ -76,7 +78,7 @@ while true; do
   status=$?
   for entry in "${list[@]}"; do
     h=${entry%%:*}; gpus=${entry#*:}
-    ssh -n "$h" "now=\$(date +%s); for p in \$(nvidia-smi -i $gpus --query-compute-apps=pid --format=csv,noheader); do age=\$(ps -o etimes= -p \$p) || continue; if [ \$age -le \$((now - $started)) ] && tr '\\0' '\\n' < /proc/\$p/environ | grep -q /target/agents/cases/; then kill -9 \$p; fi; done; /workspace/dev/uniserve-v1/artifacts/buffer-pool/scripts/release-nccl-shm.sh >/dev/null 2>&1; true"
+    ssh -n "$h" "now=\$(date +%s); for p in \$(nvidia-smi -i $gpus --query-compute-apps=pid --format=csv,noheader); do age=\$(ps -o etimes= -p \$p) || continue; if [ \$age -le \$((now - $started)) ] && tr '\\0' '\\n' < /proc/\$p/environ | grep -q /target/agents/cases/; then kill -9 \$p; fi; done; $ARTIFACTS/buffer-pool/scripts/release-nccl-shm.sh >/dev/null 2>&1; true"
   done
   echo "done $selection $profile status=$status $(date -u +%FT%TZ) $(tail -n 1 $root/$selection.driver.log)" >> "$log"
 done

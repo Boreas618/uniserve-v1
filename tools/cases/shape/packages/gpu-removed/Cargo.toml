@@ -1,4 +1,4 @@
-# Case 2 of specs/design.md §13.2 (artifacts/cases/shape/protocol-2.md): TP1 x DP5: rank-0 GPU 1 removed.
+# Case 2 of the architecture documentation (artifacts/cases/shape/protocol-2.md): TP1 x DP5: rank-0 GPU 1 removed.
 [package]
 name = "shape"
 version = "0.1.0"

@@ -17,11 +17,14 @@ export of the tree under test at `<tree>`:
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROMPTS = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/chat-tools.jsonl"
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+PROMPTS = str(ARTIFACTS / "cases/prompts/chat-tools.jsonl")
 
 
 def change_block(

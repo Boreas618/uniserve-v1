@@ -25,12 +25,14 @@ dependencies.
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PACKAGES = HERE / "packages"
+MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
 
 
 def copy_package(
@@ -129,7 +131,7 @@ def write_deployment(tree: Path) -> Path:
             f'agreement = {{ path = "{tree}/packages/agreement" }}',
             "",
             "[package.metadata.uniserve]",
-            'model_dir = "/workspace/models/Qwen3.6-35B-A3B"',
+            f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
             'served_model_name = "Qwen3.6-35B-A3B"',
             "max_model_len = 65536",
             "max_running_requests = 32",

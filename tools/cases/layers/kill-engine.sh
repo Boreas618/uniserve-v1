@@ -3,7 +3,9 @@
 # SIGKILL to one engine process of the deployment on this host, the one serving its first worker
 # group (the oldest engine whose environment names the case's state directory). Prints its pid.
 set -euo pipefail
-WORK=/workspace/dev/uniserve-v1/target/agents/cases/layers
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
+WORK=$CASES_WORK/layers
 for pid in $(pgrep -o -f '^/proc/self/exe engine ' ; pgrep -f '^/proc/self/exe engine ' | sort -n); do
   if grep -qaF "$WORK/state" /proc/$pid/environ 2>/dev/null; then
     kill -KILL "$pid"

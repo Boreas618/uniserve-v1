@@ -5,7 +5,7 @@ UniServe serves the MiniMax-H3 video-and-audio models: the base MiniMax-H3 check
 ## Requirements
 
 - Linux, CUDA 13, Python 3.12, a stable Rust toolchain, and NVIDIA Hopper or Blackwell GPUs. Four local GPUs are the standard setup. FastH3 is validated on H200, GB200 and RTX PRO 6000 Blackwell Server Edition; the base checkpoint and OmniRef on four GB200. OmniRef's 128-row sparse-attention tiles have kernels on data-center Blackwell (SM100), Hopper (SM90) and SM120 GPUs, and the server refuses OmniRef on any other GPU at startup.
-- FFmpeg 8.1 with libx264 for keyframe and reference requests: the server probes condition media and the worker decodes reference videos through the FFmpeg libraries the executables link ([the media crate](../../crates/media/README.md) states how a host provides them).
+- FFmpeg 8.1 with libx264 for keyframe and reference requests: the server probes condition media and the worker decodes reference videos through the FFmpeg libraries the executables link ([the media crate](../../backends/media/README.md) states how a host provides them).
 - Shared memory and page-locked host storage for the deployment's processes: no locked-memory limit (`ulimit -l unlimited`), and in a container a shared-memory size that holds them, such as Docker's `--shm-size=4g --ulimit memlock=-1` for a four-GPU deployment.
 
 ## Install
@@ -19,7 +19,7 @@ apt-get install -y build-essential python3.12-dev pkg-config cmake git curl ca-c
 rustup toolchain install
 ```
 
-`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv run uniserve serve PACKAGE` from the repository root builds the `uniserve` executable the first time and serves the package. Every kernel an engine's profile runs name compiles through the compile cache while the engine prepares, before its first serving step, for the host's GPU model, unless a root of the cache already holds it (`compile_config`, [Configuration](../configuration.md#compile_config)): the compile environment of the repository, which the engine's start creates with uv, locks its compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../crates/compile/python/README.md)), and the CUDA toolkit is the one NVIDIA's packages register with pkg-config.
+`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv run uniserve serve PACKAGE` from the repository root builds the `uniserve` executable the first time and serves the package. Every kernel an engine's profile runs name compiles through the compile cache while the engine prepares, before its first serving step, for the host's GPU model, unless a root of the cache already holds it (`compile_config`, [Configuration](../configuration.md#compile_config)): the compile environment of the repository, which the engine's start creates with uv, locks its compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../backends/compile/python/README.md)), and the CUDA toolkit is the one NVIDIA's packages register with pkg-config.
 
 ## Checkpoints
 
@@ -78,7 +78,7 @@ hf download MiniMaxAI/MiniMax-H3 --revision <base_model_revision> \
 
 ## Start the server
 
-A server serves a deployment package ([Configuration](../configuration.md#package)): a crate whose `Cargo.toml` names the deployment, depends on the packages it is composed of and states the checkpoint, the server's options and the layout in `[package.metadata.uniserve]`. Every MiniMax-H3 deployment is composed of the interface crate `crates/uniserve` and the model package `packages/minimax-h3`, whose module serves the whole pipeline ([The MiniMax-H3 package](#the-minimax-h3-package)). The crates of `configs/minimax_h3` state both dependencies by their paths in the repository, a checkpoint and a layout each; a deployment copies one into a directory of its own, gives it the deployment's name, states its dependencies' paths from there and adds its options beside the checkpoint. FastH3 text-to-video and keyframe requests:
+A server serves a deployment package ([Configuration](../configuration.md#package)): a crate whose `Cargo.toml` names the deployment, depends on the packages it is composed of and states the checkpoint, the server's options and the layout in `[package.metadata.uniserve]`. Every MiniMax-H3 deployment is composed of the interface crate `sdk/uniserve` and the model package `packages/models/minimax-h3`, whose module serves the whole pipeline ([The MiniMax-H3 package](#the-minimax-h3-package)). The crates of `configs/minimax_h3` state both dependencies by their paths in the repository, a checkpoint and a layout each; a deployment copies one into a directory of its own, gives it the deployment's name, states its dependencies' paths from there and adds its options beside the checkpoint. FastH3 text-to-video and keyframe requests:
 
 ```bash
 cp -r configs/minimax_h3/ulysses4 fasth3
@@ -133,7 +133,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/capabilities | python -m json.too
 
 ### Deployments
 
-The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` that depends on `crates/uniserve` and `packages/minimax-h3`, a `src/main.rs` that registers the package (`minimax_h3::register()`), and a `[package.metadata.uniserve]` that states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.uniserve.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `rank-2/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
+The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` that depends on `sdk/uniserve` and `packages/models/minimax-h3`, a `src/main.rs` that registers the package (`minimax_h3::register()`), and a `[package.metadata.uniserve]` that states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.uniserve.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `rank-2/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
 
 | Package | GPUs | Denoiser | Text encoder |
 | --- | --- | --- | --- |
@@ -272,11 +272,11 @@ The sizes MiniMax-H3 generates:
 
 Every request generates one video.
 
-`POST /v1/videos` creates an asynchronous job instead and returns its record, which states the generated `size`, `num_frames`, `fps` and `seconds` (the generated duration as a decimal string); `GET /v1/videos/{id}` reports its state (`queued`, `in_progress`, `completed`, `failed`) and progress, `GET /v1/videos/{id}/content` returns the MP4, `GET /v1/videos` lists jobs and `DELETE` cancels one. Jobs live in the server process for `video_job_config.retention` seconds (one hour by default), within `video_job_config.max_bytes` of retained MP4s (1 GiB by default); a job whose video does not fit fails with `artifact_capacity_exceeded`. Synchronous requests do not use the job store.
+`POST /v1/videos` creates an asynchronous job instead and returns its record, which states the generated `size`, `num_frames`, `fps` and `seconds` (the generated duration as a decimal string); `GET /v1/videos/{id}` reports its state (`queued`, `in_progress`, `completed`, `failed`) and progress, `GET /v1/videos/{id}/content` returns the MP4, `GET /v1/videos` lists jobs and `DELETE` cancels one. Jobs remain retrievable for one hour within 1 GiB of retained MP4s by default; a job whose video does not fit fails with `artifact_capacity_exceeded`. Synchronous requests do not use the job store.
 
 ## The MiniMax-H3 package
 
-MiniMax-H3 and its FastH3 students are the model package `packages/minimax-h3`, a library crate whose `register` registers, for the pipeline class `MiniMaxH3ModularPipeline`, its model and the rules of its pipeline (`uniserve::register::video`). Every deployment of `configs/minimax_h3` composes it, and the engine serves the class with what the module states; the engine holds no MiniMax-H3 code ([Model packages](../architecture.md#model-packages)). A deployment of it on one GPU:
+MiniMax-H3 and its FastH3 students are the model package `packages/models/minimax-h3`, a library crate whose `register` registers, for the pipeline class `MiniMaxH3ModularPipeline`, its model and the rules of its pipeline (`uniserve::register::video`). Every deployment of `configs/minimax_h3` composes it, and the engine serves the class with what the module states; the engine holds no MiniMax-H3 code ([Model packages](../architecture.md#model-packages)). A deployment of it on one GPU:
 
 ```toml
 # fasth3/Cargo.toml
@@ -286,8 +286,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-minimax-h3 = { path = "/srv/uniserve/packages/minimax-h3" }
-uniserve = { path = "/srv/uniserve/crates/uniserve" }
+minimax-h3 = { path = "/srv/uniserve/packages/models/minimax-h3" }
+uniserve = { path = "/srv/uniserve/sdk/uniserve" }
 
 [package.metadata.uniserve]
 model = "FastVideo/FastVideo-FastH3-8-Step-V2"
@@ -395,7 +395,7 @@ Each encoded element differs from its value by at most what its format's roundin
 
 | Symptom | Remedy |
 | --- | --- |
-| A kernel's compile error in an engine's log | Check what `crates/compile/python/.venv/bin/uniserve-compile toolchain` reports (the CUDA 13 toolkit through `pkg-config cudart-13.0`, and the C++ compiler). |
+| A kernel's compile error in an engine's log | Check what `backends/compile/python/.venv/bin/uniserve-compile toolchain` reports (the CUDA 13 toolkit through `pkg-config cudart-13.0`, and the C++ compiler). |
 | `unsupported FastH3 checkpoint` | Use a checkpoint from the table above; the message names the `fastvideo_inference.json` field it cannot serve. |
 | `checkpoint format 'modelopt_nvfp4' owns its numerical configuration` | Drop `quantization` for a packed NVFP4 checkpoint. |
 | `the video VAE decoder computes in fp16` | Select `video_vae = "fp16"` or `"nvfp4"`. |

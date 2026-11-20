@@ -9,10 +9,14 @@
 # Without `--ready-fd`: applies `<package>` as a live update against the running deployment.
 set -uo pipefail
 
-REPO=/workspace/dev/uniserve-v1
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
+FFMPEG_LIB=${UNISERVE_FFMPEG_LIB:-/workspace/tools/ffmpeg-8.1.2/shared-lib}
+HUB_CACHE=${HF_HUB_CACHE:-$REPO/target/agents/u8/hf-cache-ac981e}
 TREE=${UNISERVE_TREE:?the export of the tree under test}
 BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
-WORK=$REPO/target/agents/cases/bespoke
+WORK=$CASES_WORK/bespoke
 RUNTIME=/tmp/cases-bespoke-run
 
 [ "${1:-}" = serve ] && [ -n "${2:-}" ] || {
@@ -28,14 +32,14 @@ for arg in "$@"; do
 done
 
 run_env() {
-  env PATH="/root/.cargo/bin:/workspace/tools/uv:/usr/local/bin:/usr/bin:/bin" \
+  env PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin" \
     TMPDIR="$WORK/tmp" \
     XDG_RUNTIME_DIR="$RUNTIME" \
     XDG_STATE_HOME="$WORK/state" \
     XDG_CACHE_HOME="$WORK/cache" \
     HF_HUB_OFFLINE=1 \
-    HF_HUB_CACHE="/workspace/dev/uniserve-v1/target/agents/u8/hf-cache-ac981e" \
-    LD_LIBRARY_PATH="/workspace/tools/ffmpeg-8.1.2/shared-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    HF_HUB_CACHE="$HUB_CACHE" \
+    LD_LIBRARY_PATH="$FFMPEG_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     NCCL_NVLS_ENABLE=0 \
     CARGO_BUILD_JOBS=48 \
     MAX_JOBS=16 "$@"

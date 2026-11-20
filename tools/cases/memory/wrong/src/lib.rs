@@ -4,7 +4,7 @@
 //! the counter [`ILLEGAL`], labelled by its kind, so that a run holds the base's refusals
 //! (`uniserve_schedule_refusals_total`) to it.
 //!
-//! The kinds, each a value `specs/design.md` §4.4 states the base refuses:
+//! The kinds, each a value the architecture documentation states the base refuses:
 //!
 //! | Kind | Calls | The value |
 //! | --- | --- | --- |

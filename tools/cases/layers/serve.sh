@@ -17,11 +17,17 @@
 # point leaves on its GPUs.
 set -uo pipefail
 
-REPO=/workspace/dev/uniserve-v1
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
 TREE=${UNISERVE_TREE:?the export of the tree under test}
 BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
-WORK=$REPO/target/agents/cases/layers
-PEER=rank-0
+WORK=$CASES_WORK/layers
+if [ -n "${UNISERVE_HOSTS:-}" ]; then
+  IFS=',' read -r _primary _secondary <<< "$UNISERVE_HOSTS"
+  RANK0=${RANK0:-${_secondary:-$_primary}}
+fi
+PEER=${UNISERVE_PEER:-${RANK0:-rank-0}}
 NAME=layers
 CALIBRATION=/var/tmp/cases-layers/transfer-calibration.json
 
@@ -34,7 +40,7 @@ host=$(uname -n)
 # a runtime directory on the host's own storage (Unix sockets), state, caches and temporary files
 # on Lustre.
 environment() {
-  echo "PATH=/root/.cargo/bin:/workspace/tools/uv:$TREE/.venv/bin:/usr/local/bin:/usr/bin:/bin" \
+  echo "PATH=$TOOLS_BIN:$TREE/.venv/bin:/usr/local/bin:/usr/bin:/bin" \
     "TMPDIR=$WORK/tmp/$1" \
     "XDG_RUNTIME_DIR=/tmp/cases-layers-run" \
     "XDG_STATE_HOME=$WORK/state/$1" \

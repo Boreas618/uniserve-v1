@@ -1,4 +1,4 @@
-# Case 2 of specs/design.md §13.2 (artifacts/cases/shape/protocol-2.md): TP1 x DP6, the static split 4P2D (pd-schedule pinned to 4 prefill groups).
+# Case 2 of the architecture documentation (artifacts/cases/shape/protocol-2.md): TP1 x DP6, the static split 4P2D (pd-schedule pinned to 4 prefill groups).
 [package]
 name = "shape"
 version = "0.1.0"

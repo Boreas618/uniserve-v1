@@ -9,10 +9,12 @@
 # serialization lock, archives any earlier buffer-pool trace, and starts the daemon.
 set -uo pipefail
 
-REPO=/workspace/dev/uniserve-v1
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
 TREE=${UNISERVE_TREE:?the export of the tree under test}
 BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
-WORK=$REPO/target/agents/cases/iteration
+WORK=$CASES_WORK/iteration
 RUNTIME=/tmp/cases-iteration-run
 GPU=${GPU:-0}
 
@@ -26,7 +28,7 @@ shift
 mkdir -p "$WORK/tmp" "$WORK/cache" "$WORK/bin" "$RUNTIME"
 
 run_env() {
-  env PATH="/root/.cargo/bin:/workspace/tools/uv:/usr/local/bin:/usr/bin:/bin" \
+  env PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin" \
     TMPDIR="$WORK/tmp" \
     XDG_RUNTIME_DIR="$RUNTIME" \
     XDG_STATE_HOME="$WORK/state" \
@@ -94,7 +96,7 @@ if [ $start = 1 ]; then
   cat > "$WORK/bin/uniserve" <<WRAPPER
 #!/bin/bash
 set -uo pipefail
-export PATH="/root/.cargo/bin:/workspace/tools/uv:/usr/local/bin:/usr/bin:/bin"
+export PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin"
 export TMPDIR="$WORK/tmp"
 export XDG_RUNTIME_DIR="$RUNTIME"
 export XDG_STATE_HOME="$WORK/state"
@@ -126,7 +128,7 @@ fi
 cd /tmp
 for attempt in $(seq 1 30); do
   output=$(flock "$WORK/update.lock" env \
-    PATH="/root/.cargo/bin:/workspace/tools/uv:/usr/local/bin:/usr/bin:/bin" \
+    PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin" \
     TMPDIR="$WORK/tmp" \
     XDG_RUNTIME_DIR="$RUNTIME" \
     XDG_STATE_HOME="$WORK/state" \

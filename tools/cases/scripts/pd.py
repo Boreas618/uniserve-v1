@@ -13,6 +13,7 @@ STATE/windows.jsonl.
 """
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -21,10 +22,28 @@ import urllib.request
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
-ENVS = Path("/workspace/dev/uniserve-v1/target/agents/cases/envs")
-ADDRESS = {"rank-0": "10.244.15.213", "rank-4": "10.244.19.78"}
-SLOTS = [("rank-4", gpu) for gpu in range(4)] + [
-    ("rank-0", gpu) for gpu in range(2)
+REPO = Path(os.environ.get("UNISERVE_ROOT", SCRIPTS.parents[2]))
+CASES_WORK = Path(
+    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+)
+ENVS = CASES_WORK / "envs"
+
+_hosts = [
+    h.strip()
+    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    if h.strip()
+]
+# The host the deployment's supervisor and proxy run on.
+LOCAL = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
+REMOTE = os.environ.get(
+    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
+)
+ADDRESS = {
+    REMOTE: os.environ.get("RANK0_ADDR", "10.244.15.213"),
+    LOCAL: os.environ.get("RANK4_ADDR", "10.244.19.78"),
+}
+SLOTS = [(LOCAL, gpu) for gpu in range(4)] + [
+    (REMOTE, gpu) for gpu in range(2)
 ]
 PORT = 18710
 SIDE_PORT = 5600
@@ -32,8 +51,6 @@ BOOTSTRAP_PORT = 8998
 # The hosts' active InfiniBand ports (mlx5_2 is Ethernet, mlx5_5 to mlx5_9 are
 # down).
 IB_DEVICES = ["mlx5_0", "mlx5_1", "mlx5_3", "mlx5_4"]
-# The host the deployment's supervisor and proxy run on.
-LOCAL = "rank-4"
 
 
 def instances(k, slots=None):

@@ -16,6 +16,7 @@ Run from anywhere: `python3 packages.py`.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from pathlib import Path
@@ -23,6 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PACKAGES = HERE / "packages"
 ROOT = "../../../../.."
+MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
 
 CONFIGURATIONS = {
     "qwen-tp1": {"ranks": "cuda:0", "tp": 1, "draft": 0, "experts": False},
@@ -74,7 +76,7 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
         *dependencies(packages or []),
         "",
         "[package.metadata.uniserve]",
-        'model_dir = "/workspace/models/Qwen3.6-35B-A3B"',
+        f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
         "mem_fraction_static = 0.85",
@@ -180,14 +182,14 @@ def dsv41() -> None:
 # 10000 tokens, 5 to 15 s), one request at a time.
 VIDEO = {
     "minimax-h3-ulysses4": {
-        "model": "/workspace/models/MiniMax-H3",
+        "model": str(MODELS_DIR / "MiniMax-H3"),
         "served": "MiniMax-H3",
         "max_model_len": 1024,
         "video": "video_config = { max_seconds = 5, text_capacities = [1024], "
         'sizes = ["1344x768"] }',
     },
     "fasth3-ulysses4": {
-        "model": "/workspace/models/FastVideo-FastH3-8-Step-V2",
+        "model": str(MODELS_DIR / "FastVideo-FastH3-8-Step-V2"),
         "served": "FastH3",
         "max_model_len": 10240,
         "video": "video_config = { max_seconds = 15, text_capacities = [1024], "

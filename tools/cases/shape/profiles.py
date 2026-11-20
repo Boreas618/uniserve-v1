@@ -8,13 +8,14 @@ points into the export `<tree>` under test.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROMPTS = (
-    "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
-)
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+PROMPTS = str(ARTIFACTS / "cases/prompts/shifting-mix.jsonl")
 
 SERVERS = [
     ("shape-one-host", "host-removed"),

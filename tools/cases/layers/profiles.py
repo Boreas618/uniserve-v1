@@ -23,11 +23,14 @@ paths name (serve.sh runs that tree's `uniserve`). Points:
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROMPTS = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl"
+REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+PROMPTS = str(ARTIFACTS / "cases/prompts/fixed-512.jsonl")
 
 # The changes of the protocol's table, lightest to heaviest: (name, package,
 # kind). A package change is rolled back, then committed; `executable` runs the

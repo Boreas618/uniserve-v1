@@ -9,10 +9,11 @@
 # Exits 0 iff at least one trace is found and every trace replays `ok`.
 set -uo pipefail
 
-REPO=/workspace/dev/uniserve-v1
+REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
 REPLAY=$REPO/tools/verification/buffer-pool/scripts/replay.sh
-WORK=$REPO/target/agents/cases/memory/replay
-export TMPDIR=$REPO/target/agents/cases/tmp/replay-$(hostname)
+WORK=$CASES_WORK/memory/replay
+export TMPDIR=$CASES_WORK/tmp/replay-$(hostname)
 export REPLAY_JOBS=${REPLAY_JOBS:-32}
 mkdir -p "$WORK" "$TMPDIR"
 
@@ -21,7 +22,7 @@ if [ $# -gt 0 ]; then
   dirs=("$@")
 else
   for case_name in iteration shape layers bespoke memory; do
-    base=$REPO/target/agents/cases/$case_name/traces
+    base=$CASES_WORK/$case_name/traces
     [ -d "$base" ] || continue
     while IFS= read -r d; do
       dirs+=("$d")
@@ -42,7 +43,7 @@ for dir in "${dirs[@]}"; do
   if [ -z "$(ls -A "$dir" 2>/dev/null)" ]; then
     continue
   fi
-  label=${dir#"$REPO/target/agents/cases/"}
+  label=${dir#"$CASES_WORK/"}
   slug=$(echo "$label" | tr '/ ' '__')
   rw=$WORK/$slug
   rm -rf "$rw"
