@@ -39,6 +39,18 @@ MODULE = {
 }
 
 
+def dependencies(packages: list[str]) -> list[str]:
+    """The dependency lines of a deployment composed of `packages`.
+
+    Each package of the tree's packages/ and the interface crate; none for a
+    deployment of no package.
+    """
+    if not packages:
+        return []
+    lines = [f'{p} = {{ path = "{ROOT}/packages/{p}" }}' for p in packages]
+    return lines + [f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}']
+
+
 def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
     lines = [
         "# Case 4 of specs/design.md §13.4 "
@@ -53,8 +65,7 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
         # A deployment that registers nothing has no module: the base's
         # built-in packages serve. One that composes packages registers them.
         "[dependencies]",
-        *(f'{p} = {{ path = "{ROOT}/packages/{p}" }}' for p in packages or []),
-        *([f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}'] if packages else []),
+        *dependencies(packages or []),
         "",
         "[package.metadata.uniserve]",
         'model_dir = "/workspace/models/Qwen3.6-35B-A3B"',
@@ -216,9 +227,12 @@ def main() -> None:
         (directory / "src").mkdir(parents=True)
         toml = cargo_toml(name, CONFIGURATIONS[measured], packages)
         (directory / "Cargo.toml").write_text(toml)
-        calls = "".join(f"    {p.replace('-', '_')}::register();\n" for p in packages)
+        calls = "".join(
+            f"    {p.replace('-', '_')}::register();\n" for p in packages
+        )
         (directory / "src" / "main.rs").write_text(
-            f"//! Case 4's engine (a), {measured} with its model in the module.\n\n"
+            f"//! Case 4's engine (a), {measured} with its model in the "
+            "module.\n\n"
             f"fn main() {{\n{calls}}}\n"
         )
 
