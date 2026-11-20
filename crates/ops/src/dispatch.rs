@@ -1,5 +1,6 @@
 //! Kernel module loading, operator dispatch, profiler ranges, and graph breaks.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -44,6 +45,22 @@ impl Module {
             .as_ref()
             .ok_or_else(|| Error::Metadata(format!("module {} is not loaded", self.key)))?;
         image.cubin("definition")?.integer(name)
+    }
+
+    /// Drops remembered compile requests for `keys` whose loaded images have been evicted from
+    /// every device cache. A future profile run reaching any of these keys re-records its request.
+    pub fn forget_requests(keys: &[Key]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+        let mut requests = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut removed = 0_usize;
+        for key in keys {
+            if requests.remove(key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
     }
 }
 
@@ -165,7 +182,11 @@ pub enum Arg<'a> {
 /// [`Error::NoContext`] when no context is installed; [`Error::Compile`] when the context knows
 /// no device to compile for or two constants share a name; [`Error::MissingModule`] when a
 /// launching context's generation did not load the module.
-pub fn module(source: &Source, constants: &[Constant]) -> Result<Module> {
+pub fn module<S, F>(source: &Source<S, F>, constants: &[(S, Value)]) -> Result<Module>
+where
+    S: AsRef<str> + Clone + Into<Cow<'static, str>>,
+    F: AsRef<[File<S>]>,
+{
     let context = context::current("a module")?;
     let mut state = context.state();
 
@@ -239,16 +260,16 @@ pub fn target() -> Result<Option<compile::Target>> {
 static REQUESTS: LazyLock<Mutex<HashMap<Key, compile::Request>>> = LazyLock::new(Mutex::default);
 
 /// Records what `key` stands for, once.
-fn remember(key: &Key, source: &Source, constants: &[Constant]) {
+fn remember<S, F>(key: &Key, source: &Source<S, F>, constants: &[(S, Value)])
+where
+    S: Clone + Into<Cow<'static, str>>,
+    F: AsRef<[File<S>]>,
+{
     let mut requests = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner);
     if !requests.contains_key(key) {
         requests.insert(
             key.clone(),
-            compile::Request {
-                key: key.clone(),
-                source: *source,
-                constants: constants.to_vec(),
-            },
+            compile::Request::new(key.clone(), source, constants),
         );
     }
 }
@@ -350,7 +371,7 @@ pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> R
 pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     let key = join(O::NAME, &O::key(&arguments));
     let refused = |source| Error::Launch {
-        operator: O::NAME,
+        operator: Cow::Borrowed(O::NAME),
         key: key.clone(),
         source: Box::new(source),
     };
@@ -404,7 +425,12 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     if recording {
         // A refused call computes nothing, so the table states no entry for it.
         if launched.is_ok() {
-            record(&context, O::NAME, (path, identity), shadow.unwrap_or(0));
+            record(
+                &context,
+                Cow::Borrowed(O::NAME),
+                (path, identity),
+                shadow.unwrap_or(0),
+            );
         } else {
             context.state().reached = None;
         }
@@ -445,7 +471,7 @@ pub fn begin_call(key: &str) -> Result<()> {
 
     // The probe's site is kept for the call's end whether or not one was placed, so the ends
     // pair with their beginnings.
-    let operator = interned(key.split('/').next().unwrap_or(key));
+    let operator = key.split('/').next().unwrap_or(key);
     let probe = match (profiler, context.stream(), recording) {
         (Some(profiler), Some(stream), true) => {
             let range = crate::base::path(&context.state().paths);
@@ -464,7 +490,7 @@ pub fn begin_call(key: &str) -> Result<()> {
     match failed {
         None => Ok(()),
         Some(source) => Err(Error::Launch {
-            operator,
+            operator: Cow::Owned(operator.to_owned()),
             key: key.to_owned(),
             source: Box::new(Error::Probe(source)),
         }),
@@ -483,9 +509,14 @@ pub fn end_call(path: &str, identity: &str) -> Result<()> {
     let Some(context) = context::installed() else {
         return Ok(());
     };
-    let operator = interned(path.split('/').next().unwrap_or(path));
+    let operator = path.split('/').next().unwrap_or(path);
     if context.state().launches.is_some() {
-        record(&context, operator, (path, identity), 0);
+        record(
+            &context,
+            Cow::Owned(operator.to_owned()),
+            (path, identity),
+            0,
+        );
     }
 
     let site = context.state().sites.pop().flatten();
@@ -493,7 +524,7 @@ pub fn end_call(path: &str, identity: &str) -> Result<()> {
         profiler
             .launched(site, &stream)
             .map_err(|source| Error::Launch {
-                operator,
+                operator: Cow::Owned(operator.to_owned()),
                 key: path.to_owned(),
                 source: Box::new(Error::Probe(source)),
             })?;
@@ -501,25 +532,15 @@ pub fn end_call(path: &str, identity: &str) -> Result<()> {
     Ok(())
 }
 
-/// The process's one copy of an operator's name a module's kernel is called by.
-fn interned(name: &str) -> &'static str {
-    use std::collections::HashSet;
-    use std::sync::{LazyLock, Mutex, PoisonError};
-
-    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
-    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(held) = names.get(name) {
-        return held;
-    }
-    let held: &'static str = Box::leak(name.to_owned().into_boxed_str());
-    names.insert(held);
-    held
-}
-
 /// Adds the call of `operator`'s kernel registered at `path` as `identity` to the launch table
 /// `context` is recording, with the modules its launch reached and the bytes `shadow` its
 /// comparison's shadow outputs take.
-fn record(context: &Context, operator: &'static str, (path, identity): (&str, &str), shadow: u64) {
+fn record(
+    context: &Context,
+    operator: Cow<'static, str>,
+    (path, identity): (&str, &str),
+    shadow: u64,
+) {
     let mut state = context.state();
     let reached = state.reached.take().unwrap_or_default();
     let range = crate::base::path(&state.paths);
@@ -646,7 +667,7 @@ pub(crate) mod dispatch_tests {
         })
         .unwrap_err();
         assert!(
-            matches!(refused, Error::Launch { operator: "scale", ref key, .. } if key == "scale/decode")
+            matches!(refused, Error::Launch { ref operator, ref key, .. } if operator == "scale" && key == "scale/decode")
         );
     }
 
@@ -719,6 +740,50 @@ pub(crate) mod dispatch_tests {
         assert_eq!(table.len(), 1);
         assert_eq!(table[0].0, "scale");
         assert!(table[0].1.starts_with("scale built-in:"), "{}", table[0].1);
+    }
+
+    #[test]
+    fn begin_and_end_call_record_dynamic_operator_without_leaking() {
+        let context = Context::meta(None);
+        context.record_launches();
+        let _guard = context.enter();
+
+        let path = format!("custom_op_{}/decode", 42);
+        begin_call(&path).unwrap();
+        end_call(&path, "package").unwrap();
+
+        let table = context.take_launches();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].0, "custom_op_42");
+        assert!(matches!(table[0].0, Cow::Owned(_)));
+        assert_eq!(table[0].1, "custom_op_42/decode package");
+    }
+
+    #[test]
+    fn forget_requests_reclaims_evicted_compile_keys() {
+        let build = compile::Build {
+            toolchain: "tc".to_owned(),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+        };
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(Generation::new(1).with_build(Arc::new(build))));
+        let _guard = context.enter();
+
+        let source: Source<String, Vec<File<String>>> = Source::Triton {
+            files: vec![File {
+                path: "ephemeral_op.py".to_owned(),
+                text: "@triton.jit\ndef ephemeral_k(): pass\n".to_owned(),
+            }],
+            module: "ephemeral_op".to_owned(),
+            kernel: "ephemeral_k".to_owned(),
+        };
+        let module = super::module(&source, &[]).unwrap();
+        let key = module.key().clone();
+        assert!(super::request(&key).is_some());
+        assert_eq!(Module::forget_requests(std::slice::from_ref(&key)), 1);
+        assert!(super::request(&key).is_none());
+        assert_eq!(Module::forget_requests(std::slice::from_ref(&key)), 0);
     }
 }
 
@@ -912,7 +977,7 @@ pub fn graph_break(work: HostWork) -> Result<()> {
         let mut state = context.state();
         let path = crate::base::path(&state.paths);
         if let Some(launches) = state.launches.as_mut() {
-            launches.push((BREAK, String::new(), path, 0));
+            launches.push((Cow::Borrowed(BREAK), String::new(), path, 0));
         }
         state.breaks.clone()
     };
@@ -960,7 +1025,12 @@ mod breaks_tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(
             context.take_launches(),
-            [(BREAK, String::new(), String::new(), 0)]
+            [(
+                std::borrow::Cow::Borrowed(BREAK),
+                String::new(),
+                String::new(),
+                0
+            )]
         );
     }
 

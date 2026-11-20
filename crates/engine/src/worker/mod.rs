@@ -168,6 +168,7 @@ pub(crate) mod watchdog;
 
 use self::thread::Thread;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -232,7 +233,7 @@ pub(crate) struct Reshape {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Measured {
     /// The kernels the shape launches, as `(operator, key)`.
-    pub(crate) keys: BTreeSet<(&'static str, String)>,
+    pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
     /// The bytes of the region the shape's forwards allocate in, its input tensors included
     /// (`Graphs::peak`).
     pub(crate) peak: u64,

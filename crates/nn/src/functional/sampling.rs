@@ -1266,9 +1266,7 @@ mod tests {
     /// Runs `forward` under a meta context of the built-in kernels while it records, and returns
     /// what it returned with the launch table as `(operator, path)` in launch order: the path each
     /// call's kernel is registered at.
-    fn recorded<T>(
-        forward: impl FnOnce() -> Result<T>,
-    ) -> (Result<T>, Vec<(&'static str, String)>) {
+    fn recorded<T>(forward: impl FnOnce() -> Result<T>) -> (Result<T>, Vec<(String, String)>) {
         nn_testing::forward::install_kernels();
         let context = ops::Context::meta(None);
         context.record_launches();
@@ -1282,17 +1280,17 @@ mod tests {
             .into_iter()
             .map(|(operator, entry, ..)| {
                 let path = entry.split(' ').next().unwrap_or_default().to_owned();
-                (operator, path)
+                (operator.into_owned(), path)
             })
             .collect();
         (output, launches)
     }
 
     /// `launches` as the `(operator, key)` pairs a test states.
-    fn stated<'a>(launches: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    fn stated(launches: &[(String, String)]) -> Vec<(&str, &str)> {
         launches
             .iter()
-            .map(|(operator, key)| (*operator, key.as_str()))
+            .map(|(operator, key)| (operator.as_str(), key.as_str()))
             .collect()
     }
 

@@ -30,7 +30,7 @@ mod tests {
     /// executable starts from accepts them and resolves each family's own class to it.
     #[test]
     fn the_registered_families_form_one_registry() {
-        let registry = nn::family::Registry::new(super::FAMILIES.iter().copied())
+        let registry = nn::family::Registry::new(super::FAMILIES.iter().cloned())
             .expect("no two registered families claim one class");
         for family in super::FAMILIES {
             for class in family.request.classes {

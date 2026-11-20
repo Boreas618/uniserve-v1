@@ -597,7 +597,10 @@ pub(crate) fn start(
     let resolve = |device: DeviceId, keys: &Keys| -> Result<Resolved> {
         let modules = crate::modules::kernels::module_keys(keys)?;
         match &compiler {
-            Some(compiler) if !modules.is_empty() => compiler.load(device, &modules),
+            Some(compiler) if !modules.is_empty() => {
+                let prepared = compiler.prepare_load(device, &modules)?;
+                compiler.finish_load(prepared)
+            }
             _ => Ok(Vec::new()),
         }
     };

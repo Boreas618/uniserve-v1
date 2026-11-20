@@ -6,12 +6,13 @@
 //! hands out. A recording is therefore what a deployment sizes a stage by, and a test asserts
 //! on it without a device.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nn::{DType, Shape, Split, Tensor};
 
 /// One launch of a recorded forward: its operator and its kernel key.
-pub type Launch = (&'static str, String);
+pub type Launch = (Cow<'static, str>, String);
 
 /// What a forward recorded under a meta context stated.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,11 +78,11 @@ pub fn record<T>(
     let table = context.take_launches();
     let launches = table
         .iter()
-        .map(|(operator, key, ..)| (*operator, kernel(key.clone())))
+        .map(|(operator, key, ..)| (operator.clone(), kernel(key.clone())))
         .collect();
     let compilations = table
         .iter()
-        .map(|(operator, key, ..)| (*operator, compilation(key)))
+        .map(|(operator, key, ..)| (operator.clone(), compilation(key)))
         .collect();
 
     let recording = Recording {
@@ -127,27 +128,30 @@ fn compilation(entry: &str) -> String {
 }
 
 /// The operators of `launches`, in launch order.
-pub fn operators(launches: &[Launch]) -> Vec<&'static str> {
-    launches.iter().map(|(operator, _)| *operator).collect()
+pub fn operators(launches: &[Launch]) -> Vec<Cow<'static, str>> {
+    launches
+        .iter()
+        .map(|(operator, _)| operator.clone())
+        .collect()
 }
 
 /// Asserts that `operators` holds every operator of `expected` and none of `absent`, naming
 /// `what` launched them.
 pub fn assert_operators(
     what: &str,
-    operators: &BTreeSet<&'static str>,
+    operators: &BTreeSet<Cow<'static, str>>,
     expected: &[&str],
     absent: &[&str],
 ) {
     for operator in expected {
         assert!(
-            operators.contains(operator),
+            operators.contains(*operator),
             "{what} launches no {operator}: {operators:?}"
         );
     }
     for operator in absent {
         assert!(
-            !operators.contains(operator),
+            !operators.contains(*operator),
             "{what} launches {operator}: {operators:?}"
         );
     }
@@ -201,7 +205,7 @@ pub fn report(run: &str, recording: &Recording) {
     // Each operator's launches and its distinct keys.
     let mut operators: BTreeMap<&str, (usize, BTreeSet<&str>)> = BTreeMap::new();
     for (operator, key) in launches {
-        let entry = operators.entry(operator).or_default();
+        let entry = operators.entry(operator.as_ref()).or_default();
         entry.0 += 1;
         entry.1.insert(key);
     }

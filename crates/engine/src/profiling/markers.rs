@@ -275,7 +275,7 @@ impl ops::Profiler for Capture {
 
     fn launch(
         &self,
-        operator: &'static str,
+        operator: &str,
         key: &str,
         path: &str,
         stream: &Stream,

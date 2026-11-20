@@ -1319,12 +1319,16 @@ impl MainProcess {
         if let Some(peer_modules) = &engine.peer_modules {
             peer_modules.cancel(generation);
         }
+        let schedulers = engine.inboxes();
         let shadows = engine.shadows();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
         self.serial(Box::new(move || {
             if let Err(error) = generation::discard(&shadows, &workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
+            }
+            if let Err(error) = generation::reclaim_at_boundary(&schedulers, &workers, &binding) {
+                tracing::warn!(generation, %error, "boundary reclamation after discard failed");
             }
             Completed::Noop
         }));
@@ -1491,6 +1495,7 @@ impl MainProcess {
         }
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
+        let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
         let served = Arc::clone(&engine.served);
         let limits = self
@@ -1501,7 +1506,7 @@ impl MainProcess {
             let rolled = generation::rollback(
                 &schedulers,
                 route.as_deref(),
-                &binding,
+                (&workers, &binding),
                 &served,
                 (generation, kept),
                 limits.as_ref(),

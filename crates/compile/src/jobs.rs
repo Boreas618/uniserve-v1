@@ -18,6 +18,7 @@
 //! A key is compiled once whichever process asks first ([`crate::Cache::hold`]), and the module
 //! is published atomically into the writable root ([`crate::Cache::publish`]).
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,7 @@ use serde::Serialize;
 use crate::cache::{Cache, Record};
 use crate::environment::{Environment, Toolchain};
 use crate::key::{Build, Key};
-use crate::source::{Constant, Kind, Source};
+use crate::source::{File as SourceFile, Kind, OwnedConstant, OwnedSource, Source, Value};
 use crate::target::Target;
 use crate::{Error, Result};
 
@@ -109,8 +110,27 @@ const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
 #[derive(Clone, Debug)]
 pub struct Request {
     pub key: Key,
-    pub source: Source,
-    pub constants: Vec<Constant>,
+    pub source: OwnedSource,
+    pub constants: Vec<OwnedConstant>,
+}
+
+impl Request {
+    /// Builds a compile request from any borrowed or owned source and constant list without
+    /// leaking `'static` memory.
+    pub fn new<S, F>(key: Key, source: &Source<S, F>, constants: &[(S, Value)]) -> Self
+    where
+        S: Clone + Into<Cow<'static, str>>,
+        F: AsRef<[SourceFile<S>]>,
+    {
+        Self {
+            key,
+            source: source.to_owned_source(),
+            constants: constants
+                .iter()
+                .map(|(name, value)| (name.clone().into(), value.clone()))
+                .collect(),
+        }
+    }
 }
 
 /// The compile request a job reads on its standard input
@@ -119,8 +139,8 @@ pub struct Request {
 struct Job<'a> {
     kind: &'static str,
     key: &'a str,
-    module: &'static str,
-    kernel: Option<&'static str>,
+    module: &'a str,
+    kernel: Option<&'a str>,
     fields: serde_json::Map<String, serde_json::Value>,
     package: &'a Path,
     output: &'a Path,
@@ -240,7 +260,11 @@ impl Jobs {
     /// # Errors
     ///
     /// [`Error::Constants`] when two constants share a name.
-    pub fn key(&self, source: &Source, constants: &[Constant]) -> Result<Key> {
+    pub fn key<S: AsRef<str>, F: AsRef<[SourceFile<S>]>>(
+        &self,
+        source: &Source<S, F>,
+        constants: &[(S, Value)],
+    ) -> Result<Key> {
         Key::new(source, constants, &self.build)
     }
 
@@ -349,11 +373,11 @@ impl Jobs {
             std::fs::remove_dir_all(workspace).map_err(|error| Error::io(workspace, error))?;
         }
         for file in request.source.files() {
-            let path = workspace.join(file.path);
+            let path = workspace.join(file.path.as_ref());
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
             }
-            std::fs::write(&path, file.text).map_err(|error| Error::io(&path, error))?;
+            std::fs::write(&path, file.text.as_ref()).map_err(|error| Error::io(&path, error))?;
         }
         std::fs::create_dir_all(workspace).map_err(|error| Error::io(workspace, error))?;
 
@@ -495,11 +519,11 @@ fn acquire_slot<'a>(
 }
 
 /// The constants as the compile request states them: an object by name.
-fn constants(constants: &[Constant]) -> serde_json::Value {
+fn constants(constants: &[OwnedConstant]) -> serde_json::Value {
     let mut fields = serde_json::Map::new();
     for (name, value) in constants {
         fields.insert(
-            (*name).to_owned(),
+            name.as_ref().to_owned(),
             serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
         );
     }

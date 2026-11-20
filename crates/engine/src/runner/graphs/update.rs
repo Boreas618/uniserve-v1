@@ -495,7 +495,7 @@ impl Graphs {
             let launches = graph
                 .table
                 .iter()
-                .any(|(operator, _, _)| operators.contains(*operator));
+                .any(|(operator, _, _)| operators.contains(operator.as_ref()));
             if served == Some(*generation) && launches {
                 graphs += graph.costs.bytes;
                 any = true;
@@ -578,7 +578,10 @@ pub(super) fn host_tokens(tokens: &Tensor) -> Result<Vec<u32>> {
 /// Whether two launch tables hold the same launches: the same operators with the same keys in
 /// the same order, breaks included. Module paths are not compared: they name where a launch
 /// was issued, not what it launches.
-pub(super) fn same_launches(left: &[(&'static str, String, String)], right: &Table) -> bool {
+pub(super) fn same_launches(
+    left: &[(std::borrow::Cow<'static, str>, String, String)],
+    right: &Table,
+) -> bool {
     left.len() == right.len()
         && left
             .iter()
@@ -589,12 +592,7 @@ pub(super) fn same_launches(left: &[(&'static str, String, String)], right: &Tab
 }
 
 /// Whether `next` launches `operator` under `key` with another kernel than `serving`.
-fn kernel_changed(
-    operator: &'static str,
-    key: &str,
-    serving: &Generation,
-    next: &Generation,
-) -> bool {
+fn kernel_changed(operator: &str, key: &str, serving: &Generation, next: &Generation) -> bool {
     let (held, new) = (serving.images(operator, key), next.images(operator, key));
     held.len() != new.len()
         || held
@@ -608,7 +606,7 @@ fn kernel_changed(
 fn changed_launches(table: &Table, serving: &Generation, next: &Generation) -> Vec<usize> {
     table
         .iter()
-        .filter(|(operator, _, _)| *operator != BREAK)
+        .filter(|(operator, _, _)| operator.as_ref() != BREAK)
         .enumerate()
         .filter(|(_, (operator, key, _))| kernel_changed(operator, key, serving, next))
         .map(|(index, _)| index)
@@ -618,7 +616,7 @@ fn changed_launches(table: &Table, serving: &Generation, next: &Generation) -> V
 /// Whether `bucket` needs a fresh capture for `next` beside `serving` and its `held` table.
 pub(super) fn needs_generation_capture(
     profiled: &Table,
-    held: Option<&[(&'static str, String, String)]>,
+    held: Option<&[(std::borrow::Cow<'static, str>, String, String)]>,
     serving: Option<&Generation>,
     next: &Generation,
 ) -> bool {
@@ -639,7 +637,7 @@ pub(super) fn needs_generation_capture(
 /// Whether a captured `profiled` bucket launches any non-cubin kernel that needs rehearsal.
 pub(super) fn needs_generation_rehearsal(
     profiled: &Table,
-    held: Option<&[(&'static str, String, String)]>,
+    held: Option<&[(std::borrow::Cow<'static, str>, String, String)]>,
     serving: Option<&Generation>,
     next: &Generation,
 ) -> bool {
@@ -822,11 +820,11 @@ impl State {
             };
             for (operator, key, _) in table.into_iter().flatten() {
                 // A graph break is an entry of the table, not a launch.
-                if *operator == BREAK {
+                if operator.as_ref() == BREAK {
                     continue;
                 }
                 let launch = KernelLaunch {
-                    operator: (*operator).to_owned(),
+                    operator: operator.as_ref().to_owned(),
                     kernel: key.clone(),
                 };
                 *self.kernels.entry(launch).or_default() += forwards;

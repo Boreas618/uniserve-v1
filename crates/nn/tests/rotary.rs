@@ -356,7 +356,13 @@ fn the_factor_function_states_its_kernel_for_every_axis_count() {
     });
     let (cos, sin) = single.unwrap();
     assert_eq!((cos.dims(), sin.dims()), (&[10, 64][..], &[10, 64][..]));
-    assert_eq!(launches, [("rotary_factors", "rotary_factors".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("rotary_factors"),
+            "rotary_factors".to_owned()
+        )]
+    );
 
     // Three repeated axes of sixteen pairs: one column per rotated pair, one coordinate per
     // axis and token.
@@ -364,14 +370,26 @@ fn the_factor_function_states_its_kernel_for_every_axis_count() {
         functional::rotary_factors(&meta((3, 10), DType::I32), &inv_freq, &[32, 32, 32], false)
     });
     assert_eq!(repeated.unwrap().0.dims(), [10, 48]);
-    assert_eq!(launches, [("rotary_factors", "rotary_factors".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("rotary_factors"),
+            "rotary_factors".to_owned()
+        )]
+    );
 
     // The interleaved cut.
     let (cycled, Recording { launches, .. }) = record(&[], || {
         functional::rotary_factors(&meta((3, 10), DType::I32), &inv_freq, &[48, 24, 24], true)
     });
     cycled.unwrap();
-    assert_eq!(launches, [("rotary_factors", "rotary_factors".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("rotary_factors"),
+            "rotary_factors".to_owned()
+        )]
+    );
 }
 
 // ---- The rotation -----------------------------------------------------------------------------
@@ -616,7 +634,10 @@ fn the_rotations_state_their_kernels() {
         assert_eq!(turned_key.dims(), key.dims());
         launches
     };
-    let kernel = [("qk_norm_rope", "qk_norm_rope".to_owned())];
+    let kernel = [(
+        std::borrow::Cow::Borrowed("qk_norm_rope"),
+        "qk_norm_rope".to_owned(),
+    )];
 
     assert_eq!(fused(Some((&gain, &gain)), false), kernel);
     assert_eq!(fused(Some((&gain, &gain)), true), kernel);
@@ -633,7 +654,13 @@ fn the_rotations_state_their_kernels() {
     // The rotation alone is one launch per tensor.
     let (turned, Recording { launches, .. }) = record(&[], || functional::rotary(&key, &cos, &sin));
     assert_eq!(turned.unwrap().dims(), key.dims());
-    assert_eq!(launches, [("rope_apply", "rope_apply".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("rope_apply"),
+            "rope_apply".to_owned()
+        )]
+    );
 
     // The in-place form turns two ranges of one projection by a table of the caller's type.
     let table = meta((5, 64), DType::BF16);
@@ -649,7 +676,13 @@ fn the_rotations_state_their_kernels() {
         )
     });
     assert_eq!(turned.unwrap().dims(), [10, 24 * 128]);
-    assert_eq!(launches, [("qk_norm_rope", "qk_norm_rope".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("qk_norm_rope"),
+            "qk_norm_rope".to_owned()
+        )]
+    );
 }
 
 // ---- Grid positions ---------------------------------------------------------------------------
@@ -735,7 +768,13 @@ fn a_rotary_reads_one_coordinate_per_axis_into_one_column_per_pair() {
     let (cos, sin) = computed.unwrap();
     assert_eq!(cos.dims(), [10, 48], "one column per rotated pair");
     assert_eq!((sin.dims(), sin.dtype()), (cos.dims(), DType::F32));
-    assert_eq!(launches, [("rotary_factors", "rotary_factors".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("rotary_factors"),
+            "rotary_factors".to_owned()
+        )]
+    );
 
     let (flat, Recording { launches, .. }) = record(&[], || rotary.forward(&meta(30, DType::I32)));
     assert!(

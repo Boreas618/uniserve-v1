@@ -615,7 +615,7 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Te
                 continue;
             }
             let launch = proto::report::KernelLaunch {
-                operator: operator.to_owned(),
+                operator: operator.into_owned(),
                 kernel: key,
             };
             *launched.entry(launch).or_insert(0_u64) += 2;

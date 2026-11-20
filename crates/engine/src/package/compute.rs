@@ -6,12 +6,8 @@
 //! constants its arguments fix and calls the base's `module` with its source, which compiles
 //! nothing here. Under a meta context the call names the module's key, which a profile run's
 //! launch table records and the base compiles while it prepares; under a launching context the
-//! module is the one the generation loaded, and a miss is an error. The source's text lives in
-//! the module's memory, so the base keeps one copy of each distinct text for the process
-//! ([`interned`]), as the built-in package's sources are compiled into the executable.
-
-use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, PoisonError};
+//! module is the one the generation loaded, and a miss is an error. Decoded sources and constants
+//! are passed as owned values directly to `ops::compute::module` without leaking `'static` memory.
 
 use compile::{File, Source, Value};
 use ops::LaunchGrid;
@@ -54,39 +50,15 @@ enum EncodedValue {
     Type { name: String, aligned: bool },
 }
 
-/// The process's one copy of `text`: a source's text, a module's or a constant's name.
-fn interned(text: String) -> &'static str {
-    static TEXTS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
-
-    let mut texts = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(held) = texts.get(text.as_str()) {
-        return held;
-    }
-    let held: &'static str = Box::leak(text.into_boxed_str());
-    texts.insert(held);
-    held
-}
-
-/// A source's files by their paths and texts: what identifies them.
-type Identity = Vec<(&'static str, &'static str)>;
-
-/// The process's one copy of a source's files.
-fn interned_files(files: Vec<EncodedFile>) -> &'static [File] {
-    static FILES: LazyLock<Mutex<HashMap<Identity, &'static [File]>>> =
-        LazyLock::new(Mutex::default);
-
-    let files: Vec<File> = files
+/// Converts decoded package files into owned [`compile::File`] entries.
+fn decode_files(files: Vec<EncodedFile>) -> Vec<File<String>> {
+    files
         .into_iter()
         .map(|file| File {
-            path: interned(file.path),
-            text: interned(file.text),
+            path: file.path,
+            text: file.text,
         })
-        .collect();
-    let identity: Identity = files.iter().map(|file| (file.path, file.text)).collect();
-
-    let mut held = FILES.lock().unwrap_or_else(PoisonError::into_inner);
-    held.entry(identity)
-        .or_insert_with(|| Box::leak(files.into_boxed_slice()))
+        .collect()
 }
 
 /// The module of the `(source, constants)` message a package's kernel sent, through
@@ -100,26 +72,26 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
     let (source, constants): (Encoded, Vec<(String, EncodedValue)>) =
         uniserve::abi::decode(message).map_err(|error| error.to_string())?;
 
-    let source = match source {
+    let source: Source<String, Vec<File<String>>> = match source {
         Encoded::Triton {
             files,
             module,
             kernel,
         } => Source::Triton {
-            files: interned_files(files),
-            module: interned(module),
-            kernel: interned(kernel),
+            files: decode_files(files),
+            module,
+            kernel,
         },
         Encoded::CuteDsl { files, module } => Source::CuteDsl {
-            files: interned_files(files),
-            module: interned(module),
+            files: decode_files(files),
+            module,
         },
         Encoded::Cuda { files, module } => Source::Cuda {
-            files: interned_files(files),
-            module: interned(module),
+            files: decode_files(files),
+            module,
         },
     };
-    let constants: Vec<(&'static str, Value)> = constants
+    let constants: Vec<(String, Value)> = constants
         .into_iter()
         .map(|(name, value)| {
             let value = match value {
@@ -132,7 +104,7 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
                     aligned,
                 },
             };
-            (interned(name), value)
+            (name, value)
         })
         .collect();
 
@@ -179,4 +151,69 @@ pub(crate) fn launch(
 
     let grid = LaunchGrid::new(grid).map_err(|error| error.to_string())?;
     ops::compute::launch(module, grid, &mut launched).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use compile::{Build, File, Key, Source, Value};
+    use ops::{Context, Generation};
+
+    #[test]
+    fn decoded_dynamic_source_matches_static_key_without_leaking() {
+        const FILES: &[File] = &[File {
+            path: "dyn_add.py",
+            text: "@triton.jit\ndef add_kernel(x_ptr, BLOCK: tl.constexpr): pass\n",
+        }];
+        const STATIC_SOURCE: Source = Source::Triton {
+            files: FILES,
+            module: "dyn_add",
+            kernel: "add_kernel",
+        };
+        const WIRE_FILES: &[uniserve::compute::File] = &[uniserve::compute::File {
+            path: "dyn_add.py",
+            text: "@triton.jit\ndef add_kernel(x_ptr, BLOCK: tl.constexpr): pass\n",
+        }];
+        let build = Build {
+            toolchain: "test-tc".to_owned(),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+        };
+        let expected = Key::new(
+            &STATIC_SOURCE,
+            &[("x_ptr", Value::aligned("*bf16")), ("BLOCK", 64_i64.into())],
+            &build,
+        )
+        .unwrap();
+
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(Generation::new(1).with_build(Arc::new(build))));
+        let _guard = context.enter();
+
+        let payload = uniserve::abi::encode(&(
+            uniserve::compute::Source::Triton {
+                files: WIRE_FILES,
+                module: "dyn_add",
+                kernel: "add_kernel",
+            },
+            vec![
+                (
+                    "x_ptr",
+                    uniserve::compute::Value::Type {
+                        name: "*bf16",
+                        aligned: true,
+                    },
+                ),
+                ("BLOCK", uniserve::compute::Value::Integer(64)),
+            ],
+        ))
+        .unwrap();
+
+        let module = super::module(&payload).unwrap();
+        assert_eq!(module.key(), &expected);
+        let remembered = ops::compute::request(&expected).unwrap();
+        assert_eq!(remembered.source.module(), "dyn_add");
+        assert_eq!(remembered.source.kernel(), Some("add_kernel"));
+    }
 }

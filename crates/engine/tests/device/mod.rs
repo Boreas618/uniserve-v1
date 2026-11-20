@@ -62,7 +62,7 @@ impl Kernels {
     pub(crate) fn generation(
         &mut self,
         number: u64,
-        keys: &BTreeSet<(&'static str, String)>,
+        keys: &BTreeSet<(std::borrow::Cow<'static, str>, String)>,
     ) -> TestResult<Arc<Generation>> {
         // A launch entry is the path the call resolved to, its kernel's identity and the key of
         // every module its launch reached (`ops::call`).

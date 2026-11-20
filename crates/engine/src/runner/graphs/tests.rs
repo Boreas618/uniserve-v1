@@ -266,12 +266,12 @@ fn tables() -> BlockTables {
 /// loaded as `kernel`: an entry is the path its call resolved to, its kernel's identity and the
 /// key of every module its launch reached (`ops::call`).
 pub(crate) fn modules(
-    keys: &std::collections::BTreeSet<(&'static str, String)>,
+    keys: &std::collections::BTreeSet<(std::borrow::Cow<'static, str>, String)>,
     operator: Option<&str>,
     kernel: &Arc<Image>,
 ) -> Vec<(compile::Key, Arc<Image>)> {
     keys.iter()
-        .filter(|(launched, _)| operator.is_none_or(|operator| *launched == operator))
+        .filter(|(launched, _)| operator.is_none_or(|operator| launched.as_ref() == operator))
         .flat_map(|(_, entry)| entry.split(' ').skip(2))
         .map(|word| (compile::Key::parse(word).unwrap(), Arc::clone(kernel)))
         .collect()
@@ -405,8 +405,11 @@ fn prepared_values(graphs: &Graphs, bytes: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(base, bytes) }.to_vec()
 }
 
-fn operators(table: &[(&'static str, String, String)]) -> Vec<&'static str> {
-    table.iter().map(|(operator, _, _)| *operator).collect()
+fn operators<'a>(table: &'a [(std::borrow::Cow<'static, str>, String, String)]) -> Vec<&'a str> {
+    table
+        .iter()
+        .map(|(operator, _, _)| operator.as_ref())
+        .collect()
 }
 
 #[test]

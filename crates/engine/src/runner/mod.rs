@@ -525,6 +525,19 @@ pub trait Runner: Forward {
         self.graphs().groups()
     }
 
+    /// Whether the runner holds any superseded page-locked buffers awaiting quiescent boundary
+    /// reclamation.
+    fn has_retired(&self) -> bool {
+        self.graphs().has_retired()
+    }
+
+    /// Drops superseded page-locked buffers retained by this runner, returning the number of
+    /// buffers released. Call only inside a quiescent batch boundary followed by
+    /// `platform::reclaim::flush()`.
+    fn drain_retired(&mut self) -> usize {
+        self.graphs().drain_retired()
+    }
+
     /// The runner's member of an expert union, which the runner leaves: its worker takes it when
     /// its queue closes, and releases the member's transport once the runner, its capture
     /// instances and the graphs they captured are gone (`Member::release`). The runner issues

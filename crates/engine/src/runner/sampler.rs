@@ -1653,11 +1653,11 @@ mod tests {
 
         let context = ops::Context::meta(None);
         let _guard = context.enter();
-        let operators = |context: &ops::Context| -> Vec<&'static str> {
+        let operators = |context: &ops::Context| -> Vec<String> {
             context
                 .take_launches()
                 .into_iter()
-                .map(|(operator, ..)| operator)
+                .map(|(operator, ..)| operator.into_owned())
                 .collect()
         };
 
@@ -1685,7 +1685,12 @@ mod tests {
         let launches = context.take_launches();
         let stated: Vec<(&str, &str)> = launches
             .iter()
-            .map(|(operator, entry, ..)| (*operator, entry.split(' ').next().unwrap_or_default()))
+            .map(|(operator, entry, ..)| {
+                (
+                    operator.as_ref(),
+                    entry.split(' ').next().unwrap_or_default(),
+                )
+            })
             .collect();
         assert_eq!(
             stated,

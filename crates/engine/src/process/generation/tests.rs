@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::worker::completion::Status;
 
-use super::{commit, rollback, switch};
+use super::{commit, reclaim_at_boundary, reclaim_local, rollback, switch};
 use crate::process::epoch::ask;
 use crate::process::operations::tests::Node;
 use crate::scheduler::Message;
@@ -122,7 +122,7 @@ fn a_rollback_leaves_the_kept_generation_alone() {
     rollback(
         &node.schedulers,
         Some(&node.route),
-        &node.binding,
+        (&node.workers, &node.binding),
         &node.served,
         (2, 1),
         None,
@@ -156,4 +156,13 @@ fn a_schedule_a_scheduler_refuses_rolls_the_switch_back() {
     assert_eq!(serving(&node), [1]);
     assert!(holds_one(&node));
     assert!(!keeps_a_schedule(&node));
+}
+
+#[test]
+fn boundary_reclamation_succeeds_on_meta_workers_without_blocking() {
+    let node = Node::start();
+    reclaim_local(&node.workers).unwrap();
+    reclaim_at_boundary(&node.schedulers, &node.workers, &node.binding).unwrap();
+    // Empty schedulers (peer process) is a no-op outside the scheduler node's boundary.
+    reclaim_at_boundary(&[], &node.workers, &node.binding).unwrap();
 }

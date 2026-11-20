@@ -398,8 +398,11 @@ fn a_meta_load_of_a_packed_export_states_the_encoder_and_the_product() {
     assert_eq!(output.unwrap().dims(), [5, 8]);
     assert_eq!(
         launches,
-        [("nvfp4_quantize", "nvfp4_quantize"), ("nvfp4_gemm", "nvfp4_gemm")]
-            .map(|(operator, path)| (operator, path.to_owned()))
+        [
+            ("nvfp4_quantize", "nvfp4_quantize"),
+            ("nvfp4_gemm", "nvfp4_gemm"),
+        ]
+        .map(|(operator, path)| (std::borrow::Cow::Borrowed(operator), path.to_owned()))
     );
 
     // A bias under a builder that pins FP16, as a decoder's projections are pinned: the rows

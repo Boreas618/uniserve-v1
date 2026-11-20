@@ -13,8 +13,8 @@ use tensor::{D, DType, Device, DeviceLocation, Result, Shape, Tensor};
 
 /// The launch table's entry of a call of `operator`'s built-in kernel, registered at its name:
 /// the path the call resolved to.
-fn kernel(operator: &'static str) -> (&'static str, String) {
-    (operator, operator.to_owned())
+fn kernel(operator: &'static str) -> (String, String) {
+    (operator.to_owned(), operator.to_owned())
 }
 
 /// A meta input of `shape` elements of `dtype`: a tensor over the meta device, which takes no
@@ -26,10 +26,7 @@ fn input(shape: impl Into<Shape>, dtype: DType) -> Tensor {
 /// Runs `forward` under `context` while it records, and returns the launch table as
 /// `(operator, kernel)` in launch order: the kernel key of an operator's call, and the path a call of a registered kernel resolved to (its entry's first word, before
 /// the kernel's identity and its modules' keys).
-fn recorded(
-    context: &Context,
-    forward: impl FnOnce() -> Result<()>,
-) -> Vec<(&'static str, String)> {
+fn recorded(context: &Context, forward: impl FnOnce() -> Result<()>) -> Vec<(String, String)> {
     context.record_launches();
     {
         let _guard = context.enter();
@@ -41,7 +38,7 @@ fn recorded(
         .into_iter()
         .map(|(operator, entry, ..)| {
             let kernel = entry.split(' ').next().unwrap_or_default().to_owned();
-            (operator, kernel)
+            (operator.into_owned(), kernel)
         })
         .collect()
 }
@@ -60,12 +57,12 @@ fn meta_context(region: Option<DeviceRange>) -> Context {
 }
 
 /// The launch table `forward` records under a new meta context.
-fn launches(forward: impl FnOnce() -> Result<()>) -> Vec<(&'static str, String)> {
+fn launches(forward: impl FnOnce() -> Result<()>) -> Vec<(String, String)> {
     recorded(&meta_context(None), forward)
 }
 
 /// `(operator, key)` pairs as the recorded table holds them.
-fn table(entries: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+fn table(entries: &[(String, String)]) -> Vec<(String, String)> {
     entries.to_vec()
 }
 
@@ -358,9 +355,9 @@ fn an_integer_operation_on_floats_and_a_sigmoid_of_integers_are_refused() {
         assert!(matches!(
             cause(&refused.unwrap_err()),
             Error::Launch {
-                operator: "elementwise_binary",
+                operator,
                 ..
-            }
+            } if operator == "elementwise_binary"
         ));
     }
 
@@ -368,9 +365,9 @@ fn an_integer_operation_on_floats_and_a_sigmoid_of_integers_are_refused() {
     assert!(matches!(
         cause(&counts.sigmoid().unwrap_err()),
         Error::Launch {
-            operator: "elementwise_unary",
+            operator,
             ..
-        }
+        } if operator == "elementwise_unary"
     ));
 
     // A scalar that is no value of the element type never reaches the backend.
@@ -505,7 +502,7 @@ fn computing_with_an_fp8_tensor_and_moving_a_packed_one_are_refused() {
     {
         Error::Launch {
             operator: named, ..
-        } => assert_eq!(*named, operator),
+        } => assert_eq!(named.as_ref(), operator),
         other => panic!("expected a refused launch of {operator}, not {other}"),
     };
 
@@ -634,7 +631,11 @@ fn convolutions_launch_the_convolution_operator() {
     let key = "conv".to_owned();
     assert_eq!(
         table_of,
-        table(&[("conv", key.clone()), ("conv", key.clone()), ("conv", key),])
+        table(&[
+            ("conv".to_owned(), key.clone()),
+            ("conv".to_owned(), key.clone()),
+            ("conv".to_owned(), key),
+        ])
     );
 }
 

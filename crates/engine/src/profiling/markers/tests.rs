@@ -142,11 +142,8 @@ fn kernels(device: DeviceId) -> Kernels {
     let jobs = jobs(device);
     let load = |constants: Vec<compile::Constant>| {
         let source = kernels::range_marker::SOURCE;
-        let request = compile::Request {
-            key: jobs.key(&source, &constants).unwrap(),
-            source,
-            constants,
-        };
+        let request =
+            compile::Request::new(jobs.key(&source, &constants).unwrap(), &source, &constants);
         let directory = jobs.ensure(&[request]).unwrap().remove(0);
         let device = platform::Device::new(device).unwrap();
         Arc::new(ops::compute::load(&device, &directory).unwrap())
@@ -159,7 +156,10 @@ fn kernels(device: DeviceId) -> Kernels {
 
 /// The modules a recorded launch table's calls reached, compiled and loaded on `device`: the
 /// generation a capture of the recorded forward launches from.
-fn installed(device: DeviceId, table: &[(&'static str, String, String)]) -> ops::Generation {
+fn installed(
+    device: DeviceId,
+    table: &[(std::borrow::Cow<'static, str>, String, String)],
+) -> ops::Generation {
     let jobs = jobs(device);
     let keys: std::collections::BTreeSet<compile::Key> = table
         .iter()
@@ -237,7 +237,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
         )
         .unwrap();
     }
-    let table: Vec<(&'static str, String, String)> = meta
+    let table: Vec<(std::borrow::Cow<'static, str>, String, String)> = meta
         .take_launches()
         .into_iter()
         .map(|(operator, key, path, _)| (operator, key, path))

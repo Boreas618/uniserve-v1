@@ -404,7 +404,7 @@ fn shaped_keys(
     let mut keys = serving.clone();
     for measured in shapes.iter().flatten().flatten() {
         for (operator, key) in &measured.keys {
-            keys.entry((*operator).to_owned())
+            keys.entry(operator.as_ref().to_owned())
                 .or_default()
                 .insert(key.clone());
         }
@@ -485,7 +485,7 @@ fn launched_keys(workers: &[Arc<Worker>]) -> Result<BTreeMap<String, BTreeSet<St
                 .collect::<Vec<_>>())
         })?;
         for (operator, key) in launched {
-            keys.entry(operator.to_owned()).or_default().insert(key);
+            keys.entry(operator.into_owned()).or_default().insert(key);
         }
     }
     Ok(keys)
@@ -1028,6 +1028,9 @@ pub(crate) fn commit(
             .send(Message::CommitSchedule)
             .map_err(|_| stopped(index))?;
     }
+    if let Err(error) = reclaim_at_boundary(schedulers, workers, binding) {
+        tracing::warn!(generation, %error, "boundary reclamation after commit failed");
+    }
     Ok(())
 }
 
@@ -1048,7 +1051,7 @@ pub(crate) fn commit(
 pub(crate) fn rollback(
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
-    binding: &WeightBinding,
+    (workers, binding): (&[Arc<Worker>], &WeightBinding),
     served: &Generations,
     (generation, kept): (u64, u64),
     limits: Option<&Arc<GraphLimits>>,
@@ -1076,7 +1079,112 @@ pub(crate) fn rollback(
         let models = binding
             .release_models(generation)
             .with_context(|| format!("giving back the models of generation {generation}"));
+        if devices.is_ok()
+            && let Err(error) = reclaim_inside_boundary(workers, binding)
+        {
+            tracing::warn!(generation, %error, "boundary reclamation after rollback failed");
+        }
         devices.and(shaped).and(schedules).and(regions).and(models)
+    })
+}
+
+/// Reclaims evicted GPU module images (LRU cap) and retired page-locked buffers on this process's
+/// workers, flushing `cuda-reclaim` synchronously before returning.
+///
+/// Caller invariant: invoked only while every scheduler is paused at a quiescent batch boundary so
+/// zero NCCL collectives are in flight on any rank (local or peer).
+pub(crate) fn reclaim_local(workers: &[Arc<Worker>]) -> Result<()> {
+    let evicted = crate::modules::kernels::compiler()
+        .map_or_else(Default::default, |compiler| compiler.take_unused_images());
+    reclaim_local_with(workers, evicted)
+}
+
+fn reclaim_local_with(
+    workers: &[Arc<Worker>],
+    (evicted_images, evicted_keys): (Vec<Arc<ops::Image>>, Vec<compile::Key>),
+) -> Result<()> {
+    let mut drained_buffers = 0_usize;
+    for worker in workers {
+        drained_buffers += worker.call("reclaiming retired page-locked buffers", |runners| {
+            Ok(runners
+                .iter_mut()
+                .map(|runner| runner.drain_retired())
+                .sum::<usize>())
+        })?;
+    }
+    let unloaded_images = evicted_images.len();
+    drop(evicted_images);
+    ops::compute::Module::forget_requests(&evicted_keys);
+    if drained_buffers > 0 || unloaded_images > 0 {
+        platform::reclaim::flush()
+            .context("flushing deferred CUDA releases at quiescent generation boundary")?;
+        tracing::info!(
+            drained_buffers,
+            unloaded_images,
+            "reclaimed retired buffers and evicted module images at batch boundary"
+        );
+    }
+    Ok(())
+}
+
+/// Runs [`reclaim_local`] and peer reclamation (`DataOperation::Reclaim`) inside an already-held
+/// quiescent batch boundary.
+fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
+    let evicted = crate::modules::kernels::compiler()
+        .map_or_else(Default::default, |compiler| compiler.take_unused_images());
+    reclaim_inside_boundary_with(workers, binding, evicted)
+}
+
+fn reclaim_inside_boundary_with(
+    workers: &[Arc<Worker>],
+    binding: &WeightBinding,
+    evicted: (Vec<Arc<ops::Image>>, Vec<compile::Key>),
+) -> Result<()> {
+    if !binding.has_peers() {
+        return reclaim_local_with(workers, evicted);
+    }
+    std::thread::scope(|scope| {
+        let peers = scope.spawn(|| binding.reclaim_peers().map_err(anyhow::Error::from));
+        let local = reclaim_local_with(workers, evicted);
+        let peers = peers
+            .join()
+            .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;
+        peers?;
+        local
+    })
+}
+
+/// Returns whether any local worker holds retired page-locked buffers eligible for reclamation.
+fn has_retired_buffers(workers: &[Arc<Worker>]) -> Result<bool> {
+    for worker in workers {
+        let retired = worker.call("checking retired page-locked buffers", |runners| {
+            Ok(runners.iter().any(|runner| runner.has_retired()))
+        })?;
+        if retired {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Pauses schedulers at a quiescent batch boundary to reclaim evicted GPU module images and
+/// retired page-locked buffers across local and peer ranks. Skips pausing schedulers on single-
+/// node deployments when nothing is eligible for reclamation.
+pub(crate) fn reclaim_at_boundary(
+    schedulers: &[Sender<Message>],
+    workers: &[Arc<Worker>],
+    binding: &WeightBinding,
+) -> Result<()> {
+    if schedulers.is_empty() {
+        return Ok(());
+    }
+    let evicted = crate::modules::kernels::compiler()
+        .map_or_else(Default::default, |compiler| compiler.take_unused_images());
+    if !binding.has_peers() && evicted.0.is_empty() && !has_retired_buffers(workers)? {
+        return Ok(());
+    }
+    at_boundary(schedulers, move || {
+        reclaim_inside_boundary_with(workers, binding, evicted)
     })
 }
 

@@ -807,7 +807,13 @@ fn a_dedicated_expert_rank_maps_no_kv_region() {
             for word in entry.split(' ').skip(2) {
                 let module = compile::Key::parse(word).unwrap();
                 let request = ops::compute::request(&module).unwrap();
-                assert!(request.constants.contains(&stated), "{entry}");
+                assert!(
+                    request
+                        .constants
+                        .iter()
+                        .any(|(name, value)| name == stated.0 && *value == stated.1),
+                    "{entry}"
+                );
             }
         }
     }

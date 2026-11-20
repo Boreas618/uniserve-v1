@@ -1094,6 +1094,16 @@ impl WeightBinding {
         decode_responses::<()>(responses).map(drop)
     }
 
+    /// Reclaims evicted GPU module images and retired page-locked buffers on every peer while the
+    /// scheduler node holds a quiescent batch boundary.
+    pub(crate) fn reclaim_peers(&self) -> Result<()> {
+        if self.remotes.is_empty() {
+            return Ok(());
+        }
+        let responses = self.ask_peers(None, || DataOperation::Reclaim)?;
+        decode_responses::<()>(responses).map(drop)
+    }
+
     /// Waits until every peer's own preparation of generation `generation` ended, which its
     /// daemon commands (`docs/architecture.md`, "Generations"): no shadow batch of the generation
     /// reaches a peer's ranks before they hold it.

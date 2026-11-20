@@ -734,7 +734,7 @@ fn the_normalizations_state_their_kernels() {
             ("gated_rms_norm", "gated_rms_norm"),
             ("layer_norm", "layer_norm"),
         ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 }
 
@@ -783,7 +783,7 @@ fn the_gated_activations_state_their_kernels() {
             ("value_first_swiglu", "value_first_swiglu"),
             ("snake", "snake"),
         ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 }
 
@@ -829,7 +829,7 @@ fn the_dense_and_the_fp8_projections_state_their_kernels() {
             ("fp8_quantize", "fp8_quantize"),
             ("fp8_gemm", "fp8_gemm"),
         ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 }
 
@@ -839,7 +839,7 @@ fn nvfp4_launches(
     rows: usize,
     input: DType,
     scale: DType,
-) -> (nn::Result<Vec<usize>>, Vec<(&'static str, String)>) {
+) -> (nn::Result<Vec<usize>>, Vec<nn_testing::Launch>) {
     let (out, Recording { launches, .. }) = record(&[], || {
         let out = functional::linear_nvfp4(
             &meta((rows, 256), input),
@@ -867,8 +867,11 @@ fn a_packed_product_computes_its_rows_block_by_block() {
     };
     assert_eq!(
         launched(1),
-        [("nvfp4_quantize", "nvfp4_quantize"), ("nvfp4_gemm", "nvfp4_gemm")]
-            .map(|(operator, path)| (operator, path.to_owned()))
+        [
+            ("nvfp4_quantize", "nvfp4_quantize"),
+            ("nvfp4_gemm", "nvfp4_gemm"),
+        ]
+        .map(|(operator, path)| (std::borrow::Cow::Borrowed(operator), path.to_owned()))
     );
 
     // Rows above the largest class are computed block by block: whole blocks of the largest
@@ -907,6 +910,6 @@ fn the_embedding_and_the_unpad_state_their_kernels() {
     assert_eq!(
         launches,
         [("embedding", "embedding"), ("vocab_unpad", "vocab_unpad")]
-            .map(|(operator, key)| (operator, key.to_owned()))
+            .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 }

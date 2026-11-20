@@ -269,6 +269,9 @@ pub enum DataOperation {
     /// Loads the modules previously staged by [`Self::AwaitModules`] for generation `generation`
     /// into the peer's devices; invoked only while the scheduler node holds a batch boundary.
     LoadModules { generation: u64 },
+    /// Reclaims evicted GPU module images and retired page-locked buffers on the peer and flushes
+    /// deferred CUDA frees; invoked only while the scheduler node holds a quiescent batch boundary.
+    Reclaim,
     /// Responds once the process's own preparation of generation `generation` ended, or the
     /// preparation's failure: no shadow batch of the generation reaches its ranks before.
     Prepared { generation: u64 },

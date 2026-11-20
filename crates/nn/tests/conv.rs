@@ -500,7 +500,8 @@ fn each_convolution_is_one_launch_keyed_by_its_element_types() {
     assert_eq!(output.unwrap(), (vec![2, 8, 16], vec![2, 4, 32]));
     assert_eq!(
         launches,
-        [("conv", F32_KEY), ("conv", F32_KEY)].map(|(operator, key)| (operator, key.to_owned()))
+        [("conv", F32_KEY), ("conv", F32_KEY)]
+            .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 
     // A frame stored channels-last launches the channel-first kernel, and its output is stored
@@ -530,7 +531,10 @@ fn each_convolution_is_one_launch_keyed_by_its_element_types() {
         },
     ) = strides(false);
     assert_eq!(first.unwrap(), (vec![1, 8, 2, 2, 2], vec![64, 8, 4, 2, 1]));
-    assert_eq!(first_launches, [("conv", F32_KEY.to_owned())]);
+    assert_eq!(
+        first_launches,
+        [(std::borrow::Cow::Borrowed("conv"), F32_KEY.to_owned())]
+    );
 
     let (
         last,
@@ -628,7 +632,7 @@ fn a_causal_pad_on_a_device_is_a_concatenation_of_generic_primitives() {
     assert!(
         operators(&launches)
             .iter()
-            .all(|operator| ["copy_strided", "fill"].contains(operator)),
+            .all(|operator| ["copy_strided", "fill"].contains(&operator.as_ref())),
         "{launches:?}"
     );
 }

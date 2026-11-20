@@ -1,5 +1,6 @@
 //! Foundational types of `ops`: errors, tolerances, deterministic region allocator, and execution hooks.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::ffi::c_void;
@@ -20,7 +21,7 @@ pub enum Error {
     /// or a module the launch entry names is not loaded (`Generation::contains`).
     #[error("generation {generation} holds no kernel of `{operator}` for the launch `{key}`")]
     MissingKernel {
-        operator: &'static str,
+        operator: Cow<'static, str>,
         key: String,
         generation: u64,
     },
@@ -124,8 +125,8 @@ pub enum Error {
     /// kernel for its key, or the kernel could not be launched.
     #[error("operator `{operator}` with key `{key}`: {source}")]
     Launch {
-        /// The operator's name ([`crate::Op::NAME`]).
-        operator: &'static str,
+        /// The operator's name ([`crate::Op::NAME`], or a package-defined operator name).
+        operator: Cow<'static, str>,
         /// The call's key: the path its kernel is resolved at.
         key: String,
         /// Why the call was refused.
@@ -937,7 +938,7 @@ pub trait Profiler: Send + Sync {
     /// When the probe could not be launched.
     fn launch(
         &self,
-        operator: &'static str,
+        operator: &str,
         key: &str,
         path: &str,
         stream: &Stream,

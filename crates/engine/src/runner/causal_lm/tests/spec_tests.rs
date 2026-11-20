@@ -546,10 +546,10 @@ fn a_paired_forward_computes_over_the_scratch_pages_the_cache_opened() {
         let _guard = context.enter();
         runner.forward(&bucket).unwrap();
     }
-    let paired: Vec<&str> = context
+    let paired: Vec<String> = context
         .take_launches()
         .into_iter()
-        .map(|(operator, ..)| operator)
+        .map(|(operator, ..)| operator.into_owned())
         .collect();
     assert_eq!(paired, serving);
 }

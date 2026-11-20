@@ -17,7 +17,8 @@
 //! and every key the process loads is reported to the daemon ([`loaded_keys`]), which adds it to
 //! the record.
 
-use std::collections::{BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -28,9 +29,52 @@ use ops::compute::StagedModule;
 use platform::DeviceId;
 use proto::config::EngineArgs;
 
+/// Maximum number of unreferenced compiled module images retained per process in
+/// [`Compiler::images`] for fast rollback / re-attach before quiescent boundary pruning unloads
+/// older cubins.
+const MAX_UNUSED_IMAGES: usize = 128;
+
 /// The launch table keys recorded by a profile run: `(operator, entry)` pairs naming the path,
 /// kernel identity, and module keys reached by each launch.
-pub(crate) type Keys = std::collections::BTreeSet<(&'static str, String)>;
+pub(crate) type Keys = std::collections::BTreeSet<(Cow<'static, str>, String)>;
+
+/// Per-device loaded module map paired with its monotonic LRU tick.
+type ImageMap<T> = (u64, HashMap<(DeviceId, Key), (Arc<T>, u64)>);
+
+/// Evicts oldest unreferenced entries (`Arc::strong_count == 1`) above `max_unused`, returning
+/// the evicted image handles (to be dropped inside a quiescent batch boundary outside the lock)
+/// and keys no longer cached on any device.
+fn prune_unused_entries<T>(
+    entries: &mut HashMap<(DeviceId, Key), (Arc<T>, u64)>,
+    max_unused: usize,
+) -> (Vec<Arc<T>>, Vec<Key>) {
+    let mut unused: Vec<((DeviceId, Key), u64)> = entries
+        .iter()
+        .filter(|(_, (image, _))| Arc::strong_count(image) == 1)
+        .map(|((device, key), (_, last_used))| ((*device, key.clone()), *last_used))
+        .collect();
+    if unused.len() <= max_unused {
+        return (Vec::new(), Vec::new());
+    }
+
+    unused.sort_by_key(|(_, last_used)| *last_used);
+    let evict_count = unused.len() - max_unused;
+    let mut dropped = Vec::with_capacity(evict_count);
+    let mut candidate_keys = HashSet::with_capacity(evict_count);
+    for ((device, key), _) in unused.into_iter().take(evict_count) {
+        if let Some((image, _)) = entries.remove(&(device, key.clone())) {
+            dropped.push(image);
+            candidate_keys.insert(key);
+        }
+    }
+
+    let remaining_keys: HashSet<&Key> = entries.keys().map(|(_, key)| key).collect();
+    let evicted_keys = candidate_keys
+        .into_iter()
+        .filter(|key| !remaining_keys.contains(key))
+        .collect();
+    (dropped, evicted_keys)
+}
 
 /// What compiles and loads the modules of the process's devices.
 pub(crate) struct Compiler {
@@ -40,15 +84,15 @@ pub(crate) struct Compiler {
     recorded: BTreeSet<Key>,
     /// The key of every module the process loaded on any of its devices, which its reports state.
     loaded: Mutex<BTreeSet<Key>>,
-    /// Modules already loaded into each device's primary context, retained for the process
-    /// lifetime.
+    /// Modules loaded into each device's primary context, bounded by LRU pruning at quiescent
+    /// generation commit/rollback batch boundaries.
     ///
-    /// Keeping a reference here serves two invariants during live updates on TP2+/TP4+:
-    /// 1. Dropping a rolled-back or discarded generation never triggers `cuLibraryUnload` on
-    ///    `cuda-reclaim` while NCCL collectives are running on the device (avoiding an AB-BA
-    ///    deadlock on the CUDA driver lock, matching `NativeLibrary`'s `RTLD_NODELETE` lifetime).
-    /// 2. Re-attaching a previously loaded module reuses the loaded image without touching CUDA.
-    images: Mutex<HashMap<(DeviceId, Key), Arc<Image>>>,
+    /// Retaining images here while serving serves two invariants on TP2+/TP4+:
+    /// 1. Dropping a rolled-back or superseded generation during active traffic never triggers
+    ///    `cuLibraryUnload` on `cuda-reclaim` while NCCL collectives run (unloading happens only
+    ///    inside quiescent batch boundaries followed by `platform::reclaim::flush()`).
+    /// 2. Re-attaching a recently loaded module reuses the loaded image without touching CUDA.
+    images: Mutex<ImageMap<Image>>,
 }
 
 /// Modules staged on the host for one device: already-loaded images reused from the process cache
@@ -178,7 +222,7 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
         jobs,
         recorded,
         loaded: Mutex::new(BTreeSet::new()),
-        images: Mutex::new(HashMap::new()),
+        images: Mutex::new((0, HashMap::new())),
     });
     // A process starts one epoch: its compiler is the one every later step of the start reads.
     let _ = COMPILER.set(Arc::clone(&compiler));
@@ -245,9 +289,12 @@ impl Compiler {
         let mut cached = Vec::with_capacity(keys.len());
         let mut missing = Vec::new();
         {
-            let images = service::lock(&self.images);
+            let mut guard = service::lock(&self.images);
+            let (tick, entries) = &mut *guard;
             for key in keys {
-                if let Some(image) = images.get(&(device, key.clone())) {
+                if let Some((image, last_used)) = entries.get_mut(&(device, key.clone())) {
+                    *tick = tick.saturating_add(1);
+                    *last_used = *tick;
                     cached.push((key.clone(), Arc::clone(image)));
                 } else {
                     missing.push(key.clone());
@@ -316,30 +363,25 @@ impl Compiler {
         }
 
         {
-            let mut images = service::lock(&self.images);
+            let mut guard = service::lock(&self.images);
+            let (tick, entries) = &mut *guard;
             for (key, image) in &loaded_now {
-                images.insert((device_id, key.clone()), Arc::clone(image));
+                *tick = tick.saturating_add(1);
+                entries.insert((device_id, key.clone()), (Arc::clone(image), *tick));
             }
         }
         cached.extend(loaded_now);
         Ok(cached)
     }
 
-    /// Each module of `keys` loaded on `device`: a key the revision's record holds found in the
-    /// cache's roots by the key alone, any other found there or compiled by a compile job first
-    /// from the request a profile run of this process named for it.
-    ///
-    /// # Errors
-    ///
-    /// A key outside the record that no profile run of this process computed, a compile job's
-    /// failure, or a module the device does not load.
-    pub(crate) fn load(
-        &self,
-        device: DeviceId,
-        keys: &BTreeSet<Key>,
-    ) -> Result<Vec<(Key, Arc<Image>)>> {
-        let prepared = self.prepare_load(device, keys)?;
-        self.finish_load(prepared)
+    /// Removes oldest unreferenced images above `MAX_UNUSED_IMAGES` from the cache without
+    /// unloading them yet. Dropping the returned handles inside a quiescent batch boundary
+    /// followed by `platform::reclaim::flush()` unloads their CUDA libraries safely, and calling
+    /// `ops::compute::Module::forget_requests` on the returned keys frees remembered compile
+    /// requests no longer cached on any device.
+    pub(crate) fn take_unused_images(&self) -> (Vec<Arc<Image>>, Vec<Key>) {
+        let mut guard = service::lock(&self.images);
+        prune_unused_entries(&mut guard.1, MAX_UNUSED_IMAGES)
     }
 
     /// The modules of `sources`, each a source and its constants, loaded on `device`: what a
@@ -357,11 +399,11 @@ impl Compiler {
         let requests = sources
             .iter()
             .map(|(source, constants)| {
-                Ok(compile::Request {
-                    key: self.jobs.key(source, constants)?,
-                    source: *source,
-                    constants: constants.clone(),
-                })
+                Ok(compile::Request::new(
+                    self.jobs.key(source, constants)?,
+                    source,
+                    constants,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         let keys: Vec<Key> = requests.iter().map(|request| request.key.clone()).collect();
@@ -454,5 +496,102 @@ impl Compiler {
                 directory.with_context(|| format!("module {key} was not found"))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use compile::Key;
+    use platform::DeviceId;
+
+    use super::{MAX_UNUSED_IMAGES, prune_unused_entries};
+
+    fn key(byte: char) -> Key {
+        Key::parse(&byte.to_string().repeat(64)).unwrap()
+    }
+
+    fn key_index(index: usize) -> Key {
+        Key::parse(&format!("{index:064x}")).unwrap()
+    }
+
+    #[test]
+    fn image_cache_preserves_in_use_entries_and_evicts_oldest_unused() {
+        let mut entries: HashMap<(DeviceId, Key), (Arc<u64>, u64)> = HashMap::new();
+        let dev0 = DeviceId(0);
+        let k1 = key('1');
+        let k2 = key('2');
+        let k3 = key('3');
+        let k4 = key('4');
+
+        // Insert 4 images; hold an external Arc on k1 so it stays active (strong_count == 2).
+        let active_k1 = Arc::new(1);
+        entries.insert((dev0, k1.clone()), (Arc::clone(&active_k1), 1));
+        entries.insert((dev0, k2.clone()), (Arc::new(2), 5)); // touched most recently
+        entries.insert((dev0, k3.clone()), (Arc::new(3), 3));
+        entries.insert((dev0, k4.clone()), (Arc::new(4), 4));
+
+        // Retaining 1 unused image keeps k1 (active) + k2 (most recently used unused), evicts k3 & k4.
+        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 1);
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(evicted_keys.len(), 2);
+        assert!(entries.contains_key(&(dev0, k1.clone())));
+        assert!(entries.contains_key(&(dev0, k2.clone())));
+        assert!(!entries.contains_key(&(dev0, k3)));
+        assert!(!entries.contains_key(&(dev0, k4)));
+        assert!(prune_unused_entries(&mut entries, 1).0.is_empty());
+
+        // Dropping active_k1 makes k1 eligible for eviction on the next boundary prune.
+        drop(active_k1);
+        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0);
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(evicted_keys.len(), 2);
+        assert!(prune_unused_entries(&mut entries, 0).0.is_empty());
+    }
+
+    #[test]
+    fn image_cache_bounds_memory_across_repeated_generation_churn() {
+        let mut entries: HashMap<(DeviceId, Key), (Arc<u64>, u64)> = HashMap::new();
+        let dev0 = DeviceId(0);
+        let mut active = Vec::new();
+        let mut tick = 0_u64;
+
+        // Simulate 200 sequential hot-update generations replacing 2 kernels per iteration.
+        for generation in 0..200_usize {
+            let mut next_active = Vec::new();
+            for slot in 0..2_usize {
+                let k = key_index(generation * 2 + slot);
+                let img = Arc::new((generation * 2 + slot) as u64);
+                tick += 1;
+                entries.insert((dev0, k), (Arc::clone(&img), tick));
+                next_active.push(img);
+            }
+            // Previous generation retires at commit/rollback; boundary prune runs.
+            active = next_active;
+            let _ = prune_unused_entries(&mut entries, MAX_UNUSED_IMAGES);
+            assert!(entries.len() <= MAX_UNUSED_IMAGES + active.len());
+        }
+        assert_eq!(entries.len(), MAX_UNUSED_IMAGES + active.len());
+    }
+
+    #[test]
+    fn image_cache_reports_key_evicted_only_when_absent_on_all_devices() {
+        let mut entries: HashMap<(DeviceId, Key), (Arc<u64>, u64)> = HashMap::new();
+        let shared = key('a');
+        let only_dev0 = key('b');
+
+        // Hold shared active on dev1, unused on dev0.
+        let held_dev1 = Arc::new(10);
+        entries.insert((DeviceId(0), shared.clone()), (Arc::new(10), 1));
+        entries.insert((DeviceId(1), shared.clone()), (Arc::clone(&held_dev1), 2));
+        entries.insert((DeviceId(0), only_dev0.clone()), (Arc::new(20), 3));
+
+        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0);
+        assert_eq!(dropped.len(), 2);
+        // `shared` is still cached on dev1, so only `only_dev0` is fully evicted.
+        assert_eq!(evicted_keys, vec![only_dev0]);
+        drop(held_dev1);
     }
 }

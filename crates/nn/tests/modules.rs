@@ -21,8 +21,8 @@ use nn::{
     Adapter, Checkpoint, CpuWeights, DType, Device, MetaWeights, Source, Tensor, WeightLoader,
 };
 use nn_testing::{
-    Recording, TestFormat, assert_close, checkpoint, encode, meta, operators, record, sequence, tensor,
-    values, write_checkpoint, write_file,
+    Recording, TestFormat, assert_close, checkpoint, encode, meta, operators, record, sequence,
+    tensor, values, write_checkpoint, write_file,
 };
 
 /// The tolerance of an FP32 result against a reference accumulated in another order.
@@ -478,8 +478,11 @@ fn a_meta_load_of_a_packed_projection_states_the_encoder_and_the_product() {
     assert_eq!(output.unwrap().dims(), [5, 8]);
     assert_eq!(
         launches,
-        [("nvfp4_quantize", "nvfp4_quantize"), ("nvfp4_gemm", "nvfp4_gemm")]
-            .map(|(operator, path)| (operator, path.to_owned()))
+        [
+            ("nvfp4_quantize", "nvfp4_quantize"),
+            ("nvfp4_gemm", "nvfp4_gemm"),
+        ]
+        .map(|(operator, path)| (std::borrow::Cow::Borrowed(operator), path.to_owned()))
     );
 
     // A module with no encoded form refuses a weight the checkpoint stores packed.
@@ -540,7 +543,8 @@ fn a_projection_an_adapter_edits_is_loaded_fused() {
             ),
         ],
     );
-    let adapter = Adapter::open(&Source::Local(adapters.path().to_path_buf()), &TestFormat).unwrap();
+    let adapter =
+        Adapter::open(&Source::Local(adapters.path().to_path_buf()), &TestFormat).unwrap();
     let adapted = Checkpoint::open(directory.path())
         .unwrap()
         .attach(adapter)
@@ -713,7 +717,13 @@ fn a_sharded_embedding_states_its_shard_in_its_kernel() {
         shard.forward(&meta(5, DType::U32))
     });
     assert_eq!(output.unwrap().dims(), [5, 8]);
-    assert_eq!(launches, [("embedding", "embedding".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("embedding"),
+            "embedding".to_owned()
+        )]
+    );
 }
 
 /// A checkpoint whose `lm_head.weight` is `[vocabulary, 8]` BF16.
@@ -1192,6 +1202,7 @@ fn a_dense_projection_states_one_product_whatever_its_weight_order() {
     assert_eq!(output.unwrap(), [vec![4, 8], vec![4, 8]]);
     assert_eq!(
         launches,
-        [("gemm", "gemm"), ("gemm", "gemm")].map(|(operator, path)| (operator, path.to_owned()))
+        [("gemm", "gemm"), ("gemm", "gemm")]
+            .map(|(operator, path)| (std::borrow::Cow::Borrowed(operator), path.to_owned()))
     );
 }
