@@ -133,8 +133,10 @@ def _dependencies(repository: Path) -> dict[str, Any]:
     Qwen3.8 Flash Next package.
     """  # noqa: D205
     return {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")},
-        "qwen4-exp": {"path": str(repository / "packages" / "qwen4-exp")},
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "qwen4-exp": {
+            "path": str(repository / "packages" / "models" / "qwen4-exp")
+        },
     }
 
 

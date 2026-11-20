@@ -4,7 +4,7 @@
 Generates genuine TLC `-simulate` behaviours across all 8 `KvCore.tla` configs
 (`MC_Core`, `MC_Copies`, `MC_Handoff`, `MC_Trial`, `MC_Tiers`, `MC_Resize`,
 `MC_Loss`, `MC_Cross`), compiles a Rust driver directly against the shipped
-Verus-verified `crates/core/src/buffer_pool/` (WITHOUT `serde`), feeds every
+Verus-verified `core/src/buffer_pool/` (WITHOUT `serde`), feeds every
 TLC action step-by-step into `uniserve_core::buffer_pool::BufferPool`, and at
 every settled step/burst asserts:
 

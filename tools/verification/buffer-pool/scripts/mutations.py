@@ -4,7 +4,7 @@
     mutations.py [RULE...]          (R1 to R11 by default)
 
 For each rule R1 to R11 of specs/buffer-pool.md §9, the guard that enforces
-it in crates/core/src/buffer_pool is replaced as stated below, the
+it in core/src/buffer_pool is replaced as stated below, the
 crate's buffer pool tests are run, and the source is restored. A rule is
 caught when the mutated crate compiles and at least one test fails. Prints
 one line per rule with the tests that caught it and exits non-zero when a
@@ -20,7 +20,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
-SOURCE = ROOT / "crates/core/src/buffer_pool"
+SOURCE = ROOT / "core/src/buffer_pool"
 
 # rule: what is left out, and the replacements (file, text, replacement).
 MUTATIONS = {

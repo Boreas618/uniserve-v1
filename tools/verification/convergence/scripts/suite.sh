@@ -104,9 +104,9 @@ for part in $parts; do
         verus)
             out=$(./verus.sh 2>&1)
             if echo "$out" | grep -q "0 errors"; then
-                echo "ok    Verus crates/core/src/updater/mod.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+                echo "ok    Verus core/src/updater/mod.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
             else
-                echo "FAIL  Verus crates/core/src/updater/mod.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+                echo "FAIL  Verus core/src/updater/mod.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
             fi ;;
         trace)
             enum_dir="${CONVERGENCE_TRANSITIONS:-$TLC_LOGS/enumeration}"

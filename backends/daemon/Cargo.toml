@@ -1,0 +1,64 @@
+[package]
+name = "daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The state-holding OS/supervision process of one node (`specs/core.md` C6): process
+# supervision, Storage Server claims, OS client connections + shared-memory buffers backed by
+# `uniserve-core::Connections`, update state machine, and the in-memory observation time-series
+# store. Zero HTTP frameworks, SQL engines, media codecs, Hub clients, ZMQ sockets, or wasm
+# runtimes live in this crate.
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+humantime.workspace = true
+libc.workspace = true
+prost.workspace = true
+proto.workspace = true
+rustix = { workspace = true, features = ["net", "time"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+service.workspace = true
+sha2.workspace = true
+storage.workspace = true
+storage-server.workspace = true
+thiserror.workspace = true
+thiserror-ext.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-futures.workspace = true
+uniserve-core.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+expect-test.workspace = true
+# The supervisor's stand-in rank process creates an interprocess event on a device.
+platform.workspace = true
+tempfile.workspace = true
+# Only `testkit::process` (fake process-link engine/node) — no engine/media/wasmtime fakes.
+testkit = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["test-util"] }
+
+# Helper binaries of the integration tests (`tests/it`), which reach them through
+# `CARGO_BIN_EXE_<name>`.
+[[bin]]
+name = "stand-in-engine"
+path = "tests/bin/stand_in_engine.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "daemon-host"
+path = "tests/bin/daemon_host.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true

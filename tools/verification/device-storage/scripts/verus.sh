@@ -1,6 +1,6 @@
 #!/bin/bash
 # Verifies the shipped `DeviceStorage` state machine in place
-# (`crates/core/src/device_storage.rs`).
+# (`core/src/device_storage.rs`).
 #   verus.sh [extra verus args...]
 set -euo pipefail
 
@@ -17,7 +17,7 @@ LOG="$LOGS/verus-device-storage.log"
     --triggers-mode silent \
     --num-threads "${VERUS_THREADS:-8}" \
     --verify-only-module device_storage \
-    "$ROOT/crates/core/src/lib.rs" \
+    "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 
 grep -q "0 errors" "$LOG"

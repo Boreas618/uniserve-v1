@@ -16,7 +16,7 @@ The protocol is artifacts/cases/iteration/protocol.md.
   - `wrong-c-verify/mtp.rs`: verification boosts the next token's logit so
     every draft token is accepted without matching the target's choice.
 
-Path dependencies into the base tree (`crates/uniserve`, `packages/latency`,
+Path dependencies into the base tree (`sdk/uniserve`, `packages/latency`,
 `packages/agreement`, `packages/qwen3-vl`) are written as absolute paths into
 `<tree>` (default: the repository root containing this script) so `serve.sh`
 can copy `uniserve-qwen36/` into a fresh git checkout per run without breaking
@@ -41,7 +41,7 @@ def copy_package(
         shutil.rmtree(dst_dir)
     shutil.copytree(src_dir / "src", dst_dir / "src")
     name = src_dir.name
-    deps = [f'uniserve = {{ path = "{tree}/crates/uniserve" }}']
+    deps = [f'uniserve = {{ path = "{tree}/sdk/uniserve" }}']
     for dep, spec in sorted(extra_deps.items()):
         deps.append(f"{dep} = {spec}")
     cargo = "\n".join(
@@ -69,7 +69,7 @@ def write_deployment(tree: Path) -> Path:
     (root / "src").mkdir(parents=True)
 
     copy_package(
-        tree / "packages" / "qwen36",
+        tree / "packages" / "models" / "qwen36",
         root / "qwen36",
         tree,
         {
@@ -78,20 +78,31 @@ def write_deployment(tree: Path) -> Path:
         },
     )
     copy_package(
-        tree / "packages" / "qwen36-mtp",
+        tree / "packages" / "models" / "qwen36-mtp",
         root / "qwen36-mtp",
         tree,
         {"qwen36": '{ path = "../qwen36" }'},
     )
     copy_package(
-        tree / "packages" / "speculation", root / "speculation", tree, {}
+        tree / "packages" / "schedules" / "speculation",
+        root / "speculation",
+        tree,
+        {},
     )
     copy_package(
-        tree / "packages" / "graph-runner", root / "graph-runner", tree, {}
+        tree / "packages" / "runners" / "graph-runner",
+        root / "graph-runner",
+        tree,
+        {},
     )
-    copy_package(tree / "packages" / "accept", root / "accept", tree, {})
     copy_package(
-        tree / "packages" / "f16-weights", root / "f16-weights", tree, {}
+        tree / "packages" / "kernels" / "accept", root / "accept", tree, {}
+    )
+    copy_package(
+        tree / "tests" / "packages" / "f16-weights",
+        root / "f16-weights",
+        tree,
+        {},
     )
 
     cargo_toml = "\n".join(
@@ -107,7 +118,7 @@ def write_deployment(tree: Path) -> Path:
             "publish = false",
             "",
             "[dependencies]",
-            f'uniserve = {{ path = "{tree}/crates/uniserve" }}',
+            f'uniserve = {{ path = "{tree}/sdk/uniserve" }}',
             'qwen36 = { path = "qwen36" }',
             'qwen36-mtp = { path = "qwen36-mtp" }',
             'speculation = { path = "speculation" }',
@@ -208,7 +219,7 @@ def write_variants(tree: Path) -> None:
 
     # (a) accept kernel returning one more accepted token than verified.
     accept_src = (
-        tree / "packages" / "accept" / "src" / "accept.py"
+        tree / "packages" / "kernels" / "accept" / "src" / "accept.py"
     ).read_text()
     old_a = (
         "        tl.store(agreed_ptr + row, agreed.to(tl.uint32))\n"
@@ -230,7 +241,9 @@ def write_variants(tree: Path) -> None:
     # layer weights) paired with eager draft execution so Prepare and Switch
     # succeed into Trial, where the first post-profile live draft step launches
     # kernels and hits `self.layers[1]`, triggering automatic rollback on trial.
-    mtp_src = (tree / "packages" / "qwen36-mtp" / "src" / "mtp.rs").read_text()
+    mtp_src = (
+        tree / "packages" / "models" / "qwen36-mtp" / "src" / "mtp.rs"
+    ).read_text()
     old_b_import = (
         "use qwen36::{Config, DecoderLayer, LayerType, Qwen36, Qwen36State};"
     )

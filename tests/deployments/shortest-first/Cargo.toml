@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose schedule is the package `shortest-first`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-shortest-first = { path = "../../../packages/shortest-first" }
+shortest-first = { path = "../../../packages/schedules/shortest-first" }
 uniserve.workspace = true
 
 [lints]

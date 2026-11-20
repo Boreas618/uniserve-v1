@@ -61,7 +61,7 @@ uniserve-testing = { workspace = true }
 # holds the compilers apart from the development tools.
 [tool.uv.workspace]
 members = ["tests/support"]
-exclude = ["crates/compile/python"]
+exclude = ["backends/compile/python"]
 
 [tool.uv]
 # NCCL 2.30.4 is the oldest release `crates/platform` accepts on a host: an
@@ -91,19 +91,24 @@ cache-keys = [
     { file = "Cargo.toml" },
     { file = "Cargo.lock" },
     { file = "rust-toolchain.toml" },
-    { file = "build.rs" },
-    { file = "src/**/*.rs" },
-    { file = "crates/**/*.rs" },
-    { file = "crates/**/*.toml" },
-    { file = "crates/**/*.proto" },
-    { file = "crates/**/*.c" },
-    { file = "crates/**/*.jinja" },
-    { file = "crates/**/*.sql" },
-    { file = "crates/**/*.json" },
-    { file = "crates/**/*.wat" },
-    { file = "crates/**/*.ptx" },
-    { file = "crates/kernels/src/**/*.{py,cu,cpp,h,cuh}" },
-    { file = "crates/kernels/src/**/*.patch" },
+    { file = "cli/Cargo.toml" },
+    { file = "cli/build.rs" },
+    { file = "cli/src/**/*.rs" },
+    { file = "core/Cargo.toml" },
+    { file = "core/src/**/*.rs" },
+    { file = "sdk/**/*.rs" },
+    { file = "sdk/**/*.toml" },
+    { file = "sdk/**/*.proto" },
+    { file = "backends/**/*.rs" },
+    { file = "backends/**/*.toml" },
+    { file = "backends/**/*.c" },
+    { file = "backends/**/*.jinja" },
+    { file = "backends/**/*.sql" },
+    { file = "backends/**/*.json" },
+    { file = "backends/**/*.wat" },
+    { file = "backends/**/*.ptx" },
+    { file = "backends/kernels/src/**/*.{py,cu,cpp,h,cuh}" },
+    { file = "backends/kernels/src/**/*.patch" },
     { file = "packages/**/*.rs" },
     { file = "packages/**/*.toml" },
     { file = "packages/**/*.py" },
@@ -123,7 +128,7 @@ packages = []
 # otherwise choose a debug build.
 [[tool.setuptools-rust.bins]]
 target = "uniserve"
-path = "Cargo.toml"
+path = "cli/Cargo.toml"
 debug = false
 
 # The tests import no module by its position in the tree: the shared helpers

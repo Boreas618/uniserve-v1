@@ -2,7 +2,7 @@
 # ruff: noqa: E501
 """Rust-side hazard verification runner for `Connections`.
 
-Copies the shipped `crates/core/src/{collections,handles,fault,machine,
+Copies the shipped `core/src/{collections,handles,fault,machine,
 connections}.rs` into a temporary directory, verifies the unmutated baseline
 satisfies C1, C2, and C3, then applies each of the 11 surgical 1-guard
 mutations matching `Connections.tla` hazards to fresh temp copies and asserts
@@ -529,7 +529,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C1_InboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        self.outputs.push_back(Output::Delivered {
             connection,
             offset: flight.off,
@@ -544,7 +544,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C1_InboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        let chunk = take_prefix(&mut entry.1.rx_buf, consumed);
         entry.1.rx_off = flight.off + consumed;""",
                     new="""        let chunk = clone_bytes(vstd::slice::slice_subrange(entry.1.rx_buf.as_slice(), 0, consumed));""",
@@ -556,7 +556,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C2_OutboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        self.outputs.push_back(Output::Flushed {
             connection,
             offset,
@@ -571,7 +571,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C2_OutboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        let chunk = take_prefix(&mut entry.1.tx_buf, count);
         entry.1.tx_off = offset + count;""",
                     new="""        let chunk = clone_bytes(vstd::slice::slice_subrange(entry.1.tx_buf.as_slice(), 0, count));""",
@@ -583,7 +583,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C2_OutboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        // C2: never silently drop unwritten outbound bytes; close and evict the connection instead.
         proof {
             self.lemma_inv_conn_at(c_idx as int);
@@ -618,7 +618,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C3_Survival",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
         self.execing = true;
         self.exec_count = self.exec_count.saturating_add(1);""",
@@ -637,7 +637,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C3_Survival|C1_InboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
         self.execing = true;
         self.exec_count = self.exec_count.saturating_add(1);""",
@@ -658,7 +658,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C3_Survival|C2_OutboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
         self.execing = true;
         self.exec_count = self.exec_count.saturating_add(1);""",
@@ -678,7 +678,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C3_Survival|C1_InboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        // C3: drop all engine in-flight accept state, preserve every daemon-held buffer and offset.
         self.engine_alive = false;
         self.loss_count = self.loss_count.saturating_add(1);
@@ -701,7 +701,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C3_Survival|C1_InboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        // C3: drop all engine in-flight accept state, preserve every daemon-held buffer and offset.
         self.engine_alive = false;
         self.loss_count = self.loss_count.saturating_add(1);
@@ -723,7 +723,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             expected_prop="C1_InboundOrder",
             mutations=(
                 shared_rust_hazards.Mutation(
-                    rel_path="crates/core/src/connections.rs",
+                    rel_path="core/src/connections.rs",
                     old="""        if generation != self.engine_gen {
             self.fault(ConnectionFault::StaleGeneration {
                 connection,

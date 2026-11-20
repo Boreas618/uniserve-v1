@@ -1153,197 +1153,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deepseek-v41-flash"
-version = "2.0.0"
-dependencies = [
- "deepseek-v41",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-cache-aware"
-version = "2.0.0"
-dependencies = [
- "cache-aware",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-chunked-prefill"
-version = "2.0.0"
-dependencies = [
- "chunked-prefill",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-disaggregation"
-version = "2.0.0"
-dependencies = [
- "disaggregation",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-minimax-h3"
-version = "2.0.0"
-dependencies = [
- "minimax-h3",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-prefill-share"
-version = "2.0.0"
-dependencies = [
- "prefill-share",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-priority"
-version = "2.0.0"
-dependencies = [
- "priority",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen3"
-version = "2.0.0"
-dependencies = [
- "qwen3",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen3-chunked-norm"
-version = "2.0.0"
-dependencies = [
- "chunked-rms-norm",
- "qwen3",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen3-echo"
-version = "2.0.0"
-dependencies = [
- "openai",
- "qwen3",
- "serde_json",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen3-mock"
-version = "2.0.0"
-dependencies = [
- "mock",
- "qwen3",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen3-successor"
-version = "2.0.0"
-dependencies = [
- "qwen3",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen3-trap"
-version = "2.0.0"
-dependencies = [
- "qwen3",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen36"
-version = "2.0.0"
-dependencies = [
- "qwen36",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen36-chunked-delta"
-version = "2.0.0"
-dependencies = [
- "chunked-gated-delta",
- "qwen36",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen36-f16"
-version = "2.0.0"
-dependencies = [
- "f16-weights",
- "qwen36",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen36-mock"
-version = "2.0.0"
-dependencies = [
- "mock",
- "qwen36-mtp",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen36-mtp"
-version = "2.0.0"
-dependencies = [
- "qwen36-mtp",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen36-trap"
-version = "2.0.0"
-dependencies = [
- "qwen36",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-qwen4-exp"
-version = "2.0.0"
-dependencies = [
- "qwen4-exp",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-reclaim"
-version = "2.0.0"
-dependencies = [
- "reclaim",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-shortest-first"
-version = "2.0.0"
-dependencies = [
- "shortest-first",
- "uniserve",
-]
-
-[[package]]
-name = "deployment-speculation"
-version = "2.0.0"
-dependencies = [
- "speculation",
- "uniserve",
-]
-
-[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1587,12 +1396,9 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
  "tokenizers",
- "tokio",
- "toml 1.1.3+spec-1.1.0",
  "tracing",
  "uniserve",
  "uniserve-core",
- "wasmtime",
  "wat",
 ]
 
@@ -3733,14 +3539,7 @@ dependencies = [
  "serde_with",
  "thiserror 2.0.18",
  "thiserror-ext",
-]
-
-[[package]]
-name = "processing-testing"
-version = "2.0.0"
-dependencies = [
- "processing",
- "serde_json",
+ "uniserve",
 ]
 
 [[package]]
@@ -3787,24 +3586,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "program-kv"
-version = "2.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "uniserve",
-]
-
-[[package]]
-name = "program-kv-read"
-version = "2.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "uniserve",
 ]
 
 [[package]]
@@ -3878,7 +3659,6 @@ dependencies = [
  "bitflags",
  "humantime",
  "libc",
- "processing",
  "prost",
  "prost-build",
  "proto-derive",

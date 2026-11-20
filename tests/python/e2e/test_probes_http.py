@@ -130,7 +130,7 @@ def forward_time(directory: Path, repository: Path) -> Path:
         'version = "0.1.0"\n'
         'edition = "2024"\n\n'
         "[dependencies]\n"
-        f'uniserve = {{ path = "{repository / "crates" / "uniserve"}" }}\n'
+        f'uniserve = {{ path = "{repository / "sdk" / "uniserve"}" }}\n'
     )
     (crate / "src" / "lib.rs").write_text(FORWARD_TIME)
     return crate
@@ -158,10 +158,10 @@ def dependencies(repository: Path, *names: str) -> dict[str, Any]:
     packages `names` of the tree's ``packages`` directory.
     """  # noqa: D205
     stated: dict[str, Any] = {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")}
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")}
     }
     for name in names:
-        stated[name] = {"path": str(repository / "packages" / name)}
+        stated[name] = {"path": str(packages.package_dir(repository, name))}
     return stated
 
 

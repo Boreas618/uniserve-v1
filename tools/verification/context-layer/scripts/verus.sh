@@ -1,5 +1,5 @@
 #!/bin/bash
-# Verifies the shipped `Contexts` state machine in place (`crates/core/src/contexts.rs`).
+# Verifies the shipped `Contexts` state machine in place (`core/src/contexts.rs`).
 #   verus.sh [extra verus args...]
 set -euo pipefail
 
@@ -16,7 +16,7 @@ LOG="$LOGS/verus-contexts.log"
     --triggers-mode silent \
     --num-threads "${VERUS_THREADS:-8}" \
     --verify-only-module contexts \
-    "$ROOT/crates/core/src/lib.rs" \
+    "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 
 grep -q "0 errors" "$LOG"

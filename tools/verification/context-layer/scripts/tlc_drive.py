@@ -5,7 +5,7 @@
 Generates genuine TLA+ behaviours from `Contexts.tla` via `tla2tools.jar
 -simulate` across all 6 design configurations (`MC_Text`, `MC_Hybrid`,
 `MC_Window`, `MC_Content`, `MC_Handoff`, `MC_Groups`), compiles a Rust replay
-driver directly against the shipped Verus-verified `crates/core/src/contexts.rs`
+driver directly against the shipped Verus-verified `core/src/contexts.rs`
 (using an isolated minimal `uniserve_core` crate containing ONLY `collections`,
 `machine`, and `contexts`), feeds every TLC action step-by-step into `Contexts`
 via `Machine::take` / `drain(&mut m)`, and asserts at EVERY step:

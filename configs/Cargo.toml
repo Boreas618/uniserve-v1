@@ -1,0 +1,21 @@
+# Unified workspace for published deployment configurations under `configs/`,
+# sharing a single Cargo.lock synchronized with the repository workspace.
+
+[workspace]
+resolver = "3"
+members = [
+    "afd/qwen3_moe",
+    "minimax_h3/fasth3-dp8-text-tp4x2",
+    "minimax_h3/fasth3-dp8-text-tp8",
+    "minimax_h3/fasth3-dp8-text-tp8-host-weights",
+    "minimax_h3/fasth3-ulysses4x2",
+    "minimax_h3/fasth3-ulysses4x2-two-host",
+    "minimax_h3/gather8",
+    "minimax_h3/ulysses4",
+    "minimax_h3/ulysses4-reference",
+    "minimax_h3/ulysses8",
+    "minimax_h3/ulysses8-reference",
+    "minimax_h3/ulysses8-reference-two-host",
+    "minimax_h3/ulysses8-two-host",
+    "qwen3_moe/tp4",
+]

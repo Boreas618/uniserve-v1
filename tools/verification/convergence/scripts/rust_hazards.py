@@ -3,13 +3,13 @@
 
 Covers ALL 14 hazards (15 rows) listed in `tools/verification/convergence/scripts/suite.sh`:
 
-  Updater core hazards (directly mutating shipped `crates/core/src/updater/mod.rs`):
+  Updater core hazards (directly mutating shipped `core/src/updater/mod.rs`):
     - `MC_Generation EarlyRolledBack` -> `NoNewAfterRollback`
     - `MC_Epoch      EarlyRolledBack` -> `NoNewAfterRollback`
     - `MC_Epoch      RetireEarly`     -> `Holding|Faithful`
 
   Revisions hazards (real filesystem revision state directory + verbatim shipped
-  guard verification in `crates/daemon/src/package/revision.rs` & `node/serve.rs`):
+  guard verification in `backends/daemon/src/package/revision.rs` & `node/serve.rs`):
     - `MC_Revisions  EarlyCurrent`      -> `CurrentConverged`
     - `MC_Revisions  PruneCurrent`      -> `CurrentConverged`
     - `MC_Revisions  UncheckedConverge` -> `CurrentCommitted`
@@ -17,7 +17,7 @@ Covers ALL 14 hazards (15 rows) listed in `tools/verification/convergence/script
 
   Convergence engine/storage/daemon environment hazards (coupled with the real
   compiled `uniserve_core::updater::Updater` + verbatim shipped guard verification
-  in `crates/engine/src/`, `crates/daemon/src/`, `crates/core/src/buffer_pool/`):
+  in `backends/engine/src/`, `backends/daemon/src/`, `core/src/buffer_pool/`):
     - `MC_Generation PerRankSwitch`     -> `OneGeneration`
     - `MC_Generation RollbackPerRank`   -> `NoNewAfterRollback|OneGeneration`
     - `MC_Generation UninstalledSwitch` -> `HeldGraphs`
@@ -27,7 +27,7 @@ Covers ALL 14 hazards (15 rows) listed in `tools/verification/convergence/script
     - `MC_Epoch      Rebind`            -> `Holding|Faithful|KeptEpoch`
     - `MC_Replicas   RoleFlush`         -> `Holding|Faithful|RoleOnly`
 
-Compiles ONLY `collections`, `machine`, and `updater` from shipped `crates/core/src/`
+Compiles ONLY `collections`, `machine`, and `updater` from shipped `core/src/`
 via `rustc --edition=2024 -C panic=abort` against cached Verus rlibs.
 Unmutated baseline MUST pass (exit 0); EVERY hazard MUST fail reporting
 `VIOLATED:<expected_prop>` matching `suite.sh`.
@@ -75,7 +75,7 @@ class VerbatimGuard:
 
 @dataclasses.dataclass(frozen=True)
 class SourceMutation:
-    """Exact textual mutation applied either to temp `crates/core/src/...` or `harness.rs`."""
+    """Exact textual mutation applied either to temp `core/src/...` or `harness.rs`."""
 
     target: str  # "core:<rel_under_crates_core_src>" or "harness"
     old: str
@@ -156,7 +156,7 @@ fn scope(rank: u32) -> Vec<Scope> {
 
 // =============================================================================
 // 1. Generation convergence environment (`Convergence.tla` C2) driven by real `Updater`
-//    Mirrors `crates/engine/src/process/generation/mod.rs`, `executor/route.rs`,
+//    Mirrors `backends/engine/src/process/generation/mod.rs`, `executor/route.rs`,
 //    and `runner/graphs/update.rs`.
 // =============================================================================
 
@@ -1392,7 +1392,7 @@ fn check_epoch_and_replicas_scenarios() {
 
 // =============================================================================
 // 3. Revisions state directory (`Revisions.tla` C1), mirroring
-//    `crates/daemon/src/package/revision.rs` and `crates/daemon/src/node/serve.rs`.
+//    `backends/daemon/src/package/revision.rs` and `backends/daemon/src/node/serve.rs`.
 // =============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1525,7 +1525,7 @@ impl RevisionStore {
         let numbers = self.numbers();
         let old = numbers.len().saturating_sub(kept);
         for number in numbers.into_iter().take(old) {
-            // GUARD:PruneCurrent (mirrors `crates/daemon/src/package/revision.rs::prune` line 542)
+            // GUARD:PruneCurrent (mirrors `backends/daemon/src/package/revision.rs::prune` line 542)
             if Some(number) == current || self.status(number) == Some(RevStatus::Converging) {
                 continue;
             }
@@ -1653,7 +1653,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="OneGeneration",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/engine/src/process/generation/mod.rs",
+                rel_path="backends/engine/src/process/generation/mod.rs",
                 snippet="""    for chunk in order.chunks(SWITCHED_TOGETHER) {
         let keys = chunk.to_vec();
         ended(vec![route.ready(generation, Some(keys.clone()))], &what)?;
@@ -1661,7 +1661,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
     }""",
             ),
             VerbatimGuard(
-                rel_path="crates/engine/src/executor/route.rs",
+                rel_path="backends/engine/src/executor/route.rs",
                 snippet="        let _order: Vec<_> = self.groups.iter().map(|group| lock(&group.next)).collect();",
             ),
         ),
@@ -1679,7 +1679,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="NoNewAfterRollback|OneGeneration",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/engine/src/process/generation/mod.rs",
+                rel_path="backends/engine/src/process/generation/mod.rs",
                 snippet="""    at_boundary(schedulers, || {
         let devices = ended(
             on_ranks(route, |route| route.rollback(generation)),
@@ -1701,7 +1701,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="HeldGraphs",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/engine/src/runner/graphs/update.rs",
+                rel_path="backends/engine/src/runner/graphs/update.rs",
                 snippet="""            if pending.contains(bucket) {
                 return Err(Error::Invariant(format!(
                     "bucket {bucket} switches to generation {number} before its capture was \\
@@ -1726,7 +1726,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="ReleasedAfterCommit|HeldGraphs",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/engine/src/runner/graphs/update.rs",
+                rel_path="backends/engine/src/runner/graphs/update.rs",
                 snippet="""        let kept = std::mem::replace(&mut state.serving, next);
         state.update = Update::Trial { kept };""",
             ),
@@ -1740,7 +1740,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         ),
     ),
     # ------------------------------------------------------------------
-    # Direct `crates/core/src/updater/mod.rs` hazards (3 rows)
+    # Direct `core/src/updater/mod.rs` hazards (3 rows)
     # ------------------------------------------------------------------
     ConvergenceHazard(
         config="MC_Generation",
@@ -1748,7 +1748,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="NoNewAfterRollback",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/core/src/updater/mod.rs",
+                rel_path="core/src/updater/mod.rs",
                 snippet="""        let all_serve = match &self.active {
             Some(u) => u.acknowledged.len() == u.nodes.len(),
             None => false,
@@ -1784,7 +1784,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="NoNewAfterRollback",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/core/src/updater/mod.rs",
+                rel_path="core/src/updater/mod.rs",
                 snippet="""        let all_serve = match &self.active {
             Some(u) => u.acknowledged.len() == u.nodes.len(),
             None => false,
@@ -1794,7 +1794,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         }""",
             ),
             VerbatimGuard(
-                rel_path="crates/core/src/updater/mod.rs",
+                rel_path="core/src/updater/mod.rs",
                 snippet="""        if !all_left {
             return;
         }""",
@@ -1837,7 +1837,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/core/src/updater/mod.rs",
+                rel_path="core/src/updater/mod.rs",
                 snippet="""                self.previous_serves(still_serving[si]);
                 si = si + 1;
             }
@@ -1893,13 +1893,13 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/engine/src/process/epoch/mod.rs",
+                rel_path="backends/engine/src/process/epoch/mod.rs",
                 snippet="""        if let Err(refusal) = head.withdraw(&name, segment) {
             return (from, Err(refusal));
         }""",
             ),
             VerbatimGuard(
-                rel_path="crates/core/src/buffer_pool/sessions.rs",
+                rel_path="core/src/buffer_pool/sessions.rs",
                 snippet="            if !self.withdraw(numbering.0, offset, bytes) {",
             ),
         ),
@@ -1921,7 +1921,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Faithful",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/daemon/src/leader/migration.rs",
+                rel_path="backends/daemon/src/leader/migration.rs",
                 snippet="""            if let Some(seeds) = kept.and_then(|kept| kept.prefix_seeds) {
                 request.cache.state_seeds = seeds;
                 request.cache.write = false;
@@ -1942,7 +1942,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful|KeptEpoch",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/daemon/src/engine/hold.rs",
+                rel_path="backends/daemon/src/engine/hold.rs",
                 snippet="""    pub fn set_target(&self, target: HoldTarget) {
         self.serving.send_replace(target);
     }""",
@@ -1962,7 +1962,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful|RoleOnly",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/engine/src/process/reports.rs",
+                rel_path="backends/engine/src/process/reports.rs",
                 snippet="""            let relayed = binding
                 .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
                 .map(|_| {
@@ -1971,7 +1971,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
                 })""",
             ),
             VerbatimGuard(
-                rel_path="crates/daemon/src/leader/updates.rs",
+                rel_path="backends/daemon/src/leader/updates.rs",
                 snippet="""        if current.flush != target.flush {
             self.flush_cache(&running);
         }""",
@@ -1994,7 +1994,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="CurrentConverged",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/daemon/src/package/revision.rs",
+                rel_path="backends/daemon/src/package/revision.rs",
                 snippet="""        let path = self.path(number);
         std::fs::rename(&temporary, &path)
             .with_context(|| format!("renaming {} into place", temporary.display()))?;
@@ -2017,7 +2017,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="CurrentConverged",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/daemon/src/package/revision.rs",
+                rel_path="backends/daemon/src/package/revision.rs",
                 snippet="""            if Some(number) == current || self.record(number)?.result == Status::Converging {
                 continue;
             }""",
@@ -2037,7 +2037,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="CurrentCommitted",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/daemon/src/node/serve.rs",
+                rel_path="backends/daemon/src/node/serve.rs",
                 snippet="""                match leader.update_phase(id) {
                     Some(Phase::Committed) => break Ok(()),
                     Some(Phase::RolledBack | Phase::Abandoned) | None => {""",
@@ -2063,7 +2063,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="ServesCurrent",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="crates/daemon/src/node/serve.rs",
+                rel_path="backends/daemon/src/node/serve.rs",
                 snippet="""        let current = self.revisions.current()?;
         let stored = current
             .map(|number| self.revisions.load(number))

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Rust-side hazard verification runner for `DeviceStorage` (`crates/core/src/device_storage.rs`).
+"""Rust-side hazard verification runner for `DeviceStorage` (`core/src/device_storage.rs`).
 
 Covers ALL 13 hazards listed in `tools/verification/device-storage/scripts/suite.sh`:
 
   10 direct `DeviceStorage` runtime exec-guard hazards (surgical 1-guard mutations
-  directly in a temp copy of shipped `crates/core/src/device_storage.rs`):
+  directly in a temp copy of shipped `core/src/device_storage.rs`):
     - `ShrinkingLimit`       -> `QuotaBound`   (S1)
     - `UnadmittedReplace`    -> `QuotaBound`   (S1)
     - `NoAdmission`          -> `QuotaBound`   (S1)
@@ -18,16 +18,16 @@ Covers ALL 13 hazards listed in `tools/verification/device-storage/scripts/suite
     - `KeptChildReservation` -> `ReservedLive` (S3)
 
   3 Transfer-Server / handover hazards whose TLA+ action specs live in-place in
-  `crates/core/src/device_storage.rs` (`spec_ts_report`, `spec_start_chunk`,
+  `core/src/device_storage.rs` (`spec_ts_report`, `spec_start_chunk`,
   `spec_handover`) AND whose executable server guards live in
-  `crates/storage-server/src/`:
+  `backends/storage-server/src/`:
     - `EarlyEnd`             -> `TaskEnd`       (S4)
     - `PriorityBlind`        -> `PriorityOrder` (S6)
     - `BusyHandover`         -> `TaskFinality`  (S7)
   For each of these 3 hazards, this runner:
     1. Verifies the exact server guard exists verbatim (`count == 1`) in
-       `crates/storage-server/src/`;
-    2. Mutates the exact guard in a temp copy of `crates/core/src/device_storage.rs`
+       `backends/storage-server/src/`;
+    2. Mutates the exact guard in a temp copy of `core/src/device_storage.rs`
        (asserting `count == 1`), compiles with `rustc --edition=2024 -C panic=abort`,
        and runs Verus (`--verify-only-module device_storage --verify-function
        lemma_step_misc_preserves`) to confirm Verus REJECTS the mutated spec
@@ -81,27 +81,27 @@ VERUS_BIN = Path(
     os.environ.get("VERUS", "/workspace/dev/tools/verus/verus-arm64-linux/verus")
 )
 
-# Verbatim server-side executable guards in `crates/storage-server/src/` for the
+# Verbatim server-side executable guards in `backends/storage-server/src/` for the
 # 3 Transfer-Server / handover hazards (checked on baseline to catch drift).
 SERVER_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "EarlyEnd_mark_lost",
-        "crates/storage-server/src/server/transfers.rs",
+        "backends/storage-server/src/server/transfers.rs",
         "entry.lost = Some(pid);",
     ),
     (
         "EarlyEnd_settle_exited",
-        "crates/storage-server/src/server/transfers.rs",
+        "backends/storage-server/src/server/transfers.rs",
         ".filter(|(_, entry)| entry.lost.is_some_and(|pid| running != Some(pid)))",
     ),
     (
         "PriorityBlind_take_highest",
-        "crates/storage-server/src/transfer/threads.rs",
+        "backends/storage-server/src/transfer/threads.rs",
         "let level = queue.levels.iter_mut().find(|level| !level.is_empty())?;",
     ),
     (
         "BusyHandover_quiescent",
-        "crates/storage-server/src/server/exec.rs",
+        "backends/storage-server/src/server/exec.rs",
         "&& self.transfers.tasks.is_empty()",
     ),
 )
@@ -683,7 +683,7 @@ fn main() {
 
     // =========================================================================
     // 11. `EarlyEnd` -> `TaskEnd` (S4)
-    //     Mirrors `crates/storage-server/src/server/transfers.rs`
+    //     Mirrors `backends/storage-server/src/server/transfers.rs`
     //     (`transfer_server_gone` + `settle_lost_tasks`) coupled with `DeviceStorage`.
     // =========================================================================
     {
@@ -746,7 +746,7 @@ fn main() {
 
     // =========================================================================
     // 12. `PriorityBlind` -> `PriorityOrder` (S6)
-    //     Mirrors `crates/storage-server/src/transfer/threads.rs` (`State::take`)
+    //     Mirrors `backends/storage-server/src/transfer/threads.rs` (`State::take`)
     //     coupled with `DeviceStorage`: highest priority queued task copies first.
     // =========================================================================
     {
@@ -800,7 +800,7 @@ fn main() {
 
     // =========================================================================
     // 13. `BusyHandover` -> `TaskFinality` (S7)
-    //     Mirrors `crates/storage-server/src/server/exec.rs` (`Server::quiescent`)
+    //     Mirrors `backends/storage-server/src/server/exec.rs` (`Server::quiescent`)
     //     coupled with `DeviceStorage`: handover must wait until `tasks.is_empty()`.
     // =========================================================================
     {
@@ -859,7 +859,7 @@ fn main() {
 
 
 # ---------------------------------------------------------------------------
-# Group A: 10 direct runtime exec-guard mutations on `crates/core/src/device_storage.rs`
+# Group A: 10 direct runtime exec-guard mutations on `core/src/device_storage.rs`
 # ---------------------------------------------------------------------------
 
 CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
@@ -873,7 +873,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="QuotaBound",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="""            match self.usage_checked_with(d, gpu, &procs1, &lost1, &self.ts_reservations, Ghost(cand_spec)) {
                 Some(u1) if u1 <= lim => {}""",
                     new="""            match self.usage_checked_with(d, gpu, &procs1, &lost1, &self.ts_reservations, Ghost(cand_spec)) {
@@ -886,7 +886,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="QuotaBound",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="if (creating || replacing) && set_u32_contains(&self.gpu_locations, location) {",
                     new="if creating && set_u32_contains(&self.gpu_locations, location) {",
                 ),
@@ -897,7 +897,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="QuotaBound",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="Some(next_u) if next_u <= lim => {}",
                     new="Some(_next_u) => {}",
                 ),
@@ -908,7 +908,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="if !self.is_current(proc_id) {",
                     new="if false && !self.is_current(proc_id) {",
                 ),
@@ -919,7 +919,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="""        if t.publisher.0 != d {
             return false;
         }""",
@@ -934,7 +934,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="!set_u64_contains(&priv_eps, t.publisher.1)",
                     new="true || !set_u64_contains(&priv_eps, t.publisher.1)",
                 ),
@@ -945,7 +945,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="&& set_u64_contains(&self.deployments[d_idx].1.epochs, epoch)",
                     new="&& (true || set_u64_contains(&self.deployments[d_idx].1.epochs, epoch))",
                 ),
@@ -956,7 +956,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Scoped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="|| !self.sees(proc_id, &self.tensors[t_idx].1)",
                     new="|| (false && !self.sees(proc_id, &self.tensors[t_idx].1))",
                 ),
@@ -967,7 +967,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="OneWriter",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="""            if !victims.is_empty() {
                 proof {
                     assert(victims@.to_set().contains(victims@[0]));
@@ -988,7 +988,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="ReservedLive",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/device_storage.rs",
+                    rel_path="core/src/device_storage.rs",
                     old="        self.ts_reservations.clear();",
                     new="        // KeptChildReservation: self.ts_reservations.clear();",
                 ),
@@ -1001,7 +1001,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
 # ---------------------------------------------------------------------------
 # Group B: 3 Transfer-Server / handover hazards (`EarlyEnd`, `PriorityBlind`,
 # `BusyHandover`) verified via BOTH Verus spec-guard falsification in
-# `crates/core/src/device_storage.rs` AND coupled runtime counterexample!
+# `core/src/device_storage.rs` AND coupled runtime counterexample!
 # ---------------------------------------------------------------------------
 
 
@@ -1021,9 +1021,9 @@ TS_HANDOVER_HAZARDS: tuple[TsHandoverHazard, ...] = (
         name="EarlyEnd",
         expected_prop="TaskEnd",
         verus_fn="lemma_step_misc_preserves",
-        server_note="crates/storage-server/src/server/transfers.rs (`entry.lost = Some(pid)` / `settle_lost_tasks`)",
+        server_note="backends/storage-server/src/server/transfers.rs (`entry.lost = Some(pid)` / `settle_lost_tasks`)",
         core_mutation=shared_hazards.Mutation(
-            rel_path="crates/core/src/device_storage.rs",
+            rel_path="core/src/device_storage.rs",
             old="""    &&& pre.tasks[task_id].st == SpecTaskState::Run
     &&& !pre.tasks[task_id].inflight""",
             new="""    &&& pre.tasks[task_id].st == SpecTaskState::Run
@@ -1036,9 +1036,9 @@ TS_HANDOVER_HAZARDS: tuple[TsHandoverHazard, ...] = (
         name="PriorityBlind",
         expected_prop="PriorityOrder",
         verus_fn="lemma_step_misc_preserves",
-        server_note="crates/storage-server/src/transfer/threads.rs (`State::take` highest-priority level)",
+        server_note="backends/storage-server/src/transfer/threads.rs (`State::take` highest-priority level)",
         core_mutation=shared_hazards.Mutation(
-            rel_path="crates/core/src/device_storage.rs",
+            rel_path="core/src/device_storage.rs",
             old="&&& forall|u: u64| pre.task_queued(u) ==> pre.tasks[u].prio <= pre.tasks[task_id].prio",
             new="&&& true",
         ),
@@ -1049,9 +1049,9 @@ TS_HANDOVER_HAZARDS: tuple[TsHandoverHazard, ...] = (
         name="BusyHandover",
         expected_prop="TaskFinality",
         verus_fn="lemma_step_misc_preserves",
-        server_note="crates/storage-server/src/server/exec.rs (`Server::quiescent` `self.transfers.tasks.is_empty()`)",
+        server_note="backends/storage-server/src/server/exec.rs (`Server::quiescent` `self.transfers.tasks.is_empty()`)",
         core_mutation=shared_hazards.Mutation(
-            rel_path="crates/core/src/device_storage.rs",
+            rel_path="core/src/device_storage.rs",
             old="""    &&& forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==>
         (pre.tasks[t].st == SpecTaskState::Free || pre.tasks[t].st == SpecTaskState::Done)""",
             new="    &&& true",

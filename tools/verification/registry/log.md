@@ -41,9 +41,9 @@ Each entry is written before the run it names and is not edited afterwards; the 
 
 ## 4. Implementation trace alignment & Verus re-verification (`trace.py`, `verus.sh`), 2026-11-25
 
-- **Scope:** End-to-end trace alignment of `crates/core/src/{registry.rs,handles.rs}` (`Registry`, `Binding`, `Handles`) against `model/Registry.tla` via `model/RegistryTrace.tla` and `scripts/trace.py`, driven by `crates/core/tests/trace_alignment.rs` (`export_registry_traces`), plus Verus re-verification (`scripts/verus.sh`).
+- **Scope:** End-to-end trace alignment of `core/src/{registry.rs,handles.rs}` (`Registry`, `Binding`, `Handles`) against `model/Registry.tla` via `model/RegistryTrace.tla` and `scripts/trace.py`, driven by `core/tests/trace_alignment.rs` (`export_registry_traces`), plus Verus re-verification (`scripts/verus.sh`).
 - **Decisions:**
-  - Read real `Registry` registration stacks via public `Clone` + `unregister` and real `Handles` entries (`present`, `obj`, `iface`, `access`) via public `interface_of` + `check`, keeping `crates/core/src/{registry.rs,handles.rs}` untouched and preserving 1:1 Verus isomorphism.
+  - Read real `Registry` registration stacks via public `Clone` + `unregister` and real `Handles` entries (`present`, `obj`, `iface`, `access`) via public `interface_of` + `check`, keeping `core/src/{registry.rs,handles.rs}` untouched and preserving 1:1 Verus isomorphism.
   - Project `HandleView` to `[present, obj, iface, access]`; `hold` (`Lent` vs `Owned`) is enforced directly by TLC verifying `htable'` after `EndCall` and `Release` transitions.
   - Require strict semantic TLC rejection (`Postcondition Accepted ... is false` or `is violated`) for negative traces so parse/config errors never masquerade as rejected negatives.
 - **Commands:**
@@ -63,17 +63,17 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - **Verus (`scripts/verus.sh`):** `verification results:: 25 verified, 0 errors` (`artifacts/verification/registry/verus-handles.log`).
   - **Artifacts:** `artifacts/verification/registry/trace-alignment/summary.json` and per-scenario TLC logs under `artifacts/verification/registry/trace-alignment/runs/*/TraceRun.log`.
 
-## 5. In-place Verus proofs (`crates/core/src/{handles,registry}.rs`), TLC → Rust replay, and Rust-side hazards, 2026-11-25
+## 5. In-place Verus proofs (`core/src/{handles,registry}.rs`), TLC → Rust replay, and Rust-side hazards, 2026-11-25
 
-- **Proof targets:** Shipped `crates/core/src/handles.rs` and `crates/core/src/registry.rs` directly (duplicate `tools/verification/registry/verus/handles.rs` deleted; zero `assume`, `admit`, `external_body`, `external_fn_specification`, `verifier::external`, `unsafe`, or `serde`).
+- **Proof targets:** Shipped `core/src/handles.rs` and `core/src/registry.rs` directly (duplicate `tools/verification/registry/verus/handles.rs` deleted; zero `assume`, `admit`, `external_body`, `external_fn_specification`, `verifier::external`, `unsafe`, or `serde`).
 - **Prediction:** Verus verifies both shipped files with 0 errors against 1-to-1 `Registry.tla` `spec fn` actions and R1–R5 invariants; TLC `-simulate` behaviours drive the shipped Rust machines with 0 output/state mismatches; all 10 Rust-side hazards break their exact target properties.
 - **Commands:**
   - `tools/verification/registry/scripts/verus.sh`
   - `tools/verification/registry/scripts/suite.sh bidirectional rust-hazards`
 - **Outcome:**
-  - **In-place Verus (`crates/core/src/handles.rs` + `crates/core/src/registry.rs`):** **124 verified, 0 errors** (`handles`: 46 verified; `registry`: 78 verified), zero escapes.
+  - **In-place Verus (`core/src/handles.rs` + `core/src/registry.rs`):** **124 verified, 0 errors** (`handles`: 46 verified; `registry`: 78 verified), zero escapes.
   - **TLC → Rust bidirectional replay (`tools/verification/tlc_drive.py registry`):**
     - `MC_Handles`: 25 traces, 851 steps, 12 actions, **0 mismatches**.
     - `MC_Hierarchy`: 25 traces, 857 steps, 17 actions, **0 mismatches**.
     - `MC_Combined`: 30 traces, 1,167 steps, 18/18 actions, **0 mismatches**.
-  - **Rust-side hazards (`tools/verification/rust_hazards.py registry`):** baseline PASS; **10/10** surgical guard mutations on shipped `crates/core/src/{handles,registry}.rs` broke their exact target properties (`NoEndCallClean` → `R1`, `DeriveOwned` → `R1`, `SkipHandleCheck` → `R1`, `SkipAccessCheck` → `R2`, `SkipAliasCheck` → `R2`, `DoubleWriteLend` → `R2`, `DeriveEscalate` → `R2`, `MidStepSwitch` → `R3`, `CallRemoved` → `R4`, `UnregisterWipeAll` → `R5_UnregisterFallback`).
+  - **Rust-side hazards (`tools/verification/rust_hazards.py registry`):** baseline PASS; **10/10** surgical guard mutations on shipped `core/src/{handles,registry}.rs` broke their exact target properties (`NoEndCallClean` → `R1`, `DeriveOwned` → `R1`, `SkipHandleCheck` → `R1`, `SkipAccessCheck` → `R2`, `SkipAliasCheck` → `R2`, `DoubleWriteLend` → `R2`, `DeriveEscalate` → `R2`, `MidStepSwitch` → `R3`, `CallRemoved` → `R4`, `UnregisterWipeAll` → `R5_UnregisterFallback`).

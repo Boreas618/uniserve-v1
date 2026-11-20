@@ -7,8 +7,8 @@ publish = false
 description = "The hybrid Qwen3.6 model package with its gated delta layers' prompt steps computed by the `chunked-gated-delta` kernel package."
 
 [dependencies]
-chunked-gated-delta = { path = "../../../packages/chunked-gated-delta" }
-qwen36 = { path = "../../../packages/qwen36" }
+chunked-gated-delta = { path = "../../../tests/packages/chunked-gated-delta" }
+qwen36 = { path = "../../../packages/models/qwen36" }
 uniserve.workspace = true
 
 [lints]

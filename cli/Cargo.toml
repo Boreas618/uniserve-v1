@@ -1,0 +1,49 @@
+# The `uniserve` executable, the single user-facing CLI entrypoint of a UniServe
+# deployment: `serve` (node daemon / live updates), `engine` (hidden per-epoch
+# worker process), `storage-server` (node Storage Server), and `stats` (probe
+# series reader).
+
+[package]
+name = "uniserve-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "uniserve"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+daemon.workspace = true
+# The engine process, which the `engine` command serves and a node's daemon starts from this
+# executable's own image.
+engine.workspace = true
+libc.workspace = true
+# The FFmpeg libraries linked through the media crate; `build.rs` records their directories in
+# the run path until the media backend is decoupled into its standalone helper process.
+media.workspace = true
+mimalloc.workspace = true
+# The host's devices and CUPTI integration for NVTX ranges.
+platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+service.workspace = true
+storage-server.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+procfs.workspace = true
+proto.workspace = true
+rustix = { workspace = true, features = ["event", "process"] }
+storage.workspace = true
+tempfile.workspace = true
+testkit.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }

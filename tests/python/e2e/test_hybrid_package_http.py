@@ -41,7 +41,7 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, client
+from uniserve_testing import admin, chat, client, packages
 from uniserve_testing.assets import CHECKPOINTS
 from uniserve_testing.deployments import Deployments
 from uniserve_testing.packages import merged
@@ -121,8 +121,8 @@ def _dependencies(repository: Path, package: str) -> dict[str, Any]:
     package `package` of the tree's ``packages`` directory.
     """  # noqa: D205
     return {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")},
-        package: {"path": str(repository / "packages" / package)},
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        package: {"path": str(packages.package_dir(repository, package))},
     }
 
 
@@ -461,7 +461,9 @@ def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
         dependencies={
             **dependencies,
             "disaggregation": {
-                "path": str(repository / "packages" / "disaggregation")
+                "path": str(
+                    repository / "packages" / "schedules" / "disaggregation"
+                )
             },
         },
         main=SPLIT_MAIN,

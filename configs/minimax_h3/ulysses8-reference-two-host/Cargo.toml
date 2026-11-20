@@ -9,8 +9,8 @@ publish = false
 # whose model and pipeline serve the checkpoint (`src/main.rs`), each a directory of the UniServe
 # repository.
 [dependencies]
-uniserve = { path = "../../../crates/uniserve" }
-minimax-h3 = { path = "../../../packages/minimax-h3" }
+uniserve = { path = "../../../sdk/uniserve" }
+minimax-h3 = { path = "../../../packages/models/minimax-h3" }
 
 # The deployment's options.
 [package.metadata.uniserve]
@@ -67,6 +67,3 @@ queue_depth = 6
 mem_fraction_static = 0.04
 
 [package.metadata.uniserve.worker_groups.blocks.media_reader]
-
-# A deployment is a repository of its own, outside the UniServe workspace.
-[workspace]

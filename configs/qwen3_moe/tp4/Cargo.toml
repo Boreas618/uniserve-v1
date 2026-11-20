@@ -11,8 +11,8 @@ publish = false
 # The packages the deployment is composed of: the interface crate and the controller `chunk`, each
 # a directory of the UniServe repository.
 [dependencies]
-uniserve = { path = "../../../crates/uniserve" }
-chunk = { path = "../../../packages/chunk" }
+uniserve = { path = "../../../sdk/uniserve" }
+chunk = { path = "../../../packages/controllers/chunk" }
 
 # The deployment's options.
 [package.metadata.uniserve]
@@ -28,6 +28,3 @@ queue_depth = 2
 
 [package.metadata.uniserve.worker_groups.blocks.model]
 tensor_parallel_size = 4
-
-# A deployment is a repository of its own, outside the UniServe workspace.
-[workspace]

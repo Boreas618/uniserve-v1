@@ -32,7 +32,7 @@ Each entry is written before the run it names and is not edited afterwards; the 
 
 ## 3. Implementation trace alignment (`trace.py`), 2026-11-25
 
-- **Scope:** End-to-end trace alignment of `crates/core/src/connections.rs` (`Connections`) against `model/Connections.tla` via `model/ConnectionsTrace.tla` and `scripts/trace.py`, driven by `crates/core/tests/trace_alignment.rs` (`export_connections_traces` and `shared_harness_replay_and_mutation_across_core_machines`).
+- **Scope:** End-to-end trace alignment of `core/src/connections.rs` (`Connections`) against `model/Connections.tla` via `model/ConnectionsTrace.tla` and `scripts/trace.py`, driven by `core/tests/trace_alignment.rs` (`export_connections_traces` and `shared_harness_replay_and_mutation_across_core_machines`).
 - **Decisions:**
   - Expand multi-byte `Input::Read` and `Input::Respond` events into per-byte `SocketRead(c, b)` and `HandlerRespond(c, b)` model steps with byte alphabet encoded as integers, checking the full 14-variable `View'` on the final action of every event.
   - Refine pipelined partial `Input::AcceptCommit` (`consumed < flight.len`) into the 3-step `Connections.tla` sequence `AcceptNeedMore(c) -> AcceptStart(c, consumed) -> AcceptCommit(c)`, reaching the exact post-commit state while preserving full `AcceptCommit` (`consumed == flight.len`) as a single step.
@@ -50,18 +50,18 @@ Each entry is written before the run it names and is not edited afterwards; the 
     - `neg_silent_write_drop`: REJECTED at model action 42 (`WriteError`, event 26).
   - **Artifacts:** `artifacts/verification/connections/trace-alignment/summary.json` and per-scenario TLC logs under `artifacts/verification/connections/trace-alignment/runs/*/TraceRun.log`.
 
-## 4. In-place Verus proof (`crates/core/src/connections.rs`), TLC → Rust replay, and Rust-side hazards, 2026-11-25
+## 4. In-place Verus proof (`core/src/connections.rs`), TLC → Rust replay, and Rust-side hazards, 2026-11-25
 
-- **Proof target:** Shipped `crates/core/src/connections.rs` directly (zero `assume`, `admit`, `external_body`, `external_fn_specification`, `verifier::external`, `unsafe`, or `serde`).
+- **Proof target:** Shipped `core/src/connections.rs` directly (zero `assume`, `admit`, `external_body`, `external_fn_specification`, `verifier::external`, `unsafe`, or `serde`).
 - **Prediction:** Verus verifies `connections` with 0 errors against 1-to-1 `Connections.tla` `spec fn` actions and C1–C3 invariants; TLC `-simulate` behaviours drive shipped `Connections` with 0 output/state mismatches; all 11 Rust-side hazards break their exact target properties.
 - **Commands:**
   - `tools/verification/connections/scripts/verus.sh`
   - `tools/verification/connections/scripts/suite.sh bidirectional rust-hazards hazards`
 - **Outcome:**
-  - **In-place Verus (`crates/core/src/connections.rs`):** verified with **0 errors**, zero escapes (`connections` + `scheduler` combined verified **227 verified, 0 errors**).
+  - **In-place Verus (`core/src/connections.rs`):** verified with **0 errors**, zero escapes (`connections` + `scheduler` combined verified **227 verified, 0 errors**).
   - **TLC → Rust bidirectional replay (`scripts/tlc_drive.py`):**
     - `MC_Stream`: 25 traces, 211 steps, 10 actions, **0 mismatches**.
     - `MC_Recovery`: 30 traces, 244 steps, 14/14 actions, **0 mismatches**.
     - `MC_MultiRecovery`: 30 traces, 339 steps, 14/14 actions, **0 mismatches**.
-  - **Rust-side hazards (`scripts/rust_hazards.py`):** baseline PASS; **11/11** surgical guard mutations on shipped `crates/core/src/connections.rs` broke their exact target properties (`SkipReadByte` → `C1_InboundOrder`, `DuplicateConsume` → `C1_InboundOrder`, `SkipWriteByte` → `C2_OutboundOrder`, `DuplicateWrite` → `C2_OutboundOrder`, `SilentWriteDrop` → `C2_OutboundOrder`, `DropConnOnExec` → `C3_Survival`, `DropBufOnExec` → `C3_Survival`, `ResetTxOffOnExec` → `C3_Survival`, `DropBufOnLoss` → `C3_Survival`, `ResetRxOffOnLoss` → `C3_Survival`, `StaleAcceptCommit` → `C1_InboundOrder`).
+  - **Rust-side hazards (`scripts/rust_hazards.py`):** baseline PASS; **11/11** surgical guard mutations on shipped `core/src/connections.rs` broke their exact target properties (`SkipReadByte` → `C1_InboundOrder`, `DuplicateConsume` → `C1_InboundOrder`, `SkipWriteByte` → `C2_OutboundOrder`, `DuplicateWrite` → `C2_OutboundOrder`, `SilentWriteDrop` → `C2_OutboundOrder`, `DropConnOnExec` → `C3_Survival`, `DropBufOnExec` → `C3_Survival`, `ResetTxOffOnExec` → `C3_Survival`, `DropBufOnLoss` → `C3_Survival`, `ResetRxOffOnLoss` → `C3_Survival`, `StaleAcceptCommit` → `C1_InboundOrder`).
   - **TLA+ hazards (`suite.sh hazards`):** **11/11** `ok`.

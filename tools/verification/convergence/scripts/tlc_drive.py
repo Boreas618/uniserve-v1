@@ -11,7 +11,7 @@ Generates genuine TLC `-simulate` behaviours from:
   - `MC_Revisions`      (20 traces, depth 30)
 
 Compiles ONLY `collections`, `machine`, and `updater` from the shipped
-`crates/core/src/` via `rustc --edition=2024 -C panic=abort` against cached
+`core/src/` via `rustc --edition=2024 -C panic=abort` against cached
 `vstd`/`verus_builtin`/`verus_builtin_macros` rlibs, drives the real shipped
 `uniserve_core::updater::Updater` machine at every `Apply`, `Decide`, `Wake`,
 and `RelaunchPrevious` step, and asserts:
@@ -27,7 +27,7 @@ and `RelaunchPrevious` step, and asserts:
      with all fields, `records`, `ended`, `unavailable`, `retire`,
      `trial_observing`) with TLC's `d` and `Updater::check().is_ok()`.
   3. Full `MC_Revisions` replay on a real filesystem revision directory
-     mirroring `crates/daemon/src/package/revision.rs` + `serve.rs`, asserting
+     mirroring `backends/daemon/src/package/revision.rs` + `serve.rs`, asserting
      full post-state agreement on `cur`, `revs`, `ended`, `serves`, `leader`
      and C1 invariants (`CurrentConverged`, `CurrentCommitted`, `ServesCurrent`).
 """

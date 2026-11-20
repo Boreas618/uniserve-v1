@@ -120,11 +120,15 @@ def _schedule(repository: Path) -> dict[str, Any]:
     """  # noqa: D205
     return {
         "dependencies": {
-            "uniserve": {"path": str(repository / "crates" / "uniserve")},
+            "uniserve": {"path": str(repository / "sdk" / "uniserve")},
             "disaggregation": {
-                "path": str(repository / "packages" / "disaggregation")
+                "path": str(
+                    repository / "packages" / "schedules" / "disaggregation"
+                )
             },
-            "arrival": {"path": str(repository / "packages" / "arrival")},
+            "arrival": {
+                "path": str(repository / "packages" / "schedules" / "arrival")
+            },
         },
         "main": DISAGGREGATED,
     }

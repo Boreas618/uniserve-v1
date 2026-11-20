@@ -2,7 +2,7 @@
 """Bidirectional TLC -> Rust cross-check driver for `uniserve-core` machines.
 
 Generates genuine TLA+ behaviours via `tlc_sim.py` (`tla2tools.jar -simulate`),
-compiles a Rust driver directly against the shipped `crates/core/src/` modules,
+compiles a Rust driver directly against the shipped `core/src/` modules,
 feeds every TLC action into the real Verus-verified Rust machine, and asserts
 item-for-item identical outputs and full post-state agreement at every step.
 

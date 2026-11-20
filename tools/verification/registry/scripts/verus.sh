@@ -1,6 +1,6 @@
 #!/bin/bash
 # Verifies the shipped `Handles<T>` and `Registry` / `Binding` modules in place
-# (`crates/core/src/handles.rs` and `crates/core/src/registry.rs`).
+# (`core/src/handles.rs` and `core/src/registry.rs`).
 #   verus.sh [extra verus args...]
 set -euo pipefail
 
@@ -18,7 +18,7 @@ LOG="$LOGS/verus-registry.log"
     --num-threads "${VERUS_THREADS:-8}" \
     --verify-only-module handles \
     --verify-only-module registry \
-    "$ROOT/crates/core/src/lib.rs" \
+    "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 
 grep -q "0 errors" "$LOG"

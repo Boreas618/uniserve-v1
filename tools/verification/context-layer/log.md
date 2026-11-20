@@ -65,8 +65,8 @@ Each entry is written before the run it names and is not edited afterwards; the 
 
 ## 8. Implementation trace alignment (`trace.py`) and `contexts.rs` divergence fixes, 2026-11-25
 
-- **Scope:** End-to-end trace alignment of `crates/core/src/contexts.rs` (`Contexts`) against `model/Contexts.tla` via `model/ContextsTrace.tla` and `scripts/trace.py`, driven by `crates/core/tests/trace_alignment.rs` (`export_contexts_traces` and `shared_harness_replay_and_mutation_across_core_machines`), plus Verus re-verification (`scripts/verus.sh`).
-- **Divergences found and fixed in `crates/core/src/contexts.rs`:**
+- **Scope:** End-to-end trace alignment of `core/src/contexts.rs` (`Contexts`) against `model/Contexts.tla` via `model/ContextsTrace.tla` and `scripts/trace.py`, driven by `core/tests/trace_alignment.rs` (`export_contexts_traces` and `shared_harness_replay_and_mutation_across_core_machines`), plus Verus re-verification (`scripts/verus.sh`).
+- **Divergences found and fixed in `core/src/contexts.rs`:**
   1. `Contexts::commit` previously truncated `r2` to `self.max_len` (`if r2.len() > self.max_len { r2.truncate(self.max_len); }`), dropping the newly sampled token when a speculative step accepted drafts up to `m == max_len`; this diverged from both `Contexts.tla` (`Prefix(s.inputs, m) \o <<NextToken(Prefix(s.inputs, m))>>`) and `verus/contexts.rs` (`r2_buf.push(next_token)`). Removed the truncation so `r2` retains the sampled token while `done = r2.len() >= self.max_len`.
   2. `Contexts::commit` previously mutated `self.blocks[b].state = BlockState::Shared` inside the append-publishing loop before completing `lookup` checks for later indices; refactored to plan clears, deduplications, and publications against pre-commit shared blocks before applying them atomically (matching `Contexts.tla` `dropped`/`dup`/`published` and `verus/contexts.rs` `commit_plan`).
   3. Added public read-only accessor `Contexts::committed_prefixes(&self)` so trace export reads `ever` directly from the machine without mirroring.
@@ -94,9 +94,9 @@ Each entry is written before the run it names and is not edited afterwards; the 
 ## 9. In-place Verus verification, bidirectional TLC → Rust replay (`tlc_drive.py`), and dual-side Rust hazards (`rust_hazards.py`), 2026-11-26
 
 - **Scope:**
-  1. **In-place Verus proof:** `tools/verification/context-layer/verus/` was deleted; shipped `crates/core/src/contexts.rs` (`Contexts` implementing `Machine`) is now verified directly in place via `scripts/verus.sh` (**549 verified, 0 errors**, zero `assume`/`admit`/`external_body`/`unsafe`/`serde`, 1-to-1 TLA+ action `spec fn`s matching `model/Contexts.tla`, unbounded C1–C8 safety proved).
+  1. **In-place Verus proof:** `tools/verification/context-layer/verus/` was deleted; shipped `core/src/contexts.rs` (`Contexts` implementing `Machine`) is now verified directly in place via `scripts/verus.sh` (**549 verified, 0 errors**, zero `assume`/`admit`/`external_body`/`unsafe`/`serde`, 1-to-1 TLA+ action `spec fn`s matching `model/Contexts.tla`, unbounded C1–C8 safety proved).
   2. **Bidirectional TLC → Rust replay (`scripts/tlc_drive.py`):** generates genuine TLC `-simulate` behaviours (`30 traces × depth 35` per config, `SYMMETRY` stripped for simulation startup while preserving `Spec`, all `CONSTANTS`, all `INVARIANTS`, and both `PROPERTIES`) across all 6 design configs (`MC_Text`, `MC_Hybrid`, `MC_Window`, `MC_Content`, `MC_Handoff`, `MC_Groups`), compiles an isolated minimal `uniserve_core` crate (`collections`, `machine`, `contexts`) in a temp dir with `rustc --edition=2024 -C panic=abort` against cached `vstd`/`verus_builtin`/`verus_builtin_macros` rlibs, drives shipped `Contexts` step-by-step via `Machine::take` / `drain`, and asserts item-for-item `Vec<Output>` agreement, full post-state agreement (including live block-ID bijection and exact slot-by-slot `bval`), `Contexts::check().is_ok()`, and C1–C8 at every step.
-  3. **Dual-side Rust hazards (`scripts/rust_hazards.py`):** tests the unmutated baseline (all C1–C8 workloads + Verus single-function baseline on `Contexts::commit_install_running`) and all 11 hazards from `suite.sh` via exact verbatim guard mutations (`count == 1`) in a temporary copy of shipped `crates/core/src/contexts.rs` (10 direct `rustc` runtime exec-guard mutations plus `KeepLive` verified via both Verus falsification of `Contexts::commit_install_running`, verbatim sibling guard check in `crates/engine/src/runner/step/speculation.rs`, and coupled runtime counterexample).
+  3. **Dual-side Rust hazards (`scripts/rust_hazards.py`):** tests the unmutated baseline (all C1–C8 workloads + Verus single-function baseline on `Contexts::commit_install_running`) and all 11 hazards from `suite.sh` via exact verbatim guard mutations (`count == 1`) in a temporary copy of shipped `core/src/contexts.rs` (10 direct `rustc` runtime exec-guard mutations plus `KeepLive` verified via both Verus falsification of `Contexts::commit_install_running`, verbatim sibling guard check in `backends/engine/src/runner/step/speculation.rs`, and coupled runtime counterexample).
   4. **Suite integration (`scripts/suite.sh`):** added `verus`, `trace`, `bidirectional`, and `rust-hazards` targets to default `parts` alongside `design`, `hazards`, and `witnesses`.
 - **Commands:**
   - `tools/verification/context-layer/scripts/suite.sh bidirectional rust-hazards`
@@ -115,7 +115,7 @@ Each entry is written before the run it names and is not edited afterwards; the 
     - `ok    rust-baseline context-layer-verus(Contexts::commit_install_running): verified (0 errors)`
     - `ok    rust-baseline context-layer: all safety properties hold`
     - `ok    rust-hazard context-layer CommitAll: Coherent`
-    - ``ok    rust-hazard context-layer KeepLive: Coherent (runtime + Verus Contexts::commit_install_running rejected; crates/engine/src/runner/step/speculation.rs (`place_rows_` settle-to-`last`))``
+    - ``ok    rust-hazard context-layer KeepLive: Coherent (runtime + Verus Contexts::commit_install_running rejected; backends/engine/src/runner/step/speculation.rs (`place_rows_` settle-to-`last`))``
     - `ok    rust-hazard context-layer SnapshotDraft: Snapshotted`
     - `ok    rust-hazard context-layer ReclaimHeld: Retained`
     - `ok    rust-hazard context-layer WindowEarly: Retained`

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Verifies the shipped `Connections` state machine in place (`crates/core/src/connections.rs`).
+# Verifies the shipped `Connections` state machine in place (`core/src/connections.rs`).
 #   verus.sh [extra verus args...]
 set -euo pipefail
 
@@ -16,7 +16,7 @@ LOG="$LOGS/verus-connections.log"
     --triggers-mode silent \
     --num-threads "${VERUS_THREADS:-8}" \
     --verify-only-module connections \
-    "$ROOT/crates/core/src/lib.rs" \
+    "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 
 grep -q "0 errors" "$LOG"

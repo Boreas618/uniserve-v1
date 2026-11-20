@@ -82,7 +82,7 @@ def cargo_toml(
         "publish = false",
         "",
         "[dependencies]",
-        f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}',
+        f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}',
     ]
     if inner == RECLAIM:
         lines.append(f'reclaim = {{ path = "{ROOT}/packages/reclaim" }}')

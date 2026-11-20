@@ -4,7 +4,7 @@
 
 Generates genuine TLA+ behaviours from `Connections.tla` via `tlc_sim.simulate`
 on `MC_Stream`, `MC_Recovery`, and `MC_MultiRecovery`, compiles a Rust driver
-directly against the shipped Verus-verified `crates/core/src/connections.rs`,
+directly against the shipped Verus-verified `core/src/connections.rs`,
 drives `Connections` through `Machine::take` and `drain(&mut m)` for every TLA+
 action, and asserts item-for-item identical `Vec<Output>`, full post-state
 agreement, and `m.invariants_hold()` at every step.

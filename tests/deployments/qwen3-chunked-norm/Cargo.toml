@@ -7,8 +7,8 @@ publish = false
 description = "The dense Qwen3 model package with `add_rms_norm` computed by the `chunked-rms-norm` kernel package."
 
 [dependencies]
-chunked-rms-norm = { path = "../../../packages/chunked-rms-norm" }
-qwen3 = { path = "../../../packages/qwen3" }
+chunked-rms-norm = { path = "../../../tests/packages/chunked-rms-norm" }
+qwen3 = { path = "../../../packages/models/qwen3" }
 uniserve.workspace = true
 
 [lints]

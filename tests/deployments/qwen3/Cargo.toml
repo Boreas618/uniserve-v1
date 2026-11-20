@@ -7,7 +7,7 @@ publish = false
 description = "A deployment of the Qwen3 model package (dense and with routed experts), which the end-to-end cases and the meta comparisons serve."
 
 [dependencies]
-qwen3 = { path = "../../../packages/qwen3" }
+qwen3 = { path = "../../../packages/models/qwen3" }
 uniserve.workspace = true
 
 [lints]

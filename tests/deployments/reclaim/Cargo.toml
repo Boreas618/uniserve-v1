@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose schedule is the package `reclaim`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-reclaim = { path = "../../../packages/reclaim" }
+reclaim = { path = "../../../packages/schedules/reclaim" }
 uniserve.workspace = true
 
 [lints]

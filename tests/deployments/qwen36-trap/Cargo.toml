@@ -7,7 +7,7 @@ publish = false
 description = "A deployment of the hybrid Qwen3.6 model package whose instance traps once, on its first forward of a decode batch of eight rows after its first four forwards, which the end-to-end cases serve as `package`."
 
 [dependencies]
-qwen36 = { path = "../../../packages/qwen36" }
+qwen36 = { path = "../../../packages/models/qwen36" }
 uniserve.workspace = true
 
 [lints]
