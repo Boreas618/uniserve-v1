@@ -63,32 +63,37 @@ pub fn batch(
         token_history,
         state_offsets: None,
         state_lens: None,
-        state_slots: None,
+        state_blocks: None,
         checkpoints: None,
-        state_indices: None,
-        num_accepted: None,
+        checkpoint_blocks: None,
+        token_blocks: None,
     }
 }
 
 /// `batch` with the state rows of a model that declares an overwritten context: `columns` holds
-/// the state rows' `state_offsets`, `state_lens`, `state_slots` and `checkpoints`, in that
-/// order, and `verify` the rows' `state_indices` and `num_accepted` when a request owns several
-/// slots.
+/// the state rows' `state_offsets`, `state_lens`, `state_blocks`, `checkpoints` and
+/// `checkpoint_blocks`, in that order, and `token_blocks` the block each token of a verification
+/// keeps the state after it in.
 pub fn with_state(
     batch: TokenBatch,
-    columns: [Tensor; 4],
-    verify: Option<(Tensor, Tensor)>,
+    columns: [Tensor; 5],
+    token_blocks: Option<Tensor>,
 ) -> TokenBatch {
-    let [state_offsets, state_lens, state_slots, checkpoints] = columns;
-    let (state_indices, num_accepted) = verify.unzip();
+    let [
+        state_offsets,
+        state_lens,
+        state_blocks,
+        checkpoints,
+        checkpoint_blocks,
+    ] = columns;
 
     TokenBatch {
         state_offsets: Some(state_offsets),
         state_lens: Some(state_lens),
-        state_slots: Some(state_slots),
+        state_blocks: Some(state_blocks),
         checkpoints: Some(checkpoints),
-        state_indices,
-        num_accepted,
+        checkpoint_blocks: Some(checkpoint_blocks),
+        token_blocks,
         ..batch
     }
 }

@@ -218,8 +218,8 @@ pub(crate) struct FromPeer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataOperation {
-    /// Releases the segments of device region `region` (the buffer pool's number: a KV region or
-    /// a state region) from segment `from` on, on every rank of `groups`. Responds to the CUDA
+    /// Releases the segments of device region `region` (the buffer pool's number of a KV region)
+    /// from segment `from` on, on every rank of `groups`. Responds to the CUDA
     /// ordinals of the devices of the ranks that gave segments back.
     ReleaseSegments {
         groups: Vec<GroupId>,
@@ -255,8 +255,6 @@ pub enum DataOperation {
     SuspendGraphs,
     /// Restores the graph pools.
     RestoreGraphs,
-    /// Has the ranks' caches and states launch from the generation their graphs serve.
-    SetKernels,
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
     /// Puts the redistribution of the routed experts made for `order` in place. Responds to each

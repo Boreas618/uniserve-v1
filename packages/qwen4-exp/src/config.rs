@@ -183,10 +183,11 @@ impl TextConfig {
     }
 
     /// The bytes one request's rings take: each attention layer's raw index keys and their
-    /// rotary coordinates, `capacity` of each.
+    /// rotary coordinates, `capacity` of each, a coordinate row of the axes padded to a power of
+    /// two of I32 lanes, as the base's ring keeps them.
     pub fn ring_bytes(&self, element: usize) -> usize {
         let axes = self.rope_parameters.mrope_section.len();
-        let row = self.indexer_head_dim * element + axes * 4;
+        let row = self.indexer_head_dim * element + axes.max(1).next_power_of_two() * 4;
 
         self.layers_of(LayerType::FullAttention) * self.ring_capacity() * row
     }

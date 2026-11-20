@@ -30,9 +30,9 @@ use nn::{DType, ExpertExchange, ImageRows, MetaWeights, Phase, Split, Tensor};
 use nn_testing::text::{self, WORKSPACE_BYTES};
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
 
-use crate::memory::cache::Blocks;
+use crate::memory::cache::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
 use crate::memory::context::{self, state_layers};
-use crate::runner::model::{Buffers, StateBuffers, TextModel};
+use crate::runner::model::{StateViews, TextModel};
 
 /// Qwen3.6-35B-A3B in BF16, at the commit the end-to-end cases serve.
 const QWEN3_6_35B_A3B: Release = Release {
@@ -105,6 +105,37 @@ fn batch_reading(
 /// in `dtype`, with the index keys `index_keys` states, over `blocks` blocks of [`PAGE_TOKENS`]
 /// positions, and the tables of `rows` rows of `row_pages` blocks: what the base lends a step of
 /// a model that declares it.
+/// The views of `layers`' fields a cache on the meta device lends a forward: a pool of the
+/// padding unit and [`SLOTS`] state blocks, laid out beside the appended context `pages` as a
+/// rank lays its cache out, so each field's view has the frames it has when served.
+fn state_views(
+    (layers, kv_heads, head_dim, _): context::KeyValues,
+    fields: &[Vec<crate::memory::context::StateField>],
+) -> StateViews {
+    let layout = CacheLayout::hybrid(
+        PAGE_TOKENS,
+        layers,
+        kv_heads,
+        head_dim,
+        proto::request::PrefixCacheDtype::BFloat16,
+        fields,
+    )
+    .expect("a hybrid layout of the model's contexts");
+    let units = 1 + SLOTS as u32 * layout.state_units();
+    let cache = KvCacheMemory::meta(KvCacheConfig {
+        layout: std::sync::Arc::new(layout),
+        units,
+        slots: SLOTS as u32,
+        width: 1,
+        segments: None,
+        workspace_bytes: 1 << 10,
+    })
+    .expect("a meta cache of the model's contexts");
+    cache
+        .state_views(fields)
+        .expect("the state views of the model's fields")
+}
+
 fn meta_blocks(
     (layers, kv_heads, head_dim, index_keys): context::KeyValues,
     dtype: DType,
@@ -141,7 +172,7 @@ fn step(
     model: &dyn TextModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<Buffers<'_>>) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<&StateViews>) -> nn::Result<()>,
 ) -> Vec<Launch> {
     recorded_step(model, batch, axes, forward).launches
 }
@@ -152,7 +183,7 @@ fn recorded_step(
     model: &dyn TextModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<Buffers<'_>>) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<&StateViews>) -> nn::Result<()>,
 ) -> nn_testing::Recording {
     let (rows, tokens) = (batch.rows(), batch.tokens());
     let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
@@ -164,24 +195,13 @@ fn recorded_step(
         })?;
         let blocks = meta_blocks(pages, model.dtype(), rows * row_pages, (rows, row_pages));
 
-        // The overwritten contexts' buffers, a slot of every field of every layer for each of
-        // [`SLOTS`] request slots, and the batch's state rows, which are its rows.
+        // The overwritten contexts' views as a cache of [`SLOTS`] state blocks lends them, each
+        // field from its own cells on, and the batch's state rows, which are its rows.
         let layers = state_layers(&contexts);
-        let buffers = || -> StateBuffers {
-            layers
-                .iter()
-                .map(|fields| {
-                    fields
-                        .iter()
-                        .map(|field| {
-                            let dims = [&[SLOTS][..], field.dims.as_slice()].concat();
-                            meta(dims, field.dtype)
-                        })
-                        .collect()
-                })
-                .collect()
+        let views: StateViews = match layers.is_empty() {
+            true => Vec::new(),
+            false => state_views(pages, &layers),
         };
-        let (live, checkpoint) = (buffers(), buffers());
         let stated = match layers.is_empty() {
             true => batch.clone(),
             false => text::with_state(
@@ -191,11 +211,12 @@ fn recorded_step(
                     meta(rows, DType::U32),
                     meta(rows, DType::U32),
                     meta(rows, DType::U32),
+                    meta(rows, DType::U32),
                 ],
                 None,
             ),
         };
-        let state = (!layers.is_empty()).then_some((&live, &checkpoint, None));
+        let state = (!layers.is_empty()).then_some(&views);
         forward(&stated, &meta(tokens, DType::U32), &blocks, state)
     });
     stepped.unwrap_or_else(|error| panic!("a {:?} step: {error}", batch.phase));
@@ -869,7 +890,6 @@ fn the_qwen36_mtp_package_drafts() {
         &placement,
     );
     let drafter = package.drafter().expect("the package's drafter");
-    assert!(drafter.state_layers().is_empty());
 
     let hidden = package.hidden() as usize;
     let pages = context::draft_pages(&package.contexts()).expect("the drafter's context");

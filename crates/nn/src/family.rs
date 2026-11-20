@@ -167,8 +167,7 @@ pub struct TextPlacement {
     /// tower a checkpoint declares.
     pub vision: bool,
     /// The tokens a step of the deployment drafts beyond the one it commits, zero for a
-    /// deployment that does not speculate: a model whose state fields hold a window per request
-    /// ([`crate::capability::TokenBatch::state_indices`]) sizes them by it.
+    /// deployment that does not speculate.
     pub draft_tokens: u32,
 }
 

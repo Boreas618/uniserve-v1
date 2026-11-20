@@ -28,9 +28,11 @@
 //! On a device whose cache splits ([`super::segments`]), each value storage is segmented alike:
 //! the last segments are given back ([`Planes::release_segments`]) and created again at their
 //! addresses ([`Planes::restore_segments`]). The flags, the scales and the index keys are not
-//! segmented: they are one storage each that stays mapped, a fraction of a plane's bytes. The
-//! state region's units are split by the same functions ([`take_split`], [`release_split`],
-//! [`restore_split`]) over segments of their own ([`super::states`]).
+//! segmented: they are one storage each that stays mapped, a fraction of a plane's bytes.
+//!
+//! A block of the state group is units of this pool too: each field of each recurrent layer lies
+//! over consecutive cells of one column of one value storage (`CacheLayout::state`), and is lent
+//! as that column's cells from the field's first unit on ([`Planes::state_views`]).
 
 use std::sync::Arc;
 
@@ -70,14 +72,14 @@ pub(crate) fn unit_runs(units: &[u32]) -> Vec<(u32, u32)> {
     runs
 }
 
-/// The segments of a split storage set (a device cache's value planes, or a state region's
-/// units) and which of them are mapped.
+/// The segments of a split storage set (a device cache's value planes) and which of them are
+/// mapped.
 pub(super) struct Segments {
     /// The segments in unit order.
     segments: Vec<crate::memory::cache::info::CacheSegment>,
     /// The first segment given back; the segment count while none is.
     released_from: u32,
-    /// The columns `parts` is laid out by: the cache's columns, or one for the state units.
+    /// The columns `parts` is laid out by: the cache's columns.
     columns: u32,
     /// Each split storage's parts, column-major: the part of segment `k` that column `c` holds
     /// is `c · segments.len() + k`.
@@ -87,16 +89,6 @@ pub(super) struct Segments {
 }
 
 impl Segments {
-    /// The segments in unit order.
-    pub(super) fn segments(&self) -> &[crate::memory::cache::info::CacheSegment] {
-        &self.segments
-    }
-
-    /// The segments held, `[0, released_from)`.
-    pub(super) fn held(&self) -> u32 {
-        self.released_from
-    }
-
     fn count(&self) -> u32 {
         self.segments.len() as u32
     }
@@ -555,6 +547,65 @@ impl Planes {
         self.column_blocks(group, span, group.block_size / span, (tables, workspace))
     }
 
+    /// The state group's fields as a forward is lent them: per recurrent layer, per field of
+    /// `fields` (the layout's [`CacheLayout::state`] order), the cells of the field's column of
+    /// its value storage from the field's unit on, as `[frames, frame_elements]` of the field's
+    /// element type, `frame_elements` being a plane's elements. A block whose first unit is `b`
+    /// holds its state of the field from element `b · frame_elements` on, so a kernel addresses
+    /// it by the block's id and a block stride of one plane, and the view ends with the column.
+    ///
+    /// # Errors
+    ///
+    /// Fields that are not the layout's, an element type that does not divide a plane, or a
+    /// view the device's storage refuses.
+    pub(crate) fn state_views(
+        &self,
+        fields: &[Vec<crate::memory::context::StateField>],
+    ) -> Result<Vec<Vec<Tensor>>> {
+        let state = &self.layout.state;
+        if fields.len() != state.len()
+            || fields
+                .iter()
+                .zip(state)
+                .any(|(fields, cells)| fields.len() != cells.len())
+        {
+            return Err(Error::Invariant(format!(
+                "the state fields of {} layers lie over the cells of {} layers",
+                fields.len(),
+                state.len()
+            )));
+        }
+
+        let plane = self.layout.plane_bytes;
+        let mut views = Vec::with_capacity(state.len());
+        for (fields, cells) in fields.iter().zip(state) {
+            let mut layer = Vec::with_capacity(fields.len());
+            for (field, cells) in fields.iter().zip(cells) {
+                let element = ops::abi::bytes(field.dtype).unwrap_or(0);
+                if element == 0 || !plane.is_multiple_of(element) || field.bytes()? != cells.bytes {
+                    return Err(Error::Invariant(format!(
+                        "the state field {} of {} {:?} lies over {cells:?} of planes of {plane} \
+                         bytes",
+                        field.name,
+                        ops::abi::name(field.dtype),
+                        field.dims
+                    )));
+                }
+                let frames = self.units.saturating_sub(cells.unit) as usize;
+                let shape = [frames, (plane / element) as usize];
+                let offset = self.cell(cells.column, cells.unit) * plane;
+                layer.push(self.tensor(
+                    |device| &device.values[usize::from(cells.field)],
+                    offset,
+                    &shape,
+                    field.dtype,
+                )?);
+            }
+            views.push(layer);
+        }
+        Ok(views)
+    }
+
     /// `group`'s layers, each over `span` consecutive columns from the first, as blocks of
     /// `tokens` positions: the columns' cells lie contiguously in each storage, layer after
     /// layer.
@@ -827,6 +878,45 @@ impl Planes {
         Ok(())
     }
 
+    /// Copies runs of `units` units, each pair of `copies` a source's first unit and its
+    /// destination's, on `stream`, in stream order: per column and plane one copy of the run's
+    /// cells, which lie back to back in a column. What a state block holds is its cells' values
+    /// alone (`crate::memory::cache::StateCells`), so no flag, scale or index key is copied.
+    ///
+    /// # Errors
+    ///
+    /// For a cache that holds no device, or a unit outside the pool.
+    pub(crate) fn copy_runs(
+        &self,
+        copies: &[(u32, u32)],
+        units: u32,
+        stream: &Stream,
+    ) -> Result<()> {
+        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        let bytes = u64::from(units) * self.layout.plane_bytes;
+
+        for &(from, to) in copies {
+            self.require_unit(from + units - 1)?;
+            self.require_unit(to + units - 1)?;
+            for column in 0..self.layout.columns {
+                for field in 0..2 {
+                    batch.push(
+                        self.plane_address(field, column, to)?,
+                        self.plane_address(field, column, from)?,
+                        bytes as usize,
+                    );
+                }
+            }
+        }
+
+        // SAFETY: every range is a run of cells of a storage this value owns: a column's units
+        // lie back to back. The sources are checkpoint blocks the buffer pool holds shared,
+        // which nothing writes, and the destinations live blocks of the batch's own requests,
+        // which the forward that follows on `stream` reads after the copy.
+        unsafe { batch.submit(stream) }?;
+        Ok(())
+    }
+
     /// Gives back the storage of the segments of the value planes from `first` on, every
     /// column's, through `owner`, which retained them. The buffer pool gives none of their units
     /// to a block and no device work addresses them any more.
@@ -1094,7 +1184,7 @@ type Split = (Vec<Arc<Storage>>, Segments, Vec<u32>);
 /// Takes the storages `names` of a split set in `parts` segments on `device`, which `peers`
 /// address, from `owner`, adding their runs to `runs`: each storage holds `columns` columns, the
 /// part of a column of a segment its units at `unit_bytes` each (a value plane's column holds a
-/// plane per unit; the state units are one column of a checkpoint per unit). Returns the
+/// plane per unit). Returns the
 /// storages, the segments' state and the segments created for this rank.
 ///
 /// # Errors

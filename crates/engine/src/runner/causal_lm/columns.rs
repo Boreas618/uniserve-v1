@@ -35,7 +35,9 @@
 //! | [`Column::Points`] | I32 `[R]` | the span a verification accepted | `0` |
 //! | [`Column::LiveTokens`] | U32 `[1]` | the tokens the batch itself holds | |
 //! | [`Column::NextContext`] | U32 `[R, w]` | where the `w` token ids its slot's next row continues from lie in the id history | the row's own context |
-//! | [`Column::StateIndices`] | U32 `[R, D + 1]` | each row's slots of a stepwise state field (`nn::TokenBatch::state_indices`) | [`NO_SLOT`] |
+//! | [`Column::StateBlocks`] | U32 `[R]` | each state row's live block, its first unit (`nn::TokenBatch::state_blocks`) | [`NO_SLOT`] |
+//! | [`Column::CheckpointBlocks`] | U32 `[R]` | the block each state row's checkpoint is kept in | [`NO_SLOT`] |
+//! | [`Column::StateFrames`] | U32 `[R, K]` | the frames of each state row's live block, from its first: the block and the `K − 1` after it | [`NO_SLOT`] |
 //!
 //! A runner that speculates lays out the columns of its verifications and of the drafter's
 //! forward behind them, which `speculation` states and fills. `D` is the drafts a verification
@@ -48,7 +50,9 @@
 //! | --- | --- | --- | --- |
 //! | [`Column::StateOffsets`] | U32 `[R + 1]` | the packed token offsets of the batch's sequences | the batch's token count |
 //! | [`Column::StateLens`] | U32 `[R]` | the tokens each sequence has seen, its own included | `0` |
-//! | [`Column::StateSlots`] | U32 `[R]` | each sequence's request slot, as the recurrent state reads it | [`NO_SLOT`] |
+//! | [`Column::StateSlots`] | U32 `[R]` | each sequence's request slot, as the slot state reads it | [`NO_SLOT`] |
+//! | [`Column::TokenBlocks`] | U32 `[T]` | the block each token of a verification keeps the state after it in (`nn::TokenBatch::token_blocks`) | [`NO_SLOT`] |
+//! | [`Column::TokenFrames`] | U32 `[T, K]` | the frames of each token's block, from its first | [`NO_SLOT`] |
 //! | [`Column::Drafts`] | U32 `[T]` | the draft each token's sample is compared with: the next token of its row | [`NO_SLOT`] |
 //! | [`Column::Extras`] | U32 `[T, D]` | the drafts before each token in its row, which its penalties count | [`NO_SLOT`] |
 //! | [`Column::Windows`] | U32 `[R, D + 1]` | the token of each row at each offset, its last one past its end | [`NO_SLOT`] |
@@ -90,13 +94,16 @@
 //!
 //! ## Verify slots
 //!
-//! A runner that speculates over a model whose state keeps a slot per verified token
-//! (`crate::memory::context::StateField::stepwise`) gives each request `Q = D + 1` slots of such a field
-//! (`StateMemory`): request slot `s` owns its home row `s - 1` and the rows
-//! `slots + (s - 1)(Q - 1) .. slots + s(Q - 1)`. [`Column::StateIndices`] states them for each
-//! state row, its home row first ([`state_indices`]).
+//! ## State blocks
 //!
-//! ## Indices
+//! A model that keeps a recurrent state keeps each request's state in blocks of the cache's
+//! pool, which its table of the state group names ([`fill_state`]): the live block at
+//! `crate::batch::cache::LIVE`, a checkpoint at `(b − 1) / page` for the token count `b` it
+//! holds the state after (the block that holds token `b − 1`: a block boundary, or a prompt's
+//! end that a handoff continues from), and a verification's block of the state after its token at offset `t` at
+//! `LIVE + 1 + t`. A block is named by its first unit, and its fields' frames by the `K` units
+//! from there, `K` the most frames one state of a field spans (`CausalLmConfig::state_frames`):
+//! what a verification copies from the block of its last accepted token into the live block.
 //!
 //! The scheduler states indices as `i32` with `-1` for "none". On the device an index column
 //! is U32, and what `-1` becomes follows from the kernel that reads the entry:
@@ -222,7 +229,11 @@ pub(crate) enum Column {
     ChainOffsets,
     LiveRows,
     NextContext,
-    StateIndices,
+    StateBlocks,
+    CheckpointBlocks,
+    StateFrames,
+    TokenBlocks,
+    TokenFrames,
     TokenContext,
 }
 
@@ -252,14 +263,14 @@ impl Column {
 
     /// The elements of the column in a layout of `rows` rows and `tokens` tokens, for
     /// verifications of at most `drafts` drafts, a drafter's page table of `pages` pages a
-    /// row and a model that reads `history` ids before each token.
+    /// row, a model that reads `history` ids before each token and state blocks whose fields
+    /// span at most `frames` frames.
     const fn elements(
         self,
         rows: usize,
         tokens: usize,
         drafts: usize,
-        pages: usize,
-        history: usize,
+        (pages, history, frames): (usize, usize, usize),
     ) -> usize {
         match self {
             Self::InputIds
@@ -274,6 +285,7 @@ impl Column {
             | Self::EntrySteps
             | Self::DraftSlots
             | Self::NoSlots
+            | Self::TokenBlocks
             | Self::TokenCap => tokens,
             Self::QueryOffsets | Self::StateOffsets | Self::ChainOffsets => rows + 1,
             Self::Parameters => rows * PARAMETER_COLUMNS as usize,
@@ -283,7 +295,9 @@ impl Column {
             Self::Commit => rows * COMMIT_FIELDS,
             Self::LiveTokens | Self::LiveRows => 1,
             Self::Extras => tokens * drafts,
-            Self::Windows | Self::StateIndices => rows * (drafts + 1),
+            Self::Windows => rows * (drafts + 1),
+            Self::StateFrames => rows * frames,
+            Self::TokenFrames => tokens * frames,
             Self::DraftTokens
             | Self::DraftSteps
             | Self::ChainPositions
@@ -313,6 +327,9 @@ pub(crate) struct Layout {
     /// The ids before a token the model reads (`nn::family::TokenHistory::width`); zero for a
     /// model that reads no token ids.
     history: usize,
+    /// The most frames one state of a field spans (`CausalLmConfig::state_frames`); zero for a
+    /// model that keeps no recurrent state.
+    frames: usize,
     /// Each column's offset in the block, by the column's discriminant.
     offsets: [u64; Column::COUNT],
     /// The bytes of the block.
@@ -321,14 +338,13 @@ pub(crate) struct Layout {
 
 impl Layout {
     /// The layout of columns of `rows` rows and `tokens` tokens, for verifications of at most
-    /// `drafts` drafts, a drafter's page table of `pages` pages a row and a model that reads
-    /// `history` ids before each token.
+    /// `drafts` drafts, a drafter's page table of `pages` pages a row, a model that reads
+    /// `history` ids before each token and state fields of at most `frames` frames.
     pub(crate) fn new(
         rows: usize,
         tokens: usize,
         drafts: usize,
-        pages: usize,
-        history: usize,
+        (pages, history, frames): (usize, usize, usize),
     ) -> Self {
         let mut offsets = [0; Column::COUNT];
         let mut bytes = 0_u64;
@@ -336,7 +352,7 @@ impl Layout {
         for (offset, column) in offsets.iter_mut().zip(Column::iter()) {
             *offset = bytes;
 
-            let elements = column.elements(rows, tokens, drafts, pages, history) as u64;
+            let elements = column.elements(rows, tokens, drafts, (pages, history, frames)) as u64;
             bytes += (elements * column.element()).next_multiple_of(ALIGNMENT);
         }
 
@@ -346,14 +362,15 @@ impl Layout {
             drafts,
             pages,
             history,
+            frames,
             offsets,
             bytes,
         }
     }
 
     /// The layout that holds every bucket of `buckets`, for verifications of at most `drafts`
-    /// drafts, a drafter's page table of `pages` pages a row and a model that reads `history`
-    /// ids before each token.
+    /// drafts, a drafter's page table of `pages` pages a row, a model that reads `history`
+    /// ids before each token and state fields of at most `frames` frames.
     ///
     /// Each token of a verification is an attention row and a sampling row, so a verification
     /// bucket's row columns hold its tokens.
@@ -364,8 +381,7 @@ impl Layout {
     pub(crate) fn of<'a>(
         buckets: impl IntoIterator<Item = &'a Bucket>,
         drafts: u32,
-        pages: u32,
-        history: u32,
+        (pages, history, frames): (u32, u32, u32),
     ) -> Result<Self> {
         let (mut rows, mut tokens) = (0, 0);
         for bucket in buckets {
@@ -387,8 +403,7 @@ impl Layout {
             rows,
             tokens,
             drafts as usize,
-            pages as usize,
-            history as usize,
+            (pages as usize, history as usize, frames as usize),
         ))
     }
 
@@ -440,8 +455,7 @@ impl Layout {
             self.rows,
             self.tokens,
             self.drafts,
-            self.pages,
-            self.history,
+            (self.pages, self.history, self.frames),
         );
         let capacity = elements * column.element() as usize;
 
@@ -790,18 +804,12 @@ pub(crate) fn fill(
     }
     layout.put(block, Column::Checkpoints, &checkpoints)?;
 
-    // ---- What a row's slot continues from: its token ids and its verify slots ----
+    // ---- What a row's slot continues from: its token ids ----
 
     layout.put(
         block,
         Column::NextContext,
         &next_contexts(&offsets, layout.history() as u32),
-    )?;
-    let owned = layout.drafts as u32 + 1;
-    layout.put(
-        block,
-        Column::StateIndices,
-        &state_indices(&sampler_slots, slots, owned),
     )?;
 
     // ---- The commit: one row per call, the rest of the table inert ----
@@ -859,26 +867,144 @@ fn next_contexts(offsets: &[u32], width: u32) -> Vec<u32> {
     next
 }
 
-/// Each state row's slots of a stepwise state field whose requests own `owned` slots each
-/// (`nn::TokenBatch::state_indices`; module documentation, verify slots), `[homes, owned]`
-/// row-major, for a runner of `slots` request slots.
-///
-/// `homes` holds each row's home row (`slot_row` of its request slot), or [`NO_SLOT`] for a
-/// row on no slot, whose slots are all [`NO_SLOT`]. Column zero is the home row `h` and column
-/// `q` the row `slots + h · (owned − 1) + q − 1`: the rows past the home rows, `owned − 1` a
-/// request.
-pub(crate) fn state_indices(homes: &[u32], slots: u32, owned: u32) -> Vec<u32> {
-    let mut indices = Vec::with_capacity(homes.len() * owned as usize);
+/// The block of class `class` request slot `slot`'s table holds at `position` in the rank's
+/// device block table, as its first unit, and whether a batch may write it.
+fn block_of(tables: &BlockTables, slot: u32, class: u8, position: u32) -> Option<(u32, bool)> {
+    let (_, first, _) = tables.run(slot, class, position)?;
 
-    for &home in homes {
-        if home == NO_SLOT {
-            indices.extend(std::iter::repeat_n(NO_SLOT, owned as usize));
-            continue;
+    Some((first, tables.writable(slot, class, position)))
+}
+
+/// The frames of a block from its first unit `first`: `first` and the `frames − 1` units after
+/// it, or [`NO_SLOT`] each for a row that names no block.
+fn frames_of(first: u32, frames: usize) -> impl Iterator<Item = u32> {
+    (0..frames as u32).map(move |frame| match first {
+        NO_SLOT => NO_SLOT,
+        first => first + frame,
+    })
+}
+
+/// Writes into `block` the state columns of the batch `columns`, a token batch of a model that
+/// keeps a recurrent state, padded to `bucket` (module documentation, state blocks): each state
+/// row's live block and its checkpoint's block from the request's table of the state group,
+/// class `class` of the rank's `tables`, and in a verification the block each token keeps the
+/// state after it in. `page` is the state group's block size, which places a checkpoint, and
+/// `frames` the frames of a field a copy moves. A verification's state rows are its calls; any
+/// other batch's are its rows.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a row whose request's table holds no live block, a checkpoint or a
+/// verification's block, or holds one a batch may not write.
+pub(crate) fn fill_state(
+    layout: &Layout,
+    tables: &BlockTables,
+    (class, page, frames): (u8, u32, usize),
+    columns: &Columns,
+    verify: bool,
+    bucket: &Bucket,
+    block: &mut [u8],
+) -> Result<()> {
+    let rows = &columns.rows;
+    let bucket_rows = bucket.rows as usize;
+    let bucket_tokens = bucket.tokens as usize;
+    let refuse = |slot: u32, position: u32, what: &str| {
+        Error::Invalid(format!(
+            "request slot {slot} holds no writable {what} at position {position} of its state \
+             table"
+        ))
+    };
+    let writable = |slot: u32, position: u32, what: &str| -> Result<u32> {
+        match block_of(tables, slot, class, position) {
+            Some((first, true)) => Ok(first),
+            _ => Err(refuse(slot, position, what)),
         }
-        indices.push(home);
-        indices.extend((1..owned).map(|step| slots + home * (owned - 1) + step - 1));
+    };
+
+    let mut live = vec![NO_SLOT; bucket_rows];
+    let mut kept = vec![NO_SLOT; bucket_rows];
+    let mut token_blocks = vec![NO_SLOT; bucket_tokens];
+
+    // A verification's state rows are its calls, each over its row's tokens; any other batch's
+    // are its rows.
+    let state_rows: Vec<(usize, usize)> = if verify {
+        rows.calls
+            .iter()
+            .map(|call| call.rows.start as usize)
+            .enumerate()
+            .collect()
+    } else {
+        (0..rows.rows()).map(|row| (row, row)).collect()
+    };
+    for (index, row) in state_rows {
+        let Some(Ok(slot)) = columns.slots.get(row).copied().map(u32::try_from) else {
+            continue;
+        };
+        live[index] = writable(slot, crate::batch::cache::LIVE, "live block")?;
+
+        let checkpoint = columns.checkpoints.get(index).copied().unwrap_or(0);
+        if checkpoint > 0 {
+            // The block that holds the row's token `checkpoint − 1`.
+            let position = (checkpoint as u32 - 1) / page.max(1);
+            kept[index] = writable(slot, position, "checkpoint")?;
+        }
+
+        if verify {
+            let offset = |at: usize| {
+                rows.query_offsets
+                    .get(at)
+                    .map_or(0, |at| (*at).max(0) as usize)
+            };
+            let (first, last) = (offset(row), offset(row + 1).min(bucket_tokens));
+            for (ahead, token) in (first..last).enumerate() {
+                let position = crate::batch::cache::LIVE + 1 + ahead as u32;
+                token_blocks[token] = writable(slot, position, "verification's block")?;
+            }
+        }
     }
-    indices
+
+    let state_frames: Vec<u32> = live
+        .iter()
+        .flat_map(|&first| frames_of(first, frames))
+        .collect();
+    layout.put(block, Column::StateBlocks, &live)?;
+    layout.put(block, Column::CheckpointBlocks, &kept)?;
+    layout.put(block, Column::StateFrames, &state_frames)?;
+    if verify {
+        let token_frames: Vec<u32> = token_blocks
+            .iter()
+            .flat_map(|&first| frames_of(first, frames))
+            .collect();
+        layout.put(block, Column::TokenBlocks, &token_blocks)?;
+        layout.put(block, Column::TokenFrames, &token_frames)?;
+    }
+    Ok(())
+}
+
+/// Writes into `block` the state columns of an idle step of `bucket` (a capture's, a
+/// rehearsal's or a warm-up's forward): every state row and every token names no block
+/// ([`NO_SLOT`]), so the recurrent kernels read and write no request's state, and the step
+/// changes none.
+///
+/// # Errors
+///
+/// When the layout holds no state columns for the bucket.
+pub(crate) fn idle_state(
+    layout: &Layout,
+    frames: usize,
+    verify: bool,
+    bucket: &Bucket,
+    block: &mut [u8],
+) -> Result<()> {
+    let (rows, tokens) = (bucket.rows as usize, bucket.tokens as usize);
+    layout.put(block, Column::StateBlocks, &vec![NO_SLOT; rows])?;
+    layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; rows])?;
+    layout.put(block, Column::StateFrames, &vec![NO_SLOT; rows * frames])?;
+    if verify {
+        layout.put(block, Column::TokenBlocks, &vec![NO_SLOT; tokens])?;
+        layout.put(block, Column::TokenFrames, &vec![NO_SLOT; tokens * frames])?;
+    }
+    Ok(())
 }
 
 /// The columns of an idle step of `bucket`: a batch of the bucket's size whose rows address no

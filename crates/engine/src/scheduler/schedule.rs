@@ -1241,9 +1241,20 @@ impl Scheduler {
                 let each = self.kv.block_units(class, 0).unwrap_or(0);
                 let entries = blocks.end.saturating_sub(blocks.first);
                 held = held.saturating_add(entries.saturating_mul(each));
+                // The state group's live block and a verification's lie apart from its table's
+                // counted positions.
+                if self.state_class(request) == Some(class) {
+                    held = held.saturating_add(request.live.saturating_mul(each));
+                }
             }
         }
         held
+    }
+
+    /// The class of the state group of `request`'s model, when it keeps a recurrent state.
+    fn state_class(&self, request: &Request) -> Option<u8> {
+        let (class, _, _) = kv::state_shape(request, &self.groups)?;
+        u8::try_from(class).ok()
     }
 
     /// The admissions under way: waiting requests whose first round was submitted.
@@ -1453,11 +1464,10 @@ impl Scheduler {
     /// ends as migratable, but `id` itself while it runs alone; a block of the shortage's blocks,
     /// the region's cached blocks no request holds, is evicted by key until the region has room);
     /// and when the policy named no request and every running token request is short, the latest
-    /// of the lowest priority is preempted. A short state region, one checkpoint a unit, is
-    /// stated to the policy as `StateUnits` with its checkpoints no request holds. The request
-    /// then waits for the region's `available`
-    /// word to show the units it needs, and asks again; until its blocks arrive it is not
-    /// scheduled.
+    /// of the lowest priority is preempted. A recurrent state's blocks lie in the KV region
+    /// beside its pages, so its shortage is the region's. The request then waits for the
+    /// region's `available` word to show the units it needs, and asks again; until its blocks
+    /// arrive it is not scheduled.
     pub(super) fn preempt(&mut self, id: RequestId, region: u8) {
         let region = usize::from(region);
 

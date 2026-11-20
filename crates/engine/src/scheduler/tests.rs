@@ -143,7 +143,6 @@ fn layouts(count: usize) -> (runtime::Open, runtime::Opened) {
     let class = |units| Class {
         units,
         host: None,
-        state_in_slot: false,
         tensors: [0; 32],
         encoding: [0; 32],
     };
@@ -296,6 +295,8 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         keys: Vec::new(),
         spec_token_ids: Vec::new(),
         num_draft_tokens: 0,
+        live: 0,
+        live_asked: 0,
         num_encoded_inputs: 0,
         encodings: Vec::new(),
         unpinned: Vec::new(),
@@ -1001,6 +1002,7 @@ fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
             prefix_caching: true,
             host_tier: true,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            state_blocks: 1,
         }
     );
 
@@ -1024,6 +1026,7 @@ fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
             prefix_caching: true,
             host_tier: true,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            state_blocks: 1,
         }
     );
 }

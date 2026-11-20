@@ -387,7 +387,7 @@ impl StorageClient {
     /// `owner` is the name of a segmented storage that creates parts ([`Self::segmented`]): it
     /// releases what its own predecessor left under other keys, a part or the whole storage of
     /// its name, and leaves every other storage to its owner. The rank takes its segmented
-    /// storages one after another (every field's values, then the state units): one that
+    /// storages one after another (every field's values): one that
     /// creates a part must not release the parts of one taken after it, which that one would
     /// then create anew, losing what they held. `None` releases every untaken storage, as the
     /// whole storages a cache takes before its segmented ones do ([`Self::exclusive`]).
@@ -437,7 +437,7 @@ impl StorageClient {
     /// released first, so the quota has its room for the part ([`Self::release_untaken`]). Parts
     /// left unmapped (segments given back) create nothing, and the storages the rank has not
     /// taken yet include its other segmented storages' parts, which their owners take next (the
-    /// value planes' after the key planes', the state units' after the planes'): those stay.
+    /// value planes' after the key planes'): those stay.
     fn take_parts(
         &self,
         state: &mut State,
@@ -639,7 +639,7 @@ impl StorageClient {
     /// The kept layout's units are those each region serves, which its schedulers resize it to
     /// once the engine is promoted (`crate::process::epoch::promote`); until then each region
     /// holds what the response states. A device region that asks for no unit at `Open`, the memory
-    /// of the KV planes and the state units its ranks create once the session is open, serves its
+    /// of the KV planes its ranks create once the session is open, serves its
     /// capacity: the units past its reserved ones of the numbering `layout` states, the epoch's
     /// own (`kv_cache_config.max_tokens`, or what its share holds), within the numbering the
     /// buffer pool holds. An epoch of the same layout that shares the region with an epoch of

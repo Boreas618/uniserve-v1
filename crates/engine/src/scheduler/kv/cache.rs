@@ -635,12 +635,11 @@ impl Kv {
     }
 
     /// Whether blocks of `class` are KV pages: of a class with a block size that lies in the KV
-    /// region. A recurrent-state checkpoint lies in the state region, and the host KV cache takes
-    /// no checkpoint.
+    /// region, a recurrent state's checkpoints among them.
     fn is_page(&self, class: u8) -> bool {
         self.classes
             .get(usize::from(class))
-            .is_some_and(|stated| stated.units > 0 && !stated.state_in_slot)
+            .is_some_and(|stated| stated.units > 0)
     }
 }
 

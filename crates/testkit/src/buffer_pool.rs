@@ -568,7 +568,6 @@ mod tests {
             classes: vec![Class {
                 units: 1,
                 host: Some((3, 1)),
-                state_in_slot: false,
                 tensors: [0; 32],
                 encoding: [0; 32],
             }],

@@ -1473,6 +1473,8 @@ mod tests {
             keys: Vec::new(),
             spec_token_ids: Vec::new(),
             num_draft_tokens: 0,
+            live: 0,
+            live_asked: 0,
             num_encoded_inputs: 0,
             encodings: Vec::new(),
             unpinned: Vec::new(),
@@ -1558,14 +1560,12 @@ mod tests {
         let sized = |host| Class {
             units: 0,
             host,
-            state_in_slot: false,
             tensors: [0; 32],
             encoding: [0; 32],
         };
         let mut classes = vec![Class {
             units: 1,
             host: None,
-            state_in_slot: false,
             tensors: [0; 32],
             encoding: [0; 32],
         }];
@@ -2284,7 +2284,6 @@ mod tests {
         let class = |units, host| Class {
             units,
             host,
-            state_in_slot: false,
             tensors: [0; 32],
             encoding: [0; 32],
         };

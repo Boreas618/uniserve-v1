@@ -34,8 +34,8 @@ use std::sync::Arc;
 use crate::batch::ValidationResult;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
-    Batch, Columns, DraftWork, Extent, MediaRow, NewSlot, Phase, Row, Shape, StateCopy,
-    StateDirection, Variant, VisionRows,
+    Batch, Columns, DraftWork, Extent, MediaRow, NewSlot, Phase, Row, Shape, StateCopy, Variant,
+    VisionRows,
 };
 use proto::module::commit::{self, COMMIT_FIELDS};
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE};
@@ -44,7 +44,7 @@ use proto::request::{
 };
 
 use super::group::variants;
-use super::kv::{kept_for, restored, state_position};
+use super::kv::{kept_for, restored};
 use super::{Capacity, Request, Scheduler};
 
 /// The sampler's parameter columns of one row.
@@ -376,26 +376,11 @@ impl Scheduler {
 
         // The optional columns: each stays empty until a row needs it.
         put(&mut columns.checkpoints, calls, vec![checkpoint], 0);
+        // A restore copies the checkpoint into the request's live block before the forward; a
+        // kept boundary is written by the forward itself into its block, which the row's
+        // `checkpoints` entry names.
         if let Some(position) = restore {
-            // Every restore runs before the forward, so it precedes every checkpoint.
-            let at = columns
-                .state_copies
-                .iter()
-                .position(|copy| copy.direction == StateDirection::Keep)
-                .unwrap_or(columns.state_copies.len());
-            let copy = StateCopy {
-                slot,
-                position,
-                direction: StateDirection::Restore,
-            };
-            columns.state_copies.insert(at, copy);
-        }
-        if let (Some(boundary), Some(block)) = (keep, state_block(capacity)) {
-            columns.state_copies.push(StateCopy {
-                slot,
-                position: state_position(boundary, block),
-                direction: StateDirection::Keep,
-            });
+            columns.state_copies.push(StateCopy { slot, position });
         }
         put(
             &mut columns.drafts,
@@ -948,7 +933,7 @@ mod tests {
     use crate::batch::philox::{DrawAddress, request_sampling_key};
     use crate::batch::{
         Batch, BatchId, Columns, DraftWork, Extent, MediaRow, NewSlot, Phase, Row, Shape,
-        StateCopy, StateDirection, Variant, VisionRows,
+        StateCopy, Variant, VisionRows,
     };
     use proto::config::{BlockConfig, BlockDistribution};
     use proto::module::commit::{self, COMMIT_FIELDS};
@@ -1071,6 +1056,8 @@ mod tests {
             keys: Vec::new(),
             spec_token_ids: Vec::new(),
             num_draft_tokens: 0,
+            live: 0,
+            live_asked: 0,
             num_encoded_inputs: 0,
             encodings: Vec::new(),
             unpinned: Vec::new(),
@@ -1752,9 +1739,9 @@ mod tests {
     }
 
     /// The first row on a slot that continues from a cached prefix restores the checkpoint its
-    /// prefix ends at, and a row keeps the state at the boundary it reaches: a prompt chunk at
-    /// its last block boundary, a decode only at a multiple of the state interval. Each names
-    /// the checkpoint by the position of the block that ends at its boundary.
+    /// prefix ends at, naming it by the position of the block that ends at its boundary, and a
+    /// row keeps the state at the boundary it reaches: a prompt chunk at its last block
+    /// boundary, a decode only at a multiple of the state interval.
     #[test]
     fn a_state_group_restores_a_resumed_prefix_and_keeps_the_boundary_it_reaches() {
         let mut scheduler = scheduler(&[(CacheGroupKind::State, BLOCK)]);
@@ -1767,21 +1754,9 @@ mod tests {
         let mut batch = batch(Phase::Prefill);
         assert!(scheduler.push_token_rows(&mut batch, RequestId(1), Phase::Prefill, 8));
         assert!(scheduler.push_token_rows(&mut batch, RequestId(2), Phase::Prefill, 2));
-        let copy = |slot, position, direction| StateCopy {
-            slot,
-            position,
-            direction,
-        };
+        let copy = |slot, position| StateCopy { slot, position };
         assert_eq!(batch.columns.checkpoints, vec![16, 0]);
-        assert_eq!(
-            batch.columns.state_copies,
-            vec![
-                copy(1, 1, StateDirection::Restore),
-                copy(2, 0, StateDirection::Restore),
-                copy(1, 3, StateDirection::Keep),
-            ],
-            "every restore before every checkpoint"
-        );
+        assert_eq!(batch.columns.state_copies, vec![copy(1, 1), copy(2, 0)]);
         scheduler.seal(&mut batch).unwrap();
 
         // A slot that holds the state restores nothing.
@@ -1791,10 +1766,8 @@ mod tests {
             Phase::Prefill,
             8,
         );
-        assert_eq!(
-            held.columns.state_copies,
-            vec![copy(3, 3, StateDirection::Keep)]
-        );
+        assert_eq!(held.columns.checkpoints, vec![16]);
+        assert!(held.columns.state_copies.is_empty());
 
         // A decode keeps the state at 256, the default interval, and not at 260.
         let decode = |scheduler: &mut Scheduler, id, at: u32| {
@@ -1804,10 +1777,7 @@ mod tests {
         };
         let kept = decode(&mut scheduler, 4, 255);
         assert_eq!(kept.columns.checkpoints, vec![256]);
-        assert_eq!(
-            kept.columns.state_copies,
-            vec![copy(4, 63, StateDirection::Keep)]
-        );
+        assert!(kept.columns.state_copies.is_empty());
         let passed = decode(&mut scheduler, 5, 259);
         assert!(passed.columns.checkpoints.is_empty() && passed.columns.state_copies.is_empty());
 

@@ -197,10 +197,10 @@ impl Server {
     ///
     /// The pages of each pair of regions are copied by what the importer's ranks state of them.
     /// An attention class its layout states is resharded by heads between the two layouts
-    /// ([`handoff::spans`]). A class it does not state, the recurrent-state checkpoints of the
-    /// state region, is copied unit by unit from the lender's rank of the same part, which holds
-    /// the same partition of the state when the two replicas share their layout; another count
-    /// of ranks, or units of other sizes, refuse the import.
+    /// ([`handoff::spans`]). A class it does not state, a recurrent state's blocks of several
+    /// units in the KV region, is copied unit by unit from the lender's rank of the same part,
+    /// which holds the same partition of the state when the two replicas share their layout;
+    /// another count of ranks, or units of other sizes, refuse the import.
     fn import_tasks(
         &self,
         session: &Session,

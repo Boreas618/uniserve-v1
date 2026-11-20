@@ -874,6 +874,7 @@ impl Scheduler {
             request.placement = [None; Phase::COUNT];
             request.attachments.clear();
             request.blocks.clear();
+            (request.live, request.live_asked) = (0, 0);
             request.num_cached_tokens = 0;
             request.num_host_tokens = 0;
             request.num_encoded_inputs = 0;

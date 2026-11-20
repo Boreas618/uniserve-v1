@@ -13,9 +13,7 @@
 
 use engine::batch::cache::CacheGroupKind;
 use engine::batch::philox::request_sampling_key;
-use engine::batch::{
-    Batch, DraftWork, NewSlot, Phase, Row, StateCopy, StateDirection, Variant, VisionRows,
-};
+use engine::batch::{Batch, DraftWork, NewSlot, Phase, Row, StateCopy, Variant, VisionRows};
 use proto::module::commit::{COMMIT_FIELDS, column, mode};
 use proto::request::{GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
@@ -484,16 +482,8 @@ fn a_recurrent_state_is_kept_at_block_boundaries_and_restored_where_a_prefix_end
     harness.settle(100);
 
     let prefill = harness.batches_of_phase(first, Phase::Prefill).remove(0);
-    let slot = prefill.columns.rows.calls[0].slot;
     assert_eq!(prefill.columns.checkpoints, [8]);
-    assert_eq!(
-        prefill.columns.state_copies,
-        [StateCopy {
-            slot,
-            position: 1,
-            direction: StateDirection::Keep
-        }]
-    );
+    assert!(prefill.columns.state_copies.is_empty());
     for decode in harness.batches_of_phase(first, Phase::Decode) {
         assert!(decode.columns.checkpoints.iter().all(|kept| *kept == 0));
         assert!(decode.columns.state_copies.is_empty());
@@ -510,11 +500,7 @@ fn a_recurrent_state_is_kept_at_block_boundaries_and_restored_where_a_prefix_end
     assert_eq!(prefill.columns.rows.cache_positions, [8, 9]);
     assert_eq!(
         prefill.columns.state_copies,
-        [StateCopy {
-            slot,
-            position: 1,
-            direction: StateDirection::Restore
-        }]
+        [StateCopy { slot, position: 1 }]
     );
     assert!(prefill.columns.checkpoints.iter().all(|kept| *kept == 0));
 }

@@ -178,7 +178,6 @@ fn operations() -> Vec<DataOperation> {
         DataOperation::Sleep,
         DataOperation::SuspendGraphs,
         DataOperation::RestoreGraphs,
-        DataOperation::SetKernels,
         DataOperation::ReserveServing,
         DataOperation::CommitExperts { order },
         DataOperation::ServingOrder,

@@ -241,7 +241,8 @@ impl Model for DeepseekV41 {
         let mut h = self.streams.expand(&embedded)?;
         drop(embedded);
 
-        // The state pool and each request's row of it (`past`), written in place.
+        // The state's frames of the base's pool and each request's block of them (`past`),
+        // written in place.
         let (slots, state) = batch.state.state.split();
         let mut step = Step {
             lent: Lent {

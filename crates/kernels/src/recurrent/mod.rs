@@ -2,10 +2,10 @@
 //! block of channels of a row, and the gated delta rule, one Triton program a block of value
 //! columns of one head of a row, in its recurrent form or its chunked form.
 //!
-//! Both programs keep one slot per request: a convolution of any dilation, with or without its
-//! SiLU, over a window that is its history, and a rule over states of key rows or of value rows. A
-//! call of a deployment whose requests own several slots is refused here; a package covers it by
-//! registering a kernel at the operator.
+//! Both programs address a row's state as a block of the field's view of the cache's pool, at
+//! `block · frame_elements` of a `[frames, frame_elements]` view: a convolution of any dilation,
+//! with or without its SiLU, over a window that is its history, and a rule over states of key rows
+//! or of value rows.
 
 use ops::compute::{self, Arg, File, Source, Value};
 use ops::recurrent::{
@@ -52,15 +52,16 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.kernel::<GatedDeltaRule, _>(crate::PACKAGE, "", GatedDeltaRuleTriton);
 }
 
-/// The rows of a batch, its four columns checked against each other.
+/// The rows of a batch, its five columns checked against each other.
 fn batch_rows(operator: &'static str, rows: &RowColumns) -> Result<u64> {
     rows.seq_lens.require_rank(operator, 1)?;
     let count = rows.seq_lens.dim(0);
     for (name, view, length) in [
         ("query_offsets", &rows.query_offsets, count + 1),
         ("seq_lens", &rows.seq_lens, count),
-        ("slots", &rows.slots, count),
+        ("blocks", &rows.blocks, count),
         ("checkpoints", &rows.checkpoints, count),
+        ("checkpoint_blocks", &rows.checkpoint_blocks, count),
     ] {
         view.require_shape(operator, &[length])
             .and_then(|()| view.require_row(operator, DType::U32, length))
@@ -75,89 +76,70 @@ fn batch_rows(operator: &'static str, rows: &RowColumns) -> Result<u64> {
     Ok(count)
 }
 
-/// Checks that `buffer` is `[slots, dims…]` of `dtype`, contiguous, and returns its slot count.
-fn buffer(
-    operator: &'static str,
-    name: &str,
-    buffer: &Operand,
-    dtype: DType,
-    dims: &[u64],
-) -> Result<u64> {
-    let refuse =
-        |problem: String| Error::argument(operator, format!("the {name} buffer {problem}"));
-    if buffer.dtype != dtype {
+/// Checks that `state` is a field's view of the pool, `[frames, frame_elements]` of `dtype`,
+/// contiguous, whose blocks each hold `elements` elements of one state, and returns the block
+/// stride, `frame_elements`.
+fn state_view(operator: &'static str, state: &Operand, dtype: DType, elements: u64) -> Result<u64> {
+    let refuse = |problem: String| Error::argument(operator, format!("the state view {problem}"));
+    if state.dtype != dtype {
         return Err(refuse(format!(
             "holds {}, not {}",
-            ops::abi::name(buffer.dtype),
+            ops::abi::name(state.dtype),
             ops::abi::name(dtype)
         )));
     }
-    let slot_dims = buffer.dims().iter().skip(1).map(|&dim| dim as u64);
-    if buffer.rank() != dims.len() + 1 || !slot_dims.eq(dims.iter().copied()) {
+    if state.rank() != 2 || !state.is_row_major() {
         return Err(refuse(format!(
-            "is {:?}, [slots, {dims:?}] expected",
-            buffer.dims()
+            "is {:?}, a contiguous [frames, frame_elements] expected",
+            state.dims()
         )));
     }
-    if !buffer.is_row_major() {
-        return Err(refuse("is not contiguous".to_owned()));
+    let (frames, stride) = (state.dim(0), state.dim(1));
+    // A block's state runs over the frames from its first: the view holds at least one.
+    if stride == 0 || frames * stride < elements {
+        return Err(refuse(format!(
+            "of {frames} frames of {stride} elements holds no state of {elements} elements"
+        )));
     }
-    Ok(buffer.dim(0))
+    Ok(stride)
 }
 
-/// The trail operand of a launch and the flag the program tests: the buffer, or the state buffer
-/// itself and a cleared flag when the batch keeps none, which the program then never writes.
-fn trail_operand<'a>(trail: Option<&'a Operand>, state: &'a Operand) -> (&'a Operand, i32) {
-    match trail {
-        Some(trail) => (trail, 1),
-        None => (state, 0),
+/// The token blocks operand of a launch and the flag the program tests: the column, or the blocks
+/// column itself and a cleared flag when the batch keeps no state after each token, which the
+/// program then never reads.
+fn token_blocks_operand<'a>(
+    token_blocks: Option<&'a Operand>,
+    rows: &'a RowColumns,
+) -> (&'a Operand, i32) {
+    match token_blocks {
+        Some(token_blocks) => (token_blocks, 1),
+        None => (&rows.blocks, 0),
     }
 }
 
-/// Checks that the trail, when the batch keeps one, is a contiguous buffer of `dims` with a row for
-/// every one of the batch's `tokens`.
-fn check_trail(
+/// Checks that the token blocks column, when the batch keeps one, names a block for each of its
+/// `tokens`.
+fn check_token_blocks(
     operator: &'static str,
-    trail: Option<&Operand>,
-    dtype: DType,
-    dims: &[u64],
+    token_blocks: Option<&Operand>,
     tokens: u64,
 ) -> Result<()> {
-    let Some(trail) = trail else {
+    let Some(token_blocks) = token_blocks else {
         return Ok(());
     };
-    let rows = buffer(operator, "trail", trail, dtype, dims)?;
-    if rows < tokens {
-        return Err(Error::argument(
-            operator,
-            format!("a trail of {rows} rows for a batch of {tokens} tokens"),
-        ));
-    }
-    Ok(())
-}
-
-/// Refuses a call this package's program does not compute, naming what it lacks.
-fn unsupported(operator: &'static str, reason: &str) -> Error {
-    Error::Unsupported {
-        operation: operator,
-        reason: reason.to_owned(),
-    }
+    token_blocks
+        .require_shape(operator, &[tokens])
+        .and_then(|()| token_blocks.require_row(operator, DType::U32, tokens))
+        .map_err(|error| Error::argument(operator, format!("token_blocks: {error}")))
 }
 
 /// `causal_conv1d` on its Triton program: the convolution of any dilation, with or without its
-/// SiLU, over a slot's last inputs.
+/// SiLU, over a block's last inputs.
 struct CausalConv1dTriton;
 
 impl Kernel<CausalConv1d> for CausalConv1dTriton {
     fn launch(&self, args: CausalConv1dArgs) -> Result<()> {
         const NAME: &str = "causal_conv1d";
-
-        if args.slots.is_some() || args.stepwise {
-            return Err(unsupported(
-                NAME,
-                "the built-in program keeps one window of the history per request",
-            ));
-        }
 
         let dtype = args.x.dtype;
         args.x.require_rank(NAME, 2)?;
@@ -195,18 +177,10 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
         args.weight.require_shape(NAME, &[channels, width])?;
         args.weight.require_row(NAME, dtype, width)?;
 
-        // A window is the history alone, `(K − 1) · dilation` inputs: one slot per request.
+        // A block's window is the history, `(K − 1) · dilation` inputs.
         let history = (width - 1) * u64::from(args.dilation);
-        let dims = [history, channels];
-        let slots = buffer(NAME, "state", &args.state, dtype, &dims)?;
-        let kept = buffer(NAME, "checkpoint", &args.checkpoint, dtype, &dims)?;
-        if kept != slots {
-            return Err(Error::argument(
-                NAME,
-                format!("{kept} checkpoint slots for {slots} state slots"),
-            ));
-        }
-        check_trail(NAME, args.trail.as_ref(), dtype, &dims, tokens)?;
+        let block_stride = state_view(NAME, &args.state, dtype, history * channels)?;
+        check_token_blocks(NAME, args.token_blocks.as_ref(), tokens)?;
         let row_stride = args.x.stride(0);
         if row_stride > i32::MAX as u64 || tokens * channels > i32::MAX as u64 {
             return Err(Error::argument(
@@ -228,13 +202,14 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
                 ("out_ptr", pointer(dtype, true)),
                 ("offsets_ptr", Value::of("*i32")),
                 ("seq_lens_ptr", Value::of("*i32")),
-                ("slots_ptr", Value::of("*i32")),
+                ("blocks_ptr", Value::of("*i32")),
                 ("checkpoints_ptr", Value::of("*i32")),
+                ("checkpoint_blocks_ptr", Value::of("*i32")),
+                ("token_blocks_ptr", Value::of("*i32")),
                 ("state_ptr", pointer(dtype, true)),
-                ("checkpoint_ptr", pointer(dtype, true)),
-                ("trail_ptr", pointer(dtype, true)),
                 ("x_row_stride", Value::of("i32")),
-                ("trailing", Value::of("i32")),
+                ("block_stride", Value::of("i64")),
+                ("per_token", Value::of("i32")),
                 ("CHANNELS", channels.into()),
                 ("WIDTH", width.into()),
                 ("DILATION", u64::from(args.dilation).into()),
@@ -246,7 +221,8 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
             ],
         )?;
 
-        let (trail, trailing) = trail_operand(args.trail.as_ref(), &args.state);
+        let (token_blocks, per_token) =
+            token_blocks_operand(args.token_blocks.as_ref(), &args.rows);
         compute::launch(
             &module,
             LaunchGrid::new([channels.div_ceil(block), rows, 1])?,
@@ -256,32 +232,26 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
                 Arg::Write(&args.out),
                 Arg::Read(&args.rows.query_offsets),
                 Arg::Read(&args.rows.seq_lens),
-                Arg::Read(&args.rows.slots),
+                Arg::Read(&args.rows.blocks),
                 Arg::Read(&args.rows.checkpoints),
+                Arg::Read(&args.rows.checkpoint_blocks),
+                Arg::Read(token_blocks),
                 Arg::Write(&args.state),
-                Arg::Write(&args.checkpoint),
-                Arg::Write(trail),
                 Arg::I32(row_stride as i32),
-                Arg::I32(trailing),
+                Arg::I64(block_stride as i64),
+                Arg::I32(per_token),
             ],
         )
     }
 }
 
-/// `gated_delta_rule` on its Triton program, over states of key rows or of value rows in one slot
-/// per request.
+/// `gated_delta_rule` on its Triton program, over states of key rows or of value rows in blocks of
+/// the pool.
 struct GatedDeltaRuleTriton;
 
 impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
     fn launch(&self, args: GatedDeltaRuleArgs) -> Result<()> {
         const NAME: &str = "gated_delta_rule";
-
-        if args.slots.is_some() {
-            return Err(unsupported(
-                NAME,
-                "the built-in program advances one state per request",
-            ));
-        }
 
         let dtype = args.query.dtype;
         if !matches!(dtype, DType::BF16 | DType::F16 | DType::F32) {
@@ -365,22 +335,15 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
             StateAxes::KeyValue => [value_heads, key_dim, value_dim],
             StateAxes::ValueKey => [value_heads, value_dim, key_dim],
         };
-        let slots = buffer(NAME, "state", &args.state, DType::F32, &dims)?;
-        let kept = buffer(NAME, "checkpoint", &args.checkpoint, DType::F32, &dims)?;
-        if kept != slots {
+        let block_stride = state_view(NAME, &args.state, DType::F32, dims.iter().product())?;
+        if args.token_blocks.is_some() && args.form != Form::Recurrent {
             return Err(Error::argument(
                 NAME,
-                format!("{kept} checkpoint slots for {slots} state slots"),
-            ));
-        }
-        if args.trail.is_some() && args.form != Form::Recurrent {
-            return Err(Error::argument(
-                NAME,
-                "the chunked rule holds no state between its tokens, so it keeps no trail"
+                "the chunked rule holds no state between its tokens, so it keeps none after each"
                     .to_owned(),
             ));
         }
-        check_trail(NAME, args.trail.as_ref(), DType::F32, &dims, tokens)?;
+        check_token_blocks(NAME, args.token_blocks.as_ref(), tokens)?;
         if row_stride * tokens > i32::MAX as u64 || gate_stride * tokens > i32::MAX as u64 {
             return Err(Error::argument(
                 NAME,
@@ -408,16 +371,17 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
                 ("dt_bias_ptr", pointer(dtype, false)),
                 ("offsets_ptr", Value::of("*i32")),
                 ("seq_lens_ptr", Value::of("*i32")),
-                ("slots_ptr", Value::of("*i32")),
+                ("blocks_ptr", Value::of("*i32")),
                 ("checkpoints_ptr", Value::of("*i32")),
+                ("checkpoint_blocks_ptr", Value::of("*i32")),
+                ("token_blocks_ptr", Value::of("*i32")),
                 ("state_ptr", pointer(DType::F32, true)),
-                ("checkpoint_ptr", pointer(DType::F32, true)),
-                ("trail_ptr", pointer(DType::F32, true)),
                 ("out_ptr", pointer(dtype, true)),
                 ("row_stride", Value::of("i32")),
                 ("gate_stride", Value::of("i32")),
+                ("block_stride", Value::of("i64")),
                 ("scale", Value::of("fp32")),
-                ("trailing", Value::of("i32")),
+                ("per_token", Value::of("i32")),
                 ("KEY_HEADS", key_heads.into()),
                 ("VALUE_HEADS", value_heads.into()),
                 ("KEY_DIM", key_dim.into()),
@@ -430,7 +394,8 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
             ],
         )?;
 
-        let (trail, trailing) = trail_operand(args.trail.as_ref(), &args.state);
+        let (token_blocks, per_token) =
+            token_blocks_operand(args.token_blocks.as_ref(), &args.rows);
         compute::launch(
             &module,
             LaunchGrid::new([value_dim / block, value_heads, rows])?,
@@ -444,16 +409,17 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
                 Arg::Read(&args.dt_bias),
                 Arg::Read(&args.rows.query_offsets),
                 Arg::Read(&args.rows.seq_lens),
-                Arg::Read(&args.rows.slots),
+                Arg::Read(&args.rows.blocks),
                 Arg::Read(&args.rows.checkpoints),
+                Arg::Read(&args.rows.checkpoint_blocks),
+                Arg::Read(token_blocks),
                 Arg::Write(&args.state),
-                Arg::Write(&args.checkpoint),
-                Arg::Write(trail),
                 Arg::Write(&args.out),
                 Arg::I32(row_stride as i32),
                 Arg::I32(gate_stride as i32),
+                Arg::I64(block_stride as i64),
                 Arg::F32(scale),
-                Arg::I32(trailing),
+                Arg::I32(per_token),
             ],
         )
     }

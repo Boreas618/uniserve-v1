@@ -110,6 +110,11 @@ pub(crate) struct Request {
     pub spec_token_ids: Vec<u32>,
     /// Tokens the draft group has computed.
     pub num_draft_tokens: u32,
+    /// The blocks of the state group the request's owner holds from `crate::batch::cache::LIVE`
+    /// on, its live block first and then a verification's, for a model that keeps a recurrent
+    /// state; and how many of them it asked for, held or not.
+    pub live: u32,
+    pub live_asked: u32,
     /// Images whose encoding is placed.
     pub num_encoded_inputs: u32,
     /// The key of each encoder output, and the position the scheduler named for it in the
@@ -303,6 +308,8 @@ impl Request {
             keys: Vec::new(),
             spec_token_ids: Vec::new(),
             num_draft_tokens: 0,
+            live: 0,
+            live_asked: 0,
             num_encoded_inputs: 0,
             encodings: Vec::new(),
             unpinned: Vec::new(),

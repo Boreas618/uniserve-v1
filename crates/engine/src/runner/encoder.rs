@@ -570,10 +570,10 @@ impl Forward for EncoderRunner {
             token_history: None,
             state_offsets: None,
             state_lens: None,
-            state_slots: None,
+            state_blocks: None,
             checkpoints: None,
-            state_indices: None,
-            num_accepted: None,
+            checkpoint_blocks: None,
+            token_blocks: None,
         };
 
         let ids = self.column(IDS, tokens, DType::U32)?;

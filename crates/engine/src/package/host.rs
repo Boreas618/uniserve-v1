@@ -28,8 +28,8 @@ use tensor::{DType, Device, Shape, Tensor};
 use uniserve::abi;
 
 use crate::memory::cache::Blocks;
-use crate::memory::context::{Extent, StateField};
-use crate::runner::model::{Buffers, StateBuffers};
+use crate::memory::context::StateField;
+use crate::runner::model::StateViews;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
 
 /// The batch's count of live tokens as a routed block of a rank at `mesh` reads it: a member of
@@ -190,7 +190,7 @@ pub(crate) struct TensorHost {
     requests: Vec<Record>,
     /// The buffers of the overwritten contexts, lent for one forward alone, and how each
     /// context lies in them ([`TensorHost::lend_step`]).
-    state: Option<LentBuffers>,
+    state: Option<*const StateViews>,
     overwritten: Vec<Overwritten>,
     /// The modules the package's kernels asked for (`Host::module`), by the handle each was
     /// responded with: a launch names one of them.
@@ -337,20 +337,20 @@ fn fused_key(up_gate: &str, table: &str) -> String {
     format!("{up_gate}.{table}")
 }
 
-/// The buffer of the field `index`, named `name`, of layer `layer` of `buffers`, one kind of
-/// buffer of every layer of the overwritten contexts.
-fn field_buffer<'b>(
-    buffers: &'b StateBuffers,
+/// The view of the field `index`, named `name`, of layer `layer` of `views`, the views of every
+/// layer of the overwritten contexts.
+fn field_view<'b>(
+    views: &'b StateViews,
     layer: usize,
     (index, name): (usize, &str),
 ) -> Result<&'b Tensor, String> {
-    buffers
+    views
         .get(layer)
         .and_then(|fields| fields.get(index))
         .ok_or_else(|| {
             format!(
-                "field {name} of layer {layer} was asked for, and the buffers hold {} layers",
-                buffers.len()
+                "field {name} of layer {layer} was asked for, and the views hold {} layers",
+                views.len()
             )
         })
 }
@@ -382,18 +382,6 @@ pub(crate) type Shaped = (Vec<usize>, DType);
 
 pub(crate) type Keys = BTreeMap<String, BTreeMap<usize, (Vec<usize>, DType)>>;
 
-/// The buffers of the overwritten contexts lent to the forward in progress, as [`Buffers`]
-/// holds them, with their lifetime erased for the call ([`TensorHost::lend_step`]).
-type LentBuffers = (
-    *const StateBuffers,
-    *const StateBuffers,
-    Option<*const StateBuffers>,
-);
-
-/// One field of one layer of an overwritten context as a kernel is lent it: its live buffer,
-/// the buffer its checkpoints go to and the trail of a batch that keeps one.
-type FieldBuffers<'a> = (&'a Tensor, &'a Tensor, Option<&'a Tensor>);
-
 /// Where one overwritten context lies in the buffers a forward is lent: the handle of the half
 /// the package writes it through, the first of the buffers' layers that are its own, and the
 /// names of each layer's fields in their order.
@@ -410,6 +398,12 @@ pub(crate) const MATRICES: &str = "recurrent";
 /// The fields a ring of raw index keys is kept in: the keys and their rotary coordinates.
 pub(crate) const RING_KEYS: &str = "index_ring";
 pub(crate) const RING_POSITIONS: &str = "index_ring_positions";
+
+/// The I32 lanes a ring's coordinate row of `axes` rotary axes takes: the axes padded to a power
+/// of two, so a frame of the pool holds whole rows.
+pub(crate) fn ring_lanes(axes: usize) -> usize {
+    axes.max(1).next_power_of_two()
+}
 
 /// The order of a delta rule's matrix axes a call states ([`uniserve::ops::axes`]).
 fn state_axes(code: u64) -> Result<StateAxes, String> {
@@ -1141,20 +1135,14 @@ impl TensorHost {
         &mut self,
         batch: &TokenBatch,
         ((present, pages), exchange): ((u32, &Blocks), Option<&ExpertExchange>),
-        (state, overwritten): (Option<Buffers<'_>>, Vec<Overwritten>),
+        (state, overwritten): (Option<&StateViews>, Vec<Overwritten>),
         select: &mut Select<'_>,
     ) {
         self.launched = 0;
         self.batch = Some(std::ptr::from_ref(batch));
         self.pages = Some((present, std::ptr::from_ref(pages)));
         self.exchange = exchange.map(std::ptr::from_ref);
-        self.state = state.map(|(live, checkpoint, trail)| {
-            (
-                std::ptr::from_ref(live),
-                std::ptr::from_ref(checkpoint),
-                trail.map(std::ptr::from_ref),
-            )
-        });
+        self.state = state.map(std::ptr::from_ref);
         self.overwritten = overwritten;
         // SAFETY: the lifetime is erased for the duration the caller guarantees.
         self.select = Some(unsafe {
@@ -1395,22 +1383,20 @@ impl TensorHost {
         self.rows.and_then(|(_, kept)| kept)
     }
 
-    /// The batch lent to the forward in progress and the buffers of field `field` of layer
-    /// `layer` of the overwritten context the package writes through `present`: its live
-    /// buffer, the buffer its checkpoints go to and the trail of a batch that keeps one.
+    /// The batch lent to the forward in progress and the view of field `field` of layer `layer`
+    /// of the overwritten context the package writes through `present`: the field's frames of
+    /// the cache's pool, in which the batch's state columns name each row's blocks.
     fn recurrent(
         &self,
         present: u32,
         layer: u64,
         field: &str,
-    ) -> Result<(&TokenBatch, FieldBuffers<'_>), String> {
+    ) -> Result<(&TokenBatch, &Tensor), String> {
         let batch = self.step()?;
         // SAFETY: set by `lend_step` for the duration of the forward in progress.
-        let (live, checkpoint, trail) = self
+        let views = self
             .state
-            .map(|(live, checkpoint, trail)| unsafe {
-                (&*live, &*checkpoint, trail.map(|trail| &*trail))
-            })
+            .map(|views| unsafe { &*views })
             .ok_or_else(|| "a forward lent no overwritten context".to_owned())?;
         let context = self
             .overwritten
@@ -1424,15 +1410,7 @@ impl TensorHost {
             .ok_or_else(|| format!("the overwritten context keeps no field `{field}`"))?;
 
         let layer = context.first + layer as usize;
-        let buffer = |buffers| field_buffer(buffers, layer, (index, field));
-        Ok((
-            batch,
-            (
-                buffer(live)?,
-                buffer(checkpoint)?,
-                trail.map(buffer).transpose()?,
-            ),
-        ))
+        Ok((batch, field_view(views, layer, (index, field))?))
     }
 
     /// The runner's selection lent to the forward in progress.
@@ -2361,16 +2339,35 @@ impl TensorHost {
                     Argument::Read(_past),
                     Argument::Write(present),
                     Argument::Integer(layer),
-                    ..,
+                    Argument::Integer(_),
+                    Argument::Integer(_),
+                    Argument::Integer(width),
+                    Argument::Integer(_),
+                    Argument::Integer(axes),
                     Argument::Output,
                     Argument::Output,
                 ],
             ) => {
-                // The ring's live keys and their coordinates, which the forward reads and writes.
-                let (_, (keys, _, _)) = self.recurrent(*present, *layer, RING_KEYS)?;
-                let keys = keys.clone();
-                let (_, (positions, _, _)) = self.recurrent(*present, *layer, RING_POSITIONS)?;
-                let positions = positions.clone();
+                // The ring's keys and their coordinates over the cache's pool, which the forward
+                // reads and writes at its rows' blocks: each view `[frames, frame_elements]` as
+                // `[frames, rows a frame holds, row]`, so a request's ring starts at row
+                // `block · rows a frame holds` of the flattened rows. A coordinate row holds the
+                // axes padded to a power of two, which a frame holds whole.
+                let rows = |view: &Tensor, width: usize| -> Result<Tensor, String> {
+                    let width = width.max(1);
+                    let (frames, elements) = (view.dims()[0], view.dims()[1]);
+                    if !elements.is_multiple_of(width) {
+                        return Err(format!(
+                            "{key}: a frame of {elements} elements holds no whole rows of {width}"
+                        ));
+                    }
+                    view.reshape((frames, elements / width, width))
+                        .map_err(|error| format!("{key}: {error}"))
+                };
+                let (_, keys) = self.recurrent(*present, *layer, RING_KEYS)?;
+                let keys = rows(&keys.clone(), *width as usize)?;
+                let (_, positions) = self.recurrent(*present, *layer, RING_POSITIONS)?;
+                let positions = rows(&positions.clone(), ring_lanes(*axes as usize))?;
 
                 Ok(vec![
                     self.tensors.adopt(Slot::Bound(keys)),
@@ -3906,19 +3903,17 @@ impl Host for ShapeHost {
                     ..,
                 ],
             ) => {
-                let (capacity, group) = (*capacity as usize, *group as usize);
+                let (capacity, _) = (*capacity as usize, *group);
                 let element = dtype(*code as u32)?;
-                let rows = Extent::Ring { group };
+                let lanes = ring_lanes(*axes as usize);
                 for (name, dims, element) in [
                     (RING_KEYS, vec![capacity, *width as usize], element),
-                    (RING_POSITIONS, vec![capacity, *axes as usize], DType::I32),
+                    (RING_POSITIONS, vec![capacity, lanes], DType::I32),
                 ] {
                     let field = StateField {
                         name,
                         dtype: element,
                         dims,
-                        stepwise: false,
-                        extent: rows,
                     };
                     self.write_state(*present, *layer, field)?;
                 }
@@ -3926,8 +3921,7 @@ impl Host for ShapeHost {
                 Ok(vec![
                     self.tensors
                         .adopt((vec![1, capacity, *width as usize], element)),
-                    self.tensors
-                        .adopt((vec![1, capacity, *axes as usize], DType::I32)),
+                    self.tensors.adopt((vec![1, capacity, lanes], DType::I32)),
                 ])
             }
 
@@ -4108,8 +4102,6 @@ impl Host for ShapeHost {
                     name: WINDOW,
                     dtype: element,
                     dims: vec![history, channels],
-                    stepwise: false,
-                    extent: Extent::Window { history },
                 };
                 self.write_state(*present, *layer, field)?;
                 Ok(Vec::new())
@@ -4151,8 +4143,6 @@ impl Host for ShapeHost {
                     name: MATRICES,
                     dtype: DType::F32,
                     dims,
-                    stepwise: false,
-                    extent: Extent::Whole,
                 };
                 self.write_state(*present, *layer, field)?;
                 Ok(Vec::new())

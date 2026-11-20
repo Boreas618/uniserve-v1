@@ -20,10 +20,8 @@
 //! serving epoch's sizes through the target's start, and resizes them to its own capacity when
 //! it is promoted ([`promote`]). A promotion of the epoch it succeeds, at a rollback, resizes them
 //! to that epoch's sizes again, and an update abandoned before its switch resizes nothing. A
-//! model that keeps a recurrent state has a state region beside each KV region, one checkpoint a
-//! unit (`specs/engine-worker-port.md` §1.6): every job names the region whose memory the ranks
-//! change, a growth creates a state region's segments before a KV region's, and a start's
-//! give-back once warm takes a KV region's tail first.
+//! model that keeps a recurrent state keeps its state blocks in the KV region beside its pages,
+//! so every job names a KV region whose memory the ranks change.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -221,9 +219,8 @@ pub(crate) fn grow(
 }
 
 /// The ranks' side of a grow ([`grow`]) and of a warm start: the ranks of each device region of
-/// the KV planes and of the state units create as many of the segments they gave back as their
-/// quotas and devices have room for, and the head grants them; the state regions first, since a
-/// request can run on few KV units but on no checkpoint. A start creates its regions' segments before its warm-up, as
+/// the KV planes create as many of the segments they gave back as their quotas and devices have
+/// room for, and the head grants them. A start creates its regions' segments before its warm-up, as
 /// far as its quotas held them then, and gives back once warm what no longer fits beside the warm
 /// processes ([`keep_warm_segments`]), so what it creates here is what a predecessor's drain
 /// freed meanwhile (`specs/engine-worker-port.md` §1, "The process a division counts"); a
@@ -248,11 +245,10 @@ pub(crate) fn create_fitting(
     capacity: Option<u64>,
     limit: Option<u32>,
 ) -> Result<usize> {
-    let mut regions = device_regions(head)?;
-    regions.sort_by_key(|(.., state)| !*state);
+    let regions = device_regions(head)?;
 
     let mut created = 0;
-    for (index, number, name, groups, _) in regions {
+    for (index, number, name, groups) in regions {
         if let Some(tokens) = capacity {
             whole(binding, &groups, number, (&name, tokens))?;
         }
@@ -291,7 +287,7 @@ pub(crate) fn ask_warm_room(
 ) -> Result<()> {
     let regions: Vec<(Vec<GroupId>, u8)> = device_regions(head)?
         .into_iter()
-        .map(|(_, number, _, groups, _)| (groups, number))
+        .map(|(_, number, _, groups)| (groups, number))
         .collect();
     let rooms = binding
         .warm_rooms(&regions)
@@ -308,10 +304,9 @@ pub(crate) fn ask_warm_room(
 }
 
 /// Gives back, once a start's ranks are warm, the tail segments of each device region that
-/// their GPUs' quotas no longer hold beside their warm processes, the KV regions first: each
-/// region's ranks measure their quotas after the region before gave back, so a state region's
-/// segments go back only when the KV regions' could not make the room
-/// (`specs/engine-worker-port.md` §1, "The process a division counts"). The start created, before
+/// their GPUs' quotas no longer hold beside their warm processes: each region's ranks measure
+/// their quotas after the region before gave back (`specs/engine-worker-port.md` §1, "The process
+/// a division counts"). The start created, before
 /// its warm-up, every whole segment its quotas held then beside the processes measured before it;
 /// the warm-up's instantiated graphs and library state lay outside the quotas meanwhile. Each
 /// region keeps the segments from the first that every rank of it, the peers' included, holds
@@ -328,10 +323,9 @@ pub(crate) fn ask_warm_room(
 /// A rank's failure to measure its process or to give segments back, or the Storage Server's
 /// refusal of a withdrawal.
 pub(crate) fn keep_warm_segments(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
-    let mut regions = device_regions(head)?;
-    regions.sort_by_key(|(.., state)| *state);
+    let regions = device_regions(head)?;
 
-    for (index, number, name, groups, _) in regions {
+    for (index, number, name, groups) in regions {
         let Some(kept) = binding.warm_segments(&groups, number)? else {
             continue;
         };
@@ -485,7 +479,7 @@ fn index_of(opened: &Opened, number: u8) -> Result<usize> {
         .with_context(|| format!("the session states no region {number}"))
 }
 
-/// The regions of the session the ranks' KV planes and state units back, by index: the device
+/// The regions of the session the ranks' KV planes back, by index: the device
 /// regions a class of blocks of a fixed size takes its blocks from. A class sized by each request
 /// (a product, a stored trajectory) takes its blocks from memory of the ranks' own processes.
 pub(super) fn kv_regions(open: &Open) -> Vec<usize> {
@@ -507,40 +501,23 @@ pub(super) fn kv_regions(open: &Open) -> Vec<usize> {
     regions
 }
 
-/// Whether the session's region at `index` is a state region: the device region of a class whose
-/// live state is in the slot, the recurrent-state class (`specs/engine-worker-port.md` §1.6).
-pub(super) fn is_state_region(open: &Open, index: usize) -> bool {
-    open.groups.iter().any(|group| {
-        group
-            .regions
-            .iter()
-            .zip(&open.classes)
-            .any(|(regions, class)| {
-                class.state_in_slot && regions.iter().any(|&region| usize::from(region) == index)
-            })
-    })
-}
+/// A device region of the ranks' KV planes: its index in the session's regions, its number, its
+/// name and the worker groups whose ranks map it.
+type DeviceRegion = (usize, u8, String, Vec<GroupId>);
 
-/// The session's device regions of the ranks' KV planes and state units ([`kv_regions`]), each
-/// with its index, its number, its name, the worker groups whose ranks map it and whether it is a
-/// state region ([`is_state_region`]).
+/// The session's device regions of the ranks' KV planes ([`kv_regions`]).
 ///
 /// # Errors
 ///
 /// When the head opened no session.
-#[expect(
-    clippy::type_complexity,
-    reason = "what a region job reads of each device region, as the session states it"
-)]
-fn device_regions(head: &StorageClient) -> Result<Vec<(usize, u8, String, Vec<GroupId>, bool)>> {
+fn device_regions(head: &StorageClient) -> Result<Vec<DeviceRegion>> {
     let (open, opened) = session(head)?;
     Ok(kv_regions(open)
         .into_iter()
         .filter_map(|index| {
             let name = open.regions.get(index)?.name.clone();
             let &(number, _) = opened.regions.get(index)?;
-            let state = is_state_region(open, index);
-            Some((index, number, name, groups_of(open, index), state))
+            Some((index, number, name, groups_of(open, index)))
         })
         .collect())
 }
@@ -665,7 +642,7 @@ pub(super) fn grant_held(
 
 /// Resizes the regions each scheduler's queue pair uses to the units the session states each
 /// serves, within the numbering the buffer pool holds for it, and returns each region's number
-/// with the units it reached. A device region of the KV planes or of the state units serves the
+/// with the units it reached. A device region of the KV planes serves the
 /// epoch's capacity, from the numbering the epoch's own division stated (`StorageClient::open`);
 /// every other region serves what the epoch's layout asked for, or the fewer a region of a warm
 /// media rank's slots kept (`StorageClient::keep_units`). A grow takes what its space's free

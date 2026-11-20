@@ -278,17 +278,27 @@ impl Attention {
             keys: &mut ring_keys,
             positions: &mut ring_positions,
         })?;
-        let slots_held = ring_keys.shape()[0];
+        // The rings lie over the base's frames, `[frames, rows a frame holds, row]`: a request's
+        // ring starts at row `block · rows a frame holds` of the flattened rows, and a coordinate
+        // row holds the axes padded to the lanes the base keeps. Each field's view has frames
+        // of its own: it runs from the field's first cell to the pool's end.
         let capacity = self.capacity;
-        let mut ring_keys = ring_keys.reshape(&[slots_held * capacity, width])?;
-        let mut ring_positions = ring_positions.reshape(&[slots_held * capacity, axes])?;
+        let (key_frames, key_rows) = (ring_keys.shape()[0], ring_keys.shape()[1]);
+        let (coordinate_frames, coordinate_rows, lanes) = (
+            ring_positions.shape()[0],
+            ring_positions.shape()[1],
+            ring_positions.shape()[2],
+        );
+        let mut ring_keys = ring_keys.reshape(&[key_frames * key_rows, width])?;
+        let mut ring_positions =
+            ring_positions.reshape(&[coordinate_frames * coordinate_rows, lanes])?;
 
         // Integer columns of the step, I32: the token's index in the batch, its position, its
-        // request slot (negative for none) and its place in its request's entry.
-        let (position, slot) = (&columns.position, &columns.slot);
+        // request's state block (negative for none) and its place in its request's entry.
+        let (position, block) = (&columns.position, &columns.block);
         let token = position.constant(&(0..tokens as i32).collect::<Vec<_>>(), &[tokens])?;
         let constant = |value: usize| int(value as i64, position);
-        let safe_slot = slot.scalar(MAXIMUM, 0.0)?;
+        let safe_block = block.scalar(MAXIMUM, 0.0)?;
 
         // The index queries of every head and the token's raw index key.
         let projected = self.index_qk_proj.forward(hidden)?;
@@ -309,40 +319,53 @@ impl Attention {
             rope.1,
         )?;
 
-        // The row of the token `back` tokens before each token, among this step's raw keys
-        // followed by the ring's rows: this step's when the request's entry reaches that far
-        // back, the ring's otherwise.
+        // The row of the token `back` tokens before each token: this step's row of `step` when
+        // the request's entry reaches that far back, else the ring's row of `ring` (a request's
+        // ring starts at row `block · rows` of the pool's frames). Each source is gathered by
+        // its own rows, so no copy of the ring's view of the pool is made.
         let ring_capacity = constant(capacity)?;
-        let member = |back: usize| -> Result<Tensor> {
+        let member = |step: &Tensor, ring: &Tensor, back: usize, rows: usize| -> Result<Tensor> {
             let back = constant(back)?;
             let earlier = position.binary(&back, SUB)?.scalar(MAXIMUM, 0.0)?;
-            let in_ring = safe_slot
-                .binary(&ring_capacity, MUL)?
+            let in_ring = safe_block
+                .binary(&constant(rows)?, MUL)?
                 .binary(&earlier.binary(&ring_capacity, REMAINDER)?, ADD)?
-                .binary(&constant(tokens)?, ADD)?;
-            let in_step = token.binary(&back, SUB)?.scalar(MAXIMUM, 0.0)?;
+                .to_dtype(DType::U32)?;
+            let in_step = token
+                .binary(&back, SUB)?
+                .scalar(MAXIMUM, 0.0)?
+                .to_dtype(DType::U32)?;
+            let (from_step, from_ring) = (step.take(&in_step, 0)?, ring.take(&in_ring, 0)?);
+            let width = from_step.shape()[1];
 
             columns
                 .leading
                 .binary(&back, GE)?
-                .where_cond(&in_step, &in_ring)?
-                .to_dtype(DType::U32)
+                .reshape(&[tokens, 1])?
+                .broadcast_as(&[tokens, width])?
+                .where_cond(&from_step, &from_ring)
         };
 
         // The mean of each group's raw keys, in FP32, for every token; only a token that
         // completes a group stores it.
-        let recent = Tensor::concat(&[&raw_key, &ring_keys], 0)?;
-        let mut pooled = recent.take(&member(0)?, 0)?.to_dtype(DType::F32)?;
+        let mut pooled = member(&raw_key, &ring_keys, 0, key_rows)?.to_dtype(DType::F32)?;
         for back in 1..ratio {
-            let earlier = recent.take(&member(back)?, 0)?.to_dtype(DType::F32)?;
+            let earlier = member(&raw_key, &ring_keys, back, key_rows)?.to_dtype(DType::F32)?;
             pooled = pooled.binary(&earlier, ADD)?;
         }
         let pooled = pooled.affine(1.0 / ratio as f32, 0.0)?.to_dtype(dtype)?;
 
         // The compressed key turns by the rotary coordinates of its group's first token.
         let own = coordinates.transpose(0, 1)?.contiguous()?;
-        let first = Tensor::concat(&[&own, &ring_positions], 0)?
-            .take(&member(ratio - 1)?, 0)?
+        let own = match lanes > axes {
+            true => Tensor::concat(
+                &[&own, &int(0, &own)?.broadcast_as(&[tokens, lanes - axes])?],
+                1,
+            )?,
+            false => own,
+        };
+        let first = member(&own, &ring_positions, ratio - 1, coordinate_rows)?
+            .narrow(1, 0, axes)?
             .transpose(0, 1)?
             .contiguous()?;
         let (cos, sin) = rotary.forward(&first)?;
@@ -352,7 +375,7 @@ impl Attention {
             &sin,
         )?
         .reshape(&[tokens, width])?;
-        drop((cos, sin, first, pooled, recent));
+        drop((cos, sin, first, pooled));
 
         // A token whose position ends a group stores the group's key on the token's page; a
         // padding token stores nothing.
@@ -397,13 +420,18 @@ impl Attention {
 
         // The ring takes the request's last `capacity` tokens of this step, after the
         // compression has read it.
-        let ring_row = safe_slot
-            .binary(&ring_capacity, MUL)?
-            .binary(&position.binary(&ring_capacity, REMAINDER)?, ADD)?;
-        let kept = slot
+        let ring_slot = position.binary(&ring_capacity, REMAINDER)?;
+        let ring_row = safe_block
+            .binary(&constant(key_rows)?, MUL)?
+            .binary(&ring_slot, ADD)?;
+        let coordinate_row = safe_block
+            .binary(&constant(coordinate_rows)?, MUL)?
+            .binary(&ring_slot, ADD)?;
+        let kept = block
             .scalar(GE, 0.0)?
             .binary(&columns.trailing.binary(&ring_capacity, LT)?, MUL)?;
         let ring_row = kept.where_cond(&ring_row, &none)?;
+        let coordinate_row = kept.where_cond(&coordinate_row, &none)?;
         call::<IndexPut>(IndexPutArgs {
             into: &mut ring_keys,
             at: &ring_row,
@@ -411,7 +439,7 @@ impl Attention {
         })?;
         call::<IndexPut>(IndexPutArgs {
             into: &mut ring_positions,
-            at: &ring_row,
+            at: &coordinate_row,
             source: &own,
         })?;
 

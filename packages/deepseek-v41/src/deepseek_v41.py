@@ -5,8 +5,9 @@ experts, engram lookups, hyper-connections and its attention over a request's
 overwritten state.
 
 Every tensor is contiguous unless a stride argument states its rows' pitch.
-A request's state is the row ``slots[request]`` of the state pool ``state``
-``[rows, state_bytes]``, read and written in place. Integer arguments are
+A request's state is its block ``slots[request]`` of the base's frames ``state``
+``[frames, state_bytes]``: the bytes from ``slots[request] · state_bytes`` on,
+``state_bytes`` being the frames' stride, read and written in place. Integer arguments are
 ``i64``; a block-scaled weight stores one E8M0 exponent byte per block (``2 **
 (e - 127)``), an FP4 weight two E2M1 codes a byte, the element of the even
 column in the low nibble.

@@ -78,7 +78,6 @@ use crate::memory::encoders;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::latent;
 use crate::memory::room::RoomAsk;
-use crate::memory::state::StateMemory;
 use crate::memory::tables::BlockTables;
 use crate::memory::weights::WeightStore;
 use crate::parallel::{HostGroup, Rendezvous};
@@ -103,7 +102,7 @@ use storage::runtime::{Class, Group, GroupId, Open, Opened, Region, Segments, Ti
 use self::rank::{Collective, ModelRunner, RankModel, parallel_order};
 use crate::process::binding::{self, Served};
 use crate::process::ranks::rank::memory::{
-    Peaks, fewest_states, fewest_units, granularity, plane_segments, replaces,
+    Peaks, fewest_units, granularity, plane_segments, replaces,
 };
 use crate::process::ranks::rank::text::{
     Keys, encoder_class, encodes, feature_tensors, keys, profile, vision_runner,
@@ -211,8 +210,15 @@ pub(crate) struct LoadedRank {
     /// record their device time (`crate::profiling::counters::Counters::start`); empty for a
     /// meta start. The copy streams are timed by events instead (`crate::profiling::copies`).
     pub(crate) streams: Vec<(&'static str, Stream)>,
-    /// Every kernel the rank launches: its profile run's, and from its opening those its cache
-    /// and recurrent state launch over the units its region numbers.
+    /// Every kernel the rank's profile run launches, which its generation resolves: the record a
+    /// start resolves from and the meta start's statement of what the rank launches.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a served start resolves the keys before the rank is built"
+        )
+    )]
     pub(crate) keys: Keys,
     /// The generation the rank serves.
     pub(crate) kernels: Arc<Generation>,
@@ -251,10 +257,6 @@ pub(crate) struct TextRank {
     /// them, so it needs no storage its epoch does not hold already; once warm, it creates what
     /// its quota holds past them beside its warm process ([`open_ranks`]).
     pub(crate) replaces: bool,
-    /// For a model that keeps a recurrent state, the units of the rank's state region and those
-    /// of them its start creates before its warm-up, as `units` and `first` are the cache's
-    /// (`specs/engine-worker-port.md` §1.6); `(0, 0)` for a model that keeps none.
-    pub(crate) states: (u32, u32),
     /// What the profile run states of the rank's runner, which its pools are sized by.
     pub(crate) peaks: Peaks,
     /// What the profile run states of the rank's vision runner (`RunnerId(1)`), on a rank that
@@ -267,11 +269,10 @@ pub(crate) struct TextRank {
     /// The config of the rank's runner: the profiled runner's until the rank is opened, the
     /// serving runner's after.
     pub(crate) config: CausalLmConfig,
-    /// The rank's cache and recurrent state, which its runner reads and the weight binding
-    /// operates: the profile run's owners, which hold no device, until the rank is opened over the
-    /// session's memory.
+    /// The rank's cache, its recurrent state's blocks included, which its runner reads and the
+    /// weight binding operates: the profile run's owner, which holds no device, until the rank is
+    /// opened over the session's memory.
     pub(crate) cache: Arc<Mutex<KvCacheMemory>>,
-    pub(crate) state: Option<Arc<Mutex<StateMemory>>>,
     /// The rank's serving runner, from its opening until its worker takes it ([`spawn`]).
     pub(crate) runner: Option<CausalLmRunner>,
     /// The serving vision runner of a rank that encodes images, from its opening until its worker
@@ -302,9 +303,9 @@ impl LoadedRank {
             return Ok(None);
         };
         let device = self.device()?;
-        let (cache, state) = match &self.loaded {
-            Loaded::Text(text) => (Some(Arc::clone(&text.cache)), text.state.clone()),
-            Loaded::Video(_) => (None, None),
+        let cache = match &self.loaded {
+            Loaded::Text(text) => Some(Arc::clone(&text.cache)),
+            Loaded::Video(_) => None,
         };
 
         let (_, fraction) = self.model_runner.fractions()?;
@@ -316,7 +317,6 @@ impl LoadedRank {
             client: Arc::clone(client),
             weights: Arc::clone(store),
             cache,
-            state,
             graphs: Arc::clone(pool),
             stream: Stream::new(device)
                 .with_context(|| format!("creating device {}'s stream", device.0))?,
@@ -625,7 +625,7 @@ fn load_rank(
         .context("loading the epoch's model from its checkpoint's headers")?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout);
-    let (meta_config, meta_cache, meta_state) = meta_owners(&model_runner, meta.as_ref(), &layout)?;
+    let (meta_config, meta_cache) = meta_owners(&model_runner, meta.as_ref(), &layout)?;
 
     // A member of the expert union takes its place in the union and the multiprocessors its
     // exchange is compiled for, which the backing states of its device; the profile run's
@@ -656,7 +656,6 @@ fn load_rank(
         Graphs::meta(Arc::clone(&unserved), inputs),
         None,
         &meta_cache,
-        meta_state.as_ref(),
         None,
         meta_member,
         &unserved,
@@ -682,7 +681,7 @@ fn load_rank(
         None
     };
     profile(&profiled)?;
-    let mut keys = keys(&profiled, meta_state.as_ref().map(|state| state.as_ref()))?;
+    let mut keys = keys(&profiled)?;
     let graphs = crate::runner::Forward::graphs(&profiled);
     let peaks = Peaks {
         graph: graphs.peak(),
@@ -727,14 +726,12 @@ fn load_rank(
         } => (storage, kernels, room),
         Backing::Meta { .. } => {
             // The meta device allocates nothing, so each unit is one allocation granularity of it: its cache
-            // is the fewest units it serves with, each unit a segment, and its state region the
-            // fewest checkpoints.
+            // is the fewest units it serves with, each unit a segment.
             let units = crate::memory::cache::segments::segmented_units_above(
                 least,
                 layout.plane_bytes,
                 layout.plane_bytes,
             );
-            let states = fewest_states(&layout);
             return Ok(LoadedRank {
                 model_runner,
                 client: None,
@@ -749,13 +746,11 @@ fn load_rank(
                     units,
                     first: units,
                     replaces: false,
-                    states: (states, states),
                     peaks,
                     vision,
                     group,
                     config: meta_config,
                     cache: meta_cache,
-                    state: meta_state,
                     runner: None,
                     vision_runner: None,
                     union,
@@ -812,19 +807,19 @@ fn load_rank(
         &regions,
         room.as_ref(),
     )?;
-    let (slots, (units, first), states) =
+    let (slots, (units, first)) =
         model_runner.divide(&client, device, &host, model.as_ref(), &layout, &regions)?;
     let replaces = replaces(&client, device, &host)?;
 
     // A rank whose share holds fewer slots than the deployment runs serves with those: the
     // storages its slots take are sized by them from here on. Its buckets and its pools are the
     // deployment's, which the slots do not change.
-    let (model_runner, meta_config, meta_cache, meta_state) = if slots == model_runner.slots() {
-        (model_runner, meta_config, meta_cache, meta_state)
+    let (model_runner, meta_config, meta_cache) = if slots == model_runner.slots() {
+        (model_runner, meta_config, meta_cache)
     } else {
         let model_runner = model_runner.with_slots(slots);
-        let (config, cache, state) = meta_owners(&model_runner, model.as_ref(), &layout)?;
-        (model_runner, config, cache, state)
+        let (config, cache) = meta_owners(&model_runner, model.as_ref(), &layout)?;
+        (model_runner, config, cache)
     };
 
     tracing::info!(
@@ -833,8 +828,6 @@ fn load_rank(
         slots,
         units,
         first,
-        states = states.0,
-        first_states = states.1,
         replaces,
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
@@ -853,13 +846,11 @@ fn load_rank(
             units,
             first,
             replaces,
-            states,
             peaks,
             vision,
             group,
             config: meta_config,
             cache: meta_cache,
-            state: meta_state,
             runner: None,
             vision_runner: None,
             union,
@@ -867,43 +858,27 @@ fn load_rank(
     })
 }
 
-/// The meta owners of a text rank's cache over `layout` and of its recurrent state, at the fewest
-/// units the cache serves with, and the config of its runner of `model` over them, as
-/// `model_runner` sizes them (steps 6-7): what the rank's profile run computes over, and what its
-/// statement reads until its opening.
+/// The meta owner of a text rank's cache over `layout`, at the fewest units the cache serves
+/// with, and the config of its runner of `model` over it, as `model_runner` sizes them (steps
+/// 6-7): what the rank's profile run computes over, and what its statement reads until its
+/// opening.
 ///
 /// # Errors
 ///
-/// What the runner's config or the owners refuse.
-#[expect(
-    clippy::type_complexity,
-    reason = "the profiled runner's three owners, which `TextRank` holds apart"
-)]
+/// What the runner's config or the owner refuses.
 fn meta_owners(
     model_runner: &ModelRunner,
     model: &dyn TextModel,
     layout: &Arc<CacheLayout>,
-) -> Result<(
-    CausalLmConfig,
-    Arc<Mutex<KvCacheMemory>>,
-    Option<Arc<Mutex<StateMemory>>>,
-)> {
+) -> Result<(CausalLmConfig, Arc<Mutex<KvCacheMemory>>)> {
     let least = fewest_units(layout);
     let config = model_runner.causal_config(model, layout, least)?;
     let cache = Arc::new(Mutex::new(KvCacheMemory::meta(model_runner.cache_config(
         Arc::clone(layout),
         least,
         None,
-        (fewest_states(layout), None),
     ))?));
-    let state = match model_runner.state_config(model, model_runner.buckets()) {
-        Some(state) => Some(Arc::new(Mutex::new(StateMemory::meta(
-            state,
-            service::lock(&cache).config(),
-        )?))),
-        None => None,
-    };
-    Ok((config, cache, state))
+    Ok((config, cache))
 }
 
 /// The peaks of a text rank's runners, in the order of their ids: its causal runner's `peaks`,
@@ -1350,10 +1325,9 @@ fn units_region(
 ) -> Result<String> {
     let mut digest = storage::key::Digest::new(b"uniserve.units-region");
     digest.text(&config.layout().identity());
-    for (group, _) in (0..)
-        .zip(&layout.groups)
-        .filter(|(_, group)| !group.state())
-    {
+    // Every cache group's blocks lie in the region, the state group's among them: the digest of
+    // its pages names the cells its fields lie over.
+    for group in 0..layout.groups.len() {
         let shape = host::page_shape(layout, group)?;
         digest.bytes(&shape.layout.0);
     }
@@ -1364,27 +1338,6 @@ fn units_region(
     ]);
     let digest = digest.finish();
     Ok(format!("kv {scheduler} {}", short(&digest)))
-}
-
-/// The name of the device region of scheduler `scheduler`'s state units of `layout` (one
-/// checkpoint each), for an epoch of `config`, by the rule of [`units_region`]: the epoch's layout
-/// and what lays a unit out (the state page's layout digest, which states its checkpoint planes,
-/// and the planes' bytes), never how many units there are (`specs/buffer-pool.md` §14.1). `None`
-/// for a layout without a state group.
-fn states_region(
-    scheduler: usize,
-    layout: &CacheLayout,
-    config: &proto::config::EngineConfig,
-) -> Result<Option<String>> {
-    let Some(group) = layout.state_group() else {
-        return Ok(None);
-    };
-    let mut digest = storage::key::Digest::new(b"uniserve.states-region");
-    digest.text(&config.layout().identity());
-    digest.bytes(&host::page_shape(layout, group)?.layout.0);
-    digest.numbers(&[layout.state_bytes(), layout.plane_bytes]);
-    let digest = digest.finish();
-    Ok(Some(format!("state {scheduler} {}", short(&digest))))
 }
 
 /// The leading eight bytes of `digest` in hex: what a region's name carries of the digest of
@@ -1423,7 +1376,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
             text_layout(
                 launch,
                 &cache,
-                (text.units, text.states.0),
+                text.units,
                 tensor,
                 (slots, slot_bytes),
                 vision,
@@ -1435,8 +1388,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
 
 /// The layout of a text deployment's session ([`layout`]), for ranks of the deployment's one
 /// configuration whose caches are laid out as `cache` with `units` units, the padding unit
-/// included, and, for a model that keeps a recurrent state, `states` units of the state region
-/// (zero for one that keeps none), whose worker groups are `tensor` ranks wide, whose groups each hold `slots`
+/// included, whose worker groups are `tensor` ranks wide, whose groups each hold `slots`
 /// request slots, each taking `slot_bytes` of one rank's device memory, and, when the engine
 /// admits images, whose model with a vision tower and the most rows of an image it encodes are
 /// `vision` (`ModelRunner::image_rows`; `None` otherwise):
@@ -1451,20 +1403,17 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
 ///   1, the engine's own, named by its launch generation (a standby's are not the serving
 ///   engine's of the same epoch). A unit's bytes are summed over the ranks of the group that
 ///   hold a part of it: its tensor ranks, pipeline stages or sequence members, each a part of the
-///   same size (`specs/engine-worker-port.md` §7.4). For a model that keeps a recurrent state,
-///   per scheduler the device region of its state units beside its KV region, one checkpoint a
-///   unit, named by the layout alone (`states_region`) and numbered `states`, with no reserved
-///   unit, which asks for no unit at `Open` as the KV region does; and the host region of the
-///   state class, one checkpoint a unit (`specs/engine-worker-port.md` §1.6).
+///   same size (`specs/engine-worker-port.md` §7.4). A model that keeps a recurrent state keeps
+///   it in the same region: a block of the state group is units of it. The host regions of the
+///   cache groups whose pages have host copies share the host tier's pages between them.
 /// - **Encoder outputs.** When a group encodes images (a group that prefills, of a model with a
 ///   vision tower, [`encodes`]): per such group, the region of its encoder outputs, the engine's
 ///   own memory of its ranks, the same units on every rank of it (the tower is whole on each,
 ///   and each holds every output whole), sized by `VisionRunner::region_units`; and the host
 ///   region of encoder outputs ([`host_encoders`]), numbered for the outputs of every request
 ///   slot of each such group, and as many again for requests that resume.
-/// - **Classes**, in the numbering the worker uses: cache group `g` is class `g` (the state
-///   group's of one unit of the state region, every other's of its pages' units of the KV
-///   region), then the class of encoder outputs when a group encodes images, sized per
+/// - **Classes**, in the numbering the worker uses: cache group `g` is class `g`, each of its
+///   pages' units of the KV region (a state block's units for the state group), then the class of encoder outputs when a group encodes images, sized per
 ///   request, with its host copies in the host region of encoder outputs; then the class of
 ///   stored trajectories, which every session states. A text deployment holds no product (no
 ///   pipeline declares any) and stores no trajectory: that class names no region.
@@ -1483,7 +1432,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
 pub fn text_layout(
     launch: &EngineArgs,
     cache: &CacheLayout,
-    (units, states): (u32, u32),
+    units: u32,
     tensor: u32,
     (slots, slot_bytes): (u32, u64),
     vision: Option<(&dyn TextModel, u32)>,
@@ -1526,17 +1475,20 @@ pub fn text_layout(
     let host_tier = kv.host_tier && kv.prefix_caching;
     let mut host_regions: Vec<Option<u8>> = vec![None; cache.groups.len()];
     if host_tier {
-        // A group's host pages are `host_ratio` times its device pages: of the KV region's units
-        // past the padding unit, or of the state region's checkpoints.
+        // The groups whose pages have host copies share the host tier: each takes its share of
+        // `host_ratio` times the KV region's units past the padding unit, in its own pages, or
+        // of the stated bytes.
+        let stored = cache
+            .groups
+            .iter()
+            .filter(|group| !group.draft())
+            .count()
+            .max(1) as u64;
         let pages_of = |page_bytes: u64, group: &GroupLayout| -> u32 {
-            let device_pages = if group.state() {
-                u64::from(states)
-            } else {
-                u64::from(units.saturating_sub(1) / group.units_per_page.max(1))
-            };
+            let device_pages = u64::from(units.saturating_sub(1) / group.units_per_page.max(1));
             let pages = match kv.host_gib {
-                Some(gib) => (gib.get() << 30) / (page_bytes * tensor).max(1),
-                None => (device_pages as f64 * kv.host_ratio) as u64,
+                Some(gib) => (gib.get() << 30) / (page_bytes * tensor * stored).max(1),
+                None => (device_pages as f64 * kv.host_ratio) as u64 / stored,
             };
             u32::try_from(pages.max(1)).unwrap_or(u32::MAX)
         };
@@ -1601,28 +1553,6 @@ pub fn text_layout(
             memory: String::new(),
         });
 
-        // The region of its state units, one checkpoint each, beside the KV region: no unit is
-        // reserved, since no table names a padding checkpoint.
-        let state_region = match states_region(scheduler, cache, config)? {
-            Some(name) => {
-                let index = region_index(&regions)?;
-                regions.push(Region {
-                    space: name.clone(),
-                    name,
-                    tier: Tier::Device,
-                    unit_bytes: cache.state_bytes() * tensor,
-                    part_bytes: cache.state_bytes(),
-                    reserved: 0,
-                    units: 0,
-                    limit: states,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                });
-                Some(index)
-            }
-            None => None,
-        };
-
         for id in listed {
             let index = numbers
                 .iter()
@@ -1672,16 +1602,9 @@ pub fn text_layout(
             }
             parts.push(Vec::new());
 
-            // Every cache group's class takes its blocks from the KV region but the state group's,
-            // which takes them from the state region.
-            let mut per_class: Vec<Vec<u8>> = cache
-                .groups
-                .iter()
-                .map(|group| match state_region.filter(|_| group.state()) {
-                    Some(region) => vec![region],
-                    None => vec![kv_region],
-                })
-                .collect();
+            // Every cache group's class takes its blocks from the KV region.
+            let mut per_class: Vec<Vec<u8>> =
+                cache.groups.iter().map(|_| vec![kv_region]).collect();
             if let Some((_, units, _)) = images {
                 let outputs = if encoding.contains(&index) {
                     let name = format!("encoders {} {}", session_engine(launch), id.0);
@@ -1725,7 +1648,6 @@ pub fn text_layout(
         classes.push(Class {
             units: group.units_per_page,
             host: host.map(|region| (region, 1)),
-            state_in_slot: group.state(),
             tensors,
             encoding,
         });
@@ -1736,7 +1658,6 @@ pub fn text_layout(
         classes.push(Class {
             units: 0,
             host: encoders_region.map(|region| (region, 0)),
-            state_in_slot: false,
             tensors,
             encoding: encoders::layout(),
         });
@@ -1746,7 +1667,6 @@ pub fn text_layout(
     classes.push(Class {
         units: 0,
         host: None,
-        state_in_slot: false,
         tensors: [0; 32],
         encoding: [0; 32],
     });
@@ -1991,7 +1911,6 @@ fn media_layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> {
         classes.push(Class {
             units: 0,
             host: stated.map(|(_, region)| (region, 0)),
-            state_in_slot: false,
             tensors: stated.map_or([0; 32], |((tensors, _), _)| tensors),
             encoding: stated.map_or([0; 32], |((_, encoding), _)| encoding),
         });
@@ -1999,7 +1918,6 @@ fn media_layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> {
     classes.push(Class {
         units: 0,
         host: latents_region.map(|region| (region, 0)),
-        state_in_slot: false,
         tensors,
         encoding,
     });
@@ -2568,15 +2486,9 @@ fn product_buffer(layout: &Open, rank: &LoadedRank) -> Result<u8> {
 ///   created them, then those its epoch creates before the warm-up, the whole segments of the
 ///   region's units the quota held free at the division ([`plane_segments`],
 ///   `ModelRunner::divide`), none on a standby, which commits nothing at its start; the rest stay
-///   given back until a grow creates them; and of its state region, for a model that keeps a
-///   recurrent state, alike;
-/// - the kernels its cache and its recurrent state launch over the region's numbering that the
-///   generation it serves lacks, which `resolve` resolves into that generation, as the load
-///   resolved its profile run's: a state copy's key carries the cache's units, which the profile
-///   run's owners hold the fewest of. Its graphs launch the same kernels whatever the
-///   numbering. A start on the meta device resolves nothing;
-/// - the graph pool with the scratch and resident pools, the cache over those segments, the
-///   recurrent state, the scratch pages of paired forwards, and the serving runner in its region
+///   given back until a grow creates them;
+/// - the graph pool with the scratch and resident pools, the cache over those segments (a
+///   recurrent state's blocks among its units), the scratch pages of paired forwards, and the serving runner in its region
 ///   of the graph pool with its shadow region beside it, profiled again so its buckets can be
 ///   captured;
 /// - on a rank that encodes images, its media memory over its group's region of encoder outputs
@@ -2588,10 +2500,10 @@ fn product_buffer(layout: &Open, rank: &LoadedRank) -> Result<u8> {
 /// the union, which reads no cache. Its cache is the fewest units a runner is built over, its
 /// planes whole and its own (no segment), and it creates nothing the head grants.
 ///
-/// On the meta device the owners hold no device and the segments no memory, so the cache, the
-/// state and the runner are made over the region's units again, as the profile run's were.
+/// On the meta device the owners hold no device and the segments no memory, so the cache and the
+/// runner are made over the region's units again, as the profile run's were.
 ///
-/// Returns, per device region by name (KV and state regions), the segments its ranks created, as
+/// Returns, per device region by name, the segments its ranks created, as
 /// `(segment, first unit, units)`: the head grants each once every rank that maps the region
 /// holds it. The ranks of a media deployment are opened by [`open_video_ranks`] and create none.
 ///
@@ -2603,7 +2515,6 @@ pub(crate) fn open_ranks(
     ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
-    resolve: Option<&Resolve<'_>>,
 ) -> Result<Vec<(String, Segments)>> {
     if ranks
         .iter()
@@ -2622,16 +2533,15 @@ pub(crate) fn open_ranks(
         Ok((region.name.clone(), (region.limit, table)))
     };
 
-    // Each rank's KV region and state region, their numberings and their tables, read before the
-    // ranks go to their threads; none for a rank of a group the session does not state.
+    // Each rank's KV region, its numbering and its table, read before the ranks go to their
+    // threads; none for a rank of a group the session does not state.
     let mut regions = Vec::with_capacity(ranks.len());
     for rank in ranks.iter() {
-        let Some((_, (kv, states), _)) = stated_regions(rank, layout)? else {
+        let Some((_, kv, _)) = stated_regions(rank, layout)? else {
             regions.push(None);
             continue;
         };
-        let states = states.map(region_of).transpose()?;
-        regions.push(Some((region_of(kv)?, states)));
+        regions.push(Some(region_of(kv)?));
     }
 
     // The client of the process's first rank that encodes images, through which every rank that
@@ -2642,18 +2552,14 @@ pub(crate) fn open_ranks(
         .and_then(|rank| rank.client.clone());
     let session = (layout, opened);
 
-    let opened: Vec<(Segments, Segments)> = std::thread::scope(|scope| {
+    let opened: Vec<Segments> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
         for (index, (rank, region)) in ranks.iter_mut().zip(&regions).enumerate() {
-            let region = region
-                .as_ref()
-                .map(|((_, kv), states)| (*kv, states.as_ref().map(|(_, states)| *states)));
+            let region = region.as_ref().map(|(_, kv)| *kv);
             let holder = holder.as_ref();
             let handle = std::thread::Builder::new()
                 .name(format!("rank-open-{index}"))
-                .spawn_scoped(scope, move || {
-                    open_rank(rank, region, session, holder, resolve)
-                })
+                .spawn_scoped(scope, move || open_rank(rank, region, session, holder))
                 .context("starting a rank's opening")?;
             handles.push(handle);
         }
@@ -2669,47 +2575,37 @@ pub(crate) fn open_ranks(
 
     // Every rank that maps a region creates the same segments of it, which the head grants once.
     let mut created: Vec<(String, Segments)> = Vec::new();
-    for (region, (kv_segments, state_segments)) in regions.into_iter().zip(opened) {
-        let Some(((kv, _), states)) = region else {
+    for (region, segments) in regions.into_iter().zip(opened) {
+        let Some((name, _)) = region else {
             continue;
         };
-        let made = std::iter::once((kv, kv_segments))
-            .chain(states.map(|(name, _)| (name, state_segments)));
-        for (name, segments) in made {
-            match created.iter().find(|(region, _)| *region == name) {
-                Some((_, first)) if *first != segments => bail!(
-                    "the ranks of region {name} created different segments: {first:?} and \
-                     {segments:?}"
-                ),
-                Some(_) => {}
-                None => created.push((name, segments)),
-            }
+        match created.iter().find(|(region, _)| *region == name) {
+            Some((_, first)) if *first != segments => bail!(
+                "the ranks of region {name} created different segments: {first:?} and \
+                 {segments:?}"
+            ),
+            Some(_) => {}
+            None => created.push((name, segments)),
         }
     }
     Ok(created)
 }
 
 /// Opens one rank over `region`, its KV region of `units` units, the padding unit included, as
-/// the session numbers it, and the region's segment table `table`, with its state region's
-/// numbering and table for a model that keeps a recurrent state (steps 16-22, [`open_ranks`]),
+/// the session numbers it, and the region's segment table `table` (steps 16-22, [`open_ranks`]),
 /// in the session whose layout is `session` and whose response is `opened`. The rank's cache takes
 /// the region's numbering, which is its own division's count unless an earlier epoch of the
 /// layout numbered the region otherwise. A rank that maps no region (`None`, a dedicated expert
 /// rank's) holds a cache of the fewest units a runner is built over, whose planes are not split.
 /// A rank that encodes images maps the part of the host region of encoder outputs through
-/// `holder` ([`encoder_memory`]). Returns the segments it created of its KV region and of its
-/// state region, as `(segment, first unit, units)`.
-#[expect(
-    clippy::type_complexity,
-    reason = "a rank's two device regions, each its numbering and its table"
-)]
+/// `holder` ([`encoder_memory`]). Returns the segments it created of its KV region, as
+/// `(segment, first unit, units)`.
 fn open_rank(
     rank: &mut LoadedRank,
-    region: Option<((u32, &Segments), Option<(u32, &Segments)>)>,
+    region: Option<(u32, &Segments)>,
     (session, opened): (&Open, &Opened),
     holder: Option<&Arc<StorageClient>>,
-    resolve: Option<&Resolve<'_>>,
-) -> Result<(Segments, Segments)> {
+) -> Result<Segments> {
     let device = rank.device()?;
     // The session's statement of the rank's group: none for a rank that maps no region, whose
     // group the session states nowhere and which encodes no image.
@@ -2722,7 +2618,6 @@ fn open_rank(
         client,
         pool: rank_pool,
         streams,
-        keys,
         kernels,
         loaded,
         ..
@@ -2732,12 +2627,8 @@ fn open_rank(
     };
     let layout = Arc::clone(service::lock(&rank.cache).layout());
     let units = match region {
-        Some(((units, _), _)) => units,
+        Some((units, _)) => units,
         None => fewest_units(&layout),
-    };
-    let states = match region {
-        Some((_, Some((states, _)))) => states,
-        _ => fewest_states(&layout),
     };
     if region.is_some() && units != rank.units {
         tracing::info!(
@@ -2748,8 +2639,6 @@ fn open_rank(
         );
     }
     rank.units = units;
-    rank.states.0 = states;
-    let state_config = model_runner.state_config(rank.model.as_ref(), model_runner.buckets());
     let config = model_runner.causal_config(rank.model.as_ref(), &layout, units)?;
     let inputs = CausalLmRunner::input_bytes(&config, rank.model.as_ref())?;
     let member = match &rank.union {
@@ -2775,14 +2664,12 @@ fn open_rank(
     // predecessor left, which the table states, and creates none past them: its start needs no
     // storage its epoch does not hold already, and it creates what its quota holds past them once
     // warm (`epoch::create_fitting`), when its warm process has taken over its predecessor's
-    // reservation. One whose table states no segment creates as a first start does. The state
-    // region's segments alike, a unit of the meta device's being one allocation granularity of a
-    // checkpoint's bytes.
+    // reservation. One whose table states no segment creates as a first start does.
     let epoch = model_runner.launch().epoch;
     let standing_by = standby(model_runner.launch());
     let creates_past = |table: &Segments| !standing_by && (!rank.replaces || table.is_empty());
     let (segments, created) = match region {
-        Some(((_, table), _)) => {
+        Some((_, table)) => {
             let granularity = match client {
                 Some(_) => granularity(device)?,
                 None => layout.plane_bytes,
@@ -2794,68 +2681,12 @@ fn open_rank(
         }
         None => (None, Segments::new()),
     };
-    let (state_segments, states_created) = match region {
-        Some((_, Some((_, table)))) => {
-            let granularity = match client {
-                Some(_) => granularity(device)?,
-                None => layout.state_bytes(),
-            };
-            let held = if creates_past(table) {
-                rank.states.1
-            } else {
-                0
-            };
-            let (segments, created) = plane_segments(
-                epoch,
-                (states, held),
-                layout.state_bytes(),
-                granularity,
-                table,
-            )?;
-            (Some(segments), created)
-        }
-        _ => (None, Segments::new()),
-    };
-    let cache_config = model_runner.cache_config(
-        Arc::clone(&layout),
-        units,
-        segments,
-        (states, state_segments),
-    );
-
-    // The cache and the state over the region's numbering, holding no device: the kernels the
-    // state's own work launches, which the generation the rank serves takes those of it lacks.
+    let cache_config = model_runner.cache_config(Arc::clone(&layout), units, segments);
     let meta_cache = KvCacheMemory::meta(cache_config.clone())?;
-    let meta_state = match &state_config {
-        Some(state) => Some(StateMemory::meta(state.clone(), meta_cache.config())?),
-        None => None,
-    };
-    let mut owned = Keys::new();
-    if let Some(state) = &meta_state {
-        owned.extend(state.keys()?);
-    }
-    let missing: Keys = owned
-        .iter()
-        .filter(|(operator, key)| !kernels.contains(operator, key))
-        .cloned()
-        .collect();
-    keys.extend(owned);
-    if let Some(resolve) = resolve.filter(|_| !missing.is_empty()) {
-        let modules = resolve(device, &missing)
-            .context("resolving the kernels of the rank's cache over its region's units")?;
-        *kernels = Arc::new(kernels.next(FIRST_GENERATION).with_modules(modules));
-        tracing::info!(
-            rank = model_runner.rank(),
-            units,
-            kernels = missing.len(),
-            "the rank's generation took the kernels of its cache over its region's units"
-        );
-    }
 
     let Some(client) = client.clone() else {
-        // Steps 18, 19 and 21-22 over owners that hold no device.
+        // Steps 18 and 21-22 over owners that hold no device.
         let cache = Arc::new(Mutex::new(meta_cache));
-        let state = meta_state.map(|state| Arc::new(Mutex::new(state)));
         let media = match (&rank.vision, group) {
             (Some(_), Some(group)) => Some(Arc::new(encoder_memory(
                 model_runner.rank(),
@@ -2873,7 +2704,6 @@ fn open_rank(
             Graphs::meta(Arc::clone(kernels), inputs),
             None,
             &cache,
-            state.as_ref(),
             None,
             member,
             kernels,
@@ -2902,25 +2732,21 @@ fn open_rank(
 
         rank.config = config;
         rank.cache = cache;
-        rank.state = state;
         rank.runner = Some(runner);
         rank.vision_runner = vision;
-        return Ok((created, states_created));
+        return Ok(created);
     };
 
     // Step 17: the graph pool, with a region for each runner and the scratch and resident pools
-    // it reserves; the resident pool holds the recurrent state and, on a rank that encodes
-    // images, its region of encoder outputs.
+    // it reserves; the resident pool holds, on a rank that encodes images, its region of encoder
+    // outputs.
     let peaks = runner_peaks(rank.peaks, rank.vision);
     let (_, scratch) = model_runner.pools(device, (&config, &cache_config), &peaks)?;
     let outputs = match rank.vision {
         Some(_) => encoder_bytes(rank.model.as_ref(), images)?,
         None => 0,
     };
-    let resident = match &state_config {
-        Some(state) => state.bytes(&layout)?,
-        None => 0,
-    } + outputs;
+    let resident = outputs;
     let regions: Vec<(RunnerId, u64)> = (0..)
         .zip(&peaks)
         .map(|(id, peaks)| (RunnerId(id), peaks.graph))
@@ -2941,18 +2767,6 @@ fn open_rank(
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
     let mut cache = KvCacheMemory::open(cache_config, (device, &peers), &*client, &stream)
         .context("opening the rank's KV cache")?;
-
-    // Step 19: the recurrent state, from the resident pool.
-    let state = match state_config {
-        Some(state) => Some(Arc::new(Mutex::new(StateMemory::open(
-            state,
-            cache.config(),
-            pool.allocator(),
-            stream.clone(),
-            Arc::clone(kernels),
-        )?))),
-        None => None,
-    };
 
     // Step 20: the scratch page set of paired forwards, the pages the rows of a batch share,
     // from the scratch pool.
@@ -2996,7 +2810,6 @@ fn open_rank(
         graphs,
         Some(stream.clone()),
         &cache,
-        state.as_ref(),
         rank.group.clone(),
         member,
         kernels,
@@ -3037,17 +2850,14 @@ fn open_rank(
         group = model_runner.group(),
         units,
         created = created.len(),
-        states,
-        states_created = states_created.len(),
         "the rank opened its memory over the session's regions"
     );
     rank.config = config;
     rank.cache = cache;
-    rank.state = state;
     *rank_pool = Some(Arc::new(Mutex::new(pool)));
     rank.runner = Some(runner);
     rank.vision_runner = vision;
-    Ok((created, states_created))
+    Ok(created)
 }
 
 /// The media memory of rank index `rank` that encodes images, in its group `group` of the
@@ -3346,7 +3156,7 @@ fn open_media_memory(
     let granularity = crate::process::ranks::rank::memory::granularity(device)?;
     let graphs: Vec<u64> = video.peaks.iter().map(|(_, peaks)| peaks.graph).collect();
     let shadows: Vec<u64> = video.peaks.iter().map(|(_, peaks)| peaks.shadow).collect();
-    let pools = division::pool_bytes(granularity, &graphs, &shadows, 0);
+    let pools = division::pool_bytes(granularity, &graphs, &shadows);
     let media = BufferMemory::device_bytes(units, slots, video.row, video.granularity);
     model_runner.media_division(client, device, pools, media, video.buffers)?;
     let resident = BufferMemory::device_bytes(0, slots, video.row, video.granularity);
@@ -3595,13 +3405,12 @@ pub(crate) fn bind(
             }
             continue;
         };
-        let Some((group, (kv, states), host_regions)) = stated_regions(rank, layout)? else {
+        let Some((group, kv, host_regions)) = stated_regions(rank, layout)? else {
             continue;
         };
         let host_named = &host_regions;
 
-        // The rank's part of its scheduler's KV units, and of its state units, in its group's
-        // memory.
+        // The rank's part of its scheduler's KV units in its group's memory.
         let part = rank.model_runner.part();
         let region = layout.regions[usize::from(kv)].name.clone();
         let (runs, unit) = {
@@ -3612,13 +3421,6 @@ pub(crate) fn bind(
             )
         };
         stated((region, group.memory.clone(), part, runs, Some(unit)))?;
-        if let Some(states) = states {
-            let region = layout.regions[usize::from(states)].name.clone();
-            let runs = unit_runs(service::lock(&text.cache).state_plane_runs());
-            if !runs.is_empty() {
-                stated((region, group.memory.clone(), part, runs, None))?;
-            }
-        }
 
         // The stores and loads the buffer pool asks of this rank copy between its units and its
         // part of each group's host region, unit `u` of the region being page `u`.
@@ -3642,21 +3444,20 @@ pub(crate) fn bind(
                 stated((name.to_owned(), host.clone(), part, Vec::new(), None))?;
             }
         }
-        set_regions(rank, ((kv, states), host_regions), opened)?;
+        set_regions(rank, (kv, host_regions), opened)?;
     }
     Ok(places)
 }
 
 /// Tells the cache of text rank `rank` the numbers of the regions its copies name, its KV region
-/// `kv`, its state region `states` and per cache group its host region, by the session's response
-/// `opened`.
+/// `kv` and per cache group its host region, by the session's response `opened`.
 ///
 /// # Errors
 ///
 /// A region the response does not number, or a text rank's cache's refusal.
 fn set_regions(
     rank: &mut LoadedRank,
-    ((kv, states), host): ((u8, Option<u8>), HostRegions),
+    (kv, host): (u8, HostRegions),
     opened: &Opened,
 ) -> Result<()> {
     let number = |index: u8| -> Result<u8> {
@@ -3675,7 +3476,6 @@ fn set_regions(
     let mut cache = service::lock(&rank.text()?.cache);
     cache.set_regions(CacheRegions {
         units: number(kv)?,
-        states: states.map(number).transpose()?,
         host: numbered(host)?,
     })?;
     drop(cache);
@@ -3722,19 +3522,13 @@ fn rank_host(rank: &LoadedRank) -> Result<String> {
     Ok(groups[index].ranks[position].host.clone())
 }
 
-/// The session's statement of `rank`'s group, the index of its KV region and of its state region
-/// (`None` for a model that keeps no recurrent state), and per cache group the index of its host
-/// region; `None` for a rank of a group the session does
-/// not state, a dedicated expert group's, which serves no request and maps no region
-/// ([`session_group`]).
-#[expect(
-    clippy::type_complexity,
-    reason = "the session's statement of a rank's regions, as the layout's own types state it"
-)]
+/// The session's statement of `rank`'s group, the index of its KV region, and per cache group
+/// the index of its host region; `None` for a rank of a group the session does not state, a
+/// dedicated expert group's, which serves no request and maps no region ([`session_group`]).
 fn stated_regions<'a>(
     rank: &LoadedRank,
     layout: &'a Open,
-) -> Result<Option<(&'a Group, (u8, Option<u8>), HostRegions)>> {
+) -> Result<Option<(&'a Group, u8, HostRegions)>> {
     let id = session_group(rank, layout)?;
     let Some(group) = layout.groups.iter().find(|group| group.id == id) else {
         return Ok(None);
@@ -3745,27 +3539,12 @@ fn stated_regions<'a>(
         .and_then(|regions| regions.first())
         .copied()
         .context("the session states no KV region of the rank's group")?;
-    let (groups, state) = {
-        let cache = service::lock(&rank.text()?.cache);
-        (cache.layout().groups.len(), cache.layout().state_group())
-    };
-    // The state group's class takes its blocks from the state region.
-    let states = match state {
-        Some(class) => Some(
-            group
-                .regions
-                .get(class)
-                .and_then(|regions| regions.first())
-                .copied()
-                .context("the session states no state region of the rank's group")?,
-        ),
-        None => None,
-    };
+    let groups = service::lock(&rank.text()?.cache).layout().groups.len();
     let classes = layout.classes.iter().take(groups);
     let host = classes
         .map(|class| class.host.map(|(region, _)| region))
         .collect();
-    Ok(Some((group, (kv, states), host)))
+    Ok(Some((group, kv, host)))
 }
 
 /// Per cache group, the index of its host region in a session's layout, `None` where it has

@@ -7,11 +7,12 @@
 //! attention reads the tokens an indexer selects keeps a third field beside them, the *index
 //! keys*: one plane per column of every unit, one key per `ratio` tokens of the column's page.
 //!
-//! A model that keeps a recurrent state per request keeps its checkpoints apart from the pool,
-//! in the scheduler's *state region* (`specs/engine-worker-port.md` §1.6): a state unit is one
-//! checkpoint of every recurrent layer, [`CacheLayout::checkpoint_planes`] planes of the pool's
-//! plane bytes back to back ([`CacheLayout::state_bytes`]), and the state group's page is one
-//! such unit. A unit of the pool holds no state.
+//! A model that keeps a recurrent state per request keeps it in the same pool: the state group's
+//! block is [`CacheLayout::state_units`] consecutive units, and each field of each recurrent
+//! layer lies over consecutive cells of one column of one field's planes ([`StateCells`]), so a
+//! request's live state and every checkpoint of it are blocks of one numbering with the pages. A
+//! field's state in block `b` starts at the plane of the field's column at unit `b + unit`, so a
+//! kernel addresses it by the block's first unit and a block stride of one plane.
 //!
 //! The model owns the shape of its cache layers, so the layout is derived from it
 //! ([`CacheLayout::dense`], [`CacheLayout::hybrid`], [`CacheLayout::with_index_keys`],
@@ -28,20 +29,25 @@ use tensor::DType;
 
 use crate::worker::{Error, Result};
 
-/// One recurrent layer's checkpoint, packed into consecutive planes of a state page.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-pub struct Checkpoint {
-    /// The checkpoint's first plane among the state page's planes.
-    pub first_plane: u32,
-    /// The planes the checkpoint fills.
-    pub planes: u32,
-    /// The checkpoint's fields as a cache manifest names them; empty until the Storage Server
-    /// keys state pages by them.
-    pub fields: Vec<::storage::manifest::Field>,
+/// Where one field of one recurrent layer lies in a block of the state group: over the cells of
+/// one column of one field's planes (keys or values), from one unit of the block on, the bytes of
+/// one state of the field filling as many consecutive cells as they need. The cells of one column
+/// of consecutive units are consecutive bytes of the planes, so a block's state of the field is
+/// one contiguous range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateCells {
+    /// The planes the field lies in: 0 for the key planes, 1 for the value planes.
+    pub field: u8,
+    /// The column of the planes.
+    pub column: u32,
+    /// The unit of the block the field starts at.
+    pub unit: u32,
+    /// The bytes of one state of the field.
+    pub bytes: u64,
 }
 
 /// One cache group: layers that share a history window and a page shape, the state group, whose
-/// pages hold the checkpoints of the layers kept per request slot, or the draft cache.
+/// blocks hold the recurrent layers' states, or the draft cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupLayout {
     /// The group's history policy. A state group's pages hold each of its layers' state after
@@ -50,8 +56,8 @@ pub struct GroupLayout {
     pub kind: CacheGroupKind,
     /// Tokens of one page.
     pub block_size: u32,
-    /// Units one page occupies: units of the pool for an attention or a draft group, units of
-    /// the state region for the state group, whose page is one checkpoint and one unit there.
+    /// Units one page occupies: one for an attention or a draft group, the units of one block
+    /// for the state group ([`StateCells`]).
     pub units_per_page: u32,
     /// This rank's layers in column order: layer `k` lies in column `k % columns` of a page's
     /// unit `k / columns`.
@@ -96,7 +102,7 @@ impl GroupLayout {
         })
     }
 
-    /// Whether the group's pages hold state checkpoints.
+    /// Whether the group's blocks hold recurrent states.
     pub fn state(&self) -> bool {
         self.kind.is_state()
     }
@@ -149,16 +155,17 @@ pub struct CacheLayout {
     pub dtype: PrefixCacheDtype,
     /// The groups, attention groups first, then the draft group, the state group last.
     pub groups: Vec<GroupLayout>,
-    /// One checkpoint per recurrent layer, in the plane order of a unit of the state region.
-    pub checkpoints: Vec<Checkpoint>,
+    /// The cells of each field of each recurrent layer in a block of the state group, in the
+    /// model's order of the layers and of each layer's fields; empty without a state group.
+    pub state: Vec<Vec<StateCells>>,
 }
 
 impl CacheLayout {
     /// How this rank lays its part of a unit out, as it states it to the Storage Server with its
     /// runs (`storage::protocol::UnitLayout`): the attention groups, each the class of its index
     /// in the session's layout, which a handoff between replicas reshards by their heads. The
-    /// draft and the state groups are not transferred: a decode replica refills the one and the
-    /// other lies in the state region.
+    /// draft and the state groups are not resharded: a decode replica refills the one, and a
+    /// block of the other copies unit by unit between replicas of one layout.
     pub(crate) fn unit_layout(&self) -> ::storage::protocol::UnitLayout {
         let classes = self
             .groups
@@ -224,7 +231,7 @@ impl CacheLayout {
                 compute_dtype: DType::BF16,
                 index_keys: None,
             }],
-            checkpoints: Vec::new(),
+            state: Vec::new(),
         }
     }
 
@@ -306,8 +313,8 @@ impl CacheLayout {
     ///
     /// When a group has no layers, a page of a group takes no unit or holds no token, a group
     /// stores an element narrower than a byte, the attention groups' layer counts do not make
-    /// the stated columns, the state group is not the last group or its page is not one unit of
-    /// the state region, the draft group does not lie over one unit, a group's index keys are
+    /// the stated columns, the state group is not the last group or a field of its block lies
+    /// outside the block's cells, the draft group does not lie over one unit, a group's index keys are
     /// not whole groups of a cell's tokens that fill the cache's index-key plane, or a unit is
     /// smaller than its planes.
     pub fn validated(self) -> Result<Self> {
@@ -360,18 +367,29 @@ impl CacheLayout {
                 last.layers
             )));
         }
-        if let Some(state) = self.groups.iter().find(|group| group.state())
-            && state.units_per_page != 1
-        {
-            return Err(Error::Invalid(format!(
-                "the state group's page is one unit of the state region, not {}",
-                state.units_per_page
-            )));
+        if let Some(state) = self.groups.iter().find(|group| group.state()) {
+            let units = u64::from(state.units_per_page);
+            let outside = self.state.iter().flatten().find(|cells| {
+                cells.field > 1
+                    || cells.column >= self.columns
+                    || u64::from(cells.unit) + cells.bytes.div_ceil(self.plane_bytes.max(1)) > units
+            });
+            if let Some(cells) = outside {
+                return Err(Error::Invalid(format!(
+                    "a field of the state group's block lies at {cells:?}, outside a block of \
+                     {units} units of {} columns",
+                    self.columns
+                )));
+            }
+        } else if !self.state.is_empty() {
+            return Err(Error::Invalid(
+                "a cache layout lays state fields out without a state group".into(),
+            ));
         }
 
         // A draft group's layers lie over the columns of one unit instead of one cell each
-        // ([`Self::with_draft`]), and the state group's pages lie in the state region, so neither
-        // bounds the column count.
+        // ([`Self::with_draft`]), and the state group's fields over the cells the planes hold
+        // anyway, so neither bounds the column count.
         let columns = self
             .groups
             .iter()
@@ -413,7 +431,7 @@ impl CacheLayout {
         };
         if group.state() {
             return Err(Error::Invalid(
-                "the state group's pages hold checkpoints and no index keys".into(),
+                "the state group's blocks hold states and no index keys".into(),
             ));
         }
 
@@ -451,50 +469,11 @@ impl CacheLayout {
         2 * u64::from(self.columns) * self.plane_bytes
     }
 
-    /// The bytes of one unit of the state region on this rank: every recurrent layer's
-    /// checkpoint, [`Self::checkpoint_planes`] planes of [`Self::plane_bytes`] each. It is also
-    /// the snapshot a recurrent-state copy moves a unit through, which the device's scratch
-    /// pool holds once ([`StateMemory`](crate::memory::state::StateMemory)). Zero for a cache
-    /// that keeps no state group.
-    pub fn state_bytes(&self) -> u64 {
-        if self.state_group().is_none() {
-            return 0;
-        }
-        u64::from(self.checkpoint_planes()) * self.plane_bytes
-    }
-
-    /// The planes of every checkpoint of a unit of the state region.
-    pub fn checkpoint_planes(&self) -> u32 {
-        self.checkpoints
-            .iter()
-            .map(|checkpoint| checkpoint.first_plane.saturating_add(checkpoint.planes))
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Where each field of recurrent layer `layer`'s checkpoint lies in a unit of the state
-    /// region, in the order of `fields`: the field's first plane among the unit's planes and the
-    /// bytes a checkpoint keeps of it (`StateField::kept_bytes`), which fill whole planes from
-    /// that one ([`Self::hybrid`]).
-    ///
-    /// # Errors
-    ///
-    /// A field whose element type has no whole-byte width (`StateField::bytes`).
-    pub fn state_planes(&self, layer: u32, fields: &[StateField]) -> Result<Vec<(u32, u64)>> {
-        let mut plane = self
-            .checkpoints
-            .get(layer as usize)
-            .map_or(0, |checkpoint| checkpoint.first_plane);
-
-        fields
-            .iter()
-            .map(|field| {
-                let bytes = field.kept_bytes()?;
-                let at = (plane, bytes);
-                plane += bytes.div_ceil(self.plane_bytes.max(1)) as u32;
-                Ok(at)
-            })
-            .collect()
+    /// The units of one block of the state group: the fewest over whose cells every field of
+    /// every recurrent layer lies ([`Self::hybrid`]). Zero for a cache that keeps no state group.
+    pub fn state_units(&self) -> u32 {
+        self.state_group()
+            .map_or(0, |group| self.groups[group].units_per_page)
     }
 
     /// The cache as the rank reports it to the engine, for a pool of `num_units` units. The
@@ -528,7 +507,7 @@ impl CacheLayout {
 
     /// The units of the pool a capacity of `tokens` tokens takes: the whole pages of those
     /// tokens in every attention group. The draft group's pages take units the capacity holds as
-    /// far as they are free, and checkpoints lie in the state region.
+    /// far as they are free, and a request's state blocks are counted per request.
     pub fn token_units(&self, tokens: u64) -> u64 {
         self.groups
             .iter()
@@ -538,7 +517,7 @@ impl CacheLayout {
     }
 
     /// Planes of one field one page of `group` spans in the pool: every column of every unit of
-    /// the page. A state page lies in the state region instead ([`Self::checkpoint_planes`]).
+    /// the page.
     pub(crate) fn page_planes(&self, group: &GroupLayout) -> u64 {
         u64::from(group.units_per_page) * u64::from(self.columns)
     }
@@ -546,16 +525,13 @@ impl CacheLayout {
     /// The cache of a model of `layers` attention layers and the overwritten contexts' layers
     /// `state`, each layer's fields in the model's order of them
     /// ([`crate::memory::context::state_layers`]): one attention group as [`Self::dense`] lays
-    /// it out, its units holding keys and values alone, and the state group after it, whose page
-    /// is one unit of the state region holding every recurrent layer's checkpoint in that order.
+    /// it out, and the state group after it, whose block of [`Self::state_units`] units of the
+    /// same pool holds one state of every recurrent layer.
     ///
-    /// A checkpoint lays its layer's fields out in field order, each from a plane boundary over
-    /// the whole planes its bytes fill ([`Self::state_planes`]), and the checkpoints follow each
-    /// other, [`Self::checkpoint_planes`] planes in all ([`Self::state_bytes`]). A checkpoint
-    /// keeps one slot of every field, a stepwise one's included, and of each slot the rows it
-    /// holds at zero drafts (`StateField::kept_bytes`): what a forward from a block boundary
-    /// reads, so the state region's units, and every checkpoint they hold on the device and on
-    /// the host, are the same whatever the deployment drafts.
+    /// The block's cells are `2 · columns` runs of `units` cells, one per field of the planes and
+    /// column, in that order; the fields of every layer, in order, fill them one after another,
+    /// each from a cell boundary over the cells its bytes need, a field that would cross the end
+    /// of a run starting the next. The block is the fewest units for which every field fits.
     ///
     /// # Errors
     ///
@@ -580,48 +556,60 @@ impl CacheLayout {
 
         let mut layout = Self::dense(block_size, layers, kv_heads, head_dim, dtype);
 
-        // Every field starts at a plane boundary, so a copy moves whole planes, and every
-        // layer's checkpoint starts where the one before it ends.
-        let mut planes = 0_u64;
+        // The cells each field fills, in the model's order of the layers and their fields.
+        let mut cells: Vec<Vec<u64>> = Vec::with_capacity(state.len());
         for fields in state {
-            let mut layer_planes = 0_u64;
+            let mut held = Vec::with_capacity(fields.len());
             for field in fields {
-                let bytes = field.kept_bytes()?;
+                let bytes = field.bytes()?;
                 if bytes == 0 {
                     return Err(Error::Invalid(format!(
                         "the recurrent state's field {} holds no byte",
                         field.name
                     )));
                 }
-                layer_planes += bytes.div_ceil(layout.plane_bytes);
+                held.push(bytes);
             }
-
-            let (first_plane, planes_held) = u32::try_from(planes)
-                .ok()
-                .zip(u32::try_from(layer_planes).ok())
-                .ok_or_else(|| {
-                    Error::Invalid("a checkpoint fills more planes than a page counts".into())
-                })?;
-            layout.checkpoints.push(Checkpoint {
-                first_plane,
-                planes: planes_held,
-                fields: Vec::new(),
-            });
-            planes += layer_planes;
+            cells.push(held);
         }
+
+        // The fewest units a block of which holds every field: at least the widest field's
+        // cells, and at least the cells of all over the runs of a unit's cells.
+        let plane = layout.plane_bytes.max(1);
+        let runs = 2 * u64::from(layout.columns);
+        let widest = cells
+            .iter()
+            .flatten()
+            .map(|bytes| bytes.div_ceil(plane))
+            .max();
+        let total: u64 = cells
+            .iter()
+            .flatten()
+            .map(|bytes| bytes.div_ceil(plane))
+            .sum();
+        let mut units = widest.unwrap_or(1).max(total.div_ceil(runs));
+        let placed = loop {
+            if let Some(placed) = fill(&cells, (plane, runs, layout.columns), units) {
+                break placed;
+            }
+            units += 1;
+        };
+        let units = u32::try_from(units).map_err(|_| {
+            Error::Invalid("a state block of more units than a pool numbers".into())
+        })?;
+        layout.state = placed;
 
         layout.groups.push(GroupLayout {
             kind: CacheGroupKind::State,
             block_size,
-            // One checkpoint is one unit of the state region.
-            units_per_page: 1,
+            units_per_page: units,
             layers: (0..recurrent)
                 .map(|layer| format!("recurrent.{layer}"))
                 .collect(),
             layer_ids: (layers..layers + recurrent).collect(),
             axis_offset: 0,
             axis_layers: recurrent,
-            // A state page holds bytes: one head of one element per layer.
+            // A state block holds bytes: one head of one element per layer.
             num_kv_heads: 1,
             total_kv_heads: 1,
             kv_head_offset: 0,
@@ -719,6 +707,50 @@ impl CacheLayout {
     }
 }
 
+/// The cells of each field of `cells` (each layer's fields' bytes) in a state block of `units`
+/// units ([`CacheLayout::hybrid`]): `runs` runs of `units` cells of `plane` bytes, the key
+/// planes' columns then the value planes'. The fields are taken widest first, each into the first
+/// run with room for it, so the narrow ones fill what the wide ones leave. `None` when the fields
+/// do not fit.
+fn fill(
+    cells: &[Vec<u64>],
+    (plane, runs, columns): (u64, u64, u32),
+    units: u64,
+) -> Option<Vec<Vec<StateCells>>> {
+    let mut order: Vec<(usize, usize, u64)> = cells
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, fields)| {
+            fields
+                .iter()
+                .enumerate()
+                .map(move |(field, bytes)| (layer, field, bytes.div_ceil(plane)))
+        })
+        .collect();
+    // Widest first; among equals, in the model's order, so the layout is the same every time.
+    order.sort_by_key(|&(layer, field, needed)| (std::cmp::Reverse(needed), layer, field));
+
+    let mut used = vec![0_u64; runs as usize];
+    let mut placed: Vec<Vec<Option<StateCells>>> = cells
+        .iter()
+        .map(|fields| vec![None; fields.len()])
+        .collect();
+    for (layer, field, needed) in order {
+        let run = used.iter().position(|taken| taken + needed <= units)?;
+        placed[layer][field] = Some(StateCells {
+            field: u8::from(run as u64 >= u64::from(columns)),
+            column: (run as u64 % u64::from(columns)) as u32,
+            unit: used[run] as u32,
+            bytes: cells[layer][field],
+        });
+        used[run] += needed;
+    }
+    placed
+        .into_iter()
+        .map(|layer| layer.into_iter().collect())
+        .collect()
+}
+
 /// The columns of a unit each of `layers` draft layers lies over: the largest power of two the
 /// columns hold `layers` runs of, so a draft page's tokens are a power of two.
 fn span_of(columns: u32, layers: u32) -> u32 {
@@ -738,7 +770,6 @@ fn gcd(left: u32, right: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::context::Extent;
 
     /// A recurrent state of thirty layers: a 48 KiB convolution window and 2 MiB of state.
     fn state() -> Vec<Vec<StateField>> {
@@ -748,26 +779,23 @@ mod tests {
                     name: "conv",
                     dtype: DType::BF16,
                     dims: vec![3, 8192],
-                    stepwise: false,
-                    extent: Extent::Whole,
                 },
                 StateField {
                     name: "recurrent",
                     dtype: DType::F32,
                     dims: vec![32, 128, 128],
-                    stepwise: false,
-                    extent: Extent::Whole,
                 },
             ];
             30
         ]
     }
 
-    /// A hybrid cache of ten attention layers and thirty recurrent ones lays every recurrent
-    /// layer's checkpoint in whole planes of one unit of the state region, and a unit of the pool
-    /// holds keys and values alone.
+    /// A hybrid cache of ten attention layers and thirty recurrent ones lays one state of every
+    /// recurrent layer over the cells of one block of the pool: the fewest units whose twenty
+    /// runs of cells (two planes of ten columns) hold every field whole, no two fields sharing a
+    /// cell, and a unit of the pool stays a dense cache's.
     #[test]
-    fn a_hybrid_cache_lays_each_checkpoint_field_from_a_plane_boundary() -> Result<()> {
+    fn a_hybrid_cache_lays_each_state_field_over_cells_of_one_block() -> Result<()> {
         let state = state();
         let layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state)?;
 
@@ -778,74 +806,28 @@ mod tests {
         assert_eq!(layout.state_group(), Some(1));
         assert_eq!(layout.attention_groups(), 1);
 
-        // 48 KiB of convolution window take one plane, 2 MiB of state thirty-two:
-        // thirty-three per layer, 990 for the checkpoint, one unit of the state region of
-        // 990 planes, 61.9 MiB.
-        assert_eq!(layout.checkpoint_planes(), 990);
-        assert_eq!(layout.groups[1].units_per_page, 1);
-        assert_eq!(layout.state_bytes(), 990 * (64 << 10));
-        assert_eq!(
-            layout.state_planes(2, &state[2]).unwrap(),
-            vec![(66, 48 << 10), (67, 2 << 20)]
-        );
+        // A matrix takes thirty-two cells, so a run holds two of them at 64 units and one at
+        // fewer: thirty matrices over twenty runs need 64 units, which leave room for every
+        // window.
+        assert_eq!(layout.state_units(), 64);
+        assert_eq!(layout.groups[1].units_per_page, 64);
+        let mut taken = std::collections::BTreeSet::new();
+        for (layer, fields) in layout.state.iter().enumerate() {
+            for (cells, field) in fields.iter().zip(&state[layer]) {
+                assert_eq!(cells.bytes, field.bytes()?);
+                let needed = cells.bytes.div_ceil(layout.plane_bytes) as u32;
+                assert!(cells.unit + needed <= 64, "{cells:?}");
+                for unit in cells.unit..cells.unit + needed {
+                    assert!(taken.insert((cells.field, cells.column, unit)), "{cells:?}");
+                }
+            }
+        }
 
         // A unit of the pool is a dense cache's: its keys and values.
         let dense = CacheLayout::dense(64, 10, 2, 256, PrefixCacheDtype::BFloat16);
         assert_eq!(layout.unit_bytes, dense.unit_bytes);
         assert_eq!(layout.split_bytes(), 2 * 10 * layout.plane_bytes);
-        assert_eq!(dense.state_bytes(), 0);
-        Ok(())
-    }
-
-    /// A checkpoint keeps each field's rows at zero drafts: a window's draft rows and a ring's
-    /// further groups take no plane, so the state region's units are those of a deployment that
-    /// drafts nothing, whatever the drafts.
-    #[test]
-    fn a_checkpoint_lays_out_the_same_planes_for_every_count_of_drafts() -> Result<()> {
-        let drafting = |drafts: usize| -> Vec<Vec<StateField>> {
-            vec![
-                vec![
-                    StateField {
-                        name: "conv",
-                        dtype: DType::BF16,
-                        dims: vec![3 + drafts, 8192],
-                        stepwise: false,
-                        extent: Extent::Window { history: 3 },
-                    },
-                    StateField {
-                        name: "recurrent",
-                        dtype: DType::F32,
-                        dims: vec![32, 128, 128],
-                        stepwise: drafts > 0,
-                        extent: Extent::Whole,
-                    },
-                    StateField {
-                        name: "ring",
-                        dtype: DType::BF16,
-                        dims: vec![(4 + drafts).next_multiple_of(4), 128],
-                        stepwise: false,
-                        extent: Extent::Ring { group: 4 },
-                    },
-                ];
-                30
-            ]
-        };
-        let hybrid = |state: &[Vec<StateField>]| {
-            CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, state)
-        };
-
-        let none = hybrid(&drafting(0))?;
-        for drafts in [1, 3, 7] {
-            let runs = drafting(drafts);
-            let layout = hybrid(&runs)?;
-            assert_eq!(layout.state_bytes(), none.state_bytes(), "{drafts} drafts");
-            assert_eq!(
-                layout.state_planes(2, &runs[2])?,
-                none.state_planes(2, &drafting(0)[2])?
-            );
-        }
-        // The window's 48 KiB, the state's 2 MiB and the ring's 1 KiB: 1 + 32 + 1 planes.
-        assert_eq!(none.checkpoint_planes(), 30 * 34);
+        assert_eq!(dense.state_units(), 0);
         Ok(())
     }
 
@@ -938,18 +920,15 @@ mod tests {
             );
         }
 
-        // The state group's pages hold checkpoints alone, in the planes they had.
+        // The state group's blocks hold states alone, over the cells they had.
         let state = state();
         let hybrid = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state)?;
         let keyed = hybrid.clone().with_index_keys(KEYS)?;
         assert_eq!(keyed.unit_bytes, hybrid.unit_bytes + 10 * index_plane);
         assert_eq!(keyed.groups[1].index_keys, None);
-        assert_eq!(
-            keyed.state_planes(2, &state[2]).unwrap(),
-            hybrid.state_planes(2, &state[2]).unwrap()
-        );
+        assert_eq!(keyed.state, hybrid.state);
         assert_eq!(keyed.token_units(640), hybrid.token_units(640));
-        assert_eq!(keyed.state_bytes(), hybrid.state_bytes());
+        assert_eq!(keyed.state_units(), hybrid.state_units());
         Ok(())
     }
 
@@ -1032,11 +1011,11 @@ mod tests {
         Ok(())
     }
 
-    /// A state group whose page spans more than one unit of the state region is refused.
+    /// A state block too short for the cells its fields lie over is refused.
     #[test]
-    fn a_state_page_is_one_unit_of_the_state_region() -> Result<()> {
+    fn a_state_block_holds_the_cells_of_every_field() -> Result<()> {
         let mut layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state())?;
-        layout.groups[1].units_per_page = 2;
+        layout.groups[1].units_per_page = 32;
         assert!(layout.validated().is_err());
         Ok(())
     }

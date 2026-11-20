@@ -170,6 +170,7 @@ impl Kv {
             ))
             .collect();
         request.blocks = vec![Blocks::default(); shapes.len()];
+        (request.live, request.live_asked) = (0, 0);
         request.num_cached_tokens = 0;
         request.num_host_tokens = 0;
         vec![runtime::Request::Import {

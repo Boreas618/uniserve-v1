@@ -21,7 +21,6 @@
 //! | [`weights`] | [`WeightStore`](weights::WeightStore): the retained weights of one device, which `nn::WeightLoader` publishes to and maps from |
 //! | [`reload`] | A second load of a serving model: its order compared with the one that serves, and the load that publishes what changed for an update in place |
 //! | [`room`] | [`RoomAsk`](room::RoomAsk): a starting rank's ask for room in its GPU's quota, which the epoch serving beside it gives back, and the figures it asks with |
-//! | [`state`] | [`StateMemory`](state::StateMemory): the live, checkpoint and trail buffers of a model's recurrent layers, and the copies between them and the cache's state pages |
 //! | [`tables`] | [`BlockTables`](tables::BlockTables): the device block table of one rank of a worker group as its worker keeps it on the host, fed by the buffer pool's completions |
 //!
 //! ## Two kinds of device storage
@@ -46,7 +45,7 @@
 //!
 //! The memory a forward computes in is the process's own and is not retained: one region per
 //! runner, which its captured graphs address, the scratch pool, and the resident pool, which
-//! holds the recurrent state and the rank's media memory. The rank reserves it in the same
+//! holds the rank's media memory. The rank reserves it in the same
 //! quota, so the division of a GPU counts it beside the server's storages.
 
 pub(crate) mod allocation;
@@ -62,7 +61,6 @@ pub(crate) mod host_pages;
 pub(crate) mod latent;
 pub mod reload;
 pub(crate) mod room;
-pub mod state;
 pub mod tables;
 pub mod weights;
 

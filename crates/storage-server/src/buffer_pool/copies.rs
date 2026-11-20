@@ -120,9 +120,7 @@ impl BufferPool {
     ) -> Taken {
         let client = queue.0;
         let group = self.settled(client, owner)?.group;
-        if self.class(client, class)?.state_in_slot {
-            return Err(Cause::Class);
-        }
+        self.class(client, class)?;
         if !self.free_positions(client, owner, class, at, 1) {
             return Err(Cause::Position);
         }

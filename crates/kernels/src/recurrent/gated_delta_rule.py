@@ -9,18 +9,20 @@ Per value head ``h`` (reading key head ``h // (value_heads / key_heads)``) and t
 
 with ``S`` the head's ``[key_dim, value_dim]`` state, stored as it is
 (``VALUE_ROWS`` cleared) or transposed, ``[value_dim, key_dim]`` (``VALUE_ROWS``
-set). Row ``r``'s new tokens are ``offsets[r] .. offsets[r + 1]`` at absolute
-positions ``start .. end`` with ``end = seq_lens[r]``; a row starting at
-position zero begins from a zero state, any other from its slot's, and the slot
-keeps the state after the row's last token. When ``start < checkpoints[r] ≤ end`` names a position the traversal stops at,
-the state after the token at ``checkpoints[r] − 1`` also goes into the slot of the
-checkpoint buffer. A negative slot is a padding row: zero output, no state.
+set). A block's state is ``[value_heads, …]`` at element ``block · block_stride``
+of ``state``, the field's view of the cache's pool. Row ``r``'s new tokens are
+``offsets[r] .. offsets[r + 1]`` at absolute positions ``start .. end`` with
+``end = seq_lens[r]``; a row starting at position zero begins from a zero state,
+any other from the state of block ``blocks[r]``, and that block keeps the state
+after the row's last token. When ``start < checkpoints[r] ≤ end`` names a
+position the traversal stops at, the state after the token at ``checkpoints[r] −
+1`` also goes into block ``checkpoint_blocks[r]``. A negative block is a padding
+row: zero output, no state.
 
-The recurrent form may also keep its **trail**: when ``trailing`` is set, the state after every
-token ``t`` of the batch goes into row ``t`` of ``trail`` (``[tokens, value_heads, …]``, each
-head's matrix in the state's order), so a caller that learns afterwards how many of a row's
-tokens stand (a speculative verification) can take the slot's state after any of them. The
-chunked form keeps no trail.
+The recurrent form may also keep the state after each token: when ``per_token`` is set, the state
+after every token ``t`` of the batch goes into block ``token_blocks[t]`` (none for a negative entry), so a
+caller that learns afterwards how many of a row's tokens stand (a speculative verification) can
+take the state after any of them. The chunked form keeps none.
 
 One program owns ``BLOCK`` value columns of one value head of one row, so the
 state it carries is ``key_dim × BLOCK`` FP32 and it never shares a state column
@@ -123,9 +125,9 @@ def _recurrent(
     a_ptr,
     b_ptr,
     out_ptr,
-    checkpoint_ptr,
-    trail_ptr,
-    trailing,
+    state_ptr,
+    token_blocks_ptr,
+    per_token,
     state,
     first,
     count,
@@ -135,7 +137,8 @@ def _recurrent(
     key_head,
     columns,
     within,
-    slot_offset,
+    kept_at,
+    block_stride,
     a_log,
     dt_bias,
     row_stride,
@@ -147,8 +150,9 @@ def _recurrent(
 ):
     """Traverse ``count`` tokens one at a time from ``state``; return the state after the last.
 
-    ``within`` is the offset of each element of the program's ``[key_dim, BLOCK]`` tile in one
-    head's stored matrix, the trail's as the slot's.
+    ``within`` is the offset of each element of the program's ``[key_dim, BLOCK]`` tile in a
+    block's state, its head's matrix included, and ``kept_at`` where the row's checkpoint block
+    starts.
     """
     keys = tl.arange(0, KEY_DIM)
     for index in range(0, count):
@@ -170,9 +174,11 @@ def _recurrent(
         tl.store(out_ptr + (token * VALUE_HEADS + head) * VALUE_DIM + columns, out)
 
         if checkpoint == start + index + 1:
-            tl.store(checkpoint_ptr + slot_offset, state)
-        if trailing != 0:
-            tl.store(trail_ptr + (token * VALUE_HEADS + head) * (KEY_DIM * VALUE_DIM) + within, state)
+            tl.store(state_ptr + kept_at + within, state)
+        if per_token != 0:
+            step = tl.load(token_blocks_ptr + token)
+            if step >= 0:
+                tl.store(state_ptr + step.to(tl.int64) * block_stride + within, state)
     return state
 
 
@@ -184,7 +190,7 @@ def _chunked(
     a_ptr,
     b_ptr,
     out_ptr,
-    checkpoint_ptr,
+    state_ptr,
     state,
     first,
     start,
@@ -193,7 +199,7 @@ def _chunked(
     head,
     key_head,
     columns,
-    slot_offset,
+    kept_offset,
     a_log,
     dt_bias,
     row_stride,
@@ -298,11 +304,11 @@ def _chunked(
         carried = k * tl.exp(last - gamma)[:, None]
         state = state * tl.exp(last) + _product(tl.trans(carried), fresh)
         if checkpoint == tl.minimum(base + CHUNK, end):
-            tl.store(checkpoint_ptr + slot_offset, state)
+            tl.store(state_ptr + kept_offset, state)
     return state
 
 
-@triton.jit(do_not_specialize=["row_stride", "gate_stride", "trailing"])
+@triton.jit(do_not_specialize=["row_stride", "gate_stride", "block_stride", "per_token"])
 def _gated_delta_rule_kernel(
     query_ptr,
     key_ptr,
@@ -313,16 +319,17 @@ def _gated_delta_rule_kernel(
     dt_bias_ptr,
     offsets_ptr,
     seq_lens_ptr,
-    slots_ptr,
+    blocks_ptr,
     checkpoints_ptr,
+    checkpoint_blocks_ptr,
+    token_blocks_ptr,
     state_ptr,
-    checkpoint_ptr,
-    trail_ptr,
     out_ptr,
     row_stride,
     gate_stride,
+    block_stride,
     scale,
-    trailing,
+    per_token,
     KEY_HEADS: tl.constexpr,  # noqa: N803
     VALUE_HEADS: tl.constexpr,  # noqa: N803
     KEY_DIM: tl.constexpr,  # noqa: N803
@@ -347,10 +354,10 @@ def _gated_delta_rule_kernel(
     count = tl.load(offsets_ptr + row + 1) - first
     end = tl.load(seq_lens_ptr + row)
     start = end - count
-    slot = tl.load(slots_ptr + row)
+    block_id = tl.load(blocks_ptr + row)
     checkpoint = tl.load(checkpoints_ptr + row)
 
-    if slot < 0:
+    if block_id < 0:
         # A padding row: finite zeros in its output, and no state read or written.
         for index in range(0, count):
             token = (first + index).to(tl.int64)
@@ -361,13 +368,17 @@ def _gated_delta_rule_kernel(
     else:
         # This program's `[key_dim, BLOCK]` tile of one head's matrix: element `(k, v)` lies at
         # `k · value_dim + v` of a matrix of key rows and at `v · key_dim + k` of one of value rows.
+        # The tile's offsets within a block's state, the head's matrix included; a block's state
+        # starts `block · block_stride` elements into the field's view.
         if VALUE_ROWS:
-            within = keys[:, None] + columns[None, :] * KEY_DIM
+            tile = keys[:, None] + columns[None, :] * KEY_DIM
         else:
-            within = keys[:, None] * VALUE_DIM + columns[None, :]
-        slot_offset = (slot.to(tl.int64) * VALUE_HEADS + head) * (KEY_DIM * VALUE_DIM) + within
+            tile = keys[:, None] * VALUE_DIM + columns[None, :]
+        within = head.to(tl.int64) * (KEY_DIM * VALUE_DIM) + tile
+        held_at = block_id.to(tl.int64) * block_stride + within
+        kept_at = tl.load(checkpoint_blocks_ptr + row).to(tl.int64) * block_stride
         if start > 0:
-            state = tl.load(state_ptr + slot_offset)
+            state = tl.load(state_ptr + held_at)
         else:
             state = tl.zeros((KEY_DIM, BLOCK), dtype=tl.float32)
         a_log = tl.load(a_log_ptr + head).to(tl.float32)
@@ -381,9 +392,9 @@ def _gated_delta_rule_kernel(
                 a_ptr,
                 b_ptr,
                 out_ptr,
-                checkpoint_ptr,
-                trail_ptr,
-                trailing,
+                state_ptr,
+                token_blocks_ptr,
+                per_token,
                 state,
                 first,
                 count,
@@ -393,7 +404,8 @@ def _gated_delta_rule_kernel(
                 key_head,
                 columns,
                 within,
-                slot_offset,
+                kept_at,
+                block_stride,
                 a_log,
                 dt_bias,
                 row_stride,
@@ -411,7 +423,7 @@ def _gated_delta_rule_kernel(
                 a_ptr,
                 b_ptr,
                 out_ptr,
-                checkpoint_ptr,
+                state_ptr,
                 state,
                 first,
                 start,
@@ -420,7 +432,7 @@ def _gated_delta_rule_kernel(
                 head,
                 key_head,
                 columns,
-                slot_offset,
+                kept_at + within,
                 a_log,
                 dt_bias,
                 row_stride,
@@ -434,7 +446,7 @@ def _gated_delta_rule_kernel(
                 LEVELS,
             )
         # The thread that stores a state element need not be the one that loaded it: every load of
-        # the slot's state lands before any store of the new one.
+        # the block's state lands before any store of the new one.
         tl.debug_barrier()
-        tl.store(state_ptr + slot_offset, state)
+        tl.store(state_ptr + held_at, state)
 

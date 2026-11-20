@@ -13,16 +13,13 @@
 //! | `logical`, `sampling`, `verified` | I32 `[slots + 1]` | the slot's logical and sampling positions and its verified cache length |
 //! | `bans` | U32 `[rows, ceil(vocabulary / 32)]` | the ban masks of the step being issued |
 //! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`nn::family::TokenHistory`) |
-//! | `accepted` | U32 `[slots + 1]` | how many tokens of the slot's last step stand (`nn::TokenBatch::num_accepted`) |
 //!
-//! The last two are held only where a forward reads them: `context` for a model whose layers
-//! read token ids (`crate::runner::model::TextModel::token_history`), `accepted` for a runner that
-//! speculates over a model whose state keeps a slot per verified token
-//! (`crate::memory::context::StateField::stepwise`).
+//! The last is held only where a forward reads it: for a model whose layers read token ids
+//! (`crate::runner::model::TextModel::token_history`).
 //!
 //! The tables a forward gathers by a row's slot hold one row more than the request slots: the
-//! **padding row**, which a row without a slot gathers. It stays as the state starts it (zero,
-//! and one in `accepted`), because a commit is given the tables' request rows alone
+//! **padding row**, which a row without a slot gathers. It stays as the state starts it (zero),
+//! because a commit is given the tables' request rows alone
 //! ([`Slots::committed`]) and a forward's writes skip a row on no slot.
 //!
 //! ## Writes
@@ -31,29 +28,18 @@
 //! three moments, each as a copy on the runner's stream, ordered before the replay that reads
 //! the row:
 //!
-//! - at construction every table is zeroed, and every entry of `accepted` set to one;
+//! - at construction every table is zeroed;
 //! - a batch that starts a request on a slot ([`Slots::start`]) sets the slot's counts to the
 //!   request's own history, its bias row when the request states a bias or an allowed set,
 //!   its context to the ids before the request's first token of the batch, the model's fill
-//!   id standing for those before the request's first token, its accepted
-//!   count to one, and, when the request's first step here is a decode, the state the engine
-//!   that sampled its last token committed;
-//! - a batch that restores a slot's recurrent state from a cached prefix sets the slot's
-//!   accepted count to one ([`Slots::restore`]): the restore writes the slot's home row, which
-//!   is what a count of one reads;
+//!   id standing for those before the request's first token, and, when the request's first step
+//!   here is a decode, the state the engine that sampled its last token committed;
 //! - a batch whose rows ban tokens copies its masks to the head of `bans`
 //!   ([`Slots::ban`]).
 //!
-//! A shape of the runner that lays the recurrent state out otherwise (`Runner::reshape`, a
-//! kernel generation of other drafts) holds accepted counts of its own, every one set to one, when
-//! its forwards lend verify slots ([`Slots::restated`]): its switch moves each slot's state into
-//! its home row, which a count of one reads, from the counts the serving shape left
-//! ([`Slots::standing`]), and a switch back sets the kept shape's counts to one again
-//! ([`Slots::accept_one`]).
-//!
 //! The copies read page-locked memory this module keeps until the step's stream work has
 //! completed: the runner brackets a step's writes with [`Slots::begin`] and
-//! [`Slots::settled`]. The forwards advance `context` and `accepted` themselves, as the commit
+//! [`Slots::settled`]. The forwards advance `context` themselves, as the commit
 //! advances the other tables (`super` module documentation, the forward).
 //!
 //! ## Without a device
@@ -66,7 +52,7 @@ use std::sync::Arc;
 
 use nn::family::TokenHistory;
 
-use crate::batch::{Columns, NewSlot, StateCopy, StateDirection};
+use crate::batch::{Columns, NewSlot};
 use ops::allocator::ALIGNMENT;
 use ops::sampler::ban_words;
 use platform::{PinnedBuffer, Stream};
@@ -75,7 +61,6 @@ use tensor::{DType, Shape, Tensor};
 
 use super::columns::slot_row;
 use crate::memory::allocation::Storage;
-use crate::memory::state::Standing;
 use crate::runner::sampler::Sampler;
 use crate::worker::{Error, Result};
 
@@ -85,8 +70,8 @@ const WRITE_BLOCK: usize = 1 << 16;
 
 /// One table of the slot memory, declared in the order the tables lie in it: [`Table::iter`]
 /// traverses them in that order, and a table's discriminant is its place among them. Every runner
-/// holds the tables up to the ban masks ([`Held`]); the context table and the accepted counts
-/// are held where a forward reads them (module documentation).
+/// holds the tables up to the ban masks ([`Held`]); the context table is held where a forward
+/// reads it (module documentation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumCount, EnumIter)]
 enum Table {
     Counts,
@@ -98,20 +83,17 @@ enum Table {
     Verified,
     Bans,
     Context,
-    Accepted,
 }
 
 impl Table {
     /// The shape and the element type of the table, for `slots` request slots over a
     /// `vocabulary`-wide logit row, buckets of at most `rows` rows and `width` next input tokens
-    /// a slot. `context` states the token history of a model whose layers read token ids, and
-    /// `accepted` whether the runner holds the accepted counts; a table it does not hold has no
-    /// row.
+    /// a slot. `context` states the token history of a model whose layers read token ids; a
+    /// table the runner does not hold has no row.
     fn shape(
         self,
         (slots, vocabulary, rows, width): (usize, usize, usize, usize),
         context: Option<TokenHistory>,
-        accepted: bool,
     ) -> (Shape, DType) {
         let held = |held: bool| if held { slots + 1 } else { 0 };
         match self {
@@ -128,7 +110,6 @@ impl Table {
                 let history = context.map_or(0, |history| history.width as usize);
                 ((held(context.is_some()), history).into(), DType::U32)
             }
-            Self::Accepted => (held(accepted).into(), DType::U32),
         }
     }
 }
@@ -161,8 +142,6 @@ pub(crate) struct Slots {
     /// The context table, for a model whose layers read token ids, with the history the model
     /// reads.
     context: Option<(Tensor, TokenHistory)>,
-    /// The accepted counts, for a runner whose forwards lend verify slots.
-    accepted: Option<Tensor>,
     /// The device side; `None` for a runner whose graphs hold no device.
     device: Option<Device>,
 }
@@ -176,9 +155,6 @@ struct Device {
     /// The ban masks' memory, when they lie apart from the other tables: those of a shape of the
     /// runner whose buckets hold other rows than the tables were made for ([`Slots::with_rows`]).
     bans: Option<Arc<Storage>>,
-    /// The accepted counts' memory, when they lie apart from the other tables: those of a shape
-    /// that lays the recurrent state out otherwise ([`Slots::restated`]).
-    accepted: Option<Arc<Storage>>,
     /// Each table's offset in `storage`, by the table's discriminant.
     offsets: [u64; Table::COUNT],
     /// The page-locked blocks the step's copies read. A step that needs more than the blocks
@@ -193,9 +169,8 @@ struct Device {
 impl Device {
     /// The device address of `table`'s first byte.
     fn address(&self, table: Table) -> u64 {
-        match (&self.bans, &self.accepted, table) {
-            (Some(bans), _, Table::Bans) => bans.address(),
-            (_, Some(accepted), Table::Accepted) => accepted.address(),
+        match (&self.bans, table) {
+            (Some(bans), Table::Bans) => bans.address(),
             _ => self.storage.address() + self.offsets[table as usize],
         }
     }
@@ -209,7 +184,6 @@ fn shapes(
     rows: u32,
     width: u32,
     context: Option<TokenHistory>,
-    accepted: bool,
 ) -> Vec<(Shape, DType)> {
     let extents = (
         slots as usize,
@@ -218,7 +192,7 @@ fn shapes(
         width as usize,
     );
     Table::iter()
-        .map(|table| table.shape(extents, context, accepted))
+        .map(|table| table.shape(extents, context))
         .collect()
 }
 
@@ -248,7 +222,6 @@ impl Slots {
             width: self.width,
             tables: self.tables.clone(),
             context: self.context.clone(),
-            accepted: self.accepted.clone(),
             device: None,
         }
     }
@@ -288,7 +261,6 @@ impl Slots {
                     stream: device.stream.clone(),
                     storage: Arc::clone(&device.storage),
                     bans,
-                    accepted: device.accepted.clone(),
                     offsets: device.offsets,
                     blocks: Vec::new(),
                     used: 0,
@@ -310,125 +282,8 @@ impl Slots {
             width: self.width,
             tables,
             context: self.context.clone(),
-            accepted: self.accepted.clone(),
             device,
         })
-    }
-
-    /// The same tables for a shape of the runner that lays the recurrent state out otherwise
-    /// (`Runner::reshape`): accepted counts of its own, each set to one on the stream, when
-    /// `accepted`, for a shape whose forwards lend verify slots, and none otherwise (module
-    /// documentation).
-    ///
-    /// # Errors
-    ///
-    /// The driver's refusal of the counts' allocation or of their fill.
-    pub(crate) fn restated(mut self, accepted: bool) -> Result<Self> {
-        if !accepted {
-            self.accepted = None;
-            if let Some(device) = &mut self.device {
-                device.accepted = None;
-            }
-            return Ok(self);
-        }
-
-        let (shape, dtype): (Shape, DType) = ((self.slots as usize + 1).into(), DType::U32);
-        let bytes = (self.slots as usize + 1) * 4;
-        match &mut self.device {
-            Some(device) => {
-                let storage = Storage::linear(device.stream.device(), bytes)?;
-                // SAFETY: the range is the whole allocation, which the device side keeps for as
-                // long as the tensor over it exists.
-                unsafe { platform::memset_d32(storage.address(), 1, bytes / 4, &device.stream) }?;
-                // SAFETY: the tensor lies over the whole allocation, kept as above.
-                self.accepted = Some(unsafe { storage.external(0, shape, dtype) }?);
-                device.accepted = Some(storage);
-            }
-            None => {
-                // SAFETY: a tensor over the meta device has no memory: its address is never
-                // read or written.
-                self.accepted = Some(unsafe { ops::external(0, shape, dtype, &ops::meta()) }?);
-            }
-        }
-        Ok(self)
-    }
-
-    /// The bytes of device memory a shape's own accepted counts take ([`Slots::restated`]).
-    pub(crate) fn accepted_bytes(slots: u32) -> u64 {
-        (u64::from(slots) + 1) * 4
-    }
-
-    /// What each request slot's last step left, slot `s` at index `s − 1`: the accepted count
-    /// the slot holds (one for a runner that holds none) and its verified length, read back once
-    /// the stream passed every step issued on it. Slots of a runner that holds no device stand
-    /// at one token of none.
-    ///
-    /// # Errors
-    ///
-    /// The driver's refusal of a copy or of the wait.
-    pub(crate) fn standing(&self) -> Result<Vec<Standing>> {
-        let slots = self.slots as usize;
-        let Some(device) = &self.device else {
-            return Ok(vec![
-                Standing {
-                    accepted: 1,
-                    verified: 0
-                };
-                slots
-            ]);
-        };
-
-        let mut verified = vec![0_i32; slots];
-        let mut accepted = vec![1_u32; slots];
-        // SAFETY: each destination holds the request rows the copy moves, and the stream is
-        // waited for before either is read; the sources are tables of this value's storage.
-        unsafe {
-            platform::memcpy_async(
-                verified.as_mut_ptr() as u64,
-                device.address(Table::Verified),
-                slots * 4,
-                &device.stream,
-            )?;
-            if self.accepted.is_some() {
-                platform::memcpy_async(
-                    accepted.as_mut_ptr() as u64,
-                    device.address(Table::Accepted),
-                    slots * 4,
-                    &device.stream,
-                )?;
-            }
-        }
-        device.stream.synchronize()?;
-
-        Ok(accepted
-            .into_iter()
-            .zip(verified)
-            .map(|(accepted, verified)| Standing {
-                accepted: accepted.max(1),
-                verified: u32::try_from(verified).unwrap_or(0),
-            })
-            .collect())
-    }
-
-    /// Sets every accepted count the runner holds to one, on the stream: the state of every slot
-    /// stands in its home row (module documentation).
-    ///
-    /// # Errors
-    ///
-    /// The driver's refusal of the fill.
-    pub(crate) fn accept_one(&mut self) -> Result<()> {
-        let Some(device) = &mut self.device else {
-            return Ok(());
-        };
-        if self.accepted.is_none() {
-            return Ok(());
-        }
-        let destination = device.address(Table::Accepted);
-
-        // SAFETY: the destination is the accepted counts of this value's storage, the padding
-        // row included.
-        unsafe { platform::memset_d32(destination, 1, self.slots as usize + 1, &device.stream) }?;
-        Ok(())
     }
 
     /// The bytes of device memory the ban masks of buckets of at most `rows` rows take, over a
@@ -440,22 +295,19 @@ impl Slots {
     /// The bytes of device memory the state of `slots` request slots takes, over a
     /// `vocabulary`-wide logit row, for buckets of at most `rows` rows and `width` next input
     /// tokens a slot, with the context table of a model that reads the token history
-    /// `context` and the accepted counts when `accepted`.
+    /// `context`.
     pub(crate) fn bytes(
         slots: u32,
         vocabulary: u32,
         rows: u32,
         width: u32,
         context: Option<TokenHistory>,
-        accepted: bool,
     ) -> u64 {
-        offsets(&shapes(slots, vocabulary, rows, width, context, accepted)).1
+        offsets(&shapes(slots, vocabulary, rows, width, context)).1
     }
 
-    /// The state of `slots` request slots as a runner starts it: every table zeroed and every
-    /// accepted count one. The context table is held for a model whose layers read the token
-    /// history `context`, and the accepted counts when `accepted`, for a runner whose forwards
-    /// lend verify slots.
+    /// The state of `slots` request slots as a runner starts it: every table zeroed. The context
+    /// table is held for a model whose layers read the token history `context`.
     ///
     /// `stream` is the stream the runner's graphs replay on, and `None` for graphs that hold
     /// no device: the tables are then meta tensors.
@@ -471,7 +323,6 @@ impl Slots {
         rows: u32,
         width: u32,
         context: Option<TokenHistory>,
-        accepted: bool,
     ) -> Result<Self> {
         if slots == 0 || vocabulary == 0 || rows == 0 || width == 0 {
             return Err(Error::Invalid(format!(
@@ -480,7 +331,7 @@ impl Slots {
             )));
         }
 
-        let shapes = shapes(slots, vocabulary, rows, width, context, accepted);
+        let shapes = shapes(slots, vocabulary, rows, width, context);
         let (offsets, bytes) = offsets(&shapes);
 
         let device = match stream {
@@ -491,24 +342,16 @@ impl Slots {
 
                 // A slot has seen no token and holds no bias before its first request, and a
                 // fresh allocation holds what its pages held last: the zeros are written on the
-                // stream, ahead of the first forward that reads a table. A slot whose previous
-                // step was of no decode phase has one token of it standing, and so has the
-                // padding row.
+                // stream, ahead of the first forward that reads a table.
                 //
-                // SAFETY: the ranges are the whole allocation and the accepted counts inside
-                // it, which this value keeps for as long as the tensors over it exist.
+                // SAFETY: the range is the whole allocation, which this value keeps for as long
+                // as the tensors over it exist.
                 unsafe { platform::memset_d8(storage.address(), 0, bytes, &stream) }?;
-                if accepted {
-                    let address = storage.address() + offsets[Table::Accepted as usize];
-                    // SAFETY: as above.
-                    unsafe { platform::memset_d32(address, 1, slots as usize + 1, &stream) }?;
-                }
 
                 Some(Device {
                     stream,
                     storage,
                     bans: None,
-                    accepted: None,
                     offsets,
                     blocks: Vec::new(),
                     used: 0,
@@ -550,7 +393,6 @@ impl Slots {
         let context = context
             .map(|history| Ok::<_, Error>((table(Table::Context)?, history)))
             .transpose()?;
-        let accepted = accepted.then(|| table(Table::Accepted)).transpose()?;
 
         Ok(Self {
             slots,
@@ -559,7 +401,6 @@ impl Slots {
             width,
             tables: held,
             context,
-            accepted,
             device,
         })
     }
@@ -600,13 +441,6 @@ impl Slots {
     /// `None` for a runner whose model reads no token ids.
     pub(crate) fn context(&self) -> Option<&Tensor> {
         self.context.as_ref().map(|(table, _)| table)
-    }
-
-    /// The accepted counts, `[slots + 1]` U32, the padding row included: entry `s - 1` holds
-    /// how many tokens of request slot `s`'s last step stand, in `1..=Q`. `None` for a runner
-    /// whose forwards lend no verify slots.
-    pub(crate) const fn accepted(&self) -> Option<&Tensor> {
-        self.accepted.as_ref()
     }
 
     /// The state a commit advances, as `Sampler::commit_` takes it: `[future, predicates,
@@ -675,7 +509,7 @@ impl Slots {
     /// - Where the runner holds them, the slot's context becomes the ids before the request's
     ///   first token of the batch (`NewSlot::context`), led by the model's fill id
     ///   (`nn::family::TokenHistory::fill`) for each position before the request's first
-    ///   token, and its accepted count one: the request's state starts in its home row.
+    ///   token.
     /// - In a decode batch (`decode`), a new slot's request continues from a token another
     ///   engine sampled, so the slot's commit state starts as that engine's commit left it:
     ///   the row's input token as the next input token, the token's position as the logical
@@ -731,35 +565,8 @@ impl Slots {
                     &row,
                 )?;
             }
-            if self.accepted.is_some() {
-                self.write(Table::Accepted, u64::from(own) * 4, &[1_u32])?;
-            }
-
             if decode {
                 self.start_decode(new.slot, columns)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Sets the accepted count of every slot whose recurrent state `copies` restore before the
-    /// step (`crate::batch::Batch`'s state copies) to one: a restore writes the slot's home row,
-    /// which is the row a count of one reads. A runner that holds no accepted counts writes
-    /// nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for a slot the runner holds no state for; the driver's refusal of a
-    /// copy.
-    pub(crate) fn restore(&mut self, copies: &[StateCopy]) -> Result<()> {
-        if self.accepted.is_none() {
-            return Ok(());
-        }
-
-        for copy in copies {
-            if copy.direction == StateDirection::Restore {
-                let own = slot_row(copy.slot, self.slots)?;
-                self.write(Table::Accepted, u64::from(own) * 4, &[1_u32])?;
             }
         }
         Ok(())

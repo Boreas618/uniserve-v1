@@ -2,8 +2,8 @@
 //!
 //! The runner holds its model through `crate::runner::model::TextModel` and never names a concrete one.
 //! It owns the input tensors its forwards read, the request slots' device state and the
-//! sampler over it, and its [`Graphs`]; it borrows the key/value cache and the recurrent state
-//! as tensors their owners lend.
+//! sampler over it, and its [`Graphs`]; it borrows the key/value cache, the recurrent state's
+//! blocks included, as tensors its owner lends.
 //!
 //! ## The forward
 //!
@@ -15,7 +15,6 @@
 //! pooled page tables [slots + 1, width] ─ index_select(slot rows) → Blocks::block_tables
 //! next input tokens  [slots + 1, …]     ─ index_select(slot rows) → a decode's input ids
 //! contexts           [slots + 1, w]     ─ index_select(slot rows) → TokenBatch::token_history
-//! accepted counts    [slots + 1]        ─ index_select(slot rows) → TokenBatch::num_accepted
 //! input ids                             → embed_input_ids         → hidden [tokens, hidden]
 //! hidden, batch, cache, state           → forward                 → hidden [tokens, hidden]
 //! hidden                                ─ index_select(logits rows) → compute_logits
@@ -24,7 +23,6 @@
 //! hidden, targets (a scoring bucket)    → compute_logits, Sampler::score, in chunks
 //! tokens, commit table                  → Sampler::commit_        → the slots' state
 //! contexts, input ids                   ─ index_select(next contexts) → scatter(slots) → contexts
-//! one per row                           ─ scatter(slots)          → accepted counts
 //! positions [slots + 1]                 ─ index_select(call slots) → each call's positions
 //! ```
 //!
@@ -36,13 +34,12 @@
 //!
 //! A model whose layers read token ids (`TextModel::token_history`) is lent the ids the
 //! forward embeds and the `w` ids before each row its history declares, which its slot keeps
-//! and the forward advances to the row's last `w` (`columns`, token ids). A runner that
-//! speculates over a
-//! model whose state keeps a slot per verified token (`crate::memory::context::StateField::stepwise`) lends
-//! every forward its state rows' verify slots (`nn::TokenBatch::state_indices`; `columns`, verify slots):
-//! their slots, which an input column states, and how many tokens of their slots' last steps
-//! stand, which the slots keep. A forward of a prompt or a decode leaves one standing, and a
-//! verification its accepted tokens (`speculation`). A paired forward advances neither.
+//! and the forward advances to the row's last `w` (`columns`, token ids).
+//!
+//! A model that declares an overwritten context is lent its fields as views of the cache's pool
+//! (`KvCacheMemory::state_views`) and each state row's blocks as input columns: the live block
+//! its request's table holds at `crate::batch::cache::LIVE`, read and written in place, and the
+//! block of the checkpoint the row keeps (`columns`, state blocks).
 //!
 //! A runner lent a feature buffer ([`CausalLmRunner::set_features`]) serves prefills with image
 //! rows: before the replay the encoder output each image block names is copied from the block
@@ -95,12 +92,12 @@
 //!
 //! ## Page work
 //!
-//! The key/value cache and the recurrent state belong to the rank, which two runners of a
-//! device may share. The runner takes their tensors at construction and never copies a page:
-//! the device block table's changes, the copies of blocks and the state copies are issued by
-//! the rank's cache through the hook given to [`CausalLmRunner::set_page_work`]. A runner with
-//! no hook serves the batches that carry no page work and refuses one that carries some.
-//! [`wiring`] builds the runner and the hook from the rank's cache and state modules.
+//! The key/value cache belongs to the rank, which two runners of a device may share. The runner
+//! takes its tensors at construction and never copies a page: the device block table's changes,
+//! the copies of blocks and the state copies are issued by the rank's cache through the hook
+//! given to [`CausalLmRunner::set_page_work`]. A runner with no hook serves the batches that
+//! carry no page work and refuses one that carries some. [`wiring`] builds the runner and the
+//! hook from the rank's cache.
 //!
 //! ## Paired forwards
 //!
@@ -143,19 +140,9 @@
 //! ([`Runner::reshaped_capturer`]), while the serving shape serves. The switch exchanges the two
 //! whole at a batch boundary ([`Runner::switch_shape`]), the serving one kept until the commit
 //! ([`Runner::commit_shape`]) and served again after a rollback ([`Runner::rollback_shape`]).
-//! The request slots' state, the cache, the scratch page set, the page work and the expert union
-//! are the runner's whatever shape serves; a step lands with the candidates of the shape that
-//! launched it.
-//!
-//! The recurrent state is the runner's too, unless the options lay it out otherwise
-//! (`StateConfig::of`: the drafts lay a stepwise field's slots, a window's draft rows, a ring's
-//! groups and the drafter's state out, the buckets the trail and the copies' rows). Such a shape
-//! computes over the state the generation laid out for it beside the serving one
-//! (`StateMemory::prepared`), with accepted counts of its own, and its switch moves every slot's
-//! state into it from what the serving shape's steps left (`Slots::standing`,
-//! `StateMemory::switch`), each slot's state then standing in its home row; a rollback moves it
-//! back (`StateMemory::switch_back`). The runner reaches the rank's state through the owner it is
-//! lent ([`CausalLmRunner::set_state`]).
+//! The request slots' state, the cache and the recurrent state's views of it, the scratch page
+//! set, the page work and the expert union are the runner's whatever shape serves; a step lands
+//! with the candidates of the shape that launched it.
 //!
 //! ## Speculation
 //!
@@ -205,13 +192,12 @@ use self::slots::Slots;
 use self::speculation::{DraftPool, DraftTable, Entry, Kept, Speculation};
 use crate::memory::buffers::BufferMemory;
 use crate::memory::cache::{Blocks, CacheLayout, scratch};
-use crate::memory::context::{self, StateField, state_layers};
-use crate::memory::state::{StateConfig, StateMemory, Tensors as StateTensors, layer_fields};
+use crate::memory::context::{self, state_layers};
 use crate::memory::tables::{BlockCopy, BlockTables, Change};
 use crate::runner::DeviceCopy;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
-use crate::runner::model::{Buffers, TextModel};
+use crate::runner::model::{StateViews, TextModel};
 use crate::runner::policy::{self, Decision, Policy};
 use crate::runner::sampler::{self, Sampler, SamplerConfig};
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
@@ -254,6 +240,12 @@ pub struct CausalLmConfig {
     /// How the draft cache lies in the cache's unit pool ([`DraftPool::of`]): stated exactly
     /// when `drafts` is above zero.
     pub draft_pool: Option<DraftPool>,
+    /// The class of the cache's state group, in which a request's table names its state blocks,
+    /// and the most frames one state of a field spans (`crate::memory::cache::StateCells`):
+    /// `None` and zero for a model that keeps no recurrent state.
+    pub state_class: Option<u8>,
+    /// The frames of the field of the most frames (`state_class`); zero without one.
+    pub state_frames: u32,
 }
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
@@ -267,13 +259,10 @@ pub enum PageWork<'a> {
     /// from its first run to its second, ended before the batch is.
     Copies(&'a [BlockCopy]),
     /// What the forward of the batch reads: its state copies are resolved through the tables,
-    /// a checkpoint's position to the run of units its entry holds, and refused where an entry
-    /// is missing or a keep's is read-only; each restored slot's recurrent state is copied into
-    /// the live buffers.
+    /// each a checkpoint's block and the live block of the request that continues from it, and
+    /// refused where an entry is missing or the live block is read-only; each checkpoint is
+    /// copied into the live block.
     BeforeReplay(&'a Batch, &'a BlockTables),
-    /// What the forward left: each kept checkpoint of the recurrent state is copied to the
-    /// block its position names.
-    AfterReplay,
     /// The batch ended, or failed, or the batch another runner served that the copies started
     /// with ([`Runner::wait_copies`]): the copies issued since the last end are waited for, so
     /// the device has completed them when the runner returns.
@@ -286,8 +275,6 @@ pub enum PageWork<'a> {
     /// entry `r` (`columns::scratch_spans`).
     BeforeShadow(&'a Batch, &'a [u32]),
 }
-
-pub(crate) use crate::runner::model::StateBuffers;
 
 /// The seam through which the rank's cache issues a batch's page work on the runner's stream
 /// ([`CausalLmRunner::set_page_work`]).
@@ -307,14 +294,9 @@ pub struct CausalLmRunner {
     /// The model's attention groups, as the cache lends them: each group's `block_tables` is
     /// the group's pooled page table.
     cache: Vec<Blocks>,
-    /// The live and the checkpoint buffers of the recurrent state, when the model keeps one.
-    state: Option<(StateBuffers, StateBuffers)>,
-    /// The rank's recurrent state, which a shape of other drafts or buckets lays out anew and
-    /// switches to ([`CausalLmRunner::set_state`]); `None` for a runner lent none.
-    state_memory: Option<Arc<Mutex<StateMemory>>>,
-    /// Whether the serving shape computes over a state its switch laid out, so a rollback moves
-    /// every slot's state back.
-    restated: bool,
+    /// The views of the recurrent state's fields over the cache's pool, when the model keeps
+    /// one: what every shape's forwards address the rows' blocks in.
+    state: Option<StateViews>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
     /// The scratch page set of paired forwards, group for group as `cache`; empty for a
@@ -388,13 +370,8 @@ struct Form {
     sampler: Sampler,
     buckets: Buckets,
     policy: Arc<Mutex<Policy>>,
-    /// The live and the checkpoint buffers of the recurrent state the shape computes over.
-    state: Option<(StateBuffers, StateBuffers)>,
     speculation: Option<Speculation>,
     features: Option<Features>,
-    /// Whether the shape computes over a state laid out for it (`StateMemory::prepared`), which
-    /// its switch moves every slot's state into.
-    restates: bool,
 }
 
 /// A step the runner launched and has not landed: what its landing reads beside its batch.
@@ -474,6 +451,25 @@ impl Drop for Lander {
 }
 
 impl CausalLmRunner {
+    /// Writes the state columns of an idle step of `bucket` into `columns` for a runner lent a
+    /// recurrent state: its rows and tokens name no block ([`columns::idle_state`]), so a
+    /// capture's, a rehearsal's or a warm-up's forward reads and writes no request's state,
+    /// whatever the input block held before.
+    fn idle_state(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
+        if self.config.state_class.is_none() {
+            return Ok(());
+        }
+        let frames = self.config.state_frames as usize;
+
+        columns::idle_state(
+            &self.layout,
+            frames,
+            verifies(bucket.variant),
+            bucket,
+            columns,
+        )
+    }
+
     /// The bytes of the input tensors of a runner of `model` under `config`: the `inputs` its
     /// [`Graphs`] are made with.
     ///
@@ -489,13 +485,10 @@ impl CausalLmRunner {
     /// with no refill for a model whose layers or drafter keep a recurrent state.
     pub(crate) fn served_phases(buckets: &Buckets, model: &dyn TextModel) -> Vec<Phase> {
         // A refill evaluates positions behind its slot's own from a state of their own, which
-        // the runner has none of for a model whose layers or drafter keep a recurrent state, and
-        // refuses: such a runner serves no refill, and a request whose draft cache lags verifies
-        // without drafts.
-        let stateless = state_layers(&model.contexts()).is_empty()
-            && model
-                .drafter()
-                .is_none_or(|drafter| drafter.state_layers().is_empty());
+        // the runner has none of for a model whose layers keep a recurrent state, and refuses:
+        // such a runner serves no refill, and a request whose draft cache lags verifies without
+        // drafts.
+        let stateless = state_layers(&model.contexts()).is_empty();
 
         buckets
             .phases()
@@ -554,16 +547,14 @@ impl CausalLmRunner {
 
     /// The bytes of device memory the request slots' state takes for a runner of `model` under
     /// `config`: the count and bias tables over the model's vocabulary, the commit state, the
-    /// ban masks, and the contexts and accepted counts where its forwards read them, which the
-    /// runner allocates when its graphs hold a device.
+    /// ban masks, and the contexts where its forwards read them, which the runner allocates
+    /// when its graphs hold a device.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a config with no bucket, or a model whose state keeps a slot per
-    /// verified token under a config that states no drafts.
+    /// [`Error::Invalid`] for a config with no bucket.
     pub(crate) fn slot_bytes(config: &CausalLmConfig, model: &dyn TextModel) -> Result<u64> {
         let layout = stated(config, model)?.1;
-        let owned = owned_slots(model, config)?;
 
         Ok(Slots::bytes(
             config.slots,
@@ -571,7 +562,6 @@ impl CausalLmRunner {
             layout.rows() as u32,
             1,
             model.token_history(),
-            owned.is_some(),
         ))
     }
 
@@ -586,11 +576,10 @@ impl CausalLmRunner {
     ///   `block_tables` the group's **pooled** page table, `[slots + 1, width]` U32, row
     ///   `slot` holding the pages of the request on that slot and the last row naming the
     ///   padding unit alone. A forward gathers its rows' tables from it.
-    /// - `state` is the `(live, checkpoint)` buffers of the recurrent state, in the layout of
-    ///   `crate::runner::model::Buffers`, for a model that keeps one: a buffer per field of every layer of
-    ///   the model's runs (`crate::memory::context::state_layers`), the live buffer of a field that keeps a
-    ///   slot per verified token holding `drafts + 1` rows a request slot when the config
-    ///   states drafts (`StateMemory`).
+    /// - `state` is the views of the recurrent state's fields over the cache's pool, in the layout
+    ///   of `crate::runner::model::StateViews`, for a model that keeps one: a view per field of
+    ///   every layer of the model's runs (`crate::memory::context::state_layers`,
+    ///   `KvCacheMemory::state_views`).
     ///
     /// The caller keeps the memory of `cache` and `state` valid and at its addresses for as
     /// long as the runner exists, and writes it only on `stream`.
@@ -599,18 +588,17 @@ impl CausalLmRunner {
     ///
     /// [`Error::Invalid`] for a bucket that is no causal forward, input tensors `graphs` do
     /// not hold, a stream without a device or the reverse, a cache that is not the model's
-    /// layers over `config`'s page size and slots, a state that is not the model's over the
-    /// config's slots, a model whose state keeps a slot per verified token under a config that
-    /// states no drafts, or a config that states drafts for a model that loaded no drafter or
-    /// without the draft pool of its cache; the refusals of the slot state's allocation and
-    /// of the sampler.
+    /// layers over `config`'s page size and slots, views that are not the model's fields or a
+    /// config whose state class and frames are not stated exactly with them, or a config that
+    /// states drafts for a model that loaded no drafter or without the draft pool of
+    /// its cache; the refusals of the slot state's allocation and of the sampler.
     pub fn new(
         model: Arc<dyn TextModel>,
         config: CausalLmConfig,
         graphs: Graphs,
         stream: Option<Stream>,
         cache: Vec<Blocks>,
-        state: Option<(StateBuffers, StateBuffers)>,
+        state: Option<StateViews>,
     ) -> Result<Self> {
         for bucket in config.buckets.iter() {
             bucket.causal_lm()?;
@@ -625,8 +613,14 @@ impl CausalLmRunner {
             ));
         }
         check_cache(&*model, &config, &cache)?;
-        let owned = owned_slots(&*model, &config)?;
-        check_state(&*model, &config, owned, state.as_ref())?;
+        check_state(&*model, state.as_ref())?;
+        if state.is_some() != (config.state_class.is_some() && config.state_frames > 0) {
+            return Err(Error::Invalid(
+                "a runner lent a recurrent state states its class and frames, and one lent none \
+                 states neither"
+                    .into(),
+            ));
+        }
 
         let vocabulary = model.vocabulary();
         let slots = Slots::new(
@@ -636,7 +630,6 @@ impl CausalLmRunner {
             layout.rows() as u32,
             1,
             model.token_history(),
-            owned.is_some(),
         )?;
         let sampler = Sampler::new(
             SamplerConfig {
@@ -683,8 +676,6 @@ impl CausalLmRunner {
                     kept,
                     verifier,
                     draft: None,
-                    trail: None,
-                    state: None,
                 })
             }
             _ => None,
@@ -707,8 +698,6 @@ impl CausalLmRunner {
             sampler,
             cache,
             state,
-            state_memory: None,
-            restated: false,
             page_work: None,
             scratch: Vec::new(),
             paired: Cell::new(false),
@@ -736,39 +725,20 @@ impl CausalLmRunner {
         Ok(runner)
     }
 
-    /// Lends the runner the draft cache its drafter's forwards compute over, and a runner that
-    /// speculates the trail of the recurrent state when its model keeps one and its forwards
-    /// lend no verify slots, and the drafter's state when the drafter keeps one. A runner whose
-    /// config states no drafts keeps the draft cache for the shape of a kernel generation that
-    /// verifies drafts ([`Runner::reshape`]), and is lent neither of the others.
+    /// Lends the runner the draft cache its drafter's forwards compute over. A runner whose
+    /// config states no drafts keeps it for the shape of a kernel generation that verifies
+    /// drafts ([`Runner::reshape`]).
     ///
-    /// - `draft` is the draft group as the rank's cache lends it: the drafter's planes, pages
-    ///   of the draft pool's page size, and the workspace. Its `block_tables` is not read: a
-    ///   forward states each row's pages as an input column.
-    /// - `trail` is the trail buffers of the recurrent state, in the layout of
-    ///   `crate::runner::model::Buffers`' trail, with a row for each token of the largest verification
-    ///   bucket. A runner whose forwards lend verify slots keeps the state after each token in
-    ///   its requests' slots, and is lent none.
-    /// - `drafter` is the live buffers of the drafter's state (`crate::runner::model::Drafter::state_layers`), in the
-    ///   layout of `crate::runner::model::Buffers`' live buffers, a home row per request slot of each field
-    ///   (`StateMemory::drafter`); `None` for a drafter that keeps no state. The drafter's
-    ///   forwards are lent them and advance them in place.
-    ///
-    /// The caller keeps their memory as it keeps the cache's and the state's.
+    /// `draft` is the draft group as the rank's cache lends it: the drafter's planes, pages of the
+    /// draft pool's page size, and the workspace. Its `block_tables` is not read: a forward
+    /// states each row's pages as an input column. The caller keeps its memory as it keeps the
+    /// cache's.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a runner whose config states no draft pool, a draft cache that
-    /// is not over the draft pool's pages or not the drafter's layers, a trail that is not the
-    /// model's recurrent state over the tokens of a verification, or that the runner keeps none
-    /// of, or a drafter's state that is not the drafter's fields over the config's request
-    /// slots.
-    pub fn set_draft_cache(
-        &mut self,
-        draft: Blocks,
-        trail: Option<StateBuffers>,
-        drafter: Option<StateBuffers>,
-    ) -> Result<()> {
+    /// [`Error::Invalid`] for a runner whose config states no draft pool, or a draft cache that
+    /// is not over the draft pool's pages or not the drafter's layers.
+    pub fn set_draft_cache(&mut self, draft: Blocks) -> Result<()> {
         let Some(pool) = self.config.draft_pool else {
             return Err(Error::Invalid(
                 "a draft cache lent to a runner whose config states no draft pool".into(),
@@ -781,61 +751,13 @@ impl CausalLmRunner {
             )));
         }
         if self.speculation.is_none() {
-            if trail.is_some() || drafter.is_some() {
-                return Err(Error::Invalid(
-                    "a runner that speculates nothing is lent no trail and no drafter's state"
-                        .into(),
-                ));
-            }
             self.draft_cache = Some(draft);
             return Ok(());
         }
 
         check_draft_cache(&*self.model, &draft)?;
-        let drafter_runs = self
-            .model
-            .drafter()
-            .map(|drafter| drafter.state_layers())
-            .unwrap_or_default();
-
-        // The trail holds the state after every token of the largest verification.
-        let tokens = self
-            .buckets
-            .iter()
-            .filter(|bucket| verifies(bucket.variant))
-            .map(|bucket| bucket.tokens as usize)
-            .max()
-            .unwrap_or(0);
-        let runs = state_layers(&self.model.contexts());
-        let layers: Vec<&[StateField]> = layer_fields(&runs).collect();
-        let trails = !layers.is_empty() && self.slots.accepted().is_none();
-
-        let trailed = match &trail {
-            None => !trails,
-            Some(trail) => {
-                trails
-                    && trail.len() == layers.len()
-                    && trail.iter().zip(&layers).all(|(layer, fields)| {
-                        layer.len() == fields.len()
-                            && layer.iter().all(|field| {
-                                field.dims().first().is_some_and(|rows| *rows >= tokens)
-                            })
-                    })
-            }
-        };
-        if !trailed {
-            return Err(Error::Invalid(format!(
-                "a verification of a model that keeps a recurrent state keeps a trail of its \
-                 {tokens} tokens for every field unless its forwards lend verify slots, and any \
-                 other verification is lent none"
-            )));
-        }
-        check_drafter_state(&drafter_runs, self.config.slots, drafter.as_ref())?;
-
         if let Some(speculation) = self.speculation.as_mut() {
             speculation.draft = Some(draft.clone());
-            speculation.trail = trail;
-            speculation.state = drafter;
         }
         self.draft_cache = Some(draft);
         Ok(())
@@ -846,16 +768,15 @@ impl CausalLmRunner {
     /// The runner calls `hook` on the worker thread: with [`PageWork::Tables`] for the
     /// changes of the device block table the worker hands it, with [`PageWork::Copies`] for
     /// the copies that start with a batch, and for every batch it serves with
-    /// [`PageWork::BeforeReplay`] after the slot state's writes and before the replay, with
-    /// [`PageWork::AfterReplay`] after the replay and before its stream event is waited for,
-    /// and with [`PageWork::Ended`] once the batch ended or failed; between batches, with
+    /// [`PageWork::BeforeReplay`] after the slot state's writes and before the replay, and with
+    /// [`PageWork::Ended`] once the batch ended or failed; between batches, with
     /// [`PageWork::Holds`] for the regions the worker asks the runner whether it maps, and
     /// with [`PageWork::Ended`] when the worker waits for its copies. The hook issues on the
     /// stream the runner's graphs replay on, or on the rank's copy stream, and waits for
     /// nothing but at the end: the stream's order places the table writes, unit resets and
-    /// state restores ahead of the replay that reads the pooled tables, the planes and the
-    /// live state, and the state keeps behind it. A step's completion is returned after the
-    /// end, so it is behind every copy of its batch.
+    /// state copies ahead of the replay that reads the pooled tables, the planes and the live
+    /// blocks. A step's completion is returned after the end, so it is behind every copy of its
+    /// batch.
     ///
     /// A hook's error fails the batch.
     pub fn set_page_work(&mut self, hook: PageWorkHook) {
@@ -1018,23 +939,17 @@ impl CausalLmRunner {
     ///
     /// `model` is the serving model, or the model a generation of other drafts loads: one that
     /// loaded the drafter for a shape that verifies drafts, or released it for one that
-    /// verifies none, its recurrent state laid out for the drafts.
-    ///
-    /// `restated` is the recurrent state laid out for the shape when its options lay it out
-    /// otherwise than the serving one ([`CausalLmRunner::restate`]): the shape computes over it,
-    /// with accepted counts of its own, and the serving shape's state otherwise.
+    /// verifies none. Every shape computes over the runner's views of the recurrent state.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a bucket that is no causal forward, of more tokens
-    /// than a member of an expert union sends, or a verification longer than the recurrent
-    /// state's trail, for drafts of a model that loaded no drafter or over a cache that lays no
-    /// draft cache out, or a state that is not the model's under the options; what `graphs` and
-    /// the allocations refuse.
+    /// [`Error::Invalid`] for a bucket that is no causal forward, of more tokens than a member
+    /// of an expert union sends, for drafts of a model that loaded no drafter or over a cache
+    /// that lays no draft cache out; what `graphs` and the allocations refuse.
     fn shape(
         &self,
         options: &GraphOptions,
-        (model, restated): (&Arc<dyn TextModel>, Option<StateTensors>),
+        model: &Arc<dyn TextModel>,
         device: bool,
         graphs: impl FnOnce(u64) -> Result<Graphs>,
     ) -> Result<Form> {
@@ -1069,64 +984,10 @@ impl CausalLmRunner {
             buckets = experts::classes(&config.buckets, member.capacity(), member.beside());
         }
 
-        // A shape over a state laid out for it computes over its buffers, which are the model's
-        // under the options; any other over the serving shape's.
-        let owned = owned_slots(&**model, &config)?;
-        let restates = restated.is_some();
-        let (state, trail, drafter_state) = match restated {
-            Some(lent) => {
-                let state = (lent.live, lent.checkpoint);
-                check_state(&**model, &config, owned, Some(&state))?;
-                let drafter_runs = model
-                    .drafter()
-                    .filter(|_| config.drafts > 0)
-                    .map(|drafter| drafter.state_layers())
-                    .unwrap_or_default();
-                check_drafter_state(&drafter_runs, config.slots, lent.drafter.as_ref())?;
-                (Some(state), lent.trail, lent.drafter)
-            }
-            None => (
-                self.state.clone(),
-                self.speculation
-                    .as_ref()
-                    .and_then(|serving| serving.trail.clone()),
-                self.speculation
-                    .as_ref()
-                    .and_then(|serving| serving.state.clone()),
-            ),
-        };
-        // The trail of a recurrent state holds the state after every token of the largest
-        // verification, at the rows the cache lent it.
-        if let Some(trail) = trail.as_ref() {
-            let tokens = buckets
-                .iter()
-                .filter(|bucket| verifies(bucket.variant))
-                .map(|bucket| bucket.tokens as usize)
-                .max()
-                .unwrap_or(0);
-            let held = trail
-                .iter()
-                .flatten()
-                .filter_map(|field| field.dims().first().copied())
-                .min()
-                .unwrap_or(usize::MAX);
-            if tokens > held {
-                return Err(Error::Invalid(format!(
-                    "a verification of {tokens} tokens, and the recurrent state's trail holds {held}"
-                )));
-            }
-        }
-
         let stream = if device { self.stream.as_ref() } else { None };
         let slots = match device {
             true => self.slots.with_rows(layout.rows() as u32)?,
             false => self.slots.shared().with_rows(layout.rows() as u32)?,
-        };
-        // A shape whose switch moves every slot's state into its home row holds accepted
-        // counts of its own, all one, for forwards that lend verify slots.
-        let slots = match restates {
-            true => slots.restated(owned.is_some())?,
-            false => slots,
         };
         let sampler = Sampler::new(
             SamplerConfig {
@@ -1179,8 +1040,6 @@ impl CausalLmRunner {
                     slots.bias().clone(),
                 )?,
                 draft,
-                trail,
-                state: drafter_state,
             })
         };
         let features = self
@@ -1208,63 +1067,9 @@ impl CausalLmRunner {
             sampler,
             buckets,
             policy: Arc::new(Mutex::new(policy)),
-            state,
             speculation,
             features,
-            restates,
         })
-    }
-
-    /// The config of the recurrent state a shape of `options` computing with `model` lays out,
-    /// when it differs from the serving one's: the drafts lay a stepwise field's slots, a
-    /// window's draft rows, a ring's groups and the drafter's state out, and the buckets the
-    /// trail and the copies' rows ([`StateConfig::of`]). `None` for a model that keeps no state
-    /// or a shape over the serving state.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for a model that keeps a state the runner was lent no owner of
-    /// ([`CausalLmRunner::set_state`]) while the options lay it out otherwise.
-    fn restate(
-        &self,
-        options: &GraphOptions,
-        model: &dyn TextModel,
-    ) -> Result<Option<StateConfig>> {
-        let buckets = options.buckets.with_drafts(options.drafts);
-        let Some(config) = StateConfig::of(model, self.config.slots, &buckets, options.drafts)
-        else {
-            return Ok(None);
-        };
-        // A runner lent no owner serves the state of its serving shape alone.
-        let serving = match &self.state_memory {
-            Some(owner) => Some(lock(owner).config().clone()),
-            None => {
-                let buckets = self.config.buckets.with_drafts(self.config.drafts);
-                StateConfig::of(
-                    &*self.model,
-                    self.config.slots,
-                    &buckets,
-                    self.config.drafts,
-                )
-            }
-        };
-        match serving {
-            Some(serving) if serving == config => Ok(None),
-            _ if self.state_memory.is_none() => Err(Error::Invalid(
-                "a shape lays the recurrent state out otherwise, and the runner was lent no \
-                 owner of it"
-                    .into(),
-            )),
-            _ => Ok(Some(config)),
-        }
-    }
-
-    /// Lends the runner the rank's recurrent state, whose buffers it was lent
-    /// ([`CausalLmRunner::over`]): a kernel generation whose options lay it out otherwise
-    /// computes its shape over the state it lays out ([`StateMemory::prepared`]), and its switch
-    /// and rollback move every slot's state ([`StateMemory::switch`]).
-    pub fn set_state(&mut self, state: Arc<Mutex<StateMemory>>) {
-        self.state_memory = Some(state);
     }
 
     /// The device bytes `shape` allocates beside its graphs' region: its ban masks when they
@@ -1279,10 +1084,6 @@ impl CausalLmRunner {
             Slots::ban_bytes(vocabulary, rows)
         };
         let kept = Self::kept_bytes(&shape.config, &*shape.model)?;
-        let accepted = match shape.restates && shape.slots.accepted().is_some() {
-            true => Slots::accepted_bytes(shape.config.slots),
-            false => 0,
-        };
         let features = match &self.features {
             Some(_) if shape.layout.tokens() > self.layout.tokens() => {
                 Features::bytes(&*shape.model, shape.layout.tokens())?
@@ -1290,7 +1091,7 @@ impl CausalLmRunner {
             _ => 0,
         };
 
-        Ok(bans + kept + accepted + features)
+        Ok(bans + kept + features)
     }
 
     /// A runner of the serving shape that computes with `model` over `graphs`: one side of an
@@ -1311,10 +1112,8 @@ impl CausalLmRunner {
             sampler: self.sampler.clone(),
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
-            state: self.state.clone(),
             speculation,
             features: self.features.clone(),
-            restates: self.restated,
         };
         Ok(Box::new(self.instance(shape)))
     }
@@ -1333,10 +1132,8 @@ impl CausalLmRunner {
             sampler,
             buckets,
             policy,
-            state,
             speculation,
             features,
-            restates,
         } = shape;
 
         Self {
@@ -1347,9 +1144,7 @@ impl CausalLmRunner {
             slots,
             sampler,
             cache: self.cache.clone(),
-            state,
-            state_memory: None,
-            restated: restates,
+            state: self.state.clone(),
             page_work: None,
             scratch: self.scratch.clone(),
             paired: Cell::new(false),
@@ -1384,10 +1179,8 @@ impl CausalLmRunner {
         std::mem::swap(&mut self.sampler, &mut shape.sampler);
         std::mem::swap(&mut self.buckets, &mut shape.buckets);
         std::mem::swap(&mut self.policy, &mut shape.policy);
-        std::mem::swap(&mut self.state, &mut shape.state);
         std::mem::swap(&mut self.speculation, &mut shape.speculation);
         std::mem::swap(&mut self.features, &mut shape.features);
-        std::mem::swap(&mut self.restated, &mut shape.restates);
     }
 
     /// The head of input tensor `column`, as `shape`.
@@ -1426,13 +1219,13 @@ impl CausalLmRunner {
 
         let verify = match &self.speculation {
             Some(speculation) => {
-                // A refill evaluates positions behind its slot's own, and leaves the slot's
-                // state, the model's and the drafter's, as it was.
+                // A refill evaluates positions behind its slot's own, and leaves the request's
+                // state as it was.
                 let refills = columns.drafts.iter().any(|work| work.refill.is_some());
-                if refills && (self.state.is_some() || speculation.state.is_some()) {
+                if refills && self.state.is_some() {
                     return Err(Error::Unsupported(format!(
-                        "batch {} refills the draft cache of a model whose layers or drafter \
-                         keep a recurrent state, which needs a scratch state for each refill row",
+                        "batch {} refills the draft cache of a model whose layers keep a \
+                         recurrent state, which needs a scratch state for each refill row",
                         batch.id.0
                     )));
                 }
@@ -1693,12 +1486,29 @@ impl CausalLmRunner {
             .1
         };
 
+        // A model that keeps a recurrent state reads each state row's blocks from its request's
+        // table of the state group.
+        if let Some(class) = self.config.state_class {
+            columns::fill_state(
+                &self.layout,
+                tables,
+                (
+                    class,
+                    self.config.page_size,
+                    self.config.state_frames as usize,
+                ),
+                &batch.columns,
+                verify,
+                bucket,
+                &mut self.inputs,
+            )?;
+        }
+
         let drafted = self.draft_tables(batch, tables)?;
         if let Some(speculation) = &self.speculation {
             speculation::fill_drafter(
                 &self.layout,
                 &speculation.pool,
-                self.config.slots,
                 vocabulary,
                 &batch.columns,
                 &drafted,
@@ -1855,7 +1665,6 @@ impl CausalLmRunner {
             &batch.new_slots,
             base.variant.is_decode(),
         )?;
-        self.slots.restore(&batch.columns.state_copies)?;
         if !masks.is_empty() {
             self.slots.ban(&masks)?;
         }
@@ -1905,9 +1714,6 @@ impl CausalLmRunner {
             None => Vec::new(),
         };
 
-        if let Some(hook) = self.page_work.as_mut() {
-            hook(PageWork::AfterReplay)?;
-        }
         span::end(Stage::Launch, id);
 
         // The outputs, then the drafter's proposals, are copied to the host behind everything
@@ -2023,26 +1829,6 @@ impl CausalLmRunner {
             )));
         };
         Ok(group.gathered(table_rows)?)
-    }
-
-    /// The request slots of a forward's `rows` state rows (`nn::TokenBatch::state_indices`):
-    /// their slots, an input column, and their slots' accepted counts, gathered by `slot_rows`,
-    /// each row's row of the slot state (the padding row for a row on no slot). `(None, None)`
-    /// for a runner whose forwards state none.
-    fn verify_slots(
-        &self,
-        slot_rows: &Tensor,
-        rows: usize,
-    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
-        let Some(accepted) = self.slots.accepted() else {
-            return Ok((None, None));
-        };
-        let owned = self.layout.drafts() + 1;
-
-        Ok((
-            Some(self.column(Column::StateIndices, (rows, owned))?),
-            Some(accepted.index_select(slot_rows, 0)?),
-        ))
     }
 
     /// Scores every token of a scoring bucket against its target: `[logprobs, ranks]`, then
@@ -2178,10 +1964,6 @@ impl Forward for CausalLmRunner {
         let positions = self.column(Column::Positions, tokens)?;
 
         // A batch's state rows are its attention rows.
-        let (state_indices, num_accepted) = match &self.state {
-            Some(_) => self.verify_slots(&slot_rows, rows)?,
-            None => (None, None),
-        };
         let query_offsets = self.column(Column::QueryOffsets, rows + 1)?;
         let seq_lens = self.column(Column::SeqLens, rows)?;
         let stateful = self.state.is_some();
@@ -2213,20 +1995,23 @@ impl Forward for CausalLmRunner {
             max_kv_len: self.config.max_kv_len,
             draft_lens: None,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
-            state_slots: stateful.then(|| slots.clone()),
+            state_blocks: match stateful {
+                true => Some(self.column(Column::StateBlocks, rows)?),
+                false => None,
+            },
             checkpoints: match stateful {
                 true => Some(self.column(Column::Checkpoints, rows)?),
                 false => None,
             },
-            state_indices,
-            num_accepted,
+            checkpoint_blocks: match stateful {
+                true => Some(self.column(Column::CheckpointBlocks, rows)?),
+                false => None,
+            },
+            token_blocks: None,
         };
         batch.check()?;
 
-        let state: Option<Buffers<'_>> = self
-            .state
-            .as_ref()
-            .map(|(live, checkpoint)| (live, checkpoint, None));
+        let state = self.state.as_ref();
 
         // ---- The selection of one token per row ----
 
@@ -2404,14 +2189,11 @@ impl Forward for CausalLmRunner {
         // ---- What each row's slot continues from: its last ids, and one standing token ----
 
         // A paired forward writes nothing a serving request reads.
-        if !self.paired.get() {
-            if let (Some(table), Some(contexts)) = (self.slots.context(), &contexts) {
-                let index = self.column(Column::NextContext, (rows, table.dim(1)?))?;
-                write_rows(table, &slots, &history_ids(contexts, &ids, &index)?)?;
-            }
-            if let Some(accepted) = self.slots.accepted() {
-                write_rows(accepted, &slots, &slots.ones_like()?)?;
-            }
+        if !self.paired.get()
+            && let (Some(table), Some(contexts)) = (self.slots.context(), &contexts)
+        {
+            let index = self.column(Column::NextContext, (rows, table.dim(1)?))?;
+            write_rows(table, &slots, &history_ids(contexts, &ids, &index)?)?;
         }
 
         // The order `output` states, each entry with its place among the kept tensors.
@@ -2474,7 +2256,7 @@ impl Forward for CausalLmRunner {
             let idle =
                 speculation::idle_verification(bucket, self.config.drafts, page_size, max_kv_len);
 
-            return speculation::fill_verification(
+            speculation::fill_verification(
                 &self.layout,
                 self.config.slots,
                 vocabulary,
@@ -2483,7 +2265,8 @@ impl Forward for CausalLmRunner {
                 bucket,
                 &[],
                 columns,
-            );
+            )?;
+            return self.idle_state(bucket, columns);
         }
 
         // The drafter's idle step follows an idle prefill of its rows and tokens: entries that
@@ -2508,15 +2291,15 @@ impl Forward for CausalLmRunner {
             Some(speculation) if bucket.variant == Variant::Draft => speculation::fill_drafter(
                 &self.layout,
                 &speculation.pool,
-                self.config.slots,
                 vocabulary,
                 &idle,
                 &[],
                 bucket,
                 columns,
-            ),
-            _ => Ok(()),
+            )?,
+            _ => {}
         }
+        self.idle_state(bucket, columns)
     }
 
     fn graphs(&self) -> &Graphs {
@@ -2554,10 +2337,8 @@ impl Runner for CausalLmRunner {
             sampler: self.sampler.clone(),
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
-            state: self.state.clone(),
             speculation,
             features: self.features.clone(),
-            restates: self.restated,
         };
 
         Ok(Box::new(self.instance(shape)))
@@ -2579,28 +2360,14 @@ impl Runner for CausalLmRunner {
     ) -> Result<Option<Measure>> {
         let model = model.unwrap_or(&self.model);
 
-        // A shape that lays the recurrent state out otherwise is measured over that state
-        // holding no device, whose buffers it allocates and whose copies it launches.
-        let restated = match (self.restate(options, &**model)?, &self.state_memory) {
-            (Some(config), Some(owner)) => Some(lock(owner).alike(config)?),
-            _ => None,
-        };
-        let lent = restated.as_ref().map(StateMemory::lent).transpose()?;
-        let shape = self.shape(options, (model, lent), false, |inputs| {
+        let shape = self.shape(options, model, false, |inputs| {
             self.graphs.measuring(self.graphs.kernels(), inputs)
         })?;
-        let mut storage = self.shape_bytes(&shape)?;
-        let mut keys = std::collections::BTreeSet::new();
-        if let Some(state) = &restated {
-            storage = storage.saturating_add(state.bytes()?);
-            keys = state.keys()?;
-        }
+        let storage = self.shape_bytes(&shape)?;
 
         Ok(Some(Measure {
             storage,
             instance: Box::new(self.instance(shape)),
-            state: restated.map(|state| state.config().clone()),
-            keys,
         }))
     }
 
@@ -2627,21 +2394,7 @@ impl Runner for CausalLmRunner {
         }
 
         let model = Arc::clone(model.unwrap_or(&self.model));
-        // The state the shape lays out otherwise was laid out for the generation beside the
-        // serving one (`StateMemory::prepare`), and its copies launch with its kernels.
-        let lent = match (self.restate(options, &*model)?, &self.state_memory) {
-            (Some(config), Some(owner)) => {
-                let owner = lock(owner);
-                if owner.prepared_config(number) != Some(&config) {
-                    return Err(Error::State(
-                        "the generation laid out no state of the shape's config",
-                    ));
-                }
-                Some(owner.prepared(number, Arc::clone(&kernels))?)
-            }
-            _ => None,
-        };
-        let shape = self.shape(options, (&model, lent), true, |inputs| {
+        let shape = self.shape(options, &model, true, |inputs| {
             self.graphs.over(kernels, region, inputs, values)
         })?;
         self.prepared = Some((number, shape));
@@ -2676,10 +2429,8 @@ impl Runner for CausalLmRunner {
             sampler: prepared.sampler.clone(),
             buckets: prepared.buckets.clone(),
             policy: Arc::clone(&prepared.policy),
-            state: prepared.state.clone(),
             speculation,
             features: prepared.features.clone(),
-            restates: prepared.restates,
         };
 
         Ok(Box::new(self.instance(shape)))
@@ -2718,22 +2469,6 @@ impl Runner for CausalLmRunner {
             )));
         }
 
-        // Every slot's state moves into the state laid out for the shape, behind every step the
-        // serving shape issued, as their counts left it; the shape's counts then state it
-        // stands in each slot's home row.
-        if shape.restates
-            && let Some(owner) = &self.state_memory
-        {
-            let standing = self.slots.standing()?;
-            if !lock(owner).switch(number, &standing)? {
-                self.prepared = Some((prepared, shape));
-                return Err(Error::Invariant(format!(
-                    "generation {number} switches a shape over a state it laid out none of"
-                )));
-            }
-            shape.slots.accept_one()?;
-        }
-
         shape.graphs.take_over(&self.graphs)?;
         self.exchange(&mut shape);
         self.kept = Some((number, shape));
@@ -2767,15 +2502,6 @@ impl Runner for CausalLmRunner {
 
         match self.kept.take() {
             Some((kept, mut shape)) if kept == number => {
-                // Every slot's state moves back into the state the switch kept.
-                if self.restated
-                    && let Some(owner) = &self.state_memory
-                {
-                    let standing = self.slots.standing()?;
-                    lock(owner).switch_back(number, &standing)?;
-                    shape.slots.accept_one()?;
-                }
-
                 shape.graphs.take_over(&self.graphs)?;
                 self.exchange(&mut shape);
                 // The rolled-back shape's graphs are released once the device passed them.
@@ -3063,7 +2789,11 @@ fn stated(config: &CausalLmConfig, model: &dyn TextModel) -> Result<(Buckets, La
             ));
         }
     };
-    let layout = Layout::of(buckets.iter(), config.drafts, pages, history)?;
+    let layout = Layout::of(
+        buckets.iter(),
+        config.drafts,
+        (pages, history, config.state_frames),
+    )?;
 
     Ok((buckets, layout))
 }
@@ -3171,46 +2901,16 @@ fn check_cache(model: &dyn TextModel, config: &CausalLmConfig, cache: &[Blocks])
     Ok(())
 }
 
-/// The slots a request owns of each stepwise field of `model`'s state under `config`
-/// ([`StateField::stepwise`]): `drafts + 1` when the config states drafts and a field is
-/// stepwise, the forwards then stating request slots (`nn::TokenBatch::state_indices`), and
-/// `None` when no field is stepwise.
-///
-/// # Errors
-///
-/// [`Error::Invalid`] for a stepwise field under a config that states no drafts: the model was
-/// loaded for a deployment that speculates.
-fn owned_slots(model: &dyn TextModel, config: &CausalLmConfig) -> Result<Option<u32>> {
-    let runs = state_layers(&model.contexts());
-    let stepwise = layer_fields(&runs).flatten().any(|field| field.stepwise);
-
-    match (stepwise, config.drafts) {
-        (false, _) => Ok(None),
-        (true, 0) => Err(Error::Invalid(
-            "the model's state keeps a slot per verified token, and the runner's config states \
-             no drafts to verify"
-                .into(),
-        )),
-        (true, drafts) => Ok(Some(drafts + 1)),
-    }
-}
-
-/// Refuses recurrent state buffers that are not `model`'s over `config`'s request slots: a
-/// buffer per field of every layer of the model's overwritten contexts, in order,
-/// whose live buffers hold every row a forward addresses: a home row per slot, and `owned`
-/// rows a slot of a stepwise field when the forwards lend verify slots ([`owned_slots`]).
-fn check_state(
-    model: &dyn TextModel,
-    config: &CausalLmConfig,
-    owned: Option<u32>,
-    state: Option<&(StateBuffers, StateBuffers)>,
-) -> Result<()> {
-    let runs = state_layers(&model.contexts());
-    let layers: Vec<&[StateField]> = layer_fields(&runs).collect();
-
-    let (live, checkpoint) = match (layers.is_empty(), state) {
+/// Refuses `state`, the views of a recurrent state a runner of `model` is lent, unless they are
+/// a view per field of every layer of the model's overwritten contexts, in order, each
+/// `[frames, frame_elements]` of the field's element type over at least one state of the field:
+/// a forward addresses a block's state by an id no kernel bounds. A model that keeps no state
+/// is lent none.
+fn check_state(model: &dyn TextModel, state: Option<&StateViews>) -> Result<()> {
+    let layers = state_layers(&model.contexts());
+    let views = match (layers.is_empty(), state) {
         (true, None) => return Ok(()),
-        (false, Some(state)) => state,
+        (false, Some(views)) => views,
         (false, None) => {
             return Err(Error::Invalid(
                 "the model keeps a recurrent state and the runner was lent none".into(),
@@ -3223,17 +2923,39 @@ fn check_state(
         }
     };
 
-    // The verify slots name every row a request owns of a stepwise field; a checkpoint keeps
-    // a home row per slot.
-    let slots = config.slots as usize;
-    check_buffers("live", live, &layers, |field| {
-        if field.stepwise {
-            slots * owned.unwrap_or(1) as usize
-        } else {
-            slots
+    let layered = views.len() == layers.len()
+        && views
+            .iter()
+            .zip(&layers)
+            .all(|(layer, fields)| layer.len() == fields.len());
+    if !layered {
+        return Err(Error::Invalid(format!(
+            "the state lends views of {} layers, and {} layers keep a state, each its run's \
+             fields",
+            views.len(),
+            layers.len()
+        )));
+    }
+    for (views, fields) in views.iter().zip(&layers) {
+        for (view, field) in views.iter().zip(fields) {
+            let elements: usize = field.dims.iter().product();
+            let holds = match view.dims() {
+                &[frames, stride] => stride > 0 && frames * stride >= elements,
+                _ => false,
+            };
+            if !holds || view.dtype() != field.dtype {
+                return Err(Error::Invalid(format!(
+                    "the view of state field {} is {} {:?}, and a state of it is {} {:?}",
+                    field.name,
+                    ops::abi::name(view.dtype()),
+                    view.dims(),
+                    ops::abi::name(field.dtype),
+                    field.dims
+                )));
+            }
         }
-    })?;
-    check_buffers("checkpoint", checkpoint, &layers, |_| slots)
+    }
+    Ok(())
 }
 
 /// Refuses `draft`, a draft cache a runner of `model` verifies over, when it is not the
@@ -3248,86 +2970,6 @@ fn check_draft_cache(model: &dyn TextModel, draft: &Blocks) -> Result<()> {
             "a draft cache of {} layers, and the drafter's {layers:?} layers read it",
             draft.layers()
         )));
-    }
-    Ok(())
-}
-
-/// Refuses the live buffers of a drafter's state that are not those of `runs`, the drafter's
-/// (`crate::runner::model::Drafter::state_layers`), over `slots` request slots: a home row per slot of each field of
-/// every layer of the runs, and nothing for a drafter that keeps no state. A drafter's field
-/// keeps one slot per request, so a field that keeps one per verified token is refused.
-fn check_drafter_state(
-    runs: &[Vec<StateField>],
-    slots: u32,
-    state: Option<&StateBuffers>,
-) -> Result<()> {
-    let layers: Vec<&[StateField]> = layer_fields(runs).collect();
-
-    let live = match (layers.is_empty(), state) {
-        (true, None) => return Ok(()),
-        (false, Some(live)) => live,
-        (false, None) => {
-            return Err(Error::Invalid(
-                "the model's drafter keeps a state and the runner was lent none".into(),
-            ));
-        }
-        (true, Some(_)) => {
-            return Err(Error::Invalid(
-                "the runner was lent a drafter's state its model's drafter does not keep".into(),
-            ));
-        }
-    };
-
-    if let Some(field) = layers
-        .iter()
-        .copied()
-        .flatten()
-        .find(|field| field.stepwise)
-    {
-        return Err(Error::Invalid(format!(
-            "the drafter's state field {} keeps a slot per verified token, and the drafter's \
-             forwards are lent one slot per request",
-            field.name
-        )));
-    }
-    check_buffers("drafter's live", live, &layers, |_| slots as usize)
-}
-
-/// Refuses `buffers`, the `what` buffers of a state, unless they hold a buffer per field of
-/// every layer of `layers`, in order, each of at least the rows `rows` states for its field: a
-/// forward addresses a row of a buffer by an index no kernel bounds.
-fn check_buffers(
-    what: &str,
-    buffers: &[Vec<Tensor>],
-    layers: &[&[StateField]],
-    rows: impl Fn(&StateField) -> usize,
-) -> Result<()> {
-    let layered = buffers.len() == layers.len()
-        && buffers
-            .iter()
-            .zip(layers)
-            .all(|(layer, fields)| layer.len() == fields.len());
-    if !layered {
-        return Err(Error::Invalid(format!(
-            "the state lends {} {what} layers, and {} layers keep a state, each its run's fields",
-            buffers.len(),
-            layers.len()
-        )));
-    }
-
-    for (buffers, fields) in buffers.iter().zip(layers) {
-        for (buffer, field) in buffers.iter().zip(fields.iter()) {
-            let rows = rows(field);
-
-            if buffer.dims().first().is_none_or(|held| *held < rows) {
-                return Err(Error::Invalid(format!(
-                    "the {what} buffer of field {} is {:?}, and the runner's request slots \
-                     address {rows} rows of it",
-                    field.name,
-                    buffer.dims()
-                )));
-            }
-        }
     }
     Ok(())
 }

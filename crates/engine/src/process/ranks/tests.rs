@@ -33,12 +33,10 @@ use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Tier};
 use storage::{Interest, QueuePair};
 
 use super::{
-    Backing, Loaded, LoadedRank, Meeting, Resolved, bind, capacities, layout, load_ranks,
-    open_ranks, spawn,
+    Backing, Loaded, LoadedRank, Meeting, bind, capacities, layout, load_ranks, open_ranks, spawn,
 };
 use crate::memory::client::StorageClient;
 use crate::process::ranks::rank::ModelRunner;
-use crate::process::ranks::rank::text::Keys;
 use crate::process::ranks::rank::video::MediaCollective;
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, SLOTS, StorageServer, launch};
@@ -137,10 +135,6 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     // with: the padding unit, which the region reserves, and one page of its one cache group.
     let mut ranks = loaded(&launch);
     assert_eq!(ranks.len(), 1);
-    assert!(
-        !ranks[0].keys.is_empty(),
-        "the profile run names the kernels the rank launches"
-    );
     let units = ranks[0].text().unwrap().units;
     assert_eq!(units, 2);
 
@@ -168,7 +162,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
 
     // The rank creates the segments that cover its region's units, back to back from unit 0 and
     // keyed by its epoch, and the head grants them.
-    let created = open_ranks(&mut ranks, &open, &opened, None).unwrap();
+    let created = open_ranks(&mut ranks, &open, &opened).unwrap();
     assert_eq!(created.len(), 1);
     let (region, segments) = &created[0];
     assert_eq!(*region, open.regions[kv].name);
@@ -276,7 +270,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(next_opened.regions[kv], (number, units - 1));
     assert_eq!(next_opened.segments[kv], *segments);
 
-    let none = open_ranks(&mut successors, &next_open, &next_opened, None).unwrap();
+    let none = open_ranks(&mut successors, &next_open, &next_opened).unwrap();
     assert_eq!(none, vec![(open.regions[kv].name.clone(), Vec::new())]);
     let mapped: Vec<(u64, u32, u32)> = service::lock(&successors[0].text().unwrap().cache)
         .config()
@@ -321,7 +315,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(other_opened.regions[kv], (number, units - 1));
     assert_eq!(other_opened.segments[kv], *segments);
 
-    let none = open_ranks(&mut others, &held, &other_opened, None).unwrap();
+    let none = open_ranks(&mut others, &held, &other_opened).unwrap();
     assert_eq!(none, vec![(open.regions[kv].name.clone(), Vec::new())]);
     let cache = service::lock(&others[0].text().unwrap().cache);
     assert_eq!(cache.config().units, units);
@@ -390,7 +384,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
             .unwrap();
     let _lost_pairs = lost.open(open.clone()).unwrap();
     let opened = lost.session().unwrap().1.clone();
-    let created = open_ranks(&mut ranks, &open, &opened, None).unwrap();
+    let created = open_ranks(&mut ranks, &open, &opened).unwrap();
     let (region, segments) = created[0].clone();
     assert_eq!(segments.len(), HELD as usize);
     for &(segment, first, count) in &segments {
@@ -419,7 +413,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
 
     // It creates nothing for the head to grant: its planes are the three segments its
     // predecessor created, mapped, and the five past them, left given back.
-    let none = open_ranks(&mut relaunched, &relaunch_open, &relaunch_opened, None).unwrap();
+    let none = open_ranks(&mut relaunched, &relaunch_open, &relaunch_opened).unwrap();
     assert_eq!(none, vec![(region.clone(), Vec::new())]);
     let given_back: Vec<(u64, u32, bool)> = (0..NUMBERING)
         .map(|ordinal| (launch.epoch, ordinal, ordinal < HELD))
@@ -446,7 +440,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let successor_opened = next.session().unwrap().1.clone();
     assert_eq!(successor_opened.segments[kv], segments);
 
-    let created = open_ranks(&mut successors, &successor_open, &successor_opened, None).unwrap();
+    let created = open_ranks(&mut successors, &successor_open, &successor_opened).unwrap();
     let past: Vec<(u64, u32)> = created[0]
         .1
         .iter()
@@ -518,7 +512,6 @@ fn a_meta_media_rank_opens_its_media_memory_and_spawns_its_runners() {
     let mut ranks =
         load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
     assert_eq!(ranks.len(), 1);
-    assert!(!ranks[0].keys.is_empty(), "the profile run names kernels");
     let video = ranks[0].video().unwrap();
     let (tensors, encoding, pages) = video.trajectory.unwrap();
     assert!(video.row > 0);
@@ -527,7 +520,7 @@ fn a_meta_media_rank_opens_its_media_memory_and_spawns_its_runners() {
     let shadows: Vec<u64> = video.peaks.iter().map(|(_, peaks)| peaks.shadow).collect();
     assert_eq!(video.peaks.len(), 4);
     assert_eq!(
-        crate::memory::division::pool_bytes(UNIT_BYTES, &[], &shadows, 0).1,
+        crate::memory::division::pool_bytes(UNIT_BYTES, &[], &shadows).1,
         0
     );
     let media_bytes = video.capacity.media_bytes.clone();
@@ -619,7 +612,7 @@ fn a_meta_media_rank_opens_its_media_memory_and_spawns_its_runners() {
     let mut pairs = client.open(open.clone()).unwrap();
     let opened = client.session().unwrap().1.clone();
     assert!(opened.segments.iter().all(Vec::is_empty));
-    let created = open_ranks(&mut ranks, &open, &opened, None).unwrap();
+    let created = open_ranks(&mut ranks, &open, &opened).unwrap();
     assert!(created.is_empty());
     bind(&mut ranks, &open, &opened, true).unwrap();
     let (workers, spawned) = spawn(
@@ -1026,7 +1019,7 @@ fn a_group_of_no_phase_spawns_a_worker_that_serves_nothing() {
             .unwrap();
     let pairs = client.open(open.clone()).unwrap();
     let opened = client.session().unwrap().1.clone();
-    open_ranks(&mut ranks, &open, &opened, None).unwrap();
+    open_ranks(&mut ranks, &open, &opened).unwrap();
     let (_, spawned) = spawn(
         &mut ranks,
         (&open, &opened),
@@ -1086,11 +1079,7 @@ fn the_conditioning_lies_with_the_text_encoder_and_the_denoising_group_reads_it(
             .unwrap();
     let mut pairs = client.open(open.clone()).unwrap();
     let opened = client.session().unwrap().1.clone();
-    assert!(
-        open_ranks(&mut ranks, &open, &opened, None)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(open_ranks(&mut ranks, &open, &opened).unwrap().is_empty());
     let (workers, spawned) = spawn(
         &mut ranks,
         (&open, &opened),
@@ -1221,11 +1210,7 @@ fn a_device_holds_a_rank_of_the_text_group_and_one_of_a_flow_replica() {
             .unwrap();
     let mut pairs = client.open(open.clone()).unwrap();
     let opened = client.session().unwrap().1.clone();
-    assert!(
-        open_ranks(&mut ranks, &open, &opened, None)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(open_ranks(&mut ranks, &open, &opened).unwrap().is_empty());
     let (workers, spawned) = spawn(
         &mut ranks,
         (&open, &opened),
@@ -1627,7 +1612,6 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
         GB200_GRANULARITY,
         &[peaks.graph],
         &[peaks.shadow + scratch_set],
-        layout.state_bytes(),
     );
 
     // The shadow region holds one paired call: the most one launch of a profiled forward carves,
@@ -1644,7 +1628,7 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
     assert_eq!(limit, 138_528_423_936);
     let unreserved = limit - RETAINED_WEIGHTS - WARM_PROCESS;
     let host = crate::parallel::HostGroup::local(1).unwrap().remove(0);
-    let (slots, (units, first), states) = rank
+    let (slots, (units, first)) = rank
         .model_runner
         .divide_unreserved(
             (unreserved, unreserved),
@@ -1657,8 +1641,6 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
         .unwrap();
     assert_eq!(slots, 128);
     assert!(units >= 2048, "the cache holds {units} units");
-    // A model that keeps no recurrent state has no state region.
-    assert_eq!(states, (0, 0));
 
     // The start creates the stated capacity whole before its warm-up: the quota holds it beside
     // the warm process the reservations below count.
@@ -1769,7 +1751,7 @@ fn replicas_in_engines_of_their_own_name_regions_of_their_own() {
             opened.segments[kv].is_empty(),
             "a replica maps another's segments"
         );
-        let created = open_ranks(ranks, open, opened, None).unwrap();
+        let created = open_ranks(ranks, open, opened).unwrap();
         assert_eq!(created.len(), 1);
         let (region, segments) = &created[0];
         assert!(!segments.is_empty());
@@ -1792,7 +1774,7 @@ fn a_target_of_another_layout_maps_none_of_the_serving_epochs_segments() {
     let serving = launch();
     let mut ranks = loaded(&serving);
     let (mut head, _pairs, open, opened) = opened_session(&server, &serving, &ranks);
-    let created = open_ranks(&mut ranks, &open, &opened, None).unwrap();
+    let created = open_ranks(&mut ranks, &open, &opened).unwrap();
     let (region, segments) = &created[0];
     for &(segment, first, count) in segments {
         head.grant(region, segment, first, count).unwrap();
@@ -1819,7 +1801,7 @@ fn a_target_of_another_layout_maps_none_of_the_serving_epochs_segments() {
     assert_ne!(kv_region(&other_open), kv_region(&open));
     let kv = usize::from(other_open.groups[0].regions[0][0]);
     assert!(other_opened.segments[kv].is_empty());
-    let other_created = open_ranks(&mut other_ranks, &other_open, &other_opened, None).unwrap();
+    let other_created = open_ranks(&mut other_ranks, &other_open, &other_opened).unwrap();
     let (other_region, other_segments) = &other_created[0];
     for &(segment, first, count) in other_segments {
         other_head
@@ -1907,7 +1889,7 @@ fn a_dedicated_expert_rank_maps_no_kv_region() {
         "the session states the attention group alone"
     );
 
-    let created = open_ranks(&mut ranks, &open, &opened, None).unwrap();
+    let created = open_ranks(&mut ranks, &open, &opened).unwrap();
     assert_eq!(created.len(), 1);
     let (region, segments) = &created[0];
     assert_eq!(region, kv_region(&open));
@@ -2008,132 +1990,6 @@ fn a_host_numbers_its_text_ranks_by_their_places_in_the_deployment() {
     }
     numbered.sort_unstable();
     assert_eq!(numbered, vec![0, 1, 2, 3]);
-}
-
-/// A model that keeps a recurrent state copies it between its request slots and the units of its
-/// state region with kernels whose keys carry the region's units (the units' rows are the
-/// checkpoint planes times the units), which the load's profile run, over the fewest units, does
-/// not name. Once the session numbers the state region, the rank's opening resolves the kernels
-/// its state launches over that numbering that its generation lacks on the rank's device, and the
-/// rank's kernels name them. A dense model's cache launches no such
-/// kernel and asks for none.
-#[test]
-fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
-    let fixtures = [
-        (
-            models::qwen3::family::HYBRID_FAMILY,
-            models::fixtures::qwen3_5_moe_bf16(),
-            true,
-        ),
-        (
-            models::qwen3::family::FAMILY,
-            models::fixtures::qwen3_moe_bf16(),
-            false,
-        ),
-    ];
-    for (family, fixture, keeps_state) in fixtures {
-        let server = StorageServer::start();
-        let mut launch = launch();
-        launch.engine_config.model.model = fixture.to_string_lossy().into_owned();
-        let registry = nn::family::Registry::new([family]).unwrap();
-        let family = crate::process::family::resolve(
-            &registry,
-            Path::new(&launch.engine_config.model.model),
-        )
-        .unwrap();
-        let model_runner = ModelRunner::of(&launch, family).unwrap();
-        let mut ranks =
-            load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
-
-        // The regions numbered for more units than the fewest, in whole segments, as a division
-        // of a device's quota numbers them.
-        let (loaded, loaded_states) = {
-            let text = ranks[0].text().unwrap();
-            (text.units, text.states.0)
-        };
-        {
-            let Loaded::Text(text) = &mut ranks[0].loaded else {
-                panic!("a text rank");
-            };
-            text.units = 40 * loaded;
-            text.first = text.units;
-            text.states = (40 * loaded_states, 40 * loaded_states);
-        }
-        let (mut head, _pairs, open, opened) = opened_session(&server, &launch, &ranks);
-
-        let asked: std::sync::Mutex<Vec<(platform::DeviceId, Keys)>> = Default::default();
-        let resolve = |device: platform::DeviceId, keys: &Keys| -> anyhow::Result<Resolved> {
-            asked.lock().unwrap().push((device, keys.clone()));
-            Ok(Vec::new())
-        };
-        open_ranks(&mut ranks, &open, &opened, Some(&resolve)).unwrap();
-
-        let text = ranks[0].text().unwrap();
-        let cache = service::lock(&text.cache);
-        let (units, states, layout) = (
-            cache.config().units,
-            cache.config().states.0,
-            cache.layout(),
-        );
-        assert_eq!(units, 40 * loaded);
-        assert_eq!(states, 40 * loaded_states);
-        // The shape of each module the calls of `keys` reach, as its constants state it: a
-        // launch entry names its modules' keys after its path and its kernel's identity
-        // (`ops::call`).
-        let shapes = |keys: &Keys| -> Vec<(&'static str, Vec<i64>)> {
-            keys.iter()
-                .flat_map(|(operator, entry)| {
-                    entry.split(' ').skip(2).filter_map(move |word| {
-                        let module = compile::Key::parse(word).unwrap();
-                        let request = ops::compute::request(&module).unwrap();
-                        request
-                            .constants
-                            .into_iter()
-                            .find_map(|(name, value)| match value {
-                                compile::Value::List(extents) if name == "shape" => {
-                                    Some((*operator, extents))
-                                }
-                                _ => None,
-                            })
-                    })
-                })
-                .collect()
-        };
-        // The copies compiled for a field of the checkpoint planes of `units` units.
-        let rows = |units: u32| i64::from(layout.checkpoint_planes()) * i64::from(units);
-        let copies = |keys: &Keys, units: u32| -> Vec<(&'static str, i64)> {
-            shapes(keys)
-                .into_iter()
-                .filter(|(_, extents)| extents.first() == Some(&rows(units)))
-                .map(|(operator, extents)| (operator, extents.get(1).copied().unwrap_or(0)))
-                .collect()
-        };
-
-        let asked = asked.into_inner().unwrap();
-        if !keeps_state {
-            assert!(asked.is_empty(), "a dense cache asks for {asked:?}");
-            drop(cache);
-            head.close().unwrap();
-            continue;
-        }
-        assert_eq!(asked.len(), 1, "{asked:?}");
-        let (device, keys) = &asked[0];
-        assert_eq!(*device, ranks[0].model_runner.devices()[0]);
-        let numbered = copies(keys, states);
-        let operators: Vec<&str> = numbered.iter().map(|(operator, _)| *operator).collect();
-        assert_eq!(operators, ["cache_block_scatter", "cache_block_snapshot"]);
-        // No copy of the field over the units the load's profile run numbered is asked again.
-        let width = numbered[0].1;
-        assert!(
-            copies(keys, loaded_states)
-                .iter()
-                .all(|(_, columns)| *columns != width),
-            "{keys:?}"
-        );
-        assert!(keys.is_subset(&ranks[0].keys));
-        drop(cache);
-        head.close().unwrap();
-    }
 }
 
 /// A media group whose warm ranks keep fewer request slots than they warmed up with states them,
@@ -2296,7 +2152,7 @@ fn a_pipeline_and_a_sequence_group_start_as_one_group_of_the_session() {
                 .unwrap();
         let pairs = head.open(open.clone()).unwrap();
         let opened = head.session().unwrap().1.clone();
-        let created = open_ranks(&mut ranks, &open, &opened, None).unwrap();
+        let created = open_ranks(&mut ranks, &open, &opened).unwrap();
         for (region, segments) in &created {
             for &(segment, first, count) in segments {
                 head.grant(region, segment, first, count).unwrap();

@@ -334,7 +334,7 @@ fn checkpoints_are_kept_only_at_kept_boundaries_and_the_table_keeps_the_latest()
                     class: 1,
                     at,
                     ..
-                } if of == owner && !release => Some(at),
+                } if of == owner && !release && at < engine::batch::cache::LIVE => Some(at),
                 Request::Release {
                     owner: of,
                     class: 1,

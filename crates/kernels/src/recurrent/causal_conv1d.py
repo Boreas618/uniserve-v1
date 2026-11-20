@@ -8,25 +8,27 @@ activates the rounded sum itself:
     out[t, c] = act(Σ_j w[c, j] · x[t − (K − 1 − j) · D, c])        j < K
 
 with ``act`` the SiLU when ``ACTIVATION`` is set and the identity otherwise,
-over a batch of rows that continue from their request slots' last inputs. A
-token's history is the ``H = (K − 1) · D`` inputs before it. Row ``r``'s new
-tokens are ``x[offsets[r] .. offsets[r + 1]]`` at absolute positions
-``start .. end`` with ``end = seq_lens[r]``; an input before ``start`` is the
-slot's state (``[slots, H, channels]``, oldest first) when ``start > 0`` and
-zero otherwise. After the row the slot's state holds its last ``H`` inputs, and
-a row whose ``checkpoints[r]`` falls in ``(start, end]`` also writes the ``H``
-inputs before that position into its slot of the checkpoint buffer. A row of a
-negative slot is padding: its output rows are zero and no state is touched.
+over a batch of rows that continue from their blocks' last inputs. A token's
+history is the ``H = (K − 1) · D`` inputs before it. A block's state is ``[H,
+channels]`` (oldest first) at element ``block · block_stride`` of ``state``, the
+field's view of the cache's pool. Row ``r``'s new tokens are ``x[offsets[r] ..
+offsets[r + 1]]`` at absolute positions ``start .. end`` with ``end =
+seq_lens[r]``; an input before ``start`` is the state of block ``blocks[r]``
+when ``start > 0`` and zero otherwise. After the row that block holds its last
+``H`` inputs, and a row whose ``checkpoints[r]`` falls in ``(start, end]`` also
+writes the ``H`` inputs before that position into block
+``checkpoint_blocks[r]``. A row of a negative block is padding: its output rows
+are zero and no state is touched.
 
-When ``trailing`` is set the row also keeps its **trail**: the ``H`` inputs before each of its
-positions ``start + 1 .. end`` go into row ``t`` of ``trail`` (``[tokens, H, channels]``) for the
-row's token ``t``, the state the slot would hold had the row ended at that token, so a caller that
-learns afterwards how many of the row's tokens stand (a speculative verification) can take the
-slot's state after any of them.
+When ``per_token`` is set the row also keeps the state after each token: the ``H`` inputs before
+each of its positions ``start + 1 .. end`` go into block ``token_blocks[t]`` for the row's token ``t``
+(none for a negative entry), the state the row's block would hold had the row ended at that
+token, so a caller that learns afterwards how many of the row's tokens stand (a speculative
+verification) can take the state after any of them.
 
 One program owns ``BLOCK`` channels of one row and visits its tokens in tiles of
 ``TOKENS``; each output reads its ``K`` inputs straight from the row's inputs or
-the slot's state, so a program reads every state value it needs before it
+the block's state, so a program reads every state value it needs before it
 writes the row's new state. The taps and the sum are FP32 and the output rounds
 once.
 
@@ -48,7 +50,7 @@ def _inputs(
     live,
     first,
     start,
-    slot,
+    held_at,
     x_row_stride,
     CHANNELS: tl.constexpr,  # noqa: N803
     HISTORY: tl.constexpr,  # noqa: N803
@@ -56,8 +58,9 @@ def _inputs(
     """The FP32 inputs at absolute ``positions`` (``[P]``) of the program's ``channels``.
 
     ``first`` is the row's first token in ``x``; a position at or after ``start`` is the
-    row's own input, an earlier one the slot's state, and before a row with no history
-    (``start == 0``) zero. ``valid`` masks positions that hold no input at all.
+    row's own input, an earlier one the state of the row's block, which starts at element
+    ``held_at`` of the state, and before a row with no history (``start == 0``) zero.
+    ``valid`` masks positions that hold no input at all.
     """
     own = valid & (positions >= start)
     rows = (first + positions - start).to(tl.int64)
@@ -71,7 +74,7 @@ def _inputs(
     entry = (positions - start + HISTORY).to(tl.int64)
     remembered = tl.load(
         state_ptr
-        + slot.to(tl.int64) * (HISTORY * CHANNELS)
+        + held_at
         + entry[:, None] * CHANNELS
         + channels[None, :],
         mask=kept[:, None] & live[None, :],
@@ -80,20 +83,21 @@ def _inputs(
     return taken + remembered
 
 
-@triton.jit(do_not_specialize=["x_row_stride", "trailing"])
+@triton.jit(do_not_specialize=["x_row_stride", "block_stride", "per_token"])
 def _causal_conv1d_kernel(
     x_ptr,
     weight_ptr,
     out_ptr,
     offsets_ptr,
     seq_lens_ptr,
-    slots_ptr,
+    blocks_ptr,
     checkpoints_ptr,
+    checkpoint_blocks_ptr,
+    token_blocks_ptr,
     state_ptr,
-    checkpoint_ptr,
-    trail_ptr,
     x_row_stride,
-    trailing,
+    block_stride,
+    per_token,
     CHANNELS: tl.constexpr,  # noqa: N803
     WIDTH: tl.constexpr,  # noqa: N803
     DILATION: tl.constexpr,  # noqa: N803
@@ -118,11 +122,13 @@ def _causal_conv1d_kernel(
     count = tl.load(offsets_ptr + row + 1) - first
     end = tl.load(seq_lens_ptr + row)
     start = end - count
-    slot = tl.load(slots_ptr + row)
+    block_id = tl.load(blocks_ptr + row)
     checkpoint = tl.load(checkpoints_ptr + row)
+    # A block's state starts `block · block_stride` elements into the field's view.
+    held_at = block_id.to(tl.int64) * block_stride
 
     tile = tl.arange(0, TOKENS)
-    if slot < 0:
+    if block_id < 0:
         # A padding row: finite zeros in its output, and no state read or written.
         for base in range(0, count, TOKENS):
             token = base + tile
@@ -152,7 +158,7 @@ def _causal_conv1d_kernel(
                     live,
                     first,
                     start,
-                    slot,
+                    held_at,
                     x_row_stride,
                     CHANNELS,
                     HISTORY,
@@ -169,9 +175,10 @@ def _causal_conv1d_kernel(
 
         entry = tl.arange(0, KEPT)
         held = entry < HISTORY
-        slot_offset = slot.to(tl.int64) * (HISTORY * CHANNELS)
-        stored = slot_offset + entry[:, None].to(tl.int64) * CHANNELS + channels[None, :]
-        # The checkpoint and the new state may both read the slot's old state, and the thread that
+        within = entry[:, None].to(tl.int64) * CHANNELS + channels[None, :]
+        stored = held_at + within
+        kept_at = tl.load(checkpoint_blocks_ptr + row).to(tl.int64) * block_stride + within
+        # The checkpoint and the new state may both read the block's old state, and the thread that
         # stores an entry is not the one that read it: every read lands before the barrier and
         # every store after it.
         keeps = (checkpoint > start) & (checkpoint <= end)
@@ -184,7 +191,7 @@ def _causal_conv1d_kernel(
             live,
             first,
             start,
-            slot,
+            held_at,
             x_row_stride,
             CHANNELS,
             HISTORY,
@@ -198,15 +205,16 @@ def _causal_conv1d_kernel(
             live,
             first,
             start,
-            slot,
+            held_at,
             x_row_stride,
             CHANNELS,
             HISTORY,
         )
-        # The trail reads the slot's old state too, so it lands before the barrier as well: the
-        # window after token `t` is the `H` inputs ending at its position.
-        if trailing != 0:
+        # The states after each token read the block's old state too, so they land before the
+        # barrier as well: the window after token `t` is the `H` inputs ending at its position.
+        if per_token != 0:
             for index in range(0, count):
+                step = tl.load(token_blocks_ptr + first + index)
                 window = _inputs(
                     x_ptr,
                     state_ptr,
@@ -216,18 +224,17 @@ def _causal_conv1d_kernel(
                     live,
                     first,
                     start,
-                    slot,
+                    held_at,
                     x_row_stride,
                     CHANNELS,
                     HISTORY,
                 )
-                trailed = (
-                    (first + index).to(tl.int64) * (HISTORY * CHANNELS)
-                    + entry[:, None].to(tl.int64) * CHANNELS
-                    + channels[None, :]
+                tl.store(
+                    state_ptr + step.to(tl.int64) * block_stride + within,
+                    window,
+                    mask=held[:, None] & live[None, :] & (step >= 0),
                 )
-                tl.store(trail_ptr + trailed, window, mask=held[:, None] & live[None, :])
         tl.debug_barrier()
-        tl.store(checkpoint_ptr + stored, kept, mask=(held & keeps)[:, None] & live[None, :])
+        tl.store(state_ptr + kept_at, kept, mask=(held & keeps)[:, None] & live[None, :])
         tl.store(state_ptr + stored, last, mask=held[:, None] & live[None, :])
 

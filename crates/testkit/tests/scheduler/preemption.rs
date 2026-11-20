@@ -699,7 +699,7 @@ fn requests_resumed_with_their_blocks_cached_all_end_at_their_length() {
 }
 
 /// Requests of a hybrid model all end at their length under memory pressure: 64 requests over 48
-/// prompts beside a KV region of 256 pages and a state region of 32 checkpoints, a host region of
+/// prompts beside a KV region of 256 units the pages and the state blocks share, a host region of
 /// 192 units and 32 slots. Admissions that share a prompt load its blocks from the host, and a
 /// `Load` whose leading keys another admission brought to the device meanwhile is responded to
 /// `Loaded` with nothing copied and no entry given (BP §11): its positions are missing, like
@@ -713,7 +713,6 @@ fn hybrid_requests_under_memory_pressure_all_end_at_their_length() {
             (CacheGroupKind::State, BLOCK),
         ])
         .kv_units(256)
-        .state_units(32)
         .host(192)
         .slots(32)
         .build();
@@ -722,13 +721,9 @@ fn hybrid_requests_under_memory_pressure_all_end_at_their_length() {
 }
 
 /// Requests of a hybrid model that speculates all end at their length at the draft point's
-/// proportions (E7, `kv_cache_config.max_tokens` 16384): a KV region of 256 pages, which the
-/// attention and draft pages share, a state region of 128 checkpoints, one a slot as a rank
-/// sizes it beside a stated capacity (`specs/engine-worker-port.md` §1.6), 128 slots, 128
-/// requests over 96 prompts. A checkpoint is one unit of its own region, so a region with a unit
-/// free always places one: the attention and draft pages, which fragmented a region they shared
-/// with checkpoints of many units until a checkpoint's `Allocate` was responded to with `Full` while units
-/// were free and no batch formed, lie in the KV region alone.
+/// proportions (E7, `kv_cache_config.max_tokens` 16384): a KV region of 640 units, which the
+/// attention and draft pages and every request's live block, verification blocks and
+/// checkpoints share, 128 slots, 128 requests over 96 prompts.
 #[test]
 fn hybrid_speculating_requests_at_the_draft_points_proportions_all_end_at_their_length() {
     let mut harness = Deployment::tokens()
@@ -740,8 +735,7 @@ fn hybrid_speculating_requests_at_the_draft_points_proportions_all_end_at_their_
         .verifying()
         .batch(128, 1024)
         .chunk(1024)
-        .kv_units(256)
-        .state_units(128)
+        .kv_units(640)
         .host(512)
         .slots(128)
         .build();
@@ -767,8 +761,7 @@ fn hybrid_speculating_requests_keep_the_checkpoints_their_decodes_reach() {
         .state_interval(NonZeroU32::new(16).unwrap())
         .batch(128, 1024)
         .chunk(1024)
-        .kv_units(256)
-        .state_units(128)
+        .kv_units(640)
         .host(512)
         .slots(128)
         .build();
@@ -776,38 +769,24 @@ fn hybrid_speculating_requests_keep_the_checkpoints_their_decodes_reach() {
     serve_to_their_length(&mut harness, 128, request, 64);
 }
 
-/// Requests of a hybrid model whose state region holds fewer checkpoints than its slots' requests
-/// keep all end at their length: 32 requests over 16 prompts of 32 tokens, each keeping a
-/// checkpoint every 8 decoded tokens beside the one before (`state_interval`), 16 slots, a KV
-/// region that holds every block they take and a state region of 10 checkpoints. The state region
-/// is the only shortage, counted in its own units: admissions wait for them, and a running
-/// request short of a checkpoint is relieved through the policy (`StateUnits`, SD §3.6) by the
-/// cached checkpoints no request holds, which the shortage states, then by a request, or waits
-/// for the region's `available` word, and never by a KV page, which frees no checkpoint.
+/// Requests of a hybrid model whose KV region holds fewer pages and checkpoints than its slots'
+/// requests keep all end at their length: 32 requests over 16 prompts of 32 tokens, each keeping
+/// a checkpoint every 8 decoded tokens beside the one before (`state_interval`), 16 slots, and
+/// one KV region the pages, the live blocks and the checkpoints share, too small for all of
+/// them. Admissions wait for units, and a running request short of a block is relieved through
+/// the policy by the cached blocks no request holds, which the shortage states, then by a
+/// request, or waits for the region's `available` word.
 #[test]
-fn hybrid_requests_short_of_checkpoints_wait_or_preempt_and_all_end_at_their_length() {
+fn hybrid_requests_short_of_blocks_wait_or_preempt_and_all_end_at_their_length() {
     let mut harness = Deployment::tokens()
         .cache(&[
             (CacheGroupKind::Full, BLOCK),
             (CacheGroupKind::State, BLOCK),
         ])
         .state_interval(NonZeroU32::new(8).unwrap())
-        .kv_units(1024)
-        .state_units(10)
+        .kv_units(192)
         .slots(16)
         .build();
     let request = |id: u64| crate::harness::sharing(id, 1000 + id % 16, 32, 64);
     serve_to_their_length(&mut harness, 32, request, 64);
-    let checkpoints: std::collections::HashSet<storage::Key> = harness
-        .taken()
-        .iter()
-        .filter_map(|request| match request {
-            Request::Commit { class: 1, key, .. } => Some(*key),
-            _ => None,
-        })
-        .collect();
-    let pages = harness.taken().into_iter().any(|request| {
-        matches!(request, Request::Evict { keys } if keys.iter().any(|key| !checkpoints.contains(key)))
-    });
-    assert!(!pages, "a shortage of checkpoints evicted KV pages");
 }

@@ -76,7 +76,7 @@ use storage::QueuePair;
 use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
-    Backing, FIRST_GENERATION, LoadedRank, Meeting, Place, Resolve, Resolved, bind, capacities,
+    Backing, FIRST_GENERATION, LoadedRank, Meeting, Place, Resolved, bind, capacities,
     group_numbers, keep_warm_slots, kept_regions, layout, load_ranks, open_ranks, served, spawn,
 };
 use super::{epoch, operations};
@@ -611,16 +611,8 @@ pub(crate) fn start(
         }
     };
     let mut ranks = load_ranks(model_runner.ranks()?, backing, launch, meeting)?;
-    let resolved = (!meta).then_some(&resolve as &Resolve<'_>);
     if let Some(channel) = upstream {
-        return start_peer(
-            launch,
-            storage,
-            (&model_runner, ranks),
-            resolved,
-            channel,
-            liveness,
-        );
+        return start_peer(launch, storage, (&model_runner, ranks), channel, liveness);
     }
 
     // The session, opened before the ranks map memory: its device KV regions state no segment.
@@ -649,7 +641,7 @@ pub(crate) fn start(
     // A region another epoch created segments of is that epoch's, which this one maps: the
     // engine shares the serving epoch's regions rather than holding its own.
     let shares_regions = shares_regions(&open, &opened, launch.epoch);
-    let mut created = open_ranks(&mut ranks, &open, &opened, resolved)?;
+    let mut created = open_ranks(&mut ranks, &open, &opened)?;
     bind(&mut ranks, &open, &opened, true)?;
 
     // Range markers, PC sampling and the tracing mode of a graph's launch attach to what a graph
@@ -866,8 +858,7 @@ fn agree(created: &mut Vec<(String, Segments)>, region: String, segments: Segmen
 /// connection, once its ranks (`ranks`, of `model_runner`) loaded (module documentation): it
 /// reads the session the scheduler node relays, opens the session's host regions at its own
 /// host's Storage Server (`storage`), opens, binds, spawns and warms its ranks over the relayed
-/// session, resolving through `resolve` the kernels of their caches over the session's
-/// numbering, responds with what they hold, and serves the scheduler node's jobs and operations,
+/// session, responds with what they hold, and serves the scheduler node's jobs and operations,
 /// among them the reservation of its ranks' warm processes and the segments their quotas then
 /// hold, which the scheduler node's start asks for once every rank is warm.
 ///
@@ -881,7 +872,6 @@ fn start_peer(
     launch: &EngineArgs,
     storage: &StorageLaunch,
     (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
-    resolve: Option<&Resolve<'_>>,
     mut channel: service::Connection,
     liveness: Arc<Liveness>,
 ) -> Result<Engine> {
@@ -897,7 +887,7 @@ fn start_peer(
     )?;
     hosts.open_hosts(&open)?;
 
-    let created = open_ranks(&mut ranks, &open, &opened, resolve)?;
+    let created = open_ranks(&mut ranks, &open, &opened)?;
     let places = bind(&mut ranks, &open, &opened, false)?;
 
     // What attaches to the graphs precedes the workers and the warm-up, as on the scheduler node.

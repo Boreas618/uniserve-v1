@@ -12,7 +12,7 @@ use nn::modules::Linear;
 use nn::{ExpertExchange, TokenBatch};
 
 use crate::memory::cache::Blocks;
-use crate::runner::model::{Buffers, CausalLm};
+use crate::runner::model::{CausalLm, StateViews};
 use ops::fill;
 use ops::norm::{RmsNorm, RmsNormArgs};
 use ops::{Generation, Image};
@@ -100,7 +100,7 @@ impl CausalLm for Tiny {
         &self,
         batch: &TokenBatch,
         _pages: &Blocks,
-        _state: Option<Buffers<'_>>,
+        _state: Option<&StateViews>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -177,10 +177,10 @@ impl Forward for TinyRunner {
             live_tokens: None,
             state_offsets: None,
             state_lens: None,
-            state_slots: None,
+            state_blocks: None,
             checkpoints: None,
-            state_indices: None,
-            num_accepted: None,
+            checkpoint_blocks: None,
+            token_blocks: None,
         };
         batch.check()?;
 

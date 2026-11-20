@@ -24,12 +24,13 @@ pub enum CacheGroupKind {
         /// window.
         window: u32,
     },
-    /// Checkpoints of the layers a worker keeps per request slot, such as a
-    /// recurrent state: page `k` holds every such layer's state after token
-    /// `(k + 1) * block_size - 1`. A reader continuing from token `t` needs
-    /// only the page that ends at `t`, the page a one-token window holds;
-    /// a table names units only for the pages that hold or receive a
-    /// checkpoint and the padding sentinel, unit 0, for the others.
+    /// The overwritten state of a request, such as a recurrent layer's: the
+    /// block at position `k` holds every such layer's state after token
+    /// `(k + 1) * block_size - 1`, a checkpoint, and the block at [`LIVE`]
+    /// the request's state after its last computed token, which every step
+    /// advances in place. A reader continuing from token `t` needs only the
+    /// checkpoint that ends at `t`, the page a one-token window holds; a
+    /// table names units only for the blocks it holds.
     State,
     /// The draft cache: the K/V of a drafter's layers, which read the whole
     /// history. It is optional derived state: a request decodes correctly
@@ -88,6 +89,22 @@ impl CacheGroupKind {
     pub const fn required_rows(self) -> bool {
         matches!(self, Self::Full | Self::SlidingWindow { .. })
     }
+}
+
+/// The position of a request's live block in its table of the state group: the block that holds
+/// its state after its last computed token, which every step reads and writes in place. A
+/// verification's blocks follow it ([`state_blocks`]). It lies past every position a checkpoint
+/// of a request of any length takes, `b / block - 1` for a block boundary `b`, so the live block
+/// and the verification's never meet a checkpoint.
+pub const LIVE: u32 = 1 << 30;
+
+/// The blocks of the state group a running request holds from [`LIVE`] on, beside its
+/// checkpoints, in a deployment that drafts `drafts` tokens a step: its live block, and when it
+/// speculates one block per token of a verification, `drafts + 1`, which the verification writes
+/// the state after each of its tokens into and the accepted one of which becomes the live
+/// block's.
+pub const fn state_blocks(drafts: u32) -> u32 {
+    if drafts > 0 { 1 + drafts + 1 } else { 1 }
 }
 
 /// One cache group of a worker's unit pool, reported at handshake.

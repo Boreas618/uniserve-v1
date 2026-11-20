@@ -108,44 +108,25 @@ pub struct TokenBatch {
     /// a model that declares an overwritten context (`specs/design.md` §6.2), whose kernels
     /// advance one request's state over its consecutive tokens in order. The state rows are the
     /// batch's rows except in a verification, whose tokens attend as one row each (a decode's
-    /// shape) while one state row covers them all. The four state columns are present together,
+    /// shape) while one state row covers them all. The five state columns are present together,
     /// and absent for a batch of a model that declares no overwritten context.
     pub state_offsets: Option<Tensor>,
     /// `[state rows]` U32: the tokens each state row has seen, its new ones included.
     pub state_lens: Option<Tensor>,
-    /// `[state rows]` U32: the slot of each state row in the overwritten context's live buffers;
-    /// [`NO_SLOT`] for a padding row, whose state is neither read nor written.
-    pub state_slots: Option<Tensor>,
-    /// `[state rows]` U32: the absolute token count after which each row's state is kept in the
-    /// checkpoint buffers, a block boundary inside the row's tokens or at its end; zero for a row
+    /// `[state rows]` U32: each state row's block in the overwritten context's pool, which holds
+    /// the request's state: read for a row that continues and written with the state after its
+    /// last token; [`NO_SLOT`] for a padding row, whose state is neither read nor written.
+    pub state_blocks: Option<Tensor>,
+    /// `[state rows]` U32: the absolute token count after which each row's state is kept in its
+    /// checkpoint block, a block boundary inside the row's tokens or at its end; zero for a row
     /// that keeps none.
     pub checkpoints: Option<Tensor>,
-    /// `[state rows, Q]` U32: each state row's slots, for a deployment whose verifications copy
-    /// no state (vLLM's `state_indices`,
-    /// <https://github.com/vllm-project/vllm/blob/cdd09707378563a4228270bd0bb5b83bcb0d1acc/vllm/v1/attention/backends/gdn_attn.py#L463-L486>);
-    /// column zero is the row's entry of `state_slots`, and a padding row's entries are
-    /// [`NO_SLOT`]. Present exactly when `num_accepted` is.
-    ///
-    /// A request of a deployment that drafts `n` tokens owns `Q = n + 1` slots of a
-    /// matrix-valued field and one slot, its first, of every window field, whose windows are `n`
-    /// rows longer than the layer's history. A decode-phase row (a decode or a verification, at
-    /// most `Q` tokens) starts from the state `num_accepted` says stands and leaves the state
-    /// after each of its tokens where the next step can choose it:
-    ///
-    /// - a matrix-valued field is read from slot `state_indices[r, num_accepted[r] − 1]` and the
-    ///   state after the row's token `t` is written to slot `state_indices[r, t]`, the source
-    ///   read before any slot is written;
-    /// - a window field is read from row `num_accepted[r] − 1` of the window of slot
-    ///   `state_indices[r, 0]`, and left holding the inputs after the first one read, so the
-    ///   history before the row's token `t + 1` begins at window row `t`.
-    ///
-    /// A row of any other phase reads the same way and leaves the state after its last token in
-    /// slot `state_indices[r, 0]` and at window row zero, so the step after it states
-    /// `num_accepted = 1`. What a commit writes is `num_accepted` alone.
-    pub state_indices: Option<Tensor>,
-    /// `[state rows]` U32, in `1..=Q`: how many tokens of the row's previous step stand; one for
-    /// a row whose previous step was not of the decode phase.
-    pub num_accepted: Option<Tensor>,
+    /// `[state rows]` U32: the block each row's checkpoint is written into.
+    pub checkpoint_blocks: Option<Tensor>,
+    /// `[state tokens]` U32: in a verification, the block that receives the state after each
+    /// token, from which the base takes the state after the last token it accepts; absent in
+    /// every other batch.
+    pub token_blocks: Option<Tensor>,
 }
 
 /// The image rows of a prefill ([`TokenBatch::image_rows`]): the features each image row takes
@@ -317,33 +298,35 @@ impl TokenBatch {
         Ok(())
     }
 
-    /// Checks the state columns against each other: the four of the state rows present together,
-    /// one U32 entry per state row each and the offsets one more, and the request slots, when
-    /// present, `[state rows, Q]` beside one accepted count per state row.
+    /// Checks the state columns against each other: the five of the state rows present together,
+    /// one U32 entry per state row each and the offsets one more, and the token blocks, when
+    /// present, one per token of the state rows.
     fn check_state(&self) -> Result<()> {
         const OWNER: &str = "TokenBatch";
 
-        let rows = match (
+        match (
             &self.state_offsets,
             &self.state_lens,
-            &self.state_slots,
+            &self.state_blocks,
             &self.checkpoints,
+            &self.checkpoint_blocks,
         ) {
-            (None, None, None, None) => {
-                return match (&self.state_indices, &self.num_accepted) {
-                    (None, None) => Ok(()),
-                    _ => Err(Error::shape(
+            (None, None, None, None, None) => {
+                return match &self.token_blocks {
+                    None => Ok(()),
+                    Some(_) => Err(Error::shape(
                         OWNER,
-                        "request slots without the state rows they address".to_owned(),
+                        "token blocks without the state rows they belong to".to_owned(),
                     )),
                 };
             }
-            (Some(offsets), Some(lens), Some(slots), Some(checkpoints)) => {
+            (Some(offsets), Some(lens), Some(blocks), Some(checkpoints), Some(kept)) => {
                 let rows = lens.elem_count();
                 for (name, column, expected) in [
                     ("state_offsets", offsets, rows + 1),
-                    ("state_slots", slots, rows),
+                    ("state_blocks", blocks, rows),
                     ("checkpoints", checkpoints, rows),
+                    ("checkpoint_blocks", kept, rows),
                     ("state_lens", lens, rows),
                 ] {
                     if column.elem_count() != expected || column.dtype() != DType::U32 {
@@ -358,34 +341,26 @@ impl TokenBatch {
                         ));
                     }
                 }
-                rows
             }
             _ => {
                 return Err(Error::shape(
                     OWNER,
-                    "state_offsets, state_lens, state_slots and checkpoints are present together"
+                    "state_offsets, state_lens, state_blocks, checkpoints and checkpoint_blocks \
+                     are present together"
                         .to_owned(),
                 ));
             }
         };
 
-        match (&self.state_indices, &self.num_accepted) {
-            (None, None) => Ok(()),
-            (Some(indices), Some(accepted))
-                if matches!(indices.dims(), &[stated, owned] if stated == rows && owned > 0)
-                    && indices.dtype() == DType::U32
-                    && accepted.dims() == [rows]
-                    && accepted.dtype() == DType::U32 =>
-            {
-                Ok(())
-            }
-            (indices, accepted) => Err(Error::shape(
+        match &self.token_blocks {
+            None => Ok(()),
+            Some(blocks) if blocks.rank() == 1 && blocks.dtype() == DType::U32 => Ok(()),
+            Some(blocks) => Err(Error::shape(
                 OWNER,
                 format!(
-                    "state_indices of {:?} and num_accepted of {:?} for {rows} state rows: \
-                     [{rows}, Q] and [{rows}] u32 expected, both or neither",
-                    indices.as_ref().map(Tensor::dims),
-                    accepted.as_ref().map(Tensor::dims)
+                    "token blocks of {:?} {}: one u32 per token of the state rows expected",
+                    blocks.dims(),
+                    ops::abi::name(blocks.dtype())
                 ),
             )),
         }
@@ -1065,10 +1040,10 @@ mod tests {
             token_history: None,
             state_offsets: None,
             state_lens: None,
-            state_slots: None,
+            state_blocks: None,
             checkpoints: None,
-            state_indices: None,
-            num_accepted: None,
+            checkpoint_blocks: None,
+            token_blocks: None,
         }
     }
 

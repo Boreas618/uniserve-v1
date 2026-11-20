@@ -158,12 +158,6 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 64;
 /// it.
 pub const DEFAULT_HOST_RATIO: f64 = 2.0;
 
-/// The bytes of a recurrent state region beyond its per-slot floor per byte of the KV planes when
-/// a deployment states no `kv_cache_config.state_ratio`: one, an equal division, near SGLang's
-/// Mamba pool at its `mamba_full_memory_ratio` of 0.9, so neither a long prompt's pages nor the
-/// checkpoints its prefix reuse needs run out first.
-pub const DEFAULT_STATE_RATIO: f64 = 1.0;
-
 /// The KV cache (`kv_cache_config`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
@@ -223,12 +217,6 @@ pub struct KvCacheConfig {
     /// unless stated).
     #[reload(epoch)]
     pub state_interval: NonZeroU32,
-    /// For a model that keeps a recurrent state, the bytes of its state
-    /// region beyond one checkpoint per request slot over the bytes of the
-    /// KV planes, which divide what a rank's share leaves between them;
-    /// positive. [`DEFAULT_STATE_RATIO`] unless stated.
-    #[reload(epoch)]
-    pub state_ratio: f64,
     /// The time a copy of cached blocks the scheduler asks for may take
     /// whatever its size, before it gives the copy up and the request
     /// computes those tokens instead (as SGLang's `prefetch_timeout_base`):
@@ -282,7 +270,6 @@ impl Default for KvCacheConfig {
             mooncake: None,
             boundary_interval: DEFAULT_BOUNDARY_INTERVAL,
             state_interval: DEFAULT_STATE_INTERVAL,
-            state_ratio: DEFAULT_STATE_RATIO,
             prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
             prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
             lease: DEFAULT_LEASE,

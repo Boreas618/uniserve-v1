@@ -35,7 +35,7 @@ use crate::{Error, Key, Result, Segment};
 
 /// The versions of this interface that this build's engine and buffer pool
 /// speak; a session is opened in the newest version both sides speak.
-pub const VERSIONS: service::Versions = service::Versions::one(12);
+pub const VERSIONS: service::Versions = service::Versions::one(13);
 
 /// The clock every instant of this interface is stated in: the host's
 /// monotonic clock (`CLOCK_MONOTONIC`), in nanoseconds since an unspecified
@@ -205,8 +205,6 @@ pub struct Class {
     /// [`Open::regions`], and the units of one host copy; 0 units when a
     /// host copy takes the units that hold the block's bytes.
     pub host: Option<(u8, u32)>,
-    /// Whether the class's live state is in the slot, which a clone cannot copy.
-    pub state_in_slot: bool,
     /// The digest of the logical tensors a block of the class holds, whatever
     /// their layout ([`encoding`]): a host copy written for a class of other
     /// tensors is never loaded or restored for this one.
