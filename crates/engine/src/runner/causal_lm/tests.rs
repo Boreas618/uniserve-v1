@@ -3430,6 +3430,7 @@ fn the_verification_and_drafter_buckets_are_profiled_and_captured() {
 #[test]
 fn a_verification_of_a_model_that_keeps_a_recurrent_state_settles_its_live_block() {
     let index = <ops::index::Index as ops::Op>::NAME;
+    let rows = <ops::rows::Rows as ops::Op>::NAME;
     let bucket = Bucket::verify(4, DRAFTS, Variant::VerifyGreedy);
 
     let plain = speculating(false);
@@ -3438,10 +3439,11 @@ fn a_verification_of_a_model_that_keeps_a_recurrent_state_settles_its_live_block
     stateful.graphs().profile_run(&stateful).unwrap();
 
     // The state is settled by a selection of the frames of each sequence's last accepted
-    // token's block, then for the one field a gather of those frames and a scatter into the
-    // sequence's live block, which a model without a state does not launch.
-    let gathers = |runner: &CausalLmRunner| count(&operators(runner, &bucket), index);
-    assert_eq!(gathers(&stateful), gathers(&plain) + 3);
+    // token's block, then for the one field a gather of those frames and their placement into
+    // the sequence's live block, which a model without a state does not launch.
+    let launched = |runner: &CausalLmRunner, operator| count(&operators(runner, &bucket), operator);
+    assert_eq!(launched(&stateful, index), launched(&plain, index) + 2);
+    assert_eq!(launched(&stateful, rows), launched(&plain, rows) + 1);
 
     for bucket in stateful.buckets() {
         crate::runner::graphs::tests::warm(&stateful, &bucket).unwrap();
