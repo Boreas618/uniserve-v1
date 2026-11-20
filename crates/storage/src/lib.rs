@@ -38,12 +38,16 @@ pub mod client;
 pub mod connector;
 mod error;
 pub mod events;
+mod handshake;
 pub mod key;
 pub mod manifest;
 pub mod protocol;
 pub mod queue;
+mod quota;
+mod records;
 pub mod runtime;
 pub mod settings;
+mod transfer;
 
 pub use client::{ClaimClient, ClaimHandoff, Client};
 pub use error::{Error, Result};
@@ -68,7 +72,7 @@ pub fn socket(
 ) -> std::io::Result<std::path::PathBuf> {
     Ok(runtime.deployment(deployment)?.socket(SERVICE))
 }
-pub use protocol::{
-    Access, Claim, Claimant, HostStorage, Item, Key, Listing, Location, Mode, Quota, Reservation,
-    Role, Scope, Segment, StorageRecord, TensorRecord,
-};
+pub use handshake::{Claim, Claimant, Role, Scope};
+pub use quota::{Item, Quota, Reservation};
+pub use records::{Access, HostStorage, Key, Location, Mode, Segment, StorageRecord, TensorRecord};
+pub use transfer::Listing;

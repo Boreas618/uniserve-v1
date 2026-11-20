@@ -11,7 +11,7 @@ use super::{
     Request, Result, Side, Space, Staging,
 };
 use crate::Key;
-use crate::protocol::LinkEnd;
+use crate::transfer::LinkEnd;
 
 /// Where an affine view of a field lies on its rank: the field itself in
 /// its storage, or an encoded field's canonical form in a staging space.
@@ -171,6 +171,66 @@ impl<'r> Context<'r> {
             chunks,
             bandwidth,
         })
+    }
+
+    fn target_rank_count(&self) -> usize {
+        self.request.target.ranks.len()
+    }
+
+    fn rank(&self, side: Side, rank: u32) -> &'r super::Rank {
+        match side {
+            Side::Source => &self.request.source.ranks[rank as usize],
+            Side::Target => &self.request.target.ranks[rank as usize],
+        }
+    }
+
+    fn sources_for(&self, tensor: &str) -> &[FieldRef] {
+        self.sources.get(tensor).map_or(&[], Vec::as_slice)
+    }
+
+    fn matching_chunk(
+        &self,
+        end: LinkEnd,
+        key: Key,
+        storage_offset: u64,
+        length: u64,
+    ) -> Option<SourceChunk> {
+        self.chunks
+            .get(&(end, key, storage_offset, length))
+            .copied()
+    }
+
+    fn storage_at(
+        &self,
+        side: Side,
+        field: FieldRef,
+        form: Form,
+        target_gpu: Option<Gpu>,
+        offset: u64,
+    ) -> Result<(LinkEnd, u64)> {
+        let rank = self.rank(side, field.rank);
+        let gpu = match side {
+            Side::Source => rank.gpu,
+            Side::Target => target_gpu,
+        };
+        if form == Form::Canonical {
+            return Ok((Binding::Rank.end(gpu)?, u64::MAX));
+        }
+        let chunks = &rank.storages[field.storage as usize].chunks;
+        let index = chunks.partition_point(|chunk| chunk.offset + chunk.length <= offset);
+        let chunk = chunks
+            .get(index)
+            .filter(|chunk| chunk.offset <= offset)
+            .ok_or_else(|| {
+                Error::Manifest(format!(
+                    "byte {offset} of storage {} is in no chunk",
+                    field.storage
+                ))
+            })?;
+        Ok((
+            chunk.binding.end(gpu)?,
+            chunk.offset + chunk.length - offset,
+        ))
     }
 
     fn field(&self, side: Side, at: FieldRef) -> &'r Field {
@@ -517,7 +577,7 @@ impl<'c, 'r> Draft<'c, 'r> {
     }
 
     fn build(mut self) -> Result<Manifest> {
-        for rank in 0..self.context.request.target.ranks.len() {
+        for rank in 0..self.context.target_rank_count() {
             self.rank(rank as u32)?;
         }
         let links = self.choose_sources()?;
@@ -541,7 +601,7 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// Map, copy or fill everything target rank `rank` holds.
     fn rank(&mut self, rank: u32) -> Result<()> {
         let context = self.context;
-        let target = &context.request.target.ranks[rank as usize];
+        let target = context.rank(Side::Target, rank);
         let gpu = self.gpus[rank as usize];
         // Chunks a source on the same GPU holds under the same key.
         let mut mapped: Vec<Vec<Option<SourceChunk>>> = target
@@ -552,15 +612,12 @@ impl<'c, 'r> Draft<'c, 'r> {
                     .chunks
                     .iter()
                     .map(|chunk| {
-                        context
-                            .chunks
-                            .get(&(
-                                chunk.binding.end(Some(gpu)).ok()?,
-                                chunk.key,
-                                chunk.storage_offset,
-                                chunk.length,
-                            ))
-                            .copied()
+                        context.matching_chunk(
+                            chunk.binding.end(Some(gpu)).ok()?,
+                            chunk.key,
+                            chunk.storage_offset,
+                            chunk.length,
+                        )
                     })
                     .collect()
             })
@@ -670,7 +727,7 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// The encoded groups of target rank `rank` some chunk of which is not
     /// mapped.
     fn written_groups(&self, rank: u32, mapped: &[Vec<Option<SourceChunk>>]) -> BTreeSet<&'r str> {
-        let target = &self.context.request.target.ranks[rank as usize];
+        let target = self.context.rank(Side::Target, rank);
         let mut written = BTreeSet::new();
         for (storage, held) in target.storages.iter().enumerate() {
             for (chunk, value) in held.chunks.iter().enumerate() {
@@ -698,14 +755,10 @@ impl<'c, 'r> Draft<'c, 'r> {
         if let Some(&index) = self.staging_index.get(&(side, rank, group.to_owned())) {
             return Ok(index);
         }
-        let epoch = match side {
-            Side::Source => &self.context.request.source,
-            Side::Target => &self.context.request.target,
-        };
         let mut bytes = 0;
         let mut fields = Vec::new();
         let mut encoding = None;
-        for (storage, held) in epoch.ranks[rank as usize].storages.iter().enumerate() {
+        for (storage, held) in self.context.rank(side, rank).storages.iter().enumerate() {
             for field in &held.layout.fields {
                 if let Encoding::Encoded {
                     name,
@@ -791,10 +844,8 @@ impl<'c, 'r> Draft<'c, 'r> {
         // Sources of the same tensor, element type and logical shape, each
         // read as stored when affine and in canonical form otherwise.
         let sources: Vec<(FieldRef, Form, &Logical)> = context
-            .sources
-            .get(field.tensor.as_str())
-            .into_iter()
-            .flatten()
+            .sources_for(&field.tensor)
+            .iter()
             .filter_map(|&source| {
                 let other = context.field(Side::Source, source);
                 if other.dtype != field.dtype || other.logical.shape != field.logical.shape {
@@ -881,10 +932,8 @@ impl<'c, 'r> Draft<'c, 'r> {
         let context = self.context;
         let field = context.field(Side::Target, at);
         context
-            .sources
-            .get(field.tensor.as_str())
-            .into_iter()
-            .flatten()
+            .sources_for(&field.tensor)
+            .iter()
             .filter(|source| {
                 let other = context.field(Side::Source, **source);
                 other.encoding == field.encoding
@@ -925,7 +974,7 @@ impl<'c, 'r> Draft<'c, 'r> {
             }
             return Ok(());
         }
-        let target = &context.request.target.ranks[rank as usize];
+        let target = context.rank(Side::Target, rank);
         let convertible = target.storages.iter().all(|held| {
             held.layout
                 .fields
@@ -1104,7 +1153,7 @@ impl<'c, 'r> Draft<'c, 'r> {
         if let Some(group) = self.gathering(cell, source, form)
             && !gathered.contains(&group)
         {
-            let rank = &self.context.request.source.ranks[source.rank as usize];
+            let rank = self.context.rank(Side::Source, source.rank);
             for storage in &rank.storages {
                 for field in &storage.layout.fields {
                     if !matches!(&field.encoding, Encoding::Encoded { group: name, .. } if name == &group.3)
@@ -1194,34 +1243,9 @@ impl<'c, 'r> Draft<'c, 'r> {
         form: Form,
         offset: u64,
     ) -> Result<(LinkEnd, u64)> {
-        let (epoch, gpu) = match side {
-            Side::Source => (
-                &self.context.request.source,
-                self.context.request.source.ranks[field.rank as usize].gpu,
-            ),
-            Side::Target => (
-                &self.context.request.target,
-                Some(self.gpus[field.rank as usize]),
-            ),
-        };
-        if form == Form::Canonical {
-            return Ok((Binding::Rank.end(gpu)?, u64::MAX));
-        }
-        let chunks = &epoch.ranks[field.rank as usize].storages[field.storage as usize].chunks;
-        let index = chunks.partition_point(|chunk| chunk.offset + chunk.length <= offset);
-        let chunk = chunks
-            .get(index)
-            .filter(|chunk| chunk.offset <= offset)
-            .ok_or_else(|| {
-                Error::Manifest(format!(
-                    "byte {offset} of storage {} is in no chunk",
-                    field.storage
-                ))
-            })?;
-        Ok((
-            chunk.binding.end(gpu)?,
-            chunk.offset + chunk.length - offset,
-        ))
+        let target_gpu = (side == Side::Target).then(|| self.gpus[field.rank as usize]);
+        self.context
+            .storage_at(side, field, form, target_gpu, offset)
     }
 
     /// The byte copies of every block from its chosen source.

@@ -59,7 +59,8 @@ pub use region::Span;
 pub use tasks::{BoundManifest, Spans};
 
 use crate::Key;
-use crate::protocol::{LinkBandwidth, LinkEnd, Location};
+use crate::records::Location;
+use crate::transfer::{LinkBandwidth, LinkEnd};
 
 pub use crate::error::{Error, Result};
 
@@ -496,6 +497,26 @@ impl Manifest {
         let mut digest = Digest::new(b"uniserve-manifest");
         digest.bytes(&encoded);
         Ok(digest.finish())
+    }
+
+    /// The key a staging space of the manifest is retained under.
+    pub fn staging_key(&self, staging: u32) -> Key {
+        tasks::staging_key(&self.digest, staging)
+    }
+
+    /// Bind this manifest to the source allocations visible to the submitting
+    /// host. `sources` must describe the same ranks, layouts and retained
+    /// chunks as `request.source`, in the same order; only their transport
+    /// bindings may differ. GPU assignments and numerical copies stay fixed.
+    pub fn bind<'m>(&'m self, request: &'m Request, sources: &'m Epoch) -> BoundManifest<'m> {
+        BoundManifest::new(
+            &self.digest,
+            &self.gpus,
+            &self.stagings,
+            &self.copies,
+            request,
+            sources,
+        )
     }
 
     /// The bytes the copies move.

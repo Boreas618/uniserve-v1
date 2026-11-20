@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::protocol::{Link, LinkEnd, Location};
+use crate::records::{Access, Location};
+use crate::transfer::{Link, LinkEnd, Listing, Region, Retainer, TensorListing, TransferListing};
 
 use super::*;
 
@@ -500,13 +501,13 @@ fn tensor_parallel_replicas_become_expert_parallel_ranks() {
     // Every span stays inside one chunk on each side, named at its GPU, and
     // the spans write exactly the target bytes the copies write, a strided
     // copy as spans of rows rather than a span per row.
-    let spans: Vec<crate::protocol::Span> = manifest
+    let spans: Vec<crate::transfer::Span> = manifest
         .bind(&request, &request.source)
         .spans()
         .collect::<Result<_>>()
         .unwrap();
     assert_eq!(
-        spans.iter().map(crate::protocol::Span::copied).sum::<u64>(),
+        spans.iter().map(crate::transfer::Span::copied).sum::<u64>(),
         manifest.copied_bytes()
     );
     let rows: u64 = manifest.copies.iter().map(|copy| copy.rows).sum();
@@ -516,8 +517,8 @@ fn tensor_parallel_replicas_become_expert_parallel_ranks() {
         spans.len()
     );
     // A chunk's GPU, key and offset in its storage, by its key at a GPU.
-    let chunk = |region: &crate::protocol::Region, epoch: &Epoch, gpus: &[Gpu]| {
-        let crate::protocol::Region::Tensor {
+    let chunk = |region: &Region, epoch: &Epoch, gpus: &[Gpu]| {
+        let Region::Tensor {
             key,
             at: Some(Location::Device { gpu }),
         } = region
@@ -992,17 +993,17 @@ fn mixed_host_and_device_chunks_use_their_physical_links() {
         .collect::<Result<Vec<_>>>()
         .unwrap();
     assert_eq!(
-        spans.iter().map(crate::protocol::Span::copied).sum::<u64>(),
+        spans.iter().map(crate::transfer::Span::copied).sum::<u64>(),
         512
     );
     assert!(spans.iter().any(|span| matches!(
         span.source,
-        crate::protocol::Region::Tensor {
+        Region::Tensor {
             at: Some(Location::Host { numa_node: Some(0) }),
             ..
         }
     )));
-    assert!(spans.iter().any(|span| matches!(span.source, crate::protocol::Region::Tensor { at: Some(Location::Device { gpu: on }), .. } if on == gpu(0))));
+    assert!(spans.iter().any(|span| matches!(span.source, Region::Tensor { at: Some(Location::Device { gpu: on }), .. } if on == gpu(0))));
 }
 
 #[test]
@@ -1062,7 +1063,7 @@ fn host_staging_round_trip_preserves_borrowed_region_offsets() {
         assert_eq!(
             matches!(
                 span.source,
-                crate::protocol::Region::Tensor {
+                Region::Tensor {
                     at: Some(Location::Host { .. }),
                     ..
                 }
@@ -1072,7 +1073,7 @@ fn host_staging_round_trip_preserves_borrowed_region_offsets() {
         assert_eq!(
             matches!(
                 span.destination,
-                crate::protocol::Region::Tensor {
+                Region::Tensor {
                     at: Some(Location::Host { .. }),
                     ..
                 }
@@ -1126,7 +1127,7 @@ fn remote_host_sources_use_the_measured_endpoint_bandwidth() {
     );
     for span in manifest.bind(&request, &request.source).spans() {
         let span = span.unwrap();
-        let crate::protocol::Region::Remote {
+        let Region::Remote {
             endpoint, region, ..
         } = span.source
         else {
@@ -1135,7 +1136,7 @@ fn remote_host_sources_use_the_measured_endpoint_bandwidth() {
         assert_eq!(endpoint, "host-b:4100");
         assert!(matches!(
             *region,
-            crate::protocol::Region::Tensor {
+            Region::Tensor {
                 at: Some(Location::Host { .. }),
                 ..
             }
@@ -1214,12 +1215,12 @@ fn one_gpu_copy_manifest_binds_to_each_submitting_host() {
     assert_eq!(
         remote_spans
             .iter()
-            .map(crate::protocol::Span::copied)
+            .map(crate::transfer::Span::copied)
             .sum::<u64>(),
         256
     );
     for (local, remote) in local_spans.iter().zip(&remote_spans) {
-        let crate::protocol::Region::Remote {
+        let Region::Remote {
             endpoint, region, ..
         } = &remote.source
         else {
@@ -1325,22 +1326,22 @@ fn encoded_fields_move_in_canonical_form() {
 
 /// A tensor a listing lists: `key` at `location`, retained by `epoch` of
 /// deployment `model`.
-fn listed(key: Key, name: &str, location: Location, epoch: u64) -> crate::protocol::TensorListing {
+fn listed(key: Key, name: &str, location: Location, epoch: u64) -> TensorListing {
     let scope = crate::Scope {
         deployment: "model".into(),
         group: "model".into(),
         rank: 0,
     };
-    crate::protocol::TensorListing {
+    TensorListing {
         key,
         name: name.into(),
         scopes: vec![scope.clone()],
-        retainers: vec![crate::protocol::Retainer { scope, epoch }],
+        retainers: vec![Retainer { scope, epoch }],
         location,
         storage_bytes: 0,
         dtype: "uint8".into(),
         shape: vec![0],
-        access: crate::protocol::Access::ReadOnly,
+        access: Access::ReadOnly,
         writer: None,
     }
 }
@@ -1413,9 +1414,9 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
     for chunk in &other.chunks {
         tensors.push(listed(chunk.key, "weights", device(0), 1));
     }
-    let mut listing = crate::protocol::Listing {
+    let mut listing = Listing {
         tensors,
-        transfer: Some(crate::protocol::TransferListing {
+        transfer: Some(TransferListing {
             pid: 1,
             links: links(2),
             contexts: Vec::new(),
@@ -1496,9 +1497,9 @@ fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
             .iter()
             .map(|chunk| listed(chunk.key, "weights", Location::Device { gpu: gpu(0) }, 1)),
     );
-    let listing = crate::protocol::Listing {
+    let listing = Listing {
         tensors,
-        transfer: Some(crate::protocol::TransferListing {
+        transfer: Some(TransferListing {
             pid: 1,
             links: links(2),
             contexts: Vec::new(),
