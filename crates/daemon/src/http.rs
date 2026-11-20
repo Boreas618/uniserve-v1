@@ -173,6 +173,8 @@ pub async fn serve(
     if !identity.leads() {
         return member(package.config, deployment, identity, ready, shutdown).await;
     }
+    // The other nodes build the deployment's module from the leader's copy of its source.
+    crate::package::copy::keep(&package).context("keeping the source of the package's module")?;
 
     let revisions = crate::package::revision::Revisions::open(
         crate::package::revision::directory(&deployment)?,

@@ -40,9 +40,10 @@ use prost::Message as _;
 use proto::process::refusal::Reason;
 use proto::process::{
     self, Downstream, Event, Exit, Exited, Forwarded, FromMember, Hello, Interface, Node,
-    NodeSpans, NodesKnown, Refusal, Released, Replied, Reply, Request, Spawned, Stopped,
-    StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport,
-    Welcome, downstream, event, from_member, hello, reply, request, to_member, upstream,
+    NodeSpans, NodesKnown, Refusal, Released, Replied, Reply, Request, SourceCopied, Spawned,
+    Stopped, StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream,
+    UsageReport, Welcome, downstream, event, from_member, hello, reply, request, to_member,
+    upstream,
 };
 use service::{Connection, Listener, SocketHandoff, Waker};
 
@@ -246,6 +247,20 @@ impl Local {
                     Ok(NodeSpans { spans, next })
                 }) {
                     Ok(spans) => reply.kind = Some(reply::Kind::Spans(spans)),
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
+            // A request for the leader's own node carries no files: its copy is the one it keeps
+            // as it reads the package. Another node writes the copy the leader sends.
+            Some(request::Kind::CopySource(copy)) => {
+                let files = copy.files.clone().into_iter().collect();
+                let copied = if copy.files.is_empty() {
+                    Ok(())
+                } else {
+                    crate::package::copy::write(&copy.digest, &files)
+                };
+                match copied {
+                    Ok(()) => reply.kind = Some(reply::Kind::SourceCopied(SourceCopied {})),
                     Err(error) => reply.error = format!("{error:#}"),
                 }
             }
@@ -1184,6 +1199,20 @@ impl LeaderService {
                 };
                 &stated
             }
+            // Another node's copy of the module's source is the leader's own, which the request
+            // carries to it.
+            Some(request::Kind::CopySource(copy)) if copy.host != self.host => {
+                let mut copy = copy.clone();
+                match crate::package::copy::read(&copy.digest) {
+                    Ok(files) => copy.files = files.into_iter().collect(),
+                    Err(error) => return Some(failed(request, format!("{error:#}"))),
+                }
+                stated = Request {
+                    id: request.id,
+                    kind: Some(request::Kind::CopySource(copy)),
+                };
+                &stated
+            }
             _ => request,
         };
         let target = match &request.kind {
@@ -1196,6 +1225,7 @@ impl LeaderService {
             Some(request::Kind::PublishEpochs(publish)) => Some(publish.host.as_str()),
             Some(request::Kind::ConfigureStorage(configure)) => Some(configure.host.as_str()),
             Some(request::Kind::Spans(query)) => Some(query.host.as_str()),
+            Some(request::Kind::CopySource(copy)) => Some(copy.host.as_str()),
             Some(request::Kind::Stop(_) | request::Kind::Nodes(_)) | None => None,
         };
         let forwarded = ToMember {

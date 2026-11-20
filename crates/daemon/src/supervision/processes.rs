@@ -409,6 +409,32 @@ impl Processes {
         }
     }
 
+    /// Has the node of `host` hold a copy of the source the module of `package` is built from,
+    /// which its engines build the module from (`crate::package::copy`): before an engine's
+    /// launch there and before a generation's preparation.
+    ///
+    /// # Errors
+    ///
+    /// The leader holds no copy of the source, or the node cannot write it.
+    pub(crate) fn copy_source(
+        &mut self,
+        host: &str,
+        package: &proto::config::Package,
+    ) -> Result<(), String> {
+        let reply = self.request(process::request::Kind::CopySource(process::CopySource {
+            host: host.to_owned(),
+            digest: package.digest.clone(),
+            files: std::collections::HashMap::new(),
+        }))?;
+        if !reply.error.is_empty() {
+            return Err(format!(
+                "copying the source of the deployment's module to {host}: {}",
+                reply.error
+            ));
+        }
+        Ok(())
+    }
+
     /// Starts the engine `spawn` names from `launch`, and returns its process
     /// id.
     ///
@@ -424,6 +450,9 @@ impl Processes {
         let generation = spawn.generation;
         if generation == 0 {
             return Err("a spawn states no launch generation".to_owned());
+        }
+        if let Some(package) = &launch.engine_config.package {
+            self.copy_source(&spawn.host, package)?;
         }
         let mut launch = launch.clone();
         launch.engine = generation;

@@ -1090,7 +1090,6 @@ impl Config {
             join_timeout: crate::supervision::JOIN_TIMEOUT,
             storage: self.storage_settings(),
             image: PathBuf::from(crate::supervision::RUNNING_IMAGE),
-            package: self.package.clone(),
         }
     }
 

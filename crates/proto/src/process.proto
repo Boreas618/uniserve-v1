@@ -167,6 +167,7 @@ message Request {
     PublishEpochs publish_epochs = 11;
     ConfigureStorage configure_storage = 13;
     SpansQuery spans = 16;
+    CopySource copy_source = 17;
   }
 }
 
@@ -189,6 +190,7 @@ message Reply {
     EpochsPublished epochs_published = 12;
     StorageConfigured storage_configured = 14;
     NodeSpans spans = 17;
+    SourceCopied source_copied = 18;
   }
 }
 
@@ -440,6 +442,23 @@ message ConfigureStorage {
 }
 
 message StorageConfigured {}
+
+// Have a node hold a copy of the source the deployment's module of digest
+// `digest` is built from (`daemon::package::copy`), from which every engine
+// of the node builds the module of a launch or a generation that names that
+// digest. The leader's daemon asks it of every node before it starts an
+// engine there and before a generation prepares, and fills in `files` from
+// its own copy as it forwards the request to the node; a node that holds the
+// copy already keeps it.
+message CopySource {
+  string host = 1;
+  // The digest of the source (`proto::config::Package::digest`).
+  string digest = 2;
+  // Every file of the source by its absolute path on the leader.
+  map<string, bytes> files = 3;
+}
+
+message SourceCopied {}
 
 // The spans a node's daemon and the deployment's Storage Server on the node
 // keep in their rings (`docs/profiling.md`).

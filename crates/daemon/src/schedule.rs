@@ -39,7 +39,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use proto::config::Package;
@@ -519,12 +518,9 @@ fn now() -> u64 {
     u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The module of `package`, built into the user's cache.
+/// The module of `package`, as this node builds it ([`crate::package::copy::module`]).
 fn build(package: &Package) -> Result<Module, String> {
-    let cache = service::cache_directory()
-        .map_err(|error| format!("finding the user's cache directory: {error}"))?
-        .join("packages");
-    Module::build(Path::new(&package.directory), &cache).map_err(|error| error.to_string())
+    crate::package::copy::module(package)
 }
 
 /// The chain of a prompt's full pages of `page` tokens: each page's hash over every token up to

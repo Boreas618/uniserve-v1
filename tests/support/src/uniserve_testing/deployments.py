@@ -425,8 +425,9 @@ class Deployments:
         host resolves the other's name (``docs/testing.md``, Two hosts).
 
         The second host serves a copy of the leader's package, in a package
-        directory of the same name, so the deployment is the same on both
-        hosts. Its daemon runs on `devices` of the host (all of its
+        directory of the same name, whose options it reads (its ``hosts``,
+        join port and storage settings); its engines build the deployment's
+        module from the copy of the module's source the leader sends it. Its daemon runs on `devices` of the host (all of its
         GPUs without them) under a runtime directory of its own there,
         which also holds its state directory. A deployment that names a
         transfer calibration names it on every host it serves on, so with
@@ -445,9 +446,8 @@ class Deployments:
         assert leader.package is not None, "the leader serves no package"
         with ExitStack() as owned:
             runtime = owned.enter_context(host.runtime_directory())
-            # The second host serves a copy of the leader's package: its
-            # options, its dependencies and its sources, from which that
-            # host's engines build the deployment's module.
+            # The second host serves a copy of the leader's package, a crate
+            # its daemon reads its own options from.
             package = f"{runtime}/{leader.package.name}"
             for path in sorted(leader.package.rglob("*")):
                 relative = path.relative_to(leader.package)

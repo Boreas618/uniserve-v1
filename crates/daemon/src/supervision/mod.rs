@@ -123,10 +123,6 @@ pub struct DaemonOptions {
     /// (`proto::ENGINE_COMMAND`): the running `uniserve`'s own ([`RUNNING_IMAGE`]), so every engine
     /// a daemon starts runs the build the daemon runs.
     pub image: PathBuf,
-    /// This node's copy of the deployment's root package (`Config::package`), from which the
-    /// engines this node starts build the deployment's module: every node serves the package
-    /// from a directory of its own, and a launch names the leader's.
-    pub package: Option<proto::config::Package>,
 }
 
 /// The daemon's downward path to the engines its service supervises, and the
@@ -679,7 +675,6 @@ fn local(
                 )
             })?,
             options.image.clone(),
-            options.package.clone(),
         )
         .context("creating the daemon's lifeline")?,
         ClaimHolder::new(
@@ -893,7 +888,6 @@ mod tests {
                 join_timeout: JOIN_TIMEOUT,
                 storage: storage::Settings::default(),
                 image: PathBuf::from(RUNNING_IMAGE),
-                package: None,
             },
             join.map(|(listener, _)| listener),
         )

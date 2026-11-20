@@ -808,6 +808,27 @@ impl EngineControl {
             "a remote engine needs the deployment's network control address"
         );
 
+        // The engine builds the deployment's module from its node's copy of the source.
+        if let Some(package) = &launch.engine_config.package {
+            control.deliver(&process::Upstream {
+                kind: Some(upstream::Kind::Request(process::Request {
+                    id: 2,
+                    kind: Some(request::Kind::CopySource(process::CopySource {
+                        host: host.to_owned(),
+                        digest: package.digest.clone(),
+                        files: std::collections::HashMap::new(),
+                    })),
+                })),
+            })?;
+            let reply =
+                await_reply(&mut control, 2).context("awaiting the copy of the module's source")?;
+            anyhow::ensure!(
+                reply.error.is_empty(),
+                "copying the source of the deployment's module to {host}: {}",
+                reply.error
+            );
+        }
+
         // The engine finds the modules the deployment's revision records by their keys: a
         // relaunch, a standby and a restarted node compile none of them.
         let mut launch = launch.clone();

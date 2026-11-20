@@ -19,12 +19,11 @@
 //! far into the message the API returns; a session sends what the message gained since the
 //! previous parse as events ([`gained`]).
 
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use processing::VocabularyError;
 use processing::processor::Processor as Builtin;
-use registry::{Budget, Module, Registry};
+use registry::{Budget, Registry};
 use scheduling::processing::video::{InputError, Process, VideoInput, VideoSpec};
 use scheduling::processing::{
     Bind, Bound, Event, Family, Open, Prompt, Refusal, Render, ResolveError, RootFile, Segment,
@@ -331,11 +330,7 @@ fn load(
         return Ok((registry(None)?, None));
     };
 
-    let cache = service::cache_directory()
-        .map_err(|error| Error::Module(format!("finding the user's cache directory: {error}")))?
-        .join("packages");
-    let module = Module::build(Path::new(&package.directory), &cache)
-        .map_err(|error| Error::Module(error.to_string()))?;
+    let module = crate::package::copy::module(package).map_err(Error::Module)?;
     let mut loaded = registry(Some(&module))?;
     let registers = loaded.module().is_some_and(|instance| {
         let table = instance.table();

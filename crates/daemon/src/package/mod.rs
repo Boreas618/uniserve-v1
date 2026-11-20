@@ -18,6 +18,7 @@
 //! engines build it from the package's directory and serve what its `main` registers
 //! (`proto::config::Package`).
 
+pub mod copy;
 pub mod revision;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -103,7 +104,7 @@ impl Package {
     fn read_in(cache: &Path, address: &str) -> anyhow::Result<Self> {
         let (address, directory, commit) = checkout(cache, address)?;
         // Resolving writes the lockfile of a package that has none, which the files then hold.
-        let digest = digest(&directory)
+        let (digest, _) = source(&directory)
             .with_context(|| format!("resolving the package in {}", directory.display()))?;
         let mut files = BTreeMap::new();
         collect(&directory, &directory, &mut files)?;
@@ -521,10 +522,15 @@ pub(crate) fn cargo() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cargo"))
 }
 
-/// The digest of what the module of the package in `directory` is built from: its workspace's
-/// lockfile, then, for every path package the root package depends on transitively (itself
-/// included), each file of its directory by its path, in order.
-fn digest(directory: &Path) -> anyhow::Result<String> {
+/// What the module of the package in `directory` is built from, and its digest: the lowercase
+/// hexadecimal SHA-256 over its workspace's lockfile, then, for every path package the root
+/// package depends on transitively (itself included), each file of its directory by its path,
+/// in order, then the manifest of each workspace those packages belong to that is no package of
+/// them, and the toolchain and cargo configuration files cargo and rustup read in the root
+/// package's directory and its parents. The files are returned by their absolute paths, the root
+/// package's under `directory`: a node of the deployment writes them at those paths under its
+/// copy of the source (`service::source_copy`) and builds the module there.
+fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>>)> {
     #[derive(Deserialize)]
     struct Metadata {
         packages: Vec<MetadataPackage>,
@@ -591,10 +597,22 @@ fn digest(directory: &Path) -> anyhow::Result<String> {
         }
     }
 
+    // Cargo states canonical manifest paths. The root package's files are named by their place
+    // in it, so copies of one source at two places have one digest, and returned under
+    // `directory` as the deployment names it; a file outside it by its own path.
+    let base = directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.to_path_buf());
+    let placed = |file: &Path| match file.strip_prefix(&base) {
+        Ok(inside) => directory.join(inside),
+        Err(_) => file.to_path_buf(),
+    };
     let mut hasher = sha2::Sha256::new();
+    let mut source = BTreeMap::new();
     let lockfile = metadata.workspace_root.join(LOCKFILE);
     if let Ok(lock) = std::fs::read(&lockfile) {
         hasher.update(&lock);
+        source.insert(placed(&lockfile), lock);
     }
     let mut directories: Vec<&Path> = metadata
         .packages
@@ -603,28 +621,71 @@ fn digest(directory: &Path) -> anyhow::Result<String> {
         .filter_map(|package| package.manifest_path.parent())
         .collect();
     directories.sort_unstable();
-    // Cargo states canonical manifest paths.
-    let base = directory
-        .canonicalize()
-        .unwrap_or_else(|_| directory.to_path_buf());
-    for root in directories {
+    for root in &directories {
         let mut files = BTreeMap::new();
         collect(root, root, &mut files)?;
-        // A package inside the root package's directory is named by its place there, so copies
-        // of one source at two places (the nodes of one deployment) have one digest; a package
-        // outside it, a path dependency, by its own directory.
         let named = root.strip_prefix(&base).unwrap_or(root);
-        for (path, mut contents) in files {
+        for (path, contents) in files {
+            let mut hashed = contents.clone();
             if path == Path::new(MANIFEST) {
-                contents = without_options(&contents)
+                hashed = without_options(&contents)
                     .with_context(|| format!("reading {}", root.join(&path).display()))?;
             }
             hasher.update(named.join(&path).to_string_lossy().as_bytes());
-            hasher.update((contents.len() as u64).to_le_bytes());
-            hasher.update(&contents);
+            hasher.update((hashed.len() as u64).to_le_bytes());
+            hasher.update(&hashed);
+            source.insert(placed(&root.join(&path)), contents);
         }
     }
-    Ok(hex(&hasher.finalize()))
+
+    // What cargo and rustup read beside the packages: the manifest of each workspace a package
+    // inherits its fields from, and the toolchain and configuration of the root package's
+    // directory and its parents.
+    let mut beside: BTreeSet<PathBuf> = directories
+        .iter()
+        .filter_map(|root| workspace_manifest(root))
+        .filter(|manifest| !source.contains_key(&placed(manifest)))
+        .collect();
+    for ancestor in base.ancestors() {
+        for name in [
+            "rust-toolchain.toml",
+            "rust-toolchain",
+            ".cargo/config.toml",
+            ".cargo/config",
+        ] {
+            let file = ancestor.join(name);
+            if file.is_file() {
+                beside.insert(file);
+            }
+        }
+    }
+    for file in beside {
+        let contents =
+            std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+        let mut hashed = contents.clone();
+        if file.file_name() == Some(MANIFEST.as_ref()) {
+            hashed = without_options(&contents)
+                .with_context(|| format!("reading {}", file.display()))?;
+        }
+        let named = file.strip_prefix(&base).unwrap_or(&file);
+        hasher.update(named.to_string_lossy().as_bytes());
+        hasher.update((hashed.len() as u64).to_le_bytes());
+        hasher.update(&hashed);
+        source.insert(placed(&file), contents);
+    }
+    Ok((hex(&hasher.finalize()), source))
+}
+
+/// The manifest of the workspace the package in `directory` belongs to, as cargo finds it for a
+/// package that inherits its fields: its own manifest when it states `[workspace]`, else the
+/// first manifest of a parent directory that does; `None` for a package of no workspace.
+fn workspace_manifest(directory: &Path) -> Option<PathBuf> {
+    directory.ancestors().find_map(|ancestor| {
+        let manifest = ancestor.join(MANIFEST);
+        let text = std::fs::read_to_string(&manifest).ok()?;
+        let table: toml::Table = toml::from_str(&text).ok()?;
+        table.contains_key("workspace").then_some(manifest)
+    })
 }
 
 /// A package's manifest `manifest` as its module is built from it: without the deployment's
@@ -756,7 +817,12 @@ mod tests {
     fn copies_of_a_package_have_one_digest() {
         let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         for directory in [&first, &second] {
-            write_package(directory.path(), "d", "model = \"m\"", &[("src/lib.rs", "")]);
+            write_package(
+                directory.path(),
+                "d",
+                "model = \"m\"",
+                &[("src/lib.rs", "")],
+            );
         }
         let digest = |directory: &tempfile::TempDir| {
             Package::read(&directory.path().to_string_lossy())

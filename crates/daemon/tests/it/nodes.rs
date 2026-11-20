@@ -39,7 +39,6 @@ impl Deployment {
             join_timeout: daemon::JOIN_TIMEOUT,
             storage: storage::Settings::default(),
             image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
-            package: None,
         };
 
         // The leader's start returns once every member joined, and a
@@ -152,7 +151,6 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
         join_timeout: daemon::JOIN_TIMEOUT,
         storage: storage::Settings::default(),
         image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
-        package: None,
     };
 
     // A leader of one node that names its address serves at once.

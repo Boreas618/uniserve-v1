@@ -44,7 +44,7 @@ pub use connection::{
     Cancel, Cancellation, Connection, Hangup, Listener, Liveness, Message, Socket, SocketHandoff,
     Wake, Waker, receive_buffer_bytes, wait_ready,
 };
-pub use directories::{cache_directory, data_directory, deployment};
+pub use directories::{cache_directory, data_directory, deployment, module_source, source_copy};
 pub use endpoint::{Endpoint, EndpointError};
 pub use readiness::{Endpoints, Readiness, ReadyFd, ReadyReader, State};
 pub use runtime::{Instance, RuntimeDirectory};
