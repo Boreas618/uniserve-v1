@@ -22,7 +22,7 @@ use std::path::Path;
 
 use ::storage::protocol::{ErrorKind, Priority, TaskFailure, TaskStatus};
 use ::storage::settings::Transports;
-use ::storage::{Access, Claimant, Client, Role};
+use ::storage::{Sharing, Claimant, Client, Role};
 use storage_server::Children;
 
 use crate::server::{Running, head, helper, host, key, memfd, scope, tensor, worker};
@@ -84,7 +84,7 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
     let destination = memfd(&[0; 64]);
     worker
         .put(
-            vec![tensor(key(2), "cache", 0, 0, Access::Exclusive)],
+            vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
             &[(host(64), destination.as_fd())],
         )
         .unwrap();
@@ -111,7 +111,7 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
     let source = memfd(&pattern(64, 1));
     bare_worker
         .put(
-            vec![tensor(key(1), "weights", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
             &[(host(64), source.as_fd())],
         )
         .unwrap();
@@ -166,7 +166,7 @@ mod device {
     use ::storage::protocol::{
         FabricExport, FabricHandle, Link, LinkEnd, Priority, Span, TaskStatus,
     };
-    use ::storage::{Access, Claimant, Client};
+    use ::storage::{Sharing, Claimant, Client};
     use platform::{DeviceAllocation, DeviceId, HandleType, ShareableHandle};
 
     use super::{endpoint, first_difference, rdma_host};
@@ -204,8 +204,8 @@ mod device {
         source_worker
             .put(
                 vec![
-                    tensor(key(1), "weights", 0, 4096, Access::ReadOnly),
-                    tensor(key(2), "offloaded", 1, 0, Access::Exclusive),
+                    tensor(key(1), "weights", 0, 4096, Sharing::Shared),
+                    tensor(key(2), "offloaded", 1, 0, Sharing::Private),
                 ],
                 &[
                     (record(first, device_len), device_fd.as_fd()),
@@ -224,7 +224,7 @@ mod device {
         let (destination, destination_fd) = device_storage(last, &vec![0; destination_len]);
         destination_worker
             .put(
-                vec![tensor(key(3), "cache", 0, 0, Access::Exclusive)],
+                vec![tensor(key(3), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, destination_len), destination_fd.as_fd())],
             )
             .unwrap();
@@ -358,7 +358,7 @@ mod device {
         let (_source, source_fd) = device_storage(first, &source_bytes);
         source_worker
             .put(
-                vec![tensor(key(1), "weights", 0, 0, Access::ReadOnly)],
+                vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
                 &[(record(first, granularity), source_fd.as_fd())],
             )
             .unwrap();
@@ -371,7 +371,7 @@ mod device {
         let (destination, destination_fd) = device_storage(last, &vec![0; 2 * granularity]);
         destination_worker
             .put(
-                vec![tensor(key(2), "cache", 0, 0, Access::Exclusive)],
+                vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, 2 * granularity), destination_fd.as_fd())],
             )
             .unwrap();
@@ -469,8 +469,8 @@ mod device {
         source_worker
             .put(
                 vec![
-                    tensor(key(1), "weights", 0, at as u64, Access::ReadOnly),
-                    tensor(key(3), "weights", 1, 0, Access::ReadOnly),
+                    tensor(key(1), "weights", 0, at as u64, Sharing::Shared),
+                    tensor(key(3), "weights", 1, 0, Sharing::Shared),
                 ],
                 &[
                     (fabric_record, fabric_fd.as_fd()),
@@ -513,7 +513,7 @@ mod device {
         let (destination, destination_fd) = device_storage(last, &vec![0; 2 * bytes]);
         destination_worker
             .put(
-                vec![tensor(key(2), "cache", 0, 0, Access::Exclusive)],
+                vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, 2 * bytes), destination_fd.as_fd())],
             )
             .unwrap();
@@ -613,9 +613,9 @@ mod device {
         source_worker
             .put(
                 vec![
-                    tensor(key(1), "offloaded", 0, 0, Access::ReadOnly),
-                    tensor(key(3), "weights", 1, 0, Access::ReadOnly),
-                    tensor(key(4), "weights", 2, 0, Access::ReadOnly),
+                    tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
+                    tensor(key(3), "weights", 1, 0, Sharing::Shared),
+                    tensor(key(4), "weights", 2, 0, Sharing::Shared),
                 ],
                 &[
                     (host(granularity as u64), host_fd.as_fd()),
@@ -635,7 +635,7 @@ mod device {
         let (destination, destination_fd) = device_storage(last, &vec![0; granularity]);
         destination_worker
             .put(
-                vec![tensor(key(2), "cache", 0, 0, Access::Exclusive)],
+                vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, granularity), destination_fd.as_fd())],
             )
             .unwrap();
@@ -734,7 +734,7 @@ mod device {
         let (source, source_fd) = device_storage(first, &source_bytes);
         source_worker
             .put(
-                vec![tensor(key(1), "lent", 0, 0, Access::Exclusive)],
+                vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
                 &[(record(first, len), source_fd.as_fd())],
             )
             .unwrap();
@@ -747,7 +747,7 @@ mod device {
         let (destination, destination_fd) = device_storage(last, &vec![0; len]);
         destination_worker
             .put(
-                vec![tensor(key(3), "imported", 0, 0, Access::Exclusive)],
+                vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
                 &[(record(last, len), destination_fd.as_fd())],
             )
             .unwrap();

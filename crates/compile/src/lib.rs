@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 pub use cache::{COMMITTED, Cache, Record, TOOLCHAIN};
 pub use environment::{Cuda, Cudnn, Entry, Environment, Kernels, PROJECT, Toolchain};
-pub use jobs::{Jobs, Request};
+pub use jobs::{DEFAULT_JOB_TIMEOUT, JobLimits, Jobs, Request, validate_workspace_path};
 pub use key::{Build, Key};
 pub use source::{Constant, File, Kind, OwnedConstant, OwnedSource, Source, Value};
 pub use target::{Facts, Target};
@@ -39,6 +39,10 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+
+    /// A source or output path attempted to escape the compile job's workspace (J1).
+    #[error("path `{path}` escapes compile workspace: {reason}")]
+    WorkspacePath { path: String, reason: String },
 
     /// The constants a module was asked with.
     #[error("{0}")]

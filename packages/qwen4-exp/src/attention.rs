@@ -30,14 +30,14 @@
 //! heads read: its share of them, or, when the split exceeds them, the one head its consecutive
 //! ranks share (`Split::over`). The indexer is replicated: every rank selects the same tokens.
 
-use uniserve::nn::{Linear, Rotary};
-use uniserve::ops::{
+use layers::nn::{Linear, Rotary};
+use layers::ops::{
     ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, IndexKeys, IndexKeysArgs,
     IndexPut, IndexPutArgs, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs,
     KvWrite, KvWriteArgs, QkNormRope, QkNormRopeArgs, Ring, RingArgs, RmsNorm as RmsNormOp,
     RmsNormArgs, TopK, TopKArgs, activation, binary,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
 
 use crate::config::TextConfig;
 use crate::step::{Columns, int};
@@ -83,7 +83,9 @@ impl Attention {
     /// the key/value heads evenly.
     pub fn new(config: &TextConfig, weights: Weights<'_>, mesh: &DeviceMesh) -> Result<Self> {
         let index = weights.at("indexer");
-        let gain = |weights: Weights<'_>| weights.at("weight").tensor(Parallel::None);
+        let gain = |weights: Weights<'_>, width: usize| {
+            weights.at("weight").tensor(&[width], Parallel::None)
+        };
 
         let tensor = mesh.tensor;
         let parts = tensor.parts as usize;
@@ -102,18 +104,27 @@ impl Attention {
             1 => Parallel::None,
             _ => Parallel::Row(tensor),
         };
+        let hidden = config.hidden_size;
+        let full_q = config.num_attention_heads * config.head_dim;
+        let full_kv = config.num_key_value_heads * config.head_dim;
+        let index_qk_out = (config.indexer_n_heads + 1) * config.indexer_head_dim;
 
         Ok(Self {
             // A head's query rows and its gate's are adjacent, so a rank's rows are its heads'.
-            q_proj: Linear::new(weights.at("q_proj"), column(tensor))?,
-            k_proj: Linear::new(weights.at("k_proj"), column(kv))?,
-            v_proj: Linear::new(weights.at("v_proj"), column(kv))?,
-            o_proj: Linear::new(weights.at("o_proj"), row)?,
-            q_norm: gain(weights.at("q_norm"))?,
-            k_norm: gain(weights.at("k_norm"))?,
-            index_qk_proj: Linear::new(index.at("index_qk_proj"), Parallel::None)?,
-            q_layernorm: gain(index.at("q_layernorm"))?,
-            k_layernorm: gain(index.at("k_layernorm"))?,
+            q_proj: Linear::new(weights.at("q_proj"), hidden, 2 * full_q, column(tensor))?,
+            k_proj: Linear::new(weights.at("k_proj"), hidden, full_kv, column(kv))?,
+            v_proj: Linear::new(weights.at("v_proj"), hidden, full_kv, column(kv))?,
+            o_proj: Linear::new(weights.at("o_proj"), full_q, hidden, row)?,
+            q_norm: gain(weights.at("q_norm"), config.head_dim)?,
+            k_norm: gain(weights.at("k_norm"), config.head_dim)?,
+            index_qk_proj: Linear::new(
+                index.at("index_qk_proj"),
+                hidden,
+                index_qk_out,
+                Parallel::None,
+            )?,
+            q_layernorm: gain(index.at("q_layernorm"), config.indexer_head_dim)?,
+            k_layernorm: gain(index.at("k_layernorm"), config.indexer_head_dim)?,
             heads: config.num_attention_heads / parts,
             kv_heads: config.num_key_value_heads / kv.parts as usize,
             head_dim: config.head_dim,
@@ -358,7 +369,7 @@ impl Attention {
         // The compressed key turns by the rotary coordinates of its group's first token.
         let own = coordinates.transpose(0, 1)?.contiguous()?;
         let own = match lanes > axes {
-            true => Tensor::concat(
+            true => concat(
                 &[&own, &int(0, &own)?.broadcast_as(&[tokens, lanes - axes])?],
                 1,
             )?,
@@ -524,7 +535,7 @@ impl Attention {
 
         // The tokens side by side, as selections of the selection's width whatever their count:
         // the attention addresses a token's selection from the tensor's first element.
-        Tensor::concat(&parts, 1)?
+        concat(&parts, 1)?
             .contiguous()?
             .reshape(&[tokens, self.selection])
     }

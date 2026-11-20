@@ -8,7 +8,7 @@
 //! MiniMax-H3 package ([`package`]).
 
 use proto::config::{Partition, WorkerGroupConfig};
-use uniserve::video::{Block, Extent, Phase, Pipeline, Product, ProductSpec};
+use proto::video::{Block, Extent, Phase, Pipeline, Product, ProductSpec};
 
 /// The deployment of one package, `packages/minimax-h3`, whose module registers MiniMax-H3's
 /// model and its pipeline's rules (`tests/deployments/minimax-h3`): what a media launch states

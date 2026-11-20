@@ -1,0 +1,4344 @@
+//! The `Connections` core state machine (`specs/core.md` §3.6, §6.2, §11;
+//! `tools/verification/connections/model/Connections.tla`).
+//!
+//! `Connections` lives in the state-holding daemon: it tracks listening sockets, accepted and
+//! dialed connections, shared-memory receive/send buffers and committed byte offsets, daemon
+//! in-place `exec` handovers, and engine generations across engine loss/restart. It knows no
+//! protocol and opens no socket or file descriptor; the OS backend turns socket readiness into
+//! [`Input`]s and performs the [`Output`]s this machine produces.
+//!
+//! Safety properties proved in place with Verus and aligned 1-to-1 with `Connections.tla`
+//! (`ConnectionsSafety.tla`, `ConnectionsInductive.tla`):
+//!
+//! - **C1 (inbound order, exactly once):** bytes read on a connection are delivered to
+//!   `Handler::accept` in exact order (`delivered[c] == rx_buf[c][..rx_off[c]]`). Stale commits
+//!   from a lost engine generation or mismatched offset are refused with [`Output::Fault`] and
+//!   never advance `rx_off`.
+//! - **C2 (outbound order, exactly once or closed):** bytes returned by `Handler::respond` are
+//!   written to the OS socket in exact order (`written[c] == tx_buf[c][..tx_off[c]]`). A write
+//!   error while unwritten bytes remain closes the connection instead of silently dropping bytes.
+//! - **C3 (survival across daemon `exec` and engine loss):** neither daemon `exec`
+//!   (`DaemonExecStart`/`DaemonExecFinish`) nor engine loss (`LoseEngine`/`RestartEngine`) drops
+//!   listeners, open connections, or received/queued bytes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use vstd::prelude::*;
+
+use crate::collections::FifoQueue;
+use crate::machine::Machine;
+
+verus! {
+
+/// A listening socket identifier owned by the daemon.
+pub type ListenerId = u32;
+
+/// A connection slot identifier owned by the daemon.
+pub type ConnId = u64;
+
+/// Monotonic generation number of the connected engine process.
+pub type EngineGen = u64;
+
+/// Lifecycle state of one connection slot (`ConnStates` in `Connections.tla`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnState {
+    Unused,
+    Open,
+    Closed,
+}
+
+/// An in-flight `Handler::accept` call executing in the engine (`FlightRecs` in `Connections.tla`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceptFlight {
+    /// Engine generation that started this `Handler::accept` call.
+    pub generation: EngineGen,
+    /// Offset in `rx_buf` at which this call began reading.
+    pub off: usize,
+    /// Number of bytes offered to `Handler::accept`.
+    pub len: usize,
+}
+
+/// Faults emitted when an input violates a precondition of `Connections` without mutating state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionFault {
+    /// Operation is disallowed while the daemon is mid-`exec` handover.
+    ExecInProgress,
+    /// `Accept` referenced a listener that does not exist.
+    UnknownListener(ListenerId),
+    /// `Accept` or `Connect` targeted a connection slot that is already open or closed.
+    ConnectionAlreadyUsed(ConnId),
+    /// Operation targeted a connection that is not currently open.
+    ConnectionNotOpen(ConnId),
+    /// Engine-side operation arrived while no engine is alive.
+    EngineNotAlive,
+    /// `AcceptStart` requested while an accept call is already in flight on this connection.
+    AcceptAlreadyInFlight(ConnId),
+    /// `AcceptStart` requested zero bytes.
+    EmptyAccept(ConnId),
+    /// `AcceptNeedMore` or `AcceptCommit` arrived with no accept call in flight.
+    NoAcceptInFlight(ConnId),
+    /// Engine message carried a stale or mismatched generation.
+    StaleGeneration {
+        connection: ConnId,
+        expected: EngineGen,
+        found: EngineGen,
+    },
+    /// `AcceptCommit` offset did not match the daemon's committed `rx_off`.
+    AcceptOffsetMismatch {
+        connection: ConnId,
+        expected: usize,
+        found: usize,
+    },
+    /// `AcceptStart` or `AcceptCommit` exceeded the received bytes in `rx_buf`.
+    AcceptExceedsBuffer {
+        connection: ConnId,
+        requested: usize,
+        available: usize,
+    },
+    /// `Written` reported more bytes than remain unwritten in `tx_buf`.
+    WriteExceedsBuffer {
+        connection: ConnId,
+        requested: usize,
+        available: usize,
+    },
+    /// `WriteError` reported when no unwritten bytes were pending.
+    NothingPendingToWrite(ConnId),
+    /// `DaemonExecStart` while already execing.
+    AlreadyExecing,
+    /// `DaemonExecFinish` while not execing.
+    NotExecing,
+    /// `RestartEngine` while engine is already alive.
+    EngineAlreadyAlive,
+}
+
+/// Every input that drives [`Connections`], matching the actions of `Connections.tla`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// OS listener accepted an inbound connection (`Accept(l, c)`).
+    Accept {
+        listener: ListenerId,
+        connection: ConnId,
+    },
+    /// Outbound connection dialed by a package (`Connect(c)`).
+    Connect {
+        connection: ConnId,
+        address: String,
+    },
+    /// OS socket delivered inbound bytes into the daemon's shared-memory receive buffer
+    /// (`SocketRead(c, b)`).
+    Read {
+        connection: ConnId,
+        bytes: Vec<u8>,
+    },
+    /// Engine begins calling `Handler::accept` on the next `len` unread bytes (`AcceptStart(c, n)`).
+    AcceptStart {
+        connection: ConnId,
+        len: usize,
+    },
+    /// Engine reports `Handler::accept` returned `Ok(None)` and needs more bytes
+    /// (`AcceptNeedMore(c)`).
+    AcceptNeedMore {
+        connection: ConnId,
+        generation: EngineGen,
+    },
+    /// Engine reports `Handler::accept` consumed `consumed` bytes from the front of the in-flight
+    /// slice (`AcceptCommit(c)`).
+    AcceptCommit {
+        connection: ConnId,
+        generation: EngineGen,
+        consumed: usize,
+    },
+    /// Engine appends outbound bytes produced by `Handler::respond` to the daemon's shared-memory
+    /// send buffer (`HandlerRespond(c, b)`).
+    Respond {
+        connection: ConnId,
+        generation: EngineGen,
+        bytes: Vec<u8>,
+    },
+    /// OS socket flushed `count` bytes from the front of the pending send buffer
+    /// (`SocketWrite(c, k)`).
+    Written {
+        connection: ConnId,
+        count: usize,
+    },
+    /// OS socket write failed while pending outbound bytes remained (`WriteError(c)`).
+    WriteError {
+        connection: ConnId,
+    },
+    /// Connection closed by peer or handler (`CloseConn(c)`).
+    Close {
+        connection: ConnId,
+    },
+    /// Daemon begins in-place `exec` handover (`DaemonExecStart`).
+    DaemonExecStart,
+    /// New daemon image finishes adopting preserved descriptors and buffers (`DaemonExecFinish`).
+    DaemonExecFinish,
+    /// Engine process crashed or disconnected (`LoseEngine`).
+    LoseEngine,
+    /// Replacement engine process attached (`RestartEngine`).
+    RestartEngine,
+}
+
+/// Every command or observation produced by [`Connections`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// A listener accepted `connection`.
+    Accepted {
+        listener: ListenerId,
+        connection: ConnId,
+    },
+    /// Asks the OS backend to dial `address` for `connection`.
+    Connect {
+        connection: ConnId,
+        address: String,
+    },
+    /// C1 commit record: `bytes` at `offset` were committed to `Handler::accept`.
+    Delivered {
+        connection: ConnId,
+        offset: usize,
+        bytes: Vec<u8>,
+    },
+    /// Asks the OS backend to write `bytes` (starting at `offset` in `tx_buf`) to `connection`.
+    Write {
+        connection: ConnId,
+        offset: usize,
+        bytes: Vec<u8>,
+    },
+    /// C2 flush record: `bytes` at `offset` were written out to the OS socket.
+    Flushed {
+        connection: ConnId,
+        offset: usize,
+        bytes: Vec<u8>,
+    },
+    /// Asks the OS backend to close `connection`.
+    Close {
+        connection: ConnId,
+    },
+    /// Daemon entered `exec` handover.
+    ExecStarted {
+        exec_count: u64,
+    },
+    /// Daemon completed `exec` handover.
+    ExecFinished {
+        exec_count: u64,
+    },
+    /// Engine process was lost; in-flight accepts cleared, buffers preserved.
+    EngineLost {
+        loss_count: u64,
+    },
+    /// Replacement engine attached at generation `generation`.
+    EngineRestarted {
+        generation: EngineGen,
+    },
+    /// Input was refused without mutating state.
+    Fault(ConnectionFault),
+}
+
+/// Per-connection daemon-held durable state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionRecord {
+    pub state: ConnState,
+    pub rx_buf: Vec<u8>,
+    pub rx_off: usize,
+    pub tx_buf: Vec<u8>,
+    pub tx_off: usize,
+}
+
+impl Default for ConnectionRecord {
+    fn default() -> Self {
+        Self {
+            state: ConnState::Unused,
+            rx_buf: Vec::new(),
+            rx_off: 0,
+            tx_buf: Vec::new(),
+            tx_off: 0,
+        }
+    }
+}
+
+/// Sorted, duplicate-free view of the daemon's active listeners (`Connections::listeners`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListenerSet {
+    items: Vec<ListenerId>,
+}
+
+impl ListenerSet {
+    pub closed spec fn items_spec(&self) -> Seq<ListenerId> {
+        self.items@
+    }
+
+    pub closed spec fn set_view(&self) -> Set<ListenerId> {
+        self.items@.to_set()
+    }
+
+    pub fn len(&self) -> (res: usize)
+        ensures
+            res as nat == self.items_spec().len(),
+    {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> (res: bool)
+        ensures
+            res <==> self.items_spec().len() == 0,
+    {
+        self.items.is_empty()
+    }
+
+    pub fn as_slice(&self) -> (res: &[ListenerId])
+        ensures
+            res@ == self.items_spec(),
+    {
+        self.items.as_slice()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verified sorted-Vec helpers (listeners, connections, accept_flight, bytes)
+// ---------------------------------------------------------------------------
+
+spec fn listeners_sorted(s: Seq<ListenerId>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < s.len() ==> s[i] < s[j]
+}
+
+spec fn conns_sorted(s: Seq<(ConnId, ConnectionRecord)>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < s.len() ==> s[i].0 < s[j].0
+}
+
+spec fn flights_sorted(s: Seq<(ConnId, AcceptFlight)>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < s.len() ==> s[i].0 < s[j].0
+}
+
+spec fn conns_to_map(entries: Seq<(ConnId, ConnectionRecord)>) -> Map<ConnId, ConnectionRecord> {
+    Map::new(
+        entries.map_values(|p: (ConnId, ConnectionRecord)| p.0).to_set(),
+        |id: ConnId| {
+            let i = choose|i: int| 0 <= i < entries.len() && entries[i].0 == id;
+            entries[i].1
+        },
+    )
+}
+
+spec fn flights_to_map(entries: Seq<(ConnId, AcceptFlight)>) -> Map<ConnId, AcceptFlight> {
+    Map::new(
+        entries.map_values(|p: (ConnId, AcceptFlight)| p.0).to_set(),
+        |id: ConnId| {
+            let i = choose|i: int| 0 <= i < entries.len() && entries[i].0 == id;
+            entries[i].1
+        },
+    )
+}
+
+proof fn lemma_conns_map_at(entries: Seq<(ConnId, ConnectionRecord)>, idx: int)
+    requires
+        conns_sorted(entries),
+        0 <= idx < entries.len(),
+    ensures
+        conns_to_map(entries).dom().contains(entries[idx].0),
+        conns_to_map(entries)[entries[idx].0] == entries[idx].1,
+{
+    let id = entries[idx].0;
+    assert(entries.map_values(|p: (ConnId, ConnectionRecord)| p.0)[idx] == id);
+    assert(conns_to_map(entries).dom().contains(id));
+    let chosen = choose|i: int| 0 <= i < entries.len() && entries[i].0 == id;
+    if chosen < idx {
+        assert(entries[chosen].0 < entries[idx].0);
+    } else if chosen > idx {
+        assert(entries[idx].0 < entries[chosen].0);
+    }
+    assert(chosen == idx);
+}
+
+proof fn lemma_conns_dom_index(entries: Seq<(ConnId, ConnectionRecord)>, id: ConnId)
+    requires
+        conns_to_map(entries).dom().contains(id),
+    ensures
+        exists|i: int| 0 <= i < entries.len() && entries[i].0 == id,
+{
+    let ks = entries.map_values(|p: (ConnId, ConnectionRecord)| p.0);
+    let i = choose|i: int| 0 <= i < ks.len() && ks[i] == id;
+    assert(entries[i].0 == id);
+}
+
+proof fn lemma_flights_dom_index(entries: Seq<(ConnId, AcceptFlight)>, id: ConnId)
+    requires
+        flights_to_map(entries).dom().contains(id),
+    ensures
+        exists|i: int| 0 <= i < entries.len() && entries[i].0 == id,
+{
+    let ks = entries.map_values(|p: (ConnId, AcceptFlight)| p.0);
+    let i = choose|i: int| 0 <= i < ks.len() && ks[i] == id;
+    assert(entries[i].0 == id);
+}
+
+proof fn lemma_conns_map_absent(entries: Seq<(ConnId, ConnectionRecord)>, id: ConnId)
+    requires
+        forall|i: int| 0 <= i < entries.len() ==> entries[i].0 != id,
+    ensures
+        !conns_to_map(entries).dom().contains(id),
+{
+    let ks = entries.map_values(|p: (ConnId, ConnectionRecord)| p.0);
+    if conns_to_map(entries).dom().contains(id) {
+        let i = choose|i: int| 0 <= i < ks.len() && ks[i] == id;
+        assert(entries[i].0 == id);
+    }
+}
+
+proof fn lemma_flights_map_at(entries: Seq<(ConnId, AcceptFlight)>, idx: int)
+    requires
+        flights_sorted(entries),
+        0 <= idx < entries.len(),
+    ensures
+        flights_to_map(entries).dom().contains(entries[idx].0),
+        flights_to_map(entries)[entries[idx].0] == entries[idx].1,
+{
+    let id = entries[idx].0;
+    assert(entries.map_values(|p: (ConnId, AcceptFlight)| p.0)[idx] == id);
+    assert(flights_to_map(entries).dom().contains(id));
+    let chosen = choose|i: int| 0 <= i < entries.len() && entries[i].0 == id;
+    if chosen < idx {
+        assert(entries[chosen].0 < entries[idx].0);
+    } else if chosen > idx {
+        assert(entries[idx].0 < entries[chosen].0);
+    }
+    assert(chosen == idx);
+}
+
+proof fn lemma_flights_map_absent(entries: Seq<(ConnId, AcceptFlight)>, id: ConnId)
+    requires
+        forall|i: int| 0 <= i < entries.len() ==> entries[i].0 != id,
+    ensures
+        !flights_to_map(entries).dom().contains(id),
+{
+    let ks = entries.map_values(|p: (ConnId, AcceptFlight)| p.0);
+    if flights_to_map(entries).dom().contains(id) {
+        let i = choose|i: int| 0 <= i < ks.len() && ks[i] == id;
+        assert(entries[i].0 == id);
+    }
+}
+
+fn listener_search(items: &Vec<ListenerId>, id: ListenerId) -> (res: Result<usize, usize>)
+    requires
+        listeners_sorted(items@),
+    ensures
+        match res {
+            Ok(idx) => idx < items@.len() && items@[idx as int] == id && items@.to_set().contains(id),
+            Err(ins) => {
+                &&& ins <= items@.len()
+                &&& forall|i: int| 0 <= i < ins ==> items@[i] < id
+                &&& forall|i: int| ins <= i < items@.len() ==> id < items@[i]
+                &&& !items@.to_set().contains(id)
+            }
+        }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = items.len();
+    while lo < hi
+        invariant
+            lo <= hi <= items@.len(),
+            listeners_sorted(items@),
+            forall|i: int| 0 <= i < lo ==> items@[i] < id,
+            forall|i: int| hi <= i < items@.len() ==> id < items@[i],
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        let k = items[mid];
+        if k < id {
+            lo = mid + 1;
+        } else if k > id {
+            hi = mid;
+        } else {
+            return Ok(mid);
+        }
+    }
+    proof {
+        assert forall|i: int| 0 <= i < items@.len() implies items@[i] != id by {
+            if i < lo {
+                assert(items@[i] < id);
+            } else {
+                assert(id < items@[i]);
+            }
+        };
+    }
+    Err(lo)
+}
+
+fn listener_insert_sorted(items: &mut Vec<ListenerId>, id: ListenerId)
+    requires
+        listeners_sorted(old(items)@),
+    ensures
+        listeners_sorted(final(items)@),
+        final(items)@.to_set() =~= old(items)@.to_set().insert(id),
+{
+    if let Err(ins) = listener_search(items, id) {
+        items.insert(ins, id);
+        proof {
+            let n = old(items)@.len();
+            assert(listeners_sorted(items@)) by {
+                assert forall|a: int, b: int| 0 <= a < b < items@.len() implies
+                    items@[a] < items@[b]
+                by {
+                    if b < ins as int {
+                        assert(items@[a] == old(items)@[a]);
+                        assert(items@[b] == old(items)@[b]);
+                    } else if a > ins as int {
+                        assert(items@[a] == old(items)@[a - 1]);
+                        assert(items@[b] == old(items)@[b - 1]);
+                    } else if b == ins as int {
+                        assert(items@[a] == old(items)@[a]);
+                    } else if a == ins as int {
+                        assert(items@[b] == old(items)@[b - 1]);
+                    } else {
+                        assert(items@[a] == old(items)@[a]);
+                        assert(items@[b] == old(items)@[b - 1]);
+                        assert(old(items)@[a] < id);
+                        assert(id < old(items)@[b - 1]);
+                    }
+                };
+            };
+            assert forall|x: ListenerId|
+                items@.to_set().contains(x) <==> old(items)@.to_set().insert(id).contains(x)
+            by {
+                if x == id {
+                    assert(items@[ins as int] == id);
+                } else if old(items)@.to_set().contains(x) {
+                    let j = choose|j: int| 0 <= j < n && old(items)@[j] == x;
+                    if j < ins as int {
+                        assert(items@[j] == x);
+                    } else {
+                        assert(items@[j + 1] == x);
+                    }
+                } else if items@.to_set().contains(x) {
+                    let j = choose|j: int| 0 <= j < n + 1 && items@[j] == x;
+                    if j < ins as int {
+                        assert(old(items)@[j] == x);
+                    } else {
+                        assert(old(items)@[j - 1] == x);
+                    }
+                }
+            };
+        }
+    }
+}
+
+fn conn_search(entries: &Vec<(ConnId, ConnectionRecord)>, id: ConnId) -> (res: Result<usize, usize>)
+    requires
+        conns_sorted(entries@),
+    ensures
+        match res {
+            Ok(idx) => {
+                &&& idx < entries@.len()
+                &&& entries@[idx as int].0 == id
+                &&& conns_to_map(entries@).dom().contains(id)
+                &&& conns_to_map(entries@)[id] == entries@[idx as int].1
+            }
+            Err(ins) => {
+                &&& ins <= entries@.len()
+                &&& forall|i: int| 0 <= i < ins ==> entries@[i].0 < id
+                &&& forall|i: int| ins <= i < entries@.len() ==> id < entries@[i].0
+                &&& !conns_to_map(entries@).dom().contains(id)
+            }
+        }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = entries.len();
+    while lo < hi
+        invariant
+            lo <= hi <= entries@.len(),
+            conns_sorted(entries@),
+            forall|i: int| 0 <= i < lo ==> entries@[i].0 < id,
+            forall|i: int| hi <= i < entries@.len() ==> id < entries@[i].0,
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        let k = entries[mid].0;
+        if k < id {
+            lo = mid + 1;
+        } else if k > id {
+            hi = mid;
+        } else {
+            proof {
+                lemma_conns_map_at(entries@, mid as int);
+            }
+            return Ok(mid);
+        }
+    }
+    proof {
+        assert forall|i: int| 0 <= i < entries@.len() implies entries@[i].0 != id by {
+            if i < lo {
+                assert(entries@[i].0 < id);
+            } else {
+                assert(id < entries@[i].0);
+            }
+        };
+        lemma_conns_map_absent(entries@, id);
+    }
+    Err(lo)
+}
+
+fn conn_upsert(entries: &mut Vec<(ConnId, ConnectionRecord)>, id: ConnId, rec: ConnectionRecord)
+    requires
+        conns_sorted(old(entries)@),
+    ensures
+        conns_sorted(final(entries)@),
+        conns_to_map(final(entries)@) =~= conns_to_map(old(entries)@).insert(id, rec),
+{
+    match conn_search(entries, id) {
+        Ok(idx) => {
+            entries.set(idx, (id, rec));
+            proof {
+                lemma_conns_set_map(old(entries)@, entries@, idx as int, id, rec);
+            }
+        }
+        Err(ins) => {
+            entries.insert(ins, (id, rec));
+            proof {
+                lemma_conns_insert_map(old(entries)@, entries@, ins as int, id, rec);
+            }
+        }
+    }
+}
+
+proof fn lemma_conns_set_map(
+    old_e: Seq<(ConnId, ConnectionRecord)>,
+    new_e: Seq<(ConnId, ConnectionRecord)>,
+    idx: int,
+    id: ConnId,
+    rec: ConnectionRecord,
+)
+    requires
+        conns_sorted(old_e),
+        0 <= idx < old_e.len(),
+        old_e[idx].0 == id,
+        new_e =~= old_e.update(idx, (id, rec)),
+    ensures
+        conns_sorted(new_e),
+        conns_to_map(new_e) =~= conns_to_map(old_e).insert(id, rec),
+{
+    assert(conns_sorted(new_e));
+    let target = conns_to_map(old_e).insert(id, rec);
+    assert forall|k: ConnId| conns_to_map(new_e).dom().contains(k) <==> target.dom().contains(k) by {
+        if target.dom().contains(k) {
+            if k == id {
+                lemma_conns_map_at(new_e, idx);
+            } else {
+                lemma_conns_dom_index(old_e, k);
+                let j = choose|j: int| 0 <= j < old_e.len() && old_e[j].0 == k;
+                lemma_conns_map_at(new_e, j);
+            }
+        }
+        if conns_to_map(new_e).dom().contains(k) {
+            lemma_conns_dom_index(new_e, k);
+            let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+            lemma_conns_map_at(old_e, j);
+        }
+    };
+    assert forall|k: ConnId| conns_to_map(new_e).dom().contains(k) implies
+        conns_to_map(new_e)[k] == target[k]
+    by {
+        lemma_conns_dom_index(new_e, k);
+        let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+        lemma_conns_map_at(new_e, j);
+        lemma_conns_map_at(old_e, j);
+    };
+}
+
+proof fn lemma_conns_insert_map(
+    old_e: Seq<(ConnId, ConnectionRecord)>,
+    new_e: Seq<(ConnId, ConnectionRecord)>,
+    ins: int,
+    id: ConnId,
+    rec: ConnectionRecord,
+)
+    requires
+        conns_sorted(old_e),
+        0 <= ins <= old_e.len(),
+        forall|i: int| 0 <= i < ins ==> old_e[i].0 < id,
+        forall|i: int| ins <= i < old_e.len() ==> id < old_e[i].0,
+        new_e =~= old_e.insert(ins, (id, rec)),
+    ensures
+        conns_sorted(new_e),
+        conns_to_map(new_e) =~= conns_to_map(old_e).insert(id, rec),
+{
+    let n = old_e.len();
+    assert(conns_sorted(new_e)) by {
+        assert forall|a: int, b: int| 0 <= a < b < new_e.len() implies new_e[a].0 < new_e[b].0 by {
+            if b < ins {
+                assert(new_e[a] == old_e[a]);
+                assert(new_e[b] == old_e[b]);
+            } else if a > ins {
+                assert(new_e[a] == old_e[a - 1]);
+                assert(new_e[b] == old_e[b - 1]);
+            } else if b == ins {
+                assert(new_e[a] == old_e[a]);
+            } else if a == ins {
+                assert(new_e[b] == old_e[b - 1]);
+            } else {
+                assert(new_e[a] == old_e[a]);
+                assert(new_e[b] == old_e[b - 1]);
+                assert(old_e[a].0 < id);
+                assert(id < old_e[b - 1].0);
+            }
+        };
+    };
+    let target = conns_to_map(old_e).insert(id, rec);
+    assert forall|k: ConnId| conns_to_map(new_e).dom().contains(k) <==> target.dom().contains(k) by {
+        if k == id {
+            lemma_conns_map_at(new_e, ins);
+        } else {
+            if conns_to_map(old_e).dom().contains(k) {
+                lemma_conns_dom_index(old_e, k);
+                let j = choose|j: int| 0 <= j < n && old_e[j].0 == k;
+                if j < ins {
+                    lemma_conns_map_at(new_e, j);
+                } else {
+                    lemma_conns_map_at(new_e, j + 1);
+                }
+            }
+            if conns_to_map(new_e).dom().contains(k) {
+                lemma_conns_dom_index(new_e, k);
+                let j = choose|j: int| 0 <= j < n + 1 && new_e[j].0 == k;
+                if j < ins {
+                    lemma_conns_map_at(old_e, j);
+                } else {
+                    lemma_conns_map_at(old_e, j - 1);
+                }
+            }
+        }
+    };
+    assert forall|k: ConnId| conns_to_map(new_e).dom().contains(k) implies
+        conns_to_map(new_e)[k] == target[k]
+    by {
+        if k == id {
+            lemma_conns_map_at(new_e, ins);
+        } else {
+            assert(target.dom().contains(k));
+            assert(conns_to_map(old_e).dom().contains(k));
+            lemma_conns_dom_index(old_e, k);
+            let j = choose|j: int| 0 <= j < n && old_e[j].0 == k;
+            lemma_conns_map_at(old_e, j);
+            if j < ins {
+                lemma_conns_map_at(new_e, j);
+            } else {
+                lemma_conns_map_at(new_e, j + 1);
+            }
+        }
+    };
+}
+
+fn flight_search(entries: &Vec<(ConnId, AcceptFlight)>, id: ConnId) -> (res: Result<usize, usize>)
+    requires
+        flights_sorted(entries@),
+    ensures
+        match res {
+            Ok(idx) => {
+                &&& idx < entries@.len()
+                &&& entries@[idx as int].0 == id
+                &&& flights_to_map(entries@).dom().contains(id)
+                &&& flights_to_map(entries@)[id] == entries@[idx as int].1
+            }
+            Err(ins) => {
+                &&& ins <= entries@.len()
+                &&& forall|i: int| 0 <= i < ins ==> entries@[i].0 < id
+                &&& forall|i: int| ins <= i < entries@.len() ==> id < entries@[i].0
+                &&& !flights_to_map(entries@).dom().contains(id)
+            }
+        }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = entries.len();
+    while lo < hi
+        invariant
+            lo <= hi <= entries@.len(),
+            flights_sorted(entries@),
+            forall|i: int| 0 <= i < lo ==> entries@[i].0 < id,
+            forall|i: int| hi <= i < entries@.len() ==> id < entries@[i].0,
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        let k = entries[mid].0;
+        if k < id {
+            lo = mid + 1;
+        } else if k > id {
+            hi = mid;
+        } else {
+            proof {
+                lemma_flights_map_at(entries@, mid as int);
+            }
+            return Ok(mid);
+        }
+    }
+    proof {
+        assert forall|i: int| 0 <= i < entries@.len() implies entries@[i].0 != id by {
+            if i < lo {
+                assert(entries@[i].0 < id);
+            } else {
+                assert(id < entries@[i].0);
+            }
+        };
+        lemma_flights_map_absent(entries@, id);
+    }
+    Err(lo)
+}
+
+proof fn lemma_flights_set_map(
+    old_e: Seq<(ConnId, AcceptFlight)>,
+    new_e: Seq<(ConnId, AcceptFlight)>,
+    idx: int,
+    id: ConnId,
+    flight: AcceptFlight,
+)
+    requires
+        flights_sorted(old_e),
+        0 <= idx < old_e.len(),
+        old_e[idx].0 == id,
+        new_e =~= old_e.update(idx, (id, flight)),
+    ensures
+        flights_sorted(new_e),
+        flights_to_map(new_e) =~= flights_to_map(old_e).insert(id, flight),
+{
+    let target = flights_to_map(old_e).insert(id, flight);
+    assert(flights_sorted(new_e));
+    assert forall|k: ConnId| flights_to_map(new_e).dom().contains(k) <==> target.dom().contains(k) by {
+        if target.dom().contains(k) {
+            if k == id {
+                lemma_flights_map_at(new_e, idx);
+            } else {
+                lemma_flights_dom_index(old_e, k);
+                let j = choose|j: int| 0 <= j < old_e.len() && old_e[j].0 == k;
+                lemma_flights_map_at(new_e, j);
+            }
+        }
+        if flights_to_map(new_e).dom().contains(k) {
+            lemma_flights_dom_index(new_e, k);
+            let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+            lemma_flights_map_at(old_e, j);
+        }
+    };
+    assert forall|k: ConnId| flights_to_map(new_e).dom().contains(k) implies
+        flights_to_map(new_e)[k] == target[k]
+    by {
+        lemma_flights_dom_index(new_e, k);
+        let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+        lemma_flights_map_at(new_e, j);
+        lemma_flights_map_at(old_e, j);
+    };
+}
+
+proof fn lemma_flights_insert_map(
+    old_e: Seq<(ConnId, AcceptFlight)>,
+    new_e: Seq<(ConnId, AcceptFlight)>,
+    ins: int,
+    id: ConnId,
+    flight: AcceptFlight,
+)
+    requires
+        flights_sorted(old_e),
+        0 <= ins <= old_e.len(),
+        forall|i: int| 0 <= i < ins ==> old_e[i].0 < id,
+        forall|i: int| ins <= i < old_e.len() ==> id < old_e[i].0,
+        new_e =~= old_e.insert(ins, (id, flight)),
+    ensures
+        flights_sorted(new_e),
+        flights_to_map(new_e) =~= flights_to_map(old_e).insert(id, flight),
+{
+    let n = old_e.len();
+    assert(flights_sorted(new_e)) by {
+        assert forall|a: int, b: int| 0 <= a < b < new_e.len() implies new_e[a].0 < new_e[b].0 by {
+            if b < ins {
+                assert(new_e[a] == old_e[a]);
+                assert(new_e[b] == old_e[b]);
+            } else if a > ins {
+                assert(new_e[a] == old_e[a - 1]);
+                assert(new_e[b] == old_e[b - 1]);
+            } else if b == ins {
+                assert(new_e[a] == old_e[a]);
+            } else if a == ins {
+                assert(new_e[b] == old_e[b - 1]);
+            } else {
+                assert(new_e[a] == old_e[a]);
+                assert(new_e[b] == old_e[b - 1]);
+                assert(old_e[a].0 < id);
+                assert(id < old_e[b - 1].0);
+            }
+        };
+    };
+    let target = flights_to_map(old_e).insert(id, flight);
+    assert forall|k: ConnId| flights_to_map(new_e).dom().contains(k) <==> target.dom().contains(k) by {
+        if k == id {
+            lemma_flights_map_at(new_e, ins);
+        } else {
+            if flights_to_map(old_e).dom().contains(k) {
+                lemma_flights_dom_index(old_e, k);
+                let j = choose|j: int| 0 <= j < n && old_e[j].0 == k;
+                if j < ins {
+                    lemma_flights_map_at(new_e, j);
+                } else {
+                    lemma_flights_map_at(new_e, j + 1);
+                }
+            }
+            if flights_to_map(new_e).dom().contains(k) {
+                lemma_flights_dom_index(new_e, k);
+                let j = choose|j: int| 0 <= j < n + 1 && new_e[j].0 == k;
+                if j < ins {
+                    lemma_flights_map_at(old_e, j);
+                } else {
+                    lemma_flights_map_at(old_e, j - 1);
+                }
+            }
+        }
+    };
+    assert forall|k: ConnId| flights_to_map(new_e).dom().contains(k) implies
+        flights_to_map(new_e)[k] == target[k]
+    by {
+        if k == id {
+            lemma_flights_map_at(new_e, ins);
+        } else {
+            assert(target.dom().contains(k));
+            assert(flights_to_map(old_e).dom().contains(k));
+            lemma_flights_dom_index(old_e, k);
+            let j = choose|j: int| 0 <= j < n && old_e[j].0 == k;
+            lemma_flights_map_at(old_e, j);
+            if j < ins {
+                lemma_flights_map_at(new_e, j);
+            } else {
+                lemma_flights_map_at(new_e, j + 1);
+            }
+        }
+    };
+}
+
+fn flight_upsert(entries: &mut Vec<(ConnId, AcceptFlight)>, id: ConnId, flight: AcceptFlight)
+    requires
+        flights_sorted(old(entries)@),
+    ensures
+        flights_sorted(final(entries)@),
+        flights_to_map(final(entries)@) =~= flights_to_map(old(entries)@).insert(id, flight),
+{
+    match flight_search(entries, id) {
+        Ok(idx) => {
+            entries.set(idx, (id, flight));
+            proof {
+                lemma_flights_set_map(old(entries)@, entries@, idx as int, id, flight);
+            }
+        }
+        Err(ins) => {
+            entries.insert(ins, (id, flight));
+            proof {
+                lemma_flights_insert_map(old(entries)@, entries@, ins as int, id, flight);
+            }
+        }
+    }
+}
+
+fn flight_remove(entries: &mut Vec<(ConnId, AcceptFlight)>, id: ConnId)
+    requires
+        flights_sorted(old(entries)@),
+    ensures
+        flights_sorted(final(entries)@),
+        flights_to_map(final(entries)@) =~= flights_to_map(old(entries)@).remove(id),
+{
+    if let Ok(idx) = flight_search(entries, id) {
+        let _ = entries.remove(idx);
+        proof {
+            let n = old(entries)@.len();
+            assert(flights_sorted(entries@)) by {
+                assert forall|a: int, b: int| 0 <= a < b < entries@.len() implies
+                    entries@[a].0 < entries@[b].0
+                by {
+                    let oa = if a < idx as int { a } else { a + 1 };
+                    let ob = if b < idx as int { b } else { b + 1 };
+                    assert(entries@[a] == old(entries)@[oa]);
+                    assert(entries@[b] == old(entries)@[ob]);
+                };
+            };
+            assert forall|k: ConnId|
+                flights_to_map(entries@).dom().contains(k) <==>
+                    flights_to_map(old(entries)@).remove(id).dom().contains(k)
+            by {
+                if flights_to_map(entries@).dom().contains(k) {
+                    let j = choose|j: int| 0 <= j < entries@.len() && entries@[j].0 == k;
+                    let oj = if j < idx as int { j } else { j + 1 };
+                    assert(old(entries)@[oj].0 == k);
+                    if oj < idx as int {
+                        assert(old(entries)@[oj].0 < old(entries)@[idx as int].0);
+                    } else {
+                        assert(old(entries)@[idx as int].0 < old(entries)@[oj].0);
+                    }
+                    lemma_flights_map_at(old(entries)@, oj);
+                }
+                if flights_to_map(old(entries)@).remove(id).dom().contains(k) {
+                    let oj = choose|oj: int| 0 <= oj < n && old(entries)@[oj].0 == k;
+                    assert(oj != idx as int);
+                    let j = if oj < idx as int { oj } else { oj - 1 };
+                    lemma_flights_map_at(entries@, j);
+                }
+            };
+            assert forall|k: ConnId| flights_to_map(entries@).dom().contains(k) implies
+                flights_to_map(entries@)[k] == flights_to_map(old(entries)@).remove(id)[k]
+            by {
+                let j = choose|j: int| 0 <= j < entries@.len() && entries@[j].0 == k;
+                let oj = if j < idx as int { j } else { j + 1 };
+                lemma_flights_map_at(entries@, j);
+                lemma_flights_map_at(old(entries)@, oj);
+            };
+        }
+    } else {
+        proof {
+            assert(flights_to_map(old(entries)@).remove(id) =~= flights_to_map(old(entries)@));
+        }
+    }
+}
+
+/// O(1) verified element extraction/replacement in a `Vec<T>` without `index_mut` or `mem::swap`.
+fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
+    requires
+        idx < old(v)@.len(),
+    ensures
+        old_val == old(v)@[idx as int],
+        final(v)@ =~= old(v)@.update(idx as int, val),
+{
+    v.push(val);
+    v.swap_remove(idx)
+}
+
+/// Helper: pushing an element onto a sequence inserts it into `to_set()`.
+proof fn lemma_seq_to_set_push<T>(s: Seq<T>, x: T)
+    ensures
+        s.push(x).to_set() =~= s.to_set().insert(x),
+{
+    let sp = s.push(x);
+    assert forall|v: T| sp.to_set().contains(v) <==> s.to_set().insert(x).contains(v) by {
+        if sp.to_set().contains(v) {
+            let i = choose|i: int| 0 <= i < sp.len() && sp[i] == v;
+            if i < s.len() {
+                assert(s[i] == v);
+            }
+        }
+        if s.to_set().contains(v) {
+            let i = choose|i: int| 0 <= i < s.len() && s[i] == v;
+            assert(sp[i] == v);
+        }
+        if v == x {
+            assert(sp[s.len() as int] == x);
+        }
+    };
+}
+
+fn append_bytes(dst: &mut Vec<u8>, src: &[u8])
+    ensures
+        final(dst)@ =~= old(dst)@ + src@,
+{
+    dst.reserve(src.len());
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            i <= src@.len(),
+            dst@ =~= old(dst)@ + src@.subrange(0, i as int),
+        decreases src@.len() - i,
+    {
+        dst.push(src[i]);
+        proof {
+            assert(src@.subrange(0, (i + 1) as int) =~= src@.subrange(0, i as int).push(src@[i as int]));
+        }
+        i += 1;
+    }
+    proof {
+        assert(src@.subrange(0, src@.len() as int) =~= src@);
+    }
+}
+
+fn copy_subrange(src: &Vec<u8>, start: usize, len: usize) -> (res: Vec<u8>)
+    requires
+        start + len <= src@.len(),
+    ensures
+        res@ =~= src@.subrange(start as int, (start + len) as int),
+{
+    let _src_len = src.len();
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut i: usize = 0;
+    while i < len
+        invariant
+            i <= len,
+            _src_len == src@.len(),
+            start + len <= _src_len,
+            out@ =~= src@.subrange(start as int, (start + i) as int),
+        decreases len - i,
+    {
+        out.push(src[start + i]);
+        proof {
+            assert(src@.subrange(start as int, (start + i + 1) as int)
+                =~= src@.subrange(start as int, (start + i) as int).push(src@[(start + i) as int]));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Saturating `u64` increment.
+pub open spec fn spec_sat_inc_u64(v: u64) -> u64 {
+    if v < u64::MAX {
+        (v + 1) as u64
+    } else {
+        u64::MAX
+    }
+}
+
+/// Sequence prefix predicate (`IsPrefix` in `ConnectionsSafety.tla`).
+pub open spec fn spec_is_prefix(s: Seq<u8>, t: Seq<u8>) -> bool {
+    &&& s.len() <= t.len()
+    &&& t.subrange(0, s.len() as int) == s
+}
+
+/// The `Connections` core state machine (`specs/core.md` §3.6, §6.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connections {
+    listeners: Vec<ListenerId>,
+    connections: Vec<(ConnId, ConnectionRecord)>,
+    execing: bool,
+    exec_count: u64,
+
+    engine_alive: bool,
+    engine_gen: EngineGen,
+    loss_count: u64,
+    accept_flight: Vec<(ConnId, AcceptFlight)>,
+
+    outputs: FifoQueue<Output>,
+}
+
+impl Connections {
+    /// Active listener set (`listeners` in `Connections.tla`).
+    pub closed spec fn spec_listeners(&self) -> Set<ListenerId> {
+        self.listeners@.to_set()
+    }
+
+    /// Lifecycle state of `connection` (`cstate[c]` in `Connections.tla`).
+    pub closed spec fn spec_cstate(&self, c: ConnId) -> ConnState {
+        if conns_to_map(self.connections@).dom().contains(c) {
+            conns_to_map(self.connections@)[c].state
+        } else {
+            ConnState::Unused
+        }
+    }
+
+    /// Receive buffer of `connection` (`rxBuf[c]` in `Connections.tla`).
+    pub closed spec fn spec_rx_buf(&self, c: ConnId) -> Seq<u8> {
+        if conns_to_map(self.connections@).dom().contains(c) {
+            conns_to_map(self.connections@)[c].rx_buf@
+        } else {
+            Seq::empty()
+        }
+    }
+
+    /// Committed `Handler::accept` offset (`rxOff[c]` in `Connections.tla`).
+    pub closed spec fn spec_rx_off(&self, c: ConnId) -> usize {
+        if conns_to_map(self.connections@).dom().contains(c) {
+            conns_to_map(self.connections@)[c].rx_off
+        } else {
+            0
+        }
+    }
+
+    /// Bytes committed to `Handler::accept` (`rx_buf[..rx_off]`).
+    pub open spec fn spec_delivered(&self, c: ConnId) -> Seq<u8> {
+        self.spec_rx_buf(c).subrange(0, self.spec_rx_off(c) as int)
+    }
+
+    /// Send buffer of `connection` (`txBuf[c]` in `Connections.tla`).
+    pub closed spec fn spec_tx_buf(&self, c: ConnId) -> Seq<u8> {
+        if conns_to_map(self.connections@).dom().contains(c) {
+            conns_to_map(self.connections@)[c].tx_buf@
+        } else {
+            Seq::empty()
+        }
+    }
+
+    /// Committed OS socket write offset (`txOff[c]` in `Connections.tla`).
+    pub closed spec fn spec_tx_off(&self, c: ConnId) -> usize {
+        if conns_to_map(self.connections@).dom().contains(c) {
+            conns_to_map(self.connections@)[c].tx_off
+        } else {
+            0
+        }
+    }
+
+    /// Bytes written to the OS socket (`tx_buf[..tx_off]`).
+    pub open spec fn spec_written(&self, c: ConnId) -> Seq<u8> {
+        self.spec_tx_buf(c).subrange(0, self.spec_tx_off(c) as int)
+    }
+
+    pub closed spec fn spec_execing(&self) -> bool {
+        self.execing
+    }
+
+    pub closed spec fn spec_exec_count(&self) -> u64 {
+        self.exec_count
+    }
+
+    pub closed spec fn spec_engine_alive(&self) -> bool {
+        self.engine_alive
+    }
+
+    pub closed spec fn spec_engine_gen(&self) -> EngineGen {
+        self.engine_gen
+    }
+
+    pub closed spec fn spec_loss_count(&self) -> u64 {
+        self.loss_count
+    }
+
+    /// Active in-flight `Handler::accept` record (`acceptFlight[c]` in `Connections.tla`).
+    pub closed spec fn spec_flight(&self, c: ConnId) -> Option<AcceptFlight> {
+        if flights_to_map(self.accept_flight@).dom().contains(c) {
+            Some(flights_to_map(self.accept_flight@)[c])
+        } else {
+            None
+        }
+    }
+
+    /// Queued outputs in FIFO order.
+    pub closed spec fn spec_outputs(&self) -> Seq<Output> {
+        self.outputs.view()
+    }
+
+    /// Inductive invariant of [`Connections`] matching `IndInv` in `ConnectionsInductive.tla`:
+    /// `TypeOK /\ C1_InboundOrder /\ C2_OutboundOrder /\ FlightInv`.
+    pub closed spec fn spec_inv(&self) -> bool {
+        &&& self.outputs.wf()
+        &&& listeners_sorted(self.listeners@)
+        &&& conns_sorted(self.connections@)
+        &&& flights_sorted(self.accept_flight@)
+        &&& forall|i: int| 0 <= i < self.connections@.len() ==> {
+            let r = (#[trigger] self.connections@[i]).1;
+            r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+        }
+        &&& forall|i: int| 0 <= i < self.accept_flight@.len() ==> {
+            let cid = (#[trigger] self.accept_flight@[i]).0;
+            let fl = self.accept_flight@[i].1;
+            &&& self.engine_alive
+            &&& conns_to_map(self.connections@).dom().contains(cid)
+            &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+            &&& fl.generation == self.engine_gen
+            &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+            &&& fl.len >= 1
+            &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+        }
+    }
+
+    /// Helper: daemon durable connection/buffer state of connection `c` is identical.
+    pub open spec fn spec_conn_unchanged(pre: Connections, post: Connections, c: ConnId) -> bool {
+        &&& post.spec_cstate(c) == pre.spec_cstate(c)
+        &&& post.spec_rx_buf(c) == pre.spec_rx_buf(c)
+        &&& post.spec_rx_off(c) == pre.spec_rx_off(c)
+        &&& post.spec_tx_buf(c) == pre.spec_tx_buf(c)
+        &&& post.spec_tx_off(c) == pre.spec_tx_off(c)
+    }
+
+    /// Helper: all daemon durable connection/buffer state and listeners are unchanged.
+    pub open spec fn spec_durable_unchanged(pre: Connections, post: Connections) -> bool {
+        &&& post.spec_listeners() == pre.spec_listeners()
+        &&& forall|c: ConnId| Self::spec_conn_unchanged(pre, post, c)
+    }
+
+    /// Helper: all engine state is unchanged.
+    pub open spec fn spec_engine_unchanged(pre: Connections, post: Connections) -> bool {
+        &&& post.spec_engine_alive() == pre.spec_engine_alive()
+        &&& post.spec_engine_gen() == pre.spec_engine_gen()
+        &&& post.spec_loss_count() == pre.spec_loss_count()
+        &&& forall|c: ConnId| post.spec_flight(c) == pre.spec_flight(c)
+    }
+
+    /// Helper: all state except output queue is unchanged.
+    pub open spec fn spec_all_state_unchanged(pre: Connections, post: Connections) -> bool {
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+    }
+
+    /// Initial state predicate (`Init` in `Connections.tla`).
+    pub open spec fn spec_init(s: Connections, init_listeners: Set<ListenerId>) -> bool {
+        &&& s.spec_listeners() == init_listeners
+        &&& !s.spec_execing()
+        &&& s.spec_exec_count() == 0
+        &&& s.spec_engine_alive()
+        &&& s.spec_engine_gen() == 0
+        &&& s.spec_loss_count() == 0
+        &&& s.spec_outputs() == Seq::empty()
+        &&& forall|c: ConnId| {
+            &&& s.spec_cstate(c) == ConnState::Unused
+            &&& s.spec_rx_buf(c) == Seq::empty()
+            &&& s.spec_rx_off(c) == 0
+            &&& s.spec_tx_buf(c) == Seq::empty()
+            &&& s.spec_tx_off(c) == 0
+            &&& s.spec_flight(c).is_none()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 1-to-1 TLA+ action specifications matching `Connections.tla`
+    // -----------------------------------------------------------------------
+
+    /// `Accept(l, c)` in `Connections.tla`.
+    pub open spec fn spec_accept(
+        pre: Connections,
+        post: Connections,
+        listener: ListenerId,
+        connection: ConnId,
+    ) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_listeners().contains(listener)
+        &&& pre.spec_cstate(connection) == ConnState::Unused
+        &&& post.spec_listeners() == pre.spec_listeners()
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_cstate(connection) == ConnState::Open
+        &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
+        &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
+        &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
+        &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
+        &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::Accepted { listener, connection })
+    }
+
+    /// `Connect(c)` in `Connections.tla`.
+    pub open spec fn spec_connect(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+        address: String,
+    ) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_cstate(connection) == ConnState::Unused
+        &&& post.spec_listeners() == pre.spec_listeners()
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_cstate(connection) == ConnState::Open
+        &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
+        &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
+        &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
+        &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
+        &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::Connect { connection, address })
+    }
+
+    /// `SocketRead(c, bytes)` in `Connections.tla`.
+    pub open spec fn spec_socket_read(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+        bytes: Seq<u8>,
+    ) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& post.spec_listeners() == pre.spec_listeners()
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_cstate(connection) == ConnState::Open
+        &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection) + bytes
+        &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
+        &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
+        &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
+        &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_outputs() == pre.spec_outputs()
+    }
+
+    /// `AcceptStart(c, len)` in `Connections.tla`.
+    pub open spec fn spec_accept_start(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+        len: usize,
+    ) -> bool {
+        &&& pre.spec_engine_alive()
+        &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& pre.spec_flight(connection).is_none()
+        &&& len >= 1
+        &&& pre.spec_rx_off(connection) as int + len as int <= pre.spec_rx_buf(connection).len()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& post.spec_engine_alive() == pre.spec_engine_alive()
+        &&& post.spec_engine_gen() == pre.spec_engine_gen()
+        &&& post.spec_loss_count() == pre.spec_loss_count()
+        &&& post.spec_flight(connection) == Some(AcceptFlight {
+            generation: pre.spec_engine_gen(),
+            off: pre.spec_rx_off(connection),
+            len,
+        })
+        &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& post.spec_outputs() == pre.spec_outputs()
+    }
+
+    /// `AcceptNeedMore(c)` in `Connections.tla`.
+    pub open spec fn spec_accept_need_more(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+        generation: EngineGen,
+    ) -> bool {
+        &&& pre.spec_engine_alive()
+        &&& generation == pre.spec_engine_gen()
+        &&& pre.spec_flight(connection).is_some()
+        &&& pre.spec_flight(connection).unwrap().generation == pre.spec_engine_gen()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& post.spec_engine_alive() == pre.spec_engine_alive()
+        &&& post.spec_engine_gen() == pre.spec_engine_gen()
+        &&& post.spec_loss_count() == pre.spec_loss_count()
+        &&& post.spec_flight(connection).is_none()
+        &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& post.spec_outputs() == pre.spec_outputs()
+    }
+
+    /// `AcceptCommit(c)` in `Connections.tla` (generalized to pipelined partial consume `1..=flight.len`).
+    pub open spec fn spec_accept_commit(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+        generation: EngineGen,
+        consumed: usize,
+    ) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_engine_alive()
+        &&& generation == pre.spec_engine_gen()
+        &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& pre.spec_flight(connection).is_some()
+        &&& {
+            let fl = pre.spec_flight(connection).unwrap();
+            let off = fl.off;
+            &&& fl.generation == pre.spec_engine_gen()
+            &&& off == pre.spec_rx_off(connection)
+            &&& consumed >= 1
+            &&& consumed <= fl.len
+            &&& off as int + consumed as int <= pre.spec_rx_buf(connection).len()
+            &&& post.spec_listeners() == pre.spec_listeners()
+            &&& post.spec_execing() == pre.spec_execing()
+            &&& post.spec_exec_count() == pre.spec_exec_count()
+            &&& post.spec_engine_alive() == pre.spec_engine_alive()
+            &&& post.spec_engine_gen() == pre.spec_engine_gen()
+            &&& post.spec_loss_count() == pre.spec_loss_count()
+            &&& post.spec_flight(connection).is_none()
+            &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+            &&& post.spec_cstate(connection) == ConnState::Open
+            &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
+            &&& post.spec_rx_off(connection) as int == off as int + consumed as int
+            &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
+            &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
+            &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+            &&& exists|chunk: Vec<u8>|
+                chunk@ == pre.spec_rx_buf(connection).subrange(off as int, off as int + consumed as int)
+                && post.spec_outputs() == pre.spec_outputs().push(Output::Delivered {
+                    connection,
+                    offset: off,
+                    bytes: chunk,
+                })
+        }
+    }
+
+    /// `HandlerRespond(c, bytes)` in `Connections.tla`.
+    pub open spec fn spec_handler_respond(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+        generation: EngineGen,
+        bytes: Vec<u8>,
+    ) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_engine_alive()
+        &&& generation == pre.spec_engine_gen()
+        &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& if bytes@.len() == 0 {
+            Self::spec_all_state_unchanged(pre, post)
+            && post.spec_outputs() == pre.spec_outputs()
+        } else {
+            &&& post.spec_listeners() == pre.spec_listeners()
+            &&& post.spec_execing() == pre.spec_execing()
+            &&& post.spec_exec_count() == pre.spec_exec_count()
+            &&& Self::spec_engine_unchanged(pre, post)
+            &&& post.spec_cstate(connection) == ConnState::Open
+            &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
+            &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
+            &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection) + bytes@
+            &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
+            &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+            &&& post.spec_outputs() == pre.spec_outputs().push(Output::Write {
+                connection,
+                offset: pre.spec_tx_buf(connection).len() as usize,
+                bytes,
+            })
+        }
+    }
+
+    /// `SocketWrite(c, count)` in `Connections.tla`.
+    pub open spec fn spec_socket_write(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+        count: usize,
+    ) -> bool {
+        let off = pre.spec_tx_off(connection);
+        &&& !pre.spec_execing()
+        &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& count >= 1
+        &&& off as int + count as int <= pre.spec_tx_buf(connection).len()
+        &&& post.spec_listeners() == pre.spec_listeners()
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_cstate(connection) == ConnState::Open
+        &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
+        &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
+        &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
+        &&& post.spec_tx_off(connection) as int == off as int + count as int
+        &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& exists|chunk: Vec<u8>|
+            chunk@ == pre.spec_tx_buf(connection).subrange(off as int, off as int + count as int)
+            && post.spec_outputs() == pre.spec_outputs().push(Output::Flushed {
+                connection,
+                offset: off,
+                bytes: chunk,
+            })
+    }
+
+    /// `WriteError(c)` in `Connections.tla` (C2: closes connection without advancing `tx_off`).
+    pub open spec fn spec_write_error(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+    ) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& (pre.spec_tx_off(connection) as int) < pre.spec_tx_buf(connection).len()
+        &&& post.spec_listeners() == pre.spec_listeners()
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& post.spec_engine_alive() == pre.spec_engine_alive()
+        &&& post.spec_engine_gen() == pre.spec_engine_gen()
+        &&& post.spec_loss_count() == pre.spec_loss_count()
+        &&& post.spec_flight(connection).is_none()
+        &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& post.spec_cstate(connection) == ConnState::Closed
+        &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
+        &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
+        &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
+        &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
+        &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::Close { connection })
+    }
+
+    /// `CloseConn(c)` in `Connections.tla`.
+    pub open spec fn spec_close_conn(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+    ) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& post.spec_listeners() == pre.spec_listeners()
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& post.spec_engine_alive() == pre.spec_engine_alive()
+        &&& post.spec_engine_gen() == pre.spec_engine_gen()
+        &&& post.spec_loss_count() == pre.spec_loss_count()
+        &&& post.spec_flight(connection).is_none()
+        &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& post.spec_cstate(connection) == ConnState::Closed
+        &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
+        &&& post.spec_rx_off(connection) == pre.spec_rx_off(connection)
+        &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
+        &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
+        &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::Close { connection })
+    }
+
+    /// `DaemonExecStart` in `Connections.tla` (C3: preserves every listener, conn, and buffer).
+    pub open spec fn spec_daemon_exec_start(pre: Connections, post: Connections) -> bool {
+        let next_cnt = spec_sat_inc_u64(pre.spec_exec_count());
+        &&& !pre.spec_execing()
+        &&& post.spec_execing()
+        &&& post.spec_exec_count() == next_cnt
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::ExecStarted { exec_count: next_cnt })
+    }
+
+    /// `DaemonExecFinish` in `Connections.tla` (C3: preserves every listener, conn, and buffer,
+    /// then prompts the OS backend to resume any pending outbound writes).
+    pub open spec fn spec_daemon_exec_finish(pre: Connections, post: Connections) -> bool {
+        &&& pre.spec_execing()
+        &&& !post.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_outputs().len() > pre.spec_outputs().len()
+        &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int) == pre.spec_outputs()
+        &&& post.spec_outputs()[pre.spec_outputs().len() as int]
+            == (Output::ExecFinished { exec_count: pre.spec_exec_count() })
+        &&& forall|k: int| pre.spec_outputs().len() + 1 <= k < post.spec_outputs().len() ==>
+            match #[trigger] post.spec_outputs()[k] {
+                Output::Write { connection, offset, bytes } =>
+                    pre.spec_cstate(connection) == ConnState::Open
+                    && offset == pre.spec_tx_off(connection)
+                    && bytes@ == pre.spec_tx_buf(connection).subrange(
+                        offset as int,
+                        pre.spec_tx_buf(connection).len() as int,
+                    )
+                    && bytes@.len() > 0,
+                _ => false,
+            }
+    }
+
+    /// `LoseEngine` in `Connections.tla` (C3: drops accept_flight, preserves all daemon buffers).
+    pub open spec fn spec_lose_engine(pre: Connections, post: Connections) -> bool {
+        let next_loss = spec_sat_inc_u64(pre.spec_loss_count());
+        &&& pre.spec_engine_alive()
+        &&& !post.spec_engine_alive()
+        &&& post.spec_loss_count() == next_loss
+        &&& post.spec_engine_gen() == pre.spec_engine_gen()
+        &&& forall|c: ConnId| post.spec_flight(c).is_none()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::EngineLost { loss_count: next_loss })
+    }
+
+    /// `RestartEngine` in `Connections.tla` (C3: increments generation, preserves all daemon buffers).
+    pub open spec fn spec_restart_engine(pre: Connections, post: Connections) -> bool {
+        let next_gen = spec_sat_inc_u64(pre.spec_engine_gen());
+        &&& !pre.spec_engine_alive()
+        &&& post.spec_engine_alive()
+        &&& post.spec_engine_gen() == next_gen
+        &&& post.spec_loss_count() == pre.spec_loss_count()
+        &&& forall|c: ConnId| post.spec_flight(c) == pre.spec_flight(c)
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::EngineRestarted { generation: next_gen })
+    }
+
+    /// Stuttering fault refusal: leaves ALL daemon and engine state untouched and emits one `Output::Fault`.
+    pub open spec fn spec_stutter_fault(pre: Connections, post: Connections) -> bool {
+        &&& Self::spec_all_state_unchanged(pre, post)
+        &&& exists|f: ConnectionFault| post.spec_outputs() == pre.spec_outputs().push(Output::Fault(f))
+    }
+
+    /// 1-to-1 `Next` relation of `Connections.tla` (plus stuttering on refused `Output::Fault`).
+    pub open spec fn spec_next(pre: Connections, post: Connections, input: Input) -> bool {
+        Self::spec_stutter_fault(pre, post)
+        || match input {
+            Input::Accept { listener, connection } =>
+                Self::spec_accept(pre, post, listener, connection),
+            Input::Connect { connection, address } =>
+                Self::spec_connect(pre, post, connection, address),
+            Input::Read { connection, bytes } =>
+                Self::spec_socket_read(pre, post, connection, bytes@),
+            Input::AcceptStart { connection, len } =>
+                Self::spec_accept_start(pre, post, connection, len),
+            Input::AcceptNeedMore { connection, generation } =>
+                Self::spec_accept_need_more(pre, post, connection, generation),
+            Input::AcceptCommit { connection, generation, consumed } =>
+                Self::spec_accept_commit(pre, post, connection, generation, consumed),
+            Input::Respond { connection, generation, bytes } =>
+                Self::spec_handler_respond(pre, post, connection, generation, bytes),
+            Input::Written { connection, count } =>
+                Self::spec_socket_write(pre, post, connection, count),
+            Input::WriteError { connection } =>
+                Self::spec_write_error(pre, post, connection),
+            Input::Close { connection } =>
+                Self::spec_close_conn(pre, post, connection),
+            Input::DaemonExecStart =>
+                Self::spec_daemon_exec_start(pre, post),
+            Input::DaemonExecFinish =>
+                Self::spec_daemon_exec_finish(pre, post),
+            Input::LoseEngine =>
+                Self::spec_lose_engine(pre, post),
+            Input::RestartEngine =>
+                Self::spec_restart_engine(pre, post),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Verified constructors and observers
+    // -----------------------------------------------------------------------
+
+    /// Creates a new `Connections` machine from a list of listener IDs (`Init` in `Connections.tla`).
+    pub fn from_listeners(listeners: Vec<ListenerId>) -> (res: Self)
+        ensures
+            res.inv(),
+            Self::spec_init(res, listeners@.to_set()),
+    {
+        let mut sorted: Vec<ListenerId> = Vec::with_capacity(listeners.len());
+        let mut i: usize = 0;
+        while i < listeners.len()
+            invariant
+                i <= listeners@.len(),
+                listeners_sorted(sorted@),
+                sorted@.to_set() =~= listeners@.subrange(0, i as int).to_set(),
+            decreases listeners@.len() - i,
+        {
+            let lid = listeners[i];
+            listener_insert_sorted(&mut sorted, lid);
+            proof {
+                let next_sub = listeners@.subrange(0, (i + 1) as int);
+                let prev_sub = listeners@.subrange(0, i as int);
+                assert(next_sub =~= prev_sub.push(lid));
+                assert forall|x: ListenerId|
+                    next_sub.to_set().contains(x) <==> prev_sub.to_set().insert(lid).contains(x)
+                by {
+                    if next_sub.to_set().contains(x) {
+                        let k = choose|k: int| 0 <= k < next_sub.len() && next_sub[k] == x;
+                        if k < i as int {
+                            assert(prev_sub[k] == x);
+                        }
+                    }
+                    if prev_sub.to_set().contains(x) {
+                        let k = choose|k: int| 0 <= k < prev_sub.len() && prev_sub[k] == x;
+                        assert(next_sub[k] == x);
+                    }
+                    if x == lid {
+                        assert(next_sub[i as int] == lid);
+                    }
+                };
+            }
+            i += 1;
+        }
+        proof {
+            assert(listeners@.subrange(0, listeners@.len() as int) =~= listeners@);
+        }
+        let res = Self {
+            listeners: sorted,
+            connections: Vec::new(),
+            execing: false,
+            exec_count: 0,
+            engine_alive: true,
+            engine_gen: 0,
+            loss_count: 0,
+            accept_flight: Vec::new(),
+            outputs: FifoQueue::new(),
+        };
+        proof {
+            assert forall|c: ConnId| !conns_to_map(res.connections@).dom().contains(c) by {
+                lemma_conns_map_absent(res.connections@, c);
+            };
+            assert forall|c: ConnId| !flights_to_map(res.accept_flight@).dom().contains(c) by {
+                lemma_flights_map_absent(res.accept_flight@, c);
+            };
+        }
+        res
+    }
+
+    /// Verified core restoration helper used by [`Connections::restore`].
+    fn restore_entries(
+        listeners: Vec<ListenerId>,
+        entries: Vec<(ConnId, ConnectionRecord)>,
+        exec_count: u64,
+        engine_alive: bool,
+        engine_gen: EngineGen,
+        loss_count: u64,
+    ) -> (res: Self)
+        ensures
+            res.inv(),
+            res.spec_execing(),
+            res.spec_listeners() =~= listeners@.to_set(),
+            res.spec_exec_count() == exec_count,
+            res.spec_engine_alive() == engine_alive,
+            res.spec_engine_gen() == engine_gen,
+            res.spec_loss_count() == loss_count,
+    {
+        let mut sorted_listeners: Vec<ListenerId> = Vec::with_capacity(listeners.len());
+        let mut i: usize = 0;
+        while i < listeners.len()
+            invariant
+                i <= listeners@.len(),
+                listeners_sorted(sorted_listeners@),
+                sorted_listeners@.to_set() =~= listeners@.subrange(0, i as int).to_set(),
+            decreases listeners@.len() - i,
+        {
+            let lid = listeners[i];
+            listener_insert_sorted(&mut sorted_listeners, lid);
+            proof {
+                let next_sub = listeners@.subrange(0, (i + 1) as int);
+                let prev_sub = listeners@.subrange(0, i as int);
+                assert(next_sub =~= prev_sub.push(lid));
+                assert forall|x: ListenerId|
+                    next_sub.to_set().contains(x) <==> prev_sub.to_set().insert(lid).contains(x)
+                by {
+                    if next_sub.to_set().contains(x) {
+                        let k = choose|k: int| 0 <= k < next_sub.len() && next_sub[k] == x;
+                        if k < i as int {
+                            assert(prev_sub[k] == x);
+                        }
+                    }
+                    if prev_sub.to_set().contains(x) {
+                        let k = choose|k: int| 0 <= k < prev_sub.len() && prev_sub[k] == x;
+                        assert(next_sub[k] == x);
+                    }
+                    if x == lid {
+                        assert(next_sub[i as int] == lid);
+                    }
+                };
+            }
+            i += 1;
+        }
+        proof {
+            assert(listeners@.subrange(0, listeners@.len() as int) =~= listeners@);
+        }
+
+        let mut sorted_conns: Vec<(ConnId, ConnectionRecord)> = Vec::with_capacity(entries.len());
+        let mut entries = entries;
+        let n = entries.len();
+        let mut j: usize = 0;
+        while j < n
+            invariant
+                j <= n,
+                entries@.len() == n,
+                conns_sorted(sorted_conns@),
+                forall|k: int| 0 <= k < sorted_conns@.len() ==> {
+                    let r = (#[trigger] sorted_conns@[k]).1;
+                    r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+                },
+            decreases n - j,
+        {
+            let (cid, mut rec) = vec_replace(&mut entries, j, (0u64, ConnectionRecord::default()));
+            if rec.rx_off > rec.rx_buf.len() {
+                rec.rx_off = rec.rx_buf.len();
+            }
+            if rec.tx_off > rec.tx_buf.len() {
+                rec.tx_off = rec.tx_buf.len();
+            }
+            let ghost prev_conns = sorted_conns@;
+            conn_upsert(&mut sorted_conns, cid, rec);
+            proof {
+                assert forall|k: int| 0 <= k < sorted_conns@.len() implies {
+                    let r = (#[trigger] sorted_conns@[k]).1;
+                    r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+                } by {
+                    lemma_conns_map_at(sorted_conns@, k);
+                    let id = sorted_conns@[k].0;
+                    if id != cid {
+                        let old_k = choose|old_k: int|
+                            0 <= old_k < prev_conns.len() && prev_conns[old_k].0 == id;
+                        lemma_conns_map_at(prev_conns, old_k);
+                    }
+                };
+            }
+            j += 1;
+        }
+
+        Self {
+            listeners: sorted_listeners,
+            connections: sorted_conns,
+            execing: true,
+            exec_count,
+            engine_alive,
+            engine_gen,
+            loss_count,
+            accept_flight: Vec::new(),
+            outputs: FifoQueue::new(),
+        }
+    }
+
+    /// Active listening sockets (invariant C3: never dropped).
+    pub fn listeners(&self) -> (res: ListenerSet)
+        requires
+            self.inv(),
+        ensures
+            res.set_view() =~= self.spec_listeners(),
+    {
+        ListenerSet {
+            items: self.listeners.clone(),
+        }
+    }
+
+    /// Lifecycle state of `connection`.
+    pub fn state(&self, connection: ConnId) -> (res: ConnState)
+        requires
+            self.inv(),
+        ensures
+            res == self.spec_cstate(connection),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => self.connections[idx].1.state,
+            Err(_) => ConnState::Unused,
+        }
+    }
+
+    /// All open connection identifiers in ascending order.
+    pub fn open_connections(&self) -> (res: Vec<ConnId>)
+        requires
+            self.inv(),
+        ensures
+            forall|i: int, j: int| 0 <= i < j < res@.len() ==> res@[i] < res@[j],
+            forall|c: ConnId| res@.to_set().contains(c) <==> self.spec_cstate(c) == ConnState::Open,
+    {
+        let mut out: Vec<ConnId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.connections.len()
+            invariant
+                i <= self.connections@.len(),
+                self.inv(),
+                forall|a: int, b: int| 0 <= a < b < out@.len() ==> out@[a] < out@[b],
+                forall|a: int| 0 <= a < out@.len() && i < self.connections@.len() ==>
+                    out@[a] < self.connections@[i as int].0,
+                forall|c: ConnId| out@.to_set().contains(c) <==>
+                    exists|k: int| 0 <= k < i && self.connections@[k].0 == c
+                        && self.connections@[k].1.state == ConnState::Open,
+            decreases self.connections@.len() - i,
+        {
+            let cid = self.connections[i].0;
+            if matches!(self.connections[i].1.state, ConnState::Open) {
+                let ghost prev_out = out@;
+                out.push(cid);
+                proof {
+                    lemma_seq_to_set_push(prev_out, cid);
+                    assert forall|a: int| 0 <= a < out@.len() && (i + 1) < self.connections@.len() implies
+                        out@[a] < self.connections@[(i + 1) as int].0
+                    by {
+                        if a < out@.len() - 1 {
+                            assert(out@[a] < self.connections@[i as int].0);
+                        }
+                        assert(self.connections@[i as int].0 < self.connections@[(i + 1) as int].0);
+                    };
+                    assert forall|c: ConnId| out@.to_set().contains(c) <==>
+                        exists|k: int| 0 <= k < (i + 1) && self.connections@[k].0 == c
+                            && self.connections@[k].1.state == ConnState::Open
+                    by {
+                        if out@.to_set().contains(c) {
+                            if c == cid {
+                                assert(self.connections@[i as int].0 == c
+                                    && self.connections@[i as int].1.state == ConnState::Open);
+                            } else {
+                                assert(prev_out.to_set().contains(c));
+                            }
+                        }
+                        if exists|k: int| 0 <= k < (i + 1) && self.connections@[k].0 == c
+                            && self.connections@[k].1.state == ConnState::Open
+                        {
+                            let k = choose|k: int| 0 <= k < (i + 1) && self.connections@[k].0 == c
+                                && self.connections@[k].1.state == ConnState::Open;
+                            if k == i as int {
+                                assert(c == cid);
+                            } else {
+                                assert(prev_out.to_set().contains(c));
+                            }
+                        }
+                    };
+                }
+            } else {
+                proof {
+                    assert(self.connections@[i as int].1.state != ConnState::Open);
+                    assert forall|a: int| 0 <= a < out@.len() && (i + 1) < self.connections@.len() implies
+                        out@[a] < self.connections@[(i + 1) as int].0
+                    by {
+                        assert(out@[a] < self.connections@[i as int].0);
+                        assert(self.connections@[i as int].0 < self.connections@[(i + 1) as int].0);
+                    };
+                    assert forall|c: ConnId| out@.to_set().contains(c) <==>
+                        exists|k: int| 0 <= k < (i + 1) && self.connections@[k].0 == c
+                            && self.connections@[k].1.state == ConnState::Open
+                    by {
+                        if exists|k: int| 0 <= k < (i + 1) && self.connections@[k].0 == c
+                            && self.connections@[k].1.state == ConnState::Open
+                        {
+                            let k = choose|k: int| 0 <= k < (i + 1) && self.connections@[k].0 == c
+                                && self.connections@[k].1.state == ConnState::Open;
+                            if k == i as int {
+                                assert(false);
+                            }
+                            assert(k < i as int);
+                        }
+                    };
+                }
+            }
+            i += 1;
+        }
+        proof {
+            assert forall|c: ConnId| out@.to_set().contains(c) <==> self.spec_cstate(c) == ConnState::Open by {
+                if out@.to_set().contains(c) {
+                    let k = choose|k: int| 0 <= k < self.connections@.len()
+                        && self.connections@[k].0 == c
+                        && self.connections@[k].1.state == ConnState::Open;
+                    lemma_conns_map_at(self.connections@, k);
+                }
+                if self.spec_cstate(c) == ConnState::Open {
+                    assert(conns_to_map(self.connections@).dom().contains(c));
+                    lemma_conns_dom_index(self.connections@, c);
+                    let k = choose|k: int| 0 <= k < self.connections@.len() && self.connections@[k].0 == c;
+                    lemma_conns_map_at(self.connections@, k);
+                }
+            };
+        }
+        out
+    }
+
+    /// Full receive buffer of `connection`.
+    pub fn rx_buf(&self, connection: ConnId) -> (res: &[u8])
+        requires
+            self.inv(),
+        ensures
+            res@ =~= self.spec_rx_buf(connection),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => self.connections[idx].1.rx_buf.as_slice(),
+            Err(_) => &[],
+        }
+    }
+
+    /// Committed `Handler::accept` offset into `rx_buf`.
+    pub fn rx_off(&self, connection: ConnId) -> (res: usize)
+        requires
+            self.inv(),
+        ensures
+            res == self.spec_rx_off(connection),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => self.connections[idx].1.rx_off,
+            Err(_) => 0,
+        }
+    }
+
+    /// Bytes already committed to `Handler::accept` (C1 prefix `rx_buf[..rx_off]`).
+    pub fn delivered(&self, connection: ConnId) -> (res: &[u8])
+        requires
+            self.inv(),
+        ensures
+            res@ =~= self.spec_delivered(connection),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => {
+                let off = self.connections[idx].1.rx_off;
+                vstd::slice::slice_subrange(self.connections[idx].1.rx_buf.as_slice(), 0, off)
+            }
+            Err(_) => &[],
+        }
+    }
+
+    /// Unconsumed bytes waiting in `rx_buf[rx_off..]` for `Handler::accept`.
+    pub fn unread(&self, connection: ConnId) -> (res: &[u8])
+        requires
+            self.inv(),
+        ensures
+            res@ =~= self.spec_rx_buf(connection).subrange(
+                self.spec_rx_off(connection) as int,
+                self.spec_rx_buf(connection).len() as int,
+            ),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => {
+                let off = self.connections[idx].1.rx_off;
+                let len = self.connections[idx].1.rx_buf.len();
+                vstd::slice::slice_subrange(self.connections[idx].1.rx_buf.as_slice(), off, len)
+            }
+            Err(_) => &[],
+        }
+    }
+
+    /// Full send buffer of `connection`.
+    pub fn tx_buf(&self, connection: ConnId) -> (res: &[u8])
+        requires
+            self.inv(),
+        ensures
+            res@ =~= self.spec_tx_buf(connection),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => self.connections[idx].1.tx_buf.as_slice(),
+            Err(_) => &[],
+        }
+    }
+
+    /// Committed OS socket write offset into `tx_buf`.
+    pub fn tx_off(&self, connection: ConnId) -> (res: usize)
+        requires
+            self.inv(),
+        ensures
+            res == self.spec_tx_off(connection),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => self.connections[idx].1.tx_off,
+            Err(_) => 0,
+        }
+    }
+
+    /// Bytes already written to the OS socket (C2 prefix `tx_buf[..tx_off]`).
+    pub fn written(&self, connection: ConnId) -> (res: &[u8])
+        requires
+            self.inv(),
+        ensures
+            res@ =~= self.spec_written(connection),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => {
+                let off = self.connections[idx].1.tx_off;
+                vstd::slice::slice_subrange(self.connections[idx].1.tx_buf.as_slice(), 0, off)
+            }
+            Err(_) => &[],
+        }
+    }
+
+    /// Unflushed outbound bytes waiting in `tx_buf[tx_off..]` to be written to the OS socket.
+    pub fn pending_write(&self, connection: ConnId) -> (res: &[u8])
+        requires
+            self.inv(),
+        ensures
+            res@ =~= self.spec_tx_buf(connection).subrange(
+                self.spec_tx_off(connection) as int,
+                self.spec_tx_buf(connection).len() as int,
+            ),
+    {
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => {
+                let off = self.connections[idx].1.tx_off;
+                let len = self.connections[idx].1.tx_buf.len();
+                vstd::slice::slice_subrange(self.connections[idx].1.tx_buf.as_slice(), off, len)
+            }
+            Err(_) => &[],
+        }
+    }
+
+    /// Whether an engine process is currently alive.
+    pub fn engine_alive(&self) -> (res: bool)
+        ensures
+            res == self.spec_engine_alive(),
+    {
+        self.engine_alive
+    }
+
+    /// Current engine generation number.
+    pub fn engine_gen(&self) -> (res: EngineGen)
+        ensures
+            res == self.spec_engine_gen(),
+    {
+        self.engine_gen
+    }
+
+    /// Whether a daemon `exec` handover is currently in progress.
+    pub fn execing(&self) -> (res: bool)
+        ensures
+            res == self.spec_execing(),
+    {
+        self.execing
+    }
+
+    /// Number of daemon `exec` handovers started so far.
+    pub fn exec_count(&self) -> (res: u64)
+        ensures
+            res == self.spec_exec_count(),
+    {
+        self.exec_count
+    }
+
+    /// Number of engine losses observed so far.
+    pub fn loss_count(&self) -> (res: u64)
+        ensures
+            res == self.spec_loss_count(),
+    {
+        self.loss_count
+    }
+
+    /// Current in-flight `Handler::accept` record for `connection`, if any.
+    pub fn accept_flight(&self, connection: ConnId) -> (res: Option<AcceptFlight>)
+        requires
+            self.inv(),
+        ensures
+            res == self.spec_flight(connection),
+    {
+        match flight_search(&self.accept_flight, connection) {
+            Ok(idx) => Some(self.accept_flight[idx].1),
+            Err(_) => None,
+        }
+    }
+
+    /// Verifies the local state invariants (`TypeOK`, `C1_InboundOrder`, `C2_OutboundOrder`,
+    /// `FlightInv`). Proven always `true` whenever `self.inv()` holds.
+    pub fn invariants_hold(&self) -> (ok: bool)
+        requires
+            self.inv(),
+        ensures
+            ok,
+    {
+        let mut i: usize = 0;
+        while i < self.connections.len()
+            invariant
+                i <= self.connections@.len(),
+                self.inv(),
+            decreases self.connections@.len() - i,
+        {
+            let cid = self.connections[i].0;
+            let rec = &self.connections[i].1;
+            if rec.rx_off > rec.rx_buf.len() || rec.tx_off > rec.tx_buf.len() {
+                return false;
+            }
+            if let Ok(fi) = flight_search(&self.accept_flight, cid) {
+                let flight = self.accept_flight[fi].1;
+                proof {
+                    lemma_conns_map_at(self.connections@, i as int);
+                    assert(self.accept_flight@[fi as int].0 == cid);
+                    assert(self.engine_alive);
+                    assert(rec.state == ConnState::Open);
+                    assert(flight.generation == self.engine_gen);
+                    assert(flight.off == rec.rx_off);
+                    assert(flight.len >= 1);
+                    assert(flight.off as int + flight.len as int <= rec.rx_buf@.len());
+                }
+                if !self.engine_alive || !matches!(rec.state, ConnState::Open) {
+                    return false;
+                }
+                let rx_len = rec.rx_buf.len();
+                if flight.generation != self.engine_gen
+                    || flight.off != rec.rx_off
+                    || flight.len == 0
+                    || flight.off > rx_len
+                    || flight.len > rx_len - flight.off
+                {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    // -----------------------------------------------------------------------
+    // Verified action handlers (1-to-1 with `Connections.tla`)
+    // -----------------------------------------------------------------------
+
+    proof fn lemma_inv_conn_at(&self, i: int)
+        requires
+            self.spec_inv(),
+            0 <= i < self.connections@.len(),
+        ensures
+            self.connections@[i].1.rx_off <= self.connections@[i].1.rx_buf@.len(),
+            self.connections@[i].1.tx_off <= self.connections@[i].1.tx_buf@.len(),
+    {
+        let r = self.connections@[i].1;
+        assert(r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len());
+    }
+
+    proof fn lemma_inv_flight_at(&self, i: int)
+        requires
+            self.spec_inv(),
+            0 <= i < self.accept_flight@.len(),
+        ensures
+            self.engine_alive,
+            conns_to_map(self.connections@).dom().contains(self.accept_flight@[i].0),
+            conns_to_map(self.connections@)[self.accept_flight@[i].0].state == ConnState::Open,
+            self.accept_flight@[i].1.generation == self.engine_gen,
+            self.accept_flight@[i].1.off == conns_to_map(self.connections@)[self.accept_flight@[i].0].rx_off,
+            self.accept_flight@[i].1.len >= 1,
+            self.accept_flight@[i].1.off as int + self.accept_flight@[i].1.len as int
+                <= conns_to_map(self.connections@)[self.accept_flight@[i].0].rx_buf@.len(),
+    {
+        let cid = self.accept_flight@[i].0;
+        let fl = self.accept_flight@[i].1;
+        assert(conns_to_map(self.connections@).dom().contains(cid) && fl.len >= 1);
+    }
+
+    fn fault(&mut self, fault: ConnectionFault)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self)),
+    {
+        let ghost f = fault;
+        self.outputs.push_back(Output::Fault(fault));
+        proof {
+            assert(Self::spec_all_state_unchanged(*old(self), *self));
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Fault(f)));
+        }
+    }
+
+    fn handle_accept(&mut self, listener: ListenerId, connection: ConnId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_accept(*old(self), *final(self), listener, connection),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
+        if listener_search(&self.listeners, listener).is_err() {
+            self.fault(ConnectionFault::UnknownListener(listener));
+            return;
+        }
+        if !matches!(self.state(connection), ConnState::Unused) {
+            self.fault(ConnectionFault::ConnectionAlreadyUsed(connection));
+            return;
+        }
+        let rec = ConnectionRecord {
+            state: ConnState::Open,
+            rx_buf: Vec::new(),
+            rx_off: 0,
+            tx_buf: Vec::new(),
+            tx_off: 0,
+        };
+        // Note: if `connection` was previously stored with `state == Unused` (e.g. from restore),
+        // preserve its empty-or-existing buffers? Original code overwrote with default Open record.
+        // Here `spec_cstate(connection) == Unused` holds; if absent, `rx_buf`/`tx_buf` are empty
+        // and `rx_off`/`tx_off` are 0. If present with `Unused`, preserve existing buffers to
+        // guarantee prefix monotonicity (`C3_Survival`) and match `Connections.tla` `cstate'[c] = "open"`.
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => {
+                let mut entry = vec_replace(&mut self.connections, idx, (0u64, ConnectionRecord::default()));
+                entry.1.state = ConnState::Open;
+                let ghost new_rec = entry.1;
+                self.connections.set(idx, entry);
+                proof {
+                    lemma_conns_map_at(old(self).connections@, idx as int);
+                    lemma_conns_set_map(old(self).connections@, self.connections@, idx as int, connection, new_rec);
+                    assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                        let r = (#[trigger] self.connections@[i]).1;
+                        r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+                    } by {
+                        assert(old(self).connections@[i].0 == old(self).connections@[i].0);
+                    };
+                    assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                        let cid = (#[trigger] self.accept_flight@[i]).0;
+                        let fl = self.accept_flight@[i].1;
+                        &&& self.engine_alive
+                        &&& conns_to_map(self.connections@).dom().contains(cid)
+                        &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                        &&& fl.generation == self.engine_gen
+                        &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                        &&& fl.len >= 1
+                        &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+                    } by {
+                        let cid = self.accept_flight@[i].0;
+                        assert(old(self).accept_flight@[i].0 == cid);
+                        assert(conns_to_map(old(self).connections@)[cid].state == ConnState::Open);
+                        assert(conns_to_map(old(self).connections@)[connection].state == ConnState::Unused);
+                        assert(cid != connection);
+                    };
+                }
+            }
+            Err(_) => {
+                conn_upsert(&mut self.connections, connection, rec);
+                proof {
+                    assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                        let r = (#[trigger] self.connections@[i]).1;
+                        r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+                    } by {
+                        lemma_conns_map_at(self.connections@, i);
+                        let id = self.connections@[i].0;
+                        if id != connection {
+                            lemma_conns_dom_index(old(self).connections@, id);
+                            let old_i = choose|old_i: int| 0 <= old_i < old(self).connections@.len()
+                                && old(self).connections@[old_i].0 == id;
+                            lemma_conns_map_at(old(self).connections@, old_i);
+                            assert(old(self).connections@[old_i].0 == id);
+                        }
+                    };
+                    assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                        let cid = (#[trigger] self.accept_flight@[i]).0;
+                        let fl = self.accept_flight@[i].1;
+                        &&& self.engine_alive
+                        &&& conns_to_map(self.connections@).dom().contains(cid)
+                        &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                        &&& fl.generation == self.engine_gen
+                        &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                        &&& fl.len >= 1
+                        &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+                    } by {
+                        let cid = self.accept_flight@[i].0;
+                        assert(old(self).accept_flight@[i].0 == cid);
+                        assert(conns_to_map(old(self).connections@).dom().contains(cid));
+                        assert(cid != connection);
+                    };
+                }
+            }
+        }
+        self.outputs.push_back(Output::Accepted {
+            listener,
+            connection,
+        });
+        proof {
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Accepted { listener, connection }));
+            assert(Self::spec_accept(*old(self), *self, listener, connection));
+        }
+    }
+
+    fn handle_connect(&mut self, connection: ConnId, address: String)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_connect(*old(self), *final(self), connection, address),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
+        if !matches!(self.state(connection), ConnState::Unused) {
+            self.fault(ConnectionFault::ConnectionAlreadyUsed(connection));
+            return;
+        }
+        let rec = ConnectionRecord {
+            state: ConnState::Open,
+            rx_buf: Vec::new(),
+            rx_off: 0,
+            tx_buf: Vec::new(),
+            tx_off: 0,
+        };
+        match conn_search(&self.connections, connection) {
+            Ok(idx) => {
+                let mut entry = vec_replace(&mut self.connections, idx, (0u64, ConnectionRecord::default()));
+                entry.1.state = ConnState::Open;
+                let ghost new_rec = entry.1;
+                self.connections.set(idx, entry);
+                proof {
+                    lemma_conns_map_at(old(self).connections@, idx as int);
+                    lemma_conns_set_map(old(self).connections@, self.connections@, idx as int, connection, new_rec);
+                    assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                        let r = (#[trigger] self.connections@[i]).1;
+                        r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+                    } by {
+                        assert(old(self).connections@[i].0 == old(self).connections@[i].0);
+                    };
+                    assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                        let cid = (#[trigger] self.accept_flight@[i]).0;
+                        let fl = self.accept_flight@[i].1;
+                        &&& self.engine_alive
+                        &&& conns_to_map(self.connections@).dom().contains(cid)
+                        &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                        &&& fl.generation == self.engine_gen
+                        &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                        &&& fl.len >= 1
+                        &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+                    } by {
+                        let cid = self.accept_flight@[i].0;
+                        assert(old(self).accept_flight@[i].0 == cid);
+                        assert(conns_to_map(old(self).connections@)[cid].state == ConnState::Open);
+                        assert(conns_to_map(old(self).connections@)[connection].state == ConnState::Unused);
+                        assert(cid != connection);
+                    };
+                }
+            }
+            Err(_) => {
+                conn_upsert(&mut self.connections, connection, rec);
+                proof {
+                    assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                        let r = (#[trigger] self.connections@[i]).1;
+                        r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+                    } by {
+                        lemma_conns_map_at(self.connections@, i);
+                        let id = self.connections@[i].0;
+                        if id != connection {
+                            lemma_conns_dom_index(old(self).connections@, id);
+                            let old_i = choose|old_i: int| 0 <= old_i < old(self).connections@.len()
+                                && old(self).connections@[old_i].0 == id;
+                            lemma_conns_map_at(old(self).connections@, old_i);
+                            assert(old(self).connections@[old_i].0 == id);
+                        }
+                    };
+                    assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                        let cid = (#[trigger] self.accept_flight@[i]).0;
+                        let fl = self.accept_flight@[i].1;
+                        &&& self.engine_alive
+                        &&& conns_to_map(self.connections@).dom().contains(cid)
+                        &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                        &&& fl.generation == self.engine_gen
+                        &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                        &&& fl.len >= 1
+                        &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+                    } by {
+                        let cid = self.accept_flight@[i].0;
+                        assert(old(self).accept_flight@[i].0 == cid);
+                        assert(conns_to_map(old(self).connections@).dom().contains(cid));
+                        assert(cid != connection);
+                    };
+                }
+            }
+        }
+        let ghost addr_ghost = address;
+        self.outputs.push_back(Output::Connect {
+            connection,
+            address,
+        });
+        proof {
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Connect { connection, address: addr_ghost }));
+            assert(Self::spec_connect(*old(self), *self, connection, addr_ghost));
+        }
+    }
+
+    fn handle_read(&mut self, connection: ConnId, bytes: Vec<u8>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_socket_read(*old(self), *final(self), connection, bytes@),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
+        let Ok(idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        let ghost old_rec = self.connections@[idx as int].1;
+        let mut entry = vec_replace(&mut self.connections, idx, (0u64, ConnectionRecord::default()));
+        append_bytes(&mut entry.1.rx_buf, bytes.as_slice());
+        let ghost new_rec = entry.1;
+        self.connections.set(idx, entry);
+        proof {
+            assert(new_rec.state == ConnState::Open);
+            assert(new_rec.rx_buf@ =~= old_rec.rx_buf@ + bytes@);
+            assert(new_rec.rx_off == old_rec.rx_off);
+            assert(new_rec.tx_buf@ =~= old_rec.tx_buf@);
+            assert(new_rec.tx_off == old_rec.tx_off);
+            lemma_conns_set_map(old(self).connections@, self.connections@, idx as int, connection, new_rec);
+            assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                let r = (#[trigger] self.connections@[i]).1;
+                r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+            } by {
+                assert(old(self).connections@[i].0 == old(self).connections@[i].0);
+            };
+            assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                let cid = (#[trigger] self.accept_flight@[i]).0;
+                let fl = self.accept_flight@[i].1;
+                &&& self.engine_alive
+                &&& conns_to_map(self.connections@).dom().contains(cid)
+                &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                &&& fl.generation == self.engine_gen
+                &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                &&& fl.len >= 1
+                &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            } by {
+                assert(old(self).accept_flight@[i].0 == self.accept_flight@[i].0);
+            };
+        }
+    }
+
+    fn handle_accept_start(&mut self, connection: ConnId, len: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_accept_start(*old(self), *final(self), connection, len),
+    {
+        if !self.engine_alive {
+            self.fault(ConnectionFault::EngineNotAlive);
+            return;
+        }
+        if len == 0 {
+            self.fault(ConnectionFault::EmptyAccept(connection));
+            return;
+        }
+        let Ok(idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        if flight_search(&self.accept_flight, connection).is_ok() {
+            self.fault(ConnectionFault::AcceptAlreadyInFlight(connection));
+            return;
+        }
+        let rx_off = self.connections[idx].1.rx_off;
+        let rx_len = self.connections[idx].1.rx_buf.len();
+        let available = rx_len - rx_off;
+        if len > available {
+            self.fault(ConnectionFault::AcceptExceedsBuffer {
+                connection,
+                requested: len,
+                available,
+            });
+            return;
+        }
+        let flight = AcceptFlight {
+            generation: self.engine_gen,
+            off: rx_off,
+            len,
+        };
+        flight_upsert(&mut self.accept_flight, connection, flight);
+        proof {
+            assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                let cid = (#[trigger] self.accept_flight@[i]).0;
+                let fl = self.accept_flight@[i].1;
+                &&& self.engine_alive
+                &&& conns_to_map(self.connections@).dom().contains(cid)
+                &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                &&& fl.generation == self.engine_gen
+                &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                &&& fl.len >= 1
+                &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            } by {
+                lemma_flights_map_at(self.accept_flight@, i);
+                let cid = self.accept_flight@[i].0;
+                if cid == connection {
+                    lemma_conns_map_at(self.connections@, idx as int);
+                } else {
+                    lemma_flights_dom_index(old(self).accept_flight@, cid);
+                    let old_i = choose|old_i: int| 0 <= old_i < old(self).accept_flight@.len()
+                        && old(self).accept_flight@[old_i].0 == cid;
+                    lemma_flights_map_at(old(self).accept_flight@, old_i);
+                    assert(old(self).accept_flight@[old_i].0 == cid);
+                }
+            };
+        }
+    }
+
+    fn handle_accept_need_more(&mut self, connection: ConnId, generation: EngineGen)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_accept_need_more(*old(self), *final(self), connection, generation),
+    {
+        if !self.engine_alive {
+            self.fault(ConnectionFault::EngineNotAlive);
+            return;
+        }
+        if generation != self.engine_gen {
+            self.fault(ConnectionFault::StaleGeneration {
+                connection,
+                expected: self.engine_gen,
+                found: generation,
+            });
+            return;
+        }
+        let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {
+            self.fault(ConnectionFault::NoAcceptInFlight(connection));
+            return;
+        };
+        let flight = self.accept_flight[f_idx].1;
+        if flight.generation != self.engine_gen {
+            self.fault(ConnectionFault::StaleGeneration {
+                connection,
+                expected: self.engine_gen,
+                found: flight.generation,
+            });
+            return;
+        }
+        flight_remove(&mut self.accept_flight, connection);
+        proof {
+            assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                let cid = (#[trigger] self.accept_flight@[i]).0;
+                let fl = self.accept_flight@[i].1;
+                &&& self.engine_alive
+                &&& conns_to_map(self.connections@).dom().contains(cid)
+                &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                &&& fl.generation == self.engine_gen
+                &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                &&& fl.len >= 1
+                &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            } by {
+                lemma_flights_map_at(self.accept_flight@, i);
+                let cid = self.accept_flight@[i].0;
+                lemma_flights_dom_index(old(self).accept_flight@, cid);
+                let old_i = choose|old_i: int| 0 <= old_i < old(self).accept_flight@.len()
+                    && old(self).accept_flight@[old_i].0 == cid;
+                lemma_flights_map_at(old(self).accept_flight@, old_i);
+                assert(old(self).accept_flight@[old_i].0 == cid);
+            };
+        }
+    }
+
+    fn handle_accept_commit(&mut self, connection: ConnId, generation: EngineGen, consumed: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_accept_commit(*old(self), *final(self), connection, generation, consumed),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
+        if !self.engine_alive {
+            self.fault(ConnectionFault::EngineNotAlive);
+            return;
+        }
+        if generation != self.engine_gen {
+            self.fault(ConnectionFault::StaleGeneration {
+                connection,
+                expected: self.engine_gen,
+                found: generation,
+            });
+            return;
+        }
+        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {
+            self.fault(ConnectionFault::NoAcceptInFlight(connection));
+            return;
+        };
+        let flight = self.accept_flight[f_idx].1;
+        if flight.generation != self.engine_gen {
+            self.fault(ConnectionFault::StaleGeneration {
+                connection,
+                expected: self.engine_gen,
+                found: flight.generation,
+            });
+            return;
+        }
+        let rx_off = self.connections[c_idx].1.rx_off;
+        if flight.off != rx_off {
+            self.fault(ConnectionFault::AcceptOffsetMismatch {
+                connection,
+                expected: rx_off,
+                found: flight.off,
+            });
+            return;
+        }
+        if consumed == 0 {
+            self.fault(ConnectionFault::EmptyAccept(connection));
+            return;
+        }
+        let available_buf = self.connections[c_idx].1.rx_buf.len() - flight.off;
+        let max_allowed = if flight.len < available_buf {
+            flight.len
+        } else {
+            available_buf
+        };
+        if consumed > max_allowed {
+            self.fault(ConnectionFault::AcceptExceedsBuffer {
+                connection,
+                requested: consumed,
+                available: max_allowed,
+            });
+            return;
+        }
+
+        // All preconditions verified: atomically clear in-flight accept, advance `rx_off`,
+        // and emit C1 delivery witness.
+        flight_remove(&mut self.accept_flight, connection);
+        let chunk = copy_subrange(&self.connections[c_idx].1.rx_buf, flight.off, consumed);
+        let ghost old_rec = self.connections@[c_idx as int].1;
+        let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
+        entry.1.rx_off = flight.off + consumed;
+        let ghost new_rec = entry.1;
+        self.connections.set(c_idx, entry);
+        let ghost chunk_ghost = chunk;
+        self.outputs.push_back(Output::Delivered {
+            connection,
+            offset: flight.off,
+            bytes: chunk,
+        });
+        proof {
+            assert(new_rec.state == ConnState::Open);
+            assert(new_rec.rx_buf@ =~= old_rec.rx_buf@);
+            assert(new_rec.rx_off as int == flight.off as int + consumed as int);
+            assert(new_rec.tx_buf@ =~= old_rec.tx_buf@);
+            assert(new_rec.tx_off == old_rec.tx_off);
+            lemma_conns_set_map(old(self).connections@, self.connections@, c_idx as int, connection, new_rec);
+            assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                let r = (#[trigger] self.connections@[i]).1;
+                r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+            } by {
+                assert(old(self).connections@[i].0 == old(self).connections@[i].0);
+            };
+            assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                let cid = (#[trigger] self.accept_flight@[i]).0;
+                let fl = self.accept_flight@[i].1;
+                &&& self.engine_alive
+                &&& conns_to_map(self.connections@).dom().contains(cid)
+                &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                &&& fl.generation == self.engine_gen
+                &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                &&& fl.len >= 1
+                &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            } by {
+                lemma_flights_map_at(self.accept_flight@, i);
+                let cid = self.accept_flight@[i].0;
+                assert(cid != connection);
+                lemma_flights_dom_index(old(self).accept_flight@, cid);
+                let old_i = choose|old_i: int| 0 <= old_i < old(self).accept_flight@.len()
+                    && old(self).accept_flight@[old_i].0 == cid;
+                lemma_flights_map_at(old(self).accept_flight@, old_i);
+                assert(old(self).accept_flight@[old_i].0 == cid);
+            };
+            assert(chunk_ghost@ =~= old(self).spec_rx_buf(connection).subrange(
+                flight.off as int,
+                flight.off as int + consumed as int,
+            ));
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Delivered {
+                connection,
+                offset: flight.off,
+                bytes: chunk_ghost,
+            }));
+        }
+    }
+
+    fn handle_respond(&mut self, connection: ConnId, generation: EngineGen, bytes: Vec<u8>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_handler_respond(*old(self), *final(self), connection, generation, bytes),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
+        if !self.engine_alive {
+            self.fault(ConnectionFault::EngineNotAlive);
+            return;
+        }
+        if generation != self.engine_gen {
+            self.fault(ConnectionFault::StaleGeneration {
+                connection,
+                expected: self.engine_gen,
+                found: generation,
+            });
+            return;
+        }
+        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        if bytes.len() == 0 {
+            proof {
+                assert(Self::spec_handler_respond(*old(self), *self, connection, generation, bytes));
+            }
+            return;
+        }
+        let offset = self.connections[c_idx].1.tx_buf.len();
+        let ghost old_rec = self.connections@[c_idx as int].1;
+        let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
+        append_bytes(&mut entry.1.tx_buf, bytes.as_slice());
+        let ghost new_rec = entry.1;
+        self.connections.set(c_idx, entry);
+        let ghost bytes_ghost = bytes@;
+        let ghost bytes_val = bytes;
+        self.outputs.push_back(Output::Write {
+            connection,
+            offset,
+            bytes,
+        });
+        proof {
+            assert(new_rec.state == ConnState::Open);
+            assert(new_rec.rx_buf@ =~= old_rec.rx_buf@);
+            assert(new_rec.rx_off == old_rec.rx_off);
+            assert(new_rec.tx_buf@ =~= old_rec.tx_buf@ + bytes_ghost);
+            assert(new_rec.tx_off == old_rec.tx_off);
+            lemma_conns_set_map(old(self).connections@, self.connections@, c_idx as int, connection, new_rec);
+            assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                let r = (#[trigger] self.connections@[i]).1;
+                r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+            } by {
+                assert(old(self).connections@[i].0 == old(self).connections@[i].0);
+            };
+            assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                let cid = (#[trigger] self.accept_flight@[i]).0;
+                let fl = self.accept_flight@[i].1;
+                &&& self.engine_alive
+                &&& conns_to_map(self.connections@).dom().contains(cid)
+                &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                &&& fl.generation == self.engine_gen
+                &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                &&& fl.len >= 1
+                &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            } by {
+                assert(old(self).accept_flight@[i].0 == self.accept_flight@[i].0);
+            };
+            assert(self.spec_tx_buf(connection) =~= old(self).spec_tx_buf(connection) + bytes_ghost);
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Write {
+                connection,
+                offset,
+                bytes: bytes_val,
+            }));
+            assert(Self::spec_handler_respond(*old(self), *self, connection, generation, bytes_val));
+        }
+    }
+
+    fn handle_written(&mut self, connection: ConnId, count: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_socket_write(*old(self), *final(self), connection, count),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
+        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        let offset = self.connections[c_idx].1.tx_off;
+        let pending = self.connections[c_idx].1.tx_buf.len() - offset;
+        if count == 0 || count > pending {
+            self.fault(ConnectionFault::WriteExceedsBuffer {
+                connection,
+                requested: count,
+                available: pending,
+            });
+            return;
+        }
+        let chunk = copy_subrange(&self.connections[c_idx].1.tx_buf, offset, count);
+        let ghost old_rec = self.connections@[c_idx as int].1;
+        let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
+        entry.1.tx_off = offset + count;
+        let ghost new_rec = entry.1;
+        self.connections.set(c_idx, entry);
+        let ghost chunk_ghost = chunk;
+        self.outputs.push_back(Output::Flushed {
+            connection,
+            offset,
+            bytes: chunk,
+        });
+        proof {
+            assert(new_rec.state == ConnState::Open);
+            assert(new_rec.rx_buf@ =~= old_rec.rx_buf@);
+            assert(new_rec.rx_off == old_rec.rx_off);
+            assert(new_rec.tx_buf@ =~= old_rec.tx_buf@);
+            assert(new_rec.tx_off as int == offset as int + count as int);
+            lemma_conns_set_map(old(self).connections@, self.connections@, c_idx as int, connection, new_rec);
+            assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                let r = (#[trigger] self.connections@[i]).1;
+                r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+            } by {
+                assert(old(self).connections@[i].0 == old(self).connections@[i].0);
+            };
+            assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                let cid = (#[trigger] self.accept_flight@[i]).0;
+                let fl = self.accept_flight@[i].1;
+                &&& self.engine_alive
+                &&& conns_to_map(self.connections@).dom().contains(cid)
+                &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                &&& fl.generation == self.engine_gen
+                &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                &&& fl.len >= 1
+                &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            } by {
+                assert(old(self).accept_flight@[i].0 == self.accept_flight@[i].0);
+            };
+            assert(chunk_ghost@ =~= old(self).spec_tx_buf(connection).subrange(
+                offset as int,
+                offset as int + count as int,
+            ));
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Flushed {
+                connection,
+                offset,
+                bytes: chunk_ghost,
+            }));
+        }
+    }
+
+    fn handle_write_error(&mut self, connection: ConnId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_write_error(*old(self), *final(self), connection),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
+        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        if self.connections[c_idx].1.tx_off >= self.connections[c_idx].1.tx_buf.len() {
+            self.fault(ConnectionFault::NothingPendingToWrite(connection));
+            return;
+        }
+        // C2: never silently drop unwritten outbound bytes; close the connection instead.
+        let ghost old_rec = self.connections@[c_idx as int].1;
+        let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
+        entry.1.state = ConnState::Closed;
+        let ghost new_rec = entry.1;
+        self.connections.set(c_idx, entry);
+        flight_remove(&mut self.accept_flight, connection);
+        self.outputs.push_back(Output::Close { connection });
+        proof {
+            assert(new_rec.state == ConnState::Closed);
+            assert(new_rec.rx_buf@ =~= old_rec.rx_buf@);
+            assert(new_rec.rx_off == old_rec.rx_off);
+            assert(new_rec.tx_buf@ =~= old_rec.tx_buf@);
+            assert(new_rec.tx_off == old_rec.tx_off);
+            lemma_conns_set_map(old(self).connections@, self.connections@, c_idx as int, connection, new_rec);
+            assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                let r = (#[trigger] self.connections@[i]).1;
+                r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+            } by {
+                assert(old(self).connections@[i].0 == old(self).connections@[i].0);
+            };
+            assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                let cid = (#[trigger] self.accept_flight@[i]).0;
+                let fl = self.accept_flight@[i].1;
+                &&& self.engine_alive
+                &&& conns_to_map(self.connections@).dom().contains(cid)
+                &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                &&& fl.generation == self.engine_gen
+                &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                &&& fl.len >= 1
+                &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            } by {
+                lemma_flights_map_at(self.accept_flight@, i);
+                let cid = self.accept_flight@[i].0;
+                assert(cid != connection);
+                lemma_flights_dom_index(old(self).accept_flight@, cid);
+                let old_i = choose|old_i: int| 0 <= old_i < old(self).accept_flight@.len()
+                    && old(self).accept_flight@[old_i].0 == cid;
+                lemma_flights_map_at(old(self).accept_flight@, old_i);
+                assert(old(self).accept_flight@[old_i].0 == cid);
+            };
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Close { connection }));
+            assert(Self::spec_write_error(*old(self), *self, connection));
+        }
+    }
+
+    fn handle_close(&mut self, connection: ConnId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_close_conn(*old(self), *final(self), connection),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
+        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        };
+        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
+            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            return;
+        }
+        let ghost old_rec = self.connections@[c_idx as int].1;
+        let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
+        entry.1.state = ConnState::Closed;
+        let ghost new_rec = entry.1;
+        self.connections.set(c_idx, entry);
+        flight_remove(&mut self.accept_flight, connection);
+        self.outputs.push_back(Output::Close { connection });
+        proof {
+            assert(new_rec.state == ConnState::Closed);
+            assert(new_rec.rx_buf@ =~= old_rec.rx_buf@);
+            assert(new_rec.rx_off == old_rec.rx_off);
+            assert(new_rec.tx_buf@ =~= old_rec.tx_buf@);
+            assert(new_rec.tx_off == old_rec.tx_off);
+            lemma_conns_set_map(old(self).connections@, self.connections@, c_idx as int, connection, new_rec);
+            assert forall|i: int| 0 <= i < self.connections@.len() implies {
+                let r = (#[trigger] self.connections@[i]).1;
+                r.rx_off <= r.rx_buf@.len() && r.tx_off <= r.tx_buf@.len()
+            } by {
+                assert(old(self).connections@[i].0 == old(self).connections@[i].0);
+            };
+            assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                let cid = (#[trigger] self.accept_flight@[i]).0;
+                let fl = self.accept_flight@[i].1;
+                &&& self.engine_alive
+                &&& conns_to_map(self.connections@).dom().contains(cid)
+                &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+                &&& fl.generation == self.engine_gen
+                &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+                &&& fl.len >= 1
+                &&& fl.off as int + fl.len as int <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            } by {
+                lemma_flights_map_at(self.accept_flight@, i);
+                let cid = self.accept_flight@[i].0;
+                assert(cid != connection);
+                lemma_flights_dom_index(old(self).accept_flight@, cid);
+                let old_i = choose|old_i: int| 0 <= old_i < old(self).accept_flight@.len()
+                    && old(self).accept_flight@[old_i].0 == cid;
+                lemma_flights_map_at(old(self).accept_flight@, old_i);
+                assert(old(self).accept_flight@[old_i].0 == cid);
+            };
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Close { connection }));
+            assert(Self::spec_close_conn(*old(self), *self, connection));
+        }
+    }
+
+    fn handle_daemon_exec_start(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_daemon_exec_start(*old(self), *final(self)),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::AlreadyExecing);
+            return;
+        }
+        // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
+        self.execing = true;
+        self.exec_count = self.exec_count.saturating_add(1);
+        self.outputs.push_back(Output::ExecStarted {
+            exec_count: self.exec_count,
+        });
+    }
+
+    fn handle_daemon_exec_finish(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_daemon_exec_finish(*old(self), *final(self)),
+    {
+        if !self.execing {
+            self.fault(ConnectionFault::NotExecing);
+            return;
+        }
+        self.execing = false;
+        let ghost pre_out_len = old(self).outputs.view().len();
+        self.outputs.push_back(Output::ExecFinished {
+            exec_count: self.exec_count,
+        });
+
+        // Prompt the resumed daemon's OS backend to resume flushing any unwritten outbound bytes,
+        // in ascending `ConnId` order.
+        let n = self.connections.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n,
+                n == self.connections@.len(),
+                self.inv(),
+                !self.execing,
+                self.exec_count == old(self).exec_count,
+                self.listeners@ =~= old(self).listeners@,
+                self.connections@ =~= old(self).connections@,
+                self.engine_alive == old(self).engine_alive,
+                self.engine_gen == old(self).engine_gen,
+                self.loss_count == old(self).loss_count,
+                self.accept_flight@ =~= old(self).accept_flight@,
+                pre_out_len == old(self).outputs.view().len(),
+                self.outputs.view().len() > pre_out_len,
+                self.outputs.view().subrange(0, pre_out_len as int) =~= old(self).outputs.view(),
+                self.outputs.view()[pre_out_len as int]
+                    == (Output::ExecFinished { exec_count: old(self).exec_count }),
+                forall|k: int| pre_out_len + 1 <= k < self.outputs.view().len() ==>
+                    match #[trigger] self.outputs.view()[k] {
+                        Output::Write { connection, offset, bytes } =>
+                            old(self).spec_cstate(connection) == ConnState::Open
+                            && offset == old(self).spec_tx_off(connection)
+                            && bytes@ =~= old(self).spec_tx_buf(connection).subrange(
+                                offset as int,
+                                old(self).spec_tx_buf(connection).len() as int,
+                            )
+                            && bytes@.len() > 0,
+                        _ => false,
+                    },
+            decreases n - i,
+        {
+            let cid = self.connections[i].0;
+            let state = self.connections[i].1.state;
+            let tx_off = self.connections[i].1.tx_off;
+            let tx_len = self.connections[i].1.tx_buf.len();
+            if matches!(state, ConnState::Open) && tx_off < tx_len {
+                let pending_len = tx_len - tx_off;
+                let bytes = copy_subrange(&self.connections[i].1.tx_buf, tx_off, pending_len);
+                proof {
+                    lemma_conns_map_at(self.connections@, i as int);
+                }
+                let ghost prev_outs = self.outputs.view();
+                self.outputs.push_back(Output::Write {
+                    connection: cid,
+                    offset: tx_off,
+                    bytes,
+                });
+                proof {
+                    assert forall|k: int| pre_out_len + 1 <= k < self.outputs.view().len() implies
+                        match #[trigger] self.outputs.view()[k] {
+                            Output::Write { connection, offset, bytes } =>
+                                old(self).spec_cstate(connection) == ConnState::Open
+                                && offset == old(self).spec_tx_off(connection)
+                                && bytes@ =~= old(self).spec_tx_buf(connection).subrange(
+                                    offset as int,
+                                    old(self).spec_tx_buf(connection).len() as int,
+                                )
+                                && bytes@.len() > 0,
+                            _ => false,
+                        }
+                    by {
+                        if k < prev_outs.len() {
+                            assert(self.outputs.view()[k] == prev_outs[k]);
+                        }
+                    };
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn handle_lose_engine(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_lose_engine(*old(self), *final(self)),
+    {
+        if !self.engine_alive {
+            self.fault(ConnectionFault::EngineNotAlive);
+            return;
+        }
+        // C3: drop all engine in-flight accept state, preserve every daemon-held buffer and offset.
+        self.engine_alive = false;
+        self.loss_count = self.loss_count.saturating_add(1);
+        self.accept_flight.clear();
+        self.outputs.push_back(Output::EngineLost {
+            loss_count: self.loss_count,
+        });
+        proof {
+            assert forall|c: ConnId| !flights_to_map(self.accept_flight@).dom().contains(c) by {
+                lemma_flights_map_absent(self.accept_flight@, c);
+            };
+        }
+    }
+
+    fn handle_restart_engine(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_restart_engine(*old(self), *final(self)),
+    {
+        if self.engine_alive {
+            self.fault(ConnectionFault::EngineAlreadyAlive);
+            return;
+        }
+        // Since `!old(self).engine_alive`, `old(self).inv()` guarantees `accept_flight` is empty,
+        // so advancing `engine_gen` preserves `FlightInv` vacuously.
+        proof {
+            assert(self.accept_flight@.len() == 0) by {
+                if self.accept_flight@.len() > 0 {
+                    self.lemma_inv_flight_at(0);
+                    assert(self.engine_alive);
+                }
+            };
+        }
+        self.engine_alive = true;
+        self.engine_gen = self.engine_gen.saturating_add(1);
+        self.outputs.push_back(Output::EngineRestarted {
+            generation: self.engine_gen,
+        });
+        proof {
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::EngineRestarted {
+                generation: self.engine_gen,
+            }));
+        }
+    }
+}
+
+impl Machine for Connections {
+    type Input = Input;
+    type Output = Output;
+
+    open spec fn inv(&self) -> bool {
+        self.spec_inv()
+    }
+
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        Self::spec_next(pre, post, input)
+    }
+
+    fn take(&mut self, input: Self::Input) {
+        match input {
+            Input::Accept {
+                listener,
+                connection,
+            } => self.handle_accept(listener, connection),
+            Input::Connect {
+                connection,
+                address,
+            } => self.handle_connect(connection, address),
+            Input::Read { connection, bytes } => self.handle_read(connection, bytes),
+            Input::AcceptStart { connection, len } => self.handle_accept_start(connection, len),
+            Input::AcceptNeedMore {
+                connection,
+                generation,
+            } => self.handle_accept_need_more(connection, generation),
+            Input::AcceptCommit {
+                connection,
+                generation,
+                consumed,
+            } => self.handle_accept_commit(connection, generation, consumed),
+            Input::Respond {
+                connection,
+                generation,
+                bytes,
+            } => self.handle_respond(connection, generation, bytes),
+            Input::Written { connection, count } => self.handle_written(connection, count),
+            Input::WriteError { connection } => self.handle_write_error(connection),
+            Input::Close { connection } => self.handle_close(connection),
+            Input::DaemonExecStart => self.handle_daemon_exec_start(),
+            Input::DaemonExecFinish => self.handle_daemon_exec_finish(),
+            Input::LoseEngine => self.handle_lose_engine(),
+            Input::RestartEngine => self.handle_restart_engine(),
+        }
+    }
+
+    fn next(&mut self) -> Option<Self::Output> {
+        self.outputs.pop_front()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full Connections.tla ghost safety theorems (C1, C2, C3 & SurvivalAction)
+// ---------------------------------------------------------------------------
+
+/// Full observable `Connections.tla` state pairing [`Connections`] with the initial listener set
+/// (`Listeners`) and the accumulated observable byte streams (`delivered`, `written`).
+pub ghost struct ConnectionsModel {
+    pub state: Connections,
+    pub init_listeners: Set<ListenerId>,
+    pub delivered: Map<ConnId, Seq<u8>>,
+    pub written: Map<ConnId, Seq<u8>>,
+}
+
+/// Helper: total lookup into a byte-stream map defaulting to `Seq::empty()`.
+pub open spec fn spec_stream(m: Map<ConnId, Seq<u8>>, c: ConnId) -> Seq<u8> {
+    if m.dom().contains(c) {
+        m[c]
+    } else {
+        Seq::empty()
+    }
+}
+
+/// C1 (`C1_InboundOrder` in `ConnectionsSafety.tla`): for every connection `c`,
+/// `rx_off <= rx_buf.len()` and `delivered[c] == rx_buf[c][..rx_off[c]]`.
+pub open spec fn spec_c1_inbound_order(m: ConnectionsModel) -> bool {
+    forall|c: ConnId| {
+        &&& (m.state.spec_rx_off(c) as int) <= m.state.spec_rx_buf(c).len()
+        &&& spec_stream(m.delivered, c) == m.state.spec_delivered(c)
+    }
+}
+
+/// C2 (`C2_OutboundOrder` in `ConnectionsSafety.tla`): for every connection `c`,
+/// `tx_off <= tx_buf.len()` and `written[c] == tx_buf[c][..tx_off[c]]`.
+pub open spec fn spec_c2_outbound_order(m: ConnectionsModel) -> bool {
+    forall|c: ConnId| {
+        &&& (m.state.spec_tx_off(c) as int) <= m.state.spec_tx_buf(c).len()
+        &&& spec_stream(m.written, c) == m.state.spec_written(c)
+    }
+}
+
+/// C3 (`C3_ListenersKept` in `ConnectionsSafety.tla`): listeners never change from `Listeners`.
+pub open spec fn spec_c3_listeners_kept(m: ConnectionsModel) -> bool {
+    m.state.spec_listeners() == m.init_listeners
+}
+
+/// C3 (`SurvivalAction` in `ConnectionsSafety.tla`): daemon `exec` and engine loss/restart lose
+/// no listener, no open connection, and no received/queued bytes or offsets; `rx_buf` and `tx_buf`
+/// only grow by prefix extension across every transition.
+pub open spec fn spec_c3_survival(pre: Connections, post: Connections) -> bool {
+    &&& post.spec_listeners() == pre.spec_listeners()
+    &&& ((post.spec_execing() != pre.spec_execing() || post.spec_engine_alive() != pre.spec_engine_alive())
+        ==> Connections::spec_durable_unchanged(pre, post))
+    &&& forall|c: ConnId|
+        spec_is_prefix(pre.spec_rx_buf(c), post.spec_rx_buf(c))
+        && spec_is_prefix(pre.spec_tx_buf(c), post.spec_tx_buf(c))
+}
+
+/// Combined inductive invariant (`IndInv` in `ConnectionsInductive.tla`).
+pub open spec fn spec_model_inv(m: ConnectionsModel) -> bool {
+    &&& m.state.inv()
+    &&& spec_c1_inbound_order(m)
+    &&& spec_c2_outbound_order(m)
+    &&& spec_c3_listeners_kept(m)
+}
+
+/// Initial model predicate (`Init` in `Connections.tla`).
+pub open spec fn spec_model_init(m: ConnectionsModel) -> bool {
+    &&& m.state.inv()
+    &&& Connections::spec_init(m.state, m.init_listeners)
+    &&& m.delivered == Map::empty()
+    &&& m.written == Map::empty()
+}
+
+/// Model transition coupling `Connections::spec_next` with `delivered` and `written` accumulation.
+pub open spec fn spec_model_next(
+    pre: ConnectionsModel,
+    post: ConnectionsModel,
+    input: Input,
+) -> bool {
+    &&& post.init_listeners == pre.init_listeners
+    &&& post.state.inv()
+    &&& Connections::spec_next(pre.state, post.state, input)
+    &&& if Connections::spec_stutter_fault(pre.state, post.state) {
+        post.delivered == pre.delivered && post.written == pre.written
+    } else {
+        match input {
+            Input::AcceptCommit { connection, generation, consumed } => {
+                &&& Connections::spec_accept_commit(pre.state, post.state, connection, generation, consumed)
+                &&& {
+                    let off = pre.state.spec_rx_off(connection) as int;
+                    let chunk = pre.state.spec_rx_buf(connection).subrange(off, off + consumed as int);
+                    post.delivered == pre.delivered.insert(
+                        connection,
+                        spec_stream(pre.delivered, connection) + chunk,
+                    )
+                }
+                &&& post.written == pre.written
+            }
+            Input::Written { connection, count } => {
+                &&& Connections::spec_socket_write(pre.state, post.state, connection, count)
+                &&& post.delivered == pre.delivered
+                &&& {
+                    let off = pre.state.spec_tx_off(connection) as int;
+                    let chunk = pre.state.spec_tx_buf(connection).subrange(off, off + count as int);
+                    post.written == pre.written.insert(
+                        connection,
+                        spec_stream(pre.written, connection) + chunk,
+                    )
+                }
+            }
+            _ => post.delivered == pre.delivered && post.written == pre.written,
+        }
+    }
+}
+
+/// Initiation theorem (`Init => IndInv`, matching `ConnectionsProof.tla`).
+pub proof fn lemma_conn_init_implies_inv(m: ConnectionsModel)
+    requires
+        spec_model_init(m),
+    ensures
+        spec_model_inv(m),
+{
+    assert forall|c: ConnId|
+        (m.state.spec_rx_off(c) as int) <= m.state.spec_rx_buf(c).len()
+        && spec_stream(m.delivered, c) =~= m.state.spec_delivered(c)
+    by {};
+    assert forall|c: ConnId|
+        (m.state.spec_tx_off(c) as int) <= m.state.spec_tx_buf(c).len()
+        && spec_stream(m.written, c) =~= m.state.spec_written(c)
+    by {};
+}
+
+/// Safety implication (`IndInv => C1 /\ C2 /\ C3_ListenersKept`, matching `ConnectionsProof.tla`).
+pub proof fn lemma_conn_inv_implies_safety(m: ConnectionsModel)
+    requires
+        spec_model_inv(m),
+    ensures
+        spec_c1_inbound_order(m),
+        spec_c2_outbound_order(m),
+        spec_c3_listeners_kept(m),
+{
+}
+
+/// Helper lemma: concatenating `buf[off..off+n]` onto `buf[0..off]` yields `buf[0..off+n]`
+/// (`ConcatSubSeq` in `ConnectionsProof.tla`).
+proof fn lemma_concat_subrange(buf: Seq<u8>, off: int, n: int)
+    requires
+        0 <= off,
+        0 <= n,
+        off + n <= buf.len(),
+    ensures
+        buf.subrange(0, off) + buf.subrange(off, off + n) =~= buf.subrange(0, off + n),
+{
+}
+
+/// Direct C3 survival theorem on every `Connections::spec_next` step (`C3_Survival`).
+pub proof fn lemma_conn_step_c3_survival(pre: Connections, post: Connections, input: Input)
+    requires
+        pre.inv(),
+        post.inv(),
+        Connections::spec_next(pre, post, input),
+    ensures
+        spec_c3_survival(pre, post),
+{
+    assert forall|c: ConnId|
+        spec_is_prefix(pre.spec_rx_buf(c), post.spec_rx_buf(c))
+        && spec_is_prefix(pre.spec_tx_buf(c), post.spec_tx_buf(c))
+    by {
+        let rx0 = pre.spec_rx_buf(c);
+        let tx0 = pre.spec_tx_buf(c);
+        assert(rx0.subrange(0, rx0.len() as int) =~= rx0);
+        assert(tx0.subrange(0, tx0.len() as int) =~= tx0);
+        if Connections::spec_stutter_fault(pre, post) {
+            assert(Connections::spec_conn_unchanged(pre, post, c));
+        } else {
+            match input {
+                Input::Accept { connection, .. }
+                | Input::Connect { connection, .. }
+                | Input::AcceptCommit { connection, .. }
+                | Input::Written { connection, .. }
+                | Input::WriteError { connection }
+                | Input::Close { connection } => {
+                    if c != connection {
+                        assert(Connections::spec_conn_unchanged(pre, post, c));
+                    }
+                }
+                Input::Read { connection, bytes } => {
+                    if c == connection {
+                        assert((rx0 + bytes@).subrange(0, rx0.len() as int) =~= rx0);
+                    } else {
+                        assert(Connections::spec_conn_unchanged(pre, post, c));
+                    }
+                }
+                Input::Respond { connection, bytes, .. } => {
+                    if bytes@.len() == 0 {
+                        assert(Connections::spec_conn_unchanged(pre, post, c));
+                    } else if c == connection {
+                        assert((tx0 + bytes@).subrange(0, tx0.len() as int) =~= tx0);
+                    } else {
+                        assert(Connections::spec_conn_unchanged(pre, post, c));
+                    }
+                }
+                Input::AcceptStart { .. }
+                | Input::AcceptNeedMore { .. }
+                | Input::DaemonExecStart
+                | Input::DaemonExecFinish
+                | Input::LoseEngine
+                | Input::RestartEngine => {
+                    assert(Connections::spec_conn_unchanged(pre, post, c));
+                }
+            }
+        }
+    };
+}
+
+/// Inductive step theorem (`IndInv /\ Next => IndInv' /\ C3_Survival`, matching `ConnectionsStep.tla`).
+pub proof fn lemma_conn_next_preserves_inv(
+    pre: ConnectionsModel,
+    post: ConnectionsModel,
+    input: Input,
+)
+    requires
+        spec_model_inv(pre),
+        spec_model_next(pre, post, input),
+    ensures
+        spec_model_inv(post),
+        spec_c3_survival(pre.state, post.state),
+{
+    lemma_conn_step_c3_survival(pre.state, post.state, input);
+
+    // Every connection satisfies `rx_off <= rx_buf.len()` and `tx_off <= tx_buf.len()` by `post.state.inv()`.
+    assert forall|c: ConnId|
+        (post.state.spec_rx_off(c) as int) <= post.state.spec_rx_buf(c).len()
+        && (post.state.spec_tx_off(c) as int) <= post.state.spec_tx_buf(c).len()
+    by {
+        if conns_to_map(post.state.connections@).dom().contains(c) {
+            lemma_conns_dom_index(post.state.connections@, c);
+            let idx = choose|idx: int| 0 <= idx < post.state.connections@.len()
+                && post.state.connections@[idx].0 == c;
+            lemma_conns_map_at(post.state.connections@, idx);
+            post.state.lemma_inv_conn_at(idx);
+        }
+    };
+
+    // C1 (`delivered[c] == rx_buf[c][..rx_off[c]]`) and C2 (`written[c] == tx_buf[c][..tx_off[c]]`).
+    assert forall|c: ConnId| spec_stream(post.delivered, c) == post.state.spec_delivered(c) by {
+        assert(spec_stream(pre.delivered, c) == pre.state.spec_delivered(c));
+        if Connections::spec_stutter_fault(pre.state, post.state) {
+            assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+        } else {
+            match input {
+                Input::AcceptCommit { connection, consumed, .. } => {
+                    if c == connection {
+                        let off = pre.state.spec_rx_off(c) as int;
+                        let chunk = pre.state.spec_rx_buf(c).subrange(off, off + consumed as int);
+                        lemma_concat_subrange(pre.state.spec_rx_buf(c), off, consumed as int);
+                        assert(post.delivered.dom().contains(c));
+                        assert(spec_stream(post.delivered, c) =~= spec_stream(pre.delivered, c) + chunk);
+                        assert(post.state.spec_delivered(c)
+                            =~= pre.state.spec_rx_buf(c).subrange(0, off + consumed as int));
+                        assert(spec_stream(post.delivered, c) =~= post.state.spec_delivered(c));
+                    } else {
+                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                        assert(spec_stream(post.delivered, c) == spec_stream(pre.delivered, c));
+                    }
+                }
+                Input::Read { connection, bytes } => {
+                    if c == connection {
+                        let off = pre.state.spec_rx_off(c) as int;
+                        assert((pre.state.spec_rx_buf(c) + bytes@).subrange(0, off)
+                            =~= pre.state.spec_rx_buf(c).subrange(0, off));
+                    } else {
+                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                    }
+                }
+                Input::Accept { connection, .. }
+                | Input::Connect { connection, .. }
+                | Input::Written { connection, .. }
+                | Input::WriteError { connection }
+                | Input::Close { connection } => {
+                    if c != connection {
+                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                    }
+                }
+                Input::Respond { connection, bytes, .. } => {
+                    if bytes@.len() == 0 || c != connection {
+                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                    }
+                }
+                Input::AcceptStart { .. }
+                | Input::AcceptNeedMore { .. }
+                | Input::DaemonExecStart
+                | Input::DaemonExecFinish
+                | Input::LoseEngine
+                | Input::RestartEngine => {
+                    assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                }
+            }
+        }
+    };
+
+    assert forall|c: ConnId| spec_stream(post.written, c) == post.state.spec_written(c) by {
+        assert(spec_stream(pre.written, c) == pre.state.spec_written(c));
+        if Connections::spec_stutter_fault(pre.state, post.state) {
+            assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+        } else {
+            match input {
+                Input::Written { connection, count } => {
+                    if c == connection {
+                        let off = pre.state.spec_tx_off(c) as int;
+                        let chunk = pre.state.spec_tx_buf(c).subrange(off, off + count as int);
+                        lemma_concat_subrange(pre.state.spec_tx_buf(c), off, count as int);
+                        assert(post.written.dom().contains(c));
+                        assert(spec_stream(post.written, c) =~= spec_stream(pre.written, c) + chunk);
+                        assert(post.state.spec_written(c)
+                            =~= pre.state.spec_tx_buf(c).subrange(0, off + count as int));
+                        assert(spec_stream(post.written, c) =~= post.state.spec_written(c));
+                    } else {
+                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                        assert(spec_stream(post.written, c) == spec_stream(pre.written, c));
+                    }
+                }
+                Input::Respond { connection, bytes, .. } => {
+                    if bytes@.len() == 0 {
+                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                    } else if c == connection {
+                        let off = pre.state.spec_tx_off(c) as int;
+                        assert((pre.state.spec_tx_buf(c) + bytes@).subrange(0, off)
+                            =~= pre.state.spec_tx_buf(c).subrange(0, off));
+                    } else {
+                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                    }
+                }
+                Input::Accept { connection, .. }
+                | Input::Connect { connection, .. }
+                | Input::Read { connection, .. }
+                | Input::AcceptCommit { connection, .. }
+                | Input::WriteError { connection }
+                | Input::Close { connection } => {
+                    if c != connection {
+                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                    }
+                }
+                Input::AcceptStart { .. }
+                | Input::AcceptNeedMore { .. }
+                | Input::DaemonExecStart
+                | Input::DaemonExecFinish
+                | Input::LoseEngine
+                | Input::RestartEngine => {
+                    assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+                }
+            }
+        }
+    };
+}
+
+/// C2 write-error safety theorem: on a non-faulting `WriteError`, the connection transitions to
+/// `Closed` without advancing `tx_off` (no unwritten bytes are silently dropped).
+pub proof fn lemma_conn_write_error_closes_without_drop(
+    pre: Connections,
+    post: Connections,
+    connection: ConnId,
+)
+    requires
+        Connections::spec_write_error(pre, post, connection),
+    ensures
+        post.spec_cstate(connection) == ConnState::Closed,
+        post.spec_tx_off(connection) == pre.spec_tx_off(connection),
+        post.spec_written(connection) =~= pre.spec_written(connection),
+        post.spec_flight(connection).is_none(),
+{
+}
+
+} // verus!
+
+// ---------------------------------------------------------------------------
+// Plain-Rust Display/Error, ListenerSet interop, and HandoffSnapshot boundary
+// (outside `verus!`, zero `external_body`)
+// ---------------------------------------------------------------------------
+
+impl fmt::Display for ConnectionFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExecInProgress => f.write_str("daemon exec handover in progress"),
+            Self::UnknownListener(id) => write!(f, "unknown listener {id}"),
+            Self::ConnectionAlreadyUsed(id) => write!(f, "connection {id} already used"),
+            Self::ConnectionNotOpen(id) => write!(f, "connection {id} is not open"),
+            Self::EngineNotAlive => f.write_str("engine is not alive"),
+            Self::AcceptAlreadyInFlight(id) => {
+                write!(f, "connection {id} already has an accept in flight")
+            }
+            Self::EmptyAccept(id) => write!(f, "connection {id} accept requested zero bytes"),
+            Self::NoAcceptInFlight(id) => write!(f, "connection {id} has no accept in flight"),
+            Self::StaleGeneration {
+                connection,
+                expected,
+                found,
+            } => write!(
+                f,
+                "stale engine generation on connection {connection}: expected {expected}, found {found}"
+            ),
+            Self::AcceptOffsetMismatch {
+                connection,
+                expected,
+                found,
+            } => write!(
+                f,
+                "accept offset mismatch on connection {connection}: expected {expected}, found {found}"
+            ),
+            Self::AcceptExceedsBuffer {
+                connection,
+                requested,
+                available,
+            } => write!(
+                f,
+                "accept on connection {connection} requested {requested} bytes with only {available} available"
+            ),
+            Self::WriteExceedsBuffer {
+                connection,
+                requested,
+                available,
+            } => write!(
+                f,
+                "socket write on connection {connection} reported {requested} bytes with only {available} pending"
+            ),
+            Self::NothingPendingToWrite(id) => {
+                write!(f, "write error on connection {id} with no pending bytes")
+            }
+            Self::AlreadyExecing => f.write_str("daemon exec already in progress"),
+            Self::NotExecing => f.write_str("daemon exec is not in progress"),
+            Self::EngineAlreadyAlive => f.write_str("engine is already alive"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectionFault {}
+
+impl ListenerSet {
+    /// Iterates over active listener identifiers in ascending order.
+    pub fn iter(&self) -> core::slice::Iter<'_, ListenerId> {
+        self.items.iter()
+    }
+
+    /// Returns whether `listener` is active in this set.
+    pub fn contains(&self, listener: &ListenerId) -> bool {
+        self.items.binary_search(listener).is_ok()
+    }
+}
+
+impl PartialEq<BTreeSet<ListenerId>> for ListenerSet {
+    fn eq(&self, other: &BTreeSet<ListenerId>) -> bool {
+        self.items.len() == other.len() && self.items.iter().eq(other.iter())
+    }
+}
+
+impl PartialEq<&BTreeSet<ListenerId>> for ListenerSet {
+    fn eq(&self, other: &&BTreeSet<ListenerId>) -> bool {
+        *self == **other
+    }
+}
+
+impl PartialEq<ListenerSet> for BTreeSet<ListenerId> {
+    fn eq(&self, other: &ListenerSet) -> bool {
+        other == self
+    }
+}
+
+impl PartialEq<&ListenerSet> for ListenerSet {
+    fn eq(&self, other: &&ListenerSet) -> bool {
+        self == *other
+    }
+}
+
+impl<'a> IntoIterator for &'a ListenerSet {
+    type Item = &'a ListenerId;
+    type IntoIter = core::slice::Iter<'a, ListenerId>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl IntoIterator for ListenerSet {
+    type Item = ListenerId;
+    type IntoIter = std::vec::IntoIter<ListenerId>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
+/// Durable daemon state serialized across in-place `exec` handovers (C3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffSnapshot {
+    pub listeners: Vec<ListenerId>,
+    pub connections: BTreeMap<ConnId, ConnectionRecord>,
+    pub exec_count: u64,
+    pub engine_alive: bool,
+    pub engine_gen: EngineGen,
+    pub loss_count: u64,
+}
+
+impl Connections {
+    /// Creates a new `Connections` machine with the initial active `listeners` (`Init` in
+    /// `Connections.tla`).
+    pub fn new(listeners: impl IntoIterator<Item = ListenerId>) -> Self {
+        Self::from_listeners(listeners.into_iter().collect())
+    }
+
+    /// Captures the daemon's durable state for an in-place `exec` handover.
+    pub fn snapshot(&self) -> HandoffSnapshot {
+        HandoffSnapshot {
+            listeners: self.listeners.clone(),
+            connections: self.connections.iter().cloned().collect(),
+            exec_count: self.exec_count,
+            engine_alive: self.engine_alive,
+            engine_gen: self.engine_gen,
+            loss_count: self.loss_count,
+        }
+    }
+
+    /// Restores the machine in the new daemon image during `exec` handover (`execing = true`),
+    /// ready for [`Input::DaemonExecFinish`].
+    pub fn restore(snapshot: HandoffSnapshot) -> Self {
+        Self::restore_entries(
+            snapshot.listeners,
+            snapshot.connections.into_iter().collect(),
+            snapshot.exec_count,
+            snapshot.engine_alive,
+            snapshot.engine_gen,
+            snapshot.loss_count,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{drain, replay};
+
+    /// C1: inbound bytes are delivered to `Handler::accept` in order, exactly once, even when
+    /// partial reads trigger `AcceptNeedMore` before a full request completes.
+    #[test]
+    fn c1_inbound_bytes_delivered_in_order_once() {
+        let mut machine = Connections::new([1]);
+        machine.take(Input::Accept {
+            listener: 1,
+            connection: 10,
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Accepted {
+                listener: 1,
+                connection: 10,
+            }]
+        );
+
+        // Partial HTTP request arrives.
+        machine.take(Input::Read {
+            connection: 10,
+            bytes: b"GET /he".to_vec(),
+        });
+        machine.take(Input::AcceptStart {
+            connection: 10,
+            len: 7,
+        });
+        machine.take(Input::AcceptNeedMore {
+            connection: 10,
+            generation: 0,
+        });
+        assert!(drain(&mut machine).is_empty());
+        assert_eq!(machine.rx_off(10), 0);
+        assert_eq!(machine.unread(10), b"GET /he");
+
+        // Remainder of first request plus start of second pipelined request arrives.
+        machine.take(Input::Read {
+            connection: 10,
+            bytes: b"alth HTTP/1.1\r\n\r\nGET /v1".to_vec(),
+        });
+        assert_eq!(machine.unread(10).len(), 31);
+        machine.take(Input::AcceptStart {
+            connection: 10,
+            len: 31,
+        });
+        machine.take(Input::AcceptCommit {
+            connection: 10,
+            generation: 0,
+            consumed: 24,
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Delivered {
+                connection: 10,
+                offset: 0,
+                bytes: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
+            }]
+        );
+        assert_eq!(machine.delivered(10), b"GET /health HTTP/1.1\r\n\r\n");
+        assert_eq!(machine.unread(10), b"GET /v1");
+        assert!(machine.invariants_hold());
+    }
+
+    /// C2: outbound bytes are written in order, and a write error closes the connection rather
+    /// than silently advancing `tx_off`.
+    #[test]
+    fn c2_outbound_order_and_write_error_closes_connection() {
+        let mut machine = Connections::new([1]);
+        machine.take(Input::Connect {
+            connection: 7,
+            address: "127.0.0.1:2379".to_owned(),
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Connect {
+                connection: 7,
+                address: "127.0.0.1:2379".to_owned(),
+            }]
+        );
+
+        machine.take(Input::Respond {
+            connection: 7,
+            generation: 0,
+            bytes: b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(),
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Write {
+                connection: 7,
+                offset: 0,
+                bytes: b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(),
+            }]
+        );
+
+        // Partial OS socket write flushes only the prefix.
+        machine.take(Input::Written {
+            connection: 7,
+            count: 19,
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Flushed {
+                connection: 7,
+                offset: 0,
+                bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+            }]
+        );
+        assert_eq!(machine.written(7), b"HTTP/1.1 200 OK\r\n\r\n");
+        assert_eq!(machine.pending_write(7), b"hello");
+
+        // Write error on the remaining 5 bytes must close the connection, NOT advance `tx_off`.
+        machine.take(Input::WriteError { connection: 7 });
+        assert_eq!(drain(&mut machine), vec![Output::Close { connection: 7 }]);
+        assert_eq!(machine.state(7), ConnState::Closed);
+        assert_eq!(machine.tx_off(7), 19);
+        assert_eq!(machine.written(7), b"HTTP/1.1 200 OK\r\n\r\n");
+        assert!(machine.invariants_hold());
+    }
+
+    /// C3: daemon `exec` preserves listeners, open connections, received bytes, and queued
+    /// outbound bytes, and refuses mutating operations mid-exec.
+    #[test]
+    fn c3_daemon_exec_preserves_listeners_connections_and_buffers() {
+        let mut machine = Connections::new([1, 2]);
+        machine.take(Input::Accept {
+            listener: 1,
+            connection: 42,
+        });
+        machine.take(Input::Read {
+            connection: 42,
+            bytes: b"POST /v1/chat/completions".to_vec(),
+        });
+        machine.take(Input::Respond {
+            connection: 42,
+            generation: 0,
+            bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+        });
+        let _ = drain(&mut machine);
+
+        machine.take(Input::DaemonExecStart);
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::ExecStarted { exec_count: 1 }]
+        );
+
+        // Operations while execing are refused without mutating state.
+        machine.take(Input::Read {
+            connection: 42,
+            bytes: b"extra".to_vec(),
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Fault(ConnectionFault::ExecInProgress)]
+        );
+        assert_eq!(machine.rx_buf(42), b"POST /v1/chat/completions");
+
+        // Snapshot and restore in the new daemon image.
+        let snapshot = machine.snapshot();
+        let mut resumed = Connections::restore(snapshot);
+        assert!(resumed.execing());
+        resumed.take(Input::DaemonExecFinish);
+        assert_eq!(
+            drain(&mut resumed),
+            vec![
+                Output::ExecFinished { exec_count: 1 },
+                Output::Write {
+                    connection: 42,
+                    offset: 0,
+                    bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+                },
+            ]
+        );
+        assert_eq!(resumed.listeners(), &BTreeSet::from([1, 2]));
+        assert_eq!(resumed.state(42), ConnState::Open);
+        assert_eq!(resumed.unread(42), b"POST /v1/chat/completions");
+        assert_eq!(resumed.pending_write(42), b"HTTP/1.1 200 OK\r\n\r\n");
+        assert!(resumed.invariants_hold());
+    }
+
+    /// C3 + stale commit rejection: losing the engine clears in-flight accepts, preserves all
+    /// daemon buffers and offsets, refuses stale commits/responses from the dead generation, and
+    /// allows the restarted engine generation to consume the remaining bytes exactly once.
+    #[test]
+    fn c3_engine_loss_preserves_bytes_and_rejects_stale_generation() {
+        let mut machine = Connections::new([1]);
+        machine.take(Input::Accept {
+            listener: 1,
+            connection: 9,
+        });
+        machine.take(Input::Read {
+            connection: 9,
+            bytes: b"abcdef".to_vec(),
+        });
+        machine.take(Input::AcceptStart {
+            connection: 9,
+            len: 3,
+        });
+        machine.take(Input::AcceptCommit {
+            connection: 9,
+            generation: 0,
+            consumed: 3,
+        });
+        // Start a second accept that is in flight when the engine dies.
+        machine.take(Input::AcceptStart {
+            connection: 9,
+            len: 3,
+        });
+        let _ = drain(&mut machine);
+        assert!(machine.accept_flight(9).is_some());
+
+        // Engine dies mid-accept.
+        machine.take(Input::LoseEngine);
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::EngineLost { loss_count: 1 }]
+        );
+        assert!(machine.accept_flight(9).is_none());
+        assert_eq!(machine.state(9), ConnState::Open);
+        assert_eq!(machine.rx_off(9), 3);
+        assert_eq!(machine.unread(9), b"def");
+
+        // Stale commit while dead is rejected.
+        machine.take(Input::AcceptCommit {
+            connection: 9,
+            generation: 0,
+            consumed: 3,
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Fault(ConnectionFault::EngineNotAlive)]
+        );
+
+        // Engine restarts at generation 1.
+        machine.take(Input::RestartEngine);
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::EngineRestarted { generation: 1 }]
+        );
+
+        // New engine starts accept on unread "def".
+        machine.take(Input::AcceptStart {
+            connection: 9,
+            len: 3,
+        });
+
+        // Stale commit and stale respond from generation 0 are refused; state is untouched.
+        machine.take(Input::AcceptCommit {
+            connection: 9,
+            generation: 0,
+            consumed: 3,
+        });
+        machine.take(Input::Respond {
+            connection: 9,
+            generation: 0,
+            bytes: b"stale".to_vec(),
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![
+                Output::Fault(ConnectionFault::StaleGeneration {
+                    connection: 9,
+                    expected: 1,
+                    found: 0,
+                }),
+                Output::Fault(ConnectionFault::StaleGeneration {
+                    connection: 9,
+                    expected: 1,
+                    found: 0,
+                }),
+            ]
+        );
+        assert_eq!(machine.rx_off(9), 3);
+        assert!(machine.tx_buf(9).is_empty());
+
+        // Generation 1 commits cleanly.
+        machine.take(Input::AcceptCommit {
+            connection: 9,
+            generation: 1,
+            consumed: 3,
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Delivered {
+                connection: 9,
+                offset: 3,
+                bytes: b"def".to_vec(),
+            }]
+        );
+        assert_eq!(machine.delivered(9), b"abcdef");
+        assert!(machine.invariants_hold());
+    }
+
+    /// Property test across interleaved lifecycle, exec, and multi-loss transitions verifying
+    /// C1 (`delivered == rx_buf[..rx_off]`), C2 (`written == tx_buf[..tx_off]`), C3
+    /// (`SurvivalAction` prefix monotonicity and listener/connection preservation), and
+    /// deterministic `machine::replay`.
+    #[test]
+    fn c1_c2_c3_properties_and_deterministic_replay() {
+        let initial_listeners = BTreeSet::from([1, 2]);
+        let mut machine = Connections::new(initial_listeners.iter().copied());
+        let mut obs_delivered: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
+        let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
+        let mut trace = Vec::new();
+
+        let inputs = vec![
+            Input::Accept {
+                listener: 1,
+                connection: 1,
+            },
+            Input::Accept {
+                listener: 2,
+                connection: 2,
+            },
+            Input::Read {
+                connection: 1,
+                bytes: b"part1-".to_vec(),
+            },
+            Input::AcceptStart {
+                connection: 1,
+                len: 6,
+            },
+            Input::DaemonExecStart,
+            Input::DaemonExecFinish,
+            Input::AcceptCommit {
+                connection: 1,
+                generation: 0,
+                consumed: 4,
+            },
+            Input::Read {
+                connection: 1,
+                bytes: b"part2".to_vec(),
+            },
+            Input::Respond {
+                connection: 1,
+                generation: 0,
+                bytes: b"resp1".to_vec(),
+            },
+            Input::Written {
+                connection: 1,
+                count: 2,
+            },
+            Input::AcceptStart {
+                connection: 1,
+                len: 7,
+            },
+            Input::LoseEngine,
+            Input::AcceptCommit {
+                connection: 1,
+                generation: 0,
+                consumed: 7,
+            },
+            Input::RestartEngine,
+            Input::AcceptStart {
+                connection: 1,
+                len: 7,
+            },
+            Input::AcceptCommit {
+                connection: 1,
+                generation: 0,
+                consumed: 7,
+            },
+            Input::AcceptCommit {
+                connection: 1,
+                generation: 1,
+                consumed: 7,
+            },
+            Input::Respond {
+                connection: 1,
+                generation: 1,
+                bytes: b"-resp2".to_vec(),
+            },
+            Input::DaemonExecStart,
+            Input::DaemonExecFinish,
+            Input::Written {
+                connection: 1,
+                count: 9,
+            },
+            Input::Respond {
+                connection: 2,
+                generation: 1,
+                bytes: b"boom".to_vec(),
+            },
+            Input::WriteError { connection: 2 },
+            Input::Close { connection: 1 },
+        ];
+
+        for input in inputs {
+            let pre_execing = machine.execing();
+            let pre_alive = machine.engine_alive();
+            let pre_listeners = machine.listeners().clone();
+            let pre_c1 = (
+                machine.state(1),
+                machine.rx_buf(1).to_vec(),
+                machine.rx_off(1),
+                machine.tx_buf(1).to_vec(),
+                machine.tx_off(1),
+            );
+            let pre_c2 = (
+                machine.state(2),
+                machine.rx_buf(2).to_vec(),
+                machine.rx_off(2),
+                machine.tx_buf(2).to_vec(),
+                machine.tx_off(2),
+            );
+
+            machine.take(input.clone());
+            let outputs = drain(&mut machine);
+
+            for out in &outputs {
+                match out {
+                    Output::Delivered {
+                        connection, bytes, ..
+                    } => {
+                        obs_delivered
+                            .entry(*connection)
+                            .or_default()
+                            .extend_from_slice(bytes);
+                    }
+                    Output::Flushed {
+                        connection, bytes, ..
+                    } => {
+                        obs_written
+                            .entry(*connection)
+                            .or_default()
+                            .extend_from_slice(bytes);
+                    }
+                    _ => {}
+                }
+            }
+
+            // C1 & C2 invariants hold after every single step.
+            assert!(machine.invariants_hold());
+            for c in [1, 2] {
+                assert_eq!(
+                    obs_delivered.get(&c).map(Vec::as_slice).unwrap_or(&[]),
+                    machine.delivered(c),
+                    "C1 violated on conn {c}"
+                );
+                assert_eq!(
+                    obs_written.get(&c).map(Vec::as_slice).unwrap_or(&[]),
+                    machine.written(c),
+                    "C2 violated on conn {c}"
+                );
+            }
+
+            // C3_ListenersKept & C3_Survival hold across every transition.
+            assert_eq!(machine.listeners(), &initial_listeners);
+            assert!(machine.rx_buf(1).starts_with(&pre_c1.1));
+            assert!(machine.tx_buf(1).starts_with(&pre_c1.3));
+            assert!(machine.rx_buf(2).starts_with(&pre_c2.1));
+            assert!(machine.tx_buf(2).starts_with(&pre_c2.3));
+            if machine.execing() != pre_execing || machine.engine_alive() != pre_alive {
+                assert_eq!(machine.listeners(), &pre_listeners);
+                assert_eq!(
+                    (
+                        machine.state(1),
+                        machine.rx_buf(1).to_vec(),
+                        machine.rx_off(1),
+                        machine.tx_buf(1).to_vec(),
+                        machine.tx_off(1),
+                    ),
+                    pre_c1
+                );
+                assert_eq!(
+                    (
+                        machine.state(2),
+                        machine.rx_buf(2).to_vec(),
+                        machine.rx_off(2),
+                        machine.tx_buf(2).to_vec(),
+                        machine.tx_off(2),
+                    ),
+                    pre_c2
+                );
+            }
+
+            trace.push((input, outputs));
+        }
+
+        assert_eq!(obs_delivered[&1], b"part1-part2");
+        assert_eq!(obs_written[&1], b"resp1-resp2");
+        assert_eq!(machine.state(2), ConnState::Closed);
+
+        // Deterministic replay produces identical outputs at every step.
+        let mut replayed = Connections::new(initial_listeners);
+        assert_eq!(replay(&mut replayed, trace), Ok(()));
+    }
+}

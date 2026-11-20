@@ -1,10 +1,10 @@
 //! The model: open, declare, next, forward.
 
-use qwen3_vl::{VisionConfig, VisionTower};
-use uniserve::nn::{
+use layers::nn::{
     Embedding, GatedDeltaNet, Head, Heads, Pipeline, RmsNorm, Rotary, SparseMoe, sample,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
+use qwen3_vl::{VisionConfig, VisionTower};
 
 use crate::attention::GatedAttention;
 use crate::config::{Config, LayerType, TextConfig};
@@ -57,6 +57,7 @@ impl DecoderLayer {
         let mixer = match kind {
             LayerType::FullAttention => Mixer::Attention(GatedAttention::new(
                 weights.at("self_attn"),
+                config.hidden_size,
                 mesh,
                 Heads {
                     heads: config.num_attention_heads,
@@ -69,15 +70,21 @@ impl DecoderLayer {
             LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
                 config.gated_delta(),
                 weights.at("linear_attn"),
+                config.hidden_size,
                 mesh,
             )?),
         };
 
         Ok(Self {
-            input_layernorm: RmsNorm::centred(weights.at("input_layernorm"), eps)?,
+            input_layernorm: RmsNorm::centred(
+                weights.at("input_layernorm"),
+                config.hidden_size,
+                eps,
+            )?,
             mixer,
             post_attention_layernorm: RmsNorm::centred(
                 weights.at("post_attention_layernorm"),
+                config.hidden_size,
                 eps,
             )?,
             mlp: sparse_moe(config, weights.at("mlp"), mesh, block)?,
@@ -198,7 +205,8 @@ impl Model for Qwen36 {
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
         let text = &config.text_config;
-        let weights = checkpoint.weights().at("model").at("language_model");
+        let dtype = text.dtype();
+        let weights = checkpoint.weights(dtype).at("model").at("language_model");
         text.validate()?;
 
         // A recurrent scan reads every row of a request in order, so no member of a sequence
@@ -232,24 +240,29 @@ impl Model for Qwen36 {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed_tokens =
-            Embedding::vocab_parallel(weights.at("embed_tokens"), text.vocab_size, mesh.tensor)?;
+        let embed_tokens = Embedding::vocab_parallel(
+            weights.at("embed_tokens"),
+            text.vocab_size,
+            text.hidden_size,
+            mesh.tensor,
+        )?;
 
         // A tied head reads the embedding table.
         let head = match text.tie_word_embeddings {
             true => weights.at("embed_tokens"),
-            false => checkpoint.weights().at("lm_head"),
+            false => checkpoint.weights(dtype).at("lm_head"),
         };
         let element = embed_tokens.dtype().size();
 
         let vision = VisionConfig::read(checkpoint, "config.json")?;
         let image_bytes = vision.out_hidden * element;
-        let visual = VisionTower::new(vision, &checkpoint.weights().at("model").at("visual"))?;
+        let visual =
+            VisionTower::new(vision, &checkpoint.weights(dtype).at("model").at("visual"))?;
         let (rotary, mrope) = text.rotaries()?;
 
         Ok(Self {
-            lm_head: Head::vocab_parallel(head, text.vocab_size, mesh.tensor)?,
-            norm: RmsNorm::centred(weights.at("norm"), text.rms_norm_eps)?,
+            lm_head: Head::vocab_parallel(head, text.hidden_size, text.vocab_size, mesh.tensor)?,
+            norm: RmsNorm::centred(weights.at("norm"), text.hidden_size, text.rms_norm_eps)?,
             rotary,
             mrope,
             visual,

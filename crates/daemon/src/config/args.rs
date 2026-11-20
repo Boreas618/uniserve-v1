@@ -276,7 +276,7 @@ mod tests {
     /// model family it configures.
     #[test]
     fn printing_round_trips() {
-        use crate::test_support::{CHAT, VIDEO};
+        use crate::config::ModelKind;
 
         let (config, _) = parse(&package(
             "served_model_name = \"served\"\nhosts = [\"rank-0\", \"rank-1\"]\n\
@@ -289,18 +289,25 @@ mod tests {
         let (reread, _) = parse(&text).unwrap();
         assert_eq!(reread, config, "{text}");
 
-        for (family, body) in [
-            (CHAT, "[chat_config]\nreasoning_parser = \"none\"\n"),
-            (VIDEO, "[video_config]\nmax_seconds = 5\n"),
+        for (kind, label, body) in [
+            (
+                ModelKind::Chat,
+                "chat",
+                "[chat_config]\nreasoning_parser = \"none\"\n",
+            ),
+            (
+                ModelKind::Video,
+                "video",
+                "[video_config]\nmax_seconds = 5\n",
+            ),
         ] {
-            let description = &crate::test_support::test_model(family).family;
             let (config, stated) = parse(&package(body)).unwrap();
             validate(&config, &stated).unwrap();
-            refuse_foreign_options(&stated, description).unwrap();
+            refuse_foreign_options(&stated, kind, label).unwrap();
             let (reread, stated) = parse(&printed(&config).unwrap()).unwrap();
             assert_eq!(reread, config);
             validate(&reread, &stated).unwrap();
-            refuse_foreign_options(&stated, description).unwrap();
+            refuse_foreign_options(&stated, kind, label).unwrap();
         }
     }
 
@@ -531,31 +538,30 @@ mod tests {
     /// unstated defaults never are.
     #[test]
     fn options_of_another_family_are_refused() {
-        let chat_family = crate::test_support::test_model(crate::test_support::CHAT).family;
-        let video_family = crate::test_support::test_model(crate::test_support::VIDEO).family;
+        use crate::config::ModelKind;
 
         let (_, defaults) = parse(&package("")).unwrap();
-        for description in [&chat_family, &video_family] {
-            assert!(refuse_foreign_options(&defaults, description).is_ok());
+        for kind in [ModelKind::Chat, ModelKind::Video] {
+            assert!(refuse_foreign_options(&defaults, kind, "model").is_ok());
         }
-        let refused = |body: &str, description| {
+        let refused = |body: &str, kind| {
             let (_, stated) = parse(&package(body)).unwrap();
-            refuse_foreign_options(&stated, description).is_err()
+            refuse_foreign_options(&stated, kind, "model").is_err()
         };
         let video = "[video_config]\nmax_seconds = 5\n";
         let chat = "[chat_config]\nreasoning_parser = \"none\"\n";
-        assert!(refused(video, &chat_family));
-        assert!(!refused(video, &video_family));
-        assert!(refused(chat, &video_family));
-        assert!(!refused(chat, &chat_family));
+        assert!(refused(video, ModelKind::Chat));
+        assert!(!refused(video, ModelKind::Video));
+        assert!(refused(chat, ModelKind::Video));
+        assert!(!refused(chat, ModelKind::Chat));
         // A video pipeline schedules no token batches and renders no chat.
         for token_option in [
             "max_num_batched_tokens = 2048\n",
             "[scheduler_config]\nchunked_prefill_size = 512\n",
             chat,
         ] {
-            assert!(refused(token_option, &video_family), "{token_option}");
-            assert!(!refused(token_option, &chat_family), "{token_option}");
+            assert!(refused(token_option, ModelKind::Video), "{token_option}");
+            assert!(!refused(token_option, ModelKind::Chat), "{token_option}");
         }
     }
 

@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ::storage::protocol::{Access, Key, Location, Region, Role, Scope};
+use ::storage::protocol::{Sharing, Key, Location, Region, Role, Scope};
 use serde_json::{Value, json};
 
 use super::{Handling, Holder, Server};
@@ -166,10 +166,10 @@ pub(crate) fn scope(scope: &Scope) -> String {
     format!("{}/{}", scope.group, scope.rank)
 }
 
-fn access(access: Access) -> &'static str {
+fn access(access: Sharing) -> &'static str {
     match access {
-        Access::ReadOnly => "ro",
-        Access::Exclusive => "x",
+        Sharing::Shared => "ro",
+        Sharing::Private => "x",
     }
 }
 

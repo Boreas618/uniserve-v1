@@ -60,7 +60,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use uniserve::options::{PrecisionMode, Quantization, WeightFormat};
 use uniserve::prelude::*;
-use uniserve::video::{Encoding, Precision};
+
+use crate::video::{Encoding, Precision};
 
 /// A packed export's manifest, at the root of the export.
 pub(crate) const MANIFEST: &str = "modelopt_manifest.json";

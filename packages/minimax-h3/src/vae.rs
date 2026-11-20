@@ -12,15 +12,16 @@
 
 use std::ops::Range;
 
-use serde_json::Value;
-use uniserve::nn::{Linear, Rotary};
-use uniserve::ops::{
-    DenseAttentionVarlen, DenseAttentionVarlenArgs, GridPositions, GridPositionsArgs, QkRmsRope,
-    QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, ScaledResidualLayerNorm, ScaledResidualLayerNormArgs,
-    ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, StitchTiles, StitchTilesArgs,
-    ValueFirstSwiglu, ValueFirstSwigluArgs,
+use layers::nn::{Linear, Rotary};
+use layers::ops::{
+    DenseAttentionVarlen, DenseAttentionVarlenArgs, Gemm, GemmArgs, GridPositions,
+    GridPositionsArgs, QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs,
+    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualRmsNorm,
+    ScaledResidualRmsNormArgs, StitchTiles, StitchTilesArgs, ValueFirstSwiglu,
+    ValueFirstSwigluArgs,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
+use serde_json::Value;
 
 /// The decoder's projections compute in FP16, its stream in FP32.
 const ACTIVATION: DType = DType::F16;
@@ -202,21 +203,30 @@ struct DecoderBlock {
 
 impl DecoderBlock {
     fn new(config: &VideoVaeConfig, weights: &Weights<'_>) -> Result<Self> {
-        let projection = |name: &str| -> Result<Linear> {
-            Linear::biased(weights.at(name), Parallel::None)?.to_dtype(ACTIVATION)
+        let width = (config.heads * config.head_dim) as usize;
+        let square = |name: &str| -> Result<Linear> {
+            Linear::biased(weights.at(name), width, width, Parallel::None)?.to_dtype(ACTIVATION)
         };
-        let vector = |name: &str| weights.at(name).tensor(Parallel::None);
+        let stored = |name: &str| -> Result<Linear> {
+            let w = weights.at(name);
+            let weight = w.at("weight").tensor(&[], Parallel::None)?;
+            let bias = w.at("bias").tensor(&[], Parallel::None)?;
+            Linear::from_weight(weight, Parallel::None)
+                .with_bias(bias)
+                .to_dtype(ACTIVATION)
+        };
+        let vector = |name: &str| weights.at(name).tensor(&[width], Parallel::None);
 
         Ok(Self {
             norm1: vector("norm1.weight")?,
-            query: projection("attn.to_q")?,
-            key: projection("attn.to_k")?,
-            value: projection("attn.to_v")?,
-            output: projection("attn.to_out.0")?,
+            query: square("attn.to_q")?,
+            key: square("attn.to_k")?,
+            value: square("attn.to_v")?,
+            output: square("attn.to_out.0")?,
             scale1: vector("scale1")?,
             norm2: vector("norm2.weight")?,
-            packed: projection("ff.net.0.proj")?,
-            down: projection("ff.net.2")?,
+            packed: stored("ff.net.0.proj")?,
+            down: stored("ff.net.2")?,
             scale2: vector("scale2")?,
             heads: config.heads as usize,
             head_dim: config.head_dim as usize,
@@ -237,7 +247,7 @@ impl DecoderBlock {
         let (normalized, hidden) = match pending {
             None => {
                 let normalized = made(|out| {
-                    uniserve::ops::call::<RmsNormAs>(RmsNormAsArgs {
+                    call::<RmsNormAs>(RmsNormAsArgs {
                         x: &hidden,
                         weight: &self.norm1,
                         eps: self.eps,
@@ -350,10 +360,12 @@ impl VideoDecoder {
         let statistic = |values: &[f32], like: &Tensor| -> Result<Tensor> {
             Tensor::host(values, &[values.len()])?.to_device(like)
         };
+        let patch = (config.out_channels * config.temporal * config.spatial * config.spatial)
+            as usize;
         let post_quant = weights.at("post_quant_conv");
         let post_quant_conv = post_quant
             .at("weight")
-            .tensor(Parallel::None)?
+            .tensor(&[], Parallel::None)?
             .reshape(&[channels, channels])?
             .to_dtype(ACTIVATION)?;
 
@@ -366,20 +378,27 @@ impl VideoDecoder {
             latents_std: statistic(&config.latents_std, &post_quant_conv)?,
             post_quant_bias: post_quant
                 .at("bias")
-                .tensor(Parallel::None)?
+                .tensor(&[channels], Parallel::None)?
                 .to_dtype(ACTIVATION)?,
             post_quant_conv,
-            proj_in: Linear::biased(decoder.at("proj_in"), Parallel::None)?.to_dtype(ACTIVATION)?,
+            proj_in: Linear::biased(decoder.at("proj_in"), channels, width, Parallel::None)?
+                .to_dtype(ACTIVATION)?,
             register_tokens: decoder
                 .at("register_tokens")
-                .tensor(Parallel::None)?
+                .tensor(&[], Parallel::None)?
                 .reshape(&[config.registers as usize, width])?,
             blocks,
             norm_out: (
-                decoder.at("norm_out").at("weight").tensor(Parallel::None)?,
-                decoder.at("norm_out").at("bias").tensor(Parallel::None)?,
+                decoder
+                    .at("norm_out")
+                    .at("weight")
+                    .tensor(&[width], Parallel::None)?,
+                decoder
+                    .at("norm_out")
+                    .at("bias")
+                    .tensor(&[width], Parallel::None)?,
             ),
-            proj_out: Linear::biased(decoder.at("proj_out"), Parallel::None)?
+            proj_out: Linear::biased(decoder.at("proj_out"), width, patch, Parallel::None)?
                 .to_dtype(ACTIVATION)?,
             rotary: Rotary::repeated(config.rope_theta, config.rotated as usize, 3)?,
             config,
@@ -442,7 +461,7 @@ impl VideoDecoder {
             &[restored.shape()[0], self.post_quant_conv.shape()[0]],
             ACTIVATION,
         );
-        call::<uniserve::ops::Gemm>(uniserve::ops::GemmArgs {
+        call::<Gemm>(GemmArgs {
             x: &restored,
             weight: &self.post_quant_conv,
             out: &mut product,
@@ -465,7 +484,7 @@ impl VideoDecoder {
             .reshape(&[1, registers, hidden_width])?
             .broadcast_as(&[tiles, registers, hidden_width])?;
         let zero_rows = latents.zeros_on(&[tiles, 1, hidden_width], STREAM)?;
-        let mut hidden = Tensor::concat(&[&voxel_rows, &register_rows, &zero_rows], 1)?
+        let mut hidden = concat(&[&voxel_rows, &register_rows, &zero_rows], 1)?
             .reshape(&[tiles * sequence, hidden_width])?;
         drop((voxel_rows, register_rows, zero_rows, embedded));
 
@@ -481,7 +500,7 @@ impl VideoDecoder {
             })
         })?;
         let trailing = Tensor::host(&vec![0.0_f32; 3 * suffix], &[3, suffix])?;
-        let positions = Tensor::concat(&[&grid, &trailing], 1)?.to_device(latents)?;
+        let positions = concat(&[&grid, &trailing], 1)?.to_device(latents)?;
         let offsets: Vec<u32> = (0..=tiles as u32)
             .map(|tile| tile * sequence as u32)
             .collect();

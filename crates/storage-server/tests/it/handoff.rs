@@ -12,7 +12,7 @@ mod device {
 
     use ::storage::protocol::{Location, UnitLayout};
     use ::storage::runtime::{Completion, Lender, OwnerId, Request};
-    use ::storage::{Access, Claim, Claimant};
+    use ::storage::{Sharing, Claim, Claimant};
     use platform::{CopyBatch, DeviceAllocation, DeviceId, PinnedBuffer, SourceOrder, Stream};
 
     use crate::server::{Running, engine_head, head, key, memfd, scope, tensor, transfer_child};
@@ -74,7 +74,7 @@ mod device {
         let name = 40 + number as u8 + if group == "decode" { 10 } else { 0 };
         client
             .put(
-                vec![tensor(key(name), "kv", 0, 0, Access::Exclusive)],
+                vec![tensor(key(name), "kv", 0, 0, Sharing::Private)],
                 &[(record(gpu, bytes), descriptor.as_fd())],
             )
             .unwrap();
@@ -136,12 +136,16 @@ mod device {
     /// The import of the two lent pages into owner 2's positions 0 and 1, over `transport`
     /// between two hosts.
     fn import(lender: Lender, push: bool, transport: Transport) -> Request {
+        let code = match transport {
+            Transport::Nixl => ::storage::runtime::TransportCode(0),
+            Transport::Mooncake => ::storage::runtime::TransportCode(1),
+        };
         Request::Import {
             owner: OwnerId(2),
             tables: vec![(KV, 0, 2)],
             lender,
             push,
-            transport,
+            transport: code,
             trace: 0,
         }
     }

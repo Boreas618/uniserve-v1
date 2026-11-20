@@ -411,6 +411,9 @@ message EngineCommand {
     // Read the spans every process of the engine keeps in its rings;
     // responded with `Spans`.
     ReadSpans read_spans = 30;
+    // Pass raw connection bytes from the daemon's OS socket buffer into the
+    // engine-hosted wasm `Handler` (`specs/core.md` C6); responded with `HandledBytes`.
+    HandleBytes handle_bytes = 32;
   }
 }
 
@@ -503,6 +506,26 @@ message Spans {
   optional uint64 next = 3;
 }
 
+// Raw client connection bytes handed from the daemon's shared-memory buffer to
+// the engine's wasm protocol `Handler` (`specs/core.md` C6).
+message HandleBytes {
+  uint64 id = 1;
+  uint64 connection = 2;
+  bytes input = 3;
+  repeated string models = 4;
+  bytes capabilities = 5;
+  bytes stats_json = 6;
+  bytes events_json = 7;
+}
+
+// Wire response produced by the engine's wasm protocol `Handler`.
+message HandledBytes {
+  bool need_more = 1;
+  uint64 consumed = 2;
+  bytes response = 3;
+  bool close_after = 4;
+}
+
 // The response to an engine command that names an `id`: what every rank
 // reported, of the kind the command states, or why the command failed.
 message Operated {
@@ -518,6 +541,7 @@ message Operated {
     WeightReports weight_reports = 10;
     Rooms rooms = 12;
     Spans spans = 11;
+    HandledBytes handled_bytes = 13;
   }
 }
 

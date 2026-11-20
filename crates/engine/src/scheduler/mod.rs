@@ -57,18 +57,18 @@ mod request;
 mod rows;
 mod schedule;
 mod stats;
+pub mod step_loop;
 pub(crate) use stats::STATS_PERIOD;
 #[cfg(test)]
 pub(crate) mod tests;
 mod types;
 mod update;
-mod video;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::batch::{Capacity, Generations, Phase};
+use crate::batch::{Capacity, Generations};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
@@ -77,7 +77,7 @@ use proto::report::SchedulerStats;
 use proto::request::{
     Event, FinishReason, GenerationLimits, MigrationCause, RequestId, StopReason,
 };
-use storage::runtime::{self, Completion, GroupId, OwnerId, Tier};
+use storage::runtime::{self, Completion, GroupId, OwnerId, Medium};
 use storage::{Interest, Key, QueuePair, Signals};
 
 pub(crate) use group::WorkerGroup;
@@ -141,6 +141,12 @@ pub struct Scheduler {
     /// under: each with the stamps it has gathered (in its `after`), the count of groups still to
     /// stamp it, and the requests that must follow it into the submission queue.
     stamping: HashMap<u64, (runtime::Request, u8, Vec<runtime::Request>)>,
+    /// Requests queued to be handed to `Executor::stamp` in a single coalesced batch per group,
+    /// flushed before any `Executor::map`, `Executor::submit`, `Scheduler::post`, or end of `update`.
+    pending_stamps: Vec<(GroupId, Vec<runtime::Request>)>,
+    /// Whether `hand()` coalesces stamps into `pending_stamps` (enabled inside `update()` and
+    /// `step()` so direct unit-test calls observe immediate stamps while production steps batch).
+    batch_stamps: bool,
     /// Every request written into the submission queue whose completion has not been read, by its
     /// number, with the owner it acts for and the bytes of the completion queue its response may
     /// take, bounded when it was written (`response_bytes`): what bounds a response (its owner's
@@ -338,12 +344,6 @@ impl Scheduler {
             Schedule::new(module, config.schedule_fuel.get()).map_err(Error::Schedule)?;
         let budget = Budget::of(&tuning.load(), &bounds, &config);
 
-        // The groups of a media deployment serve parts of one pipeline, whose products the
-        // session classes in one order: the groups that state a pipeline state the same.
-        let stated = || workers.iter().map(|worker| &worker.capacity);
-        agreed(stated().map(|capacity| &capacity.pipeline))
-            .ok_or_else(|| differ("media pipelines"))?;
-
         // Owner numbers carry the data-parallel rank in their top 16 bits, so the schedulers of
         // one session never draw the same owner; the buffer pool takes an owner number only
         // above every one it took, so neither counter starts at 0.
@@ -379,6 +379,8 @@ impl Scheduler {
             seen: Signals::default(),
             held: Vec::new(),
             stamping: HashMap::new(),
+            pending_stamps: Vec::new(),
+            batch_stamps: false,
             outstanding: HashMap::new(),
             next_submission: 1,
             registers,
@@ -589,8 +591,12 @@ impl Scheduler {
     fn set_graphs(&mut self, limits: &GraphLimits) {
         let speculated = self.config.draft_tokens > 0;
         for group in &mut self.groups {
-            if let Some((_, phases)) = limits.phases.iter().find(|(id, _)| *id == group.layout.id) {
-                group.capacity.phases = *phases;
+            if let Some((_, functions)) = limits
+                .functions
+                .iter()
+                .find(|(id, _)| *id == group.layout.id)
+            {
+                group.capacity.functions.clone_from(functions);
             }
             let Some((_, buckets)) = limits.buckets.iter().find(|(id, _)| *id == group.layout.id)
             else {
@@ -655,32 +661,28 @@ impl Scheduler {
     /// refills of their draft caches, and one whose verifications became decodes runs decodes.
     fn replace_steps(&mut self) {
         let groups = &self.groups;
-        let serves = |id: GroupId, phase: Phase| {
+        let serves = |id: GroupId, function: &str| {
             groups
                 .iter()
-                .any(|group| group.id() == id && group.serves(phase))
+                .any(|group| group.id() == id && group.serves(function))
         };
 
         for request in self.requests.values_mut() {
             let placement = &mut request.placement;
-            for (from, to) in [
-                (Phase::Decode, Phase::Verify),
-                (Phase::Verify, Phase::Decode),
-            ] {
-                let Some(group) = placement[from.index()] else {
+            for (from, to) in [("decode", "verify"), ("verify", "decode")] {
+                let Some(&group) = placement.get(from) else {
                     continue;
                 };
                 if serves(group, from) || !serves(group, to) {
                     continue;
                 }
-                placement[from.index()] = None;
-                placement[to.index()] = Some(group);
-                let refill = Phase::Refill.index();
-                if to == Phase::Verify
-                    && placement[refill].is_none()
-                    && serves(group, Phase::Refill)
+                placement.remove(from);
+                placement.insert(to.to_owned(), group);
+                if to == "verify"
+                    && !placement.contains_key("refill")
+                    && serves(group, "refill")
                 {
-                    placement[refill] = Some(group);
+                    placement.insert("refill".to_owned(), group);
                 }
             }
         }
@@ -747,18 +749,23 @@ impl Scheduler {
 
         // The running requests before the completions, of which the step's trace states the
         // admissions they end (`schedule::STEPS`).
+        self.batch_stamps = true;
         let running = self.running.len();
         loop {
             let (id, owner, request, completion) = match self.next_completion() {
                 Ok(Some(entry)) => entry,
                 Ok(None) => break,
                 Err(error) => {
+                    self.batch_stamps = false;
+                    self.flush_stamps();
                     self.fail(error);
                     return false;
                 }
             };
             self.responded(id, owner, request, completion);
             if self.stopped {
+                self.batch_stamps = false;
+                self.flush_stamps();
                 return false;
             }
         }
@@ -791,6 +798,8 @@ impl Scheduler {
             trace_view((self.index, self.step), (ready, responded), &view, &batches);
             batches
         };
+        self.batch_stamps = false;
+        self.flush_stamps();
         if self.stopped {
             return false;
         }
@@ -844,24 +853,27 @@ impl Scheduler {
             let call = request
                 .generation()
                 .and_then(|_| kv::next_call(request, &step));
-            let (holds, room) = call.map_or((true, true), |(phase, start, end)| {
+            let (holds, room) = call.map_or((true, true), |(function, start, end)| {
                 // The tokens the step charges the call (`charge`): a verification's are its token
                 // and its drafts, beyond which its proposals write (`holds_blocks_for`).
-                let tokens = match phase {
-                    Phase::Verify => {
-                        let group = request.placement[phase.index()].and_then(|id| self.group(id));
+                let tokens = match function {
+                    "verify" => {
+                        let group = request
+                            .placement
+                            .get(function)
+                            .and_then(|id| self.group(*id));
                         let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
                         1 + request.drafts(eos)
                     }
                     _ => end.saturating_sub(start),
                 };
-                let call = (phase, tokens);
+                let call = (function, tokens);
                 let holds = kv::holds_blocks_for(request, call, &self.groups, &self.config);
-                (holds, request.has_event_room(phase))
+                (holds, request.has_event_room(function))
             });
             // A token call the request is ready for, left out for want of its blocks: the policy
             // is not told it (`view::view`).
-            let ready = request.ready_phases(&self.groups).next();
+            let ready = request.ready_functions(&self.groups).next();
             if !holds && ready.is_some_and(request::writes_tokens) {
                 without_blocks += 1;
             }
@@ -886,20 +898,18 @@ impl Scheduler {
     /// step that finds one forms a batch (`tools/verification/scheduler`, S2).
     fn ready_with_room(&self) -> usize {
         let ready = |request: &&Request| {
-            let Some(phase) = request.ready_phases(&self.groups).next() else {
+            let Some(function) = request.ready_functions(&self.groups).next() else {
                 return false;
             };
             let group = request
                 .placement
-                .get(phase.index())
-                .copied()
-                .flatten()
-                .and_then(|group| self.group(group));
+                .get(function)
+                .and_then(|group| self.group(*group));
             let room = group.is_some_and(|group| {
-                schedule::queue_open(group) && request.group_has_room(phase, group)
+                schedule::queue_open(group) && request.group_has_room(function, group)
             });
-            room && request.has_event_room(phase)
-                && (!request::writes_tokens(phase) || request.callable)
+            room && request.has_event_room(function)
+                && (!request::writes_tokens(function) || request.callable)
         };
         self.running
             .iter()
@@ -1037,7 +1047,7 @@ impl Scheduler {
             | runtime::Request::Restore { .. }
             | runtime::Request::Finish { .. }
             | runtime::Request::Replicate { .. } => true,
-            runtime::Request::Store { tier, .. } => *tier == Tier::Host,
+            runtime::Request::Store { tier, .. } => *tier == Medium::Host,
             runtime::Request::Attach { .. }
             | runtime::Request::Allocate { .. }
             | runtime::Request::Pin { .. }
@@ -1161,7 +1171,7 @@ impl Scheduler {
             matches!(
                 request,
                 runtime::Request::Store {
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     ..
                 } | runtime::Request::Finish { .. }
             )
@@ -1229,17 +1239,6 @@ impl Scheduler {
         };
         let idle = request.idle();
 
-        // A trajectory the scheduler cannot size leaves with no stored step.
-        if idle
-            && request.stores_trajectory()
-            && let Some(save) = self.save_of(request)
-        {
-            if !self.saving(&save) {
-                self.submit(save);
-            }
-            return;
-        }
-
         let held = match &request.terminal {
             Some(Event::Migratable { .. }) => !idle,
             Some(Event::Finished { .. }) => self.awaits_acknowledgement(request),
@@ -1305,41 +1304,6 @@ impl Scheduler {
                 after: Vec::new(),
             });
         }
-    }
-
-    /// Ends a preempted video request that saved its trajectory: `stored` when its `Save` was
-    /// responded to with `Saved`, and the request leaves with that step (`denoised_steps`, with no layout:
-    /// the key finds the trajectory under any layout); with any other response it leaves with no
-    /// stored step (SD §3.8). Either way its terminal is sent, its blocks are given up and it is
-    /// forgotten.
-    pub(super) fn saved(&mut self, id: RequestId, stored: bool) {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        let steps = if stored {
-            request.completed[Phase::Denoise.index()]
-        } else {
-            0
-        };
-        if let Some(Event::Migratable {
-            denoised_steps,
-            stored_layout,
-            ..
-        }) = &mut request.terminal
-        {
-            *denoised_steps = steps;
-            stored_layout.clear();
-        }
-
-        self.free(id);
-        if let Some(event) = self
-            .requests
-            .get_mut(&id)
-            .and_then(|request| request.terminal.take())
-        {
-            self.send(id, event);
-        }
-        self.forget(id);
     }
 
     /// Ends a request on the daemon's word (SD §3.8): a waiting one is gone at once, a running one
@@ -1461,7 +1425,7 @@ impl Scheduler {
         if let Some(request) = self.requests.get_mut(&id) {
             request.status = RequestStatus::Waiting;
             request.pending = 0;
-            request.placement = [None; Phase::COUNT];
+            request.placement.clear();
             request.attachments.clear();
             request.blocks.clear();
             (request.live, request.live_asked) = (0, 0);
@@ -1472,9 +1436,6 @@ impl Scheduler {
                 encoding.1 = None;
             }
             request.unpinned.clear();
-            // A restored trajectory is restored again by the next admission.
-            request.scheduled[Phase::Denoise.index()] = 0;
-            request.completed[Phase::Denoise.index()] = 0;
         }
     }
 
@@ -1498,9 +1459,9 @@ impl Scheduler {
             return;
         };
         let mut placed: Vec<GroupId> = Vec::new();
-        for group in request.placement.iter().flatten() {
-            if !placed.contains(group) {
-                placed.push(*group);
+        for &group in request.placement.values() {
+            if !placed.contains(&group) {
+                placed.push(group);
             }
         }
         for group in placed {
@@ -1546,28 +1507,6 @@ impl Scheduler {
             .filter(|_| output > 0)
             .is_some_and(|&last| !request.publishes(last, Some(&end), &eos));
         output.saturating_sub(u32::from(unpublished)) > request.num_acknowledged_tokens
-    }
-
-    /// The `Save` of a preempted video request's trajectory at its committed step, for its owner
-    /// on the group that denoises it, sized in units of the host latent region (SD §3.8, §4.4).
-    fn save_of(&self, request: &Request) -> Option<runtime::Request> {
-        Some(runtime::Request::Save {
-            owner: request.owner_on(Phase::Denoise)?,
-            key: request.trajectory_key(self.kv.latent_seed())?,
-            units: self.kv.trajectory_units(request, &self.groups)?,
-        })
-    }
-
-    /// Whether a `Save` for the owner `save` names is held or outstanding: one `Save` per request.
-    fn saving(&self, save: &runtime::Request) -> bool {
-        let runtime::Request::Save { owner, .. } = save else {
-            return false;
-        };
-        let of = |request: &runtime::Request| match request {
-            runtime::Request::Save { owner: other, .. } => other == owner,
-            _ => false,
-        };
-        self.held.iter().any(of) || self.outstanding.values().any(|(_, request, _)| of(request))
     }
 }
 

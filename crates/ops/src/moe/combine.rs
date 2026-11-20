@@ -51,7 +51,7 @@ pub struct UnpermuteArgs {
 pub struct MoeUnpermute;
 
 impl Op for MoeUnpermute {
-    const NAME: &'static str = proto::module::operator::MOE_UNPERMUTE;
+    const NAME: &'static str = "moe_unpermute";
 
     type Args<'a> = UnpermuteArgs;
 }

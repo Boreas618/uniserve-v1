@@ -155,6 +155,11 @@ pub struct BlockTables {
     /// position (`(0, 0)` where absent), maintained in lockstep with `entries` for O(1) page-table
     /// expansion without scanning the `BTreeMap`.
     dense_runs: HashMap<(u32, u8), Vec<(u32, u32)>>,
+    /// Per-run writability transitions `(run, writable)` observed since the last
+    /// [`Self::take_protections`]: `true` when a private block is mapped writable (`Allocated`,
+    /// `Cloned`, `Imported`), `false` when a block is published shared (`Commit`, `Replicate`,
+    /// `Pinned`, `Loaded`). Used by the cache planes to enforce V1 read-only VMM protection.
+    protections: Vec<(Run, bool)>,
     /// The copies no batch has started, oldest first, each with the bytes it moves summed over
     /// the group's ranks.
     queued: VecDeque<(BlockCopy, u64)>,
@@ -232,6 +237,7 @@ impl BlockTables {
             entries: BTreeMap::new(),
             changed: BTreeMap::new(),
             dense_runs: HashMap::new(),
+            protections: Vec::new(),
             queued: VecDeque::new(),
             destinations: HashMap::new(),
         }
@@ -241,6 +247,7 @@ impl BlockTables {
     /// the numbers the response to `Open` gave them: the rank's device reaches them by peer access
     /// (`crate::memory::buffers::BufferMemory::connect`), so the table keeps the runs a block has
     /// there beside the one in the rank's own memory. Called before the table is fed.
+    #[cfg(test)]
     pub(crate) fn with_peers(mut self, peers: &[u8]) -> Self {
         self.peers = peers
             .iter()
@@ -357,6 +364,13 @@ impl BlockTables {
                 }
             })
             .collect()
+    }
+
+    /// Takes every per-run writability transition `(run, writable)` recorded since the last call,
+    /// in order (`true` for private writable allocations, `false` for shared read-only commits or
+    /// pins), for V1 device VMM protection enforcement.
+    pub(crate) fn take_protections(&mut self) -> Vec<(Run, bool)> {
+        std::mem::take(&mut self.protections)
     }
 
     /// The copies no batch has started, oldest first, each with the bytes it moves summed over
@@ -699,13 +713,23 @@ impl BlockTables {
             | Request::Replicate {
                 owner, class, at, ..
             } => {
+                let mut protected = None;
                 let entry = self
                     .slot(*owner)
                     .and_then(|slot| self.entries.get_mut(&(slot, *class, *at)));
-                if let Some((_, writable, holder)) = entry
+                if let Some((runs, writable, holder)) = entry
                     && holder == owner
                 {
+                    if *writable {
+                        protected = runs
+                            .iter()
+                            .copied()
+                            .find(|run| self.regions.contains(&run.0));
+                    }
                     *writable = false;
+                }
+                if let Some(run) = protected {
+                    self.protections.push((run, false));
                 }
                 Ok(())
             }
@@ -902,11 +926,14 @@ impl BlockTables {
         self.slots.entry(owner).or_insert((slot, false));
 
         for (class, position, runs, writable) in entries {
-            let own = runs
+            let own_run = runs
                 .iter()
                 .copied()
-                .find(|run| self.regions.contains(&run.0))
-                .map_or((0, 0), |(_, unit, count)| (unit, count));
+                .find(|run| self.regions.contains(&run.0));
+            let own = own_run.map_or((0, 0), |(_, unit, count)| (unit, count));
+            if let Some(run) = own_run {
+                self.protections.push((run, writable));
+            }
             self.entries
                 .insert((slot, class, position), (runs, writable, owner));
             self.changed.insert((slot, class, position), allocated);

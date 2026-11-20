@@ -55,7 +55,7 @@
 //!
 //! - A block whose units exist on every rank of its region, a KV block, moves each rank's share
 //!   of every unit to that rank's own part: the KV cache's host tier, one page per unit
-//!   (`crate::memory::cache`).
+//!   (`crate::memory::pool`).
 //! - A block that one rank holds whole has one host copy on each host that wrote it, in part 0
 //!   there. An encoder output in the rank's product buffer is one: the buffer pool sizes its host
 //!   copy by the bytes one part holds of a unit (`storage::runtime::Region::part_bytes`), and
@@ -129,10 +129,8 @@ use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::division;
-use crate::memory::latent::restore::{self, Stored};
 use crate::memory::lend;
 use crate::memory::tables::{BlockCopy, BlockTables};
-use service::lock;
 
 /// The bytes of one unit of a rank's product buffer: every product and encoder output starts on
 /// a 256-byte boundary, and the region's unit size in `Open` is this.
@@ -258,16 +256,6 @@ impl BufferMemory {
             .unwrap_or(u64::MAX);
 
         (u64::from(units) * UNIT_BYTES).saturating_add(rows)
-    }
-
-    /// The units of a product buffer a slot's part takes for `units` units of the products one
-    /// request holds, on a device whose allocations are multiples of the allocation granularity `granularity`: whole
-    /// multiples of the allocation granularity of them, so the parts of a buffer split per slot lie back to back at the units
-    /// the region numbers ([`BufferMemory::open`]). `granularity` is [`UNIT_BYTES`] for memory that
-    /// holds no device, whose parts are its units.
-    pub(crate) fn slot_units(units: u64, granularity: u64) -> u64 {
-        let granularity = granularity.max(UNIT_BYTES);
-        (units.max(1) * UNIT_BYTES).next_multiple_of(granularity) / UNIT_BYTES
     }
 
     /// The media memory of rank index `rank`, holding no device: `products` is the product
@@ -413,100 +401,9 @@ impl BufferMemory {
         Ok(memory)
     }
 
-    /// Where the units of the parts of a product buffer the Storage Server retains lie, a run per
-    /// part the memory holds: what the rank places for the buffer's region in its process's
-    /// memory (`Place`), which a crossing reads and writes. Empty for a product buffer the
-    /// resident pool holds.
-    pub(crate) fn placed(&self) -> Vec<UnitRun> {
-        self.retained
-            .as_ref()
-            .map(|(_, runs)| lock(runs).clone())
-            .unwrap_or_default()
-    }
-
-    /// The device bytes one slot's storages take in this memory: its part of a product buffer
-    /// split per slot and its trajectory row. Zero for a memory whose product buffer is one part
-    /// and which holds no trajectory: its slots take nothing of it.
-    pub(crate) fn slot_bytes(&self) -> u64 {
-        let products = if self.product_parts > 1 {
-            u64::from(self.products.1 / self.product_parts) * UNIT_BYTES
-        } else {
-            0
-        };
-        let rows = if self.trajectory > 0 { self.row } else { 0 };
-        products + rows
-    }
-
     /// The slots, from slot 1, whose storages this memory holds.
     pub(crate) fn held_slots(&self) -> u32 {
         self.kept.load(Ordering::Acquire)
-    }
-
-    /// Gives the storages of the slots past the first `kept` back: their trajectory rows to
-    /// `allocator`, the device's allocator they were taken from, and of a product buffer split
-    /// per slot their parts of it, to the resident pool or, for a buffer the Storage Server
-    /// retains, to the server through `client`; the last first. The GPU's quota drops by them,
-    /// and a run of those slots or of their product units is refused from here on. The rank's
-    /// tables name none of them: the scheduler's regions are resized to the slots kept before
-    /// they serve. Returns the bytes given back.
-    ///
-    /// # Errors
-    ///
-    /// Keeping no slot, a retained product buffer and no client, or the driver's or the server's
-    /// refusal of a release, after which the memory holds what it did not release yet.
-    pub(crate) fn give_back(
-        &self,
-        allocator: &mut dyn PoolAllocator,
-        client: Option<&StorageClient>,
-        kept: u32,
-    ) -> Result<u64> {
-        if kept >= self.held_slots() {
-            return Ok(0);
-        }
-        if kept == 0 {
-            return Err(Error::Invalid(
-                "a rank's media memory keeps at least one slot".into(),
-            ));
-        }
-
-        // Nothing addresses the slots past `kept` from here on.
-        self.kept.store(kept, Ordering::Release);
-        let mut held = lock(&self.held);
-        let (buffer, rows) = &mut *held;
-        // A product buffer of one part is the slots' together, and stays whole.
-        let mut parts = vec![rows];
-        if self.product_parts > 1 {
-            parts.push(buffer);
-        }
-
-        let mut released = 0;
-        for held in parts {
-            let past = held.split_off((kept as usize).min(held.len()));
-            for part in past.into_iter().rev() {
-                released += part.len() as u64;
-                allocator.release(part)?;
-            }
-        }
-
-        // A retained buffer's parts past the slots kept, by their index in its storage.
-        if let Some((storage, runs)) = self.retained.as_ref().filter(|_| self.product_parts > 1) {
-            let client = client.ok_or(Error::Invalid(
-                "a product buffer the Storage Server retains is given back through its client"
-                    .into(),
-            ))?;
-            let mut runs = lock(runs);
-            let held = runs.len();
-            let past = runs.split_off((kept as usize).min(held));
-            let indexed: Vec<(usize, &UnitRun)> = past
-                .iter()
-                .enumerate()
-                .map(|(index, run)| (kept as usize + index, run))
-                .rev()
-                .collect();
-            client.release_region_storage(storage, &indexed)?;
-            released += storage.bytes() as u64 / u64::from(self.product_parts) * past.len() as u64;
-        }
-        Ok(released)
     }
 
     /// Maps the rank's part of the host region `region`, its number and its name, which holds
@@ -527,18 +424,6 @@ impl BufferMemory {
         // Ranks of one index share the part across epochs whose devices may lie on other NUMA
         // nodes, so it names none.
         self.map_part(client, region, super::encoders::PAGE_BYTES, None)
-    }
-
-    /// Maps the rank's part of the host latent region `region` into this memory, on the host NUMA
-    /// node closest to this memory's device.
-    pub(crate) fn map_latent_part(
-        &mut self,
-        client: &StorageClient,
-        region: (u8, &str),
-        pages: &super::latent::host::BufferPages,
-    ) -> Result<u32> {
-        let numa_node = self.device().and_then(super::host_pages::numa_node);
-        self.map_part(client, region, pages.page_bytes()?, numa_node)
     }
 
     pub(crate) fn map_part(
@@ -598,6 +483,7 @@ impl BufferMemory {
     /// Memories of one rank index or of one product buffer; memories on a device beside memories
     /// that hold none; two parts of one region of other bytes of a unit. Nothing changes when
     /// they are refused.
+    #[cfg(test)]
     pub(crate) fn connect(memories: &mut [BufferMemory]) -> Result<()> {
         for (index, memory) in memories.iter().enumerate() {
             for other in &memories[index + 1..] {
@@ -671,16 +557,8 @@ impl BufferMemory {
         self.device.as_ref().map(|(device, ..)| *device)
     }
 
-    /// The rank's index, which its parts of host regions are created under.
-    pub(crate) fn rank(&self) -> u32 {
-        self.rank
-    }
-
     /// Whether `region` is memory of this rank's media that holds blocks: its product buffer, or
-    /// a host region with a part it copies with ([`BufferMemory::part_holder`]). Every media
-    /// runner of the rank maps it; the trajectory rows are the denoiser's alone
-    /// ([`BufferMemory::rows`]). A runner that is passed the copies of other memory too, such as
-    /// the KV cache's, issues through this memory those that name it.
+    /// a host region with a part it copies with ([`BufferMemory::part_holder`]).
     pub(crate) fn holds(&self, region: u8) -> bool {
         region == self.products.0 || self.copied(region).is_some()
     }
@@ -691,13 +569,6 @@ impl BufferMemory {
     /// region, or several and none of its own.
     pub(crate) fn part_holder(&self, region: u8) -> Option<u32> {
         self.copied(region).map(|(_, rank, ..)| *rank)
-    }
-
-    /// Whether `region` is the slot region and this memory holds trajectories in its rows: the
-    /// memory a denoiser reads and writes, and whose `Save` and `Restore` it alone lays out
-    /// across encodings.
-    pub(crate) fn rows(&self, region: u8) -> bool {
-        region == self.slots.0 && self.trajectory > 0
     }
 
     /// Lends the bytes of the block that `slot` holds at `position` of `class` in the rank's
@@ -758,6 +629,7 @@ impl BufferMemory {
     ///
     /// A slot outside the slot region, a rank that holds no trajectory, or elements that reach
     /// past the trajectory's bytes.
+    #[cfg(test)]
     pub(crate) fn trajectory(
         &self,
         slot: u32,
@@ -778,6 +650,7 @@ impl BufferMemory {
     ///
     /// A run of a region that is no memory of this rank's media, a run past its memory's end, or
     /// bytes that reach past the run.
+    #[cfg(test)]
     pub(crate) fn address(&self, run: Run, offset: u64, bytes: u64) -> Result<u64> {
         self.at(self.window(run, offset, bytes)?)
     }
@@ -824,103 +697,6 @@ impl BufferMemory {
         self.issue(&moved, stream)
     }
 
-    /// The bytes the restore `copy` moves into a slot's row from a trajectory saved in another
-    /// encoding: the copies of the copy manifest from `sources`, each saving rank's part by its
-    /// rank index with how its pages hold its share of the samples, to `target`, how this rank's
-    /// row holds its own (`crate::memory::latent::restore`). A saved page this rank lays out as
-    /// a saving rank did is copied whole; every other region of its samples from the saved page
-    /// that holds it. The layouts are the request's, which the runner that restores it computes
-    /// from the two encodings the copy names.
-    ///
-    /// # Errors
-    ///
-    /// A copy that is not one restore of a block written in another encoding; layouts the
-    /// manifest refuses, or saving ranks that do not hold every value the rank holds; a saving
-    /// rank whose part this rank does not reach, or whose pages are not its part's units; a copy
-    /// that reaches past the host block, a part or the trajectory.
-    pub(crate) fn restored(
-        &self,
-        copy: &BlockCopy,
-        sources: &[(u32, Stored)],
-        target: &Stored,
-    ) -> Result<Vec<ByteCopy>> {
-        let ([(host, row)], Some(_)) = (copy.runs.as_slice(), copy.encodings) else {
-            return Err(Error::Invalid(format!(
-                "request {} is no restore of a trajectory written in another encoding",
-                copy.request.0
-            )));
-        };
-        if row.0 != self.slots.0 {
-            return Err(Error::Invalid(format!(
-                "request {} restores into region {}, which holds no trajectory row",
-                copy.request.0, row.0
-            )));
-        }
-        let (written, length) = self.extent(*row)?;
-
-        // Each saving rank's pages are its part's units of the host block, back to back.
-        for (rank, stored) in sources {
-            let part = self.part(host.0, *rank).ok_or_else(|| {
-                Error::Invalid(format!(
-                    "rank {rank}'s part of host region {}, which the restore reads, is not \
-                     reached by rank {}",
-                    host.0, self.rank
-                ))
-            })?;
-            if part.2 != stored.page_bytes {
-                return Err(Error::Invalid(format!(
-                    "rank {rank} states pages of {} bytes and its part units of {}",
-                    stored.page_bytes, part.2
-                )));
-            }
-        }
-        let layouts: Vec<Stored> = sources.iter().map(|(_, stored)| stored.clone()).collect();
-
-        let mut moved = Vec::new();
-        for page in restore::copies(&layouts, target)? {
-            let (rank, stored) = &sources[page.source];
-            let (first, bytes) = self.part_extent(*host, *rank)?;
-            let from = page
-                .page
-                .checked_mul(stored.page_bytes)
-                .and_then(|start| start.checked_add(page.offset));
-            let to = page.target.checked_add(page.bytes);
-
-            match (from, to) {
-                (Some(from), Some(to)) if from + page.bytes <= bytes && to <= length => {
-                    let read = (host.0, *rank, first + from);
-                    let wrote = (row.0, self.rank, written + page.target);
-                    moved.push((read, wrote, page.bytes));
-                }
-                _ => {
-                    return Err(Error::Invalid(format!(
-                        "request {} copies {} bytes from byte {} of page {} of rank {rank}'s \
-                         pages to byte {} of a row of {length}, past the host block or the row",
-                        copy.request.0, page.bytes, page.offset, page.page, page.target
-                    )));
-                }
-            }
-        }
-        Ok(moved)
-    }
-
-    /// Issues the restore `copy` of a trajectory saved in another encoding on `stream`, ahead of
-    /// the batch whose end covers it, as [`BufferMemory::restored`] states its copies, and with
-    /// `None` for memory that holds none, whose copies are checked and issue nothing.
-    ///
-    /// # Errors
-    ///
-    /// As [`BufferMemory::restored`] and [`BufferMemory::copy`].
-    pub(crate) fn restore(
-        &self,
-        copy: &BlockCopy,
-        (sources, target): (&[(u32, Stored)], &Stored),
-        stream: Option<&Stream>,
-    ) -> Result<()> {
-        let moved = self.restored(copy, sources, target)?;
-        self.issue(&moved, stream)
-    }
-
     /// Copies the block that `slot` holds at `position` of `class`, which this rank wrote into
     /// its own run, into the block's runs on the other ranks of its process, whole, on `stream`:
     /// the backing ranks of a product that do not run the call that writes it. Returns the
@@ -930,6 +706,7 @@ impl BufferMemory {
     ///
     /// A block without a run in this rank's product buffer, a run of another size, or as
     /// [`BufferMemory::copy`].
+    #[cfg(test)]
     pub(crate) fn share(
         &self,
         tables: &BlockTables,
@@ -962,23 +739,6 @@ impl BufferMemory {
         Ok(moved)
     }
 
-    /// The run among `runs`, the runs of one block, that lies in the product buffer of the rank
-    /// of this process whose index is `rank`: this rank's own, or another's it reaches. `None`
-    /// when none of them does.
-    pub(crate) fn run_on(&self, runs: &[Run], rank: u32) -> Option<Run> {
-        runs.iter().copied().find(|run| {
-            let own = run.0 == self.products.0 && rank == self.rank;
-            own || self.peer(run.0).is_some_and(|peer| peer.1 == rank)
-        })
-    }
-
-    /// Whether rank index `rank` is a media rank of this memory's process: this rank, or one
-    /// whose product buffer it reaches ([`BufferMemory::connect`]). A rank of another process
-    /// holds runs this memory cannot address.
-    pub(crate) fn reaches(&self, rank: u32) -> bool {
-        rank == self.rank || self.peers.iter().any(|peer| peer.1 == rank)
-    }
-
     /// Issues `moved` on `stream`: see [`BufferMemory::copy`].
     fn issue(&self, moved: &[ByteCopy], stream: Option<&Stream>) -> Result<()> {
         let stream = match (&self.device, stream) {
@@ -992,27 +752,26 @@ impl BufferMemory {
                 ));
             }
         };
-        let addresses = moved
-            .iter()
-            .map(|&(from, to, bytes)| Ok((self.at(from)?, self.at(to)?, bytes)))
-            .collect::<Result<Vec<_>>>()?;
-
-        for (source, destination, bytes) in addresses {
+        let mut batch = platform::CopyBatch::new(platform::SourceOrder::Stream);
+        for &(from, to, bytes) in moved {
             if bytes == 0 {
                 continue;
             }
+            let source = self.at(from)?;
+            let destination = self.at(to)?;
             let bytes = usize::try_from(bytes)
                 .map_err(|_| Error::Resource("a copy exceeds the address space"))?;
-
-            // SAFETY: both ranges lie inside memory this rank reaches for as long as it lives
-            // (`Self::window`, `Self::connect`). The buffer pool holds the block a copy reads
-            // and the one it writes until the copy's `Finish` is taken, which follows the end of
-            // the batch this stream runs next; no batch addresses the destination until then,
-            // since no table entry names it or, for a slot's row, the scheduler runs no step of
-            // the slot meanwhile. A shared product's other runs are read only by later batches,
-            // which the scheduler forms once this rank's output arrived.
-            unsafe { platform::memcpy_async(destination, source, bytes, stream) }?;
+            batch.push(destination, source, bytes);
         }
+
+        // SAFETY: both ranges lie inside memory this rank reaches for as long as it lives
+        // (`Self::window`, `Self::connect`). The buffer pool holds the block a copy reads
+        // and the one it writes until the copy's `Finish` is taken, which follows the end of
+        // the batch this stream runs next; no batch addresses the destination until then,
+        // since no table entry names it or, for a slot's row, the scheduler runs no step of
+        // the slot meanwhile. A shared product's other runs are read only by later batches,
+        // which the scheduler forms once this rank's output arrived.
+        unsafe { batch.submit(stream) }?;
         Ok(())
     }
 
@@ -1115,17 +874,6 @@ impl BufferMemory {
         } else {
             self.products.1
         }
-    }
-
-    /// The first byte and the bytes of `run` in rank `rank`'s part of its host region.
-    fn part_extent(&self, run: Run, rank: u32) -> Result<(u64, u64)> {
-        let (_, _, bytes, units, _) = self.part(run.0, rank).ok_or_else(|| {
-            Error::Invalid(format!(
-                "rank {rank}'s part of region {} is not reached by rank {}",
-                run.0, self.rank
-            ))
-        })?;
-        Self::units(run, *bytes, *units)
     }
 
     /// The first byte and the bytes of `run` in a memory of `units` units of `unit` bytes.
@@ -1256,7 +1004,6 @@ mod tests {
     use storage::runtime::{Completion, GroupId, OwnerId, Request};
 
     use super::*;
-    use crate::memory::latent::restore::tests::{holds_its_samples, pages, share};
 
     const GROUP: GroupId = GroupId(0);
 
@@ -1627,68 +1374,6 @@ mod tests {
             };
             assert!(memory.byte_copies(&[copy]).is_err());
         }
-    }
-
-    #[test]
-    fn a_trajectory_saved_by_two_ranks_is_restored_by_one_through_the_manifest() {
-        // Saved under Ulysses 2: each rank's share of the samples in its own part of units 5
-        // and 6. Restored by one rank of the same process, which holds every sample.
-        let sources = [
-            (RANK, share((0, 22), (0, 5))),
-            (OTHER, share((22, 18), (5, 7))),
-        ];
-        let target = share((0, 40), (0, 12));
-        let row = 3 * PAGE;
-        let memories = process(row);
-        let mut mirrors = HashMap::from([((SLOTS, RANK), vec![0; (3 * row) as usize])]);
-        for (rank, stored) in &sources {
-            let mut part = vec![0; (32 * PAGE) as usize];
-            let saved = pages(stored);
-            part[(5 * PAGE) as usize..(5 * PAGE) as usize + saved.len()].copy_from_slice(&saved);
-            mirrors.insert((LATENTS, *rank), part);
-        }
-
-        let mut tables = BlockTables::new(GROUP, &[SLOTS, PRODUCTS, LATENTS], &UNIT_SIZES);
-        attach(&mut tables, 1, 2);
-        let restore = Request::Restore {
-            owner: OwnerId(1),
-            key: Key([1; 32]),
-        };
-        let copy = started(
-            &mut tables,
-            (2, &restore),
-            ((LATENTS, 5, 2), (SLOTS, 2, 1)),
-            Some(([1; 32], [2; 32])),
-        );
-
-        // A copy of bytes as they are does not lay another encoding out.
-        assert!(
-            memories[0]
-                .byte_copies(std::slice::from_ref(&copy))
-                .is_err()
-        );
-
-        let moved = memories[0].restored(&copy, &sources, &target).unwrap();
-        assert!(moved.iter().any(|(from, ..)| from.1 == OTHER));
-        apply(&mut mirrors, &moved);
-        let restored = &mirrors[&(SLOTS, RANK)][row as usize..(2 * row) as usize];
-        assert!(holds_its_samples(&target, restored));
-        assert!(
-            memories[0]
-                .restore(&copy, (&sources, &target), None)
-                .is_ok()
-        );
-
-        // A rank that reaches no other rank's part cannot read its share.
-        let alone = BufferMemory::meta(
-            RANK,
-            (PRODUCTS, 16),
-            (SLOTS, 3),
-            row,
-            &[(LATENTS, PAGE, 32)],
-        )
-        .unwrap();
-        assert!(alone.restored(&copy, &sources, &target).is_err());
     }
 
     #[test]

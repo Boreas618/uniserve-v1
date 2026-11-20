@@ -18,7 +18,7 @@ use proto::config::{SchedulerConfig, WorkerGroupConfig};
 use proto::report::SchedulerStats;
 use proto::request::GenerationLimits;
 use service::lock;
-use storage::runtime::{self, Class, Open, Opened, Region, Segments, Tier};
+use storage::runtime::{self, Class, Open, Opened, Region, Segments, Medium};
 
 use super::at_boundary;
 use crate::executor::WorkerExecutor;
@@ -70,7 +70,7 @@ fn layout(epoch: u64) -> Open {
         regions: vec![
             Region {
                 name: "kv".to_owned(),
-                tier: Tier::Device,
+                tier: Medium::Device,
                 space: "kv".to_owned(),
                 unit_bytes: UNIT_BYTES,
                 part_bytes: UNIT_BYTES,
@@ -82,7 +82,7 @@ fn layout(epoch: u64) -> Open {
             },
             Region {
                 name: slots.clone(),
-                tier: Tier::Device,
+                tier: Medium::Device,
                 space: slots,
                 unit_bytes: 256,
                 part_bytes: 256,

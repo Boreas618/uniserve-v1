@@ -96,7 +96,7 @@ pub struct SortArgs {
 pub struct MoeSort;
 
 impl Op for MoeSort {
-    const NAME: &'static str = proto::module::operator::MOE_SORT;
+    const NAME: &'static str = "moe_sort";
 
     type Args<'a> = SortArgs;
 }

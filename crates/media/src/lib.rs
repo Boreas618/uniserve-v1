@@ -58,6 +58,7 @@ pub mod probe;
 pub mod read;
 pub mod resample;
 pub mod runner;
+pub mod subprocess;
 
 pub use codec::{
     AUDIO_ENCODER, AUDIO_FRAME_SAMPLES, Encoder, Rgb24Frames, VIDEO_ENCODER, audio_samples,

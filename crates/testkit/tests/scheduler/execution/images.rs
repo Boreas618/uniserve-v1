@@ -9,7 +9,6 @@
 //! ([`chat_image`]), and its encoder output takes [`UNITS`] units of the device buffers: the
 //! harness's encoder states 64 bytes of features a row, and its buffers 256 bytes a unit.
 
-use engine::batch::Phase;
 use engine::scheduler::Message;
 use proto::request::{Event, GenerationRequest, ImageEncoder, ImageEncoderInput, RequestId};
 use storage::Key;
@@ -55,12 +54,12 @@ fn digest(request: &GenerationRequest) -> [u8; 32] {
 }
 
 /// The index, among the batches the executor was passed, of request `id`'s first batch of
-/// `phase`.
-fn first_of(harness: &Harness, id: RequestId, phase: Phase) -> Option<usize> {
+/// `function`.
+fn first_of(harness: &Harness, id: RequestId, function: &str) -> Option<usize> {
     let batches = harness.batches().into_iter();
     batches
         .enumerate()
-        .find(|(_, batch)| batch.phase == phase && batch.requests.contains(&id))
+        .find(|(_, batch)| batch.function == function && batch.requests.contains(&id))
         .map(|(at, _)| at)
 }
 
@@ -87,16 +86,16 @@ fn an_image_block_is_written_whole_by_one_prefill_after_its_encode() {
     let id = harness.submit(chat_image(1, 12, ROWS, 3));
     harness.settle(100);
 
-    let encodes = harness.batches_of_phase(id, Phase::VisionEncode);
+    let encodes = harness.batches_of_function(id, "encode_image");
     assert_eq!(encodes.len(), 1);
-    let prefills = harness.batches_of_phase(id, Phase::Prefill);
+    let prefills = harness.batches_of_function(id, "prefill");
     assert_eq!(prefills.len(), 1);
     assert_eq!(
         row_positions(&prefills[0], id),
         (0..18).collect::<Vec<i32>>()
     );
-    let encoded = first_of(&harness, id, Phase::VisionEncode).unwrap();
-    assert!(encoded < first_of(&harness, id, Phase::Prefill).unwrap());
+    let encoded = first_of(&harness, id, "encode_image").unwrap();
+    assert!(encoded < first_of(&harness, id, "prefill").unwrap());
     assert_eq!(harness.tokens(id).len(), 3);
 }
 
@@ -112,7 +111,7 @@ fn a_chunk_ends_before_an_image_block_it_cannot_hold() {
     harness.settle(100);
 
     let chunks: Vec<Vec<i32>> = harness
-        .batches_of_phase(id, Phase::Prefill)
+        .batches_of_function(id, "prefill")
         .iter()
         .map(|batch| row_positions(batch, id))
         .collect();
@@ -149,20 +148,20 @@ fn every_image_a_prefill_reaches_is_encoded_before_it() {
     let id = harness.submit(request);
     harness.settle(100);
 
-    let encodes = harness.batches_of_phase(id, Phase::VisionEncode);
+    let encodes = harness.batches_of_function(id, "encode_image");
     let images: Vec<Option<std::sync::Arc<[u8]>>> = encodes
         .iter()
         .flat_map(|batch| batch.media.iter().map(|row| row.image.clone()))
         .collect();
     assert_eq!(images.len(), 2);
-    let prefills = harness.batches_of_phase(id, Phase::Prefill);
+    let prefills = harness.batches_of_function(id, "prefill");
     assert_eq!(prefills.len(), 1);
     let last_encode = harness
         .batches()
         .iter()
-        .rposition(|batch| batch.phase == Phase::VisionEncode)
+        .rposition(|batch| batch.function == "encode_image")
         .unwrap();
-    assert!(last_encode < first_of(&harness, id, Phase::Prefill).unwrap());
+    assert!(last_encode < first_of(&harness, id, "prefill").unwrap());
 
     // The first block at 6..12, the text up to the second image at 15, its block at 15..19.
     let vision: Vec<(u32, u32, u32)> = prefills[0]
@@ -198,7 +197,7 @@ fn an_encode_waits_for_room_for_its_encoder_output() {
     assert!(harness.events(second).is_empty(), "no room for its output");
     assert!(
         harness
-            .batches_of_phase(second, Phase::VisionEncode)
+            .batches_of_function(second, "encode_image")
             .is_empty()
     );
 
@@ -211,7 +210,7 @@ fn an_encode_waits_for_room_for_its_encoder_output() {
         .position(|(of, event)| *of == second && matches!(event, Event::Scheduled { .. }));
     assert!(ended < scheduled, "it is admitted once the first has ended");
     assert_eq!(
-        harness.batches_of_phase(second, Phase::VisionEncode).len(),
+        harness.batches_of_function(second, "encode_image").len(),
         1
     );
     assert_eq!(harness.tokens(first).len(), 6);
@@ -250,7 +249,7 @@ fn a_cached_image_skips_its_encode() {
     };
     assert_eq!((*units, *of, u32::from(*tokens)), (UNITS, key, ROWS));
     assert_eq!(
-        harness.batches_of_phase(first, Phase::VisionEncode).len(),
+        harness.batches_of_function(first, "encode_image").len(),
         1
     );
 
@@ -264,10 +263,10 @@ fn a_cached_image_skips_its_encode() {
     assert_eq!(keys, &[key]);
     assert!(
         harness
-            .batches_of_phase(second, Phase::VisionEncode)
+            .batches_of_function(second, "encode_image")
             .is_empty()
     );
-    let prefill = harness.batches_of_phase(second, Phase::Prefill).remove(0);
+    let prefill = harness.batches_of_function(second, "prefill").remove(0);
     assert_eq!(prefill.columns.vision.len(), 1);
     assert_eq!(prefill.columns.vision[0].feature, 0);
     assert_eq!(harness.tokens(second).len(), 2);
@@ -327,7 +326,7 @@ fn a_cached_encoder_output_no_request_holds_takes_its_units_from_the_admission_t
         ended < scheduled,
         "it is admitted once the running request has ended"
     );
-    assert_eq!(harness.batches_of_phase(both, Phase::VisionEncode).len(), 1);
+    assert_eq!(harness.batches_of_function(both, "encode_image").len(), 1);
     assert_eq!(harness.tokens(running).len(), 24);
     assert_eq!(harness.tokens(both).len(), 2);
 }
@@ -365,7 +364,7 @@ fn an_encoder_output_the_buffer_pool_does_not_hold_is_computed_and_committed() {
     };
     assert_eq!((keys, *units, *of), (&vec![key], UNITS, key));
     assert_eq!(
-        harness.batches_of_phase(second, Phase::VisionEncode).len(),
+        harness.batches_of_function(second, "encode_image").len(),
         1
     );
     let committed = harness.responses().into_iter().any(|response| {

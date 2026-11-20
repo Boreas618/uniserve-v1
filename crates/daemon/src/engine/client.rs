@@ -79,6 +79,15 @@ pub enum EngineOp {
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
     },
+    /// Forwards raw connection bytes to the engine's wasm protocol `Handler` (`specs/core.md` C6).
+    HandleBytes {
+        connection: u64,
+        input: Vec<u8>,
+        models: Vec<String>,
+        capabilities: Vec<u8>,
+        stats_json: Vec<u8>,
+        events_json: Vec<u8>,
+    },
 }
 
 /// The payload returned by [`EngineClient::operate`].
@@ -93,6 +102,12 @@ pub enum EngineReply {
         spans: Vec<service::span::Span>,
     },
     WeightReports(Vec<wire::WeightReport>),
+    HandledBytes {
+        need_more: bool,
+        consumed: usize,
+        response: Vec<u8>,
+        close_after: bool,
+    },
 }
 
 /// The seeds of the state the requests migrating out of epoch `epoch` continue with,
@@ -882,6 +897,57 @@ impl EngineClient {
             EngineOp::LowerFractions { deployment, groups } => {
                 self.lower_fractions(deployment, groups).await
             }
+            EngineOp::HandleBytes {
+                connection,
+                input,
+                models,
+                capabilities,
+                stats_json,
+                events_json,
+            } => {
+                self.handle_bytes(
+                    connection,
+                    input,
+                    models,
+                    capabilities,
+                    stats_json,
+                    events_json,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn handle_bytes(
+        &self,
+        connection: u64,
+        input: Vec<u8>,
+        models: Vec<String>,
+        capabilities: Vec<u8>,
+        stats_json: Vec<u8>,
+        events_json: Vec<u8>,
+    ) -> Result<EngineReply, String> {
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::HandleBytes(wire::HandleBytes {
+                    id,
+                    connection,
+                    input,
+                    models,
+                    capabilities,
+                    stats_json,
+                    events_json,
+                })
+            })
+            .await?
+        {
+            Some(wire::operated::Reports::HandledBytes(handled)) => Ok(EngineReply::HandledBytes {
+                need_more: handled.need_more,
+                consumed: usize::try_from(handled.consumed).unwrap_or(0),
+                response: handled.response,
+                close_after: handled.close_after,
+            }),
+            other => Err(unexpected("handle_bytes", other)),
         }
     }
 
@@ -1764,7 +1830,7 @@ mod tests {
     /// The next count of text tokens the engine is told acknowledged under the identity
     /// `request` on its connection, waiting for it within [`testkit::LONG`].
     fn next_acknowledged(engine: &ScriptedEngine, request: RequestId) -> u64 {
-        let deadline = std::time::Instant::now() + testkit::LONG;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let command = engine

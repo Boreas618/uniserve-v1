@@ -7,10 +7,12 @@ publish = false
 description = "MiniMax-H3 and its FastH3 students (`MiniMaxH3ModularPipeline`) as a package: the video-and-audio diffusion transformer, its schedule, its conditioning and its solver."
 
 [dependencies]
+layers.workspace = true
 # MiniMax-H3's request-level rules (its clock, frame rule, resolution rule, reference limits,
 # condition packing and description), which request processing checks requests by too.
 processing.workspace = true
 qwen3-vl = { path = "../qwen3-vl" }
+serde.workspace = true
 serde_json.workspace = true
 uniserve.workspace = true
 

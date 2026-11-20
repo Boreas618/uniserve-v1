@@ -47,7 +47,7 @@
 //! A shadow batch of a prompt goes right after the batch it shadows; one of a decode or a
 //! verification right before it: its paired forward reads the requests' state as the step finds
 //! it, and writes only what the served step writes again after it or the scratch page set
-//! (`runner::causal_lm`, paired forwards), so a model that keeps a recurrent state pairs its
+//! (`runner::step`, paired forwards), so a model that keeps a recurrent state pairs its
 //! decodes and verifications on the state they find.
 //!
 //! While a generation is on trial and a probe judges `Model::forward` (`agreement`), the engine
@@ -72,7 +72,7 @@ use storage::runtime::{self, Completion, GroupId};
 
 pub use self::route::Route;
 pub use self::upstream::{Operate, Upstream};
-use crate::batch::{Batch, BatchOutput, Phase, Shape};
+use crate::batch::{Batch, BatchOutput, Shape};
 pub use crate::scheduler::Executor;
 use crate::scheduler::{Error, Message};
 use crate::worker::completion::{Status, Submission};
@@ -95,14 +95,11 @@ pub(crate) struct WorkerExecutor {
 /// One submission a group's waiter waits for, in the order the job was passed to the group's
 /// ranks, with what the scheduler is sent once it completes. A job the route refused carries the
 /// refusal in place of its submission.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a batch travels by value once per batch, to its `Message::Output`"
-)]
 enum Wait {
     /// A batch: the `Finish` of each copy that ran with it goes to the scheduler as
-    /// `Message::Submit`, then its output as `Message::Output`.
-    Batch(Batch, crate::worker::Result<Submission>),
+    /// `Message::Submit`, then its output as `Message::Output`. Shared via `Arc` with local
+    /// workers so the batch is never deep-cloned across the dispatch/completion cycle.
+    Batch(Arc<Batch>, crate::worker::Result<Submission>),
     /// A shadow batch of the pass numbered here: its result goes to the pass.
     Shadow(u64, crate::worker::Result<Submission>),
     /// The map of the completion of the request numbered here: nothing is sent.
@@ -212,7 +209,7 @@ impl Executor for WorkerExecutor {
     fn submit(&self, batch: Batch) {
         let group = batch.group;
         let shadow = lock(&self.shadow).shadow(&batch);
-        let before = matches!(batch.phase, Phase::Decode | Phase::Verify);
+        let before = matches!(batch.function.as_ref(), "decode" | "verify");
 
         // A decode's or a verification's shadow batch computes before the batch, on the state
         // the batch finds (module documentation).
@@ -230,7 +227,8 @@ impl Executor for WorkerExecutor {
             false => shadow,
         };
 
-        let submission = self.hand(group, |route| route.submit(batch.clone()));
+        let batch = Arc::new(batch);
+        let submission = self.hand(group, |route| route.submit_shared(Arc::clone(&batch)));
         let served = submission.is_ok();
         self.send(group, Wait::Batch(batch, submission));
         if served {
@@ -293,6 +291,7 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, shadow:
                 if !finished.is_empty() {
                     let _ = inbox.send(Message::Submit(finished));
                 }
+                let batch = Arc::try_unwrap(batch).unwrap_or_else(|shared| (*shared).clone());
                 let _ = inbox.send(Message::Output(batch, output.map_err(Error::Executor)));
             }
 
@@ -432,7 +431,7 @@ impl Shadow {
     fn shadow(&mut self, batch: &Batch) -> Option<(u64, Batch)> {
         if self.pass.is_none() {
             let (generation, last) = self.trial.as_mut()?;
-            let judged = matches!(batch.phase, Phase::Decode | Phase::Verify)
+            let judged = matches!(batch.function.as_ref(), "decode" | "verify")
                 && batch.kernels == *generation
                 && crate::probes::attached(MODEL_FORWARD);
             let due = last
@@ -447,7 +446,7 @@ impl Shadow {
 
         let (generation, _) = self.pass.as_ref()?;
         let generation = *generation;
-        if !self.shadowed.insert((batch.group, batch.shape)) {
+        if !self.shadowed.insert((batch.group, batch.shape.clone())) {
             return None;
         }
 

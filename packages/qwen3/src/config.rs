@@ -38,6 +38,9 @@ pub struct Config {
     pub decoder_sparse_step: usize,
     #[serde(default)]
     pub mlp_only_layers: Vec<usize>,
+    /// Model compute dtype declared in `config.json` (`torch_dtype` or `dtype`, default BF16).
+    #[serde(default, alias = "dtype")]
+    pub torch_dtype: Option<String>,
 }
 
 fn every_layer() -> usize {
@@ -70,5 +73,14 @@ impl Config {
     /// `kv_heads` of the heads, in an element of `element` bytes.
     pub fn kv_bytes(&self, layers: usize, kv_heads: usize, element: usize) -> usize {
         layers * 2 * kv_heads * self.head_dim * element
+    }
+
+    /// The model's default compute element type from `config.json` (`bfloat16` when omitted).
+    pub fn dtype(&self) -> uniserve::tensor::DType {
+        match self.torch_dtype.as_deref() {
+            Some("float16" | "f16") => uniserve::tensor::DType::F16,
+            Some("float32" | "f32") => uniserve::tensor::DType::F32,
+            _ => uniserve::tensor::DType::Bf16,
+        }
     }
 }

@@ -229,12 +229,6 @@ impl Storage {
         Ok(lock(self.segments()?).import(index, descriptor)?)
     }
 
-    /// Unmaps segment `index` at once, as its storage is given back. The caller has retired
-    /// every device access to it.
-    pub(crate) fn release_segment(&self, index: usize) -> Result<()> {
-        Ok(lock(self.segments()?).release(index)?)
-    }
-
     /// Unmaps every segment in `indices` in one context entry, as their storage is given back.
     /// The caller has retired every device access to them.
     pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {
@@ -244,6 +238,12 @@ impl Storage {
     /// Whether segment `index` is mapped: one that is not was given back, or was never created.
     pub(crate) fn segment_mapped(&self, index: usize) -> Result<bool> {
         Ok(lock(self.segments()?).is_mapped(index))
+    }
+
+    /// Sets the device access protection (`ReadOnly` on shared-block publish, `ReadWrite` on
+    /// private reallocation) of segment `index` in a segmented mapping (V1).
+    pub(crate) fn protect_segment(&self, index: usize, protection: Protection) -> Result<()> {
+        Ok(lock(self.segments()?).protect_segment(index, protection)?)
     }
 
     /// Maps a **device** allocation the Storage Server retains, `bytes` long, through its
@@ -450,9 +450,6 @@ pub(crate) trait PoolAllocator {
         bytes: usize,
         parts: usize,
     ) -> Result<Vec<platform::Buffer>>;
-
-    /// Releases a buffer previously allocated from this pool.
-    fn release(&mut self, buffer: platform::Buffer) -> Result<()>;
 }
 
 impl PoolAllocator for platform::Allocator {
@@ -473,9 +470,5 @@ impl PoolAllocator for platform::Allocator {
         Ok(platform::Allocator::allocate_parts(
             self, pool, bytes, parts,
         )?)
-    }
-
-    fn release(&mut self, buffer: platform::Buffer) -> Result<()> {
-        Ok(platform::Allocator::release(self, buffer)?)
     }
 }

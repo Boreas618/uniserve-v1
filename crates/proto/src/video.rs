@@ -22,11 +22,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::request::wire;
 
-pub use uniserve::video::media::{
+pub use processing::protocol::video::{
     AudioClip, ConditionMedia, ConditionRole, ConditionVision, ImageFit, Resolution, VideoClip,
     VisionGrid,
 };
-pub use uniserve::video::{LatentShape, Layout};
+pub use crate::video_pipeline::{
+    AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMediaKind, ConditionPiece,
+    ConditionShape, Description, EncoderLayout, Encoding, Extent, LatentShape, Layout,
+    LayoutCapacity, METHODS, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm,
+    Precision, Product, ProductSpec, RequestKind, Splice, Step, VideoRequest, VisionTokens, method,
+};
 
 /// One condition of a video request, as its model prepared it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -64,7 +64,7 @@ use std::sync::{Arc, Mutex};
 
 use nn::{RetainedWeights, Shape, Tensor, WeightKey};
 use platform::{DeviceId, HandleType, Protection, Stream};
-use storage::protocol::Access;
+use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, StorageRecord, TensorRecord};
 
 use crate::error::report;
@@ -189,8 +189,12 @@ struct State {
     mapped: BTreeMap<Key, Mapping>,
     /// The shared allocations of the weights packed since the last [`WeightStore::finish`].
     packs: Vec<Pack>,
-    /// The tables a model writes after its load, which live as long as the store.
-    tables: Vec<Arc<Storage>>,
+    /// The tables the serving model writes after its load, released when a replacement commits.
+    serving_tables: Option<Vec<Arc<Storage>>>,
+    /// Writable tables allocated during the load currently in progress.
+    loading_tables: Vec<Arc<Storage>>,
+    /// Writable tables from a completed replacement load awaiting commit or rollback.
+    staged_tables: Option<Vec<Arc<Storage>>>,
     /// The weights the load in progress reached, in its order, each with whether the model
     /// writes it after the load.
     order: Vec<(WeightKey, bool)>,
@@ -307,6 +311,25 @@ impl WeightStore {
         self.device
     }
 
+    /// Total bytes held in process-owned writable tables (including `load/dummy` weights).
+    pub(crate) fn table_bytes(&self) -> u64 {
+        let state = lock(&self.state);
+        let serving = state
+            .serving_tables
+            .as_ref()
+            .map_or(0u64, |tables| tables.iter().map(|s| s.bytes() as u64).sum());
+        let loading: u64 = state
+            .loading_tables
+            .iter()
+            .map(|s| s.bytes() as u64)
+            .sum();
+        let staged = state
+            .staged_tables
+            .as_ref()
+            .map_or(0u64, |tables| tables.iter().map(|s| s.bytes() as u64).sum());
+        serving.saturating_add(loading).saturating_add(staged)
+    }
+
     /// Ends the load: publishes the shared allocations of the weights packed since the last
     /// call and returns the weights the load reached, in its order, each with whether the
     /// model writes it after the load.
@@ -339,13 +362,42 @@ impl WeightStore {
             )?;
         }
 
+        let loaded_tables = std::mem::take(&mut state.loading_tables);
+        if state.serving_tables.is_none() {
+            state.serving_tables = Some(loaded_tables);
+        } else {
+            state.staged_tables = Some(loaded_tables);
+        }
+
         Ok(std::mem::take(&mut state.order))
     }
 
     /// Ends a load that will not serve: returns the weights it reached, in its order, for the
-    /// caller to [`forget`](Self::forget). The shared allocations it packed stay unpublished.
+    /// caller to [`forget`](Self::forget). The shared allocations it packed stay unpublished and
+    /// any writable tables allocated during the load are released immediately.
     pub(crate) fn abandon(&self) -> Vec<(WeightKey, bool)> {
-        std::mem::take(&mut lock(&self.state).order)
+        let mut state = lock(&self.state);
+        state.loading_tables.clear();
+        std::mem::take(&mut state.order)
+    }
+
+    /// Promotes the staged writable tables of a committed replacement model, dropping the
+    /// superseded serving model's writable device allocations.
+    pub(crate) fn commit_tables(&self) {
+        let replaced = {
+            let mut state = lock(&self.state);
+            state
+                .staged_tables
+                .take()
+                .and_then(|staged| state.serving_tables.replace(staged))
+        };
+        drop(replaced);
+    }
+
+    /// Releases the staged writable tables of a rolled-back or discarded replacement model.
+    pub(crate) fn release_tables(&self) {
+        let released = lock(&self.state).staged_tables.take();
+        drop(released);
     }
 
     /// How many weights the load in progress reached: the position of the next one.
@@ -869,7 +921,7 @@ impl WeightStore {
             bytes: written.bytes() as u64,
             fabric: None,
         };
-        let tensor = byte_tensor(key, weight_name(&key), 0, length as u64, Access::ReadOnly);
+        let tensor = byte_tensor(key, weight_name(&key), 0, length as u64, Sharing::Shared);
         self.put("publishing a retained weight", record.bytes, |client| {
             client.put(vec![tensor.clone()], &[(record, descriptor.as_fd())])
         })?;
@@ -939,7 +991,7 @@ impl WeightStore {
             weight_name(&key),
             offset as u64,
             length as u64,
-            Access::ReadOnly,
+            Sharing::Shared,
         ));
 
         Ok(Mapping {
@@ -985,7 +1037,7 @@ impl WeightStore {
 
         let mut state = lock(&self.state);
         state.order.push((key.clone(), true));
-        state.tables.push(storage);
+        state.loading_tables.push(storage);
         Ok(tensor)
     }
 }

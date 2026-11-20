@@ -9,8 +9,7 @@ use proto::request::GenerationLimits;
 use storage::runtime::GroupId;
 
 use super::{Bounds, runner_options};
-use crate::batch::capacity::variants;
-use crate::batch::{Capacity, Phase, Shape, Variant};
+use crate::batch::{Capacity, Shape};
 use crate::scheduler::ceilings;
 
 fn config() -> EngineConfig {
@@ -46,13 +45,14 @@ fn serving(config: &EngineConfig) -> Bounds {
         .buckets
         .iter()
         .map(|bucket| bucket.shape())
-        .chain([Shape::prefill(1, 64, Variant::ConditionEncode)])
+        .chain([Shape::encode_image(1, 64)])
         .collect();
-    capacity.phases = options
+    capacity.functions = options
         .buckets
-        .phases()
-        .iter()
-        .fold(0, |phases, phase| phases | 1 << phase.index());
+        .functions()
+        .into_iter()
+        .map(|function| (function, capacity.slots))
+        .collect();
     let capacities = vec![(GroupId(0), capacity)];
     let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
     let limits = GenerationLimits {
@@ -72,11 +72,7 @@ fn token_shapes(capacity: &Capacity) -> Vec<(u32, u32)> {
     let mut shapes: Vec<(u32, u32)> = capacity
         .buckets
         .iter()
-        .filter(|shape| {
-            [Phase::Prefill, Phase::Decode, Phase::Verify]
-                .iter()
-                .any(|phase| variants(*phase).contains(&shape.variant))
-        })
+        .filter(|shape| matches!(shape.function.as_ref(), "prefill" | "decode" | "verify"))
         .map(|shape| (shape.rows, shape.tokens))
         .collect();
     shapes.sort_unstable();
@@ -106,9 +102,7 @@ fn a_generation_s_buckets_bound_the_groups_steps_and_requests() {
     );
     assert!(shapes.iter().all(|(_, tokens)| *tokens <= 64), "{shapes:?}");
     assert!(
-        capacity
-            .buckets
-            .contains(&Shape::prefill(1, 64, Variant::ConditionEncode)),
+        capacity.buckets.contains(&Shape::encode_image(1, 64)),
         "a group's other shapes are its own"
     );
     assert_eq!(under.ceilings.tokens, 64);
@@ -137,30 +131,26 @@ fn buckets_above_the_longest_sequence_are_refused() {
 }
 
 /// Drafts where none were make a group's decodes verifications, whose draft caches it refills,
-/// and none again make them decodes: the bounds state the phases the group serves under them.
+/// and none again make them decodes: the bounds state the functions the group serves under them.
 #[test]
 fn drafts_from_or_to_none_change_the_token_phases_a_group_serves() {
     let config = config();
     let bounds = serving(&config);
-    let bit = |phase: Phase| 1_u32 << phase.index();
-    let serves = |phases: u32, phase: Phase| phases & bit(phase) != 0;
 
     let mut drafting = config.graph_options();
     drafting.num_draft_tokens = 2;
     let runners = runner_options(&config, &drafting).unwrap();
     let under = bounds.under(&config, &runners, drafting.max_logprobs);
     let (_, capacity) = &under.capacities[0];
-    assert!(serves(capacity.phases, Phase::Verify));
-    assert!(!serves(capacity.phases, Phase::Decode));
-    assert!(serves(capacity.phases, Phase::Prefill));
-    assert!(serves(capacity.phases, Phase::Refill));
-    assert_eq!(under.scheduling.phases, vec![(GroupId(0), capacity.phases)]);
-    assert!(
-        capacity
-            .buckets
-            .iter()
-            .any(|shape| variants(Phase::Verify).contains(&shape.variant))
+    assert!(capacity.serves("verify"));
+    assert!(!capacity.serves("decode"));
+    assert!(capacity.serves("prefill"));
+    assert!(capacity.serves("refill"));
+    assert_eq!(
+        under.scheduling.functions,
+        vec![(GroupId(0), capacity.functions.clone())]
     );
+    assert!(capacity.buckets.iter().any(Shape::is_verify));
 
     let decoding = under.under(
         &config,
@@ -168,6 +158,6 @@ fn drafts_from_or_to_none_change_the_token_phases_a_group_serves() {
         0,
     );
     let (_, capacity) = &decoding.capacities[0];
-    assert!(serves(capacity.phases, Phase::Decode));
-    assert!(!serves(capacity.phases, Phase::Verify));
+    assert!(capacity.serves("decode"));
+    assert!(!capacity.serves("verify"));
 }

@@ -7,7 +7,7 @@
 //! (`program-kv`), so it is restored from that policy's state.
 
 use serde::{Deserialize, Serialize};
-use uniserve::kv::{Handoff, KvPolicy, Level, Location, Move, Path, Tier, Tiering, Transport, log};
+use uniserve::kv::{Handoff, KvPolicy, Level, Location, Move, Path, Medium, Tiering, Transport, log};
 use uniserve::register;
 
 #[derive(Deserialize)]
@@ -56,9 +56,9 @@ impl KvPolicy for Policy {
         for (node, held) in tiering.directory.nodes.iter().enumerate() {
             for holding in &held.tiers {
                 let to = match holding.tier {
-                    Tier::Device => Tier::Host,
-                    Tier::Host => Tier::Store,
-                    Tier::Store => continue,
+                    Medium::Device => Medium::Host,
+                    Medium::Host => Medium::Store,
+                    Medium::Store => continue,
                 };
                 moves.extend(holding.keys.iter().map(|&key| Move {
                     key,

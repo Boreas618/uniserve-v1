@@ -1,0 +1,1032 @@
+//! Handoffs between replicas: a lend of a prefill replica's owner, and the import of its blocks
+//! into a decode replica's owner (`specs/kv-cache.md` §4).
+//!
+//! - **`Lend`.** Once the stamps of the batches that may still write the owner's blocks are
+//!   reached, the owner is lent: it takes no other request, its blocks stay as they are, and an
+//!   import may read them. The lend ends when the importer returns it ([`BufferPool::give_back`])
+//!   or its lease passes, and the owner is then released as a `Detach` releases it. A lend's
+//!   end never frees a block something still reads: an import of this pool holds what its
+//!   copies read, and a borrow of another host's server holds the lent blocks under its
+//!   connection ([`BufferPool::borrow`]) until it returns them or its connection closes (R9).
+//! - **`Import`.** The owner's private blocks at the positions named are written by a task of
+//!   the Transfer Server, read from the lender's blocks at the same positions: a lend of this
+//!   pool, whose blocks the task holds, or of another host's pool, which this host's server
+//!   borrows. The owner takes no other request until the task ends. The task is responded to
+//!   `Done` when it copied every page, `Failed` otherwise; the main loop returns the lend once
+//!   the task ended.
+
+use vstd::prelude::*;
+
+use crate::key::Key;
+use crate::storage::{Cause, Completion, Lender, OwnerId, RequestId, Stamps, TransportCode};
+
+use super::util::{clone_lender, clone_vec_key, sat_add_u32, sat_add_u64};
+use super::{
+    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target,
+    Validity,
+};
+
+verus! {
+
+/// A lent block by its class and position.
+type LentBlock = (u8, u32, BlockId);
+
+/// What an import copies, as the main loop runs it ([`BufferPool::import_work`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportWork {
+    /// The owner it imports from.
+    pub lender: Lender,
+    /// Whether the lender's host's Transfer Server writes the pages (a push), or this host's
+    /// reads them.
+    pub push: bool,
+    /// The transport the pages cross between the two hosts by.
+    pub transport: TransportCode,
+    /// The memory the importing owner's group addresses.
+    pub memory: String,
+    /// Per page, its class and position, the runs of the importing owner's block, and for a
+    /// lender of this pool the runs of its block, by the names of their regions.
+    pub pages: Vec<(u8, u32, Vec<NamedRun>, Vec<NamedRun>)>,
+    /// For a lender of this pool, the memory its group addresses.
+    pub lender_memory: Option<String>,
+}
+
+/// An import a task of the pool runs: what it keeps beside its copies until the task starts.
+#[derive(Clone, Debug)]
+pub(crate) struct Import {
+    /// The importing owner.
+    pub(crate) owner: OwnerId,
+    pub(crate) lender: Lender,
+    pub(crate) push: bool,
+    pub(crate) transport: TransportCode,
+    /// The keys evicted for its blocks, which its response lists.
+    pub(crate) evicted: Vec<Key>,
+}
+
+/// The blocks a lent owner holds, by class and position, as a borrow states them
+/// ([`BufferPool::borrow`]), with the memory its group addresses.
+pub type LentBlocks = (String, Vec<(u8, u32, Vec<NamedRun>)>);
+
+/// A run of units by the name of its region, its first unit and its count.
+pub type NamedRun = (String, u32, u32);
+
+impl BufferPool {
+    /// A block's runs by the names of their regions.
+    fn named_runs(&self, block_id: BlockId) -> Vec<NamedRun>
+        requires
+            self.inv(),
+    {
+        let stated = self.block_stated(block_id);
+        let mut out: Vec<NamedRun> = Vec::with_capacity(stated.len());
+        let mut i: usize = 0;
+        while i < stated.len()
+            invariant
+                self.inv(),
+                0 <= i <= stated@.len(),
+            decreases stated@.len() - i,
+        {
+            let (region, first, count) = stated[i];
+            out.push((self.region_name(region).to_owned(), first, count));
+            i = i + 1;
+        }
+        out
+    }
+
+    /// See [`crate::storage::Request::Lend`]. R3: the lend takes effect once the stamps are
+    /// reached; until then the owner takes no other request either.
+    pub(crate) fn lend(
+        &mut self,
+        queue: QueueId,
+        request: RequestId,
+        owner: OwnerId,
+        lease: u64,
+        after: Stamps,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        if let Err(c) = self.settled(client, owner) {
+            return Err(c);
+        }
+        if let Err(c) = self.stamped(client, &after) {
+            return Err(c);
+        }
+        // R1: an owner a copy writes for, or whose crossing waits or runs, is not lent.
+        if self.copied(client, owner) || self.replicating(client, owner, None) {
+            return Err(Cause::Copy);
+        }
+        if let Some(idx) = self.owners_find(client, owner) {
+            self.owners[idx].1.moving = true;
+        }
+        self.defer(
+            client,
+            after,
+            Deferred::Lend {
+                queue,
+                request,
+                owner,
+                lease,
+                rest: Vec::new(),
+            },
+        );
+        Ok(None)
+    }
+
+    /// A lend takes effect: an import may read the owner's blocks until its lease passes.
+    pub(crate) fn lent(&mut self, queue: QueueId, request: RequestId, owner: OwnerId, lease: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups@ == old(self).groups@,
+    {
+        let client = queue.0;
+        if self.owners_find(client, owner).is_some() {
+            let deadline = sat_add_u64(self.now, lease);
+            self.lends_insert_sorted(client, owner, deadline);
+        }
+        self.complete(queue, request, Completion::Done);
+    }
+
+    /// The lend of the owner `owner` of `client` ends: the owner is released as a `Detach`
+    /// releases it, every stamp it waited for being reached. What still reads its blocks keeps
+    /// them (R9). Returns whether such a lend stood.
+    pub fn give_back(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if !self.lends_remove(client, owner) {
+            return false;
+        }
+        self.orphan(client, owner);
+        if let Some(found) = self.owners_remove(client, owner) {
+            let blocks = self.disown_owner(found);
+            let mut i: usize = 0;
+            while i < blocks.len()
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    0 <= i <= blocks@.len(),
+                decreases blocks@.len() - i,
+            {
+                self.reclaim(blocks[i]);
+                i = i + 1;
+            }
+        }
+        self.sweep();
+        self.settle();
+        self.settle_counts();
+        true
+    }
+
+    /// The lends whose lease passed by `now` end ([`Self::give_back`]), in the order of their
+    /// owners. Returns whether one did.
+    pub(crate) fn expire_lends(&mut self, now: u64) -> (expired: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut due: Vec<(ClientId, OwnerId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.lends.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.lends@.len(),
+            decreases self.lends@.len() - i,
+        {
+            if self.lends[i].1 <= now {
+                due.push(self.lends[i].0);
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < due.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= j <= due@.len(),
+            decreases due@.len() - j,
+        {
+            let (client, owner) = due[j];
+            let _ = self.give_back(client, owner);
+            j = j + 1;
+        }
+        due.len() > 0
+    }
+
+    /// The earliest lease of a lend: when [`Self::tick`] next ends one.
+    pub(crate) fn next_lease(&self) -> Option<u64>
+        requires
+            self.inv(),
+    {
+        let mut best: Option<u64> = None;
+        let mut i: usize = 0;
+        while i < self.lends.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.lends@.len(),
+            decreases self.lends@.len() - i,
+        {
+            let d = self.lends[i].1;
+            best = match best {
+                Some(b) if b <= d => Some(b),
+                _ => Some(d),
+            };
+            i = i + 1;
+        }
+        best
+    }
+
+    /// The blocks the lent owner `owner` of `client` holds, by class and position, with the
+    /// memory its group addresses; `None` when no such lend stands.
+    fn lent_blocks(&self, client: ClientId, owner: OwnerId) -> Option<(u8, Vec<LentBlock>)>
+        requires
+            self.inv(),
+    {
+        if self.lends_find(client, owner).is_none() {
+            return None;
+        }
+        let oidx = match self.owners_find(client, owner) {
+            Some(idx) => idx,
+            None => return None,
+        };
+        let group_id = self.owners[oidx].1.group;
+        let gidx = match self.groups_find(client, group_id) {
+            Some(idx) => idx,
+            None => return None,
+        };
+        let memory = self.groups[gidx].1.memory;
+        let mut blocks: Vec<LentBlock> = Vec::new();
+        let tables = &self.owners[oidx].1.tables;
+        let mut c: usize = 0;
+        while c < tables.len()
+            invariant
+                self.inv(),
+                0 <= c <= tables@.len(),
+            decreases tables@.len() - c,
+        {
+            let table = &tables[c];
+            let mut k: usize = 0;
+            while k < table.len()
+                invariant
+                    self.inv(),
+                    0 <= k <= table@.len(),
+                decreases table@.len() - k,
+            {
+                let (position, ref held) = table[k];
+                blocks.push((c as u8, position, held.block_id()));
+                k = k + 1;
+            }
+            c = c + 1;
+        }
+        Some((memory, blocks))
+    }
+
+    /// Holds the blocks the lent owner `owner` of `client` holds for `peer`, another host's
+    /// Storage Server that imports them, until it returns the lend or its connection closes
+    /// ([`Self::release_borrows`]); a held block is a holder like any other (R2). Returns the
+    /// blocks and the memory their group addresses; `None` when no such lend stands.
+    pub fn borrow(&mut self, peer: u64, client: ClientId, owner: OwnerId) -> (res: Option<LentBlocks>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let (memory, blocks) = match self.lent_blocks(client, owner) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        let mut held: Vec<BlockId> = Vec::with_capacity(blocks.len());
+        let mut i: usize = 0;
+        while i < blocks.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= i <= blocks@.len(),
+            decreases blocks@.len() - i,
+        {
+            let block_id = blocks[i].2;
+            self.retain_block(block_id);
+            self.touch(block_id);
+            held.push(block_id);
+            i = i + 1;
+        }
+        // If this `(peer, client, owner)` already stood, release its prior refs cleanly.
+        if let Some(prev) = self.borrows_insert((peer, client, owner), held) {
+            let mut p: usize = 0;
+            while p < prev.len()
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    0 <= p <= prev@.len(),
+                decreases prev@.len() - p,
+            {
+                self.reclaim(prev[p]);
+                p = p + 1;
+            }
+        }
+        let mut stated: Vec<(u8, u32, Vec<NamedRun>)> = Vec::with_capacity(blocks.len());
+        let mut j: usize = 0;
+        while j < blocks.len()
+            invariant
+                self.inv(),
+                0 <= j <= blocks@.len(),
+            decreases blocks@.len() - j,
+        {
+            let (class, position, block_id) = blocks[j];
+            stated.push((class, position, self.named_runs(block_id)));
+            j = j + 1;
+        }
+        self.settle_counts();
+        let mem_name = if (memory as usize) < self.memories.len() {
+            self.memories[memory as usize].0.as_str().to_owned()
+        } else {
+            String::new()
+        };
+        Some((mem_name, stated))
+    }
+
+    /// The borrows of `peer` end: of the lend of `client`'s `owner`, or every one of the
+    /// peer's. Returns whether one stood.
+    pub fn release_borrows(
+        &mut self,
+        peer: u64,
+        lend: Option<(ClientId, OwnerId)>,
+    ) -> (changed: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let mut ended: Vec<(u64, ClientId, OwnerId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.borrows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.borrows@.len(),
+            decreases self.borrows@.len() - i,
+        {
+            let (of, client, owner) = self.borrows[i].0;
+            let matches_lend = match lend {
+                None => true,
+                Some((lc, lo)) => lc == client && lo.0 == owner.0,
+            };
+            if of == peer && matches_lend {
+                ended.push((of, client, owner));
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < ended.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= j <= ended@.len(),
+            decreases ended@.len() - j,
+        {
+            let key = ended[j];
+            if let Some(blocks) = self.borrows_remove(key) {
+                let mut k: usize = 0;
+                while k < blocks.len()
+                    invariant
+                        self.inv(),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                        0 <= k <= blocks@.len(),
+                    decreases blocks@.len() - k,
+                {
+                    self.reclaim(blocks[k]);
+                    k = k + 1;
+                }
+            }
+            j = j + 1;
+        }
+        self.sweep();
+        self.settle_counts();
+        ended.len() > 0
+    }
+
+    /// Looks up `(class, pos)` in a lent-blocks slice.
+    fn find_lent_block(reads: &[(u8, u32, BlockId)], class: u8, pos: u32) -> Option<BlockId> {
+        let mut i: usize = 0;
+        while i < reads.len()
+            invariant
+                0 <= i <= reads@.len(),
+            decreases reads@.len() - i,
+        {
+            if reads[i].0 == class && reads[i].1 == pos {
+                return Some(reads[i].2);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// See [`crate::storage::Request::Import`]. R1: every position named is free, all or
+    /// none take blocks, and the owner takes no other request until the task ends. A lender of
+    /// this pool (`lender.endpoint` absent) must have its lend standing, or the import fails at
+    /// once; its blocks at the same positions are what the task reads, and holds (R9).
+    pub(crate) fn import(
+        &mut self,
+        queue: QueueId,
+        request: RequestId,
+        owner: OwnerId,
+        tables: &[(u8, u32, u32)],
+        (lender, push, transport): (Lender, bool, TransportCode),
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let group = match self.settled(client, owner) {
+            Ok(idx) => self.owners[idx].1.group,
+            Err(c) => return Err(c),
+        };
+        let memory = self.memory(client, group);
+
+        // Each table's blocks: its class's size and its one region, with room for them all.
+        let mut wanted: Vec<(u8, u32, u32, u8, u32)> = Vec::with_capacity(tables.len());
+        let mut ti: usize = 0;
+        while ti < tables.len()
+            invariant
+                self.inv(),
+                0 <= ti <= tables@.len(),
+            decreases tables@.len() - ti,
+        {
+            let (class, at, count) = tables[ti];
+            let size = match self.class(client, class) {
+                Ok(c) => c.units,
+                Err(cause) => return Err(cause),
+            };
+            if size == 0 {
+                return Err(Cause::Size);
+            }
+            if count == 0 || !self.free_positions(client, owner, class, at, count) {
+                return Err(Cause::Position);
+            }
+            let region = match self.region(client, group, class) {
+                Ok(r) => r,
+                Err(cause) => return Err(cause),
+            };
+            wanted.push((class, at, count, region, size));
+            ti = ti + 1;
+        }
+
+        // A lender of this pool lends the blocks the copies read.
+        let mut reads: Vec<LentBlock> = Vec::new();
+        if lender.endpoint.is_none() {
+            let lent = match self.lent_blocks(lender.session, lender.owner) {
+                Some((_, blocks)) => blocks,
+                None => return Ok(Some(Completion::Failed)),
+            };
+            reads = lent;
+            let mut wi: usize = 0;
+            while wi < wanted.len()
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    0 <= wi <= wanted@.len(),
+                decreases wanted@.len() - wi,
+            {
+                let (class, at, count, _, _) = wanted[wi];
+                let mut offset: u32 = 0;
+                while offset < count
+                    invariant
+                        self.inv(),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                        0 <= offset <= count,
+                    decreases count - offset,
+                {
+                    let pos = sat_add_u32(at, offset);
+                    if Self::find_lent_block(reads.as_slice(), class, pos).is_none() {
+                        return Ok(Some(Completion::Failed));
+                    }
+                    offset = offset + 1;
+                }
+                wi = wi + 1;
+            }
+        }
+
+        // All or none: every region has room for all its classes' block sizes simultaneously
+        // before any is taken (sorted by region id for determinism matching `BTreeMap`).
+        let mut needs: Vec<(u8, Vec<(u32, u32)>)> = Vec::new();
+        let mut wi: usize = 0;
+        while wi < wanted.len()
+            invariant
+                self.inv(),
+                0 <= wi <= wanted@.len(),
+            decreases wanted@.len() - wi,
+        {
+            let (_, _, count, region, size) = wanted[wi];
+            let mut pos: usize = 0;
+            let mut found = false;
+            while pos < needs.len()
+                invariant_except_break
+                    !found,
+                invariant
+                    0 <= pos <= needs@.len(),
+                ensures
+                    found ==> pos < needs@.len(),
+                decreases needs@.len() - pos,
+            {
+                if needs[pos].0 == region {
+                    found = true;
+                    break;
+                }
+                if needs[pos].0 > region {
+                    break;
+                }
+                pos = pos + 1;
+            }
+            if !found {
+                let mut entries: Vec<(u32, u32)> = Vec::new();
+                entries.push((count, size));
+                needs.insert(pos, (region, entries));
+            } else {
+                let mut pair: (u8, Vec<(u32, u32)>) = (region, Vec::new());
+                needs.set_and_swap(pos, &mut pair);
+                let mut ei: usize = 0;
+                let mut merged = false;
+                while ei < pair.1.len()
+                    invariant
+                        0 <= ei <= pair.1@.len(),
+                    decreases pair.1@.len() - ei,
+                {
+                    if pair.1[ei].1 == size {
+                        let prev = pair.1[ei].0;
+                        pair.1.set(ei, (sat_add_u32(prev, count), size));
+                        merged = true;
+                        break;
+                    }
+                    ei = ei + 1;
+                }
+                if !merged {
+                    pair.1.push((count, size));
+                }
+                needs.set_and_swap(pos, &mut pair);
+            }
+            wi = wi + 1;
+        }
+
+        // Collect all read blocks into `skip` so `room_for` never evicts them.
+        let mut skip: Vec<BlockId> = Vec::with_capacity(reads.len());
+        let mut ri: usize = 0;
+        while ri < reads.len()
+            invariant
+                0 <= ri <= reads@.len(),
+            decreases reads@.len() - ri,
+        {
+            skip.push(reads[ri].2);
+            ri = ri + 1;
+        }
+
+        let mut evictions: Vec<(u8, Vec<Key>)> = Vec::new();
+        let mut ni: usize = 0;
+        while ni < needs.len()
+            invariant
+                self.inv(),
+                0 <= ni <= needs@.len(),
+            decreases needs@.len() - ni,
+        {
+            let region = needs[ni].0;
+            match self.room_for(queue, region, needs[ni].1.as_slice(), skip.as_slice()) {
+                Some(keys) => evictions.push((region, keys)),
+                None => return Ok(Some(Completion::Full { region })),
+            }
+            ni = ni + 1;
+        }
+        let mut evi: usize = 0;
+        while evi < evictions.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= evi <= evictions@.len(),
+            decreases evictions@.len() - evi,
+        {
+            let region = evictions[evi].0;
+            let keys = clone_vec_key(&evictions[evi].1);
+            let mut ki: usize = 0;
+            while ki < keys.len()
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    0 <= ki <= keys@.len(),
+                decreases keys@.len() - ki,
+            {
+                let _ = self.evict_in(&keys[ki], region);
+                ki = ki + 1;
+            }
+            evi = evi + 1;
+        }
+
+        if let Some(oidx) = self.owners_find(client, owner) {
+            self.owner_set_moving(oidx, true);
+        }
+
+        // Take larger contiguous blocks before smaller ones (matching `room_for`), preserving
+        // `wanted` order for `copies` and `Completion::Imported`.
+        let mut order: Vec<usize> = Vec::with_capacity(wanted.len());
+        let mut oi: usize = 0;
+        while oi < wanted.len()
+            invariant
+                0 <= oi <= wanted@.len(),
+                order@.len() == oi,
+                forall|k: int| 0 <= k < oi as int ==> order@[k] < wanted@.len(),
+            decreases wanted@.len() - oi,
+        {
+            order.push(oi);
+            oi = oi + 1;
+        }
+        // Stable descending insertion sort by `wanted[idx].4` (block size).
+        let mut si: usize = 1;
+        while si < order.len()
+            invariant
+                order@.len() == wanted@.len(),
+                1 <= si <= order@.len() || order@.len() == 0,
+                forall|k: int| 0 <= k < order@.len() ==> order@[k] < wanted@.len(),
+            decreases if order@.len() > si { order@.len() - si } else { 0 },
+        {
+            let mut sj = si;
+            while sj > 0 && wanted[order[sj]].4 > wanted[order[sj - 1]].4
+                invariant
+                    order@.len() == wanted@.len(),
+                    0 <= sj <= si < order@.len(),
+                    forall|k: int| 0 <= k < order@.len() ==> order@[k] < wanted@.len(),
+                decreases sj,
+            {
+                let a = order[sj - 1];
+                let b = order[sj];
+                order[sj - 1] = b;
+                order[sj] = a;
+                sj = sj - 1;
+            }
+            si = si + 1;
+        }
+
+        let mut taken: Vec<Vec<BlockId>> = Vec::with_capacity(wanted.len());
+        let mut ti2: usize = 0;
+        while ti2 < wanted.len()
+            invariant
+                0 <= ti2 <= wanted@.len(),
+                taken@.len() == ti2,
+            decreases wanted@.len() - ti2,
+        {
+            taken.push(Vec::new());
+            ti2 = ti2 + 1;
+        }
+
+        let mut ok_idx: usize = 0;
+        while ok_idx < order.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                order@.len() == wanted@.len(),
+                taken@.len() == wanted@.len(),
+                0 <= ok_idx <= order@.len(),
+                forall|k: int| 0 <= k < order@.len() ==> order@[k] < wanted@.len(),
+            decreases order@.len() - ok_idx,
+        {
+            let index = order[ok_idx];
+            let (class, _, count, region, size) = wanted[index];
+            let mut allocated: Vec<BlockId> = Vec::with_capacity(count as usize);
+            let mut c: u32 = 0;
+            while c < count
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    0 <= c <= count,
+                decreases count - c,
+            {
+                if size > 0 {
+                    if let Some(block_id) =
+                        self.take_and_alloc_block(region, class, size, Validity::In(memory), 0)
+                    {
+                        allocated.push(block_id);
+                    }
+                }
+                c = c + 1;
+            }
+            taken[index] = allocated;
+            ok_idx = ok_idx + 1;
+        }
+
+        let deadline = Some(Deadline::At(sat_add_u64(self.now, self.limits.0)));
+        let mut copies: Vec<Copy> = Vec::new();
+        let mut wi2: usize = 0;
+        while wi2 < wanted.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                taken@.len() == wanted@.len(),
+                0 <= wi2 <= wanted@.len(),
+            decreases wanted@.len() - wi2,
+        {
+            let (class, at, count, _, _) = wanted[wi2];
+            let blk_list_len = taken[wi2].len();
+            let mut bi: usize = 0;
+            while bi < blk_list_len && (bi as u64) < (count as u64)
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    taken@.len() == wanted@.len(),
+                    wi2 < wanted@.len(),
+                    blk_list_len == taken@[wi2 as int]@.len(),
+                    0 <= bi <= blk_list_len,
+                decreases blk_list_len - bi,
+            {
+                let position = sat_add_u32(at, bi as u32);
+                let write_id = taken[wi2][bi];
+                let mut copy_reads: Vec<BlockId> = Vec::new();
+                if let Some(read_id) = Self::find_lent_block(reads.as_slice(), class, position) {
+                    self.retain_block(read_id);
+                    copy_reads.push(read_id);
+                }
+                copies.push(Copy {
+                    memory,
+                    reads: copy_reads,
+                    write: write_id,
+                    to: Target::Import {
+                        owner,
+                        class,
+                        at: position,
+                    },
+                    fill: false,
+                    deadline,
+                });
+                bi = bi + 1;
+            }
+            wi2 = wi2 + 1;
+        }
+
+        let task = (queue, request);
+        if let Some(trace) = self.traces_get(task) {
+            let mut bytes: u64 = 0;
+            let mut ci: usize = 0;
+            while ci < copies.len()
+                invariant
+                    self.inv(),
+                    0 <= ci <= copies@.len(),
+                decreases copies@.len() - ci,
+            {
+                let stated = self.block_stated(copies[ci].write);
+                let mut si2: usize = 0;
+                while si2 < stated.len()
+                    invariant
+                        self.inv(),
+                        0 <= si2 <= stated@.len(),
+                    decreases stated@.len() - si2,
+                {
+                    let (reg, _, cnt) = stated[si2];
+                    let unit = if (reg as usize) < self.regions.len() {
+                        self.regions[reg as usize].unit_bytes
+                    } else {
+                        0
+                    };
+                    let add = super::util::sat_mul_u64(cnt as u64, unit);
+                    bytes = sat_add_u64(bytes, add);
+                    si2 = si2 + 1;
+                }
+                ci = ci + 1;
+            }
+            self.spans.push_back(super::SpanEvent::Begin { trace, bytes });
+        }
+
+        let mut all_evicted: Vec<Key> = Vec::new();
+        let mut ei2: usize = 0;
+        while ei2 < evictions.len()
+            invariant
+                0 <= ei2 <= evictions@.len(),
+            decreases evictions@.len() - ei2,
+        {
+            let mut ki2: usize = 0;
+            while ki2 < evictions[ei2].1.len()
+                invariant
+                    ei2 < evictions@.len(),
+                    0 <= ki2 <= evictions@[ei2 as int].1@.len(),
+                decreases evictions@[ei2 as int].1@.len() - ki2,
+            {
+                all_evicted.push(evictions[ei2].1[ki2]);
+                ki2 = ki2 + 1;
+            }
+            ei2 = ei2 + 1;
+        }
+
+        // An import of no page still starts a task, of no copy: the main loop returns its lend.
+        self.hold_copies(task, copies);
+        self.imports_insert(
+            task,
+            Import {
+                owner,
+                lender,
+                push,
+                transport,
+                evicted: all_evicted,
+            },
+        );
+        self.responses_insert(task, Vec::new());
+        self.started.push_back(task);
+        Ok(None)
+    }
+
+    /// What the import `task` copies, for the main loop that runs it; `None` for a task that is
+    /// no import.
+    pub fn import_work(&self, task: (QueueId, RequestId)) -> Option<ImportWork>
+        requires
+            self.inv(),
+    {
+        let idx = match self.imports_find(task) {
+            Some(i) => i,
+            None => return None,
+        };
+        let importing = &self.imports[idx].1;
+        let client = task.0.0;
+        let memory = match self.owners_find(client, importing.owner) {
+            Some(oidx) => {
+                let grp = self.owners[oidx].1.group;
+                match self.groups_find(client, grp) {
+                    Some(gidx) => {
+                        let m = self.groups[gidx].1.memory as usize;
+                        if m < self.memories.len() {
+                            self.memories[m].0.as_str().to_owned()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    None => String::new(),
+                }
+            }
+            None => String::new(),
+        };
+        let lender_memory = if importing.lender.endpoint.is_none() {
+            match self.owners_find(importing.lender.session, importing.lender.owner) {
+                Some(oidx) => {
+                    let grp = self.owners[oidx].1.group;
+                    match self.groups_find(importing.lender.session, grp) {
+                        Some(gidx) => {
+                            let m = self.groups[gidx].1.memory as usize;
+                            if m < self.memories.len() {
+                                Some(self.memories[m].0.as_str().to_owned())
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let mut pages: Vec<(u8, u32, Vec<NamedRun>, Vec<NamedRun>)> = Vec::new();
+        if let Some(cidx) = self.copies_find(task) {
+            let copies = &self.copies[cidx].1;
+            let mut ci: usize = 0;
+            while ci < copies.len()
+                invariant
+                    self.inv(),
+                    0 <= ci <= copies@.len(),
+                decreases copies@.len() - ci,
+            {
+                if let Target::Import { class, at, .. } = copies[ci].to {
+                    let write_runs = self.named_runs(copies[ci].write);
+                    let read_runs = if copies[ci].reads.len() > 0 {
+                        self.named_runs(copies[ci].reads[0])
+                    } else {
+                        Vec::new()
+                    };
+                    pages.push((class, at, write_runs, read_runs));
+                }
+                ci = ci + 1;
+            }
+        }
+        Some(ImportWork {
+            lender: clone_lender(&importing.lender),
+            push: importing.push,
+            transport: importing.transport,
+            memory,
+            pages,
+            lender_memory,
+        })
+    }
+
+    /// An import's task ended: the owner takes requests again, and with every page copied its
+    /// blocks enter its table, private, responded to with `Imported` with their runs; otherwise they
+    /// are released when the copies are dropped, responded to with `Failed`.
+    pub(crate) fn imported(
+        &mut self,
+        task: (QueueId, RequestId),
+        copies: &[Copy],
+        ok: bool,
+    ) -> (res: Option<Completion>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let importing = match self.imports_remove(task) {
+            Some(imp) => imp,
+            None => return None,
+        };
+        let client = task.0.0;
+        let oidx = match self.owners_find(client, importing.owner) {
+            Some(i) => i,
+            None => return None,
+        };
+        self.owners[oidx].1.moving = false;
+        if !ok {
+            return Some(Completion::Failed);
+        }
+        let mut runs: Vec<crate::storage::Run> = Vec::new();
+        let mut ci: usize = 0;
+        while ci < copies.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= ci <= copies@.len(),
+            decreases copies@.len() - ci,
+        {
+            if let Target::Import { class, at, .. } = copies[ci].to {
+                let write_id = copies[ci].write;
+                self.own_block(write_id);
+                self.retain_block(write_id);
+                let stated = self.block_stated(write_id);
+                let mut si: usize = 0;
+                while si < stated.len()
+                    invariant
+                        0 <= si <= stated@.len(),
+                    decreases stated@.len() - si,
+                {
+                    runs.push(stated[si]);
+                    si = si + 1;
+                }
+                if let Some(oi) = self.owners_find(client, importing.owner) {
+                    if let Some(prev) =
+                        self.owner_table_insert(oi, class, at, Held::Private(write_id))
+                    {
+                        if prev.is_private() {
+                            self.disown_block(prev.block_id());
+                        }
+                        self.reclaim(prev.block_id());
+                    }
+                }
+            }
+            ci = ci + 1;
+        }
+        let mut ci2: usize = 0;
+        while ci2 < copies.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= ci2 <= copies@.len(),
+            decreases copies@.len() - ci2,
+        {
+            self.touch(copies[ci2].write);
+            ci2 = ci2 + 1;
+        }
+        Some(Completion::Imported {
+            runs,
+            evicted: importing.evicted,
+        })
+    }
+}
+
+} // verus!

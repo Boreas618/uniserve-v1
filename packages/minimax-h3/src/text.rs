@@ -16,11 +16,11 @@
 //! holds a run of placeholders for each, which the vision tower's merged rows replace before the
 //! first layer, its DeepStack features added to the first layers' outputs.
 
+use layers::nn::{Embedding, Linear, Mlp, RmsNorm, Rotary};
+use layers::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
+use layers::prelude::*;
 use qwen3_vl::{VisionConfig, VisionTower, rope_index, vision_rows};
 use serde_json::Value;
-use uniserve::nn::{Embedding, Linear, Mlp, RmsNorm, Rotary};
-use uniserve::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
-use uniserve::prelude::*;
 
 /// The layers whose output the denoiser reads.
 const RETAINED_LAYERS: usize = 50;
@@ -28,6 +28,8 @@ const RETAINED_LAYERS: usize = 50;
 /// What the text encoder reads of `text_encoder/config.json`'s `text_config`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextConfig {
+    hidden_size: usize,
+    intermediate_size: usize,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -75,6 +77,8 @@ impl TextConfig {
             .ok_or_else(|| Error::new(format!("{file} states no rope_theta")))?;
 
         Ok(Self {
+            hidden_size: count("hidden_size")?,
+            intermediate_size: count("intermediate_size")?,
             heads: count("num_attention_heads")?,
             kv_heads: count("num_key_value_heads")?,
             head_dim: count("head_dim")?,
@@ -144,27 +148,30 @@ impl TextEncoder {
             _ => (Parallel::Column(tensor), Parallel::Row(tensor)),
         };
 
+        let hidden = config.hidden_size;
+        let query_width = config.heads * config.head_dim;
+        let kv_width = config.kv_heads * config.head_dim;
         let layers = (0..RETAINED_LAYERS)
             .map(|index| {
                 let layer = model.at("layers").at(index);
                 let attention = layer.at("self_attn");
-                let linear = |name: &str, parallel| Linear::new(attention.at(name), parallel);
 
                 Ok(Layer {
-                    input_layernorm: RmsNorm::new(layer.at("input_layernorm"), eps)?,
+                    input_layernorm: RmsNorm::new(layer.at("input_layernorm"), hidden, eps)?,
                     self_attn: SelfAttention {
-                        query: linear("q_proj", columns)?,
-                        key: linear("k_proj", columns)?,
-                        value: linear("v_proj", columns)?,
-                        output: linear("o_proj", rows)?,
-                        query_norm: RmsNorm::new(attention.at("q_norm"), eps)?,
-                        key_norm: RmsNorm::new(attention.at("k_norm"), eps)?,
+                        query: Linear::new(attention.at("q_proj"), hidden, query_width, columns)?,
+                        key: Linear::new(attention.at("k_proj"), hidden, kv_width, columns)?,
+                        value: Linear::new(attention.at("v_proj"), hidden, kv_width, columns)?,
+                        output: Linear::new(attention.at("o_proj"), query_width, hidden, rows)?,
+                        query_norm: RmsNorm::new(attention.at("q_norm"), config.head_dim, eps)?,
+                        key_norm: RmsNorm::new(attention.at("k_norm"), config.head_dim, eps)?,
                     },
                     post_attention_layernorm: RmsNorm::new(
                         layer.at("post_attention_layernorm"),
+                        hidden,
                         eps,
                     )?,
-                    mlp: Mlp::new(layer.at("mlp"), columns)?,
+                    mlp: Mlp::new(layer.at("mlp"), hidden, config.intermediate_size, columns)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -175,6 +182,7 @@ impl TextEncoder {
             embed_tokens: Embedding::vocab_parallel(
                 model.at("embed_tokens"),
                 config.vocab_size,
+                hidden,
                 tensor,
             )?,
             rotary: Rotary::interleaved(config.rope_theta, config.head_dim, &config.mrope_section)?,
@@ -269,7 +277,7 @@ impl TextEncoder {
                 features.push(self.visual.forward(*grid, &pixels)?);
                 first += patches;
             }
-            let features = Tensor::concat(&features.iter().collect::<Vec<_>>(), 0)?;
+            let features = concat(&features.iter().collect::<Vec<_>>(), 0)?;
             let merged = features.len();
 
             let rows = vision_rows(prompt, &self.vision);

@@ -7,7 +7,9 @@
 //! module) or a backend (native code that calls the operating system, a driver or a vendor
 //! library).
 //!
-//! The crate depends on nothing, has no `unsafe`, starts no thread, reads no clock and opens
+//! The crate depends only on Verus's verification crates (`vstd`, `verus_builtin`,
+//! `verus_builtin_macros`), whose macros erase ghost specifications during standard `cargo` builds
+//! with zero runtime overhead. It has no `unsafe`, starts no thread, reads no clock and opens
 //! nothing. Time, a backend's completion and a package's checked value all arrive as inputs
 //! ([`Machine::take`]); everything a machine wants done leaves as an output ([`Machine::next`]).
 //! One process's trace is therefore the sequence of its machines' inputs, and a replay of it is
@@ -15,12 +17,33 @@
 
 #![forbid(unsafe_code)]
 
+pub mod buffer_pool;
+pub mod collections;
+pub mod connections;
+pub mod contexts;
+pub mod device_storage;
 pub mod fault;
 pub mod handles;
+pub mod harness;
+pub mod key;
 pub mod machine;
 pub mod registry;
+pub mod requests;
+pub mod scheduler;
+pub mod sha256;
+pub mod storage;
+pub mod updater;
 
+pub use buffer_pool::BufferPool;
+pub use connections::Connections;
+pub use contexts::Contexts;
+pub use device_storage::DeviceStorage;
 pub use fault::Fault;
 pub use handles::{Access, Handle, Handles};
+pub use key::Key;
 pub use machine::Machine;
 pub use registry::{Binding, Registry};
+pub use requests::Requests;
+pub use scheduler::{Executor, Scheduler};
+pub use storage::Sharing;
+pub use updater::Updater;

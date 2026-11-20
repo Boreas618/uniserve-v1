@@ -70,9 +70,7 @@ impl MainProcess {
                     .seeds
                     .iter()
                     .zip(&capacity.cache_groups)
-                    .filter(|(_, (kind, _))| {
-                        !matches!(kind, crate::batch::cache::CacheGroupKind::Draft)
-                    })
+                    .filter(|(_, (policy, _))| !policy.is_optional())
                     .map(|(seed, _)| seed.0.to_vec())
                     .collect()
             })

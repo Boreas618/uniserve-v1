@@ -1,0 +1,350 @@
+//! Operator and kernel mechanism: the interface between model/layer code and device kernels.
+//!
+//! An operator is a type implementing [`Op`] (a name, key specialization, and argument list). A
+//! kernel is an implementation of [`Kernel<O>`] registered under `O::NAME[/key]`. Calling
+//! [`call`] resolves the longest matching registration through the base and launches it. Any
+//! crate declares operators (such as `layers`), and any package registers kernels for them.
+
+use crate::abi::Argument;
+use crate::interface::{Access, Interface, output, unknown};
+use crate::tensor::Tensor;
+use crate::{Result, abi, base};
+
+/// An argument of a kernel launch or operator call.
+///
+/// A tensor the kernel writes is passed by `&mut`, so the base enforces `Access::Write` on
+/// writable handles and refuses writes to read-only tensors (weights, `past` contexts,
+/// published tensors).
+#[derive(Debug)]
+pub enum Arg<'a> {
+    Read(&'a Tensor),
+    Write(&'a mut Tensor),
+    Float(f32),
+    Integer(usize),
+    /// A tensor the kernel creates and binds into this unbound handle.
+    Output(&'a mut Tensor),
+    /// A UTF-8 string parameter (for example a block name or shape specification).
+    Text(&'a str),
+}
+
+impl<'a> From<&'a Tensor> for Arg<'a> {
+    fn from(tensor: &'a Tensor) -> Self {
+        Self::Read(tensor)
+    }
+}
+
+impl<'a> From<&'a mut Tensor> for Arg<'a> {
+    fn from(tensor: &'a mut Tensor) -> Self {
+        Self::Write(tensor)
+    }
+}
+
+impl From<f32> for Arg<'_> {
+    fn from(value: f32) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl From<usize> for Arg<'_> {
+    fn from(value: usize) -> Self {
+        Self::Integer(value)
+    }
+}
+
+/// Typed extraction from a cross-instance [`Arg`] list (`Op::from_arguments`).
+impl<'a> Arg<'a> {
+    /// The tensor an [`Arg::Read`] names.
+    pub fn read(self) -> Result<&'a Tensor> {
+        match self {
+            Self::Read(tensor) => Ok(tensor),
+            other => Err(expected_arg("a tensor read", &other)),
+        }
+    }
+
+    /// The tensor an [`Arg::Write`] names.
+    pub fn write(self) -> Result<&'a mut Tensor> {
+        match self {
+            Self::Write(tensor) => Ok(tensor),
+            other => Err(expected_arg("a tensor written", &other)),
+        }
+    }
+
+    /// The unbound tensor an [`Arg::Output`] names.
+    pub fn output(self) -> Result<&'a mut Tensor> {
+        match self {
+            Self::Output(tensor) => Ok(tensor),
+            other => Err(expected_arg("a tensor made", &other)),
+        }
+    }
+
+    /// The value of an [`Arg::Float`].
+    pub fn float(self) -> Result<f32> {
+        match self {
+            Self::Float(value) => Ok(value),
+            other => Err(expected_arg("a float", &other)),
+        }
+    }
+
+    /// The value of an [`Arg::Integer`].
+    pub fn integer(self) -> Result<usize> {
+        match self {
+            Self::Integer(value) => Ok(value),
+            other => Err(expected_arg("an integer", &other)),
+        }
+    }
+
+    /// The text of an [`Arg::Text`].
+    pub fn text(self) -> Result<&'a str> {
+        match self {
+            Self::Text(text) => Ok(text),
+            other => Err(expected_arg("a text", &other)),
+        }
+    }
+}
+
+fn expected_arg(expected: &str, argument: &Arg<'_>) -> crate::Error {
+    crate::Error::new(format!(
+        "an operator's argument list holds {argument:?} where its arguments take {expected}"
+    ))
+}
+
+/// Builds a mutable argument slice for [`crate::compute::launch`].
+#[macro_export]
+macro_rules! args {
+    ($($argument:expr),* $(,)?) => {
+        &mut [$($crate::compute::Arg::from($argument)),*]
+    };
+}
+
+/// Encodes an argument slice into the 16-byte [`crate::abi::ArgEntry`] wire layout used by
+/// `base::call`.
+pub fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
+    use crate::abi::ArgKind;
+    #[cfg(target_arch = "wasm32")]
+    use crate::abi::pack;
+
+    let mut bytes = Vec::with_capacity(arguments.len() * crate::abi::ARG_ENTRY);
+    for argument in arguments.iter_mut() {
+        let (kind, value) = match argument {
+            Arg::Read(tensor) => (ArgKind::Read, u64::from(tensor.id)),
+            Arg::Write(tensor) => (ArgKind::Write, u64::from(tensor.id)),
+            Arg::Float(value) => (ArgKind::Float, u64::from(value.to_bits())),
+            Arg::Integer(value) => (ArgKind::Integer, *value as u64),
+            // The base writes the created handle directly into the unbound tensor's handle slot.
+            Arg::Output(tensor) => (ArgKind::Output, (&raw mut tensor.id) as usize as u64),
+            #[cfg(target_arch = "wasm32")]
+            Arg::Text(text) => (
+                ArgKind::Text,
+                pack(text.as_ptr() as usize as u32, text.len() as u32),
+            ),
+            #[cfg(not(target_arch = "wasm32"))]
+            Arg::Text(text) => (ArgKind::Text, text.as_ptr() as usize as u64),
+        };
+        let second: u32 = match argument {
+            #[cfg(not(target_arch = "wasm32"))]
+            Arg::Text(text) => text.len() as u32,
+            _ => 0,
+        };
+        bytes.extend_from_slice(&(kind as u32).to_le_bytes());
+        bytes.extend_from_slice(&second.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    (bytes, arguments.len())
+}
+
+/// An operator resolved by key to a registered [`Kernel`].
+pub trait Op: 'static {
+    /// The operator's name, the first segment of its kernels' keys.
+    const NAME: &'static str;
+
+    /// What a call passes: tensors read by `&`, tensors written by `&mut`, and scalars.
+    type Args<'a>;
+
+    /// The path under [`Self::NAME`] that one call resolves its kernel at (for example
+    /// `"bf16"` or `"dummy/bf16"`). Empty resolves at `Self::NAME` directly.
+    fn key(_arguments: &Self::Args<'_>) -> String {
+        String::new()
+    }
+
+    /// Flat argument list crossing module boundaries when the resolved kernel lives in another
+    /// WebAssembly instance (e.g. a deployment kernel covering a built-in model call).
+    fn arguments<'a>(arguments: &'a mut Self::Args<'_>) -> Vec<Arg<'a>>;
+
+    /// Reconstructs typed arguments from a cross-instance argument list.
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<Self::Args<'a>> {
+        let _ = arguments;
+        Err(crate::Error::new(format!(
+            "`{}` is not computed from an argument list",
+            Self::NAME
+        )))
+    }
+
+    /// Optional custom cross-instance encoding for operators whose arguments contain non-tensor
+    /// handles or `Option<Tensor>` outputs (such as [`crate::checkpoint::Load`]).
+    ///
+    /// `cross_outputs` and `cross_texts` live on [`call`]'s stack frame for the duration of
+    /// `base::call`, so `Arg::Output` and `Arg::Text` entries referencing them remain valid.
+    fn encode_cross(
+        arguments: &mut Self::Args<'_>,
+        cross_outputs: &mut Vec<Tensor>,
+        cross_texts: &mut Vec<String>,
+    ) -> (Vec<u8>, usize) {
+        let _ = (cross_outputs, cross_texts);
+        entries(&mut Self::arguments(arguments))
+    }
+
+    /// Binds handles written into `cross_outputs` back into `arguments` after a cross-instance
+    /// call. Only called when method 0 (same-instance) did not consume `arguments`.
+    fn apply_cross_outputs(_arguments: &mut Self::Args<'_>, _cross_outputs: Vec<Tensor>) {}
+
+    /// Dispatches a cross-instance `Kernel::launch_arguments` call. Operators with custom
+    /// [`Self::encode_cross`] override this to reconstruct their arguments directly from `listed`.
+    fn launch_listed(kernel: &dyn Kernel<Self>, listed: &[Argument]) -> Result<Vec<u32>>
+    where
+        Self: Sized,
+    {
+        default_launch_listed(kernel, listed)
+    }
+}
+
+/// Checks and unpacks `N` arguments from a cross-instance [`Op::from_arguments`] list.
+pub fn listed<'a, const N: usize>(operator: &str, arguments: Vec<Arg<'a>>) -> Result<[Arg<'a>; N]> {
+    let count = arguments.len();
+    arguments.try_into().map_err(|_| {
+        crate::Error::new(format!(
+            "`{operator}` takes {N} arguments, and the list holds {count}"
+        ))
+    })
+}
+
+/// An implementation of operator `O`.
+pub trait Kernel<O: Op>: 'static {
+    /// Computes the operator on `arguments`.
+    fn launch(&self, arguments: O::Args<'_>) -> Result<()>;
+}
+
+impl<O: Op> Interface for dyn Kernel<O> {
+    const NAME: &'static str = "Kernel";
+    const METHODS: &'static [&'static str] = &["launch", "launch_arguments"];
+    const ACCESS: &'static [Access] = &[Access::Read, Access::Read];
+
+    fn dispatch(kernel: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
+        match method {
+            0 => {
+                let typed: u64 = abi::decode(input)?;
+
+                // SAFETY: `typed` is the stack address of `Option<O::Args>` held alive across
+                // `base::call` in the same instance, resolved to this `Kernel<O>` registration,
+                // and consumed exactly once.
+                let arguments = unsafe { (*(typed as usize as *mut Option<O::Args<'_>>)).take() };
+                let arguments = arguments
+                    .ok_or_else(|| crate::Error::new("a call's arguments were taken twice"))?;
+
+                kernel.launch(arguments)?;
+                output(&())
+            }
+            1 => {
+                let listed: Vec<Argument> = abi::decode(input)?;
+                let made = O::launch_listed(&*kernel, &listed)?;
+                output(&made)
+            }
+            _ => Err(unknown(Self::NAME, method)),
+        }
+    }
+}
+
+/// Default implementation of cross-instance `launch_arguments` via [`Op::from_arguments`].
+fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> Result<Vec<u32>> {
+    use std::mem::ManuallyDrop;
+
+    // Wrap every borrowed and output tensor in `ManuallyDrop` so borrowed Read/Write handles from
+    // the calling instance are NEVER released when this cross-instance helper returns.
+    let mut tensors: Vec<ManuallyDrop<Tensor>> = listed
+        .iter()
+        .filter_map(|argument| match argument {
+            Argument::Read(handle) | Argument::Write(handle) => {
+                Some(ManuallyDrop::new(Tensor::from_handle(*handle)))
+            }
+            Argument::Output => Some(ManuallyDrop::new(Tensor::unbound())),
+            Argument::Float(_) | Argument::Integer(_) | Argument::Text(_) => None,
+        })
+        .collect();
+
+    let launched = {
+        let mut held = tensors.iter_mut();
+        let mut arguments = Vec::with_capacity(listed.len());
+        for argument in listed {
+            arguments.push(match argument {
+                Argument::Float(value) => Arg::Float(*value),
+                Argument::Integer(value) => Arg::Integer(*value as usize),
+                Argument::Text(text) => Arg::Text(text),
+                tensor => {
+                    let held = held
+                        .next()
+                        .ok_or_else(|| crate::Error::new("an argument list lost a tensor"))?;
+                    match tensor {
+                        Argument::Read(_) => Arg::Read(held),
+                        Argument::Write(_) => Arg::Write(held),
+                        _ => Arg::Output(held),
+                    }
+                }
+            });
+        }
+        O::from_arguments(arguments).and_then(|typed| kernel.launch(typed))
+    };
+
+    // On success, transfer created output handles to the caller; on error, release any newly
+    // created output handles without touching borrowed Read/Write handles.
+    let mut made = Vec::new();
+    for (argument, tensor) in listed
+        .iter()
+        .filter(|argument| {
+            matches!(
+                argument,
+                Argument::Read(_) | Argument::Write(_) | Argument::Output
+            )
+        })
+        .zip(tensors)
+    {
+        if *argument == Argument::Output {
+            if launched.is_ok() {
+                made.push(tensor.handle());
+            } else {
+                drop(ManuallyDrop::into_inner(tensor));
+            }
+        }
+    }
+    launched.map(|()| made)
+}
+
+/// Calls operator `O`: resolves `O::NAME[/O::key]` to the longest matching registered [`Kernel`]
+/// and launches it.
+///
+/// # Errors
+///
+/// Fails when no registered kernel covers the resolved key, or when the kernel fails.
+pub fn call<O: Op>(arguments: O::Args<'_>) -> Result<()> {
+    let key = match O::key(&arguments).as_str() {
+        "" => O::NAME.to_owned(),
+        path => format!("{}/{path}", O::NAME),
+    };
+    let mut arguments = Some(arguments);
+    let mut cross_outputs = Vec::new();
+    let mut cross_texts = Vec::new();
+
+    let (entries, count) = match arguments.as_mut() {
+        Some(typed) => O::encode_cross(typed, &mut cross_outputs, &mut cross_texts),
+        None => (Vec::new(), 0),
+    };
+
+    base::call(&key, (&raw mut arguments) as usize, &entries, count)?;
+    drop(cross_texts);
+
+    // If method 0 (same-instance) ran, it consumed `arguments`. Otherwise cross-instance method 1
+    // ran and populated `cross_outputs`.
+    if let Some(typed) = arguments.as_mut() {
+        O::apply_cross_outputs(typed, cross_outputs);
+    }
+
+    Ok(())
+}

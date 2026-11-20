@@ -1,0 +1,15 @@
+[package]
+name = "sql-query"
+description = "Pure-Rust read-only SQL query engine package for /admin/query over observation tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uniserve.workspace = true
+
+[lints]
+workspace = true

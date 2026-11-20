@@ -51,7 +51,7 @@ pub struct Args {
 pub struct CrossFade;
 
 impl Op for CrossFade {
-    const NAME: &'static str = proto::module::operator::CROSS_FADE;
+    const NAME: &'static str = "cross_fade";
 
     type Args<'a> = Args;
 }

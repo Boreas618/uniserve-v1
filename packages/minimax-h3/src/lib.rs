@@ -39,11 +39,12 @@ mod rules;
 mod splice;
 mod text;
 mod vae;
+pub mod video;
 
+use layers::nn::Mt19937;
+use layers::ops::{AddNoise, AddNoiseArgs, EulerStep, EulerStepArgs, ScaleNoise, ScaleNoiseArgs};
+use layers::prelude::*;
 use qwen3_vl::VisionConfig;
-use uniserve::nn::Mt19937;
-use uniserve::ops::{EulerStep, EulerStepArgs, ScaleNoise, ScaleNoiseArgs};
-use uniserve::prelude::*;
 
 use crate::audio::{AudioDecoder, AudioVaeConfig};
 use crate::audio_encoder::AudioEncoder;
@@ -61,7 +62,7 @@ pub use crate::rules::MinimaxH3Pipeline;
 
 /// Registers the model and its pipeline's rules for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    register::video::<MinimaxH3, MinimaxH3Pipeline>(ARCHITECTURE);
+    crate::video::register::<MinimaxH3, MinimaxH3Pipeline>(ARCHITECTURE);
 }
 
 /// The longest video, in seconds, and the largest resolution, in latent cells: the bound of a
@@ -438,7 +439,7 @@ impl MinimaxH3 {
         let anchor = Transformer::patchify(draw)?;
         drop(latent);
         let mut anchored = Tensor::unbound();
-        call::<uniserve::ops::AddNoise>(uniserve::ops::AddNoiseArgs {
+        call::<AddNoise>(AddNoiseArgs {
             sample: &clean,
             noise: &anchor,
             t: network::VISUAL_CONDITION_TIME,
@@ -590,7 +591,7 @@ impl MinimaxH3 {
             .to_dtype(stack)?;
         drop(audio_latent);
         let hidden =
-            Tensor::concat(&[conditioning, &audio_hidden, &video_hidden], 0)?.take(&embedded, 0)?;
+            concat(&[conditioning, &audio_hidden, &video_hidden], 0)?.take(&embedded, 0)?;
         drop((audio_hidden, video_hidden));
 
         // The stack, modulated by the step's levels, over the sequence's rotary factors.
@@ -727,7 +728,7 @@ impl Model for MinimaxH3 {
         let network = match computes(config.network) {
             None => None,
             Some(_) => {
-                let weights = checkpoint.weights().at(config.network);
+                let weights = checkpoint.weights(DType::Bf16).at(config.network);
                 // The released network and the students serve keyframes beside the prompt:
                 // their modulation holds the conditions' levels.
                 let levels = levels(&config.schedule, true);
@@ -745,12 +746,12 @@ impl Model for MinimaxH3 {
                         TextConfig::read(checkpoint)?,
                         VisionConfig::read(checkpoint, "text_encoder/config.json")?,
                     ),
-                    &checkpoint.weights().at("text_encoder"),
+                    &checkpoint.weights(DType::Bf16).at("text_encoder"),
                     placed.tensor,
                 )
             })
             .transpose()?;
-        let vae = checkpoint.weights().at("vae");
+        let vae = checkpoint.weights(DType::F32).at("vae");
         let (video_decoder, video_encoder) = match computes("vae") {
             None => (None, None),
             Some(_) => (
@@ -758,7 +759,7 @@ impl Model for MinimaxH3 {
                 Some(VideoEncoder::new(EncoderConfig::read(checkpoint)?, &vae)?),
             ),
         };
-        let audio = checkpoint.weights().at("audio_vae");
+        let audio = checkpoint.weights(DType::F32).at("audio_vae");
         let (audio_decoder, audio_encoder) = match computes("audio_vae") {
             None => (None, None),
             Some(_) => {

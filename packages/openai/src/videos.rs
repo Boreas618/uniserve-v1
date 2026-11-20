@@ -64,12 +64,13 @@ fn video(job: &Job) -> Value {
     Value::Object(object)
 }
 
-impl Handler for Videos {
-    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
+impl Videos {
+    /// Parses one HTTP request to `/v1/videos*`.
+    pub fn accept_http(&self, http: &http::Request) -> Result<Request, http::Response> {
         let content_type = http.header("content-type").unwrap_or_default();
         let body = || http.body().to_vec();
 
-        match (http.method(), http.path()) {
+        match (http.method(), http.path_only()) {
             ("POST", "/v1/videos") => Ok(Request::video(content_type, body()).background()),
             ("GET", "/v1/videos") => Ok(Request::list()),
             ("POST", "/v1/videos/sync") => Ok(Request::video(content_type, body())),
@@ -92,7 +93,8 @@ impl Handler for Videos {
         }
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> http::Response {
+    /// Formats `outputs` for a `/v1/videos*` request as an HTTP response.
+    pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
         if let Some(failed) = outputs.iter().find_map(|output| match output {
             Output::Failed(failed) => Some(failed),
             _ => None,
@@ -122,7 +124,6 @@ impl Handler for Videos {
             (Some(Action::Video { .. }), Some(job), Some(content_type))
                 if !request.is_background() =>
             {
-                // The video is the body; the head states what was generated.
                 let mut response = http::Response::new(200)
                     .header("content-type", content_type)
                     .header("x-video-size", job.size.clone())
@@ -154,32 +155,67 @@ impl Handler for Videos {
     }
 }
 
-impl Handler for Capabilities {
-    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
+impl Handler for Videos {
+    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+        let Some((consumed, http)) = http::parse_request(bytes)? else {
+            return Ok(None);
+        };
+        let request = match self.accept_http(&http) {
+            Ok(request) => request,
+            Err(response) => Request::reply(response.to_http1_bytes()),
+        };
+        Ok(Some((consumed, request)))
+    }
+
+    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+        if let Some(Action::Reply(bytes)) = request.action() {
+            return bytes.clone();
+        }
+        self.respond_http(request, outputs).to_http1_bytes()
+    }
+}
+
+impl Capabilities {
+    /// Builds the HTTP response for `GET /v1/capabilities`.
+    pub fn accept_http(&self, http: &http::Request) -> http::Response {
         if http.method() != "GET" {
-            return Err(not_allowed(http));
+            return not_allowed(http);
         }
         let served: Value = match serde_json::from_slice(&capabilities()) {
             Ok(Value::Object(served)) => Value::Object(served),
             _ => {
-                return Err(failure(&refusal(
+                return failure(&refusal(
                     404,
                     "route_not_found",
                     format!("no route serves {} {}", http.method(), http.path()),
-                )));
+                ));
             }
         };
 
         let model = models().into_iter().next().unwrap_or_default();
-        Err(document(&json!({
+        document(&json!({
             "model": model,
             "video": served["video"],
             "video_jobs": served["video_jobs"],
-        })))
+        }))
+    }
+}
+
+impl Handler for Capabilities {
+    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+        let Some((consumed, http)) = http::parse_request(bytes)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            consumed,
+            Request::reply(self.accept_http(&http).to_http1_bytes()),
+        )))
     }
 
-    fn respond(&self, _request: &Request, _outputs: &[Output]) -> http::Response {
-        // The capabilities compute nothing, so nothing is responded to later.
-        http::Response::new(200)
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> Vec<u8> {
+        match request.action() {
+            Some(Action::Reply(bytes)) => bytes.clone(),
+            _ => Vec::new(),
+        }
     }
 }

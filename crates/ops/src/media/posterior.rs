@@ -56,7 +56,7 @@ pub struct Args {
 pub struct Posterior;
 
 impl Op for Posterior {
-    const NAME: &'static str = proto::module::operator::POSTERIOR;
+    const NAME: &'static str = "posterior";
 
     type Args<'a> = Args;
 }

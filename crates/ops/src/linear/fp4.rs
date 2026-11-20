@@ -266,7 +266,7 @@ pub struct QuantizeArgs {
 pub struct Nvfp4Quantize;
 
 impl Op for Nvfp4Quantize {
-    const NAME: &'static str = proto::module::operator::NVFP4_QUANTIZE;
+    const NAME: &'static str = "nvfp4_quantize";
 
     type Args<'a> = QuantizeArgs;
 }
@@ -330,7 +330,7 @@ impl Nvfp4Gemm {
 }
 
 impl Op for Nvfp4Gemm {
-    const NAME: &'static str = proto::module::operator::NVFP4_GEMM;
+    const NAME: &'static str = "nvfp4_gemm";
 
     type Args<'a> = GemmArgs;
 }

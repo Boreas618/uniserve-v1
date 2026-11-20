@@ -20,127 +20,77 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
-use std::rc::Rc;
 
 use serde_json::{Value, json};
-use storage::runtime::{Request, Tier};
+use storage::runtime::{Request, Medium};
 
 use super::replay::{SessionNames, apply, frames, stated_input};
 use super::trace::{CLOCK, HOLDINGS, Input};
-use super::{Block, BufferPool, Held, Target};
+use super::BufferPool;
 
 /// A block's name: its runs.
-fn unit(block: &Rc<Block>) -> String {
-    let runs: Vec<String> = block
-        .stated()
-        .into_iter()
-        .map(|run| format!("{}:{}", run.0, run.1))
-        .collect();
-    runs.join("+")
+/// Projects `pool`'s snapshot into the JSON entries the data-plane model compares.
+fn plane_view(pool: &BufferPool) -> BTreeMap<&'static str, BTreeMap<String, String>> {
+    let snap = pool.plane_snapshot();
+    let mut parts: BTreeMap<&'static str, BTreeMap<String, String>> = BTreeMap::new();
+
+    let owners = parts.entry("owners").or_default();
+    for (id, group, table) in snap.owners {
+        let entries: Vec<Value> = table
+            .into_iter()
+            .map(|(class, pos, private, u)| json!([class, pos, if private { "p" } else { "s" }, u]))
+            .collect();
+        owners.insert(id, json!({ "g": group, "t": entries }).to_string());
+    }
+
+    let cache = parts.entry("cache").or_default();
+    for (key, class, device, host, remote) in snap.cache {
+        cache.insert(
+            key,
+            json!({ "c": class, "d": device, "h": host, "r": remote }).to_string(),
+        );
+    }
+
+    let lends = parts.entry("lends").or_default();
+    for (id, end) in snap.lends {
+        lends.insert(id, end.to_string());
+    }
+
+    let imports = parts.entry("imports").or_default();
+    for (id, owner, endpoint, session, lender_owner, push, trace, copies) in snap.imports {
+        let copy_vals: Vec<Value> = copies
+            .into_iter()
+            .map(|(class, at, write, reads)| json!([class, at, write, reads]))
+            .collect();
+        let text = json!({
+            "o": owner,
+            "lender": [endpoint, session, lender_owner],
+            "push": push,
+            "trace": trace,
+            "c": copy_vals,
+        });
+        imports.insert(id, text.to_string());
+    }
+
+    parts
 }
 
-impl BufferPool {
-    /// What the data plane's model reads of this pool, by part and by entry, each entry as its
-    /// JSON text: equal texts are an unchanged entry.
-    fn plane_view(&self) -> BTreeMap<&'static str, BTreeMap<String, String>> {
-        let mut parts: BTreeMap<&'static str, BTreeMap<String, String>> = BTreeMap::new();
-
-        let owners = parts.entry("owners").or_default();
-        for ((client, number), owner) in &self.owners {
-            let mut table = Vec::new();
-            for (class, held) in owner.tables.iter().enumerate() {
-                for (position, entry) in held {
-                    let kind = if matches!(entry, Held::Private(_)) {
-                        "p"
-                    } else {
-                        "s"
-                    };
-                    table.push(json!([class, position, kind, unit(entry.block())]));
-                }
-            }
-            let text = json!({ "g": owner.group.0, "t": table }).to_string();
-            owners.insert(format!("{client}.{}", number.0), text);
-        }
-
-        let cache = parts.entry("cache").or_default();
-        for (key, entry) in &self.cache {
-            let device: Vec<String> = entry.device.iter().map(|(block, _)| unit(block)).collect();
-            let host = entry.host.as_ref().map(|(block, ..)| unit(block));
-            let text = json!({ "c": entry.class, "d": device, "h": host, "r": entry.remote });
-            cache.insert(key.hex(), text.to_string());
-        }
-
-        let lends = parts.entry("lends").or_default();
-        for ((client, owner), end) in &self.lends {
-            lends.insert(format!("{client}.{}", owner.0), end.to_string());
-        }
-
-        let imports = parts.entry("imports").or_default();
-        for ((queue, request), importing) in &self.imports {
-            let copies: Vec<Value> = self
-                .copies
-                .get(&(*queue, *request))
-                .into_iter()
-                .flatten()
-                .filter_map(|copy| match copy.to {
-                    Target::Import { class, at, .. } => {
-                        let reads: Vec<String> = copy.reads.iter().map(unit).collect();
-                        Some(json!([class, at, unit(&copy.write), reads]))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let lender = &importing.lender;
-            let text = json!({
-                "o": format!("{}.{}", queue.0, importing.owner.0),
-                "lender": [lender.endpoint, lender.session, lender.owner.0],
-                "push": importing.push,
-                "trace": self.traces.get(&(*queue, *request)),
-                "c": copies,
-            });
-            imports.insert(
-                format!("{}.{}.{}", queue.0, queue.1, request.0),
-                text.to_string(),
-            );
-        }
-        parts
-    }
-
-    /// The pool's sessions and regions as the model's constants name them: each session's engine
-    /// epoch and its groups' device memories, and each region's name, tier and memory space.
-    fn plane_layout(&self) -> Value {
-        let sessions: BTreeMap<String, u64> = self
-            .sessions
-            .iter()
-            .map(|(client, epoch)| (client.to_string(), *epoch))
-            .collect();
-        let groups: BTreeMap<String, String> = self
-            .groups
-            .iter()
-            .map(|((client, group), found)| {
-                let memory = self
-                    .memories
-                    .get(usize::from(found.memory))
-                    .map_or_else(String::new, |(name, _)| name.clone());
-                (format!("{client}.{}", group.0), memory)
-            })
-            .collect();
-        let regions: Vec<Value> = self
-            .regions
-            .iter()
-            .enumerate()
-            .map(|(number, region)| {
-                let tier = match region.tier {
-                    Tier::Device => "device",
-                    Tier::Host => "host",
-                    Tier::Remote => "remote",
-                };
-                let space = self.spaces.get(usize::from(region.space)).cloned();
-                json!([number, region.name, tier, space, region.unit_bytes])
-            })
-            .collect();
-        json!({ "sessions": sessions, "groups": groups, "regions": regions })
-    }
+/// Projects `pool`'s layout snapshot into the JSON object the data-plane model reads.
+fn plane_layout(pool: &BufferPool) -> Value {
+    let snap = pool.plane_layout_snapshot();
+    let regions: Vec<Value> = snap
+        .regions
+        .into_iter()
+        .map(|(number, name, tier, space, unit_bytes)| {
+            let tier = match tier {
+                Medium::Device => "device",
+                Medium::Host => "host",
+                Medium::Remote => "remote",
+            };
+            json!([number, name, tier, space, unit_bytes])
+        })
+        .collect();
+    json!({ "sessions": snap.sessions, "groups": snap.groups, "regions": regions })
 }
 
 /// The fields of an input's request that the data plane's model reads: an owner's attach, its
@@ -239,7 +189,7 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
     let mut replayed = 0;
     let mut write = |line: Value| writeln!(out, "{line}").map_err(|error| error.to_string());
 
-    write(json!({ "n": 0, "input": "start", "layout": pool.plane_layout() }))?;
+    write(json!({ "n": 0, "input": "start", "layout": plane_layout(&pool) }))?;
     for (at, kind, body) in frames(&bytes)? {
         if kind == CLOCK {
             let mono = body
@@ -256,8 +206,8 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
         }
         if kind == HOLDINGS {
             // The node's report to the cluster directory reads the pool as it stands here.
-            let real = real_time(clock, pool.now);
-            write(json!({ "n": replayed, "mono": pool.now, "real": real, "input": "report" }))?;
+            let real = real_time(clock, pool.now());
+            write(json!({ "n": replayed, "mono": pool.now(), "real": real, "input": "report" }))?;
             continue;
         }
         let input = Input::decode(kind, body)
@@ -272,19 +222,19 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
         while pool.next_started().is_some() {}
         while pool.next_stopped().is_some() {}
 
-        let now = pool.plane_view();
+        let now = plane_view(&pool);
         let mut line = json!({
             "n": replayed,
-            "mono": pool.now,
+            "mono": pool.now(),
             // The real time of the pool's clock, by the last clock record's offset.
-            "real": real_time(clock, pool.now),
+            "real": real_time(clock, pool.now()),
             "input": text,
         });
         if let Some(found) = fields(&input) {
             line["fields"] = found;
         }
         if matches!(input, Input::Image(_) | Input::Open(..) | Input::Close(_)) {
-            line["layout"] = pool.plane_layout();
+            line["layout"] = plane_layout(&pool);
         }
         for (part, entries) in &now {
             let old = before.get(part);

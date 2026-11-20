@@ -7,6 +7,7 @@ publish = false
 description = "A deployment the registry's tests build into a module: a model, two kernels of an operator it declares at nested keys, and a schedule."
 
 [dependencies]
+layers.workspace = true
 serde_json.workspace = true
 uniserve.workspace = true
 

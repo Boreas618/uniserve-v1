@@ -1,39 +1,33 @@
-//! Model preparation, processor binding, and replica launch configuration.
+//! Engine launch configuration and checkpoint metadata resolution.
 //!
-//! Pure configuration-to-launch and checkpoint-comparison helpers shared by the leader's
-//! start, handoff adoption, and update paths, independent of live replicas.
+//! Pure configuration-to-launch helpers shared by the leader's start, handoff adoption, and
+//! update paths, independent of live replicas. The daemon itself links no Hugging Face Hub
+//! client, HTTP client, tokenizer, or model processor (`specs/core.md` C6): checkpoint downloads
+//! run in the `uniserve-download` subprocess and model request/output processing runs in
+//! engine-hosted packages (`packages/processors`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use anyhow::Context as _;
-use tracing::info;
+use anyhow::{Context as _, bail, ensure};
 
-use crate::api::input::video::VideoService;
-use crate::api::input::{FamilyBinding, ModelFiles, Processor};
-use crate::api::model::ModelConfig;
-use crate::api::processing::Processors;
-use crate::config::{Config, Stated};
-use crate::engine::client::{EngineCapabilities, Stats, StatsSink};
+use crate::config::{Config, ModelKind, Stated};
+use crate::engine::client::{Stats, StatsSink};
 use crate::observation::record::{self, Recorder};
 use crate::updates::UpdateError;
 use crate::updates::observe::Observer;
 
-/// The id of scheduler `scheduler` of engine `ordinal` among the deployment's replicas, which
-/// the `replica` label names it by: the deployment's index of the scheduler. An engine of several
-/// schedulers is the deployment's one engine (an expert union), whose schedulers are numbered as
-/// the deployment's; every other engine runs one scheduler, numbered as the engine.
+/// The id of scheduler `scheduler` of engine `ordinal` among the deployment's replicas.
 pub(crate) fn replica_id(ordinal: usize, scheduler: u32) -> u32 {
     u32::try_from(ordinal)
         .unwrap_or(u32::MAX)
         .saturating_add(scheduler)
 }
 
-/// Records what replica `replica`'s engine reports into the deployment's observation store
-/// through `recorder`: each scheduler's statistics, also read by `observer` for each epoch's
-/// rates, and its main process's allocators. A scheduler's rows are labelled with its replica's
-/// id ([`replica_id`]), which the `replica` label names it by.
+/// Records what replica `replica`'s engine reports into the deployment's observation store.
 pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: usize) -> StatsSink {
     let replica = replica as u32;
     Box::new(move |report| match report {
@@ -62,170 +56,375 @@ pub(crate) fn request_counts() -> (u64, u64) {
     )
 }
 
-/// The processors `config`'s requests are processed with: the built-in processor over the
-/// families this executable serves (`processing::FAMILIES`), and the processors the deployment's
-/// module registers, which is built and loaded off the runtime's threads.
-///
-/// # Errors
-///
-/// Fails when the deployment's module does not build or load.
-pub(crate) async fn processors(config: &Config) -> anyhow::Result<Arc<Processors>> {
-    let package = config.package.clone();
-    let processors = tokio::task::spawn_blocking(move || {
-        Processors::load(&processing::FAMILIES, package.as_ref())
-    })
-    .await
-    .context("loading the deployment's processors did not complete")??;
-    info!(
-        processors = processors.identity(),
-        families = processors.family_count(),
-        "the deployment's request side is loaded"
-    );
-    Ok(processors)
+/// Detects whether a checkpoint directory looks like a diffusers/video pipeline or a chat model.
+pub(crate) fn detect_model_kind(config: &Config) -> ModelKind {
+    let dir = resolve_local_checkpoint_dir(config.model.as_deref(), config.model_dir.as_deref());
+    detect_model_kind_from_dir(config, dir.as_deref())
 }
 
-/// What a leader prepares before it has an engine: the model's files as
-/// request processing loads them, and the deployment's engine
-/// configuration with the facts those files determine.
-///
-/// # Errors
-///
-/// Fails when the model assets cannot be resolved, when an option of
-/// another model family was stated, or when the options do not resolve into
-/// an engine configuration.
-pub(crate) async fn prepare(
-    processors: &Arc<Processors>,
-    config: &Config,
-    stated: &Stated,
-) -> anyhow::Result<(ModelFiles, proto::config::EngineConfig)> {
-    // The process's one view of the Hugging Face Hub, from the standard environment, through
-    // which every repository the deployment states is resolved.
-    let hub = crate::api::model::assets::Hub::from_env()?;
-    let loaded = ModelFiles::load(
-        &hub,
-        &crate::api::model::assets::model_source(config)?,
-        crate::api::model::assets::adapter_source(config)?.as_ref(),
-        config.max_model_len,
-        &config.chat_config,
-        &config.mm_processor_kwargs,
-        processors,
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "failed to resolve model assets for `{}`",
-            crate::config::model(config)
-        )
-    })?;
-    // Options of another model family than the served one are refused
-    // rather than ignored.
-    crate::config::refuse_foreign_options(stated, &loaded.config.family)?;
-    let model_config = &loaded.config;
-    let checkpoint = &loaded.checkpoint;
-    let max_model_len = model_config.max_model_len;
+fn detect_model_kind_from_dir(config: &Config, dir: Option<&Path>) -> ModelKind {
+    if let Some(dir) = dir {
+        if is_pipeline_dir(dir) {
+            return ModelKind::Video;
+        }
+        if dir.join("config.json").is_file() {
+            return ModelKind::Chat;
+        }
+    }
+    if config.lora.is_some()
+        || config.lora_dir.is_some()
+        || config.video_config != proto::config::VideoConfig::default()
+    {
+        return ModelKind::Video;
+    }
+    ModelKind::Chat
+}
 
-    // The options state the scheduler and the rank layout; the loaded model
-    // completes what it determines, a media pipeline's prompt length
-    // included, which its deployment must state (`ModelConfig::from_pipeline`).
-    let mut engine = crate::config::engine_config(config)?;
-    let control_tokens = special_token_ids(model_config);
-    let model = &mut engine.model;
-    // The engines open the checkpoint where it was resolved: its directory, the release a
-    // layered checkpoint continues, and the adapter's directory.
-    model.model = utf8(checkpoint.directory.clone())?;
-    model.base = checkpoint.base.clone().map(utf8).transpose()?;
-    model.lora_path = checkpoint.adapter.clone().map(utf8).transpose()?;
-    model.max_model_len = max_model_len;
-    model.generation_limits = model_config.generation_limits();
-    model.bos = control_tokens.bos;
-    model.eos = control_tokens.eos;
-    // Video workers prepare exactly the configured sizes, refusing one
-    // their model does not generate, and report them back as the only
-    // sizes requests may target; the family states the sizes and the
-    // longest output a configuration leaves unset. Another family's
-    // configuration states no `video_config` (`refuse_foreign_options`).
-    if let Some(pipeline) = model_config.video() {
-        let video = &mut engine.video;
-        video
-            .sizes
-            .get_or_insert_with(|| pipeline.default_sizes.clone());
-        video
-            .max_seconds
-            .get_or_insert(pipeline.default_max_seconds);
+fn is_pipeline_dir(dir: &Path) -> bool {
+    dir.join("modular_model_index.json").is_file()
+        || dir.join("model_index.json").is_file()
+        || dir.join("pipeline_index.json").is_file()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HubAssetSpec {
+    owner: String,
+    name: String,
+    revision: String,
+    subfolder: Option<String>,
+}
+
+impl HubAssetSpec {
+    fn parse(text: &str) -> Option<Self> {
+        let named = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        };
+        let (owner, rest) = text.split_once('/')?;
+        let (name_rev, subfolder) = match rest.split_once('/') {
+            Some((name_rev, subfolder)) => (name_rev, Some(subfolder)),
+            None => (rest, None),
+        };
+        let (name, revision) = match name_rev.split_once('@') {
+            Some((name, revision)) => (name, Some(revision)),
+            None => (name_rev, None),
+        };
+        let valid_folder = |folder: &str| {
+            folder
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+        };
+        if !named(owner)
+            || !named(name)
+            || revision.is_some_and(str::is_empty)
+            || subfolder.is_some_and(|folder| !valid_folder(folder))
+        {
+            return None;
+        }
+        Some(Self {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+            revision: revision.unwrap_or("main").to_owned(),
+            subfolder: subfolder.map(str::to_owned),
+        })
     }
 
-    Ok((loaded, engine))
-}
+    fn folder_name(&self) -> String {
+        format!("models--{}--{}", self.owner, self.name)
+    }
 
-/// The request processor of `model`'s files under `config`, bound to what the
-/// engine capabilities `capabilities` describe started with the arguments `served`:
-/// the tokenizer, the chat renderer and the images it lowers, or the video service
-/// its denoiser declares, and the limits its workers report.
-///
-/// # Errors
-///
-/// Fails when the model cannot be bound to the capabilities the engine's workers report.
-pub(crate) fn processor_of(
-    config: &Config,
-    model: ModelFiles,
-    capabilities: &EngineCapabilities,
-    served: &proto::config::EngineArgs,
-) -> anyhow::Result<Processor> {
-    let ModelFiles {
-        config: model_config,
-        tokenizer,
-        binding,
-        checkpoint: _,
-    } = model;
-
-    // A video checkpoint serves what its placed denoiser declares in the worker handshake:
-    // its family binds to the description, and its requests are processed through the
-    // binding's video service.
-    let (binding, video) = match binding {
-        FamilyBinding::Chat(binding) => (binding, None),
-        FamilyBinding::Video { processors, bind } => {
-            anyhow::ensure!(
-                !capabilities.video_denoiser.is_empty(),
-                "the video worker reported no video denoiser"
-            );
-            let video = processing::protocol::video::Binding {
-                description: capabilities.video_denoiser.clone(),
-                max_seconds: served
-                    .engine_config
-                    .video
-                    .max_seconds
-                    .context("the leader states a video deployment's longest output")?,
-            };
-            let bind = processing::protocol::Bind {
-                video: Some(video),
-                ..*bind
-            };
-            let binding = processors
-                .bind(bind, Arc::clone(&tokenizer), None)
-                .context("binding the video processor")?;
-            let service = VideoService::new(Arc::clone(&binding), &config.media_config)
-                .context("failed to bind the video service")?;
-            (binding, Some(service))
+    fn within(&self, snapshot: PathBuf) -> PathBuf {
+        match &self.subfolder {
+            Some(subfolder) => snapshot.join(subfolder),
+            None => snapshot,
         }
-    };
-
-    Processor::new(
-        model_config,
-        tokenizer,
-        binding,
-        video,
-        capabilities.limits.clone(),
-    )
-    .context("failed to bind the configured model description")
+    }
 }
 
-/// The hosts the processes of an epoch of `config` run on, each once, in the order its replicas
-/// and their worlds name them: every replica's scheduler node and its peers'
-/// ([`crate::engine::control::world_hosts`]).
-///
-/// # Errors
-///
-/// Fails when the worker groups do not form equal replicas or a replica's ranks cannot be placed.
+fn is_commit_sha(revision: &str) -> bool {
+    revision.len() == 40
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn hf_hub_cache() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    if let Some(cache) = var("HF_HUB_CACHE") {
+        return Some(PathBuf::from(cache));
+    }
+    let home = var("HF_HOME").map(PathBuf::from).or_else(|| {
+        var("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| var("HOME").map(|home| Path::new(&home).join(".cache")))
+            .map(|cache| cache.join("huggingface"))
+    })?;
+    Some(home.join("hub"))
+}
+
+fn hf_hub_offline() -> bool {
+    std::env::var("HF_HUB_OFFLINE")
+        .ok()
+        .map(|value| value.to_ascii_uppercase())
+        .is_some_and(|value| matches!(value.as_str(), "1" | "ON" | "YES" | "TRUE"))
+}
+
+/// Resolves a Hugging Face repository spec against the local Hub cache without invoking network
+/// code.
+fn resolve_cached_hub(spec: &HubAssetSpec) -> Option<PathBuf> {
+    let cache = hf_hub_cache()?;
+    let repo_dir = cache.join(spec.folder_name());
+    let commit = if is_commit_sha(&spec.revision) {
+        spec.revision.clone()
+    } else {
+        std::fs::read_to_string(repo_dir.join("refs").join(&spec.revision))
+            .ok()?
+            .trim()
+            .to_owned()
+    };
+    let snapshot = spec.within(repo_dir.join("snapshots").join(commit));
+    snapshot.is_dir().then_some(snapshot)
+}
+
+/// Resolves a checkpoint from local disk or the local Hugging Face cache only (no subprocess).
+fn resolve_local_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = dir {
+        return Some(dir.to_path_buf());
+    }
+    let repo = repo?;
+    let path = Path::new(repo);
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    let spec = HubAssetSpec::parse(repo)?;
+    resolve_cached_hub(&spec)
+}
+
+/// Invokes the `uniserve-download` subprocess to resolve and fetch an uncached Hugging Face Hub
+/// snapshot so the daemon itself stays free of `hf-hub` and `reqwest` (`specs/core.md` C6).
+fn resolve_via_download_subprocess(asset: &str) -> anyhow::Result<PathBuf> {
+    let executable = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-download")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("uniserve-download"));
+    let mut child = Command::new(&executable)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "spawning {} to download checkpoint `{asset}`",
+                executable.display()
+            )
+        })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("uniserve-download child stdin unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("uniserve-download child stdout unavailable")?;
+    let request = serde_json::json!({
+        "op": "resolve_hub",
+        "asset": asset,
+    });
+    let mut line = serde_json::to_string(&request)?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .and_then(|()| stdin.flush())
+        .context("writing request to uniserve-download")?;
+    drop(stdin);
+
+    let mut reply = String::new();
+    let mut reader = BufReader::new(stdout);
+    let read = reader
+        .read_line(&mut reply)
+        .context("reading response from uniserve-download")?;
+    let _ = child.wait();
+    ensure!(
+        read > 0,
+        "uniserve-download closed stdout before resolving `{asset}`"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&reply).context("decoding response from uniserve-download")?;
+    match parsed.get("status").and_then(serde_json::Value::as_str) {
+        Some("snapshot") => {
+            let dir = parsed
+                .get("directory")
+                .and_then(serde_json::Value::as_str)
+                .context("uniserve-download snapshot response missing directory")?;
+            Ok(PathBuf::from(dir))
+        }
+        Some("error") => {
+            let message = parsed
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown download error");
+            bail!("downloading `{asset}` failed: {message}");
+        }
+        other => bail!("unexpected uniserve-download status `{other:?}` for `{asset}`"),
+    }
+}
+
+/// Resolves a model or adapter checkpoint source (`<owner>/<name>[@<rev>][/<folder>]` or local
+/// directory) to its local directory.
+fn resolve_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(dir) = dir {
+        ensure!(
+            dir.is_dir(),
+            "checkpoint directory {} does not exist",
+            dir.display()
+        );
+        return Ok(Some(dir.to_path_buf()));
+    }
+    let Some(repo) = repo else {
+        return Ok(None);
+    };
+    let path = Path::new(repo);
+    if path.is_dir() {
+        return Ok(Some(path.to_path_buf()));
+    }
+    let Some(spec) = HubAssetSpec::parse(repo) else {
+        return Ok(None);
+    };
+    if let Some(cached) = resolve_cached_hub(&spec) {
+        return Ok(Some(cached));
+    }
+    if hf_hub_offline() {
+        bail!(
+            "checkpoint `{repo}` is not cached under {:?} while HF_HUB_OFFLINE is set",
+            hf_hub_cache()
+        );
+    }
+    resolve_via_download_subprocess(repo).map(Some)
+}
+
+/// Resolves the pinned base release (`hf://<owner>/<name>@<revision>`) of a layered video
+/// pipeline export such as FastH3 OmniRef (`fastvideo_inference.json`'s `base_model_revision`).
+fn resolve_pipeline_base(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let path = dir.join("fastvideo_inference.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(None);
+    };
+    let Some(pin) = doc
+        .get("base_model_revision")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let asset = pin.strip_prefix("hf://").unwrap_or(pin);
+    resolve_checkpoint_dir(Some(asset), None)
+        .with_context(|| format!("resolving pinned base release `{pin}` of {}", dir.display()))
+}
+
+/// Resolves the deployment's `EngineConfig` from `config` and `stated`, refusing options
+/// belonging to the wrong model kind, resolving Hugging Face cache snapshots (falling back to the
+/// `uniserve-download` subprocess when uncached), and populating local `config.json` defaults.
+pub(crate) fn prepare_engine(
+    config: &Config,
+    stated: &Stated,
+) -> anyhow::Result<proto::config::EngineConfig> {
+    let resolved_dir = resolve_checkpoint_dir(config.model.as_deref(), config.model_dir.as_deref())?;
+    let resolved_lora = resolve_checkpoint_dir(config.lora.as_deref(), config.lora_dir.as_deref())?;
+    let kind = detect_model_kind_from_dir(config, resolved_dir.as_deref());
+    let label = match kind {
+        ModelKind::Chat => "chat",
+        ModelKind::Video => "video",
+    };
+    crate::config::refuse_foreign_options(stated, kind, label)?;
+
+    let mut engine = crate::config::engine_config(config)?;
+    if let Some(dir) = resolved_dir.as_deref() {
+        engine.model.model = dir.to_string_lossy().into_owned();
+        if let Some(meta) = read_local_model_meta(dir) {
+            if engine.model.max_model_len == 0 && meta.max_position_embeddings > 0 {
+                engine.model.max_model_len = meta.max_position_embeddings;
+            }
+            if engine.model.eos.is_empty() && !meta.eos.is_empty() {
+                engine.model.eos = meta.eos;
+            }
+        }
+        if kind == ModelKind::Video
+            && let Some(base) = resolve_pipeline_base(dir)?
+        {
+            engine.model.base = Some(base.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(lora_dir) = resolved_lora.as_deref() {
+        engine.model.lora_path = Some(lora_dir.to_string_lossy().into_owned());
+    }
+    if kind == ModelKind::Video {
+        engine
+            .video
+            .sizes
+            .get_or_insert_with(|| vec!["1344x768".to_owned(), "768x1344".to_owned()]);
+        engine.video.max_seconds.get_or_insert(15.0);
+    }
+    if engine.model.max_model_len == 0 {
+        engine.model.max_model_len = 8192;
+    }
+    Ok(engine)
+}
+
+struct LocalModelMeta {
+    max_position_embeddings: u32,
+    eos: Vec<u32>,
+}
+
+fn read_local_model_meta(dir: &Path) -> Option<LocalModelMeta> {
+    let mut max_position_embeddings = 0_u32;
+    let mut eos = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(dir.join("config.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        if let Some(n) = val
+            .get("max_position_embeddings")
+            .or_else(|| val.get("text_config").and_then(|t| t.get("max_position_embeddings")))
+            .and_then(serde_json::Value::as_u64)
+        {
+            max_position_embeddings = u32::try_from(n).unwrap_or(u32::MAX);
+        }
+        collect_eos_ids(val.get("eos_token_id"), &mut eos);
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("generation_config.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        collect_eos_ids(val.get("eos_token_id"), &mut eos);
+    }
+    Some(LocalModelMeta {
+        max_position_embeddings,
+        eos,
+    })
+}
+
+fn collect_eos_ids(value: Option<&serde_json::Value>, out: &mut Vec<u32>) {
+    match value {
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(id) = n.as_u64().and_then(|v| u32::try_from(v).ok())
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+        }
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                collect_eos_ids(Some(item), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The hosts the processes of an epoch of `config` run on, each once.
 pub(crate) fn epoch_hosts(config: &proto::config::EngineConfig) -> anyhow::Result<Vec<String>> {
     let mut hosts: Vec<String> = Vec::new();
     for replica in replica_configs(config)? {
@@ -238,19 +437,7 @@ pub(crate) fn epoch_hosts(config: &proto::config::EngineConfig) -> anyhow::Resul
     Ok(hosts)
 }
 
-/// The engine configuration of each data-parallel replica of `config`: independent replicas each
-/// run their own engine process on their own worker groups, while schedulers that share their
-/// experts in an expert union stay in one ([`proto::config::EngineConfig::expert_union`]).
-/// Replicas whose experts are sharded over each one's own tensor-parallel ranks are independent
-/// and keep the flag.
-///
-/// Each independent replica's engine host is the host of its first rank: its scheduler node
-/// holds its rank 0 and its schedulers ([`crate::engine::control::world_hosts`]), so a replica
-/// the deployment places on another host (`device_config.worker_hosts`) runs its engine there.
-///
-/// # Errors
-///
-/// Fails when the worker groups do not form equal replicas.
+/// The engine configuration of each data-parallel replica of `config`.
 pub(crate) fn replica_configs(
     config: &proto::config::EngineConfig,
 ) -> anyhow::Result<Vec<proto::config::EngineConfig>> {
@@ -278,12 +465,7 @@ pub(crate) fn replica_configs(
         .collect())
 }
 
-/// The launch arguments of every replica of an epoch numbered `epoch`: each replica's engine
-/// configuration ([`replica_configs`]), every one stating the epoch's one number.
-///
-/// # Errors
-///
-/// Fails as [`replica_configs`] fails.
+/// The launch arguments of every replica of an epoch numbered `epoch`.
 pub(crate) fn epoch_launches(
     config: &proto::config::EngineConfig,
     epoch: u64,
@@ -302,205 +484,61 @@ pub(crate) fn epoch_launches(
         .collect())
 }
 
-/// The deployment `config` describes, refused as a request when it does not resolve: its
-/// deployment file does not read or does not place.
+/// The deployment `config` describes, refused as a request when it does not resolve.
 pub(crate) fn deployment(config: &Config) -> Result<crate::epoch::Epoch, UpdateError> {
     crate::epoch::Epoch::of(config.clone()).map_err(|error| {
         UpdateError::Refused(format!("the configuration does not resolve: {error:#}"))
     })
 }
 
-/// Whether the daemon processes requests for the checkpoint in the directory `path` as it does
-/// for the served checkpoint in the directory `served`, whose family among `processors` both
-/// must declare: the files its family reads to process a request, each the same in both, byte
-/// for byte, and published by both or by neither.
-///
-/// # Errors
-///
-/// The reason the checkpoints differ, or the reason a checkpoint's files cannot be resolved or
-/// read.
-pub(crate) async fn same_processing(
-    processors: &Processors,
-    served: &str,
-    path: &str,
-) -> Result<(), String> {
-    let declared = |directory: &str| {
-        crate::api::model::assets::declared_family(std::path::Path::new(directory), processors)
-            .map_err(|error| format!("resolving the family of {directory}: {error}"))
-    };
-    let family = declared(served)?;
-    let other = declared(path)?;
-    if other.id != family.id {
-        return Err(format!(
-            "the checkpoint at {path} is a {} model, not a {} model as the served one: deploy it \
-             instead",
-            other.id, family.id
-        ));
-    }
-    match &family.serving {
-        processing::protocol::Serving::Video(video) => same_pipeline(
-            family.root,
-            &video.processing_parts,
-            std::path::Path::new(served),
-            std::path::Path::new(path),
-        ),
-        processing::protocol::Serving::Chat { files } => same_model_files(files, served, path),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// [`same_processing`] for a chat checkpoint: the files of it request processing reads, as its
-/// family declares them (`declared`), and its tokenizer.
-fn same_model_files(
-    declared: &[processing::protocol::CheckpointFile],
-    served: &str,
-    path: &str,
-) -> Result<(), String> {
-    use crate::api::model::assets::ChatFiles;
+    #[test]
+    fn hub_asset_spec_parses_revisions_and_subfolders() {
+        let bare = HubAssetSpec::parse("Qwen/Qwen3-30B-A3B").unwrap();
+        assert_eq!(bare.owner, "Qwen");
+        assert_eq!(bare.name, "Qwen3-30B-A3B");
+        assert_eq!(bare.revision, "main");
+        assert_eq!(bare.subfolder, None);
 
-    let locate = |directory: &str| {
-        ChatFiles::locate(std::path::Path::new(directory), declared)
-            .map_err(|error| format!("resolving the files of {directory}: {error}"))
-    };
-    let (old, new) = (locate(served)?, locate(path)?);
-    let listed = |files: &ChatFiles| -> BTreeMap<String, std::path::PathBuf> {
-        files.processing_files().into_iter().collect()
-    };
-    let (old, new) = (listed(&old), listed(&new));
-    let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
-    for name in names {
-        if read_published(old.get(name).map(std::path::PathBuf::as_path))?
-            != read_published(new.get(name).map(std::path::PathBuf::as_path))?
-        {
-            return Err(format!(
-                "the checkpoint at {path} has another {name} than the served model, which \
-                 changes how requests are processed: deploy it instead"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The contents of `file`, `None` when the checkpoint publishes none.
-fn read_published(file: Option<&std::path::Path>) -> Result<Option<Vec<u8>>, String> {
-    file.map(|file| std::fs::read(file).map_err(|error| format!("{}: {error}", file.display())))
-        .transpose()
-}
-
-/// The files of the directory `directory` by name, `None` when the checkpoint has no such
-/// directory.
-fn part_files(
-    directory: &std::path::Path,
-) -> Result<Option<BTreeMap<std::ffi::OsString, std::path::PathBuf>>, String> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", directory.display())),
-    };
-    let mut files = BTreeMap::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("{}: {error}", directory.display()))?;
-        files.insert(entry.file_name(), entry.path());
-    }
-    Ok(Some(files))
-}
-
-/// [`same_processing`] for a diffusers checkpoint: the same pipeline index, and in every part of
-/// `parts` the same files, compared both ways.
-fn same_pipeline(
-    index: processing::protocol::RootFile,
-    parts: &[String],
-    served: &std::path::Path,
-    path: &std::path::Path,
-) -> Result<(), String> {
-    // A part is compared by the files its directory holds, which a checkpoint states only where
-    // it lies: one named by its repository is resolved file by file, never listed.
-    for root in [served, path] {
-        if !root.is_dir() {
-            return Err(format!(
-                "{} is no checkpoint directory: a pipeline's parts are compared where they lie",
-                root.display()
-            ));
-        }
-    }
-    let published = |root: &std::path::Path| {
-        let file = root.join(index.name());
-        read_published(file.is_file().then_some(file.as_path()))
-    };
-    if published(served)? != published(path)? {
-        return Err(format!(
-            "the checkpoint at {} states other parts than the served model: deploy it instead",
-            path.display()
-        ));
-    }
-    for part in parts {
-        let (old, new) = (
-            part_files(&served.join(part))?,
-            part_files(&path.join(part))?,
-        );
-        let differs = match (old, new) {
-            (None, None) => None,
-            (Some(old), Some(new)) => {
-                let names: BTreeSet<_> = old.keys().chain(new.keys()).collect();
-                let mut differs = None;
-                for name in names {
-                    let old = read_published(old.get(name).map(std::path::PathBuf::as_path))?;
-                    let new = read_published(new.get(name).map(std::path::PathBuf::as_path))?;
-                    if old != new {
-                        differs = Some(format!("{part}/{}", name.to_string_lossy()));
-                        break;
-                    }
-                }
-                differs
-            }
-            _ => Some((*part).to_owned()),
-        };
-        if let Some(file) = differs {
-            return Err(format!(
-                "the checkpoint at {} has another {file} than the served model, which changes \
-                 how requests are processed: deploy it instead",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The control tokens a model's engine schedules with.
-struct SpecialTokenIds {
-    bos: u32,
-    eos: Vec<u32>,
-}
-
-/// A resolved checkpoint directory as the engine configuration states it.
-///
-/// # Errors
-///
-/// Fails for a directory whose path is not UTF-8.
-fn utf8(directory: std::path::PathBuf) -> anyhow::Result<String> {
-    directory.into_os_string().into_string().map_err(|path| {
-        anyhow::anyhow!(
-            "the checkpoint directory {} is not UTF-8, which the engines' configuration states \
-             paths in",
-            std::path::Path::new(&path).display()
+        let pinned = HubAssetSpec::parse(
+            "FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA@bcf40ca6f457ed66f8badf13514943e390205fca/vsa-datafree",
         )
-    })
-}
+        .unwrap();
+        assert_eq!(
+            pinned.folder_name(),
+            "models--FastVideo--FastVideo-FastH3-4-step-Preview-v1-LoRA"
+        );
+        assert_eq!(
+            pinned.revision,
+            "bcf40ca6f457ed66f8badf13514943e390205fca"
+        );
+        assert_eq!(pinned.subfolder.as_deref(), Some("vsa-datafree"));
 
-/// Resolves the control tokens the engine uses for the loaded model.
-///
-/// `bos` is `0`: no profile the daemon serves states one, and the engine
-/// reads `0` as "no such token". The EOS list
-/// is the model's complete EOS set with the primary EOS placed first (and
-/// added when the set lacks it). The order matters to the engine scheduler,
-/// which substitutes `eos[0]` for the token of a completion that commits
-/// none. The primary EOS is `ModelConfig::primary_eos_token_id`; without it
-/// the list keeps the set's ascending order.
-fn special_token_ids(model: &ModelConfig) -> SpecialTokenIds {
-    let primary_eos = model.primary_eos_token_id;
-    let mut eos = model.eos_token_ids.iter().copied().collect::<Vec<_>>();
-    if let Some(primary_eos) = primary_eos {
-        eos.retain(|value| *value != primary_eos);
-        eos.insert(0, primary_eos);
+        for invalid in ["m", "/abs/path", "org/repo@", "org/repo/../escape"] {
+            assert!(HubAssetSpec::parse(invalid).is_none(), "{invalid}");
+        }
     }
-    SpecialTokenIds { bos: 0, eos }
+
+    #[test]
+    fn detect_model_kind_recognizes_modular_pipeline_and_chat_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("modular_model_index.json"), "{}").unwrap();
+        let config = Config {
+            model_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        assert_eq!(detect_model_kind(&config), ModelKind::Video);
+
+        let chat = tempfile::tempdir().unwrap();
+        std::fs::write(chat.path().join("config.json"), "{}").unwrap();
+        let mut chat_cfg = Config {
+            model_dir: Some(chat.path().to_path_buf()),
+            ..Config::default()
+        };
+        chat_cfg.video_config.max_seconds = Some(5.0);
+        assert_eq!(detect_model_kind(&chat_cfg), ModelKind::Chat);
+    }
 }

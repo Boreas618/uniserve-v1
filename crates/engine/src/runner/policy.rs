@@ -45,7 +45,6 @@ use uniserve::objects::{GraphObject, RunnerHostObject};
 use uniserve::request::{Request, RequestId};
 use uniserve::schedule::Bucket as Shape;
 
-use crate::batch::Variant;
 use crate::error::{Error, Result};
 use crate::runner::buckets::Bucket;
 
@@ -70,15 +69,12 @@ pub(crate) const DRAFT: &str = "draft";
 
 /// The function of the steps a bucket serves, as the runner names it; `None` for a bucket that
 /// runs beside a step (an expert join's), which follows the step it runs beside.
-pub(crate) fn function(variant: Variant) -> Option<&'static str> {
-    match variant {
-        Variant::DecodeGreedy | Variant::DecodeSampled => Some("decode"),
-        Variant::VerifyGreedy | Variant::VerifySampled => Some("verify"),
-        Variant::PrefillWrite
-        | Variant::PrefillOutput
-        | Variant::PrefillGreedy
-        | Variant::PrefillScored => Some("prefill"),
-        Variant::Draft => Some(DRAFT),
+pub(crate) fn function(name: &str) -> Option<&'static str> {
+    match name {
+        "decode" => Some("decode"),
+        "verify" => Some("verify"),
+        "prefill" => Some("prefill"),
+        "draft" => Some(DRAFT),
         _ => None,
     }
 }
@@ -86,7 +82,7 @@ pub(crate) fn function(variant: Variant) -> Option<&'static str> {
 /// `bucket` as the runner reads it: its function at its tokens and rows; `None` for a bucket
 /// that is not the runner's ([`function`]) or a member's capacity class of an expert union.
 pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
-    let function = function(bucket.variant)?;
+    let function = function(&bucket.function)?;
     if bucket.capacity != 0 {
         return None;
     }
@@ -103,7 +99,7 @@ pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
 /// `None` for a shape that is not the runner's ([`function`]).
 pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
     Some(Shape {
-        function: function(shape.variant)?.into(),
+        function: function(&shape.function)?.into(),
         tokens: shape.tokens,
         requests: shape.rows,
         micros: 0,
@@ -444,9 +440,9 @@ mod tests {
     /// A verification of two rows of eight tokens, its drafter's shape, and a decode of one row.
     fn buckets() -> [Bucket; 3] {
         [
-            Bucket::verify(2, 3, Variant::VerifyGreedy),
+            Bucket::verify(2, 3, true),
             Bucket::draft(2, 8),
-            Bucket::decode(1, Variant::DecodeGreedy),
+            Bucket::decode(1, true),
         ]
     }
 
@@ -477,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_deployment_that_prepares_no_drafter_s_shape_computes_each_step_once() {
-        let buckets = [Bucket::decode(1, Variant::DecodeGreedy)];
+        let buckets = [Bucket::decode(1, true)];
         let mut policy = Policy::new(None, buckets.iter()).unwrap();
 
         let decisions = policy

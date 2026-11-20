@@ -12,11 +12,11 @@
 //! Every convolution's weight is weight-normalized in the checkpoint; the base reads the
 //! normalized weight. Everything is FP32.
 
-use serde_json::Value;
-use uniserve::ops::{
+use layers::ops::{
     Activation1d, Activation1dArgs, Conv1d, Conv1dArgs, ConvTranspose1d, ConvTranspose1dArgs,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
+use serde_json::Value;
 
 use crate::config::AUDIO_CHANNELS;
 
@@ -121,7 +121,7 @@ impl Convolution {
         (stride, padding, dilation): (usize, usize, usize),
     ) -> Result<Self> {
         Ok(Self {
-            weight: weights.at("weight").tensor(Parallel::None)?,
+            weight: weights.at("weight").tensor(&[], Parallel::None)?,
             bias: None,
             stride,
             padding,
@@ -133,7 +133,7 @@ impl Convolution {
     /// The convolution at `weights` with its bias.
     pub(crate) fn biased(weights: &Weights<'_>, config: (usize, usize, usize)) -> Result<Self> {
         Ok(Self {
-            bias: Some(weights.at("bias").tensor(Parallel::None)?),
+            bias: Some(weights.at("bias").tensor(&[], Parallel::None)?),
             ..Self::new(weights, config)?
         })
     }
@@ -191,7 +191,7 @@ struct Activation {
 
 impl Activation {
     fn new(weights: &Weights<'_>) -> Result<Self> {
-        let tensor = |name: &str| weights.at(name).tensor(Parallel::None);
+        let tensor = |name: &str| weights.at(name).tensor(&[], Parallel::None);
         Ok(Self {
             alpha: tensor("act.alpha")?,
             beta: tensor("act.beta")?,

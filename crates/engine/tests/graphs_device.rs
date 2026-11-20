@@ -15,19 +15,19 @@
 
 mod device;
 
-use engine::memory::cache::Blocks;
-use engine::runner::model::{CausalLm, StateViews};
+use engine::memory::pool::Blocks;
+use engine::runner::model::StateViews;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use engine::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape as BatchShape, Variant};
+use engine::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Graph, Graphs};
 use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
 use nn::functional::{WeightOrder, embedding, rms_norm};
-use nn::modules::Linear;
 use nn::{ExpertExchange, TokenBatch};
 use ops::Generation;
 use platform::{DeviceAllocation, DeviceRange, Stream};
@@ -71,7 +71,7 @@ fn head_values() -> Vec<f32> {
 struct Tiny {
     table: Tensor,
     gain: Tensor,
-    head: Linear,
+    head: Tensor,
     /// The device memory the weights are over, when they are on a device.
     _memory: Vec<DeviceAllocation>,
 }
@@ -86,12 +86,7 @@ impl Tiny {
         Self {
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
             gain: weight(0x2_0000, &[HIDDEN]),
-            head: Linear::new(
-                weight(0x3_0000, &[VOCABULARY, HIDDEN]),
-                None,
-                WeightOrder::NxK,
-            )
-            .unwrap(),
+            head: weight(0x3_0000, &[VOCABULARY, HIDDEN]),
             _memory: Vec::new(),
         }
     }
@@ -105,7 +100,7 @@ impl Tiny {
         Ok(Self {
             table,
             gain,
-            head: Linear::new(head, None, WeightOrder::NxK)?,
+            head,
             _memory: vec![table_memory, gain_memory, head_memory],
         })
     }
@@ -117,11 +112,7 @@ impl Tiny {
         Ok(Self {
             table: Tensor::from_vec(table_values(), (VOCABULARY, HIDDEN), &cpu)?,
             gain: Tensor::from_vec(vec![0.5_f32; HIDDEN], HIDDEN, &cpu)?,
-            head: Linear::new(
-                Tensor::from_vec(head_values(), (VOCABULARY, HIDDEN), &cpu)?,
-                None,
-                WeightOrder::NxK,
-            )?,
+            head: Tensor::from_vec(head_values(), (VOCABULARY, HIDDEN), &cpu)?,
             _memory: Vec::new(),
         })
     }
@@ -147,7 +138,7 @@ fn unread() -> Blocks {
     }
 }
 
-impl CausalLm for Tiny {
+impl Tiny {
     fn embed_input_ids(&self, ids: &Tensor) -> nn::Result<Tensor> {
         embedding(ids, &self.table, 0)
     }
@@ -170,7 +161,7 @@ impl CausalLm for Tiny {
     }
 
     fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
-        self.head.forward(hidden)
+        nn::functional::linear(hidden, &self.head, None, WeightOrder::NxK)
     }
 }
 
@@ -186,7 +177,7 @@ fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
         seq_lens,
         query_offsets,
         logits_rows: ids,
-        phase: Phase::Decode,
+        decode: true,
         page_size: 16,
         num_tokens: rows as u32,
         max_kv_len: bound,
@@ -254,10 +245,7 @@ impl TinyRunner {
 
 impl Forward for TinyRunner {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![
-            Bucket::decode(ROWS as u32, Variant::DecodeGreedy),
-            Bucket::decode(2, Variant::DecodeGreedy),
-        ]
+        vec![Bucket::decode(ROWS as u32, true), Bucket::decode(2, true)]
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -292,8 +280,9 @@ impl Forward for TinyRunner {
 }
 
 impl Runner for TinyRunner {
-    fn phases(&self) -> &[Phase] {
-        &[Phase::Decode]
+    fn functions(&self) -> &[String] {
+        static FNS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        FNS.get_or_init(|| vec!["decode".to_owned()])
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
@@ -332,12 +321,12 @@ fn batch(ids: &[u32], bound: u32) -> Batch {
     Batch {
         id: BatchId(1),
         group: GroupId(0),
-        phase: Phase::Decode,
+        function: Cow::Borrowed("decode"),
         kernels: 1,
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: BatchShape::decode(ids.len() as u32, Variant::DecodeGreedy),
+        shape: BatchShape::decode(ids.len() as u32, true),
         requests: Vec::new(),
         columns: Columns {
             input_ids: ids.iter().map(|id| *id as i32).collect(),
@@ -486,7 +475,7 @@ struct Copies {
 
 impl Forward for Copies {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![Bucket::decode(ROWS as u32, Variant::DecodeGreedy)]
+        vec![Bucket::decode(ROWS as u32, true)]
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -509,8 +498,9 @@ impl Forward for Copies {
 }
 
 impl Runner for Copies {
-    fn phases(&self) -> &[Phase] {
-        &[Phase::Decode]
+    fn functions(&self) -> &[String] {
+        static FNS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        FNS.get_or_init(|| vec!["decode".to_owned()])
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
@@ -521,7 +511,7 @@ impl Runner for Copies {
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
-        let bucket = Bucket::decode(ROWS as u32, Variant::DecodeGreedy);
+        let bucket = Bucket::decode(ROWS as u32, true);
 
         self.value.set(batch.columns.max_kv_len as f32);
         self.graphs.prepare_inputs(&*self, &bucket, |columns| {
@@ -560,7 +550,7 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult
         )?,
         value: Cell::new(0.0),
     };
-    let bucket = runner.buckets()[0];
+    let bucket = runner.buckets()[0].clone();
     let graph = beside(&runner, &bucket, None, &Arc::new(Generation::new(1)))?;
     runner.graphs.install(&bucket, 1, graph)?;
 
@@ -688,7 +678,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 
     // One bucket switches ahead of the other: a step stamped with the new generation replays
     // its new graph, and computes what the kept one computed.
-    let large = Bucket::decode(ROWS as u32, Variant::DecodeGreedy);
+    let large = Bucket::decode(ROWS as u32, true);
     bench.runner.graphs.switch_buckets(2, &[large])?;
     bench.runner.graphs.stamp(2);
     assert_eq!(bench.step(&ids, 24)?, served);
@@ -729,7 +719,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 fn a_generation_rehearses_a_bucket_it_adds_before_capturing_it() -> TestResult {
     let bench = Bench::open()?;
     let next = Arc::new(bench.serving.next(2));
-    let added = Bucket::decode(3, Variant::DecodeGreedy);
+    let added = Bucket::decode(3, true);
 
     let (capture, rehearsal) = instances(&bench.runner)?;
     let examination =
@@ -741,7 +731,7 @@ fn a_generation_rehearses_a_bucket_it_adds_before_capturing_it() -> TestResult {
     assert!(graph.is_some());
 
     // A bucket the serving generation captured, of unchanged launches and kernels, is kept.
-    let kept = Bucket::decode(ROWS as u32, Variant::DecodeGreedy);
+    let kept = Bucket::decode(ROWS as u32, true);
     let held = bench.runner.graphs.launch_table(&kept);
     let examination = capture.graphs().examine(
         &*capture,

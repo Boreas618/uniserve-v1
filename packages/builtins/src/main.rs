@@ -4,12 +4,19 @@
 //! registers after it and covers any key by longest prefix or later registration at the same path.
 
 fn main() {
+    builtin_kernels::register();
     arrival::register();
     graph_runner::register();
     qwen3::register();
     qwen36_mtp::register();
     qwen4_exp::register();
+    processors::register();
+    http_api::register();
     openai::register();
+    sql_query::register();
+    telemetry::register();
+    kv_events::register();
+    dynamo::register();
     step_probes::register();
     request_probes::register();
 }

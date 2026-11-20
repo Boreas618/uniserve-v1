@@ -1,21 +1,33 @@
-//! The handler interface: how a request enters and how its output leaves.
+//! The handler interface: how raw connection bytes become requests and how outputs become wire
+//! bytes (`specs/core.md` §3.6).
 //!
-//! The base keeps the connections and HTTP: it reads an HTTP request, hands it to the handler
-//! registered at the most specific path covering the request's path (a deployment's handler
-//! covers a built-in one at the same path), and writes what the handler responds. Every endpoint
-//! of the API is a handler; the built-in package `openai` registers today's endpoints.
+//! The daemon keeps only OS sockets and shared-memory receive/send buffers (`Connections`); it
+//! knows no protocol. Every wire protocol (HTTP/1.1, OpenAI, SQL `/admin/query`, Prometheus
+//! `/metrics`, Dynamo TCP request plane) is a package implementing [`Handler`]:
+//!
+//! - [`Handler::accept`] parses a prefix of unread connection bytes into
+//!   `Ok(Some((consumed, Request)))` once a complete frame has arrived, or `Ok(None)` when more
+//!   bytes are required.
+//! - [`Handler::respond`] turns the request's outputs into outbound wire bytes written back to the
+//!   connection's shared-memory send buffer.
 
 use serde::{Deserialize, Serialize};
 
 use crate::interface;
 use crate::request::Request;
 
-/// HTTP as a handler sees it. The connection, its parsing and its writes stay in the base.
+/// Pure-Rust HTTP/1.1 framing helpers shared by HTTP protocol packages (`http-api`, `openai`,
+/// `sql-query`, `telemetry`). Runs inside wasm32 packages with zero base HTTP dependency.
 pub mod http {
     use serde::{Deserialize, Serialize};
 
-    /// One HTTP request: its method, path, headers and whole body.
-    #[derive(Debug, Serialize, Deserialize)]
+    use crate::{Error, Result};
+
+    /// Maximum HTTP header block size (64 KiB) refused by [`parse_request`].
+    const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+    /// One HTTP/1.1 request parsed from connection bytes.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Request {
         pub(crate) method: String,
         pub(crate) path: String,
@@ -24,8 +36,7 @@ pub mod http {
     }
 
     impl Request {
-        /// The request `method path` with `headers` and `body`. Header names are lowercase, as
-        /// HTTP/2 writes them.
+        /// The request `method path` with `headers` and `body`. Header names are lowercase.
         pub fn new(
             method: impl Into<String>,
             path: impl Into<String>,
@@ -40,14 +51,24 @@ pub mod http {
             }
         }
 
-        /// The request's method (`GET`, `POST`, `DELETE`).
+        /// The request's method (`GET`, `POST`, `DELETE`, `PUT`).
         pub fn method(&self) -> &str {
             &self.method
         }
 
-        /// The request's path, below the path its handler is registered at.
+        /// The request's raw request target (path plus optional `?query`).
         pub fn path(&self) -> &str {
             &self.path
+        }
+
+        /// The path portion before `?`, if any.
+        pub fn path_only(&self) -> &str {
+            self.path.split_once('?').map_or(&self.path, |(p, _)| p)
+        }
+
+        /// The query string after `?`, if present.
+        pub fn query(&self) -> Option<&str> {
+            self.path.split_once('?').map(|(_, q)| q)
         }
 
         /// The request's headers, in order.
@@ -59,7 +80,7 @@ pub mod http {
         pub fn header(&self, name: &str) -> Option<&str> {
             self.headers
                 .iter()
-                .find(|(header, _)| header == name)
+                .find(|(header, _)| header.eq_ignore_ascii_case(name))
                 .map(|(_, value)| value.as_str())
         }
 
@@ -67,10 +88,207 @@ pub mod http {
         pub fn body(&self) -> &[u8] {
             &self.body
         }
+
+        /// Encodes this request as HTTP/1.1 wire bytes (useful for outbound clients and tests).
+        pub fn to_http1_bytes(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(self.method.as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(self.path.as_bytes());
+            out.extend_from_slice(b" HTTP/1.1\r\n");
+            let mut has_len = false;
+            for (name, value) in &self.headers {
+                if name.eq_ignore_ascii_case("content-length") {
+                    has_len = true;
+                }
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(value.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            if !has_len && !self.body.is_empty() {
+                out.extend_from_slice(
+                    format!("content-length: {}\r\n", self.body.len()).as_bytes(),
+                );
+            }
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(&self.body);
+            out
+        }
+    }
+
+    /// Parses one HTTP/1.1 request from the prefix of `bytes`.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when `bytes` does not yet contain a complete HTTP/1.1 request;
+    /// - `Ok(Some((consumed, request)))` when a complete request occupies `bytes[..consumed]`;
+    /// - `Err(_)` when the request line, headers, `Content-Length`, or chunked framing is invalid.
+    pub fn parse_request(bytes: &[u8]) -> Result<Option<(usize, Request)>> {
+        let Some(head_len) = find_crlf_crlf(bytes) else {
+            if bytes.len() > MAX_HEAD_BYTES {
+                return Err(Error::new("HTTP header block exceeds maximum size"));
+            }
+            return Ok(None);
+        };
+        let head_end = head_len + 4;
+        let head = std::str::from_utf8(&bytes[..head_len])
+            .map_err(|error| Error::new(format!("HTTP headers are not UTF-8: {error}")))?;
+        let mut lines = head.split("\r\n");
+        let request_line = lines
+            .next()
+            .ok_or_else(|| Error::new("empty HTTP request line"))?;
+        let mut parts = request_line.split_whitespace();
+        let method = parts
+            .next()
+            .filter(|part| !part.is_empty())
+            .ok_or_else(|| Error::new("missing HTTP method"))?;
+        let path = parts
+            .next()
+            .filter(|part| !part.is_empty())
+            .ok_or_else(|| Error::new("missing HTTP request target"))?;
+        let version = parts
+            .next()
+            .ok_or_else(|| Error::new("missing HTTP version"))?;
+        if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+            return Err(Error::new(format!("unsupported HTTP version {version:?}")));
+        }
+
+        let mut headers = Vec::new();
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| Error::new(format!("malformed HTTP header {line:?}")))?;
+            let lower = name.trim().to_ascii_lowercase();
+            let trimmed = value.trim().to_owned();
+            if lower == "content-length" {
+                let parsed: usize = trimmed.parse().map_err(|error| {
+                    Error::new(format!("invalid Content-Length {trimmed:?}: {error}"))
+                })?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err(Error::new("conflicting Content-Length headers"));
+                }
+                content_length = Some(parsed);
+            } else if lower == "transfer-encoding"
+                && trimmed.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+            headers.push((lower, trimmed));
+        }
+
+        let rest = &bytes[head_end..];
+        let (body_consumed, body) = if chunked {
+            match decode_chunked(rest)? {
+                Some((consumed, decoded)) => (consumed, decoded),
+                None => return Ok(None),
+            }
+        } else if let Some(len) = content_length {
+            if rest.len() < len {
+                return Ok(None);
+            }
+            (len, rest[..len].to_vec())
+        } else {
+            (0, Vec::new())
+        };
+
+        Ok(Some((
+            head_end + body_consumed,
+            Request {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                headers,
+                body,
+            },
+        )))
+    }
+
+    fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
+        bytes.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    fn decode_chunked(bytes: &[u8]) -> Result<Option<(usize, Vec<u8>)>> {
+        let mut pos = 0usize;
+        let mut out = Vec::new();
+        loop {
+            let Some(rel) = bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
+                return Ok(None);
+            };
+            let size_line = std::str::from_utf8(&bytes[pos..pos + rel])
+                .map_err(|error| Error::new(format!("invalid chunk size line: {error}")))?;
+            let size_hex = size_line.split(';').next().unwrap_or_default().trim();
+            let size = usize::from_str_radix(size_hex, 16)
+                .map_err(|error| Error::new(format!("invalid chunk size {size_hex:?}: {error}")))?;
+            pos += rel + 2;
+            if size == 0 {
+                // Consume trailing headers up to the final CRLF.
+                if bytes[pos..].starts_with(b"\r\n") {
+                    return Ok(Some((pos + 2, out)));
+                }
+                let Some(trailer_end) = find_crlf_crlf(&bytes[pos..]) else {
+                    return Ok(None);
+                };
+                return Ok(Some((pos + trailer_end + 4, out)));
+            }
+            let end = pos
+                .checked_add(size)
+                .and_then(|value| value.checked_add(2))
+                .ok_or_else(|| Error::new("chunk length overflow"))?;
+            if bytes.len() < end {
+                return Ok(None);
+            }
+            if &bytes[pos + size..end] != b"\r\n" {
+                return Err(Error::new("missing CRLF after HTTP chunk data"));
+            }
+            out.extend_from_slice(&bytes[pos..pos + size]);
+            pos = end;
+        }
+    }
+
+    /// Encodes `data` as one HTTP/1.1 chunked-transfer frame (`<hex>\r\n<data>\r\n`).
+    pub fn encode_chunk(data: &[u8]) -> Vec<u8> {
+        if data.is_empty() {
+            return Vec::new();
+        }
+        let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    /// Terminal zero-length HTTP/1.1 chunk frame.
+    pub const FINAL_CHUNK: &[u8] = b"0\r\n\r\n";
+
+    /// Standard HTTP reason phrase for common status codes.
+    pub fn reason_phrase(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            409 => "Conflict",
+            413 => "Payload Too Large",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            _ => "Status",
+        }
     }
 
     /// What a handler responds: a status, headers and body bytes.
-    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Response {
         pub(crate) status: u16,
         pub(crate) headers: Vec<(String, String)>,
@@ -120,33 +338,83 @@ pub mod http {
         pub fn into_body(self) -> Vec<u8> {
             self.body
         }
+
+        /// Serializes this complete response as HTTP/1.1 wire bytes (adding `content-length` when
+        /// neither `content-length` nor `transfer-encoding` is present).
+        pub fn to_http1_bytes(&self) -> Vec<u8> {
+            let mut out = format!(
+                "HTTP/1.1 {} {}\r\n",
+                self.status,
+                reason_phrase(self.status)
+            )
+            .into_bytes();
+            let mut has_framing = false;
+            for (name, value) in &self.headers {
+                if name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("transfer-encoding")
+                {
+                    has_framing = true;
+                }
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(value.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            if !has_framing {
+                out.extend_from_slice(
+                    format!("content-length: {}\r\n", self.body.len()).as_bytes(),
+                );
+            }
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(&self.body);
+            out
+        }
+
+        /// Serializes only the HTTP/1.1 response head for a chunked streaming response.
+        pub fn to_http1_stream_head(&self) -> Vec<u8> {
+            let mut out = format!(
+                "HTTP/1.1 {} {}\r\n",
+                self.status,
+                reason_phrase(self.status)
+            )
+            .into_bytes();
+            let mut has_te = false;
+            for (name, value) in &self.headers {
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    has_te = true;
+                }
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(value.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            if !has_te {
+                out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+            }
+            out.extend_from_slice(b"\r\n");
+            out
+        }
     }
 }
 
-/// An endpoint of the API, registered at its path (`uniserve::register::handler`).
+/// A wire-protocol endpoint registered at its path or listener key (`uniserve::register::handler`).
 ///
-/// `accept` turns an HTTP request into a new request, which the base records and computes, or
-/// into the whole response when the HTTP request computes nothing (a listing, a refusal). While
-/// the request computes, the base calls `respond` with what the request produced since the
-/// previous call, and writes what it returns:
+/// `accept` receives raw unread connection bytes from the shared-memory receive buffer and returns:
+/// - `Ok(None)` when more bytes must arrive before one request is complete;
+/// - `Ok(Some((consumed, request)))` when `bytes[..consumed]` formed a complete request (either a
+///   compute request or a direct [`Request::reply`]);
+/// - `Err(_)` when the incoming byte stream violates the protocol.
 ///
-/// - a streamed request ([`Request::streamed`]) is responded to once at once, with no outputs,
-///   and then once for each step's outputs; the first call's status and headers are the
-///   response's head, and every call's body is appended to the body;
-/// - any other request is responded to once, when it ends, with every output it produced: that
-///   call's response is the whole response.
-///
-/// A handler keeps nothing between calls: what it needs of its request at a later call it stores
-/// with the request when it accepts it ([`Request::with_extra`]) and reads back
-/// ([`Request::extra`]).
+/// `respond` formats `outputs` for `request` into raw outbound wire bytes written back to the
+/// connection's shared-memory send buffer.
 #[interface]
 pub trait Handler {
-    /// The request an HTTP request makes, or the response itself when it computes nothing.
-    fn accept(&self, http: &http::Request) -> Result<Request, http::Response>;
+    /// Parses a complete request from a prefix of `bytes`, returning bytes consumed and the
+    /// request, or `Ok(None)` if more bytes are needed.
+    fn accept(&self, bytes: &[u8]) -> crate::Result<Option<(usize, Request)>>;
 
-    /// The response `outputs` add for `request`: its head and body at the first call, the body
-    /// bytes to append at a later one.
-    fn respond(&self, request: &Request, outputs: &[Output]) -> http::Response;
+    /// Formats `outputs` for `request` into raw outbound wire bytes.
+    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8>;
 }
 
 /// What a request produced, in the order it produced it: the outputs of each step, as the base

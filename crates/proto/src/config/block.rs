@@ -16,10 +16,10 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 /// How a block's work divides over its ranks, as the block's owner declares it: a model for the
-/// blocks of its pipeline (`uniserve::video::Block`), the engine for its host work
+/// blocks of its pipeline (`crate::video::Block`), the engine for its host work
 /// ([`super::HostBlock`]). A deployment's block states a form it admits
 /// ([`BlockConfig::admits`]).
-pub use uniserve::video::Partition;
+pub use crate::video::Partition;
 
 /// Invalid block membership or parallel degrees.
 #[derive(Debug, thiserror::Error)]

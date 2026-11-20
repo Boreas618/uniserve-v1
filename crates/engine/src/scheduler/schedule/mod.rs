@@ -14,21 +14,20 @@
 //! Regions are named here, as in every per-region field of [`Scheduler`], by their index into the
 //! session's regions.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::batch::{Batch, BatchId, Columns, Extent, Phase, Shape};
-use proto::request::{Event, FinishReason, RejectionKind, RequestId};
+use crate::batch::{Batch, BatchId, Columns, Shape, StepMode};
+use proto::request::{Event, FinishReason, ImageEncoder, RejectionKind, RequestId};
 use service::span::{self, Stage};
 use storage::runtime::{self, GroupId, OwnerId};
 
-use super::group::{encodes_on_host, products, variants};
 use super::kv;
 use super::package;
 use super::types::owner_of;
 use super::{Error, Request, RequestStatus, Scheduler, WorkerGroup};
-use proto::request::ImageEncoder;
-use std::cmp::Reverse;
 
 /// The rejection of a request that arrives while the waiting queue is at its bound (SD §7.2).
 const QUEUE_FULL: &str = "scheduler waiting queue is full";
@@ -36,10 +35,9 @@ const QUEUE_FULL: &str = "scheduler waiting queue is full";
 /// The rejection of a waiting request whose least need exceeds the whole cache (SD §7.2).
 const OVER_CAPACITY: &str = "request exceeds total KV capacity";
 
-/// The phases an empty batch is formed for, in the order they are preferred: the runner of the
-/// phase issues the group's queued copies, and the token and denoising runners hold the memory
-/// that the copies of `Load`, `Clone`, `Store`, `Save` and `Restore` read and write.
-const COPY_PHASES: [Phase; 4] = [Phase::Prefill, Phase::Decode, Phase::Verify, Phase::Denoise];
+/// The functions an empty batch is formed for, in the order they are preferred: the runner of the
+/// function issues the group's queued copies (`Load`, `Clone`, `Store`).
+const COPY_FUNCTIONS: [&str; 3] = ["prefill", "decode", "verify"];
 
 /// A step's budgets: the tokens and the calls still to be charged.
 type Budget = (u32, usize);
@@ -175,10 +173,6 @@ impl Scheduler {
     /// Nothing is formed while every group's queue is full, and nothing once the scheduler has
     /// failed (a starved request alone, or a batch the step could not seal).
     pub(crate) fn schedule(&mut self) -> Vec<Batch> {
-        // The crossings whose products their writers' calls wrote are asked whatever the step
-        // forms: no batch waits for them, and the calls that read them wait for their responses.
-        self.cross();
-
         // No group has room in its queue: nothing can be formed, and the policy is not asked.
         if self.groups.iter().all(|group| !queue_open(group)) {
             return Vec::new();
@@ -204,13 +198,21 @@ impl Scheduler {
         let dispatched = span::now();
         let mut budget = (self.budget.tokens, self.budget.calls);
         let mut batches: Vec<Batch> = Vec::new();
+        let mut scheduled_in_step: HashSet<(&'static str, RequestId)> =
+            HashSet::with_capacity(work.len());
 
         // 1. Running requests first, in the schedule's order (vLLM: "First, schedule the RUNNING
         //    requests"); the waiting requests it names are admitted after them.
         let mut admissions = Vec::new();
         for entry in &work {
             if self.is_running(entry.request) {
-                self.compute(entry.request, entry.tokens, &mut budget, &mut batches);
+                self.compute(
+                    entry.request,
+                    entry.tokens,
+                    &mut budget,
+                    &mut batches,
+                    &mut scheduled_in_step,
+                );
             } else {
                 admissions.push((entry.request, self.groups[entry.group].id()));
             }
@@ -278,35 +280,28 @@ impl Scheduler {
     }
 
     /// Request `id`, which runs, computes in this step what the schedule gave it, `asked` tokens:
-    /// a token request its next call, or the refill of its draft cache in place of it while the
-    /// cache is behind and can be written (which call runs next is the base's); a media request
-    /// every call it is ready for, each on the group that serves it.
+    /// its next call, or the refill of its draft cache in place of it while the cache is behind
+    /// and can be written (which call runs next is the base's).
     fn compute(
         &mut self,
         id: RequestId,
         asked: u32,
         budget: &mut Budget,
         batches: &mut Vec<Batch>,
+        scheduled_in_step: &mut HashSet<(&'static str, RequestId)>,
     ) {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
-        if request.is_video() {
-            let phases: Vec<Phase> = request.ready_phases(&self.groups).collect();
-            for phase in phases {
-                self.schedule_call(id, phase, 0, budget, batches);
-            }
-            return;
-        }
-        let Some(phase) = request.ready_phases(&self.groups).next() else {
+        let Some(function) = request.ready_functions(&self.groups).next() else {
             return;
         };
-        let refills = request.ready(Phase::Refill, &self.groups)
+        let refills = request.ready("refill", &self.groups)
             && refill_writable(request, &self.groups, budget.0);
         if refills {
-            self.schedule_call(id, Phase::Refill, 0, budget, batches);
+            self.schedule_call(id, "refill", 0, budget, batches, scheduled_in_step);
         } else {
-            self.schedule_call(id, phase, asked, budget, batches);
+            self.schedule_call(id, function, asked, budget, batches, scheduled_in_step);
         }
     }
 
@@ -360,75 +355,77 @@ impl Scheduler {
     fn schedule_call(
         &mut self,
         id: RequestId,
-        phase: Phase,
+        function: &'static str,
         asked: u32,
         budget: &mut Budget,
         batches: &mut Vec<Batch>,
+        scheduled_in_step: &mut HashSet<(&'static str, RequestId)>,
     ) -> bool {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
-        let Some(group) = request.placement.get(phase.index()).copied().flatten() else {
+        let Some(&group) = request.placement.get(function) else {
             return false;
         };
 
         // The request's own state says whether it has such a call, and the consumer's window
         // whether its output fits.
-        if !request.ready(phase, &self.groups) || !request.has_event_room(phase) {
+        if !request.ready(function, &self.groups) || !request.has_event_room(function) {
             return false;
         }
 
-        // The group has room in its queue and in the stage that serves the phase; one call per
-        // request and phase in a step.
+        // The group has room in its queue and in the stage that serves the function; one call per
+        // request and function in a step.
         let Some(entry) = self.group(group) else {
             return false;
         };
-        let taken = batches
-            .iter()
-            .any(|batch| batch.phase == phase && batch.requests.contains(&id));
-        if !queue_open(entry) || !request.group_has_room(phase, entry) || taken {
+        if !queue_open(entry)
+            || !request.group_has_room(function, entry)
+            || scheduled_in_step.contains(&(function, id))
+        {
             return false;
         }
 
         // The one place a policy's decision meets the limits and the step's budgets.
-        let Some(tokens) = self.charge(request, phase, asked, budget) else {
+        let Some(tokens) = self.charge(request, function, asked, budget) else {
             return false;
         };
 
         // What the call writes lies within the blocks the request holds and can write; beyond
         // them, its `Allocate` is outstanding and nothing waits for it.
-        if is_token(phase)
-            && !kv::holds_blocks_for(request, (phase, tokens), &self.groups, &self.config)
+        if is_token(function)
+            && !kv::holds_blocks_for(request, (function, tokens), &self.groups, &self.config)
         {
             refund(budget, tokens);
             self.count_without_blocks();
             return false;
         }
 
-        // The request's row, in the step's batch of its group and phase.
-        if !self.join_batch(batches, id, group, phase, tokens) {
+        // The request's row, in the step's batch of its group and function.
+        if !self.join_batch(batches, id, group, function, tokens) {
             refund(budget, tokens);
             return false;
         }
+        scheduled_in_step.insert((function, id));
 
         // Advance when scheduled; `update` corrects only what a verification rejected.
         if let Some(request) = self.requests.get_mut(&id) {
-            request.scheduled[phase.index()] += 1;
-            if matches!(phase, Phase::Prefill | Phase::Decode | Phase::Verify) {
+            *request.scheduled.entry(function.to_owned()).or_insert(0) += 1;
+            if matches!(function, "prefill" | "decode" | "verify") {
                 request.num_computed_tokens += tokens;
             }
         }
         if let (Some(index), Some(request)) = (self.group_index(group), self.requests.get(&id)) {
-            request.occupy_group(phase, &mut self.groups[index]);
+            request.occupy_group(function, &mut self.groups[index]);
         }
         true
     }
 
-    /// Appends request `id`'s row of `phase`, of `tokens` tokens, to the step's batch of `group`
-    /// and `phase` while it fits a captured bucket with one more call, or to a batch formed for
+    /// Appends request `id`'s row of `function`, of `tokens` tokens, to the step's batch of `group`
+    /// and `function` while it fits a captured bucket with one more call, or to a batch formed for
     /// it. A media row runs on the one rank its batch names (`Batch::check`), so the rows of
     /// several ranks join batches of their own. A batch is formed only while the group's queue
-    /// holds it beside its batches in flight and those the step formed for it, and a token phase
+    /// holds it beside its batches in flight and those the step formed for it, and a token function
     /// has one batch per group in a step. False, with every batch as it was, when the row does not
     /// fit or the request's state does not state it.
     fn join_batch(
@@ -436,7 +433,7 @@ impl Scheduler {
         batches: &mut Vec<Batch>,
         id: RequestId,
         group: GroupId,
-        phase: Phase,
+        function: &'static str,
         tokens: u32,
     ) -> bool {
         let Some(entry) = self.group(group) else {
@@ -444,20 +441,20 @@ impl Scheduler {
         };
         let mut full = false;
         for batch in batches.iter_mut() {
-            if batch.group != group || batch.phase != phase {
+            if batch.group != group || batch.function.as_ref() != function {
                 continue;
             }
-            if !entry.capacity.holds(batch, phase) {
+            if !entry.capacity.holds(batch, function) {
                 full = true;
                 continue;
             }
-            if is_token(phase) {
-                return self.push_token_rows(batch, id, phase, tokens);
+            if is_token(function) {
+                return self.push_token_rows(batch, id, function, tokens);
             }
 
             // A media row of another rank than the batch's leaves it as it was.
             let (requests, rows) = (batch.requests.len(), batch.media.len());
-            if !self.push_media_row(batch, id, phase) {
+            if !self.push_media_row(batch, id, function) {
                 return false;
             }
             let rank = |row: Option<&crate::batch::MediaRow>| row.map(|row| row.rank);
@@ -472,16 +469,16 @@ impl Scheduler {
         let formed = batches.iter().filter(|batch| batch.group == group).count();
         let room = (entry.occupancy.in_flight() as usize).saturating_add(formed)
             < entry.config.queue_depth;
-        if (full && is_token(phase)) || !room {
+        if (full && is_token(function)) || !room {
             return false;
         }
-        let Some(mut batch) = self.empty_batch(group, phase) else {
+        let Some(mut batch) = self.empty_batch(group, function) else {
             return false;
         };
-        let pushed = if is_token(phase) {
-            self.push_token_rows(&mut batch, id, phase, tokens)
+        let pushed = if is_token(function) {
+            self.push_token_rows(&mut batch, id, function, tokens)
         } else {
-            self.push_media_row(&mut batch, id, phase)
+            self.push_media_row(&mut batch, id, function)
         };
         if pushed {
             batches.push(batch);
@@ -490,7 +487,7 @@ impl Scheduler {
         pushed
     }
 
-    /// The tokens a call of `phase` takes from the step, charged to `budget`; `None` when it does
+    /// The tokens a call of `function` takes from the step, charged to `budget`; `None` when it does
     /// not fit (SD §3.4, §7.1). A call costs one of the step's calls and:
     ///
     /// - a prefill chunk, what the schedule asked (the chunk limit when it asked nothing), cut to
@@ -507,7 +504,7 @@ impl Scheduler {
     fn charge(
         &self,
         request: &Request,
-        phase: Phase,
+        function: &str,
         asked: u32,
         budget: &mut Budget,
     ) -> Option<u32> {
@@ -516,14 +513,12 @@ impl Scheduler {
         }
         let capacity = request
             .placement
-            .get(phase.index())
-            .copied()
-            .flatten()
-            .and_then(|group| self.group(group))
+            .get(function)
+            .and_then(|group| self.group(*group))
             .map(|group| &group.capacity);
 
-        let tokens = match phase {
-            Phase::Prefill => {
+        let tokens = match function {
+            "prefill" => {
                 let left = request
                     .num_prompt_tokens
                     .saturating_sub(request.num_computed_tokens);
@@ -542,10 +537,10 @@ impl Scheduler {
                 // A model with a recurrent state ends the chunk where it keeps a checkpoint it
                 // holds writable.
                 let tokens =
-                    kv::fit_chunk(request, phase, chunk.min(left).min(budget.0), &self.groups);
+                    kv::fit_chunk(request, function, chunk.min(left).min(budget.0), &self.groups);
                 request.clip_to_images(tokens).max(1)
             }
-            Phase::Refill => {
+            "refill" => {
                 let state =
                     kv::state_shape(request, &self.groups).map(|(class, block, _)| (class, block));
                 // The rows of a refill start where the draft cache ends; a gap that restarts the
@@ -554,14 +549,14 @@ impl Scheduler {
                     return None;
                 }
                 let chunk = request.refill_chunk(budget.0, state);
-                match kv::fit_chunk(request, phase, chunk, &self.groups) {
+                match kv::fit_chunk(request, function, chunk, &self.groups) {
                     0 => return None,
                     tokens => tokens,
                 }
             }
-            Phase::Decode => 1,
+            "decode" => 1,
             // The token and the drafts the schedule asked to verify, at most those proposed.
-            Phase::Verify => {
+            "verify" => {
                 let eos = capacity.map_or(&[][..], |capacity| &capacity.eos_token_ids[..]);
                 let drafts = request.drafts(eos);
                 1 + match asked {
@@ -579,24 +574,34 @@ impl Scheduler {
         Some(tokens)
     }
 
-    /// A batch of `phase` on `group` with no row yet, under the step's next batch number; `None`
-    /// for a phase no batch is launched as.
-    fn empty_batch(&self, group: GroupId, phase: Phase) -> Option<Batch> {
-        let variant = variants(phase).first().copied()?;
+    /// A batch of `function` on `group` with no row yet, under the step's next batch number; `None`
+    /// for a function no batch is launched as.
+    fn empty_batch(&self, group: GroupId, function: &str) -> Option<Batch> {
+        let shape = match function {
+            "prefill" | "refill" => Shape::prefill(0, 0, StepMode::PREFILL_WRITE),
+            "decode" => Shape::decode(0, true),
+            "verify" => Shape::verify(0, 0, true),
+            "encode_image" | "encode_latent" => Shape::encode_image(0, 0),
+            _ => return None,
+        };
+        let function = match function {
+            "prefill" => Cow::Borrowed("prefill"),
+            "decode" => Cow::Borrowed("decode"),
+            "verify" => Cow::Borrowed("verify"),
+            "refill" => Cow::Borrowed("refill"),
+            "encode_image" => Cow::Borrowed("encode_image"),
+            "encode_latent" => Cow::Borrowed("encode_latent"),
+            other => Cow::Owned(other.to_owned()),
+        };
         Some(Batch {
             id: BatchId(self.next_batch),
             group,
-            phase,
+            function,
             kernels: self.generations.kernels(),
             schedule: self.generations.schedule(),
             revision: self.budget.revision,
             copy_budget: self.budget.copy_budget,
-            shape: Shape {
-                rows: 0,
-                tokens: 0,
-                variant,
-                extent: Extent::None,
-            },
+            shape,
             requests: Vec::new(),
             columns: Columns::default(),
             media: Vec::new(),
@@ -609,7 +614,7 @@ impl Scheduler {
     /// finished (`Scheduler::copies`: from its `Copy` until the executor returns its `Finish` or
     /// the scheduler gives it up). Its workers run the copies their copy budget admits with it,
     /// so that a load an admission waits for never waits for other work. The batch names the
-    /// first of [`COPY_PHASES`] the group serves, or else the first phase it serves.
+    /// first of [`COPY_FUNCTIONS`] the group serves, or else the first function it serves.
     fn copy_batches(&mut self, formed: &[Batch]) -> Vec<Batch> {
         let copying: HashSet<GroupId> = self.copies.values().map(|&(group, _)| group).collect();
         let mut empty = Vec::new();
@@ -620,9 +625,16 @@ impl Scheduler {
             if !idle || !copying.contains(&id) || formed.iter().any(|batch| batch.group == id) {
                 continue;
             }
-            let preferred = COPY_PHASES.into_iter().find(|phase| group.serves(*phase));
-            let phase = preferred.or_else(|| Phase::ALL.into_iter().find(|p| group.serves(*p)));
-            if let Some(batch) = phase.and_then(|phase| self.empty_batch(id, phase)) {
+            let preferred = COPY_FUNCTIONS
+                .into_iter()
+                .find(|function| group.serves(function));
+            let function = preferred
+                .or_else(|| group.capacity.functions.keys().next().map(String::as_str))
+                .map(str::to_owned);
+            if let Some(batch) = function
+                .as_deref()
+                .and_then(|function| self.empty_batch(id, function))
+            {
                 empty.push(batch);
                 self.next_batch += 1;
             }
@@ -934,18 +946,18 @@ impl Scheduler {
             .filter_map(|id| self.requests.get(id))
             .filter(|request| request.status == RequestStatus::Running)
             .filter(|request| request.num_computed_tokens < request.num_prompt_tokens)
-            .filter(|request| request.in_flight(Phase::Prefill) == 0)
+            .filter(|request| request.in_flight("prefill") == 0)
             .count();
 
-        // Each batch as `phase rows/tokens`; a prefill's requests with their waits in ms.
+        // Each batch as `function rows/tokens`; a prefill's requests with their waits in ms.
         let mut formed = Vec::with_capacity(batches.len());
         let mut prefills = Vec::new();
         for batch in batches {
             formed.push(format!(
-                "{:?} {}/{}",
-                batch.phase, batch.shape.rows, batch.shape.tokens
+                "{} {}/{}",
+                batch.function, batch.shape.rows, batch.shape.tokens
             ));
-            if batch.phase != Phase::Prefill {
+            if batch.function.as_ref() != "prefill" {
                 continue;
             }
             for id in &batch.requests {
@@ -1190,15 +1202,15 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
-        let before = request.placement;
+        let before = request.placement.clone();
         let route = self.route(request);
 
-        for phase in route {
+        for function in route {
             let Some(request) = self.requests.get(&id) else {
                 return false;
             };
-            let candidates = self.candidates(request, phase);
-            let nowhere = request.placement.iter().all(Option::is_none);
+            let candidates = self.candidates(request, function);
+            let nowhere = request.placement.is_empty();
 
             // The group the schedule named the request in takes its first call.
             let named = named
@@ -1213,7 +1225,7 @@ impl Scheduler {
                 return false;
             };
             if let Some(request) = self.requests.get_mut(&id) {
-                request.placement[phase.index()] = Some(group);
+                request.placement.insert(function.to_owned(), group);
             }
         }
 
@@ -1223,7 +1235,7 @@ impl Scheduler {
         };
         let joined: Vec<usize> = placed_groups(request)
             .into_iter()
-            .filter(|group| !before.contains(&Some(*group)))
+            .filter(|group| !before.values().any(|&prior| prior == *group))
             .filter_map(|group| self.group_index(group))
             .collect();
         for index in joined {
@@ -1232,48 +1244,27 @@ impl Scheduler {
         true
     }
 
-    /// The phases `request` runs, in the order they are placed (SD §3.5, §7.3 "Routes"). A video
-    /// request: the denoiser first, then the calls that feed it, then the decoders, then the
-    /// encoders and the muxer, each phase it makes calls of. A token request: its prefill, then
-    /// its decode (a verification where the deployment speculates, and the refill of its draft
-    /// cache where a group serves it), then the encodings of its images.
-    fn route(&self, request: &Request) -> Vec<Phase> {
-        if request.is_video() {
-            let rank = |phase: Phase| match phase {
-                Phase::Denoise => 0,
-                Phase::VideoDecode | Phase::AudioDecode => 2,
-                Phase::VideoEncode | Phase::AudioEncode | Phase::Mux => 3,
-                _ => 1,
-            };
-            let mut phases: Vec<Phase> = Phase::ALL
-                .into_iter()
-                .filter(|phase| request.needed(*phase, &self.groups) > 0)
-                .collect();
-            phases.sort_by_key(|phase| rank(*phase));
-            return phases;
+    /// The functions `request` runs, in the order they are placed (SD §3.5, §7.3 "Routes"): its
+    /// prefill, then its decode (a verification where the deployment speculates, and the refill of
+    /// its draft cache where a group serves it), then the encodings of its images.
+    fn route(&self, request: &Request) -> Vec<&'static str> {
+        let serves = |function: &str| self.groups.iter().any(|group| group.serves(function));
+        let speculates = serves("verify");
+        let mut functions = vec!["prefill"];
+        functions.push(if speculates { "verify" } else { "decode" });
+        if speculates && serves("refill") {
+            functions.push("refill");
         }
-
-        let serves = |phase: Phase| self.groups.iter().any(|group| group.serves(phase));
-        let speculates = serves(Phase::Verify);
-        let mut phases = vec![Phase::Prefill];
-        phases.push(if speculates {
-            Phase::Verify
-        } else {
-            Phase::Decode
-        });
-        if speculates && serves(Phase::Refill) {
-            phases.push(Phase::Refill);
-        }
-        for phase in [Phase::VisionEncode, Phase::LatentEncode] {
-            if request.needed(phase, &self.groups) > 0 {
-                phases.push(phase);
+        for function in ["encode_image", "encode_latent"] {
+            if request.needed(function) > 0 {
+                functions.push(function);
             }
         }
-        phases
+        functions
     }
 
     /// Restores request `id`'s placement to `before`; no group counted it yet.
-    fn restore_placement(&mut self, id: RequestId, before: [Option<GroupId>; Phase::COUNT]) {
+    fn restore_placement(&mut self, id: RequestId, before: BTreeMap<String, GroupId>) {
         if let Some(request) = self.requests.get_mut(&id) {
             request.placement = before;
         }
@@ -1308,14 +1299,14 @@ impl Scheduler {
 /// take only the units the regions have free: the request computes its own call meanwhile. A
 /// drafter that keeps no cache of its own writes no draft block.
 fn refill_writable(request: &Request, groups: &[WorkerGroup], tokens: u32) -> bool {
-    let placed = request.placement[Phase::Refill.index()];
+    let placed = request.placement.get("refill").copied();
     let Some(group) = groups.iter().find(|group| Some(group.id()) == placed) else {
         return false;
     };
     let shapes = &group.capacity.cache_groups;
     let state = shapes
         .iter()
-        .position(|(kind, _)| kind.is_state())
+        .position(|(kind, _)| kind.is_overwrite())
         .map(|class| (class, shapes[class].1));
 
     // `charge` forms a chunk that continues the draft cache, of at least one token.
@@ -1324,7 +1315,7 @@ fn refill_writable(request: &Request, groups: &[WorkerGroup], tokens: u32) -> bo
     if request.refill_start(state) != start || end == start {
         return false;
     }
-    let Some(draft) = shapes.iter().position(|(kind, _)| kind.is_draft()) else {
+    let Some(draft) = shapes.iter().position(|(kind, _)| kind.is_optional()) else {
         return true;
     };
     // Positions are logical block indices: the table holds the tokens before `end` blocks.
@@ -1335,23 +1326,20 @@ fn refill_writable(request: &Request, groups: &[WorkerGroup], tokens: u32) -> bo
         .is_some_and(|table| table.end.saturating_mul(block) >= end)
 }
 
-/// The groups `request` is placed on, each once, in the order of its phases.
+/// The groups `request` is placed on, each once.
 fn placed_groups(request: &Request) -> Vec<GroupId> {
     let mut groups = Vec::new();
-    for group in request.placement.iter().flatten() {
-        if !groups.contains(group) {
-            groups.push(*group);
+    for &group in request.placement.values() {
+        if !groups.contains(&group) {
+            groups.push(group);
         }
     }
     groups
 }
 
-/// Whether `phase` is a token phase, whose calls write the request's cache.
-fn is_token(phase: Phase) -> bool {
-    matches!(
-        phase,
-        Phase::Prefill | Phase::Decode | Phase::Verify | Phase::Refill
-    )
+/// Whether `function` is a token function, whose calls write the request's cache.
+fn is_token(function: &str) -> bool {
+    matches!(function, "prefill" | "decode" | "verify" | "refill")
 }
 
 /// The tokens of a prompt chunk that starts at `start` and asks `chunk` of the `left` tokens of
@@ -1387,99 +1375,25 @@ fn refund(budget: &mut Budget, tokens: u32) {
 /// beside the decoder; it records each choice in `placement` and calls
 /// [`WorkerGroup::join`] once per group the request is newly placed on.
 impl Scheduler {
-    /// The groups that can run `phase` of `request`, in the order they are configured: those that
-    /// serve it ([`WorkerGroup::serves`]), that the request is placed on already or whose slot
-    /// region has a free slot, and that pass products in place with every group the request is
-    /// placed on ([`Scheduler::passes_products`]); when no group does, those that pass them with
-    /// each such group in place or by a crossing. A video encode is offered only the groups whose
-    /// codec encodes on the hosts of the request's decoder ([`encodes_on_host`]). Empty when
-    /// nothing can place it now.
-    pub(super) fn candidates(&self, request: &Request, phase: Phase) -> Vec<GroupId> {
-        let decoder = (phase == Phase::VideoEncode)
-            .then(|| request.placement[Phase::VideoDecode.index()])
-            .flatten()
-            .and_then(|id| self.group(id));
-        let placed: Vec<&WorkerGroup> = request
-            .placement
+    /// The groups that can run `function` of `request`, in the order they are configured: those
+    /// that serve it ([`WorkerGroup::serves`]), and that the request is placed on already or whose
+    /// slot region has a free slot. Empty when nothing can place it now.
+    pub(super) fn candidates(&self, request: &Request, function: &str) -> Vec<GroupId> {
+        self.groups
             .iter()
-            .flatten()
-            .filter_map(|id| self.group(*id))
-            .collect();
-
-        let serving: Vec<&WorkerGroup> = self
-            .groups
-            .iter()
-            .filter(|group| group.serves(phase))
+            .filter(|group| group.serves(function))
             .filter(|group| {
-                request.placement.contains(&Some(group.id())) || self.free_slots(group) > 0
+                request
+                    .placement
+                    .values()
+                    .any(|&placed| placed == group.id())
+                    || self.free_slots(group) > 0
             })
-            .filter(|group| {
-                decoder.is_none_or(|decoder| {
-                    encodes_on_host(&self.groups, &decoder.config, &group.config)
-                })
-            })
-            .collect();
-        let passing = |crossing: bool| -> Vec<GroupId> {
-            let passes = |group: &WorkerGroup| {
-                placed
-                    .iter()
-                    .all(|other| self.passes_products(group, other, crossing))
-            };
-            serving
-                .iter()
-                .filter(|group| passes(group))
-                .map(|group| group.id())
-                .collect()
-        };
-
-        let in_place = passing(false);
-        if in_place.is_empty() {
-            passing(true)
-        } else {
-            in_place
-        }
+            .map(WorkerGroup::id)
+            .collect()
     }
 
-    /// Whether a request's products pass between groups `one` and `other`: of every product
-    /// class (one per product of the pipeline, the classes just before the class of stored
-    /// trajectories)
-    /// both state regions of, they share one, or, with `crossing`, one of them states receiving
-    /// regions of it, where a crossing brings the other's blocks
-    /// (`storage::runtime::Request::Replicate`). A group that reads a product states the regions
-    /// of the groups of its scheduler whose blocks of it its ranks reach, so a writer and a reader
-    /// that share none lie in two processes, between which a product passes only by a crossing
-    /// into the reader's receiving region (`crate::process::ranks::layout`). The blocks of a KV
-    /// class move between groups by a transfer instead, and are not asked to.
-    fn passes_products(&self, one: &WorkerGroup, other: &WorkerGroup, crossing: bool) -> bool {
-        // A session whose classes do not number the product kinds states no product class.
-        let last = usize::from(self.kv.trajectory());
-        let Some(first) = last.checked_sub(products(&self.groups).len()) else {
-            return true;
-        };
-        let receives = |group: &WorkerGroup, class: usize| {
-            group
-                .layout
-                .receives
-                .get(class)
-                .is_some_and(|regions| !regions.is_empty())
-        };
-        (first..last).all(|class| {
-            match (
-                one.layout.regions.get(class),
-                other.layout.regions.get(class),
-            ) {
-                (Some(ours), Some(theirs)) => {
-                    ours.is_empty()
-                        || theirs.is_empty()
-                        || ours.iter().any(|region| theirs.contains(region))
-                        || (crossing && (receives(one, class) || receives(other, class)))
-                }
-                _ => true,
-            }
-        })
-    }
-
-    /// The group, among `candidates` (as [`Scheduler::candidates`] lists them), that a phase of
+    /// The group, among `candidates` (as [`Scheduler::candidates`] lists them), that a function of
     /// `request` is placed on: a candidate the request is placed on already, the first configured
     /// when it is placed on several; else, for a request placed nowhere yet, the policy's choice
     /// `named`, an index into `candidates` (one that is not is passed over); else the candidate
@@ -1491,23 +1405,16 @@ impl Scheduler {
         candidates: &[GroupId],
         named: Option<usize>,
     ) -> Option<GroupId> {
-        // The held candidate is the least position among the groups the request is placed on,
-        // so the placement is read once and each of its groups is looked up in the candidates.
-        // Scanning the placement once per candidate instead puts its `Phase::COUNT` entries,
-        // unrolled, in the loop over the candidates, and LLVM at opt-level 3 unswitches that
-        // loop on each entry's test of whether it names a group: the copies, and the time to
-        // optimize them, grow exponentially with the entries, to tens of minutes.
         let held = request
             .placement
-            .iter()
-            .flatten()
+            .values()
             .filter_map(|id| candidates.iter().position(|candidate| candidate == id))
             .min();
         if let Some(&held) = held.and_then(|index| candidates.get(index)) {
             return Some(held);
         }
 
-        let nowhere = request.placement.iter().all(Option::is_none);
+        let nowhere = request.placement.is_empty();
         if nowhere && let Some(&named) = named.and_then(|index| candidates.get(index)) {
             return Some(named);
         }
@@ -1545,7 +1452,9 @@ impl Scheduler {
     pub(super) fn validate(&self, input: &proto::request::Request) -> Result<(), String> {
         let request = match input {
             proto::request::Request::Generation(request) => request,
-            proto::request::Request::Diffusion(video) => return self.validate_video(video),
+            proto::request::Request::Diffusion(_) => {
+                return Err("diffusion requests are served through model packages".to_owned());
+            }
         };
 
         if !self
@@ -1594,7 +1503,7 @@ impl Scheduler {
         let feature_bytes = self
             .groups
             .iter()
-            .filter(|group| group.serves(Phase::VisionEncode))
+            .filter(|group| group.serves("encode_image"))
             .map(|group| u64::from(group.capacity.feature_bytes))
             .max()
             .filter(|&bytes| bytes > 0);

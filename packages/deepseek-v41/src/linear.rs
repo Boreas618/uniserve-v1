@@ -5,12 +5,12 @@
 //! scale) by the block-scaled weight via MXFP8 tensor-core products; a BF16 map delegates to the
 //! base's cuBLASLt `Gemm` operator with FP32 accumulation.
 
+use layers::ops::{Gemm, GemmArgs, Mxfp8Gemm, Mxfp8GemmArgs};
+use layers::prelude::*;
 use uniserve::compute::collective;
-use uniserve::ops::{Gemm, GemmArgs};
-use uniserve::prelude::*;
 
 use crate::kernels::{
-    Bf16Linear, Bf16LinearArgs, BlockLinear, BlockLinearArgs, Quantize, QuantizeArgs,
+    BlockLinear, BlockLinearArgs, BlockLinearQuant, BlockLinearQuantArgs, Quantize, QuantizeArgs,
 };
 
 /// Quantizes `x` `[rows, width]` BF16 to E4M3 codes `[rows, width]` and E8M0 exponent scales
@@ -39,11 +39,21 @@ pub struct BlockScaled {
 }
 
 impl BlockScaled {
-    /// The map at `weights`, sharded as `parallel` states.
-    pub fn new(weights: Weights<'_>, parallel: Parallel) -> Result<Self> {
-        let weight = weights.at("weight").tensor(parallel)?;
+    /// The map at `weights` from `input` to `output` features, sharded as `parallel` states.
+    pub fn new(
+        weights: Weights<'_>,
+        input: usize,
+        output: usize,
+        parallel: Parallel,
+    ) -> Result<Self> {
+        let weight = weights.at("weight").tensor(&[output, input], parallel)?;
         let scale = match weight.dtype() {
-            DType::Fp8 => Some(weights.at("scale").tensor(parallel)?),
+            DType::Fp8 => Some(
+                weights
+                    .with_dtype(DType::U8)
+                    .at("scale")
+                    .tensor(&[output / 32, input / 32], parallel)?,
+            ),
             _ => None,
         };
 
@@ -55,17 +65,75 @@ impl BlockScaled {
     }
 
     /// The map of `weight` and its `scale`, read by the caller, whole on this rank.
-    pub fn from_parts(weight: Tensor, scale: Option<Tensor>) -> Self {
-        Self {
+    pub fn from_parts(weight: Tensor, scale: Option<Tensor>) -> Result<Self> {
+        Ok(Self {
             weight,
             scale,
             reduces: false,
-        }
+        })
     }
 
     /// The output features on this rank.
     pub fn features(&self) -> usize {
         self.weight.len()
+    }
+
+    /// Whether this linear reduces its partial output across the tensor-parallel group.
+    pub fn reduces(&self) -> bool {
+        self.reduces
+    }
+
+    /// Raw `(weight, scale)` tensors when this linear is E4M3 block-scaled.
+    pub fn quantized_parts(&self) -> Option<(&Tensor, &Tensor)> {
+        self.scale.as_ref().map(|scale| (&self.weight, scale))
+    }
+
+    /// Whether this linear stores block-scaled E4M3 weights.
+    pub fn is_fp8(&self) -> bool {
+        self.scale.is_some()
+    }
+
+    /// Local E4M3 `codes · weightᵀ` over `groups` groups fused with per-32 MXFP8 quantization
+    /// of the BF16-rounded output (`wo_a -> wo_b`), eliminating the intermediate BF16 tensor
+    /// and standalone `quantize` launch.
+    pub fn forward_quantized_to_mxfp8(
+        &self,
+        codes: &Tensor,
+        a_scale: &Tensor,
+        groups: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let Some(scale) = &self.scale else {
+            return Err(Error::new(
+                "forward_quantized_to_mxfp8 called on a non-FP8 BlockScaled linear",
+            ));
+        };
+        let rows = codes.len();
+        let depth = codes.width() / groups.max(1);
+        let columns = self.features() / groups.max(1);
+        if !self.reduces
+            && rows > 0
+            && rows <= 128
+            && groups > 1
+            && columns.is_multiple_of(128)
+            && depth.is_multiple_of(128)
+            && depth >= 1024
+            && scale.len() == groups * (columns / 32)
+        {
+            let mut out_codes = Tensor::temporary(&[rows, self.features()], DType::Fp8);
+            let mut out_scales = Tensor::temporary(&[rows, self.features() / 32], DType::U8);
+            call::<BlockLinearQuant>(BlockLinearQuantArgs {
+                codes,
+                a_scale,
+                weight: &self.weight,
+                scale,
+                groups,
+                out_codes: &mut out_codes,
+                out_scales: &mut out_scales,
+            })?;
+            return Ok((out_codes, out_scales));
+        }
+        let out = self.forward_quantized(codes, a_scale, groups, DType::Bf16)?;
+        quantize(&out)
     }
 
     /// Local `x · weightᵀ` over `groups` groups without tensor-parallel reduction.
@@ -75,33 +143,35 @@ impl BlockScaled {
             return self.local_quantized(&codes, &a_scale, scale, groups, dtype);
         }
 
-        // Plain BF16 weights: FP32-output projections (`gate`, `compressor`, row-parallel `wo_b`,
-        // LM `head`) write FP32 directly via `Bf16Linear` without intermediate BF16 rounding;
-        // BF16-output projections (`weights_proj`) delegate to the base's cuBLASLt `Gemm`.
         if groups != 1 {
             return Err(Error::new(format!(
                 "grouped BF16 linear over {groups} groups is unsupported"
             )));
         }
-        if dtype == DType::F32 {
-            let mut out = Tensor::temporary(&[x.len(), self.features()], DType::F32);
-            call::<Bf16Linear>(Bf16LinearArgs {
-                x,
-                weight: &self.weight,
-                out: &mut out,
-            })?;
-            return Ok(out);
-        }
-        let mut out = Tensor::temporary(&[x.len(), self.features()], x.dtype());
+        let mut out = Tensor::temporary(&[x.len(), self.features()], dtype);
         call::<Gemm>(GemmArgs {
             x,
             weight: &self.weight,
             out: &mut out,
         })?;
-        match dtype == out.dtype() {
-            true => Ok(out),
-            false => out.to_dtype(dtype),
-        }
+        Ok(out)
+    }
+
+    /// Local E4M3 `codes · weightᵀ` over `groups` groups using pre-quantized activations,
+    /// without tensor-parallel reduction.
+    pub fn local_quantized_input(
+        &self,
+        codes: &Tensor,
+        a_scale: &Tensor,
+        groups: usize,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        let Some(scale) = &self.scale else {
+            return Err(Error::new(
+                "local_quantized_input called on a non-FP8 BlockScaled linear",
+            ));
+        };
+        self.local_quantized(codes, a_scale, scale, groups, dtype)
     }
 
     /// Local E4M3 `codes · weightᵀ` over `groups` groups using pre-quantized activations.
@@ -132,7 +202,29 @@ impl BlockScaled {
         groups: usize,
         dtype: DType,
     ) -> Result<Tensor> {
-        let mut out = Tensor::temporary(&[codes.len(), self.features()], dtype);
+        let rows = codes.len();
+        let mut out = Tensor::temporary(&[rows, self.features()], dtype);
+        let depth = codes.width() / groups.max(1);
+        if !codes.is_empty()
+            && groups == 1
+            && depth.is_multiple_of(32)
+            && matches!(dtype, DType::Bf16 | DType::F32)
+            && !(rows <= 16
+                && self.features().is_multiple_of(128)
+                && depth.is_multiple_of(128)
+                && dtype == DType::Bf16
+                && scale.len() == self.features() / 32)
+        {
+            call::<Mxfp8Gemm>(Mxfp8GemmArgs {
+                codes,
+                a_scale,
+                weight: &self.weight,
+                w_scale: scale,
+                groups,
+                out: &mut out,
+            })?;
+            return Ok(out);
+        }
         call::<BlockLinear>(BlockLinearArgs {
             codes,
             a_scale,
@@ -144,20 +236,14 @@ impl BlockScaled {
         Ok(out)
     }
 
-    /// `x · weightᵀ` over `groups` groups (`x`'s columns and the weight's rows split in as
-    /// many equal runs, each run of `x` multiplied by its run of the weight), `[rows,
-    /// out_features]` in `dtype`; a row-parallel map's partial sums are reduced over the group
-    /// in FP32 to match the reference's accumulation precision.
+    /// `x · weightᵀ` over `groups` groups.
     pub fn grouped(&self, x: &Tensor, groups: usize, dtype: DType) -> Result<Tensor> {
         if !self.reduces {
             return self.local(x, groups, dtype);
         }
-        let mut out = self.local(x, groups, DType::F32)?;
+        let mut out = self.local(x, groups, dtype)?;
         collective::all_reduce(Axis::Tensor, &mut out)?;
-        match dtype == DType::F32 {
-            true => Ok(out),
-            false => out.to_dtype(dtype),
-        }
+        Ok(out)
     }
 
     /// `x · weightᵀ` in `dtype`.

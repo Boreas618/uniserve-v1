@@ -37,7 +37,7 @@ pub struct SnapshotArgs {
 pub struct CacheBlockSnapshot;
 
 impl Op for CacheBlockSnapshot {
-    const NAME: &'static str = proto::module::operator::CACHE_BLOCK_SNAPSHOT;
+    const NAME: &'static str = "cache_block_snapshot";
 
     type Args<'a> = SnapshotArgs;
 }
@@ -58,7 +58,7 @@ pub struct ScatterArgs {
 pub struct CacheBlockScatter;
 
 impl Op for CacheBlockScatter {
-    const NAME: &'static str = proto::module::operator::CACHE_BLOCK_SCATTER;
+    const NAME: &'static str = "cache_block_scatter";
 
     type Args<'a> = ScatterArgs;
 }

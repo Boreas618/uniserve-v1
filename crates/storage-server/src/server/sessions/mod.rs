@@ -77,7 +77,7 @@ use storage::protocol::{
     BufferPoolListing, ErrorKind, Holding, Key, PageShape, Region, Response, Segment, Span,
     UnitLayout, UnitRun,
 };
-use storage::runtime::{Open, RequestId, Tier};
+use storage::runtime::{Open, RequestId, Medium};
 
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
@@ -503,7 +503,7 @@ impl Sessions {
         let new: Vec<_> = open
             .regions
             .iter()
-            .filter(|region| region.tier == Tier::Host)
+            .filter(|region| region.tier == Medium::Host)
             .filter(|region| {
                 !self
                     .hosts

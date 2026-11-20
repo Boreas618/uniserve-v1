@@ -68,7 +68,7 @@ pub struct Args {
 pub struct RgbBytes;
 
 impl Op for RgbBytes {
-    const NAME: &'static str = proto::module::operator::RGB_BYTES;
+    const NAME: &'static str = "rgb_bytes";
 
     type Args<'a> = Args;
 }

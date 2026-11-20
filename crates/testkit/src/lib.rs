@@ -17,19 +17,34 @@
 //! - [`serving`]: what the engine's own tests serve from: a Storage Server on a thread of the
 //!   test's process, the launch of the Qwen3-MoE fixture, and the bound of a test's waits.
 
+#[cfg(feature = "engine-fakes")]
 pub mod assets;
+#[cfg(feature = "engine-fakes")]
 pub mod buffer_pool;
+#[cfg(feature = "engine-fakes")]
 pub mod engine;
+#[cfg(feature = "engine-fakes")]
 pub mod executor;
+pub mod fixtures;
+#[cfg(feature = "engine-fakes")]
 pub mod layouts;
+#[cfg(feature = "engine-fakes")]
 pub mod pools;
 pub mod process;
+#[cfg(feature = "engine-fakes")]
 pub mod serving;
+#[cfg(feature = "engine-fakes")]
 pub mod text;
 
+#[cfg(feature = "engine-fakes")]
 pub use self::engine::{Fixture, Pace, UNITS, fake_start, spawn};
+#[cfg(feature = "engine-fakes")]
 pub use buffer_pool::InProcessPool;
+#[cfg(feature = "engine-fakes")]
 pub use executor::FakeExecutor;
+#[cfg(feature = "engine-fakes")]
 pub use pools::{BLOCK_TOKENS, args, cache, capacity, launch};
+#[cfg(feature = "engine-fakes")]
 pub use serving::{LONG, StorageServer};
+#[cfg(feature = "engine-fakes")]
 pub use text::{EOS, EndOfText, SAMPLED, draw_token};

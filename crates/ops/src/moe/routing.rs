@@ -58,7 +58,7 @@ pub struct TopkArgs {
 pub struct TopkSoftmax;
 
 impl Op for TopkSoftmax {
-    const NAME: &'static str = proto::module::operator::TOPK_SOFTMAX;
+    const NAME: &'static str = "topk_softmax";
 
     type Args<'a> = TopkArgs;
 }

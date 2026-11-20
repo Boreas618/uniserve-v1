@@ -125,17 +125,11 @@ pub trait InterfaceBackend: Send + 'static {
     ) -> PackageResult<Vec<u8>>;
 }
 
-/// Base operator execution and shadow-comparison hooks for `uniserve::call` (used during C1–C4
-/// before C5 moves built-in operators into wasm modules).
+/// Profiler and paired update shadow-comparison hooks for `uniserve::call`.
+///
+/// Every operator call resolves solely through registered wasm `Kernel` implementations
+/// (`uniserve-builtins` or deployment modules); the base never executes operators directly.
 pub trait OperatorBackend: Send + 'static {
-    /// Launches the base's operator at `key` on `arguments`, returning new output handles.
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        key: &str,
-        arguments: &[Argument],
-    ) -> std::result::Result<Vec<u32>, String>;
-
     /// Marks the start of a registered module kernel call at `key` (`path`).
     fn begin_call(&mut self, _key: &str, _path: &str) -> std::result::Result<(), String> {
         Ok(())

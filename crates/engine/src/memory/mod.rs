@@ -50,18 +50,19 @@
 
 pub(crate) mod allocation;
 pub(crate) mod buffers;
-pub mod cache;
 pub mod client;
 pub mod context;
+pub mod contexts;
 pub mod division;
 pub(crate) use self::host_pages::encoders;
 pub mod exclusive;
 pub mod graph_pool;
 pub(crate) mod host_pages;
-pub(crate) mod latent;
+pub mod pool;
 pub mod reload;
 pub(crate) mod room;
 pub mod tables;
+pub mod tier;
 pub mod weights;
 
 use platform::DeviceId;

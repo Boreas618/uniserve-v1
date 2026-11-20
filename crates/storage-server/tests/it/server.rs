@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use ::storage::protocol::{ClientMessage, ErrorKind, Hello, Item, ServerMessage, Welcome};
 use ::storage::{
-    Access, Claim, Claimant, Client, Error, Key, Location, Mode, Role, Scope, StorageRecord,
+    Claim, Claimant, Client, Error, Key, Location, Mode, Role, Scope, Sharing, StorageRecord,
     TensorRecord,
 };
 use storage_server::{Children, Control, Handoff, Program, Server};
@@ -306,7 +306,7 @@ pub(crate) fn tensor(
     name: &str,
     storage: u32,
     offset: u64,
-    access: Access,
+    access: Sharing,
 ) -> TensorRecord {
     TensorRecord {
         key,
@@ -355,8 +355,8 @@ fn a_published_read_only_tensor_is_shared_with_other_workers_and_retained_by_sco
     first
         .put(
             vec![
-                tensor(key(1), "a", 0, 0, Access::ReadOnly),
-                tensor(key(2), "b", 0, 4, Access::ReadOnly),
+                tensor(key(1), "a", 0, 0, Sharing::Shared),
+                tensor(key(2), "b", 0, 4, Sharing::Shared),
             ],
             &[(host(8), storage.as_fd())],
         )
@@ -408,7 +408,7 @@ fn putting_a_retained_read_only_key_again_keeps_the_retained_bytes_for_both_scop
     let storage = memfd(b"abcd");
     first
         .put(
-            vec![tensor(key(4), "weight", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(4), "weight", 0, 0, Sharing::Shared)],
             &[(host(4), storage.as_fd())],
         )
         .unwrap();
@@ -419,7 +419,7 @@ fn putting_a_retained_read_only_key_again_keeps_the_retained_bytes_for_both_scop
     let copy = memfd(b"abcd");
     second
         .put(
-            vec![tensor(key(4), "weight", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(4), "weight", 0, 0, Sharing::Shared)],
             &[(host(4), copy.as_fd())],
         )
         .unwrap();
@@ -441,13 +441,13 @@ fn putting_a_retained_read_only_key_again_keeps_the_retained_bytes_for_both_scop
     // Exclusive tensors are created once.
     second
         .put(
-            vec![tensor(key(5), "planes", 0, 0, Access::Exclusive)],
+            vec![tensor(key(5), "planes", 0, 0, Sharing::Private)],
             &[(host(4), copy.as_fd())],
         )
         .unwrap();
     assert_eq!(
         server_error(first.put(
-            vec![tensor(key(5), "planes", 0, 0, Access::Exclusive)],
+            vec![tensor(key(5), "planes", 0, 0, Sharing::Private)],
             &[(host(4), storage.as_fd())],
         )),
         ErrorKind::Invalid
@@ -464,7 +464,7 @@ fn write_access_to_an_exclusive_tensor_passes_on_by_release() {
     let storage = memfd(&[0; 4]);
     writer
         .put(
-            vec![tensor(key(9), "planes", 0, 0, Access::Exclusive)],
+            vec![tensor(key(9), "planes", 0, 0, Sharing::Private)],
             &[(host(4), storage.as_fd())],
         )
         .unwrap();
@@ -509,7 +509,7 @@ fn a_new_head_is_refused_while_the_previous_one_is_connected_and_drops_unlisted_
         let key = key(group.len() as u8);
         client
             .put(
-                vec![tensor(key, group, 0, 0, Access::ReadOnly)],
+                vec![tensor(key, group, 0, 0, Sharing::Shared)],
                 &[(host(4), storage.as_fd())],
             )
             .unwrap();
@@ -540,7 +540,7 @@ fn a_new_head_is_refused_while_the_previous_one_is_connected_and_drops_unlisted_
     let mut client = worker(&server.socket, scope("text", 0), 1, stale);
     let storage = memfd(&[2; 4]);
     let result = client.put(
-        vec![tensor(key(7), "late", 0, 0, Access::ReadOnly)],
+        vec![tensor(key(7), "late", 0, 0, Sharing::Shared)],
         &[(host(4), storage.as_fd())],
     );
     assert_eq!(server_error(result), ErrorKind::Invalid);
@@ -670,7 +670,7 @@ fn an_engine_s_claim_keeps_another_engine_of_its_epoch_retained() {
     let planes = memfd(&[1; 4]);
     first
         .put(
-            vec![tensor(key(1), "planes", 0, 0, Access::Exclusive)],
+            vec![tensor(key(1), "planes", 0, 0, Sharing::Private)],
             &[(host(4), planes.as_fd())],
         )
         .unwrap();
@@ -726,7 +726,7 @@ fn a_claimant_s_claim_never_ends_another_claimant_s_retention() {
     let planes = memfd(&[1; 4]);
     first
         .put(
-            vec![tensor(key(1), "planes", 0, 0, Access::Exclusive)],
+            vec![tensor(key(1), "planes", 0, 0, Sharing::Private)],
             &[(host(4), planes.as_fd())],
         )
         .unwrap();
@@ -783,7 +783,7 @@ fn an_unclaim_ends_an_epochs_scope_and_keeps_its_others() {
         let planes = memfd(&[1; 4]);
         worker
             .put(
-                vec![tensor(key(index), name, 0, 0, Access::Exclusive)],
+                vec![tensor(key(index), name, 0, 0, Sharing::Private)],
                 &[(host(4), planes.as_fd())],
             )
             .unwrap();
@@ -823,9 +823,9 @@ fn epochs_retain_their_own_storage_and_a_claim_retires_one() {
     first
         .put(
             vec![
-                tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(2), "planes", 1, 0, Access::Exclusive),
-                tensor(key(3), "buffer", 2, 0, Access::Exclusive),
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "planes", 1, 0, Sharing::Private),
+                tensor(key(3), "buffer", 2, 0, Sharing::Private),
             ],
             &[
                 (host(4), storages[0].as_fd()),
@@ -849,7 +849,7 @@ fn epochs_retain_their_own_storage_and_a_claim_retires_one() {
     let buffer = memfd(&[4; 4]);
     second
         .put(
-            vec![tensor(key(4), "buffer", 0, 0, Access::Exclusive)],
+            vec![tensor(key(4), "buffer", 0, 0, Sharing::Private)],
             &[(host(4), buffer.as_fd())],
         )
         .unwrap();
@@ -924,7 +924,7 @@ fn put_read_only(worker: &mut Client, keys: &[Key]) {
         .enumerate()
         .map(|(index, key)| {
             let name = format!("tensor-{}", key.0[0]);
-            tensor(*key, &name, index as u32, 0, Access::ReadOnly)
+            tensor(*key, &name, index as u32, 0, Sharing::Shared)
         })
         .collect();
     let storages: Vec<_> = storages
@@ -1014,8 +1014,8 @@ fn a_rollback_discards_what_the_epoch_on_trial_published() {
     trial_worker
         .put(
             vec![
-                tensor(key(6), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(7), "other", 1, 0, Access::ReadOnly),
+                tensor(key(6), "weights", 0, 0, Sharing::Shared),
+                tensor(key(7), "other", 1, 0, Sharing::Shared),
             ],
             &[
                 (host(4), trial_bytes[0].as_fd()),
@@ -1035,7 +1035,7 @@ fn a_rollback_discards_what_the_epoch_on_trial_published() {
     let serving_bytes = memfd(b"good");
     serving_worker
         .put(
-            vec![tensor(key(6), "weights", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
             &[(host(4), serving_bytes.as_fd())],
         )
         .unwrap();
@@ -1070,7 +1070,7 @@ fn a_epoch_reads_what_it_published_that_only_a_epoch_on_trial_retains() {
     let planes = memfd(&[1; 4]);
     serving
         .put(
-            vec![tensor(key(10), "planes", 0, 0, Access::Exclusive)],
+            vec![tensor(key(10), "planes", 0, 0, Sharing::Private)],
             &[(host(4), planes.as_fd())],
         )
         .unwrap();
@@ -1274,14 +1274,14 @@ fn one_key_keeps_a_copy_at_each_location() {
     let storage = memfd(b"aaaa");
     first
         .put(
-            vec![tensor(key(1), "near", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(1), "near", 0, 0, Sharing::Shared)],
             &[(on(near), storage.as_fd())],
         )
         .unwrap();
     let storage = memfd(b"bbbb");
     second
         .put(
-            vec![tensor(key(1), "far", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(1), "far", 0, 0, Sharing::Shared)],
             &[(on(far), storage.as_fd())],
         )
         .unwrap();
@@ -1308,7 +1308,7 @@ fn one_key_keeps_a_copy_at_each_location() {
     let storage = memfd(b"cccc");
     first
         .put(
-            vec![tensor(key(1), "again", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(1), "again", 0, 0, Sharing::Shared)],
             &[(on(far), storage.as_fd())],
         )
         .unwrap();

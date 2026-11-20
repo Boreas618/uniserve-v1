@@ -75,11 +75,13 @@
 //! copies of a meta forward and no executable, a rehearsal runs nothing, and a replay is refused.
 //! A runner built over it makes its input tensors on the meta device.
 
+mod barrier;
 mod capture;
 mod input_buffer;
 mod load;
 mod update;
 
+pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::Chosen;
 pub use self::update::Graph;
 use self::update::{
@@ -210,6 +212,8 @@ pub struct Graphs {
     /// The device address of the runner's input tensors: the start of the runner's region, and
     /// for a rehearsal's graphs the start of the rehearsal's memory while it rehearses.
     inputs_at: Cell<u64>,
+    /// Optional local-group spin barrier aligning TP ranks immediately before `cuGraphLaunch`.
+    launch_barrier: RefCell<Option<Arc<LaunchBarrier>>>,
     state: RefCell<State>,
 }
 
@@ -225,6 +229,7 @@ impl Graphs {
             slots: 2,
             rehearses: false,
             inputs_at: Cell::new(0),
+            launch_barrier: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         }
     }
@@ -273,6 +278,7 @@ impl Graphs {
             slots,
             rehearses: false,
             inputs_at: Cell::new(base),
+            launch_barrier: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         })
     }
@@ -316,6 +322,7 @@ impl Graphs {
             slots: 1,
             rehearses: false,
             inputs_at: Cell::new(base),
+            launch_barrier: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         };
         self.apply_splits(&graphs)?;
@@ -359,6 +366,7 @@ impl Graphs {
             rehearses: true,
             // No input tensor of a rehearsal's forward lies anywhere until it rehearses.
             inputs_at: Cell::new(0),
+            launch_barrier: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -414,10 +422,17 @@ impl Graphs {
             slots: self.slots,
             rehearses: false,
             inputs_at: Cell::new(base),
+            launch_barrier: RefCell::new(self.launch_barrier.borrow().clone()),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
         Ok(graphs)
+    }
+
+    /// Attaches a local-group spin barrier so every local rank of a TP group enters
+    /// `cuGraphLaunch` together.
+    pub(crate) fn set_launch_barrier(&self, barrier: Arc<LaunchBarrier>) {
+        *self.launch_barrier.borrow_mut() = Some(barrier);
     }
 
     /// Graphs that hold no device, serving `kernels`, for a forward instance of another shape of
@@ -537,7 +552,26 @@ impl Graphs {
     /// Without range markers in the process, or while no generation places probe points, nothing
     /// is launched.
     pub(crate) fn mark_step(&self, step: u64) {
-        self.state.borrow_mut().step = Some(step);
+        let mut state = self.state.borrow_mut();
+        state.step = Some(step);
+        state.align_step = Some(step);
+    }
+
+    /// Brackets a multi-graph step (such as a target forward followed by its speculative drafter)
+    /// under a single `[STEP_BEGIN, STEP_END]` marker pair so range markers captured inside every
+    /// graph of the step are attributed to the step and published into `probe_seconds`.
+    ///
+    /// When no device or no marked step is active, runs `run` directly.
+    pub(crate) fn bracket_step<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let step = self.state.borrow_mut().step.take();
+        let Some(cuda) = &self.device else {
+            return run();
+        };
+        let result = bracket(&cuda.stream, step, run)?;
+        if step.is_some() {
+            cuda.done.record(&cuda.stream)?;
+        }
+        result
     }
 
     /// States the kernel generation the batch whose step is prepared next was stamped with
@@ -569,9 +603,9 @@ impl Graphs {
         let (table, copies, shadow) = self.meta_forward(&self.profile, runner, bucket)?;
 
         let mut state = self.state.borrow_mut();
-        state.profiles.insert(*bucket, table.clone());
-        state.shadows.insert(*bucket, shadow);
-        state.inputs.insert(*bucket, input_bound(&copies));
+        state.profiles.insert(bucket.clone(), table.clone());
+        state.shadows.insert(bucket.clone(), shadow);
+        state.inputs.insert(bucket.clone(), input_bound(&copies));
         Ok(table)
     }
 
@@ -686,7 +720,7 @@ impl Graphs {
             .graphs
             .keys()
             .filter(|(bucket, generation)| *generation <= serving && holds(bucket))
-            .map(|(bucket, _)| *bucket)
+            .map(|(bucket, _)| bucket.clone())
             .min()
     }
 
@@ -699,7 +733,7 @@ impl Graphs {
             .graphs
             .keys()
             .filter(|(_, generation)| *generation <= serving)
-            .map(|(bucket, _)| *bucket)
+            .map(|(bucket, _)| bucket.clone())
             .collect();
         buckets.into_iter().collect()
     }
@@ -758,7 +792,7 @@ impl Graphs {
         }
 
         self.state.borrow_mut().prepared = Some(Prepared::Inputs(
-            *bucket,
+            bucket.clone(),
             slot,
             chosen.map(|(generation, _, _)| generation),
             bytes,
@@ -772,7 +806,7 @@ impl Graphs {
     /// forward [`Graphs::compare`] then issues for the bucket runs nothing, and
     /// [`Graphs::uncompared`] names the bucket with the reason.
     pub(crate) fn unpaired(&self, bucket: &Bucket, reason: String) {
-        self.state.borrow_mut().prepared = Some(Prepared::Unpaired(*bucket, reason));
+        self.state.borrow_mut().prepared = Some(Prepared::Unpaired(bucket.clone(), reason));
     }
 
     /// Issues the step [`Graphs::prepare_inputs`] prepared for `bucket`: the batched copy of
@@ -797,13 +831,16 @@ impl Graphs {
             graphs,
             buffer,
             step,
+            align_step,
             launches,
             replays,
             uses,
             pending,
             ..
         } = &mut *state;
-        let graph = graphs.get_mut(&(*bucket, generation)).ok_or_else(|| {
+        let graph = graphs
+            .get_mut(&(bucket.clone(), generation))
+            .ok_or_else(|| {
             Error::Invariant(format!(
                 "bucket {bucket} has no graph of generation {generation} to replay"
             ))
@@ -828,16 +865,27 @@ impl Graphs {
         )?;
         buffer.release(slot, &cuda.stream)?;
 
+        // Align all local ranks of a TP group right before `cuGraphLaunch` so Layer-0
+        // collectives never absorb host scheduling or input-copy stagger.
+        if let Some(align) = align_step.take()
+            && let Some(barrier) = self.launch_barrier.borrow().as_ref()
+        {
+            barrier.wait(align);
+        }
+
         // The backend launches the recording on the stream of the context installed here.
         let step = step.take();
         let backend = backend(&cuda.stream)?;
         let _guard = cuda.launching.enter();
+        if let Some(step_id) = step {
+            cuda.launching.sync_step(step_id);
+        }
         bracket(&cuda.stream, step, || executable.launch(&*backend))??;
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
-        *uses.entry(*bucket).or_default() += 1;
-        *pending.entry((*bucket, Some(generation))).or_default() += 1;
+        *uses.entry(bucket.clone()).or_default() += 1;
+        *pending.entry((bucket.clone(), Some(generation))).or_default() += 1;
 
         Ok(graph.outputs.clone())
     }
@@ -886,7 +934,9 @@ impl Graphs {
             pending,
             ..
         } = &mut *state;
-        let graph = graphs.get_mut(&(*bucket, generation)).ok_or_else(|| {
+        let graph = graphs
+            .get_mut(&(bucket.clone(), generation))
+            .ok_or_else(|| {
             Error::Invariant(format!(
                 "bucket {bucket} has no graph of generation {generation} to replay"
             ))
@@ -911,8 +961,8 @@ impl Graphs {
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
-        *uses.entry(*bucket).or_default() += 1;
-        *pending.entry((*bucket, Some(generation))).or_default() += 1;
+        *uses.entry(bucket.clone()).or_default() += 1;
+        *pending.entry((bucket.clone(), Some(generation))).or_default() += 1;
 
         Ok(graph.outputs.clone())
     }
@@ -935,7 +985,11 @@ impl Graphs {
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
-        let step = self.state.borrow_mut().step.take();
+        let step = {
+            let mut state = self.state.borrow_mut();
+            state.align_step = None;
+            state.step.take()
+        };
         cuda.launching.reset();
         let outputs = bracket(&cuda.stream, step, || {
             let _guard = cuda.launching.enter();
@@ -1036,7 +1090,7 @@ impl Graphs {
         });
         state.launches += launched;
         state.eager += 1;
-        *state.pending.entry((*bucket, None)).or_default() += 1;
+        *state.pending.entry((bucket.clone(), None)).or_default() += 1;
     }
 
     /// Transfers settled serving counters and shadow comparison state from `from` into `self`.
@@ -1348,7 +1402,7 @@ impl Graphs {
         state.uncompared.clear();
         state.update = Update::Preparing {
             next,
-            pending: order.iter().copied().collect(),
+            pending: order.iter().cloned().collect(),
             switched: BTreeSet::new(),
         };
         Ok(order)

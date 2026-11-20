@@ -43,6 +43,7 @@ pub mod shared_memory;
 mod storage_settings;
 pub mod tensor;
 pub mod video;
+mod video_pipeline;
 
 pub use media::{MappedMedia, MediaReceiver};
 

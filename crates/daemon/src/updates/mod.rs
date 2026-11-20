@@ -1,21 +1,9 @@
 //! The deployment's updates: moving it to another set of modules as a trial.
 //!
-//! [`update`] holds the one phase machine ([`update::Update`]): `Preparing`,
-//! `Switching`, `Trial`, and `Committed`, `RolledBack` or `Abandoned`, in its
-//! two forms (a generation inside the serving engines, an epoch beside them).
-//!
-//! [`Updater`] is what the daemon keeps of updates: the engine processes it
-//! commands ([`Processes`]), the update in flight, the trial that reads its
-//! thresholds, what the last update reported and the configurations a
-//! rollback marked unavailable. The update entry (`entry`: `Leader::apply`,
-//! `commit`, `rollback`) starts and decides updates through it, and the
-//! thread the leader service wakes advances the one in flight with the
-//! engines' acknowledgements ([`Updater::advance`]). One update is in flight
-//! at a time.
-//!
-//! [`change`] holds a configuration change's request and what applying it did;
-//! [`trial`] the thresholds of `update_config.rollback`; [`trace`] the trace of every input the
-//! updater acts on, in the terms of the convergence model (`update_config.trace`).
+//! All state transitions execute in [`uniserve_core::updater::Updater`]. This module is the thin
+//! daemon backend over that machine: it owns the engine supervision client ([`Processes`]), the
+//! monotonic clock, the tokio notification channels (`transitions`, `rooms`, `watch`), the active
+//! trial threshold evaluator ([`trial::Trial`]), and the convergence trace ([`trace`]).
 
 pub(crate) mod change;
 pub(crate) mod interference;
@@ -25,17 +13,23 @@ pub(crate) mod update;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use proto::admin::{Failure, Phase, StepTime, Unavailable, UpdateReport};
-use proto::process::{self, report};
+use proto::process::{self, Spawn, report};
 use serde_json::{Value, json};
+use uniserve_core::Machine as _;
+use uniserve_core::updater as core;
 
 use crate::epoch::{Epoch, Epochs};
 use crate::package::trace;
 use crate::supervision::processes::{Event, Processes};
 use trial::Trial;
-use update::{FinishedUpdate, PendingUpdate, RoomWanted, Update};
+use update::{
+    ActivePayload, RoomWanted, Update, active_model_json, command_from_core, epoch_state_to_status,
+    epoch_status_to_state, event_to_core, failure_to_core, scope_from_core, snapshot_to_report,
+    stage_to_phase,
+};
 
 /// Why applying a configuration change did not start an update.
 #[derive(Debug, thiserror::Error)]
@@ -43,15 +37,13 @@ pub(crate) enum UpdateError {
     /// Another change is in progress.
     #[error("a change of the deployment is in progress")]
     InProgress,
-    /// The configuration is invalid, or asks for a change the deployment
-    /// does not make.
+    /// The configuration is invalid, or asks for a change the deployment does not make.
     #[error("{0}")]
     Refused(String),
     /// The leader runs no engine process of its own to update.
     #[error("this leader runs no engine process of its own")]
     NoEngine,
-    /// The update failed; the message says whether the running engine
-    /// still serves.
+    /// The update failed; the message says whether the running engine still serves.
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -127,8 +119,8 @@ fn report_of(report: &process::Report) -> Value {
     }
 }
 
-/// Starts the daemon thread that advances `updater` whenever the leader's service
-/// posts an activity token on `awake`; ends once the service stops.
+/// Starts the daemon thread that advances `updater` whenever the leader's service posts an
+/// activity token on `awake`; ends once the service stops.
 pub(crate) fn spawn_advancer(
     updater: Arc<Updater>,
     awake: std::sync::mpsc::Receiver<()>,
@@ -144,57 +136,37 @@ pub(crate) fn spawn_advancer(
     Ok(())
 }
 
-/// The daemon's updater: the engine processes it commands and the update in
-/// flight.
+/// The daemon's updater: thin backend driving [`uniserve_core::updater::Updater`].
 pub(crate) struct Updater {
     epochs: Arc<Epochs>,
-    /// The deployment's name, which names it at every node's daemon and servers.
     deployment: String,
+    origin: Instant,
     state: Mutex<State>,
-    /// The number and phase of the update in flight, `None` when none is:
-    /// whoever waits for a phase waits here instead of reading on a clock.
     phase: tokio::sync::watch::Sender<Option<(u64, Phase)>>,
-    /// Every phase an update entered, for the admin event log.
     transitions: tokio::sync::mpsc::UnboundedSender<Transition>,
-    /// The log's end, taken once by its reader.
     entered: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Transition>>>,
-    /// Every ask of an epoch update's target for room in its GPUs' quotas, for the leader to have
-    /// the serving engines make ([`Self::room_made`] responds to it).
     rooms: tokio::sync::mpsc::UnboundedSender<RoomWanted>,
-    /// The asks' end, taken once by the leader.
     asked: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<RoomWanted>>>,
-    /// The trace of convergence every input is recorded in, once one is attached
-    /// ([`Self::trace_to`]).
     trace: OnceLock<Arc<trace::Trace>>,
 }
 
 struct State {
+    core: core::Updater,
     processes: Processes,
-    update: Option<Update>,
-    /// The thresholds the update on trial is read against, from when it
-    /// began its trial.
+    payload: Option<ActivePayload>,
     trial: Option<Trial>,
-    /// The serving epoch's steps against their baseline while an epoch
-    /// update's target prepares.
     transfers: Option<Arc<Mutex<StepTime>>>,
-    /// What the last update that ended reported, which the status keeps.
     last: Option<UpdateReport>,
-    /// The targets a rollback marked unavailable, by their digest.
     unavailable: BTreeMap<String, Unavailable>,
-    /// Epochs an update dropped whose storage the next claim retires.
-    retire: Vec<u64>,
-    /// How the last updates ended, by number, oldest first: what a follower
-    /// of one reads once the slot is free, or taken by the next update.
-    ended: std::collections::VecDeque<(u64, Phase)>,
 }
 
-/// How many ended updates the updater remembers the final phase of: more
-/// than can end before the follower of the first reads it.
-const ENDED_KEPT: usize = 16;
-
-/// What is left to publish of an update that ended: its number, its report, the phases it
-/// entered since they were last published and its targets' asks for room.
-type Ended = (u64, UpdateReport, Vec<Phase>, Vec<RoomWanted>);
+/// Notifications accumulated during one [`Updater::drive`] call.
+struct Driven {
+    entered: Vec<(u64, Phase)>,
+    rooms: Vec<RoomWanted>,
+    ended: Option<(u64, UpdateReport)>,
+    refused_in_progress: bool,
+}
 
 impl State {
     /// `report` with what the update's trial and transfers read.
@@ -204,6 +176,13 @@ impl State {
             transfers: self.transfers.as_ref().map(|steps| *service::lock(steps)),
             ..report
         }
+    }
+
+    fn build_fallback(&self) -> Option<String> {
+        self.payload
+            .as_ref()
+            .and_then(|p| p.epoch_record.as_ref())
+            .map(|r| r.config.executable.clone())
     }
 }
 
@@ -223,15 +202,15 @@ impl Updater {
         Self {
             epochs,
             deployment: processes.deployment().to_owned(),
+            origin: Instant::now(),
             state: Mutex::new(State {
+                core: core::Updater::new(),
                 processes,
-                update: None,
+                payload: None,
                 trial: None,
                 transfers: None,
                 last: None,
                 unavailable: BTreeMap::new(),
-                retire: Vec::new(),
-                ended: std::collections::VecDeque::new(),
             }),
             phase: tokio::sync::watch::Sender::new(None),
             transitions,
@@ -256,22 +235,318 @@ impl Updater {
         Some((updater, epochs, awake))
     }
 
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Syncs the daemon's [`Epochs`] table into `state.core` so generation updates know which
+    /// epochs are recorded.
+    fn sync_epochs(&self, state: &mut State) {
+        for (epoch, record) in self.epochs.records() {
+            state.core.record_epoch(
+                epoch,
+                core::EpochRecord {
+                    status: epoch_state_to_status(record.status),
+                    modules: trace::config_name(&record.config),
+                    previous: record.previous.as_ref().map(trace::config_name),
+                    generation: record.generation,
+                },
+            );
+        }
+    }
+
+    /// Feeds `input` into [`uniserve_core::updater::Updater`] and executes every emitted output in
+    /// order, feeding synchronous RPC replies back until the machine quiesces.
+    fn drive(&self, state: &mut State, input: core::Input, now_ns: u64) -> Driven {
+        let mut driven = Driven {
+            entered: Vec::new(),
+            rooms: Vec::new(),
+            ended: None,
+            refused_in_progress: false,
+        };
+        state.core.take(input);
+        while let Some(output) = state.core.next() {
+            match output {
+                core::Output::Adopt {
+                    host,
+                    group,
+                    rank,
+                    launch,
+                } => {
+                    state.processes.adopt(&host, &group, rank, launch);
+                }
+                core::Output::CopySource { host } => {
+                    let reply = match state
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.target.engine.package.as_ref())
+                    {
+                        Some(package) => match state.processes.copy_source(&host, package) {
+                            Ok(()) => core::EffectReply::SourceCopied {
+                                ok: true,
+                                reason: String::new(),
+                            },
+                            Err(reason) => core::EffectReply::SourceCopied { ok: false, reason },
+                        },
+                        None => core::EffectReply::SourceCopied {
+                            ok: true,
+                            reason: String::new(),
+                        },
+                    };
+                    state.core.take(core::Input::EffectReply(reply));
+                }
+                core::Output::Spawn {
+                    index,
+                    host,
+                    group,
+                    rank,
+                    launch,
+                } => {
+                    let reply = match state
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.launches.get(index))
+                    {
+                        Some((args, inherit)) => {
+                            let spawn = Spawn {
+                                host,
+                                group,
+                                rank,
+                                generation: launch,
+                                inherit: inherit.clone(),
+                                launch: Vec::new(),
+                            };
+                            match state.processes.spawn(spawn, args) {
+                                Ok(_pid) => core::EffectReply::Spawned {
+                                    ok: true,
+                                    reason: String::new(),
+                                },
+                                Err(reason) => core::EffectReply::Spawned { ok: false, reason },
+                            }
+                        }
+                        None => core::EffectReply::Spawned {
+                            ok: false,
+                            reason: format!("missing launch descriptor for index {index}"),
+                        },
+                    };
+                    state.core.take(core::Input::EffectReply(reply));
+                }
+                core::Output::Command {
+                    host,
+                    launch,
+                    command,
+                } => {
+                    let target = state.payload.as_ref().map(|p| &p.target);
+                    let proto_cmd = command_from_core(command, target);
+                    state.processes.command(&host, launch, proto_cmd);
+                }
+                core::Output::Stop { group, launch } => {
+                    state.processes.stop(&group, Some(launch));
+                }
+                core::Output::Serve { epoch } => {
+                    state.processes.serve(epoch);
+                }
+                core::Output::Claim {
+                    host,
+                    epoch,
+                    scopes,
+                    retire,
+                    release,
+                } => {
+                    let proto_scopes: Vec<process::Scope> =
+                        scopes.iter().map(scope_from_core).collect();
+                    let proto_release: Vec<process::Scope> =
+                        release.iter().map(scope_from_core).collect();
+                    let reply = match state.processes.claim(
+                        &host,
+                        epoch,
+                        &proto_scopes,
+                        &retire,
+                        &proto_release,
+                    ) {
+                        Ok(()) => core::EffectReply::Claimed {
+                            ok: true,
+                            reason: String::new(),
+                        },
+                        Err(reason) => core::EffectReply::Claimed { ok: false, reason },
+                    };
+                    state.core.take(core::Input::EffectReply(reply));
+                }
+                core::Output::Publish { host, epoch } => {
+                    if let Err(reason) = state.processes.publish(&host, &[epoch]) {
+                        tracing::error!(
+                            epoch,
+                            host,
+                            %reason,
+                            "a node that claimed the committed epoch did not publish it"
+                        );
+                    }
+                }
+                core::Output::KeepWeights {
+                    host,
+                    epoch,
+                    to_host,
+                } => {
+                    let reply = match state.processes.keep_weights(&host, epoch, to_host) {
+                        Ok(kept) => core::EffectReply::WeightsKept {
+                            host,
+                            moved_bytes: kept.moved_bytes,
+                            refused: kept.refused,
+                            error: None,
+                        },
+                        Err(reason) => core::EffectReply::WeightsKept {
+                            host,
+                            moved_bytes: 0,
+                            refused: String::new(),
+                            error: Some(reason),
+                        },
+                    };
+                    state.core.take(core::Input::EffectReply(reply));
+                }
+                core::Output::AskRoom(req) => {
+                    state.processes.note(|| {
+                        json!({"k": "room_wanted", "launch": req.launch, "id": req.id})
+                    });
+                    driven.rooms.push(req.into());
+                }
+                core::Output::StageEntered { update, stage } => {
+                    driven.entered.push((update, stage_to_phase(stage)));
+                }
+                core::Output::EpochSwitched { epoch } => {
+                    if let Some(target_engine) =
+                        state.payload.as_ref().map(|p| p.target.engine.clone())
+                        && let Some(id) = self
+                            .epochs
+                            .recorded(epoch)
+                            .or_else(|| state.payload.as_ref().map(|p| p.serving))
+                    {
+                        self.epochs.switched(id, target_engine);
+                    }
+                }
+                core::Output::EpochCommitted { epoch } => {
+                    if let Some(id) = self
+                        .epochs
+                        .recorded(epoch)
+                        .or_else(|| state.payload.as_ref().map(|p| p.serving))
+                    {
+                        self.epochs.committed(id);
+                    }
+                }
+                core::Output::EpochRolledBack { epoch } => {
+                    if let Some(id) = self
+                        .epochs
+                        .recorded(epoch)
+                        .or_else(|| state.payload.as_ref().map(|p| p.serving))
+                    {
+                        self.epochs.rolled_back(id);
+                    }
+                }
+                core::Output::EpochRecorded {
+                    epoch,
+                    status,
+                    generation,
+                    build,
+                } => {
+                    if let Some(payload) = state.payload.as_mut()
+                        && let Some(record) = payload.epoch_record.as_mut()
+                    {
+                        record.status = epoch_status_to_state(status);
+                        if generation.is_some() {
+                            record.generation = generation;
+                        }
+                        if let Some(executable) = build {
+                            record.config.executable = executable;
+                        }
+                        self.epochs.record(epoch, record.clone());
+                    }
+                }
+                core::Output::UpdateEnded {
+                    number,
+                    unavailable,
+                    snapshot,
+                    ..
+                } => {
+                    let base = snapshot_to_report(&snapshot, now_ns, state.build_fallback());
+                    let report = state.completed(base);
+                    if let Some(mark) = unavailable {
+                        let at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+                        state.unavailable.insert(
+                            mark.digest.clone(),
+                            Unavailable {
+                                digest: mark.digest,
+                                epoch: mark.epoch,
+                                reason: mark.reason,
+                                at,
+                            },
+                        );
+                    }
+                    state.last = Some(report.clone());
+                    state.payload = None;
+                    state.trial = None;
+                    state.transfers = None;
+                    driven.ended = Some((number, report));
+                }
+                core::Output::RefusedInProgress => {
+                    driven.refused_in_progress = true;
+                }
+            }
+        }
+        driven
+    }
+
+    /// Publishes phase transitions, room requests, and watch updates collected by [`Self::drive`].
+    fn publish(&self, state: &State, driven: Driven, now_ns: u64) {
+        for wanted in driven.rooms {
+            let _ = self.rooms.send(wanted);
+        }
+        if let Some((number, report)) = driven.ended {
+            for (_, phase) in driven.entered {
+                let _ = self.transitions.send(Transition {
+                    update: number,
+                    phase,
+                    report: UpdateReport {
+                        phase,
+                        ..report.clone()
+                    },
+                });
+            }
+            self.phase.send_replace(None);
+            return;
+        }
+        let Some(snap) = state.core.snapshot() else {
+            return;
+        };
+        let report = state.completed(snapshot_to_report(&snap, now_ns, state.build_fallback()));
+        for (update, phase) in driven.entered {
+            let _ = self.transitions.send(Transition {
+                update,
+                phase,
+                report: UpdateReport {
+                    phase,
+                    ..report.clone()
+                },
+            });
+        }
+        self.phase
+            .send_replace(Some((snap.number, stage_to_phase(snap.stage))));
+    }
+
     /// Records every input from now on in `trace`, starting with the state the updater is in; a
     /// trace attached already stays.
     pub(crate) fn trace_to(&self, trace: Arc<trace::Trace>) {
         let mut state = self.lock();
         if self.trace.set(trace).is_ok() {
             state.processes.journal();
-            self.record(&mut state, serde_json::json!({"k": "open"}));
+            self.record(&mut state, json!({"k": "open"}));
         }
     }
 
     /// The updater in the terms of the convergence model (`tools/verification/convergence`, the
-    /// state `d` of `Updater.tla` without the revisions): the update in flight (`null` for
-    /// none), how the last updates ended, the marks of rolled-back targets, the epochs waiting to
-    /// be retired, whether a trial reads thresholds, and the epoch records.
-    fn model(&self, state: &State) -> serde_json::Value {
-        let records: serde_json::Map<String, serde_json::Value> = self
+    /// state `d` of `Updater.tla` without the revisions).
+    fn model(&self, state: &State) -> Value {
+        let records: serde_json::Map<String, Value> = self
             .epochs
             .records()
             .into_iter()
@@ -286,7 +561,7 @@ impl Updater {
                     proto::admin::EpochState::Trial => "trial",
                     proto::admin::EpochState::Released => "released",
                 };
-                let fields = serde_json::json!({
+                let fields = json!({
                     "status": status,
                     "mods": trace::config_name(&record.config),
                     "prev": previous,
@@ -295,33 +570,41 @@ impl Updater {
                 (epoch.to_string(), fields)
             })
             .collect();
-        let mut retire = state.retire.clone();
+        let mut retire = state.core.retiring().to_vec();
         retire.sort_unstable();
         retire.dedup();
-        serde_json::json!({
-            "active": state.update.is_some(),
-            "u": state.update.as_ref().map(Update::model),
+        let u = state.core.active_model().as_ref().map(active_model_json);
+        json!({
+            "active": state.core.is_active(),
+            "u": u,
             "ended": state
-                .ended
+                .core
+                .ended_updates()
                 .iter()
-                .map(|(number, phase)| serde_json::json!([number, phase.name()]))
+                .map(|(number, stage)| json!([number, stage.name()]))
                 .collect::<Vec<_>>(),
-            "unavailable": state.unavailable.keys().collect::<Vec<_>>(),
+            "unavailable": state.core.unavailable_marks().keys().collect::<Vec<_>>(),
             "retire": retire,
             "recs": records,
-            "trial": state.trial.is_some(),
+            "trial": state.core.trial_observing(),
         })
     }
 
     /// Records `input` in the trace with what was sent since the last record and the state the
     /// updater is in, and goes on recording what is sent; nothing without a trace.
-    fn record(&self, state: &mut State, input: serde_json::Value) {
+    fn record(&self, state: &mut State, input: Value) {
         let Some(trace) = self.trace.get() else {
             return;
         };
         let out = state.processes.sent();
         state.processes.journal();
-        trace.record(&serde_json::json!({"input": input, "out": out, "daemon": self.model(state)}));
+        trace.record(&json!({"input": input, "out": out, "daemon": self.model(state)}));
+    }
+
+    /// Structural invariant check of the underlying core machine (used by verification enumeration).
+    #[cfg(test)]
+    pub(crate) fn check_invariants(&self) -> Result<(), String> {
+        self.lock().core.check()
     }
 
     /// The deployment's name, which names it at every node's daemon and servers.
@@ -329,8 +612,7 @@ impl Updater {
         &self.deployment
     }
 
-    /// The phases updates enter, for the one reader that logs them; `None`
-    /// once taken.
+    /// The phases updates enter, for the one reader that logs them; `None` once taken.
     pub(crate) fn transitions(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Transition>> {
         service::lock(&self.entered).take()
     }
@@ -341,25 +623,40 @@ impl Updater {
         service::lock(&self.asked).take()
     }
 
-    /// Responds with `wanted`: the serving engines made its room, or `made` states why they could not,
-    /// which abandons the update. Nothing is responded to for an update that ended meanwhile, whose
-    /// target was stopped.
+    /// Responds with `wanted`: the serving engines made its room, or `made` states why they could
+    /// not, which abandons the update.
     pub(crate) fn room_made(&self, wanted: &RoomWanted, made: Result<(), String>) {
         let mut state = self.lock();
-        let input = serde_json::json!({
-            "k": "room_made", "n": wanted.update, "host": wanted.host, "launch": wanted.launch,
-            "id": wanted.id, "ok": made.is_ok(),
+        let now_ns = self.now_ns();
+        let input_json = json!({
+            "k": "room_made",
+            "n": wanted.update,
+            "host": wanted.host,
+            "launch": wanted.launch,
+            "id": wanted.id,
+            "ok": made.is_ok(),
         });
-        let State {
-            processes, update, ..
-        } = &mut *state;
-        if let Some(update) = update
-            .as_mut()
-            .filter(|update| update.number() == wanted.update)
-        {
-            update.room_made(processes, wanted, made);
-        }
-        self.settle(&mut state, input);
+        let devices_desc = wanted
+            .devices
+            .iter()
+            .map(|(gpu, bytes)| format!("{bytes} bytes on {}", storage::protocol::gpu_name(gpu)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let driven = self.drive(
+            &mut state,
+            core::Input::RoomMade {
+                update: wanted.update,
+                host: wanted.host.clone(),
+                launch: wanted.launch,
+                id: wanted.id,
+                devices_desc,
+                made,
+                now_ns,
+            },
+            now_ns,
+        );
+        self.record(&mut state, input_json);
+        self.publish(&state, driven, now_ns);
     }
 
     /// The number and phase of the update in flight, as they change.
@@ -372,331 +669,258 @@ impl Updater {
         *self.phase.borrow()
     }
 
-    /// The phase of update `number`: where it is while it is in flight, and
-    /// how it ended afterwards; `None` for an update the updater never ran or
-    /// no longer remembers.
+    /// The phase of update `number`: where it is while it is in flight, and how it ended
+    /// afterwards; `None` for an update the updater never ran or no longer remembers.
     pub(crate) fn phase_of(&self, number: u64) -> Option<Phase> {
-        let state = self.lock();
-        match state.update.as_ref() {
-            Some(update) if update.number() == number => Some(update.phase()),
-            _ => state
-                .ended
-                .iter()
-                .rev()
-                .find(|(ended, _)| *ended == number)
-                .map(|(_, phase)| *phase),
-        }
+        self.lock().core.stage_of(number).map(stage_to_phase)
     }
 
-    /// Starts `update`: its `Preparing` begins, and its acknowledgements
-    /// arrive through [`Self::advance`].
-    ///
-    /// # Errors
-    ///
-    /// `UpdateError::InProgress` while another update is in flight: one
-    /// update runs at a time, so an effect has one cause.
-    pub(crate) fn apply(&self, mut update: Update) -> Result<UpdateReport, UpdateError> {
+    /// Starts `update`: its `Preparing` begins, and its acknowledgements arrive through
+    /// [`Self::advance`].
+    pub(crate) fn apply(&self, update: Update) -> Result<UpdateReport, UpdateError> {
         let mut state = self.lock();
-        if state.update.is_some() {
+        if state.core.is_active() {
             return Err(UpdateError::InProgress);
         }
+        self.sync_epochs(&mut state);
         state.trial = None;
         state.transfers = None;
-        // The epoch form retires with its first claim what earlier updates dropped.
-        update.take_retire(&mut state.retire);
-        let mut input = update.model();
-        if let Some(fields) = input.as_object_mut() {
-            fields.insert("k".to_owned(), serde_json::json!("apply"));
+        let now_ns = self.now_ns();
+        let (spec, payload, input_json) = update.into_core(state.core.retiring());
+        state.payload = Some(payload);
+        let driven = self.drive(&mut state, core::Input::Apply { spec, now_ns }, now_ns);
+        if driven.refused_in_progress {
+            state.payload = None;
+            return Err(UpdateError::InProgress);
         }
-        update.start(&mut state.processes);
-        let report = update.report();
-        state.update = Some(update);
-        self.settle(&mut state, input);
+        let report = driven
+            .ended
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .or_else(|| {
+                state
+                    .core
+                    .snapshot()
+                    .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
+            })
+            .ok_or(UpdateError::InProgress)?;
+        self.record(&mut state, input_json);
+        self.publish(&state, driven, now_ns);
         Ok(report)
     }
 
     /// Takes the engines' reports and advances the update in flight.
-    ///
-    /// Called by the thread the leader service wakes; with no update the
-    /// reports are still drained, so they cannot grow.
     pub(crate) fn advance(&self) {
         let mut state = self.lock();
-        let State {
-            processes, update, ..
-        } = &mut *state;
-        let events = processes.events();
-        let input = (!events.is_empty()).then(|| {
-            serde_json::json!({
+        let now_ns = self.now_ns();
+        let events = state.processes.events();
+        let input_json = (!events.is_empty()).then(|| {
+            json!({
                 "k": "advance",
                 "events": events.iter().map(trace_event).collect::<Vec<_>>(),
             })
         });
-        match update.as_mut() {
-            Some(update) => update.advance(processes, events),
-            // A start that asks for room with no update in flight is no target beside a serving
-            // epoch: it is told no room is made, and fails as it would for want of room.
-            None => {
-                for event in events {
-                    if let crate::supervision::processes::Event::Report {
-                        host,
-                        generation,
-                        report,
-                    } = &event
-                    {
-                        update::refuse_room(
-                            processes,
-                            (host, *generation, report),
-                            "no epoch update prepares this engine",
-                        );
-                    }
-                }
-            }
+        let core_events: Vec<core::EngineEvent> =
+            events.into_iter().filter_map(event_to_core).collect();
+        let driven = self.drive(
+            &mut state,
+            core::Input::Events {
+                events: core_events,
+                now_ns,
+            },
+            now_ns,
+        );
+        if let Some(input_json) = input_json {
+            self.record(&mut state, input_json);
         }
-        match input {
-            Some(input) => self.settle(&mut state, input),
-            None => self.publish(&mut state),
-        }
+        self.publish(&state, driven, now_ns);
     }
 
-    /// Frees the slot of an update that ended (its report stays as the last update's, a rollback
-    /// marks its target unavailable, and the epochs it dropped wait for the next claim), records
-    /// `input` in the trace, and publishes the phases the update entered.
-    fn settle(&self, state: &mut State, input: serde_json::Value) {
-        let ended = self.free(state);
-        self.record(state, input);
-        if let Some(ended) = ended {
-            self.publish_ended(ended);
-        } else {
-            self.publish(state);
-        }
-    }
-
-    /// Publishes the phases the update in flight entered.
-    fn publish(&self, state: &mut State) {
-        let Some(update) = state.update.as_mut() else {
-            return;
-        };
-        let PendingUpdate { entered, rooms } = update.drain_pending();
-        for wanted in rooms {
-            // The leader's reader ends only with the daemon, whose updates end with it.
-            let _ = self.rooms.send(wanted);
-        }
-        let (number, phase) = (update.number(), update.phase());
-        let report = update.report();
-        let report = state.completed(report);
-        for phase in entered {
-            let _ = self.transitions.send(Transition {
-                update: number,
-                phase,
-                report: UpdateReport {
-                    phase,
-                    ..report.clone()
-                },
-            });
-        }
-        self.phase.send_replace(Some((number, phase)));
-    }
-
-    /// Publishes the phases an update entered up to its end, which `free` took from it.
-    fn publish_ended(&self, (number, report, entered, rooms): Ended) {
-        for wanted in rooms {
-            let _ = self.rooms.send(wanted);
-        }
-        for phase in entered {
-            let _ = self.transitions.send(Transition {
-                update: number,
-                phase,
-                report: UpdateReport {
-                    phase,
-                    ..report.clone()
-                },
-            });
-        }
-        self.phase.send_replace(None);
-    }
-
-    /// Frees the slot of the update in flight once it ended, and returns what is left to publish
-    /// of it; `None` while it runs, or when none is in flight.
-    fn free(&self, state: &mut State) -> Option<Ended> {
-        let phase = state.update.as_ref()?.phase();
-        if !phase.ended() {
-            return None;
-        }
-        let FinishedUpdate {
-            number,
-            phase,
-            report,
-            entered,
-            rooms,
-            unavailable,
-            retire,
-        } = state.update.take()?.finish();
-        let report = state.completed(report);
-        if let Some(mark) = unavailable {
-            state.unavailable.insert(mark.digest.clone(), mark);
-        }
-        state.retire.extend(retire);
-        if state.ended.len() == ENDED_KEPT {
-            state.ended.pop_front();
-        }
-        state.ended.push_back((number, phase));
-        state.last = Some(report.clone());
-        state.trial = None;
-        state.transfers = None;
-        Some((number, report, entered, rooms))
-    }
-
-    /// Commits the update in flight, and returns it as it stands; `None` when
-    /// no update is there to commit.
+    /// Commits the update in flight, and returns it as it stands; `None` when no update is there
+    /// to commit.
+    #[cfg(test)]
     pub(crate) fn commit(&self) -> Option<UpdateReport> {
         let mut state = self.lock();
-        let State {
-            processes, update, ..
-        } = &mut *state;
-        let update = update.as_mut()?;
-        if !update.commit(processes) {
+        if !state.core.can_commit() {
             return None;
         }
-        let report = update.report();
-        self.settle(&mut state, serde_json::json!({"k": "commit"}));
+        let now_ns = self.now_ns();
+        let driven = self.drive(&mut state, core::Input::Commit { now_ns }, now_ns);
+        let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
+            state
+                .core
+                .snapshot()
+                .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
+        })?;
+        self.record(&mut state, json!({"k": "commit"}));
+        self.publish(&state, driven, now_ns);
         Some(report)
     }
 
-    /// Rolls the update in flight back with `failure` as its reason, and returns it as it
-    /// stands; `None` when no update is in flight.
+    /// Rolls the update in flight back with `failure` as its reason, and returns it as it stands;
+    /// `None` when no update is in flight.
     pub(crate) fn rollback(&self, failure: Failure) -> Option<UpdateReport> {
         let mut state = self.lock();
-        let State {
-            processes, update, ..
-        } = &mut *state;
-        let update = update.as_mut()?;
-        update.rollback(processes, failure);
-        let report = update.report();
-        self.settle(&mut state, serde_json::json!({"k": "rollback"}));
+        if !state.core.is_active() {
+            return None;
+        }
+        let now_ns = self.now_ns();
+        let driven = self.drive(
+            &mut state,
+            core::Input::Rollback {
+                failure: failure_to_core(failure),
+                now_ns,
+            },
+            now_ns,
+        );
+        let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
+            state
+                .core
+                .snapshot()
+                .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
+        })?;
+        self.record(&mut state, json!({"k": "rollback"}));
+        self.publish(&state, driven, now_ns);
         Some(report)
     }
 
-    /// Reads the thresholds of update `number` once, `counts` being the
-    /// requests counted now: a threshold passed rolls the update back, with
-    /// the threshold as its failure, which this returns. Nothing is read
-    /// unless the update stands on trial, so the status keeps the reading
-    /// that decided a rollback, and a reading cannot decide an update that a
-    /// commit or a rollback already ended.
+    /// Reads the thresholds of update `number` once, `counts` being the requests counted now: a
+    /// threshold passed rolls the update back, with the threshold as its failure, which this
+    /// returns.
     pub(crate) fn read_trial(&self, number: u64, counts: (u64, u64)) -> Option<Failure> {
         let mut state = self.lock();
-        let State {
-            processes,
-            update,
-            trial,
-            ..
-        } = &mut *state;
-        let update = update
-            .as_mut()
-            .filter(|update| update.number() == number && update.phase() == Phase::Trial)?;
-        let failure = trial.as_mut()?.read(counts)?;
-        update.rollback(processes, failure.clone());
-        self.settle(&mut state, serde_json::json!({"k": "threshold"}));
+        if state.core.in_flight() != Some((number, core::Stage::Trial)) {
+            return None;
+        }
+        let failure = state.trial.as_mut()?.read(counts)?;
+        let now_ns = self.now_ns();
+        let driven = self.drive(
+            &mut state,
+            core::Input::ThresholdFailed {
+                update: number,
+                failure: failure_to_core(failure.clone()),
+                now_ns,
+            },
+            now_ns,
+        );
+        self.record(&mut state, json!({"k": "threshold"}));
+        self.publish(&state, driven, now_ns);
         Some(failure)
     }
 
     /// When update `number`'s trial ends and it commits by itself, while it stands on trial.
     pub(crate) fn ends(&self, number: u64) -> Option<Instant> {
-        self.lock()
-            .update
-            .as_ref()
-            .filter(|update| update.number() == number)
-            .and_then(Update::ends)
+        let ends_ns = self.lock().core.trial_ends_ns(number)?;
+        self.origin.checked_add(Duration::from_nanos(ends_ns))
     }
 
-    /// Commits update `number` once its trial reached its end with nothing rolling it back: a
-    /// fault and every threshold the operator set roll a trial back before its end, so a trial
-    /// that reached it stands.
+    /// Commits update `number` once its trial reached its end with nothing rolling it back.
     pub(crate) fn conclude(&self, number: u64) {
-        if self.ends(number).is_some_and(|ends| ends <= Instant::now()) {
-            self.commit();
+        let mut state = self.lock();
+        let now_ns = self.now_ns();
+        if !state
+            .core
+            .trial_ends_ns(number)
+            .is_some_and(|ends_ns| ends_ns <= now_ns)
+        {
+            return;
         }
+        let driven = self.drive(&mut state, core::Input::Tick { now_ns }, now_ns);
+        self.record(&mut state, json!({"k": "commit"}));
+        self.publish(&state, driven, now_ns);
     }
 
-    /// The trial `begin` makes, given when the update's switch began (what
-    /// its baselines end at), decides the update in flight from now on, and
-    /// the status reports it. A trial begins when the switch ended
-    /// (`specs/updates.md` §3.7): `false`, and nothing begins, unless the
-    /// update in flight stands on trial, which its switch led to.
+    /// The trial `begin` makes, given when the update's switch began, decides the update in flight
+    /// from now on, and the status reports it.
     pub(crate) fn begin_trial(&self, begin: impl FnOnce(Instant) -> Trial) -> bool {
         let mut state = self.lock();
-        let Some(switch) = state
-            .update
-            .as_ref()
-            .filter(|update| update.phase() == Phase::Trial)
-            .and_then(Update::switch_began)
-        else {
+        let Some(switch_ns) = state.core.trial_switch_began_ns() else {
             return false;
         };
+        let switch = self
+            .origin
+            .checked_add(Duration::from_nanos(switch_ns))
+            .unwrap_or(self.origin);
         state.trial = Some(begin(switch));
-        self.record(&mut state, serde_json::json!({"k": "begin_trial"}));
+        state.core.take(core::Input::BeginTrial);
+        self.record(&mut state, json!({"k": "begin_trial"}));
         true
     }
 
-    /// Takes `retire` as epochs earlier updates dropped, which the next epoch update's first
-    /// claim retires.
+    /// Takes `retire` as epochs earlier updates dropped, which the next epoch update's first claim
+    /// retires.
     #[cfg(test)]
     pub(crate) fn seed_retire(&self, retire: &[u64]) {
-        self.lock().retire.extend_from_slice(retire);
+        self.lock().core.seed_retire(retire);
     }
 
     /// The epochs earlier updates dropped whose storage the next epoch update's first claim
     /// retires.
     #[cfg(test)]
     pub(crate) fn retiring(&self) -> Vec<u64> {
-        self.lock().retire.clone()
+        self.lock().core.retiring().to_vec()
     }
 
-    /// `steps` holds the serving epoch's steps against their baseline while
-    /// the target prepares, which the status reports.
+    /// `steps` holds the serving epoch's steps against their baseline while the target prepares,
+    /// which the status reports.
     pub(crate) fn watch_transfers(&self, steps: Arc<Mutex<StepTime>>) {
         self.lock().transfers = Some(steps);
     }
 
-    /// The launch generations of the previous epoch's engines that have to
-    /// start again for the rollback in flight.
+    /// The launch generations of the previous epoch's engines that have to start again for the
+    /// rollback in flight.
     pub(crate) fn relaunch_due(&self) -> BTreeSet<u64> {
         self.lock()
-            .update
-            .as_ref()
-            .map(Update::relaunch_due)
+            .core
+            .snapshot()
+            .map(|s| s.relaunch_due)
             .unwrap_or_default()
     }
 
-    /// The previous epoch's engine of launch generation `previous` serves
-    /// again at launch generation `launch`, which its owner started it at.
+    /// The previous epoch's engine of launch generation `previous` serves again at launch
+    /// generation `launch`, which its owner started it at.
     pub(crate) fn relaunched(&self, previous: u64, launch: u64) {
         let mut state = self.lock();
-        let State {
-            processes, update, ..
-        } = &mut *state;
-        if let Some(update) = update.as_mut() {
-            update.relaunched(processes, previous, launch);
-        }
-        let input = serde_json::json!({"k": "relaunched", "previous": previous, "launch": launch});
-        self.settle(&mut state, input);
+        let now_ns = self.now_ns();
+        let driven = self.drive(
+            &mut state,
+            core::Input::Relaunched {
+                previous,
+                launch,
+                now_ns,
+            },
+            now_ns,
+        );
+        self.record(
+            &mut state,
+            json!({"k": "relaunched", "previous": previous, "launch": launch}),
+        );
+        self.publish(&state, driven, now_ns);
     }
 
-    /// Promotes the parked engine of launch generation `generation` on
-    /// `host`, a standby whose failure domain was lost: no engine drains
-    /// beside it, and its `Serving` arrives on its own links.
+    /// Promotes the parked engine of launch generation `generation` on `host`, a standby whose
+    /// failure domain was lost.
     pub(crate) fn promote(&self, host: &str, group: &str, rank: u32, generation: u64) {
         let mut state = self.lock();
-        state.processes.adopt(host, group, rank, generation);
-        // A standby's promotion keeps the requests' state and grows into no other layout.
-        state
-            .processes
-            .command(host, generation, update::promote(false, false));
-        let input = serde_json::json!({"k": "promote", "host": host, "launch": generation});
-        self.record(&mut state, input);
+        let now_ns = self.now_ns();
+        let driven = self.drive(
+            &mut state,
+            core::Input::PromoteStandby {
+                host: host.to_owned(),
+                group: group.to_owned(),
+                rank,
+                launch: generation,
+            },
+            now_ns,
+        );
+        self.record(
+            &mut state,
+            json!({"k": "promote", "host": host, "launch": generation}),
+        );
+        self.publish(&state, driven, now_ns);
     }
 
-    /// Why `target` may not be applied without `force`: a rollback marked it
-    /// unavailable.
+    /// Why `target` may not be applied without `force`: a rollback marked it unavailable.
     pub(crate) fn unavailable(&self, target: &Epoch) -> Option<Unavailable> {
         self.lock().unavailable.get(&target_digest(target)).cloned()
     }
@@ -709,17 +933,31 @@ impl Updater {
     /// Takes over the marks of the daemon a hot restart replaced.
     pub(crate) fn adopt_unavailable(&self, marks: Vec<Unavailable>) {
         let mut state = self.lock();
+        let mut core_marks = Vec::with_capacity(marks.len());
         for mark in marks {
+            core_marks.push(core::UnavailableMark {
+                digest: mark.digest.clone(),
+                epoch: mark.epoch,
+                reason: mark.reason.clone(),
+                at_ns: 0,
+            });
             state.unavailable.insert(mark.digest.clone(), mark);
         }
+        state.core.adopt_unavailable(core_marks);
     }
 
-    /// The update as the status reports it: the one in flight, else the one
-    /// that ended last.
+    /// The update as the status reports it: the one in flight, else the one that ended last.
     pub(crate) fn status(&self) -> Option<UpdateReport> {
         let state = self.lock();
-        match state.update.as_ref() {
-            Some(update) => Some(state.completed(update.report())),
+        match state.core.snapshot() {
+            Some(snap) => {
+                let now_ns = self.now_ns();
+                Some(state.completed(snapshot_to_report(
+                    &snap,
+                    now_ns,
+                    state.build_fallback(),
+                )))
+            }
             None => state.last.clone(),
         }
     }

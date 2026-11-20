@@ -11,9 +11,11 @@
 //! sampling position counts its draws: one for the prompt's token and one per decode, none for a
 //! verification (SD §7.2 "Sampling address").
 
-use engine::batch::cache::CacheGroupKind;
+use std::borrow::Cow;
+
+use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::request_sampling_key;
-use engine::batch::{Batch, DraftWork, NewSlot, Phase, Row, StateCopy, Variant, VisionRows};
+use engine::batch::{Batch, DraftWork, NewSlot, Row, StateCopy, StepMode, VisionRows};
 use proto::module::commit::{COMMIT_FIELDS, column, mode};
 use proto::request::{GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
@@ -110,7 +112,7 @@ fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_commit() {
     let tuned = harness.submit(tuned(2, 10, 2));
     harness.run_until(10, |harness| !harness.batches().is_empty());
     let batch = harness.batches().remove(0);
-    assert_eq!(batch.phase, Phase::Prefill);
+    assert_eq!(batch.function, "prefill");
     assert_eq!(batch.requests, [plain, tuned]);
 
     let columns = &batch.columns;
@@ -125,7 +127,7 @@ fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_commit() {
 
     let row = |slot, rows| Row {
         slot,
-        kind: Phase::Prefill,
+        function: Cow::Borrowed("prefill"),
         cache_group: 0,
         rows,
     };
@@ -184,7 +186,7 @@ fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_commit() {
     // A drawing row makes the batch a drawing one; the columns no row needs stay empty.
     assert_eq!(batch.shape.rows, 2);
     assert_eq!(batch.shape.tokens, 16);
-    assert_eq!(batch.shape.variant, Variant::PrefillOutput);
+    assert_eq!(batch.shape.mode, StepMode::PREFILL_OUTPUT);
     assert!(columns.banned.is_empty() && columns.biased.is_empty());
     assert!(columns.targets.is_empty() && columns.vision.is_empty());
     assert!(columns.checkpoints.is_empty() && columns.state_copies.is_empty());
@@ -203,8 +205,8 @@ fn a_decode_row_reads_its_last_token_and_advances_its_slot_by_one() {
     let tuned = harness.submit(tuned(2, 10, 3));
     harness.settle(100);
 
-    let prefill = harness.batches_of_phase(plain, Phase::Prefill).remove(0);
-    let batch = harness.batches_of_phase(plain, Phase::Decode).remove(0);
+    let prefill = harness.batches_of_function(plain, "prefill").remove(0);
+    let batch = harness.batches_of_function(plain, "decode").remove(0);
     assert_eq!(batch.requests, [plain, tuned]);
     let columns = &batch.columns;
     let rows = &columns.rows;
@@ -217,7 +219,7 @@ fn a_decode_row_reads_its_last_token_and_advances_its_slot_by_one() {
         .collect();
     let row = |slot, rows| Row {
         slot,
-        kind: Phase::Decode,
+        function: Cow::Borrowed("decode"),
         cache_group: 0,
         rows,
     };
@@ -246,7 +248,7 @@ fn a_decode_row_reads_its_last_token_and_advances_its_slot_by_one() {
         commit(slots[1], mode::DECODE, 1, 0, 0, 0, 0, true)
     );
     assert!(batch.new_slots.is_empty());
-    assert_eq!(batch.shape.variant, Variant::DecodeSampled);
+    assert_eq!(batch.shape.mode, StepMode::DECODE_SAMPLED);
 }
 
 /// A decode whose request has a call on the device reads its token as -1: the runner takes the
@@ -282,7 +284,7 @@ fn a_decode_behind_a_call_in_flight_reads_the_token_its_slot_sampled_last() {
 
     let mut pipelined = 0;
     for (batch, read) in &decodes {
-        assert_eq!(batch.phase, Phase::Decode);
+        assert_eq!(batch.function, "decode");
         let expected = read.map_or(-1, |token| token as i32);
         assert_eq!(batch.columns.input_ids, [expected]);
         pipelined += usize::from(read.is_none());
@@ -291,7 +293,7 @@ fn a_decode_behind_a_call_in_flight_reads_the_token_its_slot_sampled_last() {
     let written: Vec<i32> = harness
         .batches_of(id)
         .iter()
-        .filter(|batch| batch.phase == Phase::Decode)
+        .filter(|batch| batch.function == "decode")
         .map(|batch| batch.columns.rows.cache_positions[0])
         .collect();
     assert_eq!(written, (6..17).collect::<Vec<i32>>());
@@ -308,7 +310,7 @@ fn a_verification_row_carries_its_token_and_drafts_and_asks_for_proposals() {
     let id = harness.submit(token(1, 6, 12));
     harness.settle(200);
 
-    let verifications = harness.batches_of_phase(id, Phase::Verify);
+    let verifications = harness.batches_of_function(id, "verify");
     let batch = verifications
         .iter()
         .find(|batch| batch.columns.input_ids.len() == 3)
@@ -321,7 +323,7 @@ fn a_verification_row_carries_its_token_and_drafts_and_asks_for_proposals() {
         rows.calls,
         [Row {
             slot,
-            kind: Phase::Verify,
+            function: Cow::Borrowed("verify"),
             cache_group: 0,
             rows: 0..1
         }]
@@ -350,7 +352,7 @@ fn a_verification_row_carries_its_token_and_drafts_and_asks_for_proposals() {
         cells(batch, 0),
         commit(slot, mode::VERIFY, 0, 0, start, PROMPT_DRAW, start, false)
     );
-    assert_eq!(batch.shape.variant, Variant::VerifyGreedy);
+    assert_eq!(batch.shape.mode, StepMode::VERIFY_GREEDY);
     assert_eq!(batch.shape.tokens, 3);
 }
 
@@ -366,7 +368,7 @@ fn a_refill_row_reads_what_its_draft_cache_lacks_and_writes_no_cache() {
     let id = with_a_gap(&mut harness);
     harness.settle(200);
 
-    let refills = harness.batches_of_phase(id, Phase::Refill);
+    let refills = harness.batches_of_function(id, "refill");
     let Some(batch) = refills.first() else {
         panic!("no refill ran: {:?}", harness.batches_of(id));
     };
@@ -394,13 +396,13 @@ fn a_refill_row_reads_what_its_draft_cache_lacks_and_writes_no_cache() {
     assert_eq!(columns.input_ids, read);
     assert_eq!(proposals, 0);
     assert_eq!(lookahead, Some(context[end as usize]));
-    assert_eq!(rows.calls[0].kind, Phase::Refill);
+    assert_eq!(rows.calls[0].function, "refill");
     assert!(rows.cache_positions.iter().all(|position| *position == -1));
     assert_eq!(rows.logits_rows, [-1]);
     assert_eq!(cell(batch, column::MODE, 0), mode::CACHE);
     assert_eq!(cell(batch, column::TASK, 0), -1);
     assert_eq!(cell(batch, column::CACHE_LENGTH, 0), i64::from(end));
-    assert_eq!(batch.shape.variant, Variant::PrefillWrite);
+    assert_eq!(batch.shape.mode, StepMode::PREFILL_WRITE);
 }
 
 /// An image block in a prefill row is named in the batch's vision rows: the token of the batch
@@ -413,7 +415,7 @@ fn an_image_block_is_named_in_the_vision_rows_of_its_prefill() {
     let chat = harness.submit(chat_image(1, 8, 6, 2));
     harness.settle(100);
 
-    let batch = harness.batches_of_phase(chat, Phase::Prefill).remove(0);
+    let batch = harness.batches_of_function(chat, "prefill").remove(0);
     assert_eq!(batch.requests, [chat]);
     let columns = &batch.columns;
     // Its image lies at prompt position 4 and takes 6 rows and 6 positions.
@@ -443,7 +445,7 @@ fn the_tokens_around_an_image_block_embed_the_prompt_and_the_output() {
     let chat = harness.submit(chat_image(1, 8, 6, 3));
     harness.settle(100);
 
-    let prefill = harness.batches_of_phase(chat, Phase::Prefill).remove(0);
+    let prefill = harness.batches_of_function(chat, "prefill").remove(0);
     let text = prompt(1, 8);
     let ids: Vec<i32> = text[..4]
         .iter()
@@ -454,7 +456,7 @@ fn the_tokens_around_an_image_block_embed_the_prompt_and_the_output() {
     assert_eq!(prefill.columns.input_ids, ids);
 
     let read: Vec<i32> = harness
-        .batches_of_phase(chat, Phase::Decode)
+        .batches_of_function(chat, "decode")
         .iter()
         .map(|batch| batch.columns.input_ids[0])
         .collect();
@@ -474,17 +476,17 @@ fn the_tokens_around_an_image_block_embed_the_prompt_and_the_output() {
 fn a_recurrent_state_is_kept_at_block_boundaries_and_restored_where_a_prefix_ends() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (CacheGroupKind::Full, BLOCK),
-            (CacheGroupKind::State, BLOCK),
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
         ])
         .build();
     let first = harness.submit(token(1, 10, 3));
     harness.settle(100);
 
-    let prefill = harness.batches_of_phase(first, Phase::Prefill).remove(0);
+    let prefill = harness.batches_of_function(first, "prefill").remove(0);
     assert_eq!(prefill.columns.checkpoints, [8]);
     assert!(prefill.columns.state_copies.is_empty());
-    for decode in harness.batches_of_phase(first, Phase::Decode) {
+    for decode in harness.batches_of_function(first, "decode") {
         assert!(decode.columns.checkpoints.iter().all(|kept| *kept == 0));
         assert!(decode.columns.state_copies.is_empty());
     }
@@ -495,7 +497,7 @@ fn a_recurrent_state_is_kept_at_block_boundaries_and_restored_where_a_prefix_end
     again.prompt_token_ids = prompt(1, 10);
     let again = harness.submit(again);
     harness.settle(100);
-    let prefill = harness.batches_of_phase(again, Phase::Prefill).remove(0);
+    let prefill = harness.batches_of_function(again, "prefill").remove(0);
     let slot = prefill.columns.rows.calls[0].slot;
     assert_eq!(prefill.columns.rows.cache_positions, [8, 9]);
     assert_eq!(

@@ -17,17 +17,17 @@
 
 mod device;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape as BatchShape, Variant};
+use engine::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Costs, Graph, Graphs};
 use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
 use nn::functional::{WeightOrder, embedding, rms_norm};
-use nn::modules::Linear;
 use ops::Generation;
 use platform::{DeviceAllocation, DeviceRange, Stream};
 use storage::runtime::GroupId;
@@ -60,15 +60,15 @@ const INPUTS: u64 = 4 * 256;
 /// One layer: a normalization, two products and the residual sum.
 struct Layer {
     gain: Tensor,
-    up: Linear,
-    down: Linear,
+    up: Tensor,
+    down: Tensor,
 }
 
 /// The model's weights, on the meta device for the profile run or on GPU 0.
 struct Layered {
     table: Tensor,
     layers: Vec<Layer>,
-    head: Linear,
+    head: Tensor,
     _memory: Vec<DeviceAllocation>,
 }
 
@@ -76,18 +76,17 @@ impl Layered {
     /// The model over meta weights: what a profile run loads.
     fn meta() -> Self {
         let weight = |dims: &[usize]| ops::retained(0x1_0000, dims, DType::F32, &ops::meta());
-        let linear = |dims: &[usize]| Linear::new(weight(dims).unwrap(), None, WeightOrder::NxK);
 
         Self {
             table: weight(&[VOCABULARY, HIDDEN]).unwrap(),
             layers: (0..LAYERS)
                 .map(|_| Layer {
                     gain: weight(&[HIDDEN]).unwrap(),
-                    up: linear(&[HIDDEN, HIDDEN]).unwrap(),
-                    down: linear(&[HIDDEN, HIDDEN]).unwrap(),
+                    up: weight(&[HIDDEN, HIDDEN]).unwrap(),
+                    down: weight(&[HIDDEN, HIDDEN]).unwrap(),
                 })
                 .collect(),
-            head: linear(&[VOCABULARY, HIDDEN]).unwrap(),
+            head: weight(&[VOCABULARY, HIDDEN]).unwrap(),
             _memory: Vec::new(),
         }
     }
@@ -110,11 +109,11 @@ impl Layered {
         for _ in 0..LAYERS {
             layers.push(Layer {
                 gain: weight(&[HIDDEN], 1.0)?,
-                up: Linear::new(weight(&[HIDDEN, HIDDEN], 1e-4)?, None, WeightOrder::NxK)?,
-                down: Linear::new(weight(&[HIDDEN, HIDDEN], 1e-4)?, None, WeightOrder::NxK)?,
+                up: weight(&[HIDDEN, HIDDEN], 1e-4)?,
+                down: weight(&[HIDDEN, HIDDEN], 1e-4)?,
             });
         }
-        let head = Linear::new(weight(&[VOCABULARY, HIDDEN], 1e-3)?, None, WeightOrder::NxK)?;
+        let head = weight(&[VOCABULARY, HIDDEN], 1e-3)?;
 
         Ok(Self {
             table,
@@ -129,11 +128,11 @@ impl Layered {
         let mut hidden = embedding(ids, &self.table, 0)?;
         for layer in &self.layers {
             let normed = rms_norm(&hidden, &layer.gain, 1e-6, false, DType::F32)?;
-            let up = layer.up.forward(&normed)?;
-            let down = layer.down.forward(&up)?;
+            let up = nn::functional::linear(&normed, &layer.up, None, WeightOrder::NxK)?;
+            let down = nn::functional::linear(&up, &layer.down, None, WeightOrder::NxK)?;
             hidden = hidden.broadcast_add(&down)?;
         }
-        self.head.forward(&hidden)
+        nn::functional::linear(&hidden, &self.head, None, WeightOrder::NxK)
     }
 }
 
@@ -147,7 +146,7 @@ impl Forward for LayeredRunner {
     fn buckets(&self) -> Vec<Bucket> {
         BUCKETS
             .iter()
-            .map(|rows| Bucket::decode(*rows, Variant::DecodeGreedy))
+            .map(|rows| Bucket::decode(*rows, true))
             .collect()
     }
 
@@ -167,8 +166,9 @@ impl Forward for LayeredRunner {
 }
 
 impl Runner for LayeredRunner {
-    fn phases(&self) -> &[Phase] {
-        &[Phase::Decode]
+    fn functions(&self) -> &[String] {
+        static FNS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        FNS.get_or_init(|| vec!["decode".to_owned()])
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
@@ -204,12 +204,12 @@ fn step_batch(rows: u32) -> Batch {
     Batch {
         id: BatchId(1),
         group: GroupId(0),
-        phase: Phase::Decode,
+        function: Cow::Borrowed("decode"),
         kernels: 1,
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: BatchShape::decode(rows, Variant::DecodeGreedy),
+        shape: BatchShape::decode(rows, true),
         requests: Vec::new(),
         columns: Columns {
             input_ids: (0..rows as i32)
@@ -521,7 +521,7 @@ fn a_warm_up_rehearses_in_the_runner_s_region_and_an_update_in_its_own() -> Test
     };
     runner.graphs.profile_run(&runner)?;
     let rehearsal = runner.capturer(runner.graphs.rehearsal()?)?;
-    let bucket = runner.buckets()[0];
+    let bucket = runner.buckets()[0].clone();
     let free = || stream.device().memory_info().map(|memory| memory.free);
 
     // At warm-up, nothing replays beside the rehearsal: it writes the runner's region.

@@ -27,7 +27,7 @@ pub struct Args {
 pub struct Embedding;
 
 impl Op for Embedding {
-    const NAME: &'static str = proto::module::operator::EMBEDDING;
+    const NAME: &'static str = "embedding";
 
     type Args<'a> = Args;
 }

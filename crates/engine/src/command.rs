@@ -9,8 +9,8 @@
 //! included, is its exit reason for its daemon (`service::exit_reason`). The process states the
 //! settings its CUDA and NCCL libraries read at initialization itself ([`RUNTIME_SETTINGS`]).
 //!
-//! The engine names no concrete model: the process loads the families `models` registers
-//! ([`models::FAMILIES`]), and the library dispatches by capability.
+//! The engine names no concrete model and holds no hardcoded family list (`specs/core.md` C6):
+//! checkpoints resolve dynamically from `uniserve-builtins` and the deployment module.
 
 use anyhow::{Context as _, Result};
 use service::{exit_reason, logging};
@@ -56,7 +56,7 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
 fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     let lifeline = args.lifeline.map(take_lifeline);
     let launch = read_launch(args.launch)?;
-    let registry = nn::family::Registry::new(models::FAMILIES.iter().cloned())?;
+    let registry = nn::family::Registry::new([])?;
 
     follow_lifeline(lifeline);
     // A rank receives and creates a descriptor per part of its KV region's segments.

@@ -3,7 +3,7 @@
 //! The vocabulary is sharded across tensor-parallel ranks by [`vocabulary_shard`]. A token
 //! outside a rank's shard embeds to zeros on that rank, every rank contributes its own rows, and
 //! the sum over the ranks is the token's embedding
-//! ([`Embedding`](crate::modules::Embedding) reduces it). The operator is therefore a gather with
+//! (`Embedding` reduces it). The operator is therefore a gather with
 //! a mask, and two implementations of it agree bit for bit.
 
 use ops::embedding::{Args, Embedding};

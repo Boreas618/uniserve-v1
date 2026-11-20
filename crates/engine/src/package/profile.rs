@@ -26,13 +26,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nn::family::TextPlacement;
-use nn::{DType, ExpertExchange, ImageRows, MetaWeights, Phase, Split, Tensor};
+use nn::{DType, ExpertExchange, ImageRows, MetaWeights, Split, Tensor};
 use nn_testing::text::{self, WORKSPACE_BYTES};
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
 
-use crate::memory::cache::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
+use crate::memory::pool::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
 use crate::memory::context::{self, state_layers};
-use crate::runner::model::{StateViews, TextModel};
+use crate::runner::model::StateViews;
 
 /// Qwen3.6-35B-A3B in BF16, at the commit the end-to-end cases serve.
 const QWEN3_6_35B_A3B: Release = Release {
@@ -68,21 +68,21 @@ const QWEN3_8_FLASH_NEXT_NVFP4: Release = Release {
 
 /// The index columns of a meta batch of `rows` rows of `tokens` tokens in all, whose rows may
 /// each read `row_pages` pages.
-fn batch(phase: Phase, rows: usize, tokens: usize, row_pages: usize) -> nn::TokenBatch {
-    batch_reading(phase, rows, tokens, row_pages, None)
+fn batch(decode: bool, rows: usize, tokens: usize, row_pages: usize) -> nn::TokenBatch {
+    batch_reading(decode, rows, tokens, row_pages, None)
 }
 
 /// [`batch`] for a model that reads the ids before each entry, `history` of them a row
 /// ([`TextModel::token_history`]).
 fn batch_reading(
-    phase: Phase,
+    decode: bool,
     rows: usize,
     tokens: usize,
     row_pages: usize,
     history: Option<&nn::family::TokenHistory>,
 ) -> nn::TokenBatch {
     text::batch(
-        phase,
+        decode,
         [
             meta(tokens, DType::I32),
             meta(tokens, DType::U32),
@@ -169,7 +169,7 @@ fn meta_blocks(
 /// contexts are meta blocks and buffers laid out as the base derives them from the model's
 /// declaration, and `forward` computes the step.
 fn step(
-    model: &dyn TextModel,
+    model: &crate::package::PackageModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
     forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<&StateViews>) -> nn::Result<()>,
@@ -180,7 +180,7 @@ fn step(
 /// One step of `model` over `batch` as [`step`] records it, with everything the recording
 /// states.
 fn recorded_step(
-    model: &dyn TextModel,
+    model: &crate::package::PackageModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
     forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<&StateViews>) -> nn::Result<()>,
@@ -219,7 +219,12 @@ fn recorded_step(
         let state = (!layers.is_empty()).then_some(&views);
         forward(&stated, &meta(tokens, DType::U32), &blocks, state)
     });
-    stepped.unwrap_or_else(|error| panic!("a {:?} step: {error}", batch.phase));
+    stepped.unwrap_or_else(|error| {
+        panic!(
+            "a {} step: {error}",
+            if batch.decode { "decode" } else { "prefill" }
+        )
+    });
     recording
 }
 
@@ -254,7 +259,7 @@ fn model_launches(what: &str, launches: Vec<Launch>) -> Vec<Launch> {
 }
 
 /// A model loaded for a profile run.
-type Model = Arc<dyn TextModel>;
+type Model = Arc<crate::package::PackageModel>;
 
 /// The model package registered for `release`'s architecture, loaded from its headers through a
 /// meta store at the mesh the base derives from `placement`, as a rank loads it: the model the
@@ -339,7 +344,7 @@ fn assert_launches_repeat(what: &str, first: &[Launch], second: &[Launch]) {
 /// step recorded at the rank's place `axes` in its group and lent the expert group's exchange
 /// over `exchanged` ranks for a rank of an expert group, and for such a rank the joined step of
 /// a step with no tokens of its own (every routed layer's exchange).
-fn assert_rank_profiles(what: &str, model: &dyn TextModel, axes: &[Split], exchanged: Option<u32>) {
+fn assert_rank_profiles(what: &str, model: &crate::package::PackageModel, axes: &[Split], exchanged: Option<u32>) {
     let routes = model.experts().map(|shape| {
         (
             model.hidden() as usize,
@@ -352,10 +357,10 @@ fn assert_rank_profiles(what: &str, model: &dyn TextModel, axes: &[Split], excha
     // A selection that chooses a token for each row and launches nothing: the runner's sampler.
     let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
 
-    for (phase, rows, tokens) in [(Phase::Decode, 8_usize, 8_usize), (Phase::Prefill, 2, 512)] {
+    for (decode, rows, tokens) in [(true, 8_usize, 8_usize), (false, 2, 512)] {
         let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize).max(2);
         let history = model.token_history();
-        let batch = batch_reading(phase, rows, tokens, row_pages, history.as_ref());
+        let batch = batch_reading(decode, rows, tokens, row_pages, history.as_ref());
         let lent = exchanged.map(|ranks| {
             exchange(
                 ranks,
@@ -365,7 +370,10 @@ fn assert_rank_profiles(what: &str, model: &dyn TextModel, axes: &[Split], excha
         });
 
         profiled(
-            &format!("{what}: a {phase:?} step of {rows} rows of {tokens} tokens"),
+            &format!(
+                "{what}: a {} step of {rows} rows of {tokens} tokens",
+                if decode { "decode" } else { "prefill" }
+            ),
             || {
                 let launches = step(model, &batch, axes, |stated, ids, pages, state| {
                     let sampling = meta((rows, 4), DType::F32);
@@ -377,7 +385,6 @@ fn assert_rank_profiles(what: &str, model: &dyn TextModel, axes: &[Split], excha
                             (pages, state, lent.as_ref()),
                             &mut select,
                         )
-                        .expect("a package computes its step whole")
                         .map(drop)
                 });
                 model_launches(what, launches)
@@ -445,7 +452,7 @@ fn assert_splits_profile(
 
             assert_rank_profiles(
                 &format!("{release} {shape}, rank {rank} of {ranks}"),
-                &*model,
+                &model,
                 &axes,
                 exchanged,
             );
@@ -464,7 +471,7 @@ const SEQUENCE_SPLITS: [&str; 4] = [
 
 /// The rows of an expert group's exchange over `ranks` ranks for a model of `hidden` columns in
 /// `dtype` routing `top` experts a token, as execution lends them to a bucket of `tokens` tokens
-/// (`runner::causal_lm::experts::Regions::exchange`): each rank may send every token. The
+/// (`runner::step::experts::Regions::exchange`): each rank may send every token. The
 /// exchange of encoded experts runs in one launch, as a rank creates its transport for them.
 fn exchange(
     ranks: u32,
@@ -599,7 +606,7 @@ const SPLITS: &[Shape] = &[
 fn the_qwen3_package_profiles_every_rank_of_every_split() {
     assert_splits_profile(
         QWEN3_30B_A3B,
-        models::qwen3::family::FAMILY,
+        nn::family::QWEN3,
         "qwen3",
         SPLITS,
         &[],
@@ -616,7 +623,7 @@ fn the_qwen36_package_profiles_every_rank_of_every_split() {
     let refused = [&["pipeline of 4"][..], &SEQUENCE_SPLITS[..]].concat();
     assert_splits_profile(
         QWEN3_6_35B_A3B,
-        models::qwen3::family::HYBRID_FAMILY,
+        nn::family::QWEN3_5_MOE,
         "qwen36",
         SPLITS,
         &refused,
@@ -638,7 +645,7 @@ fn the_qwen4_exp_package_profiles_every_rank_of_every_split() {
     .concat();
     assert_splits_profile(
         QWEN3_8_FLASH_NEXT_NVFP4,
-        models::qwen3::family::QWEN4_EXP_FAMILY,
+        nn::family::QWEN4_EXP,
         "qwen4-exp",
         SPLITS,
         &refused,
@@ -652,18 +659,18 @@ fn the_qwen4_exp_package_profiles_every_rank_of_every_split() {
 #[ignore = "reads the Hugging Face releases of every built-in model package"]
 fn the_built_in_packages_profile_every_causal_family() {
     let releases = [
-        (QWEN3_32B, models::qwen3::family::FAMILY),
-        (QWEN3_30B_A3B, models::qwen3::family::FAMILY),
-        (QWEN3_30B_A3B_NVFP4, models::qwen3::family::FAMILY),
-        (QWEN3_6_35B_A3B, models::qwen3::family::HYBRID_FAMILY),
+        (QWEN3_32B, nn::family::QWEN3),
+        (QWEN3_30B_A3B, nn::family::QWEN3),
+        (QWEN3_30B_A3B_NVFP4, nn::family::QWEN3),
+        (QWEN3_6_35B_A3B, nn::family::QWEN3_5_MOE),
         (
             QWEN3_8_FLASH_NEXT_NVFP4,
-            models::qwen3::family::QWEN4_EXP_FAMILY,
+            nn::family::QWEN4_EXP,
         ),
     ];
     for (release, family) in releases {
         let model = model(release, family, None, &TextPlacement::WHOLE);
-        assert_rank_profiles(&format!("{release}, built in"), &*model, &[], None);
+        assert_rank_profiles(&format!("{release}, built in"), &model, &[], None);
     }
 }
 
@@ -675,22 +682,22 @@ fn the_built_in_packages_profile_every_causal_family() {
 fn the_qwen3_package_profiles_routed_and_dense_qwen3() {
     let routed = model(
         QWEN3_30B_A3B,
-        models::qwen3::family::FAMILY,
+        nn::family::QWEN3,
         Some("qwen3"),
         &TextPlacement::WHOLE,
     );
     assert!(routed.experts().is_some());
     assert_eq!(routed.expert_layers().len(), 48);
-    assert_rank_profiles("Qwen3-30B-A3B", &*routed, &[], None);
+    assert_rank_profiles("Qwen3-30B-A3B", &routed, &[], None);
 
     let dense = model(
         QWEN3_32B,
-        models::qwen3::family::FAMILY,
+        nn::family::QWEN3,
         Some("qwen3"),
         &TextPlacement::WHOLE,
     );
     assert!(dense.experts().is_none() && dense.expert_layers().is_empty());
-    assert_rank_profiles("Qwen3-32B", &*dense, &[], None);
+    assert_rank_profiles("Qwen3-32B", &dense, &[], None);
 }
 
 /// Qwen3-30B-A3B exported in NVFP4 by NVIDIA, its attention and its experts packed.
@@ -707,12 +714,12 @@ const QWEN3_30B_A3B_NVFP4: Release = Release {
 fn the_qwen3_package_profiles_an_nvfp4_export() {
     let model = model(
         QWEN3_30B_A3B_NVFP4,
-        models::qwen3::family::FAMILY,
+        nn::family::QWEN3,
         Some("qwen3"),
         &TextPlacement::WHOLE,
     );
     assert!(model.experts().is_some_and(|experts| experts.encoded));
-    assert_rank_profiles("Qwen3-30B-A3B-NVFP4", &*model, &[], None);
+    assert_rank_profiles("Qwen3-30B-A3B-NVFP4", &model, &[], None);
 }
 
 /// The Qwen3.6 package profiles on one rank: its contexts are the attention layers' keys and
@@ -722,7 +729,7 @@ fn the_qwen3_package_profiles_an_nvfp4_export() {
 fn the_qwen36_package_profiles_its_buckets() {
     let model = model(
         QWEN3_6_35B_A3B,
-        models::qwen3::family::HYBRID_FAMILY,
+        nn::family::QWEN3_5_MOE,
         Some("qwen36"),
         &TextPlacement::WHOLE,
     );
@@ -731,7 +738,7 @@ fn the_qwen36_package_profiles_its_buckets() {
         Some(10)
     );
     assert!(!state_layers(&model.contexts()).is_empty());
-    assert_rank_profiles("Qwen3.6-35B-A3B", &*model, &[], None);
+    assert_rank_profiles("Qwen3.6-35B-A3B", &model, &[], None);
 }
 
 /// Qwen3.6-35B-A3B exported by NVIDIA in ModelOpt's mixed precision: its attention and gated
@@ -751,12 +758,12 @@ const QWEN3_6_35B_A3B_NVFP4: Release = Release {
 fn the_qwen36_package_profiles_a_weight_only_export() {
     let model = model(
         QWEN3_6_35B_A3B_NVFP4,
-        models::qwen3::family::HYBRID_FAMILY,
+        nn::family::QWEN3_5_MOE,
         Some("qwen36"),
         &TextPlacement::WHOLE,
     );
     assert!(model.experts().is_some_and(|experts| !experts.encoded));
-    assert_rank_profiles("Qwen3.6-35B-A3B-NVFP4", &*model, &[], None);
+    assert_rank_profiles("Qwen3.6-35B-A3B-NVFP4", &model, &[], None);
 }
 
 /// The Qwen3.6 package with the `chunked-gated-delta` kernel package profiles on one rank: its
@@ -767,11 +774,11 @@ fn the_qwen36_package_profiles_a_weight_only_export() {
 fn the_chunked_gated_delta_package_profiles_qwen36() {
     let model = model(
         QWEN3_6_35B_A3B,
-        models::qwen3::family::HYBRID_FAMILY,
+        nn::family::QWEN3_5_MOE,
         Some("qwen36-chunked-delta"),
         &TextPlacement::WHOLE,
     );
-    assert_rank_profiles("Qwen3.6-35B-A3B chunked", &*model, &[], None);
+    assert_rank_profiles("Qwen3.6-35B-A3B chunked", &model, &[], None);
 }
 
 /// The Qwen3.6 package with the `f16-weights` representation profiles on one rank: its weights
@@ -781,12 +788,12 @@ fn the_chunked_gated_delta_package_profiles_qwen36() {
 fn the_f16_weights_package_profiles_qwen36() {
     let model = model(
         QWEN3_6_35B_A3B,
-        models::qwen3::family::HYBRID_FAMILY,
+        nn::family::QWEN3_5_MOE,
         Some("qwen36-f16"),
         &TextPlacement::WHOLE,
     );
     assert_eq!(model.dtype(), DType::F16);
-    assert_rank_profiles("Qwen3.6-35B-A3B f16", &*model, &[], None);
+    assert_rank_profiles("Qwen3.6-35B-A3B f16", &model, &[], None);
 }
 
 /// The Qwen3.8 Flash Next package profiles on one rank: its contexts hold the attention layers'
@@ -799,13 +806,13 @@ fn the_f16_weights_package_profiles_qwen36() {
 fn the_qwen4_exp_package_profiles_its_buckets() {
     let model = model(
         QWEN3_8_FLASH_NEXT_NVFP4,
-        models::qwen3::family::QWEN4_EXP_FAMILY,
+        nn::family::QWEN4_EXP,
         Some("qwen4-exp"),
         &TextPlacement::WHOLE,
     );
     assert!(context::pages(&model.contexts()).is_some_and(|(.., keys)| keys.is_some()));
     assert!(model.token_history().is_some());
-    assert_rank_profiles("Qwen3.8 Flash Next", &*model, &[], None);
+    assert_rank_profiles("Qwen3.8 Flash Next", &model, &[], None);
 }
 
 /// A rank that serves the vision tower beside the whole model.
@@ -821,7 +828,7 @@ const WITH_VISION: TextPlacement = TextPlacement {
 fn the_qwen36_package_encodes_an_image() {
     let package = model(
         QWEN3_6_35B_A3B,
-        models::qwen3::family::HYBRID_FAMILY,
+        nn::family::QWEN3_5_MOE,
         Some("qwen36"),
         &WITH_VISION,
     );
@@ -853,7 +860,7 @@ fn the_qwen36_package_encodes_an_image() {
 fn the_qwen36_package_prefills_image_rows() {
     let package = model(
         QWEN3_6_35B_A3B,
-        models::qwen3::family::HYBRID_FAMILY,
+        nn::family::QWEN3_5_MOE,
         Some("qwen36"),
         &WITH_VISION,
     );
@@ -869,13 +876,13 @@ fn the_qwen36_package_prefills_image_rows() {
         }),
         ..batch
     };
-    let batch = images(batch(Phase::Prefill, rows, tokens, row_pages));
+    let batch = images(batch(false, rows, tokens, row_pages));
     let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
 
     profiled(
         "a prefill of 2 rows of 256 tokens holding image rows",
         || {
-            let launches = step(&*package, &batch, &[], |stated, ids, pages, state| {
+            let launches = step(&package, &batch, &[], |stated, ids, pages, state| {
                 let sampling = meta((rows, 4), DType::F32);
                 let mut select = choose;
                 package
@@ -885,7 +892,6 @@ fn the_qwen36_package_prefills_image_rows() {
                         (pages, state, None),
                         &mut select,
                     )
-                    .expect("a package computes its step whole")
                     .map(drop)
             });
             model_launches("the package", launches)
@@ -933,32 +939,31 @@ fn the_qwen36_mtp_package_drafts() {
     };
     let package = model(
         QWEN3_6_35B_A3B,
-        models::qwen3::family::HYBRID_FAMILY,
+        nn::family::QWEN3_5_MOE,
         Some("qwen36-mtp"),
         &placement,
     );
-    let drafter = package.drafter().expect("the package's drafter");
+    assert!(package.has_drafter(), "the package's drafter");
 
     let hidden = package.hidden() as usize;
     let pages = context::draft_pages(&package.contexts()).expect("the drafter's context");
     let shape = (pages, package.dtype());
     for (rows, tokens) in [(8_usize, 8_usize), (2, 512)] {
         let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
-        let batch = batch(Phase::Prefill, rows, tokens, row_pages);
+        let batch = batch(false, rows, tokens, row_pages);
 
         profiled(
             &format!("a draft of {rows} rows of {tokens} entries"),
             || {
                 let launches = draft_step(shape, hidden, &batch, |ids, rows_from, cache| {
                     let mut argmax = |logits: &Tensor| nn::functional::argmax(logits);
-                    drafter
-                        .step(
+                    package
+                        .draft_step(
                             &batch,
                             (ids, rows_from, &batch.logits_rows),
                             cache,
                             &mut argmax,
                         )
-                        .expect("a package drafts whole")
                         .map(drop)
                 });
                 model_launches("the package's drafter", launches)
@@ -976,15 +981,15 @@ fn the_qwen36_mtp_package_drafts() {
 fn a_kernel_package_s_calls_name_the_modules_they_reach() {
     let package = model(
         QWEN3_32B,
-        models::qwen3::family::FAMILY,
+        nn::family::QWEN3,
         Some("qwen3-chunked-norm"),
         &TextPlacement::WHOLE,
     );
     let (rows, tokens) = (8, 8);
-    let decode = batch(Phase::Decode, rows, tokens, 1);
+    let decode = batch(true, rows, tokens, 1);
     let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
 
-    let recording = recorded_step(&*package, &decode, &[], |stated, ids, pages, state| {
+    let recording = recorded_step(&package, &decode, &[], |stated, ids, pages, state| {
         let sampling = meta((rows, 4), DType::F32);
         let mut select = choose;
         package
@@ -994,7 +999,6 @@ fn a_kernel_package_s_calls_name_the_modules_they_reach() {
                 (pages, state, None),
                 &mut select,
             )
-            .expect("a package computes its step whole")
             .map(drop)
     });
 
@@ -1013,78 +1017,4 @@ fn a_kernel_package_s_calls_name_the_modules_they_reach() {
         assert_eq!(words.len(), 2, "one module per call: {compilation}");
         compile::Key::parse(words[1]).unwrap_or_else(|_| panic!("a module key: {compilation}"));
     }
-}
-
-/// The eight-step FastH3 student (a DMD ladder of eight steps), which the MiniMax-H3 package
-/// serves.
-const FASTH3_8_STEP: Release = Release {
-    repository: "FastVideo/FastVideo-FastH3-8-Step-V2",
-    revision: "3da2ddfe1954d9cda4c05b643dc0f26007a655c5",
-};
-
-/// A video scheduler's model: the MiniMax-H3 package, opened over the pipeline the family the
-/// engine makes of the package composes from `release`'s sources, as a video deployment's
-/// scheduler opens it (`package::Next`), names a request's functions in turn with their calls,
-/// `steps` denoising steps among them, until it ends the request.
-fn video_functions(release: Release, steps: u32) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/deployments/minimax-h3");
-    let deployment = proto::config::Package {
-        directory: root.to_string_lossy().into_owned(),
-        digest: String::new(),
-    };
-    let source = release.snapshot();
-    let family = super::pipeline::family(&deployment, &source)
-        .unwrap_or_else(|error| panic!("{release}: {error}"))
-        .expect("the package registers the pipeline's model");
-    let nn::family::Model::Video(video) = family.model else {
-        panic!("{release} is no video pipeline");
-    };
-    let (checkpoint, _) = video
-        .open(&release.sources(), &Default::default())
-        .unwrap_or_else(|error| panic!("{release}: {error}"));
-    let module = super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"));
-    let mut next = super::Next::open(Some(&module), Arc::new(checkpoint))
-        .unwrap_or_else(|error| panic!("{release}: {error}"))
-        .expect("the package registers the pipeline's model");
-
-    // A timeline of three media units, each function's calls counted given in turn.
-    let mut given: Vec<(String, u32)> = Vec::new();
-    let mut named = Vec::new();
-    while let Some(call) = {
-        let computed: Vec<String> = given
-            .iter()
-            .map(|(function, calls)| format!("{function}:{calls}"))
-            .collect();
-        let waiting = super::Waiting {
-            extra: std::collections::HashMap::from([
-                ("computed".to_owned(), computed.join(",")),
-                ("video_units".to_owned(), "3".to_owned()),
-            ]),
-            ..super::Waiting::default()
-        };
-        next.next(waiting).unwrap()
-    } {
-        assert!(named.len() < 8, "{release}: functions past {named:?}");
-        named.push((call.name().to_owned(), call.tokens()));
-        given.push((call.name().to_owned(), call.tokens()));
-    }
-
-    let expected = [
-        ("encode", 1),
-        ("condition", 1),
-        ("denoise", steps),
-        ("decode_audio", 1),
-        ("decode_video", 3),
-    ];
-    let expected: Vec<(String, u32)> = expected
-        .iter()
-        .map(|(function, calls)| ((*function).to_owned(), *calls))
-        .collect();
-    assert_eq!(named, expected, "{release}");
-}
-
-#[test]
-#[ignore = "reads the releases and builds tests/deployments/minimax-h3"]
-fn the_minimax_h3_package_names_a_video_request_s_functions() {
-    video_functions(FASTH3_8_STEP, 8);
 }

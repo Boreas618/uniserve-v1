@@ -26,7 +26,7 @@ pub struct GatherArgs {
 pub struct LogitsGather;
 
 impl Op for LogitsGather {
-    const NAME: &'static str = proto::module::operator::LOGITS_GATHER;
+    const NAME: &'static str = "logits_gather";
 
     type Args<'a> = GatherArgs;
 }
@@ -52,7 +52,7 @@ pub struct UnpadArgs {
 pub struct VocabUnpad;
 
 impl Op for VocabUnpad {
-    const NAME: &'static str = proto::module::operator::VOCAB_UNPAD;
+    const NAME: &'static str = "vocab_unpad";
 
     type Args<'a> = UnpadArgs;
 }

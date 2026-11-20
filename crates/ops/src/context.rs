@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use compile::{Build, Key};
@@ -277,6 +278,72 @@ const ENDS: usize = 16;
 ///
 /// Dropping the last group over a communicator leaks the communicator, as dropping a
 /// [`Communicator`] does: its owner destroys it in an orderly end with [`Group::destroy`].
+/// Lock-free intra-process pre-launch step barrier aligning local TP ranks right before
+/// `cuGraphLaunch` to eliminate host-dispatch stagger at the first collective of each step.
+///
+/// Packs monotonic `(step + 1)` in the upper 56 bits and the arrived rank count in the lower 8
+/// bits, with a bounded 2 ms spin timeout so a diverging rank can never deadlock peers.
+pub struct StepBarrier {
+    ranks: u32,
+    state: AtomicU64,
+}
+
+impl StepBarrier {
+    /// Creates a barrier expecting `ranks` local participants per step.
+    #[must_use]
+    pub fn new(ranks: usize) -> Self {
+        Self {
+            ranks: u32::try_from(ranks.min(255)).unwrap_or(1),
+            state: AtomicU64::new(0),
+        }
+    }
+
+    /// Waits briefly until all local ranks reach `step` (or a newer step supersedes it).
+    pub fn arrive(&self, step: u64) {
+        if self.ranks <= 1 {
+            return;
+        }
+        let target = u64::from(self.ranks);
+        let tag_step = step.wrapping_add(1) & 0x00FF_FFFF_FFFF_FFFF;
+        let tag = tag_step << 8;
+
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            let cur_step = cur >> 8;
+            let next = if cur_step == tag_step {
+                cur.saturating_add(1)
+            } else if cur_step < tag_step {
+                tag | 1
+            } else {
+                return;
+            };
+            if self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if (next & 0xFF) >= target {
+                    return;
+                }
+                break;
+            }
+        }
+
+        // Spin tightly for up to 2 ms; normal TP4 host stagger is 50-500 us.
+        let deadline = Instant::now() + Duration::from_millis(2);
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if (cur >> 8) != tag_step || (cur & 0xFF) >= target {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
 pub struct Group {
     communicator: Arc<Mutex<Communicator>>,
     /// The stream a started collective runs on, beside the forward's own, so a module's compute
@@ -291,6 +358,8 @@ pub struct Group {
     /// How the group's members on this host meet before each collective launch outside a
     /// capture ([`Group::with_meet`]); `None` for a group whose members need not.
     meet: Option<Meet>,
+    /// Optional intra-process pre-launch step barrier aligning local ranks before `cuGraphLaunch`.
+    step_barrier: Option<Arc<StepBarrier>>,
 }
 
 impl Group {
@@ -311,7 +380,23 @@ impl Group {
                 .collect(),
             next: AtomicUsize::new(0),
             meet: None,
+            step_barrier: None,
         })
+    }
+
+    /// Attaches a lock-free intra-process pre-launch step barrier to align local ranks before
+    /// `cuGraphLaunch`.
+    #[must_use]
+    pub fn with_step_barrier(mut self, barrier: Arc<StepBarrier>) -> Self {
+        self.step_barrier = Some(barrier);
+        self
+    }
+
+    /// Waits on this group's pre-launch step barrier (if configured) for step `step`.
+    pub fn sync_step(&self, step: u64) {
+        if let Some(barrier) = &self.step_barrier {
+            barrier.arrive(step);
+        }
     }
 
     /// The group whose members on this host call `meet` together before each collective launch
@@ -350,6 +435,7 @@ impl Group {
                 .collect(),
             next: AtomicUsize::new(0),
             meet: None,
+            step_barrier: None,
         })
     }
 
@@ -469,9 +555,10 @@ pub(crate) struct State {
     /// launching context's finds each module among those it loaded. A meta context holds one
     /// for its registry alone.
     pub(crate) kernels: Option<Arc<Generation>>,
-    /// The keys of the modules the call being recorded reached, which its launch-table entry
-    /// names ([`crate::call`]).
-    pub(crate) reached: Option<Vec<compile::Key>>,
+    /// Stack of module keys reached by each active nested call being recorded, matching the
+    /// nesting of [`crate::call`] and [`crate::dispatch::begin_call`]/`end_call` so an inner call
+    /// (e.g. a copy inside a package kernel) never discards modules reached by its enclosing call.
+    pub(crate) reached: Vec<Vec<compile::Key>>,
     /// The comparison of an update's two sides a paired forward computes under
     /// ([`crate::comparison`]).
     pub(crate) comparison: Option<Arc<dyn Any + Send + Sync>>,
@@ -744,6 +831,7 @@ impl Context {
         self.allocator.reset();
 
         let mut state = self.state();
+        state.reached.clear();
         state.input_cursor = 0;
         state.input_copies.clear();
     }
@@ -787,11 +875,14 @@ impl Context {
     pub fn record_launches(&self) {
         let mut state = self.state();
         state.launches = Some(Vec::new());
+        state.reached.clear();
     }
 
     /// Ends the recording and returns the launch table; empty when none was being recorded.
     pub fn take_launches(&self) -> Vec<(Cow<'static, str>, String, String, u64)> {
-        self.state().launches.take().unwrap_or_default()
+        let mut state = self.state();
+        state.reached.clear();
+        state.launches.take().unwrap_or_default()
     }
 
     /// The input copies of the forward since the last reset, as
@@ -818,6 +909,14 @@ impl Context {
     /// of `ranks`, or when a context that launches is given a split without a group.
     pub fn set_group(&self, group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Result<()> {
         self.set_axes(vec![(group, rank, ranks)])
+    }
+
+    /// Aligns local ranks of the primary collective group right before launching step `step`.
+    pub fn sync_step(&self, step: u64) {
+        let group = self.state().group.clone();
+        if let Some(group) = group {
+            group.sync_step(step);
+        }
     }
 
     /// The axes of a forward partitioned along several: per axis, in the order the forward
@@ -995,7 +1094,7 @@ impl State {
     fn new(kernels: Option<Arc<Generation>>) -> Self {
         Self {
             kernels,
-            reached: None,
+            reached: Vec::new(),
             comparison: None,
             group: None,
             split: None,

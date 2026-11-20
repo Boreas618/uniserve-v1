@@ -34,17 +34,18 @@ use processing::qwen_vl::ProcessorConfig;
 use serde_json::Value;
 use uniserve::options::Quantization;
 use uniserve::prelude::*;
-use uniserve::video::{
-    AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMedia, ConditionPiece,
-    ConditionRole, ConditionShape, Description, EncoderLayout, Extent, LatentShape, Layout,
-    LayoutCapacity, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm, Precision,
-    Product, ProductSpec, RequestKind, Sources, Splice, Step, Video, VideoRequest, VisionTokens,
-};
 
 use crate::config::{self, DenoiserConfig, LATENT_COMPRESSION};
 use crate::packing;
 use crate::precision;
 use crate::vae;
+use crate::video::{
+    AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMedia, ConditionPiece,
+    ConditionRole, ConditionShape, Description, EncoderLayout, Extent, LatentShape, Layout,
+    LayoutCapacity, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm, Precision,
+    Product, ProductSpec, RequestKind, Resolution, Sources, Splice, Step, Video, VideoRequest,
+    VisionTokens,
+};
 
 /// The pipeline class a checkpoint's pipeline index names.
 const PIPELINE_INDEX: &str = "modular_model_index.json";
@@ -1162,7 +1163,7 @@ impl Video for MinimaxH3Pipeline {
     ) -> Result<u32> {
         let denoiser = self.placed("no condition is laid out")?;
         let packing = self.packing(denoiser, capacity)?;
-        let resolution = uniserve::video::Resolution { width, height };
+        let resolution = Resolution { width, height };
 
         let mut rows: u32 = 0;
         for (order, condition) in conditions.iter().enumerate() {

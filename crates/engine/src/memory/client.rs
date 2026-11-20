@@ -50,8 +50,8 @@ use platform::{DeviceId, Protection};
 use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use service::lock;
-use storage::protocol::{Access, ErrorKind, TensorListing, Tensors, UnitRun};
-use storage::runtime::{GroupId, Open, Opened, Segments, Tier};
+use storage::protocol::{Sharing, ErrorKind, TensorListing, Tensors, UnitRun};
+use storage::runtime::{GroupId, Open, Opened, Segments, Medium};
 use storage::{
     Claim, Client, HostStorage, Item, Key, Location, Mode, QueuePair, Quota, Role, Scope, Segment,
     StorageRecord, TensorRecord,
@@ -394,7 +394,7 @@ impl StorageClient {
             .tensors
             .iter()
             .filter(|tensor| {
-                tensor.access == Access::Exclusive
+                tensor.access == Sharing::Private
                     && tensor.location == Location::Device { gpu }
                     && self.retains(tensor)
                     && tensor
@@ -436,7 +436,7 @@ impl StorageClient {
         let mut keep = Vec::new();
         let mut untaken = 0;
         for tensor in listing.tensors.iter().filter(|tensor| self.retains(tensor)) {
-            if tensor.access == Access::Exclusive
+            if tensor.access == Sharing::Private
                 && owner.is_none_or(|owner| storage_of(&tensor.name) == owner)
                 && !state.taken.contains(&tensor.key)
                 && !taking.contains(&tensor.key)
@@ -647,7 +647,7 @@ impl StorageClient {
                 segment_name(config.name, part),
                 0,
                 bytes,
-                Access::Exclusive,
+                Sharing::Private,
             );
             // Each tensor lies in the storage of the same position in the request.
             tensor.storage = u32::try_from(storage)
@@ -719,7 +719,7 @@ impl StorageClient {
         for (region, &limit) in layout.regions.iter_mut().zip(&opened.limits) {
             // The stated numbering is the epoch's capacity, and the response's may be another
             // epoch's: the region serves the smaller, past its reserved units.
-            if region.tier == Tier::Device && region.units == 0 {
+            if region.tier == Medium::Device && region.units == 0 {
                 region.units = region.limit.min(limit).saturating_sub(region.reserved);
             }
             region.limit = limit;
@@ -738,31 +738,8 @@ impl StorageClient {
         Ok(pairs)
     }
 
-    /// States that the session's region at `index` serves `units` units from here on, fewer than
-    /// it asked for at `Open`: the slot rows and the product buffers of a media group whose warm
-    /// ranks kept fewer request slots than they warmed up with and gave the storages of the rest
-    /// back (`crate::process::ranks::keep_warm_slots`). The region keeps its numbering; its
-    /// schedulers resize it to these units (`crate::process::epoch::grow_regions`), and no grow
-    /// takes it past them.
-    ///
-    /// # Errors
-    ///
-    /// No session, or no region at `index`.
-    pub(crate) fn keep_units(&mut self, index: usize, units: u32) -> anyhow::Result<()> {
-        let (layout, _) = self
-            .session
-            .as_mut()
-            .context("the head opened no session whose region keeps units")?;
-        let region = layout
-            .regions
-            .get_mut(index)
-            .with_context(|| format!("the session states no region {index}"))?;
-        region.units = region.units.min(units);
-        Ok(())
-    }
-
     /// The layout the session was opened with, each region numbered as the buffer pool holds it
-    /// and stating the units it serves ([`Self::open`], [`Self::keep_units`]), and the buffer
+    /// and stating the units it serves ([`Self::open`]), and the buffer
     /// pool's response to it; `None` before the session is open and on a rank's connection. The
     /// response's segment table of each region is the one the Storage Server holds for the region's
     /// memory space: as `Open` responded to it, with the segments this head granted since
@@ -988,7 +965,7 @@ impl StorageClient {
             regions: layout
                 .regions
                 .iter()
-                .filter(|region| region.tier == Tier::Host)
+                .filter(|region| region.tier == Medium::Host)
                 .cloned()
                 .collect(),
             classes: Vec::new(),
@@ -1051,148 +1028,6 @@ impl StorageClient {
             client.host_part(region.to_owned(), part, bytes, numa_node)
         })
     }
-
-    /// The storage of the device region `region` whose units exist once, in this rank's memory
-    /// (a media rank's product buffer, `storage::runtime::Region::memory`): `parts` parts of
-    /// `units` units of `unit_bytes` each, back to back on `device` and addressed by `access`
-    /// too, each a segment of `length` bytes, multiples of the allocation granularity that hold its units.
-    /// The Storage Server retains each part as an exclusive storage of the rank's scope and
-    /// epoch, so its Transfer Server reads and writes the region's units for a crossing between
-    /// two processes (`storage::runtime::Request::Replicate`); its quota counts them as the
-    /// rank's exclusive storage. A part a restart of the epoch left is mapped again. Returns the
-    /// storage and where its units lie, a run per part in order: what the rank places
-    /// ([`Self::place`]).
-    ///
-    /// # Errors
-    ///
-    /// A part too short for its units, the driver's refusal, or the server's (the GPU's quota
-    /// cannot hold the parts) or the connection's failure; nothing stays retained.
-    pub(crate) fn region_storage(
-        &self,
-        region: &str,
-        device: DeviceId,
-        (parts, units, unit_bytes, length): (u32, u32, u64, usize),
-        access: &[DeviceId],
-    ) -> Result<(Arc<Storage>, Vec<UnitRun>)> {
-        if u64::from(units).saturating_mul(unit_bytes) > length as u64 {
-            return Err(Error::Invalid(format!(
-                "a part of region {region} of {length} bytes holds no {units} units of \
-                 {unit_bytes}"
-            )));
-        }
-        let scope = self.rank_scope()?;
-        let mut state = lock(&self.state);
-        let state = &mut *state;
-        let gpu = state.gpu(device)?;
-
-        // Each part an exclusive storage named by the region and its index, of the rank's epoch.
-        let names: Vec<String> = (0..parts).map(|part| format!("{region}#{part}")).collect();
-        let keys: Vec<Key> = names
-            .iter()
-            .map(|name| storage::key::exclusive(scope, name, length as u64, &gpu, self.epoch))
-            .collect();
-        let (got, descriptors) = state
-            .client
-            .get(keys.clone(), Mode::Region, Vec::new())
-            .map_err(|error| storage_error("taking a region's storage", error))?;
-        let mut found: BTreeMap<Key, OwnedFd> = BTreeMap::new();
-        let mut held: Vec<Option<OwnedFd>> = descriptors.into_iter().map(Some).collect();
-        for tensor in &got.tensors {
-            let descriptor = held
-                .get_mut(tensor.storage as usize)
-                .and_then(Option::take)
-                .ok_or_else(|| Error::Interface("a retained storage was named twice".into()))?;
-            found.insert(tensor.key, descriptor);
-        }
-
-        let storage = Storage::segmented(device, &vec![length; keys.len()], access)?;
-        let mut tensors = Vec::new();
-        let mut made = Vec::new();
-        for (index, (key, name)) in keys.iter().zip(&names).enumerate() {
-            match found.remove(key) {
-                Some(descriptor) => storage.import_segment(index, &descriptor)?,
-                None => {
-                    let mut tensor =
-                        byte_tensor(*key, name.clone(), 0, length as u64, Access::Exclusive);
-                    // Each tensor lies in the storage of the same position in the request.
-                    tensor.storage = u32::try_from(made.len())
-                        .map_err(|_| Error::Invalid("a region has too many parts".into()))?;
-                    tensors.push(tensor);
-                    made.push(storage.create_segment(index)?);
-                }
-            }
-        }
-
-        // The parts created here are published together, as storage of no cache segment; until
-        // then they are this storage's alone, which drops them if the server refuses.
-        if !made.is_empty() {
-            let record = StorageRecord {
-                location: Location::Device { gpu },
-                bytes: length as u64,
-                segment: None,
-                fabric: None,
-            };
-            let storages: Vec<_> = made
-                .iter()
-                .map(|descriptor| (record, descriptor.as_fd()))
-                .collect();
-            state
-                .client
-                .put(tensors, &storages)
-                .map_err(|error| storage_error("publishing a region's storage", error))?;
-        }
-        state.taken.extend(keys.iter().copied());
-
-        Ok((storage, part_runs(&keys, gpu, units, unit_bytes)))
-    }
-
-    /// Gives back the parts of a storage [`Self::region_storage`] took whose runs are `runs`,
-    /// each with its index in the storage: they are unmapped here at once, and their storage is
-    /// freed once no other process maps it. The caller has retired every device access to them.
-    ///
-    /// # Errors
-    ///
-    /// The driver's refusal, or the server's or the connection's failure.
-    pub(crate) fn release_region_storage(
-        &self,
-        storage: &Storage,
-        runs: &[(usize, &UnitRun)],
-    ) -> Result<()> {
-        let mut state = lock(&self.state);
-        let mut given = BTreeSet::new();
-        for (index, run) in runs {
-            storage.release_segment(*index)?;
-            state.taken.remove(&run.key);
-            given.insert(run.key);
-        }
-        self.release_keys(&mut state, &given, "giving back a region's storage")
-    }
-}
-
-/// The one field of a unit of a device region whose units exist once (a media rank's product
-/// buffer, [`StorageClient::region_storage`]): the unit's bytes. Every such region names it
-/// alike, whichever region and rank it is, because the Storage Server copies a crossing's units
-/// between two of them field by field, reading the source rank's run of each field the
-/// destination rank's runs name (`storage::protocol::UnitRun`).
-const PRODUCT_FIELD: &str = "products";
-
-/// Where the units of a region whose units exist once lie in the parts of its storage, retained
-/// under `keys` on the GPU whose UUID is `gpu`: a run per part, in order, of the units' one field
-/// ([`PRODUCT_FIELD`]), each part holding `units` units of `unit_bytes` from its first byte and
-/// the parts' units following one another in the region's numbering.
-fn part_runs(keys: &[Key], gpu: [u8; 16], units: u32, unit_bytes: u64) -> Vec<UnitRun> {
-    keys.iter()
-        .zip(0..)
-        .map(|(key, part)| UnitRun {
-            field: PRODUCT_FIELD.to_owned(),
-            key: *key,
-            location: Location::Device { gpu },
-            first: part * units,
-            count: units,
-            offset: 0,
-            bytes: unit_bytes,
-        })
-        .collect()
 }
 
 /// The buffer pool's statement of `runs`: each run of a field of the rank's units, with the GPU
@@ -1287,7 +1122,7 @@ impl ExclusiveStorage for StorageClient {
                         fabric: None,
                     };
                     let tensor =
-                        byte_tensor(*key, config.name.to_owned(), 0, bytes, Access::Exclusive);
+                        byte_tensor(*key, config.name.to_owned(), 0, bytes, Sharing::Private);
 
                     state
                         .client
@@ -1490,7 +1325,7 @@ impl ExclusiveStorage for StorageClient {
                         segment_name(config.name, part),
                         0,
                         bytes,
-                        Access::Exclusive,
+                        Sharing::Private,
                     );
                     tensor.storage = u32::try_from(records_and_fds.len())
                         .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
@@ -1538,7 +1373,7 @@ pub(super) fn byte_tensor(
     name: String,
     offset: u64,
     bytes: u64,
-    access: Access,
+    access: Sharing,
 ) -> TensorRecord {
     TensorRecord {
         key,
@@ -1571,32 +1406,6 @@ fn storage_error(what: &str, error: storage::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The product buffers of two ranks of two processes, the one a conditioning is written in
-    /// and the one a crossing copies it into, each retained under keys of its own region, state
-    /// their units' one field alike at the same bytes per unit: the Storage Server finds every
-    /// field the destination's runs name among the source's runs, and copies a crossing's units
-    /// between them (`storage::protocol::UnitRun`). Each part's run holds its own units, the
-    /// parts' units following one another from unit 0.
-    #[test]
-    fn the_product_buffers_of_two_ranks_state_one_field_a_crossing_copies() {
-        let written = part_runs(&[Key([1; 32]), Key([2; 32])], [10; 16], 6, 256);
-        let receiving = part_runs(&[Key([3; 32]), Key([4; 32])], [11; 16], 6, 256);
-
-        let fields = |runs: &[UnitRun]| -> BTreeSet<(String, u64)> {
-            runs.iter()
-                .map(|run| (run.field.clone(), run.bytes))
-                .collect()
-        };
-        assert_eq!(fields(&written), fields(&receiving));
-        assert_eq!(fields(&receiving).len(), 1, "a product unit is one field");
-
-        let units: Vec<(Key, u32, u32)> = receiving
-            .iter()
-            .map(|run| (run.key, run.first, run.count))
-            .collect();
-        assert_eq!(units, [(Key([3; 32]), 0, 6), (Key([4; 32]), 6, 6)]);
-    }
 
     /// A lost rank's relaunch takes the parts of every segmented storage its predecessor left:
     /// the first of them that creates a part releases only what its own predecessor left under
@@ -1663,7 +1472,7 @@ mod tests {
         let mut tensors = Vec::new();
         let mut storages = Vec::new();
         for (index, ((key, name, bytes), memfd)) in parts.iter().zip(&memfds).enumerate() {
-            let mut tensor = byte_tensor(*key, name.clone(), 0, *bytes, Access::Exclusive);
+            let mut tensor = byte_tensor(*key, name.clone(), 0, *bytes, Sharing::Private);
             tensor.storage = index as u32;
             tensors.push(tensor);
             let record = StorageRecord {
@@ -1792,7 +1601,7 @@ mod tests {
         let mut tensors = Vec::new();
         let mut storages = Vec::new();
         for (index, ((key, name, ordinal), memfd)) in parts.iter().zip(&memfds).enumerate() {
-            let mut tensor = byte_tensor(*key, name.clone(), 0, 4096, Access::Exclusive);
+            let mut tensor = byte_tensor(*key, name.clone(), 0, 4096, Sharing::Private);
             tensor.storage = index as u32;
             tensors.push(tensor);
             let record = StorageRecord {

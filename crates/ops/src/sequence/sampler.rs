@@ -81,7 +81,7 @@ pub const fn ban_words(vocabulary: u32) -> u32 {
 pub struct LogitsShape;
 
 impl Op for LogitsShape {
-    const NAME: &'static str = proto::module::operator::LOGITS_SHAPE;
+    const NAME: &'static str = "logits_shape";
 
     type Args<'a> = ShapeArgs;
 }
@@ -115,7 +115,7 @@ pub struct GreedySampleArgs {
 pub struct GreedySample;
 
 impl Op for GreedySample {
-    const NAME: &'static str = proto::module::operator::GREEDY_SAMPLE;
+    const NAME: &'static str = "greedy_sample";
 
     type Args<'a> = GreedySampleArgs;
 }
@@ -156,7 +156,7 @@ pub struct TopKArgs {
 pub struct TopK;
 
 impl Op for TopK {
-    const NAME: &'static str = proto::module::operator::TOP_K;
+    const NAME: &'static str = "top_k";
 
     type Args<'a> = TopKArgs;
 }
@@ -203,7 +203,7 @@ pub struct SamplingArgs {
 pub struct SamplingFromLogits;
 
 impl Op for SamplingFromLogits {
-    const NAME: &'static str = proto::module::operator::SAMPLING_FROM_LOGITS;
+    const NAME: &'static str = "sampling_from_logits";
 
     type Args<'a> = SamplingArgs;
 }
@@ -228,7 +228,7 @@ pub struct ArgMaxArgs {
 pub struct ArgMax;
 
 impl Op for ArgMax {
-    const NAME: &'static str = proto::module::operator::ARGMAX;
+    const NAME: &'static str = "argmax";
 
     type Args<'a> = ArgMaxArgs;
 }
@@ -247,7 +247,7 @@ pub struct LogSoftmaxArgs {
 pub struct LogSoftmax;
 
 impl Op for LogSoftmax {
-    const NAME: &'static str = proto::module::operator::LOG_SOFTMAX;
+    const NAME: &'static str = "log_softmax";
 
     type Args<'a> = LogSoftmaxArgs;
 }
@@ -274,7 +274,7 @@ pub struct LogprobArgs {
 pub struct LogprobGather;
 
 impl Op for LogprobGather {
-    const NAME: &'static str = proto::module::operator::LOGPROB_GATHER;
+    const NAME: &'static str = "logprob_gather";
 
     type Args<'a> = LogprobArgs;
 }
@@ -301,7 +301,7 @@ pub struct LogprobScoreArgs {
 pub struct LogprobScore;
 
 impl Op for LogprobScore {
-    const NAME: &'static str = proto::module::operator::LOGPROB_SCORE;
+    const NAME: &'static str = "logprob_score";
 
     type Args<'a> = LogprobScoreArgs;
 }
@@ -374,7 +374,7 @@ pub struct TopLogprobsArgs {
 pub struct TopLogprobs;
 
 impl Op for TopLogprobs {
-    const NAME: &'static str = proto::module::operator::TOP_LOGPROBS;
+    const NAME: &'static str = "top_logprobs";
 
     type Args<'a> = TopLogprobsArgs;
 }

@@ -39,7 +39,7 @@ pub struct Args {
 pub struct AdaptivePool;
 
 impl Op for AdaptivePool {
-    const NAME: &'static str = proto::module::operator::ADAPTIVE_POOL;
+    const NAME: &'static str = "adaptive_pool";
 
     type Args<'a> = Args;
 }

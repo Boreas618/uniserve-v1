@@ -166,7 +166,7 @@ pub struct Args {
 pub struct PagedAttention;
 
 impl Op for PagedAttention {
-    const NAME: &'static str = proto::module::operator::PAGED_ATTENTION;
+    const NAME: &'static str = "paged_attention";
 
     type Args<'a> = Args;
 

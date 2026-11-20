@@ -6,91 +6,22 @@ use crate::scheduler::kv::commits::draft_order;
 use crate::scheduler::kv::tables::{commit, fit_chunk, kept_for, restored, run, state_position};
 use crate::scheduler::types::span;
 
-/// A port no socket of the host listens on now.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-/// A ZMQ payload read as SGLang's consumers read it (`sgl-router`'s `kv_events/wire.rs`):
-/// a MessagePack array `[ts, events, attn_dp_rank]` whose events are maps tagged by `type`.
-fn decoded(payload: &[u8]) -> (f64, Vec<serde_json::Value>, serde_json::Value) {
-    let batch: serde_json::Value = rmp_serde::from_slice(payload).unwrap();
-    let [time, events, rank] = batch.as_array().unwrap().as_slice() else {
-        panic!("a batch is an array of three: {batch}");
-    };
-    (
-        time.as_f64().unwrap(),
-        events.as_array().unwrap().clone(),
-        rank.clone(),
-    )
-}
-
-/// SGLang's block hashes of `tokens` in pages of `block` (`mem_cache/utils.py`,
-/// `get_hash_str` and `hash_str_to_int64`): each page's SHA-256 over the previous digest and
-/// its tokens as little-endian `u32`s, its leading eight bytes as a big-endian `i64`.
-fn sglang_hashes(tokens: &[u32], block: usize) -> Vec<i64> {
-    use sha2::Digest as _;
-    let mut previous: Option<Vec<u8>> = None;
-    let mut hashes = Vec::new();
-    for page in tokens.chunks_exact(block) {
-        let mut digest = sha2::Sha256::new();
-        if let Some(previous) = &previous {
-            digest.update(previous);
-        }
-        for token in page {
-            digest.update(token.to_le_bytes());
-        }
-        let digest = digest.finalize().to_vec();
-        hashes.push(i64::from_be_bytes(digest[..8].try_into().unwrap()));
-        previous = Some(digest);
-    }
-    hashes
-}
-
-/// With `kv_events_config` stated, the scheduler publishes the pages its queue pair commits
-/// and learns evicted in SGLang's ZMQ format: a subscriber reads each step's batch as
-/// three frames, the stores of a request's full pages with their tokens, SGLang's block
-/// hashes and the page size, and the removal of the page the cache no longer lists; the
-/// replay socket responds to every batch from a sequence number on, then its end marker.
+/// With `kv_events_config` stated, the scheduler records the pages its queue pair commits
+/// and learns evicted in its pure in-memory KV event log (zero ZMQ/tokio on the scheduler
+/// thread; SGLang wire encoding and ZMTP framing live in the `kv-events` package).
 #[test]
-fn the_pages_it_commits_and_loses_are_published_as_sglang_kv_events() {
-    use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
+fn the_pages_it_commits_and_loses_are_recorded_as_kv_events() {
+    use crate::scheduler::kv::KvEventRecord;
 
     let mut session = serving(&[full(4)], KvCacheConfig::default());
-    let (live, replay) = (free_port(), free_port());
     session.scheduler.tune(|tuning| {
-        tuning.kv_events.endpoint = Some(format!("tcp://127.0.0.1:{live}"));
-        tuning.kv_events.replay_endpoint = Some(format!("tcp://127.0.0.1:{replay}"));
+        tuning.kv_events.endpoint = Some("tcp://127.0.0.1:15555".to_owned());
         tuning.kv_events.topic = "kv".to_owned();
         // No page is offloaded, so the cache's requests are the case's own.
         tuning.host_tier = false;
     });
-    // The step takes the settings: the publisher binds and states that it holds nothing.
+    // The step takes the settings and records the initial clear marker.
     session.scheduler.step();
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let mut subscriber = zeromq::SubSocket::new();
-    let mut dealer = zeromq::DealerSocket::new();
-    runtime.block_on(async {
-        subscriber
-            .connect(&format!("tcp://127.0.0.1:{live}"))
-            .await
-            .unwrap();
-        subscriber.subscribe("kv").await.unwrap();
-        dealer
-            .connect(&format!("tcp://127.0.0.1:{replay}"))
-            .await
-            .unwrap();
-        // The subscription reaches the publisher before the next batch is sent.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    });
 
     // A request of ten tokens fills two pages of four, whose commits are responded to.
     let id = session.request(1, (1..=10).collect());
@@ -106,7 +37,7 @@ fn the_pages_it_commits_and_loses_are_published_as_sglang_kv_events() {
     };
     session
         .scheduler
-        .commit_filled(id, &batch(Phase::Prefill, 0), 0);
+        .commit_filled(id, &batch("prefill", 0), 0);
     let commits: Vec<runtime::Request> = session
         .stamped()
         .into_iter()
@@ -134,90 +65,29 @@ fn the_pages_it_commits_and_loses_are_published_as_sglang_kv_events() {
     session.list(&[(keys[0], 0, DEVICE)]);
     session.scheduler.step();
 
-    let hashes = sglang_hashes(&(1..=8).collect::<Vec<u32>>(), 4);
-    let received = runtime.block_on(async {
-        let mut received = Vec::new();
-        for _ in 0..2 {
-            let message =
-                tokio::time::timeout(std::time::Duration::from_secs(10), subscriber.recv())
-                    .await
-                    .expect("a batch arrives")
-                    .unwrap();
-            received.push(message.into_vec());
-        }
-        received
-    });
-
-    // Batch 1: the two pages, stored on the device as one chain from no parent.
-    let [topic, sequence, payload] = &received[0][..] else {
-        panic!("a batch is three frames");
-    };
-    assert_eq!(&topic[..], b"kv");
-    assert_eq!(&sequence[..], &1u64.to_be_bytes());
-    let (time, events, rank) = decoded(payload);
-    assert!(time > 1.0e9, "the publisher's wall clock in seconds");
-    assert_eq!(rank, serde_json::json!(0));
+    let batches = session.scheduler.kv.drain_kv_event_batches();
+    assert_eq!(batches.len(), 3, "clear, store batch, removal batch: {batches:?}");
+    assert_eq!(batches[0], [KvEventRecord::Cleared]);
     assert_eq!(
-        events,
-        [serde_json::json!({
-            "type": "BlockStored",
-            "block_hashes": hashes,
-            "parent_block_hash": null,
-            "token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
-            "block_size": 4,
-            "lora_id": null,
-            "medium": "GPU",
-        })]
-    );
-
-    // Batch 2: the second page left the device.
-    let [_, sequence, payload] = &received[1][..] else {
-        panic!("a batch is three frames");
-    };
-    assert_eq!(&sequence[..], &2u64.to_be_bytes());
-    assert_eq!(
-        decoded(payload).1,
-        [serde_json::json!({
-            "type": "BlockRemoved",
-            "block_hashes": [hashes[1]],
-            "medium": "GPU",
-        })]
-    );
-
-    // The replay responds from batch 0, the publisher's start, which states it holds nothing.
-    let replayed = runtime.block_on(async {
-        let mut request = zeromq::ZmqMessage::from(Vec::new());
-        request.push_back(0u64.to_be_bytes().to_vec().into());
-        dealer.send(request).await.unwrap();
-        let mut replayed = Vec::new();
-        loop {
-            let message = tokio::time::timeout(std::time::Duration::from_secs(10), dealer.recv())
-                .await
-                .expect("the replay responds")
-                .unwrap()
-                .into_vec();
-            let end = message[2][..] == (-1i64).to_be_bytes();
-            replayed.push(message);
-            if end {
-                break replayed;
-            }
-        }
-    });
-    let sequences: Vec<&[u8]> = replayed.iter().map(|message| &message[2][..]).collect();
-    assert_eq!(
-        sequences,
+        batches[1],
         [
-            &0u64.to_be_bytes()[..],
-            &1u64.to_be_bytes()[..],
-            &2u64.to_be_bytes()[..],
-            &(-1i64).to_be_bytes()[..],
+            KvEventRecord::Stored {
+                key: keys[0],
+                parent: None,
+                tokens: vec![1, 2, 3, 4],
+                block_size: 4,
+                isolation: None,
+            },
+            KvEventRecord::Stored {
+                key: keys[1],
+                parent: Some(keys[0]),
+                tokens: vec![5, 6, 7, 8],
+                block_size: 4,
+                isolation: None,
+            },
         ]
     );
-    assert_eq!(
-        decoded(&replayed[0][3]).1,
-        [serde_json::json!({"type": "AllBlocksCleared"})]
-    );
-    assert_eq!(&replayed[1][3], &received[0][2]);
+    assert_eq!(batches[2], [KvEventRecord::Removed { key: keys[1] }]);
 }
 
 #[test]
@@ -247,7 +117,7 @@ fn filled_blocks_are_committed_in_order_and_a_migrating_tail_under_its_tail_key(
     };
     session
         .scheduler
-        .commit_filled(id, &batch(Phase::Prefill, 0), 0);
+        .commit_filled(id, &batch("prefill", 0), 0);
     assert_eq!(
         session.stamped(),
         [commit(0, keys[0], 4), commit(1, keys[1], 4)]
@@ -277,7 +147,7 @@ fn filled_blocks_are_committed_in_order_and_a_migrating_tail_under_its_tail_key(
     };
     session
         .scheduler
-        .commit_filled(other, &batch(Phase::Prefill, 0), 0);
+        .commit_filled(other, &batch("prefill", 0), 0);
     assert!(session.stamped().is_empty());
 }
 
@@ -377,7 +247,7 @@ fn a_tail_committed_as_its_request_leaves_is_stored_after_the_detach() {
     let store = runtime::Request::Store {
         group: A,
         keys: vec![tail],
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     session.scheduler.post().unwrap();
     record.clear();
@@ -407,7 +277,7 @@ fn a_sliding_window_gives_up_what_lies_behind_it() {
     // Later calls read from token 12 on: blocks 0 to 2 go, the full-attention class keeps all.
     session
         .scheduler
-        .give_up_behind(id, &batch(Phase::Decode, 0), 0);
+        .give_up_behind(id, &batch("decode", 0), 0);
     assert_eq!(session.stamped(), [release(1, 1, 0, 3)]);
     assert_eq!(
         session.row(id).blocks[1],
@@ -428,7 +298,7 @@ fn a_sliding_window_gives_up_what_lies_behind_it() {
 /// keeps the boundary alone.
 #[test]
 fn a_prompt_that_transfers_keeps_its_last_boundary_and_its_end() {
-    let state = (CacheGroupKind::State, 4);
+    let state = (ContextPolicy::overwrite(), 4);
     let mut session = serving(&[full(4), state], KvCacheConfig::default());
     let id = session.request(1, (1..=18).collect());
 
@@ -443,12 +313,12 @@ fn a_prompt_that_transfers_keeps_its_last_boundary_and_its_end() {
     let chunk = |session: &Session| {
         fit_chunk(
             session.row(id),
-            Phase::Prefill,
+            "prefill",
             10,
             &session.scheduler.groups,
         )
     };
-    let kept = |session: &Session| kept_for(session.row(id), Phase::Prefill, (16, 18), 4, 4);
+    let kept = |session: &Session| kept_for(session.row(id), "prefill", (16, 18), 4, 4);
     assert_eq!(chunk(&session), 10);
     assert_eq!(kept(&session), None);
 
@@ -467,7 +337,7 @@ fn a_prompt_that_transfers_keeps_its_last_boundary_and_its_end() {
 /// checkpoint.
 #[test]
 fn a_continuation_from_inside_a_block_is_settled_on_its_imported_state() {
-    let state = (CacheGroupKind::State, 4);
+    let state = (ContextPolicy::overwrite(), 4);
     let mut session = serving(&[full(4), state], KvCacheConfig::default());
     let id = session.request(1, (1..=18).collect());
     if let proto::request::Request::Generation(input) = &mut session.row_mut(id).input {
@@ -507,7 +377,7 @@ fn a_continuation_from_inside_a_block_is_settled_on_its_imported_state() {
 
 #[test]
 fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
-    let state = (CacheGroupKind::State, 4);
+    let state = (ContextPolicy::overwrite(), 4);
     let mut session = serving(&[full(4), state], KvCacheConfig::default());
     let id = session.request(1, (1..=20).collect());
 
@@ -536,7 +406,7 @@ fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
     session.row_mut(id).num_computed_tokens = 8;
     session
         .scheduler
-        .give_up_behind(id, &batch(Phase::Prefill, 8), 0);
+        .give_up_behind(id, &batch("prefill", 8), 0);
     assert!(session.stamped().is_empty());
     assert_eq!(
         ahead(session.row(id), &session.scheduler.kv_step())[1],
@@ -549,20 +419,20 @@ fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
     // A chunk ends where the table holds its checkpoint, or short of the next boundary.
     assert!(holds_blocks_for(
         session.row(id),
-        (Phase::Prefill, 8),
+        ("prefill", 8),
         &session.scheduler.groups,
         &session.scheduler.config
     ));
     assert!(!holds_blocks_for(
         session.row(id),
-        (Phase::Prefill, 5),
+        ("prefill", 5),
         &session.scheduler.groups,
         &session.scheduler.config
     ));
     assert_eq!(
         fit_chunk(
             session.row(id),
-            Phase::Prefill,
+            "prefill",
             12,
             &session.scheduler.groups
         ),
@@ -571,7 +441,7 @@ fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
     assert_eq!(
         fit_chunk(
             session.row(id),
-            Phase::Prefill,
+            "prefill",
             5,
             &session.scheduler.groups
         ),
@@ -582,7 +452,7 @@ fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
     session.row_mut(id).num_computed_tokens = 16;
     session
         .scheduler
-        .give_up_behind(id, &batch(Phase::Prefill, 16), 0);
+        .give_up_behind(id, &batch("prefill", 16), 0);
     assert_eq!(session.stamped(), [release(1, 1, 1, 1)]);
     assert_eq!(
         session.row(id).blocks[1],
@@ -616,11 +486,11 @@ fn a_verification_commits_its_checkpoint_once_its_accepted_tokens_reach_the_boun
         state_interval: std::num::NonZeroU32::new(8).unwrap(),
         ..KvCacheConfig::default()
     };
-    let mut session = serving(&[full(4), (CacheGroupKind::State, 4)], kv);
+    let mut session = serving(&[full(4), (ContextPolicy::overwrite(), 4)], kv);
     let id = session.request(1, (1..=6).collect());
     let request = session.row_mut(id);
     request.status = RequestStatus::Running;
-    request.placement[Phase::Verify.index()] = Some(A);
+    request.placement.insert("verify".to_owned(), A);
     // The verification of token 7 and its draft at position 7 ran up to 8 and kept the state
     // there; the draft was rejected, so 7 tokens are computed and the corrected token 9 is
     // sampled. The full-attention table holds three blocks, the first committed; the state
@@ -637,14 +507,14 @@ fn a_verification_commits_its_checkpoint_once_its_accepted_tokens_reach_the_boun
     // Its live block and the block of the state after its one verified token.
     request.live = 2;
 
-    let verified = batch(Phase::Verify, 8);
+    let verified = batch("verify", 8);
     session.scheduler.commit_filled(id, &verified, 0);
     session.scheduler.give_up_behind(id, &verified, 0);
     assert!(session.stamped().is_empty());
     assert_eq!(session.row(id).blocks[1], table(1, 2));
     assert!(holds_blocks_for(
         session.row(id),
-        (Phase::Verify, 1),
+        ("verify", 1),
         &session.scheduler.groups,
         &session.scheduler.config
     ));
@@ -679,7 +549,7 @@ fn a_verification_commits_its_checkpoint_once_its_accepted_tokens_reach_the_boun
 
 #[test]
 fn drafts_are_given_up_from_the_request_with_the_fewest_tokens_left() {
-    let draft = (CacheGroupKind::Draft, 4);
+    let draft = (ContextPolicy::optional_lookahead(), 4);
     let mut session = serving(&[full(4), draft], KvCacheConfig::default());
     for (id, generated) in [(1, 2), (2, 10), (3, 0)] {
         let id = session.request(id, (1..=8).collect());
@@ -748,7 +618,7 @@ fn the_write_policy_stores_full_blocks_and_windows_before_aligned_boundaries() {
 
     assert_eq!(
         policy(&session, &commit(0, 5), &Completion::Committed),
-        Some(store(Tier::Host))
+        Some(store(Medium::Host))
     );
     assert_eq!(
         policy(&session, &commit(0, 5), &Completion::Duplicate),
@@ -759,7 +629,7 @@ fn the_write_policy_stores_full_blocks_and_windows_before_aligned_boundaries() {
     // a reissue reuses, 96, ends block 23.
     assert_eq!(
         policy(&session, &commit(1, 15), &Completion::Committed),
-        Some(store(Tier::Host))
+        Some(store(Medium::Host))
     );
     assert_eq!(
         policy(&session, &commit(1, 14), &Completion::Committed),
@@ -767,12 +637,12 @@ fn the_write_policy_stores_full_blocks_and_windows_before_aligned_boundaries() {
     );
     assert_eq!(
         policy(&session, &commit(1, 23), &Completion::Committed),
-        Some(store(Tier::Host))
+        Some(store(Medium::Host))
     );
 
     // A host copy is stored on to the remote store only when the deployment has one.
     let stored = Completion::Stored { keys: Vec::new() };
-    assert_eq!(policy(&session, &store(Tier::Host), &stored), None);
+    assert_eq!(policy(&session, &store(Medium::Host), &stored), None);
     let kv = KvCacheConfig {
         mooncake: Some(storage::connector::Settings {
             master: "master:1".parse().unwrap(),
@@ -786,8 +656,8 @@ fn the_write_policy_stores_full_blocks_and_windows_before_aligned_boundaries() {
     };
     session.scheduler.groups[0].capacity.kv_cache = Some(kv);
     assert_eq!(
-        policy(&session, &store(Tier::Host), &stored),
-        Some(store(Tier::Remote))
+        policy(&session, &store(Medium::Host), &stored),
+        Some(store(Medium::Remote))
     );
 }
 
@@ -862,7 +732,7 @@ fn an_encoder_output_is_pinned_where_cached_and_else_allocated_and_committed_onc
     assert_eq!(session.row(id).encodings[0].1, None);
 
     // The encode computed it: it is committed under its key, its rows as tokens, and held.
-    let mut encoded = batch(Phase::VisionEncode, 0);
+    let mut encoded = batch("encode_image", 0);
     encoded.media.push(crate::batch::MediaRow {
         request: id,
         slot: 1,
@@ -924,7 +794,7 @@ fn the_kv_decisions_alone_pin_the_hit_and_allocate_the_first_chunk() {
         ..KvCacheConfig::default()
     });
     let mut request = attached(&[(A, OWNER_A, 3)]);
-    request.placement[Phase::Prefill.index()] = Some(A);
+    request.placement.insert("prefill".to_owned(), A);
     request.token_ids = (1..=9).collect();
     request.num_prompt_tokens = 9;
     request.keys = kv.keys_of(&request, &groups);
@@ -977,4 +847,37 @@ fn the_kv_decisions_alone_pin_the_hit_and_allocate_the_first_chunk() {
         asked: 6,
     };
     assert_eq!(request.blocks[0], asked);
+}
+
+#[test]
+fn finalize_resets_asked_to_finalized_range_so_growth_leaves_no_hole() {
+    let mut session = serving(&[full(4)], KvCacheConfig::default());
+    let id = session.request(1, (1..=120).collect());
+
+    // Round 1 expected a 29-block hit (116 tokens) and asked through block 30, but only blocks
+    // 0..5 landed read-only while the later blocks were released and nothing past them is held.
+    {
+        let row = session.row_mut(id);
+        row.num_cached_tokens = 116;
+        row.blocks[0] = Blocks {
+            first: 0,
+            shared: 5,
+            end: 5,
+            asked: 30,
+        };
+    }
+
+    let asks = session.scheduler.missing_requests(id);
+    // Chunk size in `serving` is 8 tokens (2 blocks) + LOW_WATERMARK (1) -> reach = 8.
+    assert_eq!(asks, [allocate(1, 0, 5, 3)]);
+    assert_eq!(
+        session.row(id).blocks[0],
+        Blocks {
+            first: 0,
+            shared: 5,
+            end: 5,
+            asked: 8,
+        },
+        "finalize must reset stale asked=30 down to 8 so later allocations start at 8 with no hole"
+    );
 }

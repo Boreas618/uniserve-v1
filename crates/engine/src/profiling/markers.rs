@@ -698,7 +698,7 @@ impl DeviceMarkers {
         let address = DevicePtr::from_address;
         // Each word names the stamp kernel's parameter it fills; the launch holds them to the
         // module's signature.
-        let mut arguments = Arguments::new(proto::module::operator::RANGE_MARKER);
+        let mut arguments = Arguments::new("range_marker");
         arguments
             .pointer("switches", address(self.switches.address()))
             .u32("klass", 0)
@@ -796,7 +796,7 @@ impl DeviceMarkers {
     /// function: a kernel that queued behind the device's work gives a wide sample, which
     /// [`Markers::clock_of`] passes over for a narrower one.
     fn sample(&self) -> Result<Clock> {
-        let mut arguments = Arguments::new(proto::module::operator::RANGE_MARKER);
+        let mut arguments = Arguments::new("range_marker");
         arguments.pointer("out", DevicePtr::from_address(self.clock_out.address()));
         let before = (realtime(), 0);
         self.kernels

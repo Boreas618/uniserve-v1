@@ -5,7 +5,7 @@
 //! kernel that accepts other drafts than the verification found is refused there.
 
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use uniserve::ops::Kernel;
+use uniserve::kernel::Kernel;
 use uniserve::speculative::{Accept, AcceptArgs};
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, register};

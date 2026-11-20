@@ -67,7 +67,7 @@ pub struct Args {
 pub struct ModulatedRmsNorm;
 
 impl Op for ModulatedRmsNorm {
-    const NAME: &'static str = proto::module::operator::MODULATED_RMS_NORM;
+    const NAME: &'static str = "modulated_rms_norm";
 
     type Args<'a> = Args;
 }
@@ -90,7 +90,7 @@ pub struct GatedResidualArgs {
 pub struct GatedResidual;
 
 impl Op for GatedResidual {
-    const NAME: &'static str = proto::module::operator::GATED_RESIDUAL;
+    const NAME: &'static str = "gated_residual";
 
     type Args<'a> = GatedResidualArgs;
 }

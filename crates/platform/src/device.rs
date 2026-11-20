@@ -233,6 +233,53 @@ impl DeviceId {
             })
         })
     }
+
+    /// Releases unused device memory held by the CUDA graphs allocator on this
+    /// device back to the OS/driver (`cuDeviceGraphMemTrim`).
+    pub fn trim_graph_memory(self) -> Result<()> {
+        let driver = driver()?;
+        let device = self.handle()?;
+        driver.check(
+            // SAFETY: `device` is a valid CUdevice handle obtained above.
+            unsafe { (driver.device_graph_mem_trim)(device) },
+            "cuDeviceGraphMemTrim",
+        )
+    }
+
+    /// Returns `(used, reserved)` device bytes currently tracked by the CUDA
+    /// graphs asynchronous allocator on this device (`cuDeviceGetGraphMemAttribute`).
+    pub fn graph_memory_bytes(self) -> Result<(u64, u64)> {
+        const CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT: u32 = 0;
+        const CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT: u32 = 2;
+
+        let driver = driver()?;
+        let device = self.handle()?;
+        let mut used = 0_u64;
+        let mut reserved = 0_u64;
+        driver.check(
+            // SAFETY: `used` is a valid `u64` out-parameter matching `CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT`.
+            unsafe {
+                (driver.device_get_graph_mem_attribute)(
+                    device,
+                    CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT,
+                    (&raw mut used).cast(),
+                )
+            },
+            "cuDeviceGetGraphMemAttribute",
+        )?;
+        driver.check(
+            // SAFETY: `reserved` is a valid `u64` out-parameter matching `CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT`.
+            unsafe {
+                (driver.device_get_graph_mem_attribute)(
+                    device,
+                    CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+                    (&raw mut reserved).cast(),
+                )
+            },
+            "cuDeviceGetGraphMemAttribute",
+        )?;
+        Ok((used, reserved))
+    }
 }
 
 #[cfg(test)]

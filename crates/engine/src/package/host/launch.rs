@@ -1,12 +1,13 @@
-//! Base kernel dispatch, update-comparison reference execution, probe bracketing, and
-//! native base-object interface backends for [`TensorHost`].
+//! CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`, `Graph`,
+//! `RequestStore`), update-comparison hooks, and runtime step buffer lending for [`TensorHost`].
+//!
+//! Zero operator dispatch lives here: every operator call resolves through registered wasm
+//! `Kernel` implementations (`uniserve-builtins` or deployment modules).
 
-use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
 use nn::TokenBatch;
-use nn::functional::{self as f, Activation, WeightOrder};
-use nn::modules::{Precision, RotaryConfig, Spectrum};
+use nn::functional as f;
 use registry::{
     Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
     OperatorBackend, module_extra_borrows, ok_reply, reply, tensor_extra_borrows,
@@ -16,26 +17,23 @@ use tensor::{DType, Device, Shape, Tensor};
 use uniserve::interface::Interface;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
 use uniserve::objects::{
-    CheckpointObject, DeviceObject, ModuleObject, RequestStoreObject, TensorObject,
+    CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
 };
 
-use crate::memory::cache::Blocks;
-
-use super::files::{concatenated, extents, holds, shard, staged};
-use super::weights::{Stacks, exchange_fused, held_experts};
+use super::files::{
+    holds, host_tensor, read_bytes_of, read_select, read_shard, read_tensor,
+};
 use super::{
-    ExpertStacks, MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Share, Slot,
-    StoredRead, TensorHost, WINDOW, activation, adopt_slot, code, derive_slot, dtype, expert_slots,
-    lend_slot, ordered_slots, record_field, ring_lanes, slot_ref, state_axes,
+    MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Slot, TensorHost, WINDOW,
+    activation, adopt_slot, code, contiguous_strides, derive_slot, dtype, expert_slots,
+    held_experts, lend_slot, opened_key, ordered_slots, record_field, ring_lanes, selected_key,
+    slot_ref, stack_key, state_axes,
 };
 
-/// Decodes a boundary mesh-axis code into [`Axis`].
 fn axis_of(code: u32) -> Result<Axis, String> {
     Axis::of(code).ok_or_else(|| format!("no mesh axis has the code {code}"))
 }
 
-/// The batch's count of live tokens as a routed block of a rank at `mesh` reads it: a member of
-/// a sequence split routes every row of its share, which the whole batch's count does not bound.
 fn live_tokens<'a>(batch: &'a TokenBatch, mesh: &DeviceMesh) -> Option<&'a Tensor> {
     match mesh.sequence.parts {
         1 => batch.live_tokens.as_ref(),
@@ -43,30 +41,6 @@ fn live_tokens<'a>(batch: &'a TokenBatch, mesh: &DeviceMesh) -> Option<&'a Tenso
     }
 }
 
-/// Writes `key` and `value`, the batch's `[tokens, kv_heads, head_dim]` keys and values, into
-/// layer `layer` of the appended context `pages` at the batch's positions (its slot mapping).
-fn write_keys(
-    batch: &TokenBatch,
-    pages: &Blocks,
-    layer: usize,
-    (key, value): (&Tensor, &Tensor),
-) -> nn::Result<()> {
-    let planes = pages.planes(layer)?;
-    let flags = pages.flags(layer)?;
-    let scales = pages.scales(layer)?;
-
-    f::kv_write_(
-        batch,
-        (&planes.0, &planes.1),
-        (&flags.0, &flags.1),
-        (scales.0.as_ref(), scales.1.as_ref()),
-        key,
-        value,
-    )
-}
-
-/// The elements one request's state of field `field` of the overwritten context whose present
-/// half is `present` holds.
 fn state_elements(
     overwritten: &[Overwritten],
     present: u32,
@@ -83,16 +57,12 @@ fn state_elements(
         .ok_or_else(|| format!("tensor {present} is the half of no context keeping `{field}`"))
 }
 
-/// The states of `blocks` of the field's view `view`, `[frames, frame_elements]` F32 whose block
-/// `b` holds `elements` from element `b · frame_elements`, copied into a `[blocks, elements]`
-/// snapshot (`cache_block_snapshot`).
 fn block_snapshot(view: &Tensor, blocks: &[i64], elements: usize) -> ops::Result<Tensor> {
     let snapshot = ops::empty((blocks.len(), elements), view.dtype())?;
     if blocks.is_empty() {
         return Ok(snapshot);
     }
     let (field, indices) = block_operands(view, blocks, elements)?;
-
     ops::call::<ops::block_copy::CacheBlockSnapshot>(ops::block_copy::SnapshotArgs {
         field,
         blocks: ops::operand(&indices)?,
@@ -101,15 +71,12 @@ fn block_snapshot(view: &Tensor, blocks: &[i64], elements: usize) -> ops::Result
     Ok(snapshot)
 }
 
-/// Writes `snapshot`, a [`block_snapshot`] of `blocks`, back into the field's view `view`
-/// (`cache_block_scatter`).
 fn block_scatter(view: &Tensor, blocks: &[i64], snapshot: &Tensor) -> ops::Result<()> {
     if blocks.is_empty() {
         return Ok(());
     }
     let elements = snapshot.dims()[1];
     let (field, indices) = block_operands(view, blocks, elements)?;
-
     ops::call::<ops::block_copy::CacheBlockScatter>(ops::block_copy::ScatterArgs {
         field,
         blocks: ops::operand(&indices)?,
@@ -117,8 +84,6 @@ fn block_scatter(view: &Tensor, blocks: &[i64], snapshot: &Tensor) -> ops::Resul
     })
 }
 
-/// The view `view` as `[frames, elements]` blocks one frame apart, and `blocks` as the `[count]`
-/// I64 device indices the block copies read.
 fn block_operands(
     view: &Tensor,
     blocks: &[i64],
@@ -138,8 +103,6 @@ fn block_operands(
     Ok((field, indices))
 }
 
-/// Unique in-bounds row indices written by a step's `slot_mapping` into an `index_keys` plane
-/// with `ratio` positions per key and `total_rows` rows.
 fn active_plane_slots(
     slots: &Tensor,
     ratio: usize,
@@ -153,8 +116,7 @@ fn active_plane_slots(
     let raw: Vec<u32> = if !matches!(slots.device(), Device::Cpu) {
         let operand = ops::operand(slots).map_err(|error| error.to_string())?;
         let mut host = vec![0_u32; count];
-        // SAFETY: `host` holds `count` u32 elements and the event synchronize below finishes the
-        // copy before `host` is read.
+        // SAFETY: `host` holds `count` u32 values and the event synchronize below completes before read.
         unsafe {
             platform::memcpy_async(
                 host.as_mut_ptr() as u64,
@@ -186,7 +148,6 @@ fn active_plane_slots(
     Ok(unique)
 }
 
-/// Copies `slots` rows (each `row_elems` contiguous elements) out of `plane` on `stream`.
 fn gather_plane_rows(
     plane: &Tensor,
     slots: &[usize],
@@ -211,8 +172,7 @@ fn gather_plane_rows(
         .ptr
         .address();
     for (i, &slot) in slots.iter().enumerate() {
-        // SAFETY: `slot < total_rows` was checked by `active_plane_slots`, `plane` is contiguous,
-        // and `snapshot` holds `slots.len()` contiguous rows of `row_bytes`.
+        // SAFETY: `slot < total_rows` was verified by `active_plane_slots`.
         unsafe {
             platform::memcpy_async(
                 dst + (i * row_bytes) as u64,
@@ -226,7 +186,6 @@ fn gather_plane_rows(
     Ok(snapshot)
 }
 
-/// Writes `snapshot` (from [`gather_plane_rows`]) back into `plane` at `slots` on `stream`.
 fn scatter_plane_rows(
     plane: &Tensor,
     slots: &[usize],
@@ -250,7 +209,7 @@ fn scatter_plane_rows(
         .ptr
         .address();
     for (i, &slot) in slots.iter().enumerate() {
-        // SAFETY: `slot < total_rows` and `snapshot` holds `slots.len()` rows of `row_bytes`.
+        // SAFETY: `slot < total_rows` and `snapshot` holds `slots.len()` contiguous rows.
         unsafe {
             platform::memcpy_async(
                 dst + (slot * row_bytes) as u64,
@@ -264,1127 +223,42 @@ fn scatter_plane_rows(
     Ok(())
 }
 
-impl TensorHost {
-    /// Computes the call at `key` on `arguments` with the kernel the module of the replaced
-    /// model's instance registers at the longest path covering the key (`Kernel`'s
-    /// `launch_arguments`): each tensor is lent into that instance's handles for the call, and a
-    /// tensor it wrote is taken back at its own handle, a declared tensor the kernel made the
-    /// storage of included. Returns whether such a kernel computed the call: `false` while no
-    /// model is replaced, or its module registers no kernel covering the key.
-    ///
-    /// # Errors
-    ///
-    /// The replaced instance's refusal or its kernel's failure, a handle that names no tensor, or
-    /// a kernel that made tensors.
-    fn has_replaced(&self, key: &str) -> bool {
-        self.replaced
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .is_some_and(|replaced| replaced.has_reference(key))
+/// Byte-reinterpreting view of `tensor` as element type `target`.
+fn view_as_dtype(tensor: &Tensor, target: DType) -> Result<Tensor, String> {
+    if tensor.dtype() == target {
+        return Ok(tensor.clone());
     }
-
-    /// Whether the base covers `key` via [`Self::launch`] or [`Self::launch_layer`].
-    pub(super) fn covers_base(key: &str) -> bool {
-        let operator = key.split('/').next().unwrap_or(key);
-        matches!(
-            operator,
-            "load"
-                | "inv_freq"
-                | "embedding"
-                | "accept"
-                | "gemm"
-                | "mxfp8_gemm"
-                | "rms_norm"
-                | "add_rms_norm"
-                | "silu_and_mul"
-                | "rotary"
-                | "qk_norm_rope"
-                | "paged_attention"
-                | "index_select"
-                | "vocab_unpad"
-                | "sample"
-                | "cat"
-                | "contiguous"
-                | "act_and_mul"
-                | "gated_rms_norm"
-                | "topk_softmax"
-                | "expert_exchange"
-                | "moe_sort"
-                | "gather_gemm"
-                | "route_gemm"
-                | "moe_unpermute"
-                | "sigmoid_gated_add"
-                | "causal_conv1d"
-                | "gated_delta_rule"
-                | "experts"
-                | "kv_write"
-                | "index_keys"
-                | "index_scores"
-                | "indexed_attention"
-                | "ring"
-                | "token_history"
-                | "top_k"
-                | "index_put"
-        ) || Self::covers_layer(operator)
+    let from_bytes = tensor
+        .dtype()
+        .size_in_bytes()
+        .ok_or_else(|| format!("{:?} has no whole-byte size", tensor.dtype()))?;
+    let to_bytes = target
+        .size_in_bytes()
+        .ok_or_else(|| format!("{target:?} has no whole-byte size"))?;
+    let mut dims = tensor.dims().to_vec();
+    let last = dims
+        .last_mut()
+        .ok_or_else(|| "view_as requires at least one axis".to_owned())?;
+    if !(*last * from_bytes).is_multiple_of(to_bytes) {
+        return Err(format!(
+            "last axis {} of {:?} ({from_bytes}B) does not divide {target:?} ({to_bytes}B)",
+            *last,
+            tensor.dtype()
+        ));
     }
-
-    fn launch_replaced(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        key: &str,
-        arguments: &[Argument],
-    ) -> Result<bool, String> {
-        let Some(replaced) = self.replaced.as_ref().and_then(std::sync::Weak::upgrade) else {
-            return Ok(false);
-        };
-        replaced.launch_reference(key, arguments, handles, &mut self.launched)
+    *last = (*last * from_bytes) / to_bytes;
+    if matches!(tensor.device(), Device::Cpu) {
+        let bytes = read_bytes_of(tensor)?;
+        return host_tensor(&dims, target, &bytes);
     }
-
-    /// The base's kernel at `key` on `arguments`.
-    pub(crate) fn launch(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        key: &str,
-        arguments: &[Argument],
-    ) -> Result<Vec<u32>, String> {
-        LaunchOps {
-            host: self,
-            handles,
-        }
-        .run(key, arguments)
-    }
-}
-
-/// Scopes [`TensorHost`] alongside the active [`Handles`] table for base operator dispatch.
-struct LaunchOps<'a> {
-    host: &'a mut TensorHost,
-    handles: &'a mut Handles<ObjectEntry>,
-}
-
-impl Deref for LaunchOps<'_> {
-    type Target = TensorHost;
-
-    fn deref(&self) -> &Self::Target {
-        self.host
-    }
-}
-
-impl DerefMut for LaunchOps<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.host
-    }
-}
-
-impl LaunchOps<'_> {
-    fn tensor(&self, handle: u32) -> Result<&Tensor, String> {
-        self.host.tensor(self.handles, handle)
-    }
-
-    fn bind(&mut self, handle: u32, tensor: Tensor) -> Result<(), String> {
-        self.host.bind(self.handles, handle, tensor)
-    }
-
-    fn slot_dtype(&self, handle: u32) -> Option<DType> {
-        self.host.slot_dtype(self.handles, handle)
-    }
-
-    fn projection_of(&self, weight: u32) -> Option<&Arc<nn::modules::Linear>> {
-        self.host.projection_of(self.handles, weight)
-    }
-
-    fn brought(&mut self, handle: u32, pinned: Option<DType>) -> Result<Tensor, String> {
-        self.host.brought(self.handles, handle, pinned)
-    }
-
-    fn adopt_read(&mut self, slot: Slot) -> u32 {
-        adopt_slot(self.handles, slot, Access::Read)
-    }
-
-    fn adopt_write(&mut self, slot: Slot) -> u32 {
-        adopt_slot(self.handles, slot, Access::Write)
-    }
-
-    fn launch_layer(&mut self, key: &str, arguments: &[Argument]) -> Option<Result<Vec<u32>, String>> {
-        self.host.launch_layer(self.handles, key, arguments)
-    }
-
-    fn run(&mut self, key: &str, arguments: &[Argument]) -> Result<Vec<u32>, String> {
-        self.launched += 1;
-        let operator = key.split('/').next().unwrap_or(key);
-        let fail = |error: nn::Error| format!("{key}: {error}");
-
-        match (operator, arguments) {
-            ("load", [Argument::Read(stored), Argument::Output]) => {
-                // A projection is on the device as the base loaded it.
-                if let Some(Slot::Projection(projection)) = slot_ref(self.handles, *stored) {
-                    let projection = projection.clone();
-                    return Ok(vec![self.adopt_read(Slot::Projection(projection))]);
-                }
-                // The checkpoint's tensor, as its loader reads it onto the device.
-                let tensor = self.brought(*stored, None)?;
-                let handle = self.adopt_read(Slot::Bound(tensor));
-                if let Some(name) = self.read.get(stored).cloned() {
-                    self.read.insert(handle, name);
-                }
-                Ok(vec![handle])
-            }
-
-            (
-                "inv_freq",
-                [
-                    Argument::Float(theta),
-                    Argument::Integer(dim),
-                    Argument::Output,
-                ],
-            ) => {
-                let config = RotaryConfig {
-                    theta: *theta,
-                    dim: *dim as u32,
-                    spectrum: Spectrum::Default,
-                    precision: Precision::F32,
-                };
-                let frequencies = config.inverse_frequencies().map_err(fail)?;
-                let tensor = self.opened(format!("inv_freq/{theta}/{dim}"), |loader| {
-                    loader
-                        .root()
-                        .pp("rotary_emb")
-                        .constant("inv_freq", DType::F32, frequencies.len(), &frequencies)
-                        .map_err(fail)
-                })?;
-                Ok(vec![self.adopt_read(Slot::Bound(tensor))])
-            }
-
-            (
-                "embedding",
-                [
-                    Argument::Read(ids),
-                    Argument::Read(table),
-                    Argument::Integer(first),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let embedded =
-                    f::embedding(self.tensor(*ids)?, self.tensor(*table)?, *first as u32)
-                        .map_err(fail)?;
-                self.bind(*out, embedded)?;
-                Ok(Vec::new())
-            }
-
-            // A verification's acceptance (`uniserve::speculative::Accept`): the base's kernel,
-            // which a call from the runner reaches when no kernel of the module covers it.
-            (
-                "accept",
-                [
-                    Argument::Read(chosen),
-                    Argument::Read(drafts),
-                    Argument::Read(windows),
-                    Argument::Read(firsts),
-                    Argument::Write(agreed),
-                    Argument::Write(last),
-                ],
-            ) => {
-                let (accepted, ends) = crate::runner::causal_lm::speculation::accept(
-                    self.tensor(*chosen)?,
-                    self.tensor(*drafts)?,
-                    self.tensor(*windows)?,
-                    self.tensor(*firsts)?,
-                )
-                .map_err(fail)?;
-                self.bind(*agreed, accepted)?;
-                self.bind(*last, ends)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "gemm",
-                [
-                    Argument::Read(x),
-                    Argument::Read(weight),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let x_tensor = self.tensor(*x)?;
-                let out_dtype = self.slot_dtype(*out).unwrap_or_else(|| x_tensor.dtype());
-                let product = match self.projection_of(*weight) {
-                    Some(projection) if out_dtype == x_tensor.dtype() => {
-                        projection.forward(x_tensor)
-                    }
-                    _ => f::linear_as(
-                        x_tensor,
-                        self.tensor(*weight)?,
-                        None,
-                        WeightOrder::NxK,
-                        out_dtype,
-                    ),
-                }
-                .map_err(fail)?;
-                self.bind(*out, product)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "mxfp8_gemm",
-                [
-                    Argument::Read(codes),
-                    Argument::Read(a_scale),
-                    Argument::Read(weight),
-                    Argument::Read(w_scale),
-                    Argument::Integer(groups),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let out_dtype = self.slot_dtype(*out).unwrap_or(DType::BF16);
-                let product = f::mxfp8_gemm(
-                    self.tensor(*codes)?,
-                    self.tensor(*a_scale)?,
-                    self.tensor(*weight)?,
-                    self.tensor(*w_scale)?,
-                    *groups,
-                    out_dtype,
-                )
-                .map_err(fail)?;
-                self.bind(*out, product)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "rms_norm",
-                [
-                    Argument::Read(x),
-                    Argument::Read(weight),
-                    Argument::Float(eps),
-                    Argument::Integer(centred),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let x = self.tensor(*x)?;
-                let normalized =
-                    f::rms_norm(x, self.tensor(*weight)?, *eps, *centred != 0, x.dtype())
-                        .map_err(fail)?;
-                self.bind(*out, normalized)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "add_rms_norm",
-                [
-                    Argument::Read(x),
-                    Argument::Write(residual),
-                    Argument::Read(weight),
-                    Argument::Float(eps),
-                    Argument::Integer(centred),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let (normalized, sum) = f::add_rms_norm(
-                    self.tensor(*x)?,
-                    self.tensor(*residual)?,
-                    self.tensor(*weight)?,
-                    *eps,
-                    *centred != 0,
-                )
-                .map_err(fail)?;
-                self.bind(*residual, sum)?;
-                self.bind(*out, normalized)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "silu_and_mul",
-                [
-                    Argument::Read(gate),
-                    Argument::Read(up),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let gated = f::act_and_mul(
-                    self.tensor(*gate)?,
-                    self.tensor(*up)?,
-                    Activation::Silu,
-                    false,
-                )
-                .map_err(fail)?;
-                self.bind(*out, gated)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "rotary",
-                [
-                    Argument::Read(positions),
-                    Argument::Read(inv_freq),
-                    Argument::Write(cos),
-                    Argument::Write(sin),
-                ],
-            ) => {
-                let (cosines, sines) = f::rotary_factors(
-                    self.tensor(*positions)?,
-                    self.tensor(*inv_freq)?,
-                    &[],
-                    false,
-                )
-                .map_err(fail)?;
-                self.bind(*cos, cosines)?;
-                self.bind(*sin, sines)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "qk_norm_rope",
-                [
-                    Argument::Write(query),
-                    Argument::Write(key),
-                    Argument::Read(query_weight),
-                    Argument::Read(key_weight),
-                    Argument::Read(cos),
-                    Argument::Read(sin),
-                    Argument::Float(eps),
-                    Argument::Integer(centred),
-                ],
-            ) => {
-                let (turned_query, turned_key) = f::qk_norm_rope(
-                    self.tensor(*query)?,
-                    self.tensor(*key)?,
-                    Some((self.tensor(*query_weight)?, self.tensor(*key_weight)?)),
-                    self.tensor(*cos)?,
-                    self.tensor(*sin)?,
-                    *eps,
-                    *centred != 0,
-                )
-                .map_err(fail)?;
-                self.bind(*query, turned_query)?;
-                self.bind(*key, turned_key)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "paged_attention",
-                [
-                    Argument::Read(query),
-                    Argument::Read(key),
-                    Argument::Read(value),
-                    Argument::Read(_past),
-                    Argument::Write(present),
-                    Argument::Integer(layer),
-                    Argument::Float(scale),
-                    Argument::Integer(max_kv_len),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let (query, key, value) = (
-                    self.tensor(*query)?.clone(),
-                    self.tensor(*key)?.clone(),
-                    self.tensor(*value)?.clone(),
-                );
-                let layer = *layer as usize;
-                let (batch, pages) = self.pages(*present)?;
-
-                // The decode kernel's arrival counters live in the context's workspace, which
-                // every forward reuses: they are cleared once, before the context's first layer,
-                // for the batch's rows of the query heads.
-                if layer == 0 {
-                    let heads = query.dims().get(1).copied().unwrap_or(0) as u32;
-                    f::zero_arrival_counters_(&pages.workspace, batch.rows(), heads)
-                        .map_err(fail)?;
-                }
-                let planes = pages.planes(layer).map_err(fail)?;
-                let scales = pages.scales(layer).map_err(fail)?;
-                write_keys(batch, pages, layer, (&key, &value)).map_err(fail)?;
-                let attended = f::paged_attention(
-                    &query,
-                    batch,
-                    (&planes.0, &planes.1),
-                    (scales.0.as_ref(), scales.1.as_ref()),
-                    (&pages.tables, &pages.workspace),
-                    *scale,
-                    None,
-                    *max_kv_len as u32,
-                )
-                .map_err(fail)?;
-                self.bind(*out, attended)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "index_select",
-                [
-                    Argument::Read(x),
-                    Argument::Read(indices),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let selected = self
-                    .tensor(*x)?
-                    .index_select(self.tensor(*indices)?, 0)
-                    .map_err(|error| format!("{key}: {error}"))?;
-                self.bind(*out, selected)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "vocab_unpad",
-                [
-                    Argument::Read(projected),
-                    Argument::Integer(vocabulary),
-                    Argument::Integer(ranks),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let logits =
-                    f::vocab_unpad(self.tensor(*projected)?, *vocabulary as u32, *ranks as u32)
-                        .map_err(fail)?;
-                self.bind(*out, logits)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "sample",
-                [
-                    Argument::Read(logits),
-                    Argument::Read(_sampling),
-                    Argument::Write(tokens),
-                ],
-            ) => {
-                // The runner's selection of each row's token: its sampler over the batch's
-                // parameters and draws.
-                let logits = self.tensor(*logits)?.clone();
-                let chosen = (self.select()?)(&logits).map_err(fail)?;
-                self.bind(*tokens, chosen)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "cat",
-                [
-                    Argument::Read(left),
-                    Argument::Read(right),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let left = self.tensor(*left)?;
-                let axis = left.rank().saturating_sub(1);
-                let joined = Tensor::cat(&[left, self.tensor(*right)?], axis)
-                    .map_err(|error| format!("{key}: {error}"))?;
-                self.bind(*out, joined)?;
-                Ok(Vec::new())
-            }
-
-            ("contiguous", [Argument::Read(x), Argument::Output]) => {
-                let laid = self
-                    .tensor(*x)?
-                    .contiguous()
-                    .map_err(|error| format!("{key}: {error}"))?;
-                Ok(vec![self.adopt_write(Slot::Bound(laid))])
-            }
-
-            (
-                "act_and_mul",
-                [
-                    Argument::Read(gate),
-                    Argument::Read(value),
-                    Argument::Integer(code),
-                    Argument::Integer(stepwise),
-                    Argument::Output,
-                ],
-            ) => {
-                let gated = f::act_and_mul(
-                    self.tensor(*gate)?,
-                    self.tensor(*value)?,
-                    activation(*code)?,
-                    *stepwise != 0,
-                )
-                .map_err(fail)?;
-                Ok(vec![self.adopt_write(Slot::Bound(gated))])
-            }
-
-            (
-                "gated_rms_norm",
-                [
-                    Argument::Read(x),
-                    Argument::Read(gate),
-                    Argument::Read(weight),
-                    Argument::Float(eps),
-                    Argument::Integer(sigmoid),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let normalized = f::gated_rms_norm(
-                    self.tensor(*x)?,
-                    self.tensor(*gate)?,
-                    self.tensor(*weight)?,
-                    *eps,
-                    *sigmoid != 0,
-                )
-                .map_err(fail)?;
-                self.bind(*out, normalized)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "topk_softmax",
-                [
-                    Argument::Read(scores),
-                    Argument::Integer(top),
-                    Argument::Integer(renormalize),
-                    Argument::Text(block),
-                    Argument::Write(ids),
-                    Argument::Write(weights),
-                ],
-            ) => {
-                let scores = self.tensor(*scores)?;
-                let experts = scores.dims().get(1).copied().unwrap_or(0);
-                let slots = self
-                    .opened
-                    .get(&ordered_slots(block))
-                    .or_else(|| self.opened.get(&expert_slots(experts)))
-                    .ok_or_else(|| format!("{key}: no expert slots of {experts} experts"))?;
-                let batch = self.step()?;
-
-                // The routes of the batch's live tokens count into the block's expert load, when
-                // the serving context lends one under its name.
-                let load = match block.as_str() {
-                    "" => None,
-                    block => ops::moe::layer_load(block),
-                };
-                let (routes, route_weights) = f::topk_softmax(
-                    scores,
-                    *top as u32,
-                    *renormalize != 0,
-                    None,
-                    Some(slots),
-                    live_tokens(batch, &self.mesh),
-                    load.as_ref(),
-                )
-                .map_err(fail)?;
-                self.bind(*ids, routes)?;
-                self.bind(*weights, route_weights)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "expert_exchange",
-                [
-                    Argument::Read(hidden),
-                    Argument::Read(ids),
-                    Argument::Read(weights),
-                    Argument::Read(up_gate),
-                    Argument::Read(down),
-                    Argument::Integer(experts),
-                    Argument::Integer(code),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let batch = self.step()?;
-                let routes = (
-                    self.tensor(*hidden)?,
-                    self.tensor(*ids)?,
-                    self.tensor(*weights)?,
-                );
-                let live = live_tokens(batch, &self.mesh);
-                // Packed experts laid out for the exchange run in its one launch.
-                let routed = match (self.packed.get(up_gate), self.packed.get(down)) {
-                    (Some(gated), Some(projected)) => {
-                        let tables = self.fused.get(up_gate).ok_or_else(|| {
-                            format!("{key}: packed experts not laid out for an exchange")
-                        })?;
-                        exchange_fused(
-                            routes,
-                            (gated, projected, tables),
-                            *experts as u32,
-                            live,
-                            self.exchange()?,
-                        )
-                    }
-                    _ => self.exchange_routes(
-                        routes,
-                        match (self.weight_only.get(up_gate), self.weight_only.get(down)) {
-                            (Some(gated), Some(projected)) => Stacks::WeightOnly(gated, projected),
-                            _ => Stacks::Dense(self.tensor(*up_gate)?, self.tensor(*down)?),
-                        },
-                        *experts as usize,
-                        activation(*code)?,
-                        live,
-                        self.exchange()?,
-                    ),
-                }
-                .map_err(fail)?;
-                self.bind(*out, routed)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "moe_sort",
-                [
-                    Argument::Read(ids),
-                    Argument::Read(weights),
-                    Argument::Integer(experts),
-                    Argument::Integer(first),
-                    Argument::Integer(held),
-                    Argument::Output,
-                ],
-            ) => {
-                let batch = self.step()?;
-                let maps = f::moe_sort(
-                    self.tensor(*ids)?,
-                    self.tensor(*weights)?,
-                    *experts as u32,
-                    *first as u32..(*first + *held) as u32,
-                    live_tokens(batch, &self.mesh),
-                )
-                .map_err(fail)?;
-                Ok(vec![self.adopt_write(Slot::Bound(maps))])
-            }
-
-            (
-                "gather_gemm",
-                [
-                    Argument::Read(hidden),
-                    Argument::Read(up_gate),
-                    Argument::Read(ids),
-                    Argument::Read(maps),
-                    Argument::Integer(code),
-                    Argument::Output,
-                ],
-            ) => {
-                // A packed stack's products encode the rows they read, a weight-only stack's decode
-                // the weights: the stack's own kernels.
-                if let Some(stack) = self.weight_only.get(up_gate) {
-                    let top = self.tensor(*ids)?.dims().get(1).copied().unwrap_or(0);
-                    let gated = f::gather_dequant_gemm(
-                        self.tensor(*hidden)?,
-                        stack,
-                        self.tensor(*maps)?,
-                        activation(*code)?,
-                        top,
-                    )
-                    .map_err(fail)?;
-                    return Ok(vec![self.adopt_write(Slot::Bound(gated))]);
-                }
-                let gated = match self.packed.get(up_gate) {
-                    Some(stack) => {
-                        let top = self.tensor(*ids)?.dims().get(1).copied().unwrap_or(0);
-                        f::gather_gemm_nvfp4(
-                            self.tensor(*hidden)?,
-                            stack,
-                            self.tensor(*maps)?,
-                            activation(*code)?,
-                            top as u32,
-                        )
-                    }
-                    None => f::gather_gemm(
-                        self.tensor(*hidden)?,
-                        self.tensor(*up_gate)?,
-                        self.tensor(*ids)?,
-                        self.tensor(*maps)?,
-                        activation(*code)?,
-                    ),
-                }
-                .map_err(fail)?;
-                Ok(vec![self.adopt_write(Slot::Bound(gated))])
-            }
-
-            (
-                "route_gemm",
-                [
-                    Argument::Read(gated),
-                    Argument::Read(down),
-                    Argument::Read(ids),
-                    Argument::Read(maps),
-                    Argument::Output,
-                ],
-            ) => {
-                if let Some(stack) = self.weight_only.get(down) {
-                    let routes = self.tensor(*ids)?.dims().to_vec();
-                    let products = f::route_dequant_gemm(
-                        self.tensor(*gated)?,
-                        stack,
-                        self.tensor(*maps)?,
-                        (routes[0], routes[1]),
-                    )
-                    .map_err(fail)?;
-                    return Ok(vec![self.adopt_write(Slot::Bound(products))]);
-                }
-                let products = match self.packed.get(down) {
-                    Some(stack) => {
-                        let routes = self.tensor(*ids)?.dims().to_vec();
-                        let (tokens, top) = (routes.first(), routes.get(1));
-                        f::route_gemm_nvfp4(
-                            self.tensor(*gated)?,
-                            stack,
-                            self.tensor(*maps)?,
-                            tokens.copied().unwrap_or(0),
-                            top.copied().unwrap_or(0) as u32,
-                        )
-                    }
-                    None => f::route_gemm(
-                        self.tensor(*gated)?,
-                        self.tensor(*down)?,
-                        self.tensor(*ids)?,
-                        self.tensor(*maps)?,
-                    ),
-                }
-                .map_err(fail)?;
-                Ok(vec![self.adopt_write(Slot::Bound(products))])
-            }
-
-            (
-                "moe_unpermute",
-                [
-                    Argument::Read(products),
-                    Argument::Read(maps),
-                    Argument::Read(weights),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let summed = f::moe_unpermute(
-                    self.tensor(*products)?,
-                    self.tensor(*maps)?,
-                    self.tensor(*weights)?,
-                    None,
-                )
-                .map_err(fail)?;
-                self.bind(*out, summed)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "sigmoid_gated_add",
-                [
-                    Argument::Read(update),
-                    Argument::Read(gate),
-                    Argument::Write(target),
-                ],
-            ) => {
-                let added = f::sigmoid_gated_add_(
-                    self.tensor(*target)?.clone(),
-                    self.tensor(*update)?,
-                    self.tensor(*gate)?,
-                )
-                .map_err(fail)?;
-                self.bind(*target, added)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "causal_conv1d",
-                [
-                    Argument::Read(x),
-                    Argument::Read(weight),
-                    Argument::Integer(silu),
-                    Argument::Integer(dilation),
-                    Argument::Read(_past),
-                    Argument::Write(present),
-                    Argument::Integer(layer),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let (batch, buffers) = self.recurrent(*present, *layer, WINDOW)?;
-                let mixed = f::causal_conv1d(
-                    self.tensor(*x)?,
-                    self.tensor(*weight)?,
-                    (*dilation as u32, *silu != 0),
-                    batch,
-                    buffers,
-                )
-                .map_err(fail)?;
-                self.bind(*out, mixed)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "gated_delta_rule",
-                [
-                    Argument::Read(query),
-                    Argument::Read(key_heads),
-                    Argument::Read(value),
-                    Argument::Read(a),
-                    Argument::Read(b),
-                    Argument::Read(a_log),
-                    Argument::Read(dt_bias),
-                    Argument::Integer(order),
-                    Argument::Read(_past),
-                    Argument::Write(present),
-                    Argument::Integer(layer),
-                    Argument::Write(out),
-                ],
-            ) => {
-                let axes = state_axes(*order)?;
-                let (batch, buffers) = self.recurrent(*present, *layer, MATRICES)?;
-                let core = f::gated_delta_rule(
-                    self.tensor(*query)?,
-                    self.tensor(*key_heads)?,
-                    self.tensor(*value)?,
-                    self.tensor(*a)?,
-                    self.tensor(*b)?,
-                    self.tensor(*a_log)?,
-                    self.tensor(*dt_bias)?,
-                    axes,
-                    batch,
-                    buffers,
-                )
-                .map_err(fail)?;
-                self.bind(*out, core)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "experts",
-                [
-                    Argument::Text(list),
-                    Argument::Text(projections),
-                    Argument::Integer(experts),
-                    Argument::Text(block),
-                    Argument::Integer(first),
-                    Argument::Integer(held),
-                    Argument::Integer(first_column),
-                    Argument::Integer(columns),
-                    Argument::Output,
-                    Argument::Output,
-                ],
-            ) => {
-                let projections: Vec<&str> = projections.split(',').collect();
-                let &[up, gate, down] = projections.as_slice() else {
-                    return Err(format!("{key}: projections `{projections:?}`"));
-                };
-                let window = held_experts(&self.order, block, *first as usize, *held as usize);
-                let columns = *first_column as u32..(*first_column + *columns) as u32;
-                let stacks = self.opened_experts(
-                    list,
-                    [up, gate, down],
-                    &window,
-                    (*experts as u32, columns),
-                )?;
-
-                match stacks {
-                    ExpertStacks::Dense(up_gate, down) => Ok(vec![
-                        self.adopt_read(Slot::Bound(up_gate)),
-                        self.adopt_read(Slot::Bound(down)),
-                    ]),
-                    ExpertStacks::WeightOnly(up_gate, down) => {
-                        let gated = self.adopt_read(Slot::Bound(up_gate.values.clone()));
-                        let projected = self.adopt_read(Slot::Bound(down.values.clone()));
-                        self.weight_only.insert(gated, *up_gate);
-                        self.weight_only.insert(projected, *down);
-                        Ok(vec![gated, projected])
-                    }
-                    ExpertStacks::Packed(up_gate, down, fused) => {
-                        let gated = self.adopt_read(Slot::Bound(up_gate.values.clone()));
-                        let projected = self.adopt_read(Slot::Bound(down.values.clone()));
-                        self.packed.insert(gated, *up_gate);
-                        self.packed.insert(projected, *down);
-                        if let Some(tables) = fused {
-                            self.fused.insert(gated, tables);
-                        }
-                        Ok(vec![gated, projected])
-                    }
-                }
-            }
-
-            (
-                "kv_write",
-                [
-                    Argument::Read(key_heads),
-                    Argument::Read(value),
-                    Argument::Read(_past),
-                    Argument::Write(present),
-                    Argument::Integer(layer),
-                ],
-            ) => {
-                let (batch, pages) = self.pages(*present)?;
-                write_keys(
-                    batch,
-                    pages,
-                    *layer as usize,
-                    (self.tensor(*key_heads)?, self.tensor(*value)?),
-                )
-                .map_err(fail)?;
-                Ok(Vec::new())
-            }
-
-            (
-                "index_keys",
-                [
-                    Argument::Read(_past),
-                    Argument::Write(present),
-                    Argument::Integer(layer),
-                    Argument::Integer(_width),
-                    Argument::Integer(ratio),
-                    Argument::Output,
-                    Argument::Output,
-                    Argument::Output,
-                ],
-            ) => {
-                let (batch, pages) = self.pages(*present)?;
-                let keys = pages
-                    .index_keys(*layer as usize)
-                    .map_err(fail)?
-                    .ok_or_else(|| format!("{key}: context layer {layer} holds no index keys"))?;
-                let (tables, slots) = (pages.tables.clone(), batch.slot_mapping.clone());
-
-                let keys_handle = self.adopt_write(Slot::Bound(keys));
-                self.index_planes
-                    .insert(keys_handle, (slots.clone(), (*ratio).max(1) as usize));
-                Ok(vec![
-                    keys_handle,
-                    self.adopt_read(Slot::Bound(tables)),
-                    self.adopt_read(Slot::Bound(slots)),
-                ])
-            }
-
-            (
-                "index_scores",
-                [
-                    Argument::Read(query),
-                    Argument::Read(_past),
-                    Argument::Write(present),
-                    Argument::Integer(layer),
-                    Argument::Read(entry),
-                    Argument::Read(visible),
-                    Argument::Output,
-                ],
-            ) => {
-                let (_, pages) = self.pages(*present)?;
-                let keys = pages
-                    .index_keys(*layer as usize)
-                    .map_err(fail)?
-                    .ok_or_else(|| format!("{key}: context layer {layer} holds no index keys"))?;
-                let scores = f::index_scores(
-                    self.tensor(*query)?,
-                    &keys,
-                    &pages.tables,
-                    self.tensor(*entry)?,
-                    self.tensor(*visible)?,
-                )
-                .map_err(fail)?;
-                Ok(vec![self.adopt_write(Slot::Bound(scores))])
-            }
-
-            (
-                "indexed_attention",
-                [
-                    Argument::Read(query),
-                    Argument::Read(_past),
-                    Argument::Write(present),
-                    Argument::Integer(layer),
-                    Argument::Read(entry),
-                    Argument::Read(selection),
-                    Argument::Float(scale),
-                    Argument::Output,
-                ],
-            ) => {
-                let (_, pages) = self.pages(*present)?;
-                let planes = pages.planes(*layer as usize).map_err(fail)?;
-                let attended = f::indexed_attention(
-                    self.tensor(*query)?,
-                    (&planes.0, &planes.1),
-                    &pages.tables,
-                    self.tensor(*entry)?,
-                    self.tensor(*selection)?,
-                    *scale,
-                )
-                .map_err(fail)?;
-                Ok(vec![self.adopt_write(Slot::Bound(attended))])
-            }
-
-            (
-                "ring",
-                [
-                    Argument::Read(_past),
-                    Argument::Write(present),
-                    Argument::Integer(layer),
-                    Argument::Integer(_),
-                    Argument::Integer(_),
-                    Argument::Integer(width),
-                    Argument::Integer(_),
-                    Argument::Integer(axes),
-                    Argument::Output,
-                    Argument::Output,
-                ],
-            ) => {
-                // The ring's keys and their coordinates over the cache's pool, which the forward
-                // reads and writes at its rows' blocks: each view `[frames, frame_elements]` as
-                // `[frames, rows a frame holds, row]`, so a request's ring starts at row
-                // `block · rows a frame holds` of the flattened rows. A coordinate row holds the
-                // axes padded to a power of two, which a frame holds whole.
-                let rows = |view: &Tensor, width: usize| -> Result<Tensor, String> {
-                    let width = width.max(1);
-                    let (frames, elements) = (view.dims()[0], view.dims()[1]);
-                    if !elements.is_multiple_of(width) {
-                        return Err(format!(
-                            "{key}: a frame of {elements} elements holds no whole rows of {width}"
-                        ));
-                    }
-                    view.reshape((frames, elements / width, width))
-                        .map_err(|error| format!("{key}: {error}"))
-                };
-                let (_, keys) = self.recurrent(*present, *layer, RING_KEYS)?;
-                let keys = rows(&keys.clone(), *width as usize)?;
-                let (_, positions) = self.recurrent(*present, *layer, RING_POSITIONS)?;
-                let positions = rows(&positions.clone(), ring_lanes(*axes as usize))?;
-
-                Ok(vec![
-                    self.adopt_write(Slot::Bound(keys)),
-                    self.adopt_write(Slot::Bound(positions)),
-                ])
-            }
-
-            ("token_history", [Argument::Integer(_), Argument::Integer(_), Argument::Output]) => {
-                let batch = self.step()?;
-                let history = batch
-                    .token_history
-                    .clone()
-                    .ok_or_else(|| format!("{key}: the step lends no ids before its entries"))?;
-                Ok(vec![self.adopt_read(Slot::Bound(history))])
-            }
-
-            (
-                "top_k",
-                [
-                    Argument::Read(scores),
-                    Argument::Integer(k),
-                    Argument::Output,
-                    Argument::Output,
-                ],
-            ) => {
-                let (values, ids) = f::top_k(self.tensor(*scores)?, *k as u32).map_err(fail)?;
-                Ok(vec![
-                    self.adopt_write(Slot::Bound(values)),
-                    self.adopt_write(Slot::Bound(ids)),
-                ])
-            }
-
-            (
-                "index_put",
-                [
-                    Argument::Write(into),
-                    Argument::Read(at),
-                    Argument::Read(source),
-                ],
-            ) => {
-                f::place_rows_(
-                    self.tensor(*into)?,
-                    self.tensor(*at)?,
-                    self.tensor(*source)?,
-                )
-                .map_err(fail)?;
-                Ok(Vec::new())
-            }
-
-            _ => self.launch_layer(key, arguments).unwrap_or_else(|| {
-                Err(format!(
-                    "no kernel of the base covers `{key}` with {} arguments of these kinds",
-                    arguments.len()
-                ))
-            }),
-        }
-    }
+    let operand = ops::operand(tensor).map_err(|error| error.to_string())?;
+    ops::retained(operand.ptr.address(), dims.as_slice(), target, tensor.device())
+        .map_err(|error| error.to_string())
 }
 
 impl TensorHost {
-    /// Wraps this host into a [`registry::Objects`] table registering `Checkpoint`, `Tensor`,
-    /// `Device`, `Module`, `RequestStore`, base operators, and probe brackets. Returns the
-    /// object table, the shared host handle, and the adopted read-only `"Checkpoint"` handle
-    /// passed to `Model::open`.
+    /// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`,
+    /// `Graph`, `RequestStore`), profiler/comparison hooks, and probe brackets into [`Objects`].
     pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>, Handle) {
         let host = Arc::new(Mutex::new(self));
         let mut objects = Objects::new();
@@ -1397,6 +271,7 @@ impl TensorHost {
         objects.register_backend(TensorBackend(Arc::clone(&host)));
         objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ModuleBackend(Arc::clone(&host)));
+        objects.register_backend(GraphBackend);
         objects.register_service::<dyn RequestStoreObject>(
             Box::new(RequestStoreService(Arc::clone(&host))),
             Access::Read,
@@ -1409,10 +284,6 @@ impl TensorHost {
         (objects, host, checkpoint)
     }
 
-    /// A bracketed function of the package entered (`exit` false) or returned, inside a forward:
-    /// the context's profiler places its probe point while the forward is captured, which every
-    /// replay of the graph then runs (`crate::profiling::markers`). A point the profiler cannot
-    /// launch is logged; the forward goes on, as a probe never changes what it computes.
     fn bracket(&mut self, function: u32, exit: bool) {
         if !exit {
             let Some(name) = self.bracketed.get(function as usize) else {
@@ -1440,6 +311,326 @@ impl TensorHost {
 
     fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
         self.files.read(name)
+    }
+
+    fn checkpoint_format(&self) -> String {
+        self.files.load_format().to_owned()
+    }
+
+    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
+        if self.files.load_format() == "dummy" {
+            return Ok(false);
+        }
+        if let Some(holds) = self.holds.get(name) {
+            return Ok(*holds);
+        }
+        let held = holds(self.loader()?.checkpoint(), name);
+        self.holds.insert(name.to_owned(), held);
+        Ok(held)
+    }
+
+    pub(super) fn checkpoint_tensor(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        name: &str,
+        axis: u32,
+        split: Split,
+    ) -> Result<u32, String> {
+        if self.files.load_format() == "dummy" {
+            return Err(format!(
+                "load_format = \"dummy\" does not read checkpoint weight `{name}`"
+            ));
+        }
+        let key = opened_key(name, axis, split);
+        let tensor = self.opened(key, |loader| match split.parts {
+            1 => read_tensor(loader, name, None),
+            _ => read_shard(loader, name, (axis, split), None),
+        })?;
+        Ok(adopt_slot(handles, Slot::Bound(tensor), Access::Read))
+    }
+
+    fn checkpoint_select(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        parts: &[uniserve::base::Part],
+    ) -> Result<u32, String> {
+        if self.files.load_format() == "dummy" {
+            return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
+        }
+        let key = selected_key(parts);
+        let tensor = self.opened(key, |loader| read_select(loader, parts, None))?;
+        Ok(adopt_slot(handles, Slot::Bound(tensor), Access::Read))
+    }
+
+    fn checkpoint_mesh(&self, component: &str) -> Result<DeviceMesh, String> {
+        if let Some(components) = &self.components {
+            return components.get(component).copied().ok_or_else(|| {
+                format!("this rank computes with no `{component}` of the checkpoint")
+            });
+        }
+        match self.files.holds(component) {
+            true => Ok(DeviceMesh::WHOLE),
+            false => Err(format!("the checkpoint has no component `{component}`")),
+        }
+    }
+
+    fn expert_order(&self, block: &str) -> Vec<u32> {
+        self.order.get(block).cloned().unwrap_or_default()
+    }
+
+    fn tensor_shape(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        tensor: u32,
+    ) -> Result<Vec<u64>, String> {
+        let shape = match slot_ref(handles, tensor) {
+            Some(Slot::Bound(tensor)) => tensor.dims().to_vec(),
+            Some(Slot::Declared { shape, .. }) => shape.clone(),
+            None => return Err(format!("no tensor is named {tensor}")),
+        };
+        Ok(shape.into_iter().map(|extent| extent as u64).collect())
+    }
+
+    fn tensor_dtype(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u32, String> {
+        match slot_ref(handles, tensor) {
+            Some(Slot::Bound(tensor)) => code(tensor.dtype()),
+            Some(Slot::Declared { dtype, .. }) => code(*dtype),
+            None => Err(format!("no tensor is named {tensor}")),
+        }
+    }
+
+    fn tensor_strides(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        tensor: u32,
+    ) -> Result<Vec<u64>, String> {
+        let strides = match slot_ref(handles, tensor) {
+            Some(Slot::Bound(tensor)) => tensor.stride().to_vec(),
+            Some(Slot::Declared { shape, .. }) => contiguous_strides(shape),
+            None => return Err(format!("no tensor is named {tensor}")),
+        };
+        Ok(strides.into_iter().map(|s| s as u64).collect())
+    }
+
+    fn tensor_offset(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u64, String> {
+        match slot_ref(handles, tensor) {
+            Some(Slot::Bound(tensor)) => Ok(tensor.layout().start_offset() as u64),
+            Some(Slot::Declared { .. }) => Ok(0),
+            None => Err(format!("no tensor is named {tensor}")),
+        }
+    }
+
+    fn tensor_temporary(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        shape: &[u64],
+        element: u32,
+    ) -> Result<u32, String> {
+        let handle = adopt_slot(
+            handles,
+            Slot::Declared {
+                shape: shape.iter().map(|extent| *extent as usize).collect(),
+                dtype: dtype(element)?,
+            },
+            Access::Write,
+        );
+        if self.opening {
+            let seq = self.open_tensors;
+            self.open_tensors += 1;
+            self.open_tensor_handles
+                .push((format!("open_tensor_{seq}"), handle));
+        }
+        Ok(handle)
+    }
+
+    fn tensor_host(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        shape: &[u64],
+        element: u32,
+        bytes: &[u8],
+    ) -> Result<u32, String> {
+        let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
+        let made = host_tensor(&shape, dtype(element)?, bytes)?;
+        let handle = adopt_slot(handles, Slot::Bound(made), Access::Write);
+        if self.opening {
+            let seq = self.open_tensors;
+            self.open_tensors += 1;
+            self.open_tensor_handles
+                .push((format!("open_tensor_{seq}"), handle));
+        }
+        Ok(handle)
+    }
+
+    fn tensor_reshape(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        tensor: u32,
+        shape: &[u64],
+    ) -> Result<u32, String> {
+        let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
+        let viewed = self
+            .storage_or_read(handles, tensor)?
+            .reshape(Shape::from(shape))
+            .map_err(|error| format!("reshaping tensor {tensor}: {error}"))?;
+        let handle = derive_slot(handles, tensor, Slot::Bound(viewed))?;
+        if let Some(plane) = self.index_planes.get(&tensor).cloned() {
+            self.index_planes.insert(handle, plane);
+        }
+        Ok(handle)
+    }
+
+    fn tensor_narrow(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        tensor: u32,
+        axis: u32,
+        start: u64,
+        len: u64,
+    ) -> Result<u32, String> {
+        let viewed = self
+            .storage_or_read(handles, tensor)?
+            .narrow(axis as usize, start as usize, len as usize)
+            .map_err(|error| format!("narrowing tensor {tensor}: {error}"))?;
+        derive_slot(handles, tensor, Slot::Bound(viewed))
+    }
+
+    fn tensor_transpose(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        tensor: u32,
+        first: u32,
+        second: u32,
+    ) -> Result<u32, String> {
+        let viewed = self
+            .storage_or_read(handles, tensor)?
+            .transpose(first as usize, second as usize)
+            .map_err(|error| format!("transposing tensor {tensor}: {error}"))?;
+        derive_slot(handles, tensor, Slot::Bound(viewed))
+    }
+
+    fn tensor_permute(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        tensor: u32,
+        dims: &[u32],
+    ) -> Result<u32, String> {
+        let dims: Vec<usize> = dims.iter().map(|&d| d as usize).collect();
+        let viewed = self
+            .storage_or_read(handles, tensor)?
+            .permute(dims)
+            .map_err(|error| format!("permuting tensor {tensor}: {error}"))?;
+        derive_slot(handles, tensor, Slot::Bound(viewed))
+    }
+
+    fn tensor_broadcast_as(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        tensor: u32,
+        shape: &[u64],
+    ) -> Result<u32, String> {
+        let shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        let viewed = self
+            .storage_or_read(handles, tensor)?
+            .broadcast_as(Shape::from(shape))
+            .map_err(|error| format!("broadcasting tensor {tensor}: {error}"))?;
+        derive_slot(handles, tensor, Slot::Bound(viewed))
+    }
+
+    fn tensor_view_as(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        tensor: u32,
+        element: u32,
+    ) -> Result<u32, String> {
+        let base = self.storage_or_read(handles, tensor)?;
+        let viewed = view_as_dtype(&base, dtype(element)?)?;
+        derive_slot(handles, tensor, Slot::Bound(viewed))
+    }
+
+    fn tensor_read_bytes(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        tensor: u32,
+    ) -> Result<Vec<u8>, String> {
+        read_bytes_of(self.tensor(handles, tensor)?)
+    }
+
+    /// Returns a bound `Tensor` for `handle`, materializing a `Declared` writable slot on demand.
+    fn storage_or_read(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<Tensor, String> {
+        if matches!(slot_ref(handles, handle), Some(Slot::Declared { .. })) {
+            return self.storage(handles, handle);
+        }
+        self.tensor(handles, handle).cloned()
+    }
+
+    fn copy(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        to: u32,
+        from: u32,
+    ) -> Result<(), String> {
+        let src = self.tensor(handles, from)?.clone();
+        if let Some((present, kept)) = &mut self.rows
+            && *present == to
+        {
+            *kept = Some(from);
+            return Ok(());
+        }
+        // Materializing or copying into a freshly declared tensor binds directly onto device.
+        if let Some(Slot::Declared { dtype: target_dt, .. }) = slot_ref(handles, to) {
+            let target_dt = *target_dt;
+            let moved = if matches!(src.device(), Device::Cpu) {
+                if let Ok(loader) = self.loader() {
+                    let typed = if src.dtype() == target_dt {
+                        src.clone()
+                    } else {
+                        src.to_dtype(target_dt)
+                            .map_err(|error| format!("copy to dtype: {error}"))?
+                    };
+                    let bytes = read_bytes_of(&typed)?;
+                    loader
+                        .constant(
+                            &format!("open.const.{to}"),
+                            target_dt,
+                            typed.shape(),
+                            &bytes,
+                            "package::open",
+                        )
+                        .map_err(|error| format!("publish constant: {error}"))?
+                } else {
+                    let device = match ops::compute::device() {
+                        Ok(Some(id)) => ops::cuda(id.0 as usize),
+                        Ok(None) => ops::meta(),
+                        Err(_) => Device::Cpu,
+                    };
+                    src.to_device(&device)
+                        .and_then(|t| if t.dtype() == target_dt { Ok(t) } else { t.to_dtype(target_dt) })
+                        .map_err(|error| format!("copy to device: {error}"))?
+                }
+            } else {
+                src.contiguous().map_err(|error| format!("copy: {error}"))?
+            };
+            return self.bind(handles, to, moved);
+        }
+        let dst = self.storage(handles, to)?;
+        if matches!(dst.device(), Device::Cpu) || matches!(src.device(), Device::Cpu) {
+            let moved = src
+                .to_device(dst.device())
+                .map_err(|error| format!("copy to device: {error}"))?;
+            return self.bind(handles, to, moved);
+        }
+        let dst_op = ops::operand(&dst).map_err(|error| error.to_string())?;
+        let src_op = ops::operand(&src).map_err(|error| error.to_string())?;
+        ops::call::<ops::copy_strided::CopyStrided>(ops::copy_strided::Args {
+            source: src_op,
+            destination: dst_op,
+        })
+        .map_err(|error| format!("copy_strided: {error}"))
     }
 
     fn context_field(
@@ -1478,8 +669,6 @@ impl TensorHost {
         };
         let lent = [offsets, lengths, blocks, checkpoints, kept, view].map(Tensor::clone);
 
-        // A compared call's candidate advances the states the reference advances after it: the
-        // blocks it may write are kept as they are and written back when it ends.
         if !self.lent.is_empty() {
             let mut held: Vec<i64> = Vec::new();
             for column in [&lent[2], &lent[4]] {
@@ -1502,8 +691,6 @@ impl TensorHost {
             self.saved.push((lent[5].clone(), held, snapshot));
         }
 
-        // Metadata tables [offsets, lengths, blocks, checkpoints, kept] are read-only; the state
-        // pool view is writable.
         let [offsets, lengths, blocks, checkpoints, kept, view] = lent;
         Ok(vec![
             lend_slot(handles, Slot::Bound(offsets), Access::Read),
@@ -1515,76 +702,475 @@ impl TensorHost {
         ])
     }
 
-    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
-        if let Some(holds) = self.holds.get(name) {
-            return Ok(*holds);
-        }
-        let holds = holds(self.loader()?.checkpoint(), name);
-        self.holds.insert(name.to_owned(), holds);
-        Ok(holds)
-    }
-
-    pub(super) fn checkpoint_tensor(
+    /// Bridges step-scoped runtime resources (KV cache blocks, recurrent state pools, runner
+    /// sampling hook, expert exchange transport, and token history) for built-in wasm kernels.
+    fn step_tensors(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        name: &str,
-        axis: u32,
-        split: Split,
-    ) -> Result<u32, String> {
-        let share = match split.parts {
-            1 => Share::Whole,
-            _ => Share::Split { axis, split },
-        };
-        if let Some(projection) = self.projection(name, share)? {
-            return Ok(adopt_slot(handles, Slot::Projection(projection), Access::Read));
-        }
-        let read = match split.parts {
-            1 => StoredRead::Whole(name.to_owned()),
-            _ => StoredRead::Shard(name.to_owned(), axis, split),
-        };
-        let handle = self.stored(handles, read, |loader| {
-            let (mut dims, dtype) = extents(loader.checkpoint(), name)
-                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-            if split.parts > 1 {
-                let (_, selection) = shard(name, &dims, (axis, split))?;
-                for (axis, runs) in selection {
-                    dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
+        kind: &str,
+        args: &[u64],
+    ) -> Result<Vec<u32>, String> {
+        let (tag, payload) = kind.split_once(':').unwrap_or((kind, ""));
+        match tag {
+            "embedding" | "vocab_unpad" | "gemm" | "linear" => Ok(Vec::new()),
+            "sample" => {
+                let [logits, _sampling, tokens] = args else {
+                    return Ok(Vec::new());
+                };
+                if self.select.is_none() {
+                    return Ok(Vec::new());
                 }
+                let logits = self.tensor(handles, *logits as u32)?.clone();
+                let chosen = (self.select()?)(&logits).map_err(|e| e.to_string())?;
+                self.bind(handles, *tokens as u32, chosen)?;
+                Ok(vec![1])
             }
-            Ok((dims, dtype))
-        })?;
-        self.read.insert(handle, name.to_owned());
-        Ok(handle)
-    }
-
-    fn tensor_host(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        shape: &[u64],
-        element: u32,
-        bytes: &[u8],
-    ) -> Result<u32, String> {
-        let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
-        let made = super::operators::host_tensor(&shape, dtype(element)?, bytes)?;
-
-        Ok(adopt_slot(handles, Slot::Bound(made), Access::Write))
-    }
-
-    fn copy(
-        &mut self,
-        handles: &Handles<ObjectEntry>,
-        to: u32,
-        from: u32,
-    ) -> Result<(), String> {
-        self.tensor(handles, from)?;
-        match &mut self.rows {
-            Some((present, kept)) if *present == to => {
-                *kept = Some(from);
-                Ok(())
+            "paged_attention" => {
+                let [query, key, value, _past, present, layer, scale_bits, max_kv_len, out] = args
+                else {
+                    return Err("paged_attention step_tensors expects 9 args".to_owned());
+                };
+                if self.pages.is_none() {
+                    return Ok(Vec::new());
+                }
+                let (query, key, value) = (
+                    self.tensor(handles, *query as u32)?.clone(),
+                    self.tensor(handles, *key as u32)?.clone(),
+                    self.tensor(handles, *value as u32)?.clone(),
+                );
+                let (batch, pages) = self.pages(*present as u32)?;
+                let planes = pages.planes(*layer as usize).map_err(|e| e.to_string())?;
+                let flags = pages.flags(*layer as usize).map_err(|e| e.to_string())?;
+                let scales = pages.scales(*layer as usize).map_err(|e| e.to_string())?;
+                f::kv_write_(
+                    batch,
+                    (&planes.0, &planes.1),
+                    (&flags.0, &flags.1),
+                    (scales.0.as_ref(), scales.1.as_ref()),
+                    &key,
+                    &value,
+                )
+                .map_err(|e| e.to_string())?;
+                let scale = f32::from_bits(*scale_bits as u32);
+                let attended = f::paged_attention(
+                    &query,
+                    batch,
+                    (&planes.0, &planes.1),
+                    (scales.0.as_ref(), scales.1.as_ref()),
+                    (&pages.tables, &pages.workspace),
+                    scale,
+                    None,
+                    *max_kv_len as u32,
+                )
+                .map_err(|e| e.to_string())?;
+                self.bind(handles, *out as u32, attended)?;
+                self.launched += 1;
+                Ok(vec![1])
             }
-            _ => Err(format!(
-                "tensor {to} is no context of rows a copy keeps rows in"
-            )),
+            "kv_write" => {
+                let [key, value, _past, present, layer] = args else {
+                    return Err("kv_write step_tensors expects 5 args".to_owned());
+                };
+                if self.pages.is_none() {
+                    return Ok(Vec::new());
+                }
+                let (key, value) = (
+                    self.tensor(handles, *key as u32)?.clone(),
+                    self.tensor(handles, *value as u32)?.clone(),
+                );
+                let (batch, pages) = self.pages(*present as u32)?;
+                let planes = pages.planes(*layer as usize).map_err(|e| e.to_string())?;
+                let flags = pages.flags(*layer as usize).map_err(|e| e.to_string())?;
+                let scales = pages.scales(*layer as usize).map_err(|e| e.to_string())?;
+                f::kv_write_(
+                    batch,
+                    (&planes.0, &planes.1),
+                    (&flags.0, &flags.1),
+                    (scales.0.as_ref(), scales.1.as_ref()),
+                    &key,
+                    &value,
+                )
+                .map_err(|e| e.to_string())?;
+                self.launched += 1;
+                Ok(vec![1])
+            }
+            "causal_conv1d" => {
+                let [x, weight, silu, dilation, _past, present, layer, out] = args else {
+                    return Err("causal_conv1d step_tensors expects 8 args".to_owned());
+                };
+                if self.state.is_none() {
+                    return Ok(Vec::new());
+                }
+                let (x, weight) = (
+                    self.tensor(handles, *x as u32)?.clone(),
+                    self.tensor(handles, *weight as u32)?.clone(),
+                );
+                let (batch, window) = self.recurrent(*present as u32, *layer, WINDOW)?;
+                let conv = f::causal_conv1d(
+                    &x,
+                    &weight,
+                    (*dilation as u32, *silu != 0),
+                    batch,
+                    window,
+                )
+                .map_err(|e| e.to_string())?;
+                self.bind(handles, *out as u32, conv)?;
+                self.launched += 1;
+                Ok(vec![1])
+            }
+            "gated_delta_rule" => {
+                let [
+                    query,
+                    key,
+                    value,
+                    a,
+                    b,
+                    a_log,
+                    dt_bias,
+                    axes,
+                    _past,
+                    present,
+                    layer,
+                    out,
+                ] = args
+                else {
+                    return Err("gated_delta_rule step_tensors expects 12 args".to_owned());
+                };
+                if self.state.is_none() {
+                    return Ok(Vec::new());
+                }
+                let (query, key, value, a, b, a_log, dt_bias) = (
+                    self.tensor(handles, *query as u32)?.clone(),
+                    self.tensor(handles, *key as u32)?.clone(),
+                    self.tensor(handles, *value as u32)?.clone(),
+                    self.tensor(handles, *a as u32)?.clone(),
+                    self.tensor(handles, *b as u32)?.clone(),
+                    self.tensor(handles, *a_log as u32)?.clone(),
+                    self.tensor(handles, *dt_bias as u32)?.clone(),
+                );
+                let axes = state_axes(*axes)?;
+                let (batch, matrices) = self.recurrent(*present as u32, *layer, MATRICES)?;
+                let mixed = f::gated_delta_rule(
+                    &query,
+                    &key,
+                    &value,
+                    &a,
+                    &b,
+                    &a_log,
+                    &dt_bias,
+                    axes,
+                    batch,
+                    matrices,
+                )
+                .map_err(|e| e.to_string())?;
+                self.bind(handles, *out as u32, mixed)?;
+                self.launched += 1;
+                Ok(vec![1])
+            }
+            "topk_softmax" => {
+                let [scores, top, renormalize, ids, weights] = args else {
+                    return Ok(Vec::new());
+                };
+                let scores = self.tensor(handles, *scores as u32)?.clone();
+                let experts = scores.dims().get(1).copied().unwrap_or(0);
+                let slot_key = if !payload.is_empty()
+                    && self.order.contains_key(payload)
+                {
+                    ordered_slots(payload)
+                } else {
+                    expert_slots(experts)
+                };
+                let slots = self.opened.get(&slot_key).cloned();
+                let live = self
+                    .batch
+                    .and_then(|b| {
+                        // SAFETY: set by `lend_step` for the step in progress.
+                        live_tokens(unsafe { &*b }, &self.mesh)
+                    })
+                    .cloned();
+                let (routed_ids, routed_weights) = f::topk_softmax(
+                    &scores,
+                    *top as u32,
+                    *renormalize != 0,
+                    None,
+                    slots.as_ref(),
+                    live.as_ref(),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                self.bind(handles, *ids as u32, routed_ids)?;
+                self.bind(handles, *weights as u32, routed_weights)?;
+                self.launched += 1;
+                Ok(vec![1])
+            }
+            "moe_sort" => {
+                let [ids, weights, experts, first, held] = args else {
+                    return Ok(Vec::new());
+                };
+                let (ids, weights) = (
+                    self.tensor(handles, *ids as u32)?.clone(),
+                    self.tensor(handles, *weights as u32)?.clone(),
+                );
+                let live = self
+                    .batch
+                    .and_then(|b| {
+                        // SAFETY: set by `lend_step` for the step in progress.
+                        live_tokens(unsafe { &*b }, &self.mesh)
+                    })
+                    .cloned();
+                let maps = f::moe_sort(
+                    &ids,
+                    &weights,
+                    *experts as u32,
+                    (*first as u32)..(*first as u32 + *held as u32),
+                    live.as_ref(),
+                )
+                .map_err(|e| e.to_string())?;
+                self.launched += 1;
+                Ok(vec![adopt_slot(handles, Slot::Bound(maps), Access::Write)])
+            }
+            "gather_gemm" => {
+                let [hidden, up_gate, ids, maps, act] = args else {
+                    return Ok(Vec::new());
+                };
+                let (hidden, up_gate, ids, maps) = (
+                    self.tensor(handles, *hidden as u32)?.clone(),
+                    self.tensor(handles, *up_gate as u32)?.clone(),
+                    self.tensor(handles, *ids as u32)?.clone(),
+                    self.tensor(handles, *maps as u32)?.clone(),
+                );
+                let act = activation(*act)?;
+                let gated = f::gather_gemm(&hidden, &up_gate, &ids, &maps, act)
+                    .map_err(|e| e.to_string())?;
+                self.launched += 1;
+                Ok(vec![adopt_slot(handles, Slot::Bound(gated), Access::Write)])
+            }
+            "route_gemm" => {
+                let [gated, down, ids, maps] = args else {
+                    return Ok(Vec::new());
+                };
+                let (gated, down, ids, maps) = (
+                    self.tensor(handles, *gated as u32)?.clone(),
+                    self.tensor(handles, *down as u32)?.clone(),
+                    self.tensor(handles, *ids as u32)?.clone(),
+                    self.tensor(handles, *maps as u32)?.clone(),
+                );
+                let products = f::route_gemm(&gated, &down, &ids, &maps)
+                    .map_err(|e| e.to_string())?;
+                self.launched += 1;
+                Ok(vec![adopt_slot(
+                    handles,
+                    Slot::Bound(products),
+                    Access::Write,
+                )])
+            }
+            "moe_unpermute" => {
+                let [products, maps, weights, out] = args else {
+                    return Ok(Vec::new());
+                };
+                let (products, maps, weights) = (
+                    self.tensor(handles, *products as u32)?.clone(),
+                    self.tensor(handles, *maps as u32)?.clone(),
+                    self.tensor(handles, *weights as u32)?.clone(),
+                );
+                let combined = f::moe_unpermute(&products, &maps, &weights, None)
+                    .map_err(|e| e.to_string())?;
+                self.bind(handles, *out as u32, combined)?;
+                self.launched += 1;
+                Ok(vec![1])
+            }
+            "expert_exchange" => {
+                let [hidden, ids, weights, up_gate, down, experts, act, out] = args else {
+                    return Err("expert_exchange expects 8 args".to_owned());
+                };
+                let (hidden, ids, weights, up_gate, down) = (
+                    self.tensor(handles, *hidden as u32)?.clone(),
+                    self.tensor(handles, *ids as u32)?.clone(),
+                    self.tensor(handles, *weights as u32)?.clone(),
+                    self.tensor(handles, *up_gate as u32)?.clone(),
+                    self.tensor(handles, *down as u32)?.clone(),
+                );
+                let act = activation(*act)?;
+                let exchange = self.exchange()?;
+                let live = self.batch.and_then(|b| {
+                    // SAFETY: set by `lend_step` for the step in progress.
+                    live_tokens(unsafe { &*b }, &self.mesh)
+                });
+                let routed = self
+                    .exchange_dense(
+                        (&hidden, &ids, &weights),
+                        (&up_gate, &down),
+                        *experts as usize,
+                        act,
+                        live,
+                        exchange,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.bind(handles, *out as u32, routed)?;
+                self.launched += 1;
+                Ok(vec![1])
+            }
+            "experts" => {
+                let parts: Vec<&str> = payload.split('|').collect();
+                let [list, projections, block] = parts.as_slice() else {
+                    return Err(format!("invalid experts tag `{payload}`"));
+                };
+                let [_experts, first, held, first_column, columns, _hidden, _dt] = args else {
+                    return Err("experts expects 7 args".to_owned());
+                };
+                let proj: Vec<&str> = projections.split(',').collect();
+                let [up_name, gate_name, down_name] = proj.as_slice() else {
+                    return Err(format!("experts expects 3 projections, got `{projections}`"));
+                };
+                let window = held_experts(&self.order, block, *first as usize, *held as usize);
+                let col_range = (*first_column as u32)..(*first_column as u32 + *columns as u32);
+                let up_gate_key = stack_key(list, "up_gate", &window, &col_range);
+                let down_key = stack_key(list, "down", &window, &col_range);
+                let up_gate = self.opened(up_gate_key, |loader| {
+                    let parts: Vec<uniserve::base::Part> = window
+                        .iter()
+                        .flat_map(|e| {
+                            let sel = vec![(0u32, vec![(*first_column, *columns)])];
+                            [
+                                (format!("{list}.{e}.{up_name}.weight"), sel.clone()),
+                                (format!("{list}.{e}.{gate_name}.weight"), sel),
+                            ]
+                        })
+                        .collect();
+                    let flat = read_select(loader, &parts, None)?;
+                    let hidden = flat.dims().last().copied().unwrap_or(0);
+                    flat.reshape(Shape::from(vec![
+                        window.len(),
+                        2 * (*columns as usize),
+                        hidden,
+                    ]))
+                    .map_err(|e| e.to_string())
+                })?;
+                let down = self.opened(down_key, |loader| {
+                    let parts: Vec<uniserve::base::Part> = window
+                        .iter()
+                        .map(|e| {
+                            let sel = vec![(1u32, vec![(*first_column, *columns)])];
+                            (format!("{list}.{e}.{down_name}.weight"), sel)
+                        })
+                        .collect();
+                    let flat = read_select(loader, &parts, None)?;
+                    let hidden = flat.dims().first().copied().unwrap_or(0) / window.len().max(1);
+                    flat.reshape(Shape::from(vec![
+                        window.len(),
+                        hidden,
+                        *columns as usize,
+                    ]))
+                    .map_err(|e| e.to_string())
+                })?;
+                Ok(vec![
+                    adopt_slot(handles, Slot::Bound(up_gate), Access::Read),
+                    adopt_slot(handles, Slot::Bound(down), Access::Read),
+                ])
+            }
+            "index_keys" => {
+                let [_past, present, layer, _width, ratio] = args else {
+                    return Err("index_keys expects 5 args".to_owned());
+                };
+                let (batch, pages) = self.pages(*present as u32)?;
+                let plane = pages
+                    .index_keys(*layer as usize)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "index_keys: cache holds no index keys plane".to_owned())?;
+                let tables = pages.tables.clone();
+                let slots = batch.slot_mapping.clone();
+                let plane_h = lend_slot(handles, Slot::Bound(plane), Access::Write);
+                self.index_planes
+                    .insert(plane_h, (slots.clone(), *ratio as usize));
+                let tables_h = lend_slot(handles, Slot::Bound(tables), Access::Read);
+                let slots_h = lend_slot(handles, Slot::Bound(slots), Access::Read);
+                Ok(vec![plane_h, tables_h, slots_h])
+            }
+            "index_scores" => {
+                let [query, _past, present, layer, entry, visible] = args else {
+                    return Err("index_scores expects 6 args".to_owned());
+                };
+                let (query, entry, visible) = (
+                    self.tensor(handles, *query as u32)?.clone(),
+                    self.tensor(handles, *entry as u32)?.clone(),
+                    self.tensor(handles, *visible as u32)?.clone(),
+                );
+                let (_batch, pages) = self.pages(*present as u32)?;
+                let plane = pages
+                    .index_keys(*layer as usize)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "index_scores: cache holds no index keys plane".to_owned())?;
+                let scores = f::index_scores(
+                    &query,
+                    &plane,
+                    &pages.tables,
+                    &entry,
+                    &visible,
+                )
+                .map_err(|e| e.to_string())?;
+                self.launched += 1;
+                Ok(vec![adopt_slot(
+                    handles,
+                    Slot::Bound(scores),
+                    Access::Write,
+                )])
+            }
+            "indexed_attention" => {
+                let [query, _past, present, layer, entry, selection, scale_bits] = args else {
+                    return Err("indexed_attention expects 7 args".to_owned());
+                };
+                let (query, entry, selection) = (
+                    self.tensor(handles, *query as u32)?.clone(),
+                    self.tensor(handles, *entry as u32)?.clone(),
+                    self.tensor(handles, *selection as u32)?.clone(),
+                );
+                let (_batch, pages) = self.pages(*present as u32)?;
+                let planes = pages.planes(*layer as usize).map_err(|e| e.to_string())?;
+                let scale = f32::from_bits(*scale_bits as u32);
+                let attended = f::indexed_attention(
+                    &query,
+                    (&planes.0, &planes.1),
+                    &pages.tables,
+                    &entry,
+                    &selection,
+                    scale,
+                )
+                .map_err(|e| e.to_string())?;
+                self.launched += 1;
+                Ok(vec![adopt_slot(
+                    handles,
+                    Slot::Bound(attended),
+                    Access::Write,
+                )])
+            }
+            "ring" => {
+                let [_past, present, layer, capacity, _group, width, _dt, axes] = args else {
+                    return Err("ring expects 8 args".to_owned());
+                };
+                let (_, keys_view) = self.recurrent(*present as u32, *layer, RING_KEYS)?;
+                let (_, pos_view) = self.recurrent(*present as u32, *layer, RING_POSITIONS)?;
+                let frames = keys_view.dims()[0];
+                let keys = keys_view
+                    .reshape(Shape::from(vec![frames, *capacity as usize, *width as usize]))
+                    .map_err(|e| e.to_string())?;
+                let lanes = ring_lanes(*axes as usize);
+                let positions = pos_view
+                    .reshape(Shape::from(vec![frames, *capacity as usize, lanes]))
+                    .map_err(|e| e.to_string())?;
+                Ok(vec![
+                    lend_slot(handles, Slot::Bound(keys), Access::Write),
+                    lend_slot(handles, Slot::Bound(positions), Access::Write),
+                ])
+            }
+            "token_history" => {
+                let batch = self.step()?;
+                let history = batch
+                    .token_history
+                    .clone()
+                    .ok_or_else(|| "step lent no token_history".to_owned())?;
+                Ok(vec![lend_slot(handles, Slot::Bound(history), Access::Read)])
+            }
+            other => Err(format!("unknown step_tensors tag `{other}`")),
         }
     }
 
@@ -1646,7 +1232,6 @@ impl TensorHost {
             Ok(())
         })
         .map_err(|error| format!("broadcast: {error}"))?;
-
         let received = received.ok_or("broadcast: the collective returned nothing")?;
         Ok(adopt_slot(handles, Slot::Bound(received), Access::Write))
     }
@@ -1694,133 +1279,6 @@ impl TensorHost {
             .map_err(|error| format!("wait: {error}"))
     }
 
-    fn checkpoint_mesh(&self, component: &str) -> Result<DeviceMesh, String> {
-        if let Some(components) = &self.components {
-            return components.get(component).copied().ok_or_else(|| {
-                format!("this rank computes with no `{component}` of the checkpoint")
-            });
-        }
-        match self.files.holds(component) {
-            true => Ok(DeviceMesh::WHOLE),
-            false => Err(format!("the checkpoint has no component `{component}`")),
-        }
-    }
-
-    fn expert_order(&self, block: &str) -> Vec<u32> {
-        self.order.get(block).cloned().unwrap_or_default()
-    }
-
-    fn checkpoint_select(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        parts: &[uniserve::base::Part],
-    ) -> Result<u32, String> {
-        if let [(name, selection)] = parts
-            && let [(0, runs)] = selection.as_slice()
-            && let [(first, count)] = runs.as_slice()
-            && let Some(projection) = self.projection(
-                name,
-                Share::Rows {
-                    first: *first as usize,
-                    count: *count as usize,
-                },
-            )?
-        {
-            return Ok(adopt_slot(handles, Slot::Projection(projection), Access::Read));
-        }
-        self.stored(handles, StoredRead::Select(parts.to_vec()), |loader| {
-            let (stage, parts) = staged(loader.checkpoint(), parts)?;
-            let (shape, _) = concatenated(&parts, |name| {
-                stage
-                    .tensor(name)
-                    .map(|stored| stored.shape.dims().to_vec())
-            })?;
-            let (first, _) = parts.first().ok_or("a read of no parts")?;
-            let dtype = stage
-                .tensor(first)
-                .map(|stored| stored.dtype)
-                .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
-            Ok((shape, dtype))
-        })
-    }
-
-    fn tensor_shape(
-        &self,
-        handles: &Handles<ObjectEntry>,
-        tensor: u32,
-    ) -> Result<Vec<u64>, String> {
-        let shape = match slot_ref(handles, tensor) {
-            Some(Slot::Bound(tensor)) => tensor.dims().to_vec(),
-            Some(Slot::Declared { shape, .. } | Slot::Stored { shape, .. }) => shape.clone(),
-            Some(Slot::Projection(projection)) => projection.shape.clone(),
-            None => return Err(format!("no tensor is named {tensor}")),
-        };
-        Ok(shape.into_iter().map(|extent| extent as u64).collect())
-    }
-
-    fn tensor_dtype(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u32, String> {
-        match slot_ref(handles, tensor) {
-            Some(Slot::Bound(tensor)) => code(tensor.dtype()),
-            Some(Slot::Declared { dtype, .. } | Slot::Stored { dtype, .. }) => code(*dtype),
-            Some(Slot::Projection(projection)) => code(projection.dtype),
-            None => Err(format!("no tensor is named {tensor}")),
-        }
-    }
-
-    fn tensor_temporary(
-        &self,
-        handles: &mut Handles<ObjectEntry>,
-        shape: &[u64],
-        element: u32,
-    ) -> Result<u32, String> {
-        Ok(adopt_slot(
-            handles,
-            Slot::Declared {
-                shape: shape.iter().map(|extent| *extent as usize).collect(),
-                dtype: dtype(element)?,
-            },
-            Access::Write,
-        ))
-    }
-
-    fn tensor_reshape(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        tensor: u32,
-        shape: &[u64],
-    ) -> Result<u32, String> {
-        let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
-        let viewed = self
-            .tensor(handles, tensor)?
-            .reshape(Shape::from(shape))
-            .map_err(|error| format!("reshaping tensor {tensor}: {error}"))?;
-
-        let handle = derive_slot(handles, tensor, Slot::Bound(viewed))?;
-        if let Some(name) = self.read.get(&tensor).cloned() {
-            self.read.insert(handle, name);
-        }
-        if let Some(plane) = self.index_planes.get(&tensor).cloned() {
-            self.index_planes.insert(handle, plane);
-        }
-        Ok(handle)
-    }
-
-    fn tensor_narrow(
-        &self,
-        handles: &mut Handles<ObjectEntry>,
-        tensor: u32,
-        axis: u32,
-        start: u64,
-        len: u64,
-    ) -> Result<u32, String> {
-        let viewed = self
-            .tensor(handles, tensor)?
-            .narrow(axis as usize, start as usize, len as usize)
-            .map_err(|error| format!("narrowing tensor {tensor}: {error}"))?;
-
-        derive_slot(handles, tensor, Slot::Bound(viewed))
-    }
-
     fn compile_module(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -1858,19 +1316,51 @@ impl TensorHost {
             .cloned()
             .ok_or_else(|| format!("no module is named {module}"))?;
 
+        let active_device = match ops::compute::device() {
+            Ok(Some(id)) => Some(ops::cuda(id.0 as usize)),
+            Ok(None) => Some(ops::meta()),
+            Err(_) => None,
+        };
         super::super::compute::launch(&held, grid, arguments, |handle, written| {
-            if written {
-                self.storage(handles, handle)
+            let tensor = if written {
+                self.storage(handles, handle)?
             } else {
-                self.tensor(handles, handle).cloned()
+                self.tensor(handles, handle)?.clone()
+            };
+            if matches!(tensor.device(), Device::Cpu)
+                && let Some(device) = &active_device
+            {
+                return tensor
+                    .to_device(device)
+                    .map_err(|error| format!("moving host operand {handle} to device: {error}"));
             }
+            Ok(tensor)
         })
+    }
+
+    fn has_replaced(&self, key: &str) -> bool {
+        self.replaced
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|replaced| replaced.has_reference(key))
+    }
+
+    fn launch_replaced(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+    ) -> Result<bool, String> {
+        let Some(replaced) = self.replaced.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return Ok(false);
+        };
+        replaced.launch_reference(key, arguments, handles, &mut self.launched)
     }
 
     pub(crate) fn compares(&self, key: &str) -> bool {
         let active = ops::comparison::current()
             .is_some_and(|(comparison, _)| ops::comparison::lock(&comparison).compares(key));
-        active && (self.has_replaced(key) || Self::covers_base(key))
+        active && self.has_replaced(key)
     }
 
     pub(crate) fn lend_compare(
@@ -1985,12 +1475,9 @@ impl TensorHost {
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
         let written = &self.outputs(written);
 
-        let reference = if self.launch_replaced(handles, key, arguments)? {
-            "module"
-        } else {
-            self.launch(handles, key, arguments)?;
-            "base"
-        };
+        if !self.launch_replaced(handles, key, arguments)? {
+            return Err(format!("no replaced reference kernel covers `{key}`"));
+        }
 
         let saved_planes = std::mem::take(&mut self.saved_planes);
         let mut ref_snapshots: Vec<Tensor> = Vec::new();
@@ -2006,7 +1493,7 @@ impl TensorHost {
             }
         }
         let result = ops::comparison::lock(&comparison)
-            .compare(key, reference, &references, &stream)
+            .compare(key, "module", &references, &stream)
             .map_err(|error| error.to_string());
         drop(ref_snapshots);
         drop(saved_planes);
@@ -2057,6 +1544,7 @@ impl InterfaceBackend for CheckpointBackend {
                 let (component,): (String,) = uniserve::abi::decode(input)?;
                 reply(host.checkpoint_mesh(&component))
             }
+            5 => ok_reply(&host.checkpoint_format()),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -2146,6 +1634,25 @@ impl InterfaceBackend for TensorBackend {
                 let (layer, operator): (u64, String) = uniserve::abi::decode(input)?;
                 reply(host.context_field(handles, handle, layer, &operator))
             }
+            13 => reply(host.tensor_strides(handles, handle)),
+            14 => reply(host.tensor_offset(handles, handle)),
+            15 => {
+                let (first, second): (u32, u32) = uniserve::abi::decode(input)?;
+                reply(host.tensor_transpose(handles, handle, first, second))
+            }
+            16 => {
+                let (dims,): (Vec<u32>,) = uniserve::abi::decode(input)?;
+                reply(host.tensor_permute(handles, handle, &dims))
+            }
+            17 => {
+                let (shape,): (Vec<u64>,) = uniserve::abi::decode(input)?;
+                reply(host.tensor_broadcast_as(handles, handle, &shape))
+            }
+            18 => {
+                let (element,): (u32,) = uniserve::abi::decode(input)?;
+                reply(host.tensor_view_as(handles, handle, element))
+            }
+            19 => reply(host.tensor_read_bytes(handles, handle)),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -2195,6 +1702,11 @@ impl InterfaceBackend for DeviceBackend {
                 let (axis, work): (u32, u32) = uniserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.wait(axis, work)))
             }
+            6 => {
+                let (kind, args): (String, Vec<u64>) = uniserve::abi::decode(input)?;
+                reply(host.step_tensors(handles, &kind, &args))
+            }
+            7 => ok_reply(&"cuda"),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -2241,6 +1753,34 @@ impl InterfaceBackend for ModuleBackend {
     }
 }
 
+struct GraphBackend;
+
+impl InterfaceBackend for GraphBackend {
+    fn interface(&self) -> &'static str {
+        <dyn GraphObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn GraphObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Read)
+    }
+
+    fn call(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        _input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            0 => ok_reply(&()),
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
 struct RequestStoreService(Arc<Mutex<TensorHost>>);
 
 impl RequestStoreObject for RequestStoreService {
@@ -2266,15 +1806,6 @@ impl RequestStoreObject for RequestStoreService {
 struct TensorOperators(Arc<Mutex<TensorHost>>);
 
 impl OperatorBackend for TensorOperators {
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        key: &str,
-        arguments: &[Argument],
-    ) -> Result<Vec<u32>, String> {
-        lock(&self.0).launch(handles, key, arguments)
-    }
-
     fn begin_call(&mut self, key: &str, _path: &str) -> Result<(), String> {
         ops::begin_call(key).map_err(|error| error.to_string())
     }

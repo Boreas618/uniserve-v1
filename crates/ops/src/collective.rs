@@ -47,7 +47,7 @@ use crate::moe::{ExchangeArgs, ExpertExchange};
 use crate::{Error, Result};
 
 pub use crate::base::Meet;
-pub use crate::context::Group;
+pub use crate::context::{Group, StepBarrier};
 
 impl Group {
     /// Issues the exchange of `block` elements with every rank on `stream`; `send` and `recv`

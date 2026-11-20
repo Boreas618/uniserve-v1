@@ -92,8 +92,9 @@ impl Fields {
     }
 }
 
-impl Handler for ChatCompletions {
-    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
+impl ChatCompletions {
+    /// Parses one HTTP request into a chat completion [`Request`] or immediate HTTP refusal.
+    pub fn accept_http(&self, http: &http::Request) -> Result<Request, http::Response> {
         if http.method() != "POST" {
             return Err(failure(&refusal(
                 405,
@@ -137,7 +138,9 @@ impl Handler for ChatCompletions {
         Ok(if stream { request.streamed() } else { request })
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> http::Response {
+    /// Formats `outputs` for `request` as an HTTP response (head/chunk for streamed, full document
+    /// otherwise).
+    pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
         let fields = Fields::read(request);
 
         if !request.is_streamed() {
@@ -166,6 +169,40 @@ impl Handler for ChatCompletions {
             }
         }
         http::Response::new(200).body(body)
+    }
+}
+
+impl Handler for ChatCompletions {
+    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+        let Some((consumed, http)) = http::parse_request(bytes)? else {
+            return Ok(None);
+        };
+        let request = match self.accept_http(&http) {
+            Ok(request) => request,
+            Err(response) => Request::reply(response.to_http1_bytes()),
+        };
+        Ok(Some((consumed, request)))
+    }
+
+    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+        if let Some(uniserve::request::Action::Reply(bytes)) = request.action() {
+            return bytes.clone();
+        }
+        let response = self.respond_http(request, outputs);
+        if !request.is_streamed() {
+            return response.to_http1_bytes();
+        }
+        if outputs.is_empty() {
+            return response.to_http1_stream_head();
+        }
+        let mut wire = http::encode_chunk(response.bytes());
+        let done = outputs
+            .iter()
+            .any(|output| matches!(output, Output::Finished { .. } | Output::Failed(_)));
+        if done {
+            wire.extend_from_slice(http::FINAL_CHUNK);
+        }
+        wire
     }
 }
 

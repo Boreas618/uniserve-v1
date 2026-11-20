@@ -23,11 +23,9 @@ use tracing::{info, warn};
 use super::Leader;
 use super::experts;
 use super::prepare::{
-    deployment, epoch_launches, prepare, processor_of, processors, replica_configs, request_counts,
-    same_processing, stats_sink,
+    deployment, epoch_launches, prepare_engine, replica_configs, request_counts, stats_sink,
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
-use crate::api::processing::Processors;
 use crate::config::{Config, Stated};
 use crate::engine::client::{EngineClient, EngineOp, Room};
 use crate::engine::control::{EngineControl, LaunchNumbers};
@@ -243,17 +241,9 @@ impl Leader {
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
         let current = self.replicas()[0].config();
-        let active_processors = self.processors();
         let mut changed = false;
         for replica in self.replicas() {
-            match Box::pin(replica.apply(
-                &active_processors,
-                target.clone(),
-                stated.clone(),
-                revision,
-            ))
-            .await?
-            {
+            match Box::pin(replica.apply(target.clone(), stated.clone(), revision)).await? {
                 applied @ (Convergence::Daemon { .. } | Convergence::Update(_)) => {
                     return Ok(applied);
                 }
@@ -296,36 +286,7 @@ impl Leader {
             nodes,
             options.trial,
         );
-        let processor = self.processor();
-        processor.begin_logprobs_trial(&next.engine);
-        let report = match self.updates.apply(update) {
-            Ok(report) => report,
-            Err(refused) => {
-                processor.rollback_logprobs_trial();
-                return Err(refused);
-            }
-        };
-        let updater = Arc::clone(&self.updates);
-        tokio::spawn(async move {
-            let mut phases = updater.watch();
-            loop {
-                match updater.phase_of(number) {
-                    Some(Phase::Committed) => {
-                        processor.commit_logprobs_trial();
-                        return;
-                    }
-                    Some(Phase::RolledBack | Phase::Abandoned) | None => {
-                        processor.rollback_logprobs_trial();
-                        return;
-                    }
-                    Some(_) => {}
-                }
-                if phases.changed().await.is_err() {
-                    processor.rollback_logprobs_trial();
-                    return;
-                }
-            }
-        });
+        let report = self.updates.apply(update)?;
         self.replicas.retain_observer_span(observe_span(options));
         for replica in self.replicas() {
             let (follower, updater) = (Arc::clone(&replica), Arc::clone(&self.updates));
@@ -375,44 +336,11 @@ impl Leader {
             .unwrap_or(serving.number())
             + 1;
 
-        let serving_processors = self.processors();
-        let same_module = target.package == replicas[0].config().package;
-        let next_processors = if same_module {
-            Arc::clone(&serving_processors)
-        } else {
-            processors(target).await.map_err(refused)?
-        };
-        let (model, engine) = prepare(&next_processors, target, &Stated::from_paths(Vec::new()))
-            .await
-            .map_err(refused)?;
+        let engine = prepare_engine(target, &Stated::from_paths(Vec::new())).map_err(refused)?;
         let served = replicas[0].served();
-        let processes_otherwise = match served {
-            Some(served) if served.engine_config.model.model != engine.model.model => {
-                let files = same_processing(
-                    &serving_processors,
-                    &served.engine_config.model.model,
-                    &engine.model.model,
-                )
-                .await;
-                files.is_err() || !served.engine_config.model.processes_as(&engine.model)
-            }
-            _ => false,
-        };
-        if processes_otherwise {
-            info!(
-                model = crate::config::model(target),
-                "the target's model files process requests otherwise: it serves with a processor \
-                 of its own, and the serving epoch runs its requests to their ends"
-            );
-        }
-        let reprocesses =
-            processes_otherwise || next_processors.identity() != serving_processors.identity();
-        if reprocesses && !processes_otherwise {
-            info!(
-                processors = next_processors.identity(),
-                "the target processes requests through other processors from its switch on"
-            );
-        }
+        let processes_otherwise = served
+            .as_ref()
+            .is_some_and(|served| served.engine_config.model.model != engine.model.model);
 
         let launches = epoch_launches(&engine, target_epoch, revision).map_err(refused)?;
         let found = serving_of(&replicas)?;
@@ -521,7 +449,6 @@ impl Leader {
             config: Box::new(target.clone()),
             epoch: target_epoch,
             keep: options.in_flight == InFlight::Keep,
-            processing: reprocesses.then(|| (Box::new(model), next_processors)),
         };
         let (registry, first, updater, kept) = (
             Arc::clone(&self.replicas),
@@ -626,7 +553,6 @@ impl Replica {
     /// Applies what of `target` no update moves.
     pub(crate) async fn apply(
         self: &Arc<Self>,
-        active_processors: &Arc<Processors>,
         target: Config,
         stated: Stated,
         revision: u64,
@@ -651,8 +577,7 @@ impl Replica {
         let served = service::lock(&self.served)
             .clone()
             .ok_or(UpdateError::NoEngine)?;
-        let (_, engine) = prepare(active_processors, &target, &stated)
-            .await
+        let engine = prepare_engine(&target, &stated)
             .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
         let replicas =
             replica_configs(&engine).map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
@@ -953,7 +878,6 @@ impl Replicas {
             config,
             epoch,
             keep,
-            processing,
         } = target;
         let config = *config;
         let recorder = first.recorder();
@@ -1079,23 +1003,6 @@ impl Replicas {
         }
         drop(preparation);
 
-        let target_processing = match processing.map(|(model, next_processors)| {
-            processor_of(&config, *model, &clients[0].capabilities(), &targets[0].0)
-                .map(|processor| (Arc::new(processor), next_processors))
-        }) {
-            None => None,
-            Some(Ok(pair)) => Some(pair),
-            Some(Err(error)) => {
-                let reason = format!("the target's request processor did not bind: {error:#}");
-                warn!(epoch, "{reason}");
-                updater.rollback(proto::admin::Failure::new(
-                    proto::admin::FailureKind::PrepareFailed,
-                    reason,
-                ));
-                return;
-            }
-        };
-
         let before: Vec<_> = previous
             .iter()
             .map(|replica| (replica.client(), replica.served()))
@@ -1139,8 +1046,6 @@ impl Replicas {
         let mut everyone = routed.clone();
         everyone.extend(previous.iter().skip(routed.len()).cloned());
         route(&everyone, &routed, &target_clients, keep);
-        let previous_processing = target_processing
-            .map(|(processor, next_processors)| self.process_with(processor, next_processors));
         for (replica, client) in routed.iter().zip(&clients) {
             tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(client)));
         }
@@ -1230,9 +1135,6 @@ impl Replicas {
                 let mut everyone = previous.clone();
                 everyone.extend(routed.iter().skip(previous.len()).cloned());
                 route(&everyone, &previous, &serving_again, false);
-                if let Some((processor, prev_processors)) = &previous_processing {
-                    self.process_with(Arc::clone(processor), Arc::clone(prev_processors));
-                }
                 warn!(
                     epoch,
                     "the update returns the deployment to the previous epoch"
@@ -1256,9 +1158,6 @@ impl Replicas {
             let mut everyone = previous.clone();
             everyone.extend(routed.iter().skip(previous.len()).cloned());
             route(&everyone, &previous, &serving_again, false);
-            if let Some((processor, prev_processors)) = &previous_processing {
-                self.process_with(Arc::clone(processor), Arc::clone(prev_processors));
-            }
         }
         let active = self.list();
         for replica in previous.iter().chain(&routed) {
@@ -1278,13 +1177,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_epoch_change_sides_a_serving_replica_without_holding_its_lock() {
-        let leader = crate::test_support::served_engine(crate::test_support::CHAT);
+        let leader = crate::test_support::scripted_leader();
         let replicas = leader.replicas();
         assert!(
             replicas.iter().all(|replica| replica.client().is_some()),
             "every replica has an engine"
         );
-        let launch = testkit::args(crate::test_support::SERVED_MODEL);
+        let launch = proto::config::EngineArgs::new(
+            crate::config::engine_config(&Config::default()).unwrap(),
+        );
         for replica in &replicas {
             replica.set_served(launch.clone());
         }
@@ -1395,7 +1296,7 @@ mod tests {
     }
 
     async fn serving(directory: &std::path::Path) -> Leader {
-        let leader = crate::test_support::served_engine(crate::test_support::CHAT);
+        let leader = crate::test_support::scripted_leader();
         let config = leader.serving_config();
         let control = EngineControl::new(
             &directory.join("requests.sock"),

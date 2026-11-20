@@ -15,6 +15,7 @@ anyhow.workspace = true
 bitflags.workspace = true
 humantime.workspace = true
 libc.workspace = true
+processing.workspace = true
 prost.workspace = true
 # The derive of each option's declared effect (`reload::Reload`).
 proto-derive.workspace = true
@@ -39,9 +40,6 @@ uniserve.workspace = true
 prost-build.workspace = true
 protox.workspace = true
 sha2.workspace = true
-# The operator vocabulary and interface versions the build compiles into `module::operator`
-# (`src/module/operators.toml`).
-toml.workspace = true
 
 [lints]
 workspace = true

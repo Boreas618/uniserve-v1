@@ -12,18 +12,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use engine::batch::Phase;
-use engine::batch::cache::CacheGroupKind;
+use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
-use proto::request::{
-    Event, FinishReason, GenerationRequest, MigrationCause, RequestId, Trajectory,
-};
+use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
-use storage::runtime::{Cause, Completion, OwnerId, Request, Tier};
+use storage::runtime::{Cause, Completion, Medium, OwnerId, Request};
 
-use crate::harness::{
-    A, B, BLOCK, Deployment, Harness, STEPS, chat_image, pipeline, prompt, token, video,
-};
+use crate::harness::{A, B, BLOCK, Deployment, Harness, chat_image, prompt, token};
 
 /// The requests the buffer pool took, each with its number, in the order taken.
 fn numbered(harness: &Harness) -> Vec<(u64, Request)> {
@@ -55,7 +50,7 @@ fn first_written(harness: &Harness, id: RequestId) -> Option<i32> {
     let prefill = harness
         .batches_of(id)
         .into_iter()
-        .find(|batch| batch.phase == Phase::Prefill)?;
+        .find(|batch| batch.function == "prefill")?;
     let row = prefill.requests.iter().position(|of| *of == id)?;
     let rows = &prefill.columns.rows;
     let call = rows.calls.get(row)?;
@@ -272,9 +267,9 @@ fn a_request_whose_blocks_have_not_arrived_is_left_out_until_its_allocated_arriv
 /// decode and one block, and asked for one more block only when they did not.
 #[test]
 fn allocates_keep_each_class_one_block_ahead_of_the_next_call() {
-    let window = CacheGroupKind::SlidingWindow { window: 8 };
+    let window = ContextPolicy::windowed(8);
     let mut harness = Deployment::tokens()
-        .cache(&[(CacheGroupKind::Full, BLOCK), (window, BLOCK)])
+        .cache(&[(ContextPolicy::append(), BLOCK), (window, BLOCK)])
         .queue_depth(1)
         .build();
     let id = harness.submit(token(1, 6, 24));
@@ -301,7 +296,7 @@ fn allocates_keep_each_class_one_block_ahead_of_the_next_call() {
     while harness.terminal(id).is_none() {
         let written = harness.batches_of(id).into_iter().last().unwrap();
         let last = *written.columns.rows.cache_positions.last().unwrap() as u32;
-        let decoding = written.phase == Phase::Decode && harness.tokens(id).len() < 23;
+        let decoding = written.function == "decode" && harness.tokens(id).len() < 23;
         // The step that formed the batch asked; the next turn takes what it asked.
         harness.step();
         harness.step();
@@ -495,14 +490,14 @@ fn each_placed_group_gets_an_owner_and_the_slot_its_attached_gave() {
 
     for batch in harness.batches_of(id) {
         let row = batch.requests.iter().position(|of| *of == id).unwrap();
-        let slot = match batch.phase {
-            Phase::VisionEncode => batch.media[row].slot,
+        let slot = match batch.function.as_ref() {
+            "encode_image" | "encode_latent" => batch.media[row].slot,
             _ => batch.columns.rows.calls[row].slot,
         };
         assert_eq!(
             slot, slots[&batch.group].1,
-            "{:?} on group {}",
-            batch.phase, batch.group.0
+            "{} on group {}",
+            batch.function, batch.group.0
         );
     }
     assert_eq!(harness.tokens(id).len(), 3);
@@ -692,8 +687,8 @@ fn stamped_requests_carry_the_stamp_of_every_group_holding_their_entries() {
 fn an_allocate_at_positions_a_release_frees_is_taken_after_that_release() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (CacheGroupKind::Full, BLOCK),
-            (CacheGroupKind::State, BLOCK),
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
         ])
         .build();
     harness.submit(token(1, 9, 1));
@@ -854,47 +849,6 @@ fn a_dropped_copy_is_given_up_with_a_finish_that_fails_it() {
     assert_eq!(harness.tokens(next).len(), 2);
 }
 
-/// A resumed video request whose trajectory the buffer pool does not hold (`Refused` with the
-/// cause `key`) starts from noise: it denoises every step and completes (SD §3.5 `Refused`,
-/// §3.8 "Resume").
-#[test]
-fn a_refused_key_of_a_restore_starts_the_video_from_noise() {
-    let mut harness = Deployment::video(&[&pipeline().phases]).build();
-    let mut resumed = video(1, 1);
-    resumed.trajectory = Trajectory {
-        id: std::num::NonZeroU64::new(7),
-        denoised_steps: 2,
-        ..Trajectory::default()
-    };
-    let id = harness.submit_video(resumed);
-    harness.settle(200);
-
-    let refused = harness.responses().into_iter().any(|response| {
-        matches!(
-            response,
-            (
-                Request::Restore { .. },
-                Completion::Refused { cause: Cause::Key }
-            )
-        )
-    });
-    assert!(refused);
-    let steps: Vec<u32> = harness
-        .batches_of(id)
-        .into_iter()
-        .filter(|batch| batch.phase == Phase::Denoise)
-        .map(|batch| batch.media[0].step)
-        .collect();
-    assert_eq!(steps, (0..STEPS).collect::<Vec<_>>());
-    assert!(matches!(
-        harness.terminal(id),
-        Some(Event::Finished {
-            reason: FinishReason::Completed,
-            ..
-        })
-    ));
-}
-
 /// A `Load` refused with the cause `class` (the host copy was written by a layout whose encoding
 /// describes other tensors) is a miss: the request computes the block (SD §3.5 `Refused`).
 #[test]
@@ -984,7 +938,7 @@ fn a_refused_key_of_a_clone_is_taken_as_a_miss() {
         .batches()
         .split_off(before)
         .into_iter()
-        .find(|batch| batch.phase == Phase::Prefill && batch.requests.contains(&id));
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&id));
     let first = prefill.unwrap().columns.rows.cache_positions[0];
     assert_eq!(first as u32, full, "it computes from its full blocks' end");
     let resumed = harness.tokens(id).len() - generated.len();
@@ -1076,7 +1030,7 @@ fn a_full_to_a_store_leaves_its_blocks_on_the_device() {
             response,
             (
                 Request::Store {
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     ..
                 },
                 Completion::Full { .. }
@@ -1142,50 +1096,6 @@ fn a_full_to_a_load_returns_the_admission_detached() {
         })
         .collect();
     assert!(owners.len() >= 4, "request 2 was admitted again");
-}
-
-/// A preempted video request whose `Save` is responded to with `Full` leaves with no stored step (SD §3.5
-/// `Full`, §3.8).
-#[test]
-fn a_full_to_a_save_ends_the_video_with_no_stored_step() {
-    // The latent pool holds one unit of 4096 bytes; a trajectory takes 30 000.
-    let mut harness = Deployment::video(&[&pipeline().phases]).latents(1).build();
-    let mut request = video(1, 1);
-    request.trajectory.id = std::num::NonZeroU64::new(7);
-    let id = harness.submit_video(request);
-    let denoised = |harness: &Harness| {
-        harness.events(id).into_iter().any(|event| {
-            matches!(event, Event::MediaProgress { completed_steps, .. } if completed_steps >= 1)
-        })
-    };
-    harness.fake.hold();
-    harness.run_until(30, |harness| {
-        harness.fake.release(1);
-        denoised(harness)
-    });
-    let (reply, _replied) = crossbeam_channel::bounded(1);
-    harness.apply(Message::Drain(
-        MigrationCause::Drain,
-        Some(std::time::Instant::now()),
-        false,
-        reply,
-    ));
-    harness.fake.resume();
-    harness.settle(100);
-
-    let full = harness
-        .responses()
-        .into_iter()
-        .any(|response| matches!(response, (Request::Save { .. }, Completion::Full { .. })));
-    assert!(full, "{:#?}", harness.responses());
-    assert!(matches!(
-        harness.terminal(id),
-        Some(Event::Migratable {
-            cause: MigrationCause::Drain,
-            denoised_steps: 0,
-            ..
-        })
-    ));
 }
 
 /// When the responses to an admission show a shallower hit than `cache` expected (another epoch
@@ -1355,7 +1265,7 @@ fn a_listing_puts_no_block_of_another_layout_s_region_in_the_kv_region_s_order()
     asks.push(Request::Store {
         group: A,
         keys: keys.clone(),
-        tier: Tier::Host,
+        tier: Medium::Host,
     });
     let responses = harness.elsewhere(&asks);
     let committed = responses

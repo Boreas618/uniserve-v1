@@ -23,8 +23,8 @@
 
 use std::ops::Range;
 
-use uniserve::nn::{Linear, Mlp, Moe, Routing, SparseMoe};
-use uniserve::prelude::*;
+use layers::nn::{Linear, Mlp, Moe, Routing, SparseMoe};
+use layers::prelude::*;
 
 use crate::config::TextConfig;
 
@@ -68,7 +68,9 @@ pub fn sparse_moe(
     // This rank's experts in slot order, as runs of the stacks' first axis, and its block of
     // each one's columns: the up half's block, then the gate half's, along the stacked first
     // projection's rows.
-    let held = runs(&routing.held(mesh)?);
+    let held_ids = routing.held(mesh)?;
+    let held_count = held_ids.len();
+    let held = runs(&held_ids);
     let columns = tensor.range(intermediate);
     let halves = [
         intermediate + columns.start..intermediate + columns.end,
@@ -77,14 +79,19 @@ pub fn sparse_moe(
     let stacks = weights.at("experts");
     let (up_gate, down) = match stacks.at("gate_up_proj").holds()? {
         true => {
-            let up_gate = stacks
-                .at("gate_up_proj")
-                .select(&[(0, &held), (1, &halves)])?;
+            let up_gate = stacks.at("gate_up_proj").select(
+                &[held_count, 2 * columns.len(), config.hidden_size],
+                &[(0, &held), (1, &halves)],
+            )?;
             let down = match tensor.parts {
-                1 => stacks.at("down_proj").select(&[(0, &held)])?,
-                _ => stacks
-                    .at("down_proj")
-                    .select(&[(0, &held), (2, &[columns])])?,
+                1 => stacks.at("down_proj").select(
+                    &[held_count, config.hidden_size, columns.len()],
+                    &[(0, &held)],
+                )?,
+                _ => stacks.at("down_proj").select(
+                    &[held_count, config.hidden_size, columns.len()],
+                    &[(0, &held), (2, &[columns])],
+                )?,
             };
             (up_gate, down)
         }
@@ -93,6 +100,7 @@ pub fn sparse_moe(
             (experts, &routing.block),
             window.range(experts),
             columns,
+            config.hidden_size,
         )?,
     };
 
@@ -103,12 +111,22 @@ pub fn sparse_moe(
     };
     Ok(SparseMoe::new(
         Moe::new(
-            Linear::new(weights.at("gate"), Parallel::None)?,
+            Linear::new(weights.at("gate"), config.hidden_size, experts, Parallel::None)?,
             (up_gate, down),
             routing,
             mesh,
         ),
-        Mlp::new(weights.at("shared_expert"), shared)?,
-        Linear::new(weights.at("shared_expert_gate"), Parallel::None)?,
+        Mlp::new(
+            weights.at("shared_expert"),
+            config.hidden_size,
+            config.shared_expert_intermediate_size,
+            shared,
+        )?,
+        Linear::new(
+            weights.at("shared_expert_gate"),
+            config.hidden_size,
+            1,
+            Parallel::None,
+        )?,
     ))
 }

@@ -9,7 +9,7 @@
 //! request is the engine's, under an id the scheduler gives it: it is served and counted like any
 //! other request, and its events are dropped.
 
-use engine::batch::{Batch, Phase};
+use engine::batch::{Batch, is_token_function};
 use proto::report::SchedulerStats;
 use proto::request::{CachePolicy, FinishReason, GenerationRequest, RequestId, SamplingParams};
 
@@ -103,15 +103,9 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     let reports = harness.reports();
     let counted: u64 = reports.iter().map(|report| report.batch_count).sum();
     let tokens: u64 = reports.iter().map(|report| report.batch_tokens).sum();
-    let token_phase = |phase: Phase| {
-        matches!(
-            phase,
-            Phase::Prefill | Phase::Decode | Phase::Verify | Phase::Refill
-        )
-    };
     let computed: u64 = batches
         .iter()
-        .filter(|batch| token_phase(batch.phase))
+        .filter(|batch| is_token_function(&batch.function))
         .map(|batch| batch.columns.tokens() as u64)
         .sum();
     assert_eq!(counted, batches.len() as u64);
@@ -154,12 +148,12 @@ fn a_warm_up_request_is_served_with_its_events_dropped() {
     harness.run_until(30, |harness| !harness.batches().is_empty());
     let id = warm_up_id(&harness.batches());
     harness.run_until(30, |harness| {
-        let phases: Vec<Phase> = harness
+        let functions: Vec<String> = harness
             .batches_of(id)
             .iter()
-            .map(|batch| batch.phase)
+            .map(|batch| batch.function.to_string())
             .collect();
-        phases.contains(&Phase::Prefill) && phases.contains(&Phase::Decode)
+        functions.iter().any(|f| f == "prefill") && functions.iter().any(|f| f == "decode")
     });
     harness.run_until(30, |harness| harness.held() == 0);
 
@@ -204,12 +198,12 @@ fn a_request_of_a_warm_up_request_s_id_waits_for_its_end() {
     });
 
     // The warm-up's prefill and decode run before the request's first call, its prefill.
-    let phases: Vec<Phase> = harness
+    let functions: Vec<String> = harness
         .batches_of(id)
         .iter()
-        .map(|batch| batch.phase)
+        .map(|batch| batch.function.to_string())
         .collect();
-    assert_eq!(phases[..3], [Phase::Prefill, Phase::Decode, Phase::Prefill]);
+    assert_eq!(functions[..3], ["prefill", "decode", "prefill"]);
     assert_eq!(harness.tokens(client).len(), 3, "the request's own tokens");
     assert!(harness.finished_with(client, FinishReason::MaxTokens));
 }

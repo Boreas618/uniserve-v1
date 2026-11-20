@@ -3,7 +3,7 @@
 //! pages above its watermark to the node's host memory.
 
 use serde::{Deserialize, Serialize};
-use uniserve::kv::{Found, Handoff, KvPolicy, Location, Move, Path, Tier, Tiering, Transport};
+use uniserve::kv::{Found, Handoff, KvPolicy, Location, Move, Path, Medium, Tiering, Transport};
 use uniserve::register;
 
 #[derive(Deserialize)]
@@ -43,7 +43,7 @@ impl KvPolicy for Policy {
         let mut found: Vec<&Found> = handoff
             .found
             .iter()
-            .filter(|found| found.pages >= handoff.pages && found.tier != Tier::Device)
+            .filter(|found| found.pages >= handoff.pages && found.tier != Medium::Device)
             .collect();
         found.sort_by_key(|found| found.tier);
 
@@ -68,7 +68,7 @@ impl KvPolicy for Policy {
             for holding in held
                 .tiers
                 .iter()
-                .filter(|holding| holding.tier == Tier::Device)
+                .filter(|holding| holding.tier == Medium::Device)
             {
                 let keep = (holding.capacity as f64 * self.tiering.watermark) as usize;
                 let excess = holding.keys.len().saturating_sub(keep);
@@ -78,11 +78,11 @@ impl KvPolicy for Policy {
                     key,
                     from: Location {
                         node,
-                        tier: Tier::Device,
+                        tier: Medium::Device,
                     },
                     to: Location {
                         node,
-                        tier: Tier::Host,
+                        tier: Medium::Host,
                     },
                     copy: false,
                 }));

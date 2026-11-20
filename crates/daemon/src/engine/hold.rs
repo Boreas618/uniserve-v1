@@ -217,9 +217,7 @@ mod tests {
     use proto::request::{Event, GenerationRequest, SamplingParams};
 
     use super::*;
-    use crate::test_support::{
-        SERVED_MODEL, engine_info, fake_client, scripted_client_with, text_fake,
-    };
+    use crate::test_support::{engine_info, scripted_client, scripted_client_with};
 
     /// A text request that generates until the fake's end of text.
     fn request() -> Request {
@@ -243,12 +241,25 @@ mod tests {
         .into()
     }
 
-    /// A client of one scheduler over the default fake.
+    /// A client of one scripted scheduler that completes a submitted text request.
     fn client() -> Arc<EngineClient> {
-        Arc::new(fake_client(
-            testkit::args(SERVED_MODEL),
-            testkit::Fixture::new(text_fake),
-        ))
+        Arc::new(
+            scripted_client(1, |_| {
+                vec![
+                    Event::TextToken {
+                        id: u32::from(b'a'),
+                        logprob: None,
+                    },
+                    Event::Finished {
+                        reason: proto::request::FinishReason::Stop,
+                        stop_reason: None,
+                        prompt_tokens: 4,
+                        completion_tokens: 1,
+                    },
+                ]
+            })
+            .0,
+        )
     }
 
     /// A submission waits while no engine serves, and the engine that comes

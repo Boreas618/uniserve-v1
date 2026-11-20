@@ -1,5 +1,5 @@
 use storage::Key;
-use storage::runtime::{Cause, Tier};
+use storage::runtime::{Cause, Medium};
 
 use super::*;
 
@@ -456,7 +456,7 @@ fn a_copy_to_the_host_runs_only_on_the_host_parts_its_response_names() {
     let store = Request::Store {
         group: GROUP,
         keys: keys(3),
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     // The second key's copy fills the other host's part alone.
     let stored = Completion::Copy {
@@ -590,7 +590,7 @@ fn a_copy_is_queued_by_its_completion_and_dropped_by_a_give_up_before_it_starts(
     let store = Request::Store {
         group: GROUP,
         keys: keys(2),
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     let copy = Completion::Copy {
         group: GROUP,
@@ -858,7 +858,7 @@ fn a_rank_keeps_the_run_of_a_block_in_its_own_region() {
             owner: OwnerId(9),
         },
         push: false,
-        transport: uniserve::kv::Transport::Nixl,
+        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
         trace: 0,
     };
     let short = Completion::Imported {
@@ -902,7 +902,7 @@ fn a_rank_keeps_the_run_of_a_block_in_its_own_region() {
     let store = Request::Store {
         group: GROUP,
         keys: keys(1),
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     let stored = Completion::Copy {
         group: GROUP,

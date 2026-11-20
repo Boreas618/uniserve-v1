@@ -10,7 +10,6 @@
 
 use std::collections::HashSet;
 
-use engine::batch::Phase;
 use proto::request::{Event, FinishReason, RequestId};
 use storage::runtime::{Completion, Request};
 
@@ -107,7 +106,7 @@ fn withhold_allocations(harness: &mut Harness, step: &mut impl FnMut(&mut Harnes
         let batches = harness.batches_of(STARVED);
         batches
             .iter()
-            .any(|batch| matches!(batch.phase, Phase::Decode | Phase::Verify))
+            .any(|batch| matches!(batch.function.as_ref(), "decode" | "verify"))
     };
     while !decodes(harness) {
         step(harness);

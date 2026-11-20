@@ -97,7 +97,7 @@ pub struct Args<'a> {
 pub struct Reduce;
 
 impl Op for Reduce {
-    const NAME: &'static str = proto::module::operator::REDUCE;
+    const NAME: &'static str = "reduce";
 
     type Args<'a> = Args<'a>;
 }

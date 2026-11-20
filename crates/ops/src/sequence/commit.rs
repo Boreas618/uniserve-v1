@@ -89,7 +89,7 @@ pub struct CommitArgs {
 pub struct SlotCommit;
 
 impl Op for SlotCommit {
-    const NAME: &'static str = proto::module::operator::SLOT_COMMIT;
+    const NAME: &'static str = "slot_commit";
 
     type Args<'a> = CommitArgs;
 }

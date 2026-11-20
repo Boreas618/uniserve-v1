@@ -1,0 +1,21 @@
+[package]
+name = "http-api"
+description = "Byte-stream HTTP/1.1 router package serving OpenAI chat/models/videos, /health, /version, /metrics, and /admin/query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+openai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sql-query = { path = "../sql-query" }
+telemetry = { path = "../telemetry" }
+uniserve.workspace = true
+
+[dev-dependencies]
+uniserve-core.workspace = true
+
+[lints]
+workspace = true

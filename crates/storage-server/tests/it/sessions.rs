@@ -19,11 +19,11 @@ use ::storage::protocol::{
 };
 use ::storage::runtime::{
     Cause, Class, Completion, Group, GroupId, Lender, Open, Opened, OwnerId, Region, Registers,
-    Request, RequestId, Tier, VERSIONS,
+    Request, RequestId, Medium, VERSIONS,
 };
 use ::storage::{
-    Access, Claim, Claimant, Client, Interest, Key, Location, Mode, QueueDescriptors, QueuePair,
-    Role, Segment,
+    Claim, Claimant, Client, Interest, Key, Location, Mode, QueueDescriptors, QueuePair, Role,
+    Segment, Sharing,
 };
 
 use crate::server::{
@@ -44,7 +44,7 @@ pub(crate) const HOST: usize = 3;
 /// A region of a layout, its units of `unit_bytes` in parts of `part_bytes`.
 fn region(
     name: &str,
-    tier: Tier,
+    tier: Medium,
     (unit_bytes, part_bytes): (u64, u64),
     reserved: u32,
     units: u32,
@@ -74,10 +74,10 @@ pub(crate) fn layout(epoch: u64) -> Open {
         epoch,
         trial: false,
         regions: vec![
-            region("units", Tier::Device, (64, 32), 1, 8),
-            region(&format!("prefill rows {epoch}"), Tier::Device, (8, 8), 1, 2),
-            region(&format!("decode rows {epoch}"), Tier::Device, (8, 8), 1, 2),
-            region("host", Tier::Host, (32, 16), 0, 4),
+            region("units", Medium::Device, (64, 32), 1, 8),
+            region(&format!("prefill rows {epoch}"), Medium::Device, (8, 8), 1, 2),
+            region(&format!("decode rows {epoch}"), Medium::Device, (8, 8), 1, 2),
+            region("host", Medium::Host, (32, 16), 0, 4),
         ],
         classes: vec![Class {
             units: 1,
@@ -397,7 +397,7 @@ fn the_operator_s_list_prints_the_buffer_pool_s_blocks_groups_and_copies() {
     let store = prefill.submit(Request::Store {
         group: PREFILL,
         keys: vec![key(7)],
-        tier: Tier::Host,
+        tier: Medium::Host,
     });
     let (responded, response) = prefill.next();
     assert!(
@@ -655,7 +655,7 @@ pub(crate) fn handoff_ranks(socket: &Path, claim: Claim) -> [(Client, OwnedFd); 
             let mut rank = rank(socket, group, number, claim);
             let storage = memfd(&vec![0; kv_bytes(heads) as usize]);
             let name = 20 + number as u8 + if group == "decode" { 10 } else { 0 };
-            let values = tensor(key(name), "kv", 0, 0, Access::Exclusive);
+            let values = tensor(key(name), "kv", 0, 0, Sharing::Private);
             rank.put(vec![values], &[(host(kv_bytes(heads)), storage.as_fd())])
                 .unwrap();
             let layout = Some(kv_layout(offset, heads));
@@ -796,7 +796,7 @@ pub(crate) fn import_through_the_transfer_server(server: &Running) {
         tables: vec![(KV, 0, 2)],
         lender: lender.clone(),
         push: false,
-        transport: uniserve::kv::Transport::Nixl,
+        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
         trace: 0,
     };
     let units = imported_units(schedulers[1].ask(import));
@@ -808,7 +808,7 @@ pub(crate) fn import_through_the_transfer_server(server: &Running) {
         tables: vec![(KV, 2, 2)],
         lender,
         push: true,
-        transport: uniserve::kv::Transport::Nixl,
+        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
         trace: 0,
     };
     assert_eq!(schedulers[1].ask(again), Completion::Failed);
@@ -867,7 +867,7 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
         let mut rank = rank(&server.socket, group, number, claim);
         let storage = memfd(&vec![0; kv_bytes(1) as usize]);
         let name = 20 + number as u8 + if group == "decode" { 10 } else { 0 };
-        let values = tensor(key(name), "kv", 0, 0, Access::Exclusive);
+        let values = tensor(key(name), "kv", 0, 0, Sharing::Private);
         rank.put(vec![values], &[(host(kv_bytes(1)), storage.as_fd())])
             .unwrap();
         rank.place(
@@ -950,7 +950,7 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
         tables: vec![(KV, 0, 2), (STATE, 1, 1)],
         lender,
         push: false,
-        transport: uniserve::kv::Transport::Nixl,
+        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
         trace: 0,
     };
     let Completion::Imported { runs, .. } = schedulers[1].ask(import) else {
@@ -984,7 +984,7 @@ fn a_region_s_storage_is_mapped_writable_by_another_epoch_without_taking_its_wri
     daemon.publish(vec![0]).unwrap();
     let mut serving = rank(&server.socket, "prefill", 0, claim);
     let storage = memfd(&[1; 16]);
-    let values_tensor = tensor(key(10), "values", 0, 0, Access::Exclusive);
+    let values_tensor = tensor(key(10), "values", 0, 0, Sharing::Private);
     serving
         .put(vec![values_tensor], &[(host(16), storage.as_fd())])
         .unwrap();
@@ -1066,7 +1066,7 @@ pub(crate) fn store_on_host(prefill: &mut Scheduler) {
     let store = prefill.submit(Request::Store {
         group: PREFILL,
         keys: vec![key(7)],
-        tier: Tier::Host,
+        tier: Medium::Host,
     });
     assert!(matches!(prefill.next(), (id, Completion::Copy { .. }) if id == store));
     let finish = Request::Finish {
@@ -1203,7 +1203,8 @@ fn an_engine_s_session_closes_once_its_processes_are_out() {
     let server = Running::with_children(None);
     // An engine process opens the session of epoch 0, attaches an owner, closes its connection
     // once the server acted on its requests, and stays until its standard input ends.
-    let open = ::storage::protocol::encode(&layout(0)).unwrap();
+    let open_layout = layout(0);
+    let open = ::storage::protocol::encode(&::storage::serde_core::OpenRef(&open_layout)).unwrap();
     let arguments = [
         "--socket".to_owned(),
         server.socket.display().to_string(),

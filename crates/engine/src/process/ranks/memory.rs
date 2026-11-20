@@ -35,15 +35,14 @@
 use std::sync::Arc;
 
 use crate::memory::allocation::Storage;
-use crate::memory::cache::segments::{self, PlaneSegment};
-use crate::memory::cache::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig};
+use crate::memory::pool::segments::{self, PlaneSegment};
+use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig};
 use crate::memory::client::{StorageClient, quota_limit};
 use crate::memory::context;
 use crate::memory::division;
 use crate::memory::room::{self, RoomAsk};
 use crate::parallel::HostGroup;
-use crate::runner::causal_lm::{CausalLmConfig, CausalLmRunner};
-use crate::runner::model::TextModel;
+use crate::runner::step::{StepConfig, StepRunner};
 use anyhow::{Context as _, Result, bail};
 use platform::DeviceId;
 use proto::config::WorkerGroupConfig;
@@ -51,7 +50,7 @@ use storage::runtime::Segments;
 use tensor::DType;
 
 use super::model::ModelRunner;
-use crate::runner::causal_lm::speculation::DraftPool;
+use crate::runner::step::speculation::DraftPool;
 
 /// What a profile run states of a rank's runner, which the division sizes the rank's pools by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,7 +111,7 @@ impl ModelRunner {
     /// ([`Self::peers`]), and every device the process serves maps a cache of its own, so a
     /// process of `d` devices that reach each other takes `d²` mappings for each allocation size
     /// of cache: one granularity is the allocation of a process of one device, and four devices
-    /// of 186 GB each take allocations of eight granularities. A segment (`memory::cache::
+    /// of 186 GB each take allocations of eight granularities. A segment (`memory::pool::
     /// segments`) is the fewest units whose part of each column fills one such allocation.
     ///
     /// # Errors
@@ -139,7 +138,7 @@ impl ModelRunner {
     ///
     /// A cache the model's shape cannot lay out, or a cache element type the model's activations
     /// have none of.
-    pub(crate) fn cache_layout(&self, model: &dyn TextModel) -> Result<CacheLayout> {
+    pub(crate) fn cache_layout(&self, model: &crate::package::PackageModel) -> Result<CacheLayout> {
         let contexts = model.contexts();
         let (layers, kv_heads, head_dim, index_keys) = context::pages(&contexts)
             .context("the model declares no context of its attention layers' keys and values")?;
@@ -245,14 +244,14 @@ impl ModelRunner {
     pub(crate) fn pools(
         &self,
         device: DeviceId,
-        (config, layout, width): (&CausalLmConfig, &CacheLayout, u32),
+        (config, layout, width): (&StepConfig, &CacheLayout, u32),
         peaks: &[Peaks],
     ) -> Result<(u64, u64)> {
         let granularity = pool_granularity(device)?;
         let regions: Vec<u64> = peaks.iter().map(|peaks| peaks.graph).collect();
         let mut shadows: Vec<u64> = peaks.iter().map(|peaks| peaks.shadow).collect();
         if let Some(causal) = shadows.first_mut() {
-            *causal += crate::memory::cache::scratch_bytes(
+            *causal += crate::memory::pool::scratch_bytes(
                 layout,
                 config.scratch_pages,
                 width,
@@ -265,8 +264,8 @@ impl ModelRunner {
 
     /// The device bytes the storages of `slots` request slots take on this rank, serving `model`
     /// over a cache of `layout`, as a runner of that many slots states them (steps 6-7): each
-    /// slot's state and the outputs a speculating runner keeps (`CausalLmRunner::slot_bytes`,
-    /// `CausalLmRunner::kept_bytes`), and the cache's pooled page tables and the rest it keeps
+    /// slot's state and the outputs a speculating runner keeps (`StepRunner::slot_bytes`,
+    /// `StepRunner::kept_bytes`), and the cache's pooled page tables and the rest it keeps
     /// beside its planes (`KvCacheConfig::fixed_bytes`). The state blocks a slot's request holds
     /// in the pool are not in it ([`Self::divide_unreserved`]).
     ///
@@ -275,7 +274,7 @@ impl ModelRunner {
     /// A runner config the model refuses.
     pub(crate) fn slot_storage(
         &self,
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         slots: u32,
     ) -> Result<u64> {
@@ -283,8 +282,8 @@ impl ModelRunner {
         let least = fewest_units(layout);
         let config = runner.causal_config(model, layout, least)?;
 
-        let state = CausalLmRunner::slot_bytes(&config, model)?
-            + CausalLmRunner::kept_bytes(&config, model)?;
+        let state = StepRunner::slot_bytes(&config, model)?
+            + StepRunner::kept_bytes(&config, model)?;
         let tables = runner
             .cache_config(Arc::clone(layout), least, None)
             .fixed_bytes();
@@ -325,18 +324,23 @@ impl ModelRunner {
     /// the bytes one needs), the region the quota cannot hold now, or a cache too small for one
     /// segment of multiples of the allocation granularity: the memory of a device KV region is the segments its ranks
     /// create, and planes that do not split are none.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "quota division takes each owner's figure explicitly without bundling unrelated state"
+    )]
     pub(crate) fn divide(
         &self,
         client: &StorageClient,
         device: DeviceId,
         host: &HostGroup,
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
+        tables: u64,
     ) -> Result<(u32, (u32, u32))> {
         let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
-        let unreserved = unreserved(client, device, share)?;
+        let unreserved = unreserved(client, device, share, tables)?;
 
         self.divide_unreserved(unreserved, granularity, host, model, layout, regions)
     }
@@ -351,18 +355,23 @@ impl ModelRunner {
     /// # Errors
     ///
     /// The quota, the device or NVML that cannot be read, or the room that was not made.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "division room check takes each owner's figure explicitly without bundling unrelated state"
+    )]
     pub(crate) fn ask_division_room(
         &self,
         client: &StorageClient,
         device: DeviceId,
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
+        tables: u64,
         room: &dyn RoomAsk,
     ) -> Result<()> {
         let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
-        let (now, alone) = unreserved(client, device, share)?;
+        let (now, alone) = unreserved(client, device, share, tables)?;
         let fewest = self.fewest_bytes(alone, granularity, model, layout, regions)?;
         if now >= fewest || now >= alone {
             return Ok(());
@@ -410,7 +419,7 @@ impl ModelRunner {
         &self,
         alone: u64,
         granularity: u64,
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<u64> {
@@ -487,7 +496,7 @@ impl ModelRunner {
         (now, alone): (u64, u64),
         granularity: u64,
         host: &HostGroup,
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<(u32, (u32, u32))> {
@@ -631,13 +640,15 @@ pub(crate) fn unreserved(
     client: &StorageClient,
     device: DeviceId,
     share: f64,
+    tables: u64,
 ) -> Result<(u64, u64)> {
     // What the process holds beside its pools and the server's storages. The weight store waits
     // for each copy of the load before it returns, so the figure counts the load's work. A
     // communicator states no bytes NVML attributes to no process (`ops::Group`), so NVML's
-    // figure is taken whole.
+    // figure is taken whole; process-owned VMM tables (`tables`, e.g. `load/dummy` weights) may
+    // not appear in NVML's compute-process figure and are added explicitly.
     let nvml = platform::Nvml::init().context("opening NVML")?;
-    let process = division::process_bytes(&nvml, device, 0, 0)?;
+    let process = division::process_bytes(&nvml, device, 0, 0)?.saturating_add(tables);
 
     let (quota, _) = client.usage(device)?;
     let (held, kept) = client.scope_bytes(device)?;
@@ -652,7 +663,7 @@ pub(crate) fn unreserved(
     // the deployment's quota of the GPU holds for the other ranks placed there. The process's own
     // bytes are not the rank's alone (ranks of one process on one device share its context, and
     // NVML states the process whole), so the quota above counts them, and the share does not.
-    let own = quota_limit(memory.total, share).saturating_sub(held);
+    let own = quota_limit(memory.total, share).saturating_sub(held.saturating_add(tables));
     tracing::info!(
         device = device.0,
         process,
@@ -842,7 +853,7 @@ pub(super) fn cache_dtype(
 
 impl ModelRunner {
     /// The config of the rank's runner of `model` over a cache of `layout` with `units` units
-    /// (step 7): the phases its buckets serve (`CausalLmRunner::served_phases`), the rank's
+    /// (step 7): the phases its buckets serve (`StepRunner::served_phases`), the rank's
     /// request slots, pages and longest sequence, the candidates a scored row reports, the
     /// scratch page set of its paired forwards, a speculating deployment's drafts, and the draft
     /// pool of a cache that lays the draft cache out, which a kernel generation of other drafts
@@ -851,7 +862,7 @@ impl ModelRunner {
     /// The scratch page set is one set the rows of a paired forward share,
     /// `ceil(T / page) + R` pages for the `T` tokens and `R` rows of the largest bucket
     /// and for a model that keeps a recurrent state a state block for each of the `R` rows
-    /// (`CausalLmRunner::scratch_pages`); a batch whose rows' contexts need more is not
+    /// (`StepRunner::scratch_pages`); a batch whose rows' contexts need more is not
     /// compared.
     ///
     /// # Errors
@@ -859,10 +870,10 @@ impl ModelRunner {
     /// A speculating deployment whose cache keeps no draft group.
     pub(crate) fn causal_config(
         &self,
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
         layout: &CacheLayout,
         units: u32,
-    ) -> Result<CausalLmConfig> {
+    ) -> Result<StepConfig> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
         let draft_pool = match (drafts, layout.draft_group()) {
             (0, None) => None,
@@ -876,10 +887,10 @@ impl ModelRunner {
         let state_frames = layout.state_frames();
         let state_units = layout.state_units();
         let scratch_pages =
-            CausalLmRunner::scratch_pages(&self.buckets, self.page_tokens(), state_units);
+            StepRunner::scratch_pages(&self.buckets, self.page_tokens(), state_units);
 
-        Ok(CausalLmConfig {
-            phases: CausalLmRunner::served_phases(&self.buckets, model),
+        Ok(StepConfig {
+            functions: StepRunner::served_functions(&self.buckets, model),
             buckets: self.buckets.clone(),
             slots: self.slots(),
             page_size: self.page_tokens(),
@@ -893,20 +904,6 @@ impl ModelRunner {
             state_units,
         })
     }
-}
-
-/// The units of a product buffer of `slots` request slots whose slots' parts take `slot_units`
-/// each ([`slot_units`]): one unit for a rank that backs no product kind, whose slots take none.
-///
-/// # Errors
-///
-/// A buffer of more units than a region numbers.
-pub(super) fn buffer_units(slot_units: u64, slots: u32) -> Result<u32> {
-    let units = match slot_units {
-        0 => 1,
-        units => units.saturating_mul(u64::from(slots)),
-    };
-    u32::try_from(units).context("a product buffer of more units than u32")
 }
 
 #[cfg(test)]

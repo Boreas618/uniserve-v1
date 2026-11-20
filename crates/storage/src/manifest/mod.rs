@@ -72,6 +72,7 @@ use crate::key::Digest;
 pub struct Chunk {
     pub offset: u64,
     pub length: u64,
+    #[serde(with = "crate::serde_core::key")]
     pub key: Key,
     /// First byte within the retained allocation. Logical cache pages can
     /// borrow several regions of the same retained plane segment.
@@ -347,6 +348,7 @@ pub struct Mapping {
     pub rank: u32,
     pub storage: u32,
     pub chunk: u32,
+    #[serde(with = "crate::serde_core::key")]
     pub key: Key,
     pub source_rank: u32,
     pub source_storage: u32,

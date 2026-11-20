@@ -10,8 +10,8 @@
 
 use crate::Result;
 use crate::compute::Arg;
+use crate::kernel::Op;
 use crate::model::{Batch, Call};
-use crate::ops::Op;
 use crate::runner::{GraphRunner, Runner};
 use crate::schedule::Bucket;
 use crate::tensor::Tensor;
@@ -69,7 +69,7 @@ impl Op for Accept {
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AcceptArgs<'a>> {
         let [chosen, drafts, windows, firsts, agreed, last] =
-            crate::ops::listed(Self::NAME, arguments)?;
+            crate::kernel::listed(Self::NAME, arguments)?;
         Ok(AcceptArgs {
             chosen: chosen.read()?,
             drafts: drafts.read()?,

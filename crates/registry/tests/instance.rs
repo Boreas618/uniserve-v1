@@ -3,6 +3,8 @@
 //!   falling back to `uniserve-builtins`;
 //! - handle-table enforcement (`NoHandle`, `WrongInterface`, `ReadOnly`, `Aliased`) on weights,
 //!   `past`, and forbidden `launch` inside `Schedule::pick`;
+//! - custom operator execution with zero host operator fallback (`OperatorBackend::call` removed);
+//! - §5.4 dual registrations (`Tier` host vs mock, `Load` safetensors vs dummy, `Sample`, `Accept`);
 //! - W1 guarantees: WASI import rejection, fuel exhaustion (`Fault::OutOfFuel`), and wall-clock
 //!   epoch deadline (`Fault::EpochTimeout`);
 //! - probes, bytecode-rewritten function bracketing, and call spans.
@@ -15,56 +17,143 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use registry::{
     Access, Argument, Budget, Error, Fault, Handle, Handles, Instance, InterfaceBackend, Module,
-    ObjectEntry, Objects, OperatorBackend, Registry, Span, ok_reply, tensor_extra_borrows,
+    ObjectEntry, Objects, Registry, Span, module_extra_borrows, ok_reply, tensor_extra_borrows,
 };
-use uniserve::abi::dtype_code;
+use serde::Deserialize;
+use uniserve::abi::{dtype_code, dtype_of};
 use uniserve::context::Context;
 use uniserve::interface::Interface;
 use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Call;
 use uniserve::objects::{
-    CheckpointObject, DeviceObject, QueueObject, RequestStoreObject, SpanStoreObject, StatsObject,
-    TensorObject,
+    CheckpointObject, DeviceObject, ModuleObject, QueueObject, RequestStoreObject, SpanStoreObject,
+    StatsObject, TensorObject,
 };
 use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Budget as StepBudget, Group, Queue};
 use uniserve::tensor::DType;
+use uniserve::tier::Key;
 use uniserve::time::Instant;
+
+fn build_package_wasm(package: &str, bin_name: &str) -> Vec<u8> {
+    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
+    let build = Command::new(env!("CARGO"))
+        .args(["build", "--release", "--offline", "--quiet"])
+        .args(["--target", "wasm32-unknown-unknown"])
+        .args([
+            "--config",
+            r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#,
+        ])
+        .args(["--package", package])
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .expect("cargo runs");
+    assert!(
+        build.status.success(),
+        "building {package}: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    std::fs::read(target.join(format!("wasm32-unknown-unknown/release/{bin_name}.wasm")))
+        .expect("the build wrote the module")
+}
 
 /// The test deployment's module, built once for wasm32 with the cargo that runs the test.
 fn module() -> Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-
-    let bytes = BYTES.get_or_init(|| {
-        let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
-        let build = Command::new(env!("CARGO"))
-            .args(["build", "--release", "--offline", "--quiet"])
-            .args(["--target", "wasm32-unknown-unknown"])
-            .args([
-                "--config",
-                r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#,
-            ])
-            .args(["--package", "registry-deployment"])
-            .arg("--target-dir")
-            .arg(&target)
-            .output()
-            .expect("cargo runs");
-        assert!(
-            build.status.success(),
-            "building the deployment: {}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-
-        std::fs::read(target.join("wasm32-unknown-unknown/release/registry-deployment.wasm"))
-            .expect("the build wrote the module")
-    });
+    let bytes = BYTES.get_or_init(|| build_package_wasm("registry-deployment", "registry-deployment"));
     Module::new(bytes).expect("the module compiles")
 }
 
-/// A tensor of the test's base: its shape and element type.
-type Shaped = (Vec<u64>, u32);
+/// The mock Qwen3 deployment module (`packages/mock` + `packages/qwen3`), built once for wasm32.
+fn mock_module() -> Module {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes =
+        BYTES.get_or_init(|| build_package_wasm("deployment-qwen3-mock", "deployment-qwen3-mock"));
+    Module::new(bytes).expect("the mock module compiles")
+}
 
-struct TestCheckpoint;
+#[derive(Deserialize)]
+enum EncodedSource {
+    Triton {
+        #[expect(dead_code)]
+        files: Vec<EncodedFile>,
+        module: String,
+        kernel: String,
+    },
+    CuteDsl {
+        #[expect(dead_code)]
+        files: Vec<EncodedFile>,
+        module: String,
+    },
+    Cuda {
+        #[expect(dead_code)]
+        files: Vec<EncodedFile>,
+        module: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct EncodedFile {
+    #[expect(dead_code)]
+    path: String,
+    #[expect(dead_code)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[expect(dead_code)]
+enum EncodedConst {
+    Integer(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+    Type { name: String, aligned: bool },
+    List(Vec<i64>),
+}
+
+#[derive(Clone, Debug)]
+struct Shaped {
+    shape: Vec<u64>,
+    strides: Vec<u64>,
+    offset: u64,
+    dtype: u32,
+    bytes: Vec<u8>,
+}
+
+impl Shaped {
+    fn contiguous(shape: Vec<u64>, dtype_val: u32) -> Self {
+        let mut strides = vec![1u64; shape.len()];
+        let mut stride = 1u64;
+        for i in (0..shape.len()).rev() {
+            strides[i] = stride;
+            stride = stride.saturating_mul(shape[i]);
+        }
+        let elem_bytes = dtype_of(dtype_val).map(DType::size).unwrap_or(4);
+        let nbytes = shape.iter().product::<u64>() as usize * elem_bytes;
+        Self {
+            shape,
+            strides,
+            offset: 0,
+            dtype: dtype_val,
+            bytes: vec![0u8; nbytes],
+        }
+    }
+}
+
+struct TestCheckpoint {
+    format: String,
+    config_json: Vec<u8>,
+}
+
+impl Default for TestCheckpoint {
+    fn default() -> Self {
+        Self {
+            format: "safetensors".to_owned(),
+            config_json: br#"{"hidden_size": 8}"#.to_vec(),
+        }
+    }
+}
 
 impl InterfaceBackend for TestCheckpoint {
     fn interface(&self) -> &'static str {
@@ -87,27 +176,38 @@ impl InterfaceBackend for TestCheckpoint {
             0 => {
                 let (name,): (String,) = uniserve::abi::decode(input)?;
                 match name.as_str() {
-                    "config.json" => ok_reply(&br#"{"hidden_size": 8}"#.to_vec()),
+                    "config.json" => ok_reply(&self.config_json),
                     other => Err(uniserve::Error::new(format!("no {other}"))),
                 }
             }
+            // has(&self, name: &str) -> bool
+            1 => ok_reply(&true),
             // tensor(&self, name: &str, axis: u32, split: Split) -> Result<u32>
             2 => {
                 let (_name, _axis, _split): (String, u32, Split) = uniserve::abi::decode(input)?;
-                // Weights are adopted READ-ONLY!
+                // Weights are adopted READ-ONLY and match Toy's declared shape `[8]` Bf16!
                 let handle = handles.adopt(
                     Objects::TENSOR_INTERFACE,
-                    ObjectEntry::Payload(Box::new((vec![8u64, 8], dtype_code(DType::F32)))),
+                    ObjectEntry::Payload(Box::new(Shaped::contiguous(
+                        vec![8u64],
+                        dtype_code(DType::Bf16),
+                    ))),
                     Access::Read,
                 );
                 ok_reply(&handle)
             }
+            // shape(&self, name: &str) -> Option<Vec<u64>>
+            3 => ok_reply(&Some(vec![8u64])),
+            // format(&self) -> String
+            5 => ok_reply(&self.format),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
 }
 
-struct TestTensor;
+struct TestTensor {
+    launched: Arc<Mutex<Vec<String>>>,
+}
 
 impl InterfaceBackend for TestTensor {
     fn interface(&self) -> &'static str {
@@ -132,40 +232,149 @@ impl InterfaceBackend for TestTensor {
         handles: &mut Handles<ObjectEntry>,
         handle: Handle,
         method: u32,
-        _input: &[u8],
+        input: &[u8],
     ) -> uniserve::Result<Vec<u8>> {
+        let get = |handles: &Handles<ObjectEntry>, h: Handle| -> uniserve::Result<Shaped> {
+            handles
+                .check(h, self.interface(), Access::Read)
+                .ok()
+                .and_then(ObjectEntry::downcast_ref::<Shaped>)
+                .cloned()
+                .ok_or_else(|| uniserve::Error::new("no tensor"))
+        };
         match method {
             // shape
-            0 => {
-                let (shape, _) = handles
-                    .check(handle, self.interface(), Access::Read)
-                    .ok()
-                    .and_then(ObjectEntry::downcast_ref::<Shaped>)
-                    .ok_or_else(|| uniserve::Error::new("no tensor"))?;
-                ok_reply(shape)
-            }
+            0 => ok_reply(&get(handles, handle)?.shape),
             // dtype
-            1 => {
-                let (_, dtype) = handles
-                    .check(handle, self.interface(), Access::Read)
-                    .ok()
-                    .and_then(ObjectEntry::downcast_ref::<Shaped>)
-                    .ok_or_else(|| uniserve::Error::new("no tensor"))?;
-                ok_reply(dtype)
+            1 => ok_reply(&get(handles, handle)?.dtype),
+            // reshape
+            2 => {
+                let (shape,): (Vec<u64>,) = uniserve::abi::decode(input)?;
+                let old = get(handles, handle)?;
+                let mut t = Shaped::contiguous(shape, old.dtype);
+                t.offset = old.offset;
+                t.bytes = old.bytes;
+                let derived = handles
+                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .map_err(|f| uniserve::Error::new(format!("{f:?}")))?;
+                ok_reply(&derived)
+            }
+            // narrow(axis, start, len)
+            3 => {
+                let (axis, start, len): (u32, u64, u64) = uniserve::abi::decode(input)?;
+                let mut t = get(handles, handle)?;
+                let axis = axis as usize;
+                t.offset = t.offset.saturating_add(start.saturating_mul(t.strides[axis]));
+                t.shape[axis] = len;
+                let derived = handles
+                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .map_err(|f| uniserve::Error::new(format!("{f:?}")))?;
+                ok_reply(&derived)
             }
             // release
             4 => {
                 handles.release(handle);
                 ok_reply(&())
             }
-            // copy_from, all_reduce
-            5 | 6 => ok_reply(&()),
+            // copy_from(src)
+            5 => {
+                let (src,): (u32,) = uniserve::abi::decode(input)?;
+                let src_bytes = get(handles, src)?.bytes;
+                let dst = handles
+                    .check_mut(handle, self.interface(), Access::Write)
+                    .ok()
+                    .and_then(ObjectEntry::downcast_mut::<Shaped>)
+                    .ok_or_else(|| uniserve::Error::new("no dst tensor"))?;
+                dst.bytes = src_bytes;
+                self.launched.lock().expect("log").push("copy_from".to_owned());
+                ok_reply(&())
+            }
+            // all_reduce
+            6 => ok_reply(&()),
+            // strides
+            13 => ok_reply(&get(handles, handle)?.strides),
+            // offset
+            14 => ok_reply(&get(handles, handle)?.offset),
+            // transpose(dim0, dim1)
+            15 => {
+                let (d0, d1): (u32, u32) = uniserve::abi::decode(input)?;
+                let mut t = get(handles, handle)?;
+                t.shape.swap(d0 as usize, d1 as usize);
+                t.strides.swap(d0 as usize, d1 as usize);
+                let derived = handles
+                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .map_err(|f| uniserve::Error::new(format!("{f:?}")))?;
+                ok_reply(&derived)
+            }
+            // permute
+            16 => {
+                let (order,): (Vec<u32>,) = uniserve::abi::decode(input)?;
+                let old = get(handles, handle)?;
+                let shape = order.iter().map(|&i| old.shape[i as usize]).collect();
+                let strides = order.iter().map(|&i| old.strides[i as usize]).collect();
+                let t = Shaped {
+                    shape,
+                    strides,
+                    offset: old.offset,
+                    dtype: old.dtype,
+                    bytes: old.bytes,
+                };
+                let derived = handles
+                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .map_err(|f| uniserve::Error::new(format!("{f:?}")))?;
+                ok_reply(&derived)
+            }
+            // broadcast_as
+            17 => {
+                let (target,): (Vec<u64>,) = uniserve::abi::decode(input)?;
+                let old = get(handles, handle)?;
+                let mut strides = vec![0u64; target.len()];
+                let pad = target.len().saturating_sub(old.shape.len());
+                for (i, &dim) in old.shape.iter().enumerate() {
+                    if dim == target[pad + i] {
+                        strides[pad + i] = old.strides[i];
+                    }
+                }
+                let t = Shaped {
+                    shape: target,
+                    strides,
+                    offset: old.offset,
+                    dtype: old.dtype,
+                    bytes: old.bytes,
+                };
+                let derived = handles
+                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .map_err(|f| uniserve::Error::new(format!("{f:?}")))?;
+                ok_reply(&derived)
+            }
+            // view_as(dtype)
+            18 => {
+                let (new_dtype,): (u32,) = uniserve::abi::decode(input)?;
+                let mut t = get(handles, handle)?;
+                t.dtype = new_dtype;
+                let derived = handles
+                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .map_err(|f| uniserve::Error::new(format!("{f:?}")))?;
+                ok_reply(&derived)
+            }
+            // read_bytes
+            19 => ok_reply(&get(handles, handle)?.bytes),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
 }
 
-struct TestDevice;
+struct TestDevice {
+    kind: String,
+}
+
+impl Default for TestDevice {
+    fn default() -> Self {
+        Self {
+            kind: "meta".to_owned(),
+        }
+    }
+}
 
 impl InterfaceBackend for TestDevice {
     fn interface(&self) -> &'static str {
@@ -189,10 +398,95 @@ impl InterfaceBackend for TestDevice {
                 let (shape, dtype): (Vec<u64>, u32) = uniserve::abi::decode(input)?;
                 let handle = handles.adopt(
                     Objects::TENSOR_INTERFACE,
-                    ObjectEntry::Payload(Box::new((shape, dtype))),
+                    ObjectEntry::Payload(Box::new(Shaped::contiguous(shape, dtype))),
                     Access::Write,
                 );
                 ok_reply(&handle)
+            }
+            // tensor_host(shape, dtype, bytes)
+            2 => {
+                let (shape, dtype_val, bytes): (Vec<u64>, u32, Vec<u8>) =
+                    uniserve::abi::decode(input)?;
+                let mut t = Shaped::contiguous(shape, dtype_val);
+                t.bytes = bytes;
+                let handle = handles.adopt(
+                    Objects::TENSOR_INTERFACE,
+                    ObjectEntry::Payload(Box::new(t)),
+                    Access::Write,
+                );
+                ok_reply(&handle)
+            }
+            // compile_module(source: &[u8]) -> Result<u32>
+            3 => {
+                let (bytes,): (Vec<u8>,) = uniserve::abi::decode(input)?;
+                let (source, _constants): (EncodedSource, Vec<(String, EncodedConst)>) =
+                    uniserve::abi::decode(&bytes)?;
+                let label = match source {
+                    EncodedSource::Triton { module, kernel, .. } => format!("{module}:{kernel}"),
+                    EncodedSource::CuteDsl { module, .. } | EncodedSource::Cuda { module, .. } => {
+                        module
+                    }
+                };
+                let compiled = handles.adopt(
+                    <dyn ModuleObject as Interface>::NAME,
+                    ObjectEntry::Payload(Box::new(label)),
+                    Access::Read,
+                );
+                ok_reply(&compiled)
+            }
+            // expert_order
+            4 => ok_reply(&Vec::<u32>::new()),
+            // wait
+            5 => ok_reply(&()),
+            // step_tensors
+            6 => ok_reply(&Vec::<u32>::new()),
+            // device_kind
+            7 => ok_reply(&self.kind),
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct TestModule {
+    launched: Arc<Mutex<Vec<String>>>,
+}
+
+impl InterfaceBackend for TestModule {
+    fn interface(&self) -> &'static str {
+        <dyn ModuleObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn ModuleObject as Interface>::ACCESS[method as usize]
+    }
+
+    fn extra_borrows(
+        &self,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
+        module_extra_borrows(handle, method, input)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        _input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            // launch(grid, arguments) -> Result<()>
+            0 => {
+                let label = handles
+                    .check(handle, self.interface(), Access::Read)
+                    .ok()
+                    .and_then(ObjectEntry::downcast_ref::<String>)
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_owned());
+                self.launched.lock().expect("log").push(label);
+                ok_reply(&())
             }
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
@@ -239,45 +533,22 @@ impl QueueObject for TestQueue {
     }
 }
 
-struct TestOperators(Arc<Mutex<Vec<String>>>);
-
-impl OperatorBackend for TestOperators {
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        key: &str,
-        arguments: &[Argument],
-    ) -> Result<Vec<u32>, String> {
-        let outputs: Vec<u32> = arguments
-            .iter()
-            .filter(|arg| matches!(arg, Argument::Output))
-            .map(|_| {
-                let access = if key.starts_with("load") {
-                    Access::Read
-                } else {
-                    Access::Write
-                };
-                handles.adopt(
-                    Objects::TENSOR_INTERFACE,
-                    ObjectEntry::Payload(Box::new((vec![8u64, 8], dtype_code(DType::F32)))),
-                    access,
-                )
-            })
-            .collect();
-        if !key.starts_with("load") {
-            self.0.lock().expect("log").push(key.to_owned());
-        }
-        Ok(outputs)
-    }
+fn model_objects(launched: Arc<Mutex<Vec<String>>>) -> (Objects, Handle) {
+    model_objects_with(launched, TestCheckpoint::default())
 }
 
-fn model_objects(launched: Arc<Mutex<Vec<String>>>) -> (Objects, Handle) {
+fn model_objects_with(
+    launched: Arc<Mutex<Vec<String>>>,
+    checkpoint_backend: TestCheckpoint,
+) -> (Objects, Handle) {
     let mut objects = Objects::new();
-    objects.register_backend(TestCheckpoint);
-    objects.register_backend(TestTensor);
-    objects.register_backend_service(TestDevice, Access::Write);
+    objects.register_backend(checkpoint_backend);
+    objects.register_backend(TestTensor {
+        launched: Arc::clone(&launched),
+    });
+    objects.register_backend_service(TestDevice::default(), Access::Write);
+    objects.register_backend(TestModule { launched });
     objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
-    objects.set_operators(TestOperators(launched));
     let checkpoint = objects.adopt_payload(
         <dyn CheckpointObject as Interface>::NAME,
         (),
@@ -294,25 +565,25 @@ fn schedule_objects() -> Objects {
 }
 
 const BUDGET: Budget = Budget {
-    fuel: 50_000_000,
-    memory: 64 << 20,
+    fuel: 100_000_000,
+    memory: 128 << 20,
     deadline_ms: 5_000,
 };
 
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
-fn open(instance: &mut Instance, checkpoint: Handle) -> u64 {
-    let model = instance
+fn open(registry: &mut Registry, checkpoint: Handle) -> u64 {
+    let model = registry
         .call("Model", "ToyForCausalLM", 0, &(checkpoint, WHOLE))
         .expect("the model opens");
-    instance
+    registry
         .objects_mut()
         .downgrade_owned(Objects::TENSOR_INTERFACE);
     model
 }
 
 fn forward(
-    instance: &mut Instance,
+    registry: &mut Registry,
     launched: &Arc<Mutex<Vec<String>>>,
     model: u64,
     function: &str,
@@ -321,21 +592,21 @@ fn forward(
     // Inputs + past are lent Read; present is lent Write!
     let mut lent = Vec::new();
     for _ in 0..6 {
-        lent.push(instance.objects_mut().lend_payload(
+        lent.push(registry.objects_mut().lend_payload(
             Objects::TENSOR_INTERFACE,
-            (vec![4u64, 8], f32),
+            Shaped::contiguous(vec![4u64, 8], f32),
             Access::Read,
         ));
     }
-    let present = instance.objects_mut().lend_payload(
+    let present = registry.objects_mut().lend_payload(
         Objects::TENSOR_INTERFACE,
-        (vec![4u64, 8], f32),
+        Shaped::contiguous(vec![4u64, 8], f32),
         Access::Write,
     );
     launched.lock().expect("the log").clear();
 
     type Output = (Option<u32>, Option<u32>, Option<u32>, Vec<(String, u32)>);
-    let result: Result<Output, Error> = instance.call(
+    let result: Result<Output, Error> = registry.call(
         "Model",
         "ToyForCausalLM",
         3,
@@ -348,7 +619,7 @@ fn forward(
             Vec::<uniserve::request::Request>::new(),
         ),
     );
-    instance.objects_mut().end_call();
+    registry.objects_mut().end_call();
 
     let (tokens, _, _, named) = result?;
     assert!(tokens.is_some(), "the forward chose tokens");
@@ -384,10 +655,11 @@ fn main_registers_every_implementation_at_its_key() {
 #[test]
 fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
     let (objects, checkpoint) = model_objects(Arc::default());
-    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
-    let model = open(&mut instance, checkpoint);
+    let mut registry =
+        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let model = open(&mut registry, checkpoint);
 
-    let contexts: Vec<(String, Context)> = instance
+    let contexts: Vec<(String, Context)> = registry
         .call("Model", "ToyForCausalLM", 1, &model)
         .expect("the model declares its state");
     assert_eq!(contexts.len(), 1);
@@ -395,7 +667,7 @@ fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
     assert!(contexts[0].1.appends());
     assert_eq!(contexts[0].1.bytes(), 8 * 4);
 
-    let next: Option<Call> = instance
+    let next: Option<Call> = registry
         .call(
             "Model",
             "ToyForCausalLM",
@@ -407,19 +679,32 @@ fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
 }
 
 #[test]
-fn an_operator_call_resolves_its_kernel_by_the_longest_prefix() {
+fn an_operator_call_resolves_its_kernel_by_the_longest_prefix_without_host_operator_dispatch() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
-    let model = open(&mut instance, checkpoint);
+    let mut registry =
+        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let model = open(&mut registry, checkpoint);
 
+    // `Double` is defined strictly inside `registry-deployment` (zero lines in `crates/`),
+    // and `Add`, `Cat`, `Sample`, and `Load` all execute via `uniserve-builtins` wasm kernels!
     assert_eq!(
-        forward(&mut instance, &launched, model, "forward").expect("the forward runs"),
-        ["scaled_add", "scaled_add", "scaled_add", "sample"]
+        forward(&mut registry, &launched, model, "forward").expect("the forward runs"),
+        [
+            "scaled_add:_scaled_add_kernel",
+            "scaled_add:_scaled_add_kernel",
+            "scaled_add:_scaled_add_kernel",
+            "argmax:_argmax_kernel",
+        ]
     );
     assert_eq!(
-        forward(&mut instance, &launched, model, "fast").expect("the forward runs"),
-        ["cat", "scaled_add", "sample"]
+        forward(&mut registry, &launched, model, "fast").expect("the forward runs"),
+        [
+            "copy_from",
+            "copy_from",
+            "scaled_add:_scaled_add_kernel",
+            "argmax:_argmax_kernel",
+        ]
     );
 }
 
@@ -427,26 +712,36 @@ fn an_operator_call_resolves_its_kernel_by_the_longest_prefix() {
 fn a_kernel_computes_a_call_from_its_argument_list() {
     let launched = Arc::default();
     let (objects, _) = model_objects(Arc::clone(&launched));
-    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
+    let mut registry =
+        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
     let f32 = dtype_code(DType::F32);
 
     for (key, expected) in [
-        ("double", &["scaled_add", "scaled_add"][..]),
-        ("double/fast", &["cat"][..]),
+        (
+            "double",
+            &[
+                "scaled_add:_scaled_add_kernel",
+                "scaled_add:_scaled_add_kernel",
+            ][..],
+        ),
+        (
+            "double/fast",
+            &["copy_from", "copy_from"][..],
+        ),
     ] {
         launched.lock().expect("the log").clear();
-        let x = instance.objects_mut().lend_payload(
+        let x = registry.objects_mut().lend_payload(
             Objects::TENSOR_INTERFACE,
-            (vec![4u64, 8], f32),
+            Shaped::contiguous(vec![4u64, 8], f32),
             Access::Read,
         );
-        let out = instance.objects_mut().lend_payload(
+        let out = registry.objects_mut().lend_payload(
             Objects::TENSOR_INTERFACE,
-            (vec![4u64, 8], f32),
+            Shaped::contiguous(vec![4u64, 8], f32),
             Access::Write,
         );
 
-        let made: Vec<u32> = instance
+        let made: Vec<u32> = registry
             .call(
                 "Kernel",
                 key,
@@ -454,7 +749,7 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
                 &vec![Argument::Read(x), Argument::Write(out)],
             )
             .expect("the kernel computes the call");
-        instance.objects_mut().end_call();
+        registry.objects_mut().end_call();
 
         assert!(made.is_empty(), "{key} makes no tensor");
         assert_eq!(*launched.lock().expect("the log"), expected, "{key}");
@@ -466,10 +761,11 @@ fn writing_a_weight_or_past_produces_fault_read_only() {
     for fn_name in ["write_weight", "write_past"] {
         let launched = Arc::default();
         let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-        let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
-        let model = open(&mut instance, checkpoint);
+        let mut registry =
+            Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+        let model = open(&mut registry, checkpoint);
 
-        let err = forward(&mut instance, &launched, model, fn_name)
+        let err = forward(&mut registry, &launched, model, fn_name)
             .expect_err("read-only write must fault");
         assert!(
             matches!(err, Error::Fault(Fault::ReadOnly(_))),
@@ -482,10 +778,11 @@ fn writing_a_weight_or_past_produces_fault_read_only() {
 fn registering_after_main_produces_fault_sealed() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
-    let model = open(&mut instance, checkpoint);
+    let mut registry =
+        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let model = open(&mut registry, checkpoint);
 
-    let err = forward(&mut instance, &launched, model, "register_late")
+    let err = forward(&mut registry, &launched, model, "register_late")
         .expect_err("late register must fault");
     assert!(
         matches!(err, Error::Fault(Fault::Sealed { .. })),
@@ -540,16 +837,17 @@ fn launch_inside_schedule_pick_faults_with_wrong_interface_or_no_handle() {
 fn a_trap_ends_the_instance_with_the_packages_panic() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
-    let model = open(&mut instance, checkpoint);
+    let mut registry =
+        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let model = open(&mut registry, checkpoint);
 
-    let error = forward(&mut instance, &launched, model, "trap").expect_err("the forward traps");
+    let error = forward(&mut registry, &launched, model, "trap").expect_err("the forward traps");
     let Error::Ended(reason) = &error else {
         panic!("a trap ends the instance: {error}");
     };
     assert!(reason.contains("traps on purpose"), "{reason}");
     assert!(matches!(
-        instance.call::<_, u64>("Model", "ToyForCausalLM", 0, &(checkpoint, WHOLE)),
+        registry.call::<_, u64>("Model", "ToyForCausalLM", 0, &(checkpoint, WHOLE)),
         Err(Error::Ended(_))
     ));
 }
@@ -558,10 +856,11 @@ fn a_trap_ends_the_instance_with_the_packages_panic() {
 fn a_call_past_its_fuel_faults_with_out_of_fuel() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
-    let model = open(&mut instance, checkpoint);
+    let mut registry =
+        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let model = open(&mut registry, checkpoint);
 
-    let error = forward(&mut instance, &launched, model, "spin").expect_err("spins past fuel");
+    let error = forward(&mut registry, &launched, model, "spin").expect_err("spins past fuel");
     assert_eq!(error, Error::Fault(Fault::OutOfFuel));
 }
 
@@ -585,13 +884,14 @@ fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
     let epoch_budget = Budget {
         fuel: u64::MAX / 2,
-        memory: 64 << 20,
+        memory: 128 << 20,
         deadline_ms: 80,
     };
-    let mut instance = Instance::new(&module(), objects, epoch_budget).expect("instantiates");
-    let model = open(&mut instance, checkpoint);
+    let mut registry =
+        Registry::with_builtins(Some(&module()), objects, epoch_budget).expect("instantiates");
+    let model = open(&mut registry, checkpoint);
     let started = std::time::Instant::now();
-    let error = forward(&mut instance, &launched, model, "spin").expect_err("epoch timeout");
+    let error = forward(&mut registry, &launched, model, "spin").expect_err("epoch timeout");
     let elapsed = started.elapsed();
     assert_eq!(error, Error::Fault(Fault::EpochTimeout));
     assert!(
@@ -661,16 +961,202 @@ fn deployment_covers_uniserve_builtins_and_unregister_restores_arrival() {
 }
 
 #[test]
+fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
+    let launched = Arc::default();
+    let (objects, _checkpoint) = model_objects(Arc::clone(&launched));
+    let mut registry =
+        Registry::with_builtins(Some(&mock_module()), objects, BUDGET).expect("mock+builtins");
+
+    // 1. Tier dual registration: built-in `host` vs `mock`
+    let key = Key([0xAB; 32]);
+    let holds_host_before: bool = registry
+        .call("Tier", "host", 0, &key)
+        .expect("Tier::host holds");
+    assert!(!holds_host_before);
+
+    let block_in = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped {
+            shape: vec![4],
+            strides: vec![1],
+            offset: 0,
+            dtype: dtype_code(DType::U8),
+            bytes: vec![1, 2, 3, 4],
+        },
+        Access::Read,
+    );
+    let (): () = registry
+        .call("Tier", "host", 2, &(key, block_in))
+        .expect("Tier::host put");
+    let holds_host_after: bool = registry
+        .call("Tier", "host", 0, &key)
+        .expect("Tier::host holds after put");
+    assert!(holds_host_after);
+
+    let block_out = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![4], dtype_code(DType::U8)),
+        Access::Write,
+    );
+    let (): () = registry
+        .call("Tier", "host", 1, &(key, block_out))
+        .expect("Tier::host get");
+    registry.objects_mut().end_call();
+
+    // `Tier: mock` always holds every key and fills the target block via its fill kernel.
+    let holds_mock: bool = registry
+        .call("Tier", "mock", 0, &Key([0xCD; 32]))
+        .expect("Tier::mock holds");
+    assert!(holds_mock);
+    launched.lock().expect("log").clear();
+    let mock_block = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![4], dtype_code(DType::F32)),
+        Access::Write,
+    );
+    let (): () = registry
+        .call("Tier", "mock", 1, &(Key([0xCD; 32]), mock_block))
+        .expect("Tier::mock get");
+    let (): () = registry
+        .call("Tier", "mock", 2, &(Key([0xCD; 32]), mock_block))
+        .expect("Tier::mock put");
+    registry.objects_mut().end_call();
+    assert_eq!(*launched.lock().expect("log"), ["fill:fill"]);
+
+    // 2. Sample dual registration: `mock` overrides built-in `sample` -> constant kernel;
+    //    unregistering falls back to built-in `argmax`.
+    launched.lock().expect("log").clear();
+    let logits = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![2, 16], dtype_code(DType::F32)),
+        Access::Read,
+    );
+    let params = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![2, 8], dtype_code(DType::F32)),
+        Access::Read,
+    );
+    let tokens_out = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![2], dtype_code(DType::U32)),
+        Access::Write,
+    );
+    let made: Vec<u32> = registry
+        .call(
+            "Kernel",
+            "sample",
+            1,
+            &vec![
+                Argument::Read(logits),
+                Argument::Read(params),
+                Argument::Write(tokens_out),
+            ],
+        )
+        .expect("mock sample runs");
+    assert!(made.is_empty());
+    assert_eq!(*launched.lock().expect("log"), ["constant:constant"]);
+
+    assert!(registry.unregister("Kernel", "sample"));
+    launched.lock().expect("log").clear();
+    let made: Vec<u32> = registry
+        .call(
+            "Kernel",
+            "sample",
+            1,
+            &vec![
+                Argument::Read(logits),
+                Argument::Read(params),
+                Argument::Write(tokens_out),
+            ],
+        )
+        .expect("builtin sample runs after unregister");
+    registry.objects_mut().end_call();
+    assert!(made.is_empty());
+    assert_eq!(*launched.lock().expect("log"), ["argmax:_argmax_kernel"]);
+
+    // 3. Accept dual registration: `mock` overrides built-in `accept` -> prefix kernel;
+    //    unregistering falls back to built-in `accept`.
+    launched.lock().expect("log").clear();
+    let chosen = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![8], dtype_code(DType::U32)),
+        Access::Read,
+    );
+    let drafts = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![8], dtype_code(DType::U32)),
+        Access::Read,
+    );
+    let windows = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![2, 4], dtype_code(DType::U32)),
+        Access::Read,
+    );
+    let firsts = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![2], dtype_code(DType::U32)),
+        Access::Read,
+    );
+    let agreed = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![2], dtype_code(DType::U32)),
+        Access::Write,
+    );
+    let last = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![2], dtype_code(DType::U32)),
+        Access::Write,
+    );
+    let accept_args = vec![
+        Argument::Read(chosen),
+        Argument::Read(drafts),
+        Argument::Read(windows),
+        Argument::Read(firsts),
+        Argument::Write(agreed),
+        Argument::Write(last),
+    ];
+    let made: Vec<u32> = registry
+        .call("Kernel", "accept", 1, &accept_args)
+        .expect("mock accept runs");
+    assert!(made.is_empty());
+    assert_eq!(*launched.lock().expect("log"), ["prefix:prefix"]);
+
+    assert!(registry.unregister("Kernel", "accept"));
+    launched.lock().expect("log").clear();
+    let made: Vec<u32> = registry
+        .call("Kernel", "accept", 1, &accept_args)
+        .expect("builtin accept runs after unregister");
+    registry.objects_mut().end_call();
+    assert!(made.is_empty());
+    assert_eq!(*launched.lock().expect("log"), ["accept:accept"]);
+
+    // 4. Load dual registration: `load/dummy` (mock) vs `load/safetensors` (builtins)
+    assert!(
+        registry
+            .table()
+            .resolve("Kernel", "load/dummy/bf16")
+            .is_some()
+    );
+    assert!(
+        registry
+            .table()
+            .resolve("Kernel", "load/safetensors/bf16")
+            .is_some()
+    );
+}
+
+#[test]
 fn every_call_through_the_core_closes_a_span() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
+    let mut registry =
+        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
     let spans: Arc<Mutex<Vec<Span>>> = Arc::default();
     let observed = Arc::clone(&spans);
-    instance.observe(move |span| observed.lock().expect("spans").push(span.clone()));
+    registry.observe(move |span| observed.lock().expect("spans").push(span.clone()));
 
-    let model = open(&mut instance, checkpoint);
-    forward(&mut instance, &launched, model, "fast").expect("the forward runs");
+    let model = open(&mut registry, checkpoint);
+    forward(&mut registry, &launched, model, "fast").expect("the forward runs");
 
     let spans = spans.lock().expect("spans");
     let named: Vec<(&str, &str, bool)> = spans
@@ -680,7 +1166,7 @@ fn every_call_through_the_core_closes_a_span() {
     assert_eq!(
         named,
         [
-            ("Kernel", "load/f32", false),
+            ("Kernel", "load/safetensors", false),
             ("Model", "ToyForCausalLM", true),
             ("Kernel", "cat", false),
             ("Kernel", "double/fast", true),

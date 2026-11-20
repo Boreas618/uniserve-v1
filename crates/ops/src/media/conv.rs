@@ -67,7 +67,7 @@ pub struct Args {
 pub struct Conv;
 
 impl Op for Conv {
-    const NAME: &'static str = proto::module::operator::CONV;
+    const NAME: &'static str = "conv";
 
     type Args<'a> = Args;
 }

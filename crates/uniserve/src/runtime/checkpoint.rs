@@ -1,12 +1,14 @@
-//! The checkpoint a model is opened from.
+//! The checkpoint a model is opened from, and the [`Load`] operator (`specs/core.md` §5.1).
 
 use std::ops::Range;
 
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
-use crate::mesh::Parallel;
-use crate::ops::{Experts, ExpertsArgs, Load, LoadArgs, call};
-use crate::tensor::Tensor;
+use crate::abi::Argument;
+use crate::kernel::{Arg, Kernel, Op, call, entries};
+use crate::mesh::{Parallel, Split};
+use crate::tensor::{DType, Tensor};
 use crate::{Error, Result, base};
 
 /// A checkpoint directory, which the base resolved from the `model` option.
@@ -16,6 +18,16 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Wraps a checkpoint handle from the instance's handle table.
+    pub fn from_handle(id: u32) -> Self {
+        Self { id }
+    }
+
+    /// The checkpoint's handle in the instance's handle table.
+    pub fn handle(&self) -> u32 {
+        self.id
+    }
+
     /// The checkpoint's `config.json` as the model's own configuration type.
     pub fn config<T: DeserializeOwned>(&self) -> Result<T> {
         Ok(serde_json::from_slice(&base::checkpoint_file(
@@ -36,8 +48,7 @@ impl Checkpoint {
 
     /// This rank's place in the group of the block that computes the pipeline component
     /// `component` (its directory, such as `text_encoder`): the mesh its weights are read and
-    /// its collectives run under. The mesh `open` is handed is the place of the model's own
-    /// network; a pipeline's other components are computed by blocks of their own.
+    /// its collectives run under.
     ///
     /// # Errors
     ///
@@ -46,11 +57,18 @@ impl Checkpoint {
         base::checkpoint_mesh(self.id, component)
     }
 
-    /// The checkpoint's weights, read lazily by name.
-    pub fn weights(&self) -> Weights<'_> {
+    /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
+    pub fn format(&self) -> String {
+        base::checkpoint_format(self.id)
+    }
+
+    /// The checkpoint's weights in the model's default compute element type `dtype`.
+    pub fn weights(&self, dtype: DType) -> Weights<'_> {
         Weights {
             checkpoint: self,
             path: String::new(),
+            dtype,
+            selection: None,
         }
     }
 }
@@ -64,9 +82,11 @@ pub type Selection<'a> = &'a [(usize, &'a [Range<usize>])];
 pub struct Weights<'checkpoint> {
     checkpoint: &'checkpoint Checkpoint,
     path: String,
+    dtype: DType,
+    selection: Option<Vec<crate::abi::Part>>,
 }
 
-impl Weights<'_> {
+impl<'checkpoint> Weights<'checkpoint> {
     /// The subtree at `name` under this position.
     pub fn at(&self, name: impl std::fmt::Display) -> Self {
         let path = match self.path.as_str() {
@@ -77,16 +97,38 @@ impl Weights<'_> {
         Self {
             checkpoint: self.checkpoint,
             path,
+            dtype: self.dtype,
+            selection: None,
         }
     }
 
-    /// Whether the checkpoint stores a tensor at this position: how a model tells which of the
-    /// layouts its checkpoints are written in this one has, such as experts stacked in one
-    /// tensor a projection or stored one module an expert.
-    ///
-    /// # Errors
-    ///
-    /// The base's refusal.
+    /// The same position with target element type `dtype` (for weights stored in a fixed type
+    /// such as `DType::F32` inside a `DType::Bf16` model).
+    pub fn with_dtype(&self, dtype: DType) -> Self {
+        Self {
+            checkpoint: self.checkpoint,
+            path: self.path.clone(),
+            dtype,
+            selection: self.selection.clone(),
+        }
+    }
+
+    /// The element type requested when loading from this position.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    /// The deployment's weight load format (`load_format`, e.g. `"safetensors"` or `"dummy"`).
+    pub fn format(&self) -> String {
+        self.checkpoint.format()
+    }
+
+    /// The owning checkpoint.
+    pub fn checkpoint(&self) -> &'checkpoint Checkpoint {
+        self.checkpoint
+    }
+
+    /// Whether the checkpoint stores a tensor at this position.
     pub fn holds(&self) -> Result<bool> {
         base::checkpoint_holds(self.checkpoint.id, &self.path)
     }
@@ -96,53 +138,43 @@ impl Weights<'_> {
         &self.path
     }
 
-    /// The tensor at this position, as this rank computes with it: whole, or its shard under
-    /// `parallel` (the rows of a column-parallel weight, the columns of a row-parallel one, each
-    /// rank's [`crate::mesh::Split::range`] of them). The base reads the shard from the checkpoint, and the `load` operator
-    /// brings it onto the device, so a package that registers a `load` kernel decides its
-    /// representation there. The loaded tensor lives in shared blocks and is read-only.
+    /// Reads the raw stored shard directly from checkpoint files.
     ///
-    /// # Errors
-    ///
-    /// No tensor of this name, or a kernel that loads nothing.
-    pub fn tensor(&self, parallel: Parallel) -> Result<Tensor> {
-        let stored = Tensor::from_handle(base::checkpoint_tensor(
-            self.checkpoint.id,
-            &self.path,
-            parallel.shard(),
-        )?);
-        self.load(stored)
+    /// Called by `load/safetensors` kernels; `load/dummy` kernels never invoke this method so
+    /// dummy deployments never touch checkpoint weight files.
+    pub fn stored(&self, parallel: Parallel) -> Result<Tensor> {
+        let handle = match &self.selection {
+            Some(parts) => base::checkpoint_select(self.checkpoint.id, parts)?,
+            None => base::checkpoint_tensor(self.checkpoint.id, &self.path, parallel.shard())?,
+        };
+        Ok(Tensor::from_handle(handle))
     }
 
-    /// The tensor at this position read in part, as `torch.cat` of its slices would hold it:
-    /// along each axis `selection` lists, the runs of that axis in their order, every other axis
-    /// whole. A rank's share of a weight split in several runs, and a stored tensor whose blocks
-    /// a kernel reads in another order, are read this way; at most the last axis listed may be
-    /// the innermost one, and then with one run. The `load` operator brings it onto the device
-    /// as [`Weights::tensor`] does.
+    /// Loads the tensor of full shape `shape` at this position, sharded on this rank by
+    /// `parallel`, through the [`Load`] operator (`load/<load_format>/<dtype>`).
     ///
     /// # Errors
     ///
-    /// No tensor of this name, a selection outside its extents, or a kernel that loads nothing.
-    pub fn select(&self, selection: Selection<'_>) -> Result<Tensor> {
-        let stored = Tensor::from_handle(base::checkpoint_select(
-            self.checkpoint.id,
-            &[self.part(selection)],
-        )?);
-        self.load(stored)
+    /// No kernel covers the resolved load key, or loading fails.
+    pub fn tensor(&self, shape: &[usize], parallel: Parallel) -> Result<Tensor> {
+        let shard = parallel.shard_shape(shape);
+        self.load(parallel, &shard)
     }
 
-    /// The tensors at `parts`' positions, each read in part as [`Weights::select`] reads it,
-    /// concatenated along their first axis, which the other axes of every part agree on: the
-    /// stack of several stored tensors a kernel reads as one, such as every expert's
-    /// projections of a block stored one module an expert. The `load` operator brings it onto
-    /// the device as [`Weights::tensor`] does.
-    ///
-    /// # Errors
-    ///
-    /// No parts, a tensor of no such name, a selection outside its extents, parts whose other
-    /// axes differ, or a kernel that loads nothing.
-    pub fn concat(parts: &[(Weights<'_>, Selection<'_>)]) -> Result<Tensor> {
+    /// Loads a selection of this tensor of resulting shape `shape` through the [`Load`] operator.
+    pub fn select(&self, shape: &[usize], selection: Selection<'_>) -> Result<Tensor> {
+        let selected = Self {
+            checkpoint: self.checkpoint,
+            path: self.path.clone(),
+            dtype: self.dtype,
+            selection: Some(vec![self.part(selection)]),
+        };
+        selected.load(Parallel::None, shape)
+    }
+
+    /// Loads the concatenation of `parts` along axis 0 of resulting shape `shape` through the
+    /// [`Load`] operator.
+    pub fn concat(shape: &[usize], parts: &[(Weights<'_>, Selection<'_>)]) -> Result<Tensor> {
         let Some((first, _)) = parts.first() else {
             return Err(Error::new("a concatenation of no tensors"));
         };
@@ -150,48 +182,16 @@ impl Weights<'_> {
             .iter()
             .map(|(weights, selection)| weights.part(selection))
             .collect();
-
-        let stored = Tensor::from_handle(base::checkpoint_select(first.checkpoint.id, &named)?);
-        first.load(stored)
+        let combined = Weights {
+            checkpoint: first.checkpoint,
+            path: first.path.clone(),
+            dtype: first.dtype,
+            selection: Some(named),
+        };
+        combined.load(Parallel::None, shape)
     }
 
-    /// The stacks of a routed block's experts held at this position, which holds one module an
-    /// expert whose up, gate and down projections `projections` names: the slots `slots` of the
-    /// block `block` of `experts` experts, each the expert the deployment's order places there,
-    /// and of each expert the columns `columns` of its intermediate width. The base reads them
-    /// in the representation the checkpoint stores them in, and the grouped products read them
-    /// as they are ([`crate::ops::Experts`]): dense experts as `[held, 2 · width, hidden]`, each
-    /// expert's up rows before its gate rows, and `[held, hidden, width]`.
-    ///
-    /// # Errors
-    ///
-    /// A projection the checkpoint lacks, experts of other extents than the first's, or a block
-    /// of the width the base's products of the stored representation do not compute over.
-    pub fn experts(
-        &self,
-        projections: [&str; 3],
-        (experts, block): (usize, &str),
-        slots: Range<usize>,
-        columns: Range<usize>,
-    ) -> Result<(Tensor, Tensor)> {
-        let (mut up_gate, mut down) = (Tensor::unbound(), Tensor::unbound());
-
-        call::<Experts>(ExpertsArgs {
-            list: &self.path,
-            projections: &projections.join(","),
-            experts,
-            block,
-            first: slots.start,
-            held: slots.len(),
-            first_column: columns.start,
-            columns: columns.len(),
-            up_gate: &mut up_gate,
-            down: &mut down,
-        })?;
-        Ok((up_gate, down))
-    }
-
-    /// The part of a read this position's tensor is under `selection`.
+    /// The part descriptor for `selection`.
     fn part(&self, selection: Selection<'_>) -> crate::abi::Part {
         let selection = selection
             .iter()
@@ -206,18 +206,148 @@ impl Weights<'_> {
         (self.path.clone(), selection)
     }
 
-    /// `stored` brought onto the device by the kernel of the `load` operator.
-    fn load(&self, stored: Tensor) -> Result<Tensor> {
-        let mut loaded = Tensor::unbound();
-
+    /// Dispatches through [`Load`] and returns the tensor bound by the kernel.
+    fn load(&self, parallel: Parallel, shape: &[usize]) -> Result<Tensor> {
+        let mut loaded = None;
         call::<Load>(LoadArgs {
-            stored: &stored,
+            weights: self,
+            parallel,
+            shape,
+            dtype: self.dtype,
             loaded: &mut loaded,
         })?;
 
-        match loaded.id {
-            0 => Err(Error::new(format!("no kernel loaded `{}`", self.path))),
-            _ => Ok(loaded),
+        loaded.ok_or_else(|| Error::new(format!("no kernel loaded `{}`", self.path)))
+    }
+}
+
+/// Brings one tensor of a model onto the device as the model computes with it (`specs/core.md`
+/// §5.1).
+///
+/// A call's key is `load/<load_format>/<element type>`. The first segment is the deployment's
+/// `load_format` option (`safetensors`, `dummy`, etc.): the built-in kernel at
+/// `load/safetensors` reads [`LoadArgs::weights`] from checkpoint files and enforces its shape,
+/// while a kernel at `load/dummy` creates and fills a tensor of [`LoadArgs::shape`] and
+/// [`LoadArgs::dtype`] without touching any weight file.
+pub struct Load;
+
+/// The arguments of [`Load`].
+pub struct LoadArgs<'a> {
+    /// Where the tensor lies in the checkpoint.
+    pub weights: &'a Weights<'a>,
+    /// This rank's shard of it.
+    pub parallel: Parallel,
+    /// This rank's local shard shape and the element type the model computes with.
+    pub shape: &'a [usize],
+    pub dtype: DType,
+    /// Output slot populated by the kernel.
+    pub loaded: &'a mut Option<Tensor>,
+}
+
+/// Wire payload carrying [`LoadArgs`] across wasm instance boundaries.
+#[derive(Serialize, Deserialize)]
+struct LoadWire {
+    checkpoint: u32,
+    path: String,
+    dtype: DType,
+    selection: Option<Vec<crate::abi::Part>>,
+    parallel_kind: u8,
+    parallel_parts: u32,
+    parallel_index: u32,
+    shape: Vec<usize>,
+    target_dtype: DType,
+}
+
+impl Op for Load {
+    const NAME: &'static str = "load";
+    type Args<'a> = LoadArgs<'a>;
+
+    fn key(arguments: &LoadArgs<'_>) -> String {
+        format!("{}/{}", arguments.weights.format(), arguments.dtype.name())
+    }
+
+    fn arguments<'a>(_arguments: &'a mut LoadArgs<'_>) -> Vec<Arg<'a>> {
+        Vec::new()
+    }
+
+    fn encode_cross(
+        arguments: &mut LoadArgs<'_>,
+        cross_outputs: &mut Vec<Tensor>,
+        cross_texts: &mut Vec<String>,
+    ) -> (Vec<u8>, usize) {
+        let (parallel_kind, split) = match arguments.parallel {
+            Parallel::None => (0_u8, Split::WHOLE),
+            Parallel::Column(split) => (1_u8, split),
+            Parallel::Row(split) => (2_u8, split),
+        };
+        let wire = LoadWire {
+            checkpoint: arguments.weights.checkpoint.id,
+            path: arguments.weights.path.clone(),
+            dtype: arguments.weights.dtype,
+            selection: arguments.weights.selection.clone(),
+            parallel_kind,
+            parallel_parts: split.parts,
+            parallel_index: split.index,
+            shape: arguments.shape.to_vec(),
+            target_dtype: arguments.dtype,
+        };
+        let encoded = serde_json::to_string(&wire).unwrap_or_default();
+        cross_texts.push(encoded);
+        cross_outputs.push(Tensor::unbound());
+
+        let mut list = [
+            Arg::Text(cross_texts[0].as_str()),
+            Arg::Output(&mut cross_outputs[0]),
+        ];
+        entries(&mut list)
+    }
+
+    fn apply_cross_outputs(arguments: &mut LoadArgs<'_>, cross_outputs: Vec<Tensor>) {
+        if let Some(tensor) = cross_outputs.into_iter().next()
+            && tensor.handle() != 0
+        {
+            *arguments.loaded = Some(tensor);
         }
+    }
+
+    fn launch_listed(kernel: &dyn Kernel<Self>, listed: &[Argument]) -> Result<Vec<u32>> {
+        let [Argument::Text(encoded), Argument::Output] = listed else {
+            return Err(Error::new(format!(
+                "`load` cross-instance call expects [Text, Output], got {} arguments",
+                listed.len()
+            )));
+        };
+        let wire: LoadWire = serde_json::from_str(encoded)?;
+        let checkpoint = Checkpoint {
+            id: wire.checkpoint,
+        };
+        let weights = Weights {
+            checkpoint: &checkpoint,
+            path: wire.path,
+            dtype: wire.dtype,
+            selection: wire.selection,
+        };
+        let split = Split {
+            parts: wire.parallel_parts,
+            index: wire.parallel_index,
+        };
+        let parallel = match wire.parallel_kind {
+            1 => Parallel::Column(split),
+            2 => Parallel::Row(split),
+            _ => Parallel::None,
+        };
+        let mut loaded = None;
+        kernel.launch(LoadArgs {
+            weights: &weights,
+            parallel,
+            shape: &wire.shape,
+            dtype: wire.target_dtype,
+            loaded: &mut loaded,
+        })?;
+
+        let handle = loaded
+            .map(|tensor| std::mem::ManuallyDrop::new(tensor).handle())
+            .unwrap_or(0);
+        Ok(vec![handle])
     }
 }

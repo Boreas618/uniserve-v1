@@ -44,7 +44,7 @@ pub struct RmsNormArgs {
 pub struct RmsNorm;
 
 impl Op for RmsNorm {
-    const NAME: &'static str = proto::module::operator::RMS_NORM;
+    const NAME: &'static str = "rms_norm";
 
     type Args<'a> = RmsNormArgs;
 }
@@ -74,7 +74,7 @@ pub struct AddRmsNormArgs {
 pub struct AddRmsNorm;
 
 impl Op for AddRmsNorm {
-    const NAME: &'static str = proto::module::operator::ADD_RMS_NORM;
+    const NAME: &'static str = "add_rms_norm";
 
     type Args<'a> = AddRmsNormArgs;
 }
@@ -107,7 +107,7 @@ pub struct GatedRmsNormArgs {
 pub struct GatedRmsNorm;
 
 impl Op for GatedRmsNorm {
-    const NAME: &'static str = proto::module::operator::GATED_RMS_NORM;
+    const NAME: &'static str = "gated_rms_norm";
 
     type Args<'a> = GatedRmsNormArgs;
 }
@@ -132,7 +132,7 @@ pub struct LayerNormArgs {
 pub struct LayerNorm;
 
 impl Op for LayerNorm {
-    const NAME: &'static str = proto::module::operator::LAYER_NORM;
+    const NAME: &'static str = "layer_norm";
 
     type Args<'a> = LayerNormArgs;
 }
@@ -151,7 +151,7 @@ pub struct SoftmaxArgs {
 pub struct Softmax;
 
 impl Op for Softmax {
-    const NAME: &'static str = proto::module::operator::SOFTMAX;
+    const NAME: &'static str = "softmax";
 
     type Args<'a> = SoftmaxArgs;
 }

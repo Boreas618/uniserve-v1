@@ -276,6 +276,7 @@ impl WeightBinding {
                 rank.serving = loaded.order;
                 (Arc::clone(&rank.weights), released)
             };
+            weights.commit_tables();
             let result = weights.forget(&released);
             if first.is_ok() {
                 first = result;
@@ -327,6 +328,7 @@ impl WeightBinding {
         let mut first = Ok(());
         for loaded in &drafting.ranks {
             let weights = Arc::clone(&lock(&self.ranks[loaded.rank]).weights);
+            weights.release_tables();
             let result = weights.forget(&loaded.added);
             if first.is_ok() {
                 first = result;

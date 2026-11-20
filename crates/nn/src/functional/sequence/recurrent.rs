@@ -42,7 +42,6 @@ use ops::recurrent::{
     CausalConv1d, CausalConv1dArgs, DELTA_RULE_CHUNK, Form, GatedDeltaRule, GatedDeltaRuleArgs,
     RowColumns,
 };
-use proto::module::Phase;
 use tensor::{D, DType, Device, Tensor};
 
 use crate::capability::{NO_SLOT, TokenBatch};
@@ -510,9 +509,10 @@ pub fn gated_delta_rule(
 
     // A page holds whole chunks of the chunked form, so a checkpoint at a page boundary lands on
     // a chunk end.
-    let form = match batch.phase {
-        Phase::Decode => Form::Recurrent,
-        _ => Form::Chunked,
+    let form = if batch.decode {
+        Form::Recurrent
+    } else {
+        Form::Chunked
     };
     if form == Form::Chunked {
         if !batch.page_size.is_multiple_of(DELTA_RULE_CHUNK) {

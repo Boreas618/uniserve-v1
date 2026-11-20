@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::batch::{Phase, Shape, Variant};
+use crate::batch::{Shape, StepMode};
 use proto::config::{KvCacheConfig, WorkerGroupConfig};
 use proto::request::{
     CacheResume, FinishReason, GenerationFeatures, GenerationLimits, GenerationRequest,
@@ -60,9 +60,9 @@ fn image(position: u32, kind: ImageEncoder, rows: u32) -> ImageInput {
     }
 }
 
-/// Group `id` serving `phases`, with `window` calls of a request unresolved at once and
+/// Group `id` serving `functions`, with `window` calls of a request unresolved at once and
 /// prefill buckets of up to `chunk` tokens.
-fn group(id: u8, phases: &[Phase], window: u32, chunk: u32) -> WorkerGroup {
+fn group(id: u8, functions: &[&str], window: u32, chunk: u32) -> WorkerGroup {
     let configs = WorkerGroupConfig::data_parallel(
         &["localhost".to_owned()],
         proto::config::DeviceKind::Cpu,
@@ -71,22 +71,21 @@ fn group(id: u8, phases: &[Phase], window: u32, chunk: u32) -> WorkerGroup {
         2,
         BTreeMap::new(),
     );
+    let functions: BTreeMap<String, u32> = functions
+        .iter()
+        .map(|name| ((*name).to_owned(), 16))
+        .collect();
     let capacity = Capacity {
-        phases: phases.iter().map(|phase| 1 << phase.index()).sum(),
+        functions,
         slots: 16,
         kv_cache: Some(KvCacheConfig::default()),
-        buckets: vec![Shape::prefill(4, chunk, Variant::PrefillOutput)],
-        rows: [16; Phase::COUNT],
+        buckets: vec![Shape::prefill(4, chunk, StepMode::PREFILL_OUTPUT)],
         max_model_len: 4096,
-        denoise_steps: 0,
         bos_token_id: 1,
         eos_token_ids: vec![EOS],
         token_history: 0,
         feature_bytes: 0,
         encoder_identity: String::new(),
-        latent_seed: 0,
-        media_bytes: Vec::new(),
-        pipeline: None,
         call_window: window,
         cache_groups: Vec::new(),
         seeds: Vec::new(),
@@ -102,18 +101,27 @@ fn group(id: u8, phases: &[Phase], window: u32, chunk: u32) -> WorkerGroup {
     WorkerGroup::new(configs[0].clone(), capacity, layout).unwrap()
 }
 
-/// `request`, admitted with every phase on group 0.
+/// `request`, admitted with every function on group 0.
 fn running(request: GenerationRequest) -> Request {
     let mut request = Request::new(request.into(), 3, Instant::now(), WINDOW, DRAFT_LIMIT);
     request.status = RequestStatus::Running;
-    request.placement = [Some(GroupId(0)); Phase::COUNT];
+    for function in [
+        "prefill",
+        "decode",
+        "verify",
+        "refill",
+        "encode_image",
+        "encode_latent",
+    ] {
+        request.placement.insert(function.to_owned(), GroupId(0));
+    }
     request
 }
 
-/// Schedules `calls` calls of `phase` without completing them; a prefill or decode computes
+/// Schedules `calls` calls of `function` without completing them; a prefill or decode computes
 /// its tokens when scheduled.
-fn schedule(request: &mut Request, phase: Phase, calls: u32, tokens: u32) {
-    request.scheduled[phase.index()] += calls;
+fn schedule(request: &mut Request, function: &str, calls: u32, tokens: u32) {
+    *request.scheduled.entry(function.to_owned()).or_default() += calls;
     request.num_computed_tokens += tokens;
 }
 
@@ -237,17 +245,17 @@ fn stop_conditions_follow_their_order_and_the_floor() {
 fn the_window_reserves_the_bounds_of_calls_in_flight_and_the_terminal() {
     let mut request = running(tokens(&[1], 8));
     request.event_credit = 13;
-    assert!(request.has_event_room(Phase::Decode));
-    assert!(!request.has_event_room(Phase::Verify), "2 + 4 + 16 > 13");
+    assert!(request.has_event_room("decode"));
+    assert!(!request.has_event_room("verify"), "2 + 4 + 16 > 13");
 
-    schedule(&mut request, Phase::Decode, 1, 1);
-    assert!(request.has_event_room(Phase::Decode), "4 + 2 + 4 <= 13");
-    schedule(&mut request, Phase::Decode, 1, 1);
-    assert!(!request.has_event_room(Phase::Decode), "8 + 2 + 4 > 13");
+    schedule(&mut request, "decode", 1, 1);
+    assert!(request.has_event_room("decode"), "4 + 2 + 4 <= 13");
+    schedule(&mut request, "decode", 1, 1);
+    assert!(!request.has_event_room("decode"), "8 + 2 + 4 > 13");
 
-    request.completed[Phase::Decode.index()] = 2;
+    request.completed.insert("decode".to_owned(), 2);
     request.event_credit = 22;
-    assert!(request.has_event_room(Phase::Verify));
+    assert!(request.has_event_room("verify"));
 }
 
 /// A decode pipelines behind its prompt's last chunk and its decodes within the group's call
@@ -255,50 +263,44 @@ fn the_window_reserves_the_bounds_of_calls_in_flight_and_the_terminal() {
 /// under stop strings with a window of unacknowledged outputs.
 #[test]
 fn a_decode_pipelines_within_the_call_window() {
-    let groups = [group(0, &[Phase::Prefill, Phase::Decode], 2, 64)];
+    let groups = [group(0, &["prefill", "decode"], 2, 64)];
     let mut input = tokens(&[1, 2, 3], 8);
     input.stop_strings = vec!["end".to_owned()];
     let mut request = running(input);
-    assert!(request.ready(Phase::Prefill, &groups));
-    assert!(
-        !request.ready(Phase::Decode, &groups),
-        "the prompt is not computed"
-    );
+    assert!(request.ready("prefill", &groups));
+    assert!(!request.ready("decode", &groups), "the prompt is not computed");
 
-    schedule(&mut request, Phase::Prefill, 1, 3);
-    assert!(request.ready(Phase::Decode, &groups));
-    assert!(!request.ready(Phase::Prefill, &groups));
-    schedule(&mut request, Phase::Decode, 1, 1);
-    assert!(
-        !request.ready(Phase::Decode, &groups),
-        "two calls fill the window"
-    );
-    request.completed[Phase::Prefill.index()] = 1;
-    assert!(request.ready(Phase::Decode, &groups));
+    schedule(&mut request, "prefill", 1, 3);
+    assert!(request.ready("decode", &groups));
+    assert!(!request.ready("prefill", &groups));
+    schedule(&mut request, "decode", 1, 1);
+    assert!(!request.ready("decode", &groups), "two calls fill the window");
+    request.completed.insert("prefill".to_owned(), 1);
+    assert!(request.ready("decode", &groups));
 
     // Two outputs the daemon's decoder has not passed fill the window of a request with stop
     // strings.
-    request.completed[Phase::Decode.index()] = 1;
+    request.completed.insert("decode".to_owned(), 1);
     generate(&mut request, &[5, 6]);
-    assert!(!request.ready(Phase::Decode, &groups));
+    assert!(!request.ready("decode", &groups));
     request.num_acknowledged_tokens = 1;
-    assert!(request.ready(Phase::Decode, &groups));
-    assert_eq!(request.ready_phases(&groups).next(), Some(Phase::Decode));
+    assert!(request.ready("decode", &groups));
+    assert_eq!(request.ready_functions(&groups).next(), Some("decode"));
 
     // The calls in flight would reach the limit of 8 with the 2 generated tokens.
-    schedule(&mut request, Phase::Decode, 5, 5);
+    schedule(&mut request, "decode", 5, 5);
     request.num_acknowledged_tokens = 2;
-    assert!(!request.ready(Phase::Decode, &groups));
+    assert!(!request.ready("decode", &groups));
 
     let mut input = tokens(&[1], 8);
     input.sampling.bad_words_ids = vec![vec![4, 5]];
     let mut request = running(input);
-    schedule(&mut request, Phase::Prefill, 1, 1);
-    assert!(!request.ready(Phase::Decode, &groups), "a multi-token word");
-    request.completed[Phase::Prefill.index()] = 1;
-    assert!(request.ready(Phase::Decode, &groups));
+    schedule(&mut request, "prefill", 1, 1);
+    assert!(!request.ready("decode", &groups), "a multi-token word");
+    request.completed.insert("prefill".to_owned(), 1);
+    assert!(request.ready("decode", &groups));
     request.status = RequestStatus::WaitingForRemoteKvs;
-    assert!(!request.ready(Phase::Decode, &groups));
+    assert!(!request.ready("decode", &groups));
 }
 
 /// A request that transfers computes its prompt and is given no decode or verification
@@ -306,56 +308,53 @@ fn a_decode_pipelines_within_the_call_window() {
 /// becomes idle and lends its KV; one that does not transfer pipelines its decode.
 #[test]
 fn a_request_that_transfers_decodes_nothing() {
-    for phases in [
-        &[Phase::Prefill, Phase::Decode][..],
-        &[Phase::Prefill, Phase::Decode, Phase::Verify, Phase::Refill],
+    for functions in [
+        &["prefill", "decode"][..],
+        &["prefill", "decode", "verify", "refill"],
     ] {
-        let groups = [group(0, phases, 2, 64)];
+        let groups = [group(0, functions, 2, 64)];
         let mut input = tokens(&[1, 2, 3], 8);
         input.transfer = true;
         let mut request = running(input);
-        assert!(request.ready(Phase::Prefill, &groups));
+        assert!(request.ready("prefill", &groups));
 
-        schedule(&mut request, Phase::Prefill, 1, 3);
-        assert!(!request.ready(Phase::Decode, &groups));
-        request.completed[Phase::Prefill.index()] = 1;
+        schedule(&mut request, "prefill", 1, 3);
+        assert!(!request.ready("decode", &groups));
+        request.completed.insert("prefill".to_owned(), 1);
         request.token_ids.push(5);
         assert!(request.idle());
-        assert!(!request.ready(Phase::Decode, &groups));
-        assert!(!request.ready(Phase::Verify, &groups));
+        assert!(!request.ready("decode", &groups));
+        assert!(!request.ready("verify", &groups));
     }
 
-    let groups = [group(0, &[Phase::Prefill, Phase::Decode], 2, 64)];
+    let groups = [group(0, &["prefill", "decode"], 2, 64)];
     let mut request = running(tokens(&[1, 2, 3], 8));
-    schedule(&mut request, Phase::Prefill, 1, 3);
-    assert!(request.ready(Phase::Decode, &groups));
+    schedule(&mut request, "prefill", 1, 3);
+    assert!(request.ready("decode", &groups));
 }
 
 /// A speculating deployment verifies instead of decoding, never behind another call, and
 /// refills a draft cache that does not cover the computed tokens; a refill is never the
-/// request's named phase.
+/// request's named function.
 #[test]
 fn a_speculating_request_verifies_alone_and_refills_its_drafts() {
-    let phases = [Phase::Prefill, Phase::Decode, Phase::Verify, Phase::Refill];
-    let groups = [group(0, &phases, 2, 64)];
+    let functions = ["prefill", "decode", "verify", "refill"];
+    let groups = [group(0, &functions, 2, 64)];
     let mut request = running(tokens(&[1, 2, 3], 8));
     generate(&mut request, &[]);
 
-    assert!(!request.ready(Phase::Decode, &groups));
-    assert!(request.ready(Phase::Verify, &groups));
-    assert!(
-        request.ready(Phase::Refill, &groups),
-        "no draft entries yet"
-    );
+    assert!(!request.ready("decode", &groups));
+    assert!(request.ready("verify", &groups));
+    assert!(request.ready("refill", &groups), "no draft entries yet");
     assert_eq!(
-        request.ready_phases(&groups).collect::<Vec<_>>(),
-        [Phase::Verify]
+        request.ready_functions(&groups).collect::<Vec<_>>(),
+        ["verify"]
     );
 
     request.num_draft_tokens = 3;
-    assert!(!request.ready(Phase::Refill, &groups));
-    schedule(&mut request, Phase::Verify, 1, 2);
-    assert!(!request.ready(Phase::Verify, &groups));
+    assert!(!request.ready("refill", &groups));
+    schedule(&mut request, "verify", 1, 2);
+    assert!(!request.ready("verify", &groups));
 }
 
 /// A verification carries the proposals while the draft cache covers the computed tokens,
@@ -452,46 +451,38 @@ fn a_chunk_takes_vision_blocks_whole_or_ends_before_them() {
 /// as they complete.
 #[test]
 fn an_image_is_encoded_ahead_of_the_chunk_that_reaches_it() {
-    let groups = [group(
-        0,
-        &[Phase::Prefill, Phase::Decode, Phase::VisionEncode],
-        2,
-        8,
-    )];
+    let groups = [group(0, &["prefill", "decode", "encode_image"], 2, 8)];
     let mut input = tokens(&[1; 20], 4);
     input.multimodal_inputs.images = vec![image(12, ImageEncoder::Vision, 3)];
     let mut request = running(input);
 
-    assert_eq!(request.needed(Phase::VisionEncode, &groups), 1);
+    assert_eq!(request.needed("encode_image"), 1);
     assert!(
-        !request.ready(Phase::VisionEncode, &groups),
+        !request.ready("encode_image", &groups),
         "beyond the widest chunk"
     );
-    assert!(request.ready(Phase::Prefill, &groups));
+    assert!(request.ready("prefill", &groups));
     assert_eq!(request.clip_to_images(20), 12);
 
-    schedule(&mut request, Phase::Prefill, 1, 8);
-    request.completed[Phase::Prefill.index()] = 1;
-    assert!(request.ready(Phase::VisionEncode, &groups));
-    assert_eq!(
-        request.ready_phases(&groups).next(),
-        Some(Phase::VisionEncode)
-    );
+    schedule(&mut request, "prefill", 1, 8);
+    request.completed.insert("prefill".to_owned(), 1);
+    assert!(request.ready("encode_image", &groups));
+    assert_eq!(request.ready_functions(&groups).next(), Some("encode_image"));
 
-    schedule(&mut request, Phase::Prefill, 1, 4);
-    request.completed[Phase::Prefill.index()] = 2;
+    schedule(&mut request, "prefill", 1, 4);
+    request.completed.insert("prefill".to_owned(), 2);
     assert!(
-        !request.ready(Phase::Prefill, &groups),
+        !request.ready("prefill", &groups),
         "the block lacks its output"
     );
 
-    schedule(&mut request, Phase::VisionEncode, 1, 0);
-    assert!(!request.ready(Phase::VisionEncode, &groups));
-    request.completed[Phase::VisionEncode.index()] = 1;
+    schedule(&mut request, "encode_image", 1, 0);
+    assert!(!request.ready("encode_image", &groups));
+    request.completed.insert("encode_image".to_owned(), 1);
     request.encodings = vec![(Key([0; 32]), Some(0))];
-    assert_eq!(request.needed(Phase::VisionEncode, &groups), 1);
-    assert!(!request.ready(Phase::VisionEncode, &groups));
-    assert!(request.ready(Phase::Prefill, &groups));
+    assert_eq!(request.needed("encode_image"), 1);
+    assert!(!request.ready("encode_image", &groups));
+    assert!(request.ready("prefill", &groups));
 }
 
 /// A token request is refused, with its message, when no group holds a KV cache, when one

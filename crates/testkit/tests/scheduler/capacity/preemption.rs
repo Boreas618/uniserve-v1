@@ -21,8 +21,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use engine::batch::Phase;
-use engine::batch::cache::CacheGroupKind;
+use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
 use proto::report::SchedulerStats;
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
@@ -452,7 +451,7 @@ fn the_policys_victim_request_ends_as_migratable_and_resumes_from_its_committed_
         .batches()
         .split_off(before)
         .into_iter()
-        .find(|batch| batch.phase == Phase::Prefill && batch.requests.contains(&victim));
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&victim));
     let first = prefill.unwrap().columns.rows.cache_positions[0];
     assert_eq!(first as u32, computed, "it computes from where it stopped");
     let cloned = harness
@@ -781,8 +780,8 @@ fn requests_resumed_with_their_blocks_cached_all_end_at_their_length() {
 fn hybrid_requests_under_memory_pressure_all_end_at_their_length() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (CacheGroupKind::Full, BLOCK),
-            (CacheGroupKind::State, BLOCK),
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
         ])
         .kv_units(256)
         .host(192)
@@ -800,8 +799,8 @@ fn hybrid_requests_under_memory_pressure_all_end_at_their_length() {
 fn hybrid_speculating_requests_at_the_draft_points_proportions_all_end_at_their_length() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (CacheGroupKind::Full, BLOCK),
-            (CacheGroupKind::State, BLOCK),
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
         ])
         .speculative(1)
         .verifying()
@@ -825,8 +824,8 @@ fn hybrid_speculating_requests_at_the_draft_points_proportions_all_end_at_their_
 fn hybrid_speculating_requests_keep_the_checkpoints_their_decodes_reach() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (CacheGroupKind::Full, BLOCK),
-            (CacheGroupKind::State, BLOCK),
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
         ])
         .speculative(1)
         .verifying()
@@ -852,8 +851,8 @@ fn hybrid_speculating_requests_keep_the_checkpoints_their_decodes_reach() {
 fn hybrid_requests_short_of_blocks_wait_or_preempt_and_all_end_at_their_length() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (CacheGroupKind::Full, BLOCK),
-            (CacheGroupKind::State, BLOCK),
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
         ])
         .state_interval(NonZeroU32::new(8).unwrap())
         .kv_units(192)

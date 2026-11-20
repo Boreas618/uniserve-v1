@@ -6,8 +6,9 @@
 //! width is the package's parameter, which the deployment states in its `register` call. A
 //! deployment that registers it replaces every `add_rms_norm` call of its model.
 
+use layers::ops::{AddRmsNorm, AddRmsNormArgs};
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use uniserve::ops::{AddRmsNorm, AddRmsNormArgs, Kernel};
+use uniserve::kernel::Kernel;
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, register};
 
@@ -93,8 +94,8 @@ impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
         // chunk and the weight's form are compiled in.
         let element = pointer(x.dtype())?;
         let constants: [Constant; 9] = [
-            ("x_ptr", element),
-            ("residual_ptr", element),
+            ("x_ptr", element.clone()),
+            ("residual_ptr", element.clone()),
             ("weight_ptr", pointer(weight.dtype())?),
             ("out_ptr", element),
             (

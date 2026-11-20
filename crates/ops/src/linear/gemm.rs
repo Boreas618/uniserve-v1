@@ -58,7 +58,7 @@ pub struct Args {
 pub struct Gemm;
 
 impl Op for Gemm {
-    const NAME: &'static str = proto::module::operator::GEMM;
+    const NAME: &'static str = "gemm";
 
     type Args<'a> = Args;
 

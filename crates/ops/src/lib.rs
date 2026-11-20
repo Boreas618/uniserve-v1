@@ -81,11 +81,11 @@ pub use sequence::{
 pub use backend::{GENERIC_OPERATORS, cuda, empty, external, meta, meta_tensor, operand, retained};
 pub use base::{Allocator, Error, Profiler, Result, Tolerance};
 pub use comparison::Comparison;
-pub use context::{Context, ContextGuard, Generation, Group, has_base, set_base};
+pub use context::{Context, ContextGuard, Generation, Group, StepBarrier, has_base, set_base};
 pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, graph_break};
 pub use fp4::{Nvfp4Gemm, Nvfp4Quantize, ScaleLayout};
 pub use kernel::{
     Args, Arguments, CubinMetadata, Entry, Image, Kernel, LaunchGrid, LoadCall, NativeCall,
-    NativeEntry, Op, Operand, PACKAGE, Registry,
+    NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Registry,
 };
 pub use ops_derive::Args;

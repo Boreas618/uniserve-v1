@@ -99,13 +99,33 @@ impl Default for ServerConfig {
     }
 }
 
+/// Default weight load format (`safetensors`).
+pub const DEFAULT_LOAD_FORMAT: &str = "safetensors";
+
+fn default_load_format() -> String {
+    DEFAULT_LOAD_FORMAT.to_owned()
+}
+
 /// Checkpoint loading (`load_config`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoadConfig {
+    /// Weight loader format selecting the `load/<format>/<dtype>` kernel (`"safetensors"`,
+    /// `"dummy"`, etc.).
+    #[serde(default = "default_load_format")]
+    pub format: String,
     /// A plugin's weight source (`scheme://...`) that streams the
     /// checkpoint's tensors in place of its files; the files when unset.
     pub weights: Option<String>,
+}
+
+impl Default for LoadConfig {
+    fn default() -> Self {
+        Self {
+            format: default_load_format(),
+            weights: None,
+        }
+    }
 }
 
 /// Tokens per KV page when a deployment states no `kv_cache_config.block_size`: the largest page

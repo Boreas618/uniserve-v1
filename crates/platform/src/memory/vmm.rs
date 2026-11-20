@@ -841,6 +841,57 @@ impl SegmentedMapping {
         Ok(())
     }
 
+    /// Changes segment `index`'s access protection in place (`cuMemSetAccess`) at unchanged
+    /// addresses: used to switch published shared blocks to [`Protection::ReadOnly`] (V1) and
+    /// restored private blocks back to [`Protection::ReadWrite`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when `index` is out of range, unmapped, or the driver refuses.
+    pub fn protect_segment(&mut self, index: usize, protection: Protection) -> Result<()> {
+        let Some(&(offset, bytes, handle, _)) = self.segments.get(index) else {
+            return Err(Error::invalid(format!("segment {index} does not exist")));
+        };
+        if handle.is_none() {
+            return Err(Error::invalid(format!("segment {index} is not mapped")));
+        }
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        self.grant(offset, bytes, protection)?;
+        self.segments[index].3 = protection;
+        Ok(())
+    }
+
+    /// Changes access protection (`cuMemSetAccess`) over `[offset, offset + bytes)` within this
+    /// mapping. Both `offset` and `bytes` must be multiples of the device's VMM allocation
+    /// granularity (typically 2 MiB) and lie within the mapped extent.
+    ///
+    /// # Errors
+    ///
+    /// Fails on unaligned/out-of-bounds ranges or driver refusal.
+    pub fn protect_range(
+        &mut self,
+        offset: usize,
+        bytes: usize,
+        protection: Protection,
+    ) -> Result<()> {
+        let granularity = HandleType::Descriptor.granularity(self.device)?;
+        if bytes == 0 || !offset.is_multiple_of(granularity) || !bytes.is_multiple_of(granularity) {
+            return Err(Error::invalid(
+                "protection range offset and length must be non-zero multiples of VMM granularity",
+            ));
+        }
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| Error::invalid("protection range overflows"))?;
+        if end > self.bytes {
+            return Err(Error::invalid("protection range exceeds mapping extent"));
+        }
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        self.grant(offset, bytes, protection)
+    }
+
     /// Segment `index`'s offset and length, when it is not mapped.
     fn unmapped(&self, index: usize) -> Result<(usize, usize)> {
         match self.segments.get(index) {

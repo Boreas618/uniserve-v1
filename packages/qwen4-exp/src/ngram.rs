@@ -37,9 +37,9 @@
 //! table row is on one rank: each rank reads the rows it holds, zeros the others, and the group
 //! sums the ranks' rows. Everything else is replicated.
 
-use uniserve::nn::Linear;
-use uniserve::ops::{CausalConv1d, CausalConv1dArgs, binary, unary};
-use uniserve::prelude::*;
+use layers::nn::Linear;
+use layers::ops::{CausalConv1d, CausalConv1dArgs, binary, unary};
+use layers::prelude::*;
 
 use crate::attention::norm;
 use crate::config::TextConfig;
@@ -93,7 +93,7 @@ impl NgramEmbedding {
     ///
     /// A split that does not divide the shards, or a tensor the checkpoint lacks.
     pub fn new(config: &TextConfig, weights: Weights<'_>, split: Split) -> Result<Self> {
-        let (_, head_dim) = config.ngram_heads();
+        let (heads, head_dim) = config.ngram_heads();
         let table = weights.at("ngram_embedding");
         let (parts, ranks) = (config.split_ngram_parts, split.parts as usize);
         if !parts.is_multiple_of(ranks) {
@@ -106,16 +106,20 @@ impl NgramEmbedding {
         let held = parts / ranks;
         let first_part = split.index as usize * held;
         let shards: Vec<_> = (first_part..first_part + held)
-            .map(|part| table.at(format!("shard_{part}")).at("weight"))
+            .map(|part| table.at(format!("shard_{part}")).at("weight").with_dtype(DType::Fp8))
             .collect();
         let parts: Vec<_> = shards
             .iter()
             .map(|shard| (shard.clone(), &[][..]))
             .collect();
-        let ngram_embedding = Weights::concat(&parts)?;
+        let ngram_shape = match weights.format().as_str() {
+            "dummy" => vec![held * 64, head_dim],
+            _ => Vec::new(),
+        };
+        let ngram_embedding = Weights::concat(&ngram_shape, &parts)?;
         let shard_rows = ngram_embedding.len() / held;
 
-        let weight_scale = table.at("weight_scale").tensor(Parallel::None)?;
+        let weight_scale = table.at("weight_scale").tensor(&[1], Parallel::None)?;
         // Every byte's value in the scale's type: each is exact in BF16, whose bits are an
         // FP32's leading half.
         let values: Vec<f32> = (0..=u8::MAX).map(e4m3).collect();
@@ -136,11 +140,18 @@ impl NgramEmbedding {
         };
 
         Ok(Self {
-            layer_multipliers: weights.at("layer_multipliers").tensor(Parallel::None)?,
+            layer_multipliers: weights
+                .at("layer_multipliers")
+                .with_dtype(DType::I64)
+                .tensor(&[config.ngram_size], Parallel::None)?,
             ngram_heads_vocab_sizes: weights
                 .at("ngram_heads_vocab_sizes")
-                .tensor(Parallel::None)?,
-            ngram_heads_offsets: weights.at("ngram_heads_offsets").tensor(Parallel::None)?,
+                .with_dtype(DType::I64)
+                .tensor(&[heads], Parallel::None)?,
+            ngram_heads_offsets: weights
+                .at("ngram_heads_offsets")
+                .with_dtype(DType::I64)
+                .tensor(&[heads], Parallel::None)?,
             ngram_embedding,
             first: (first_part * shard_rows) as i64,
             sharded: ranks > 1,
@@ -184,7 +195,7 @@ impl NgramEmbedding {
             mixed = mixed.binary(&candidate.binary(&multiplier(shift)?, MUL)?, XOR)?;
             hashes.push(mixed.broadcast_as(&per)?);
         }
-        let hashes = Tensor::concat(&hashes.iter().collect::<Vec<_>>(), 1)?;
+        let hashes = concat(&hashes.iter().collect::<Vec<_>>(), 1)?;
 
         // The remainder of a table partition is non-negative, as `torch.remainder`'s is.
         let heads = self.ngram_heads_vocab_sizes.len();
@@ -278,15 +289,23 @@ impl PleLayer {
     pub fn new(config: &TextConfig, weights: Weights<'_>, split: Split) -> Result<Self> {
         let (hidden, streams) = (config.hidden_size, config.hc_count);
         let width = hidden * streams;
-        let gain = |module: &str| weights.at(module).at("weight").tensor(Parallel::None);
-        let key_proj = Weights::concat(&[
-            (weights.at("key_proj").at("weight"), &[]),
-            (weights.at("value_proj").at("weight"), &[]),
-        ])?;
+        let gain = |module: &str| {
+            weights
+                .at(module)
+                .at("weight")
+                .tensor(&[width], Parallel::None)
+        };
+        let key_proj = Weights::concat(
+            &[width + hidden, config.ple_embed_dim],
+            &[
+                (weights.at("key_proj").at("weight"), &[]),
+                (weights.at("value_proj").at("weight"), &[]),
+            ],
+        )?;
         let conv1d = weights
             .at("conv1d")
             .at("weight")
-            .tensor(Parallel::None)?
+            .tensor(&[width, 1, config.ple_conv_kernel_size], Parallel::None)?
             .reshape(&[width, config.ple_conv_kernel_size])?;
 
         Ok(Self {

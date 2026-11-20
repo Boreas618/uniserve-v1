@@ -12,8 +12,10 @@
 //! table among them, so the model computes in FP16 throughout, as a checkpoint served in FP16
 //! is.
 
+use layers::ops::{Gemm, GemmArgs, TensorExt};
+use uniserve::checkpoint::{Load, LoadArgs};
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use uniserve::ops::{Gemm, GemmArgs, Kernel, Load, LoadArgs};
+use uniserve::kernel::Kernel;
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, register};
 
@@ -32,7 +34,16 @@ pub struct HalfOnLoad;
 
 impl Kernel<Load> for HalfOnLoad {
     fn launch(&self, arguments: LoadArgs<'_>) -> Result<()> {
-        *arguments.loaded = arguments.stored.to_dtype(DType::F16)?;
+        let stored = arguments.weights.stored(arguments.parallel)?;
+        if stored.shape() != arguments.shape {
+            return Err(Error::new(format!(
+                "weight `{}` has shape {:?}, expected {:?}",
+                arguments.weights.path(),
+                stored.shape(),
+                arguments.shape
+            )));
+        }
+        *arguments.loaded = Some(stored.to_dtype(DType::F16)?);
         Ok(())
     }
 }
@@ -137,8 +148,8 @@ impl Kernel<Gemm> for HalfGemm {
     }
 }
 
-/// Registers the representation: how BF16 weights load, and how they multiply once loaded.
+/// Registers the representation: how BF16 safetensors weights load as FP16, and how they multiply.
 pub fn register() {
-    register::kernel::<Load>("bf16", HalfOnLoad);
+    register::kernel::<Load>("safetensors/bf16", HalfOnLoad);
     register::kernel::<Gemm>("f16", HalfGemm);
 }

@@ -13,14 +13,15 @@ use crate::error::{failure, refusal};
 /// that adapter, as vLLM lists them.
 pub struct Models;
 
-impl Handler for Models {
-    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
+impl Models {
+    /// Builds the HTTP response for `GET /v1/models`.
+    pub fn accept_http(&self, http: &http::Request) -> http::Response {
         if http.method() != "GET" {
-            return Err(failure(&refusal(
+            return failure(&refusal(
                 405,
                 "method_not_allowed",
                 format!("{} {} is not served", http.method(), http.path()),
-            )));
+            ));
         }
 
         // OpenAI clients expect `created` to be a Unix timestamp: the listing's own time.
@@ -38,13 +39,27 @@ impl Handler for Models {
             .collect();
         let listing = json!({ "object": "list", "data": data });
 
-        Err(http::Response::new(200)
+        http::Response::new(200)
             .header("content-type", "application/json")
-            .body(listing.to_string().into_bytes()))
+            .body(listing.to_string().into_bytes())
+    }
+}
+
+impl Handler for Models {
+    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+        let Some((consumed, http)) = http::parse_request(bytes)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            consumed,
+            Request::reply(self.accept_http(&http).to_http1_bytes()),
+        )))
     }
 
-    fn respond(&self, _request: &Request, _outputs: &[Output]) -> http::Response {
-        // The listing computes nothing, so nothing is responded to later.
-        http::Response::new(200)
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> Vec<u8> {
+        match request.action() {
+            Some(uniserve::request::Action::Reply(bytes)) => bytes.clone(),
+            _ => Vec::new(),
+        }
     }
 }

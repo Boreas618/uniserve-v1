@@ -1,55 +1,25 @@
-//! The layout of the contexts a model declares (`specs/design.md` §6.2), as the base derives it.
+//! Declaration-driven context layouts derived from `Model::state` (`specs/core.md` C3,
+//! `specs/design.md` §6.2).
 //!
-//! A model declares each context of a request by two facts (whether a written position changes,
-//! and what a position depends on) and its bytes a position; it states nothing of how they lie.
-//! The base derives what backs each one from a profile run of the model's functions
-//! (`crate::package::layout`): which kernels wrote it, at which layers, with which fields. This
-//! module holds that derivation's result, which every memory owner of the rank sizes and lends
-//! from:
-//!
-//! | Context | [`Backing`] | Memory | Lent to a forward |
-//! | --- | --- | --- | --- |
-//! | Appended, written by the forward's attention | [`Backing::Pages`] | Blocks of the cache's pool ([`crate::memory::cache`]) | [`Blocks`](crate::memory::cache::Blocks): every layer's planes over the blocks, the rows' block tables |
-//! | Appended, written by the draft's attention | [`Backing::DraftPages`] | The draft group's columns of the same blocks | The same, over the draft's columns |
-//! | Appended, the forward's hidden rows | [`Backing::Rows`] | The runner's rows of a step | The rows a draft continues from |
-//! | Overwritten | [`Backing::State`] | Blocks of the state group in the cache's pool: each request's live block and its checkpoints ([`crate::memory::cache`]) | Each layer's fields as views of the pool, with the batch's state columns (`nn::TokenBatch::state_blocks`) |
-//! | Appended, keyed by content | [`Backing::Content`] | The rank's encoder outputs | A prefill's image rows |
-//!
-//! Nothing here is the model's: a model library states no cache shape and no state field, and a
-//! package replaced with an unchanged declaration finds its contexts as they are.
+//! A model declares each context solely by its [`ContextDecl`] (`kind`, `window`, `by_content`,
+//! `bytes_per_position`). The base profiles the model's functions to derive the backing planes or
+//! overwritten field tensors for each declared context without any fixed backing enum:
+//! sliding-window contexts, multiple appended contexts, multiple overwritten contexts (including
+//! video diffusion trajectories), and content-keyed contexts all use the same [`ContextLayout`]
+//! representation.
 
 use tensor::DType;
+use uniserve_core::contexts::{ContextDecl, Kind};
 
 use crate::error::{Error, Result};
 
-/// What backs one context a model declares: the memory the base lays out for it and what it
-/// lends a forward of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Backing {
-    /// The keys and values of every attention layer of the model's forward: `layers` layers of
-    /// `kv_heads` heads of `head_dim` on this rank, with the index keys `index_keys` states
-    /// beside them for a model whose attention reads the tokens an indexer selects.
-    Pages {
-        layers: u32,
-        kv_heads: u32,
-        head_dim: u32,
-        index_keys: Option<IndexKeys>,
-    },
-    /// The keys and values of the attention layers of the model's draft function, which its
-    /// forward does not write, in the same terms.
-    DraftPages {
-        layers: u32,
-        kv_heads: u32,
-        head_dim: u32,
-        index_keys: Option<IndexKeys>,
-    },
-    /// A step's last hidden rows, which the model's forward keeps and the next draft reads.
-    Rows,
-    /// An overwritten context: each of its layers' fields, in layer order, written in place by
-    /// every step, whose snapshots the base keeps at block boundaries as checkpoints.
-    State(Vec<Vec<StateField>>),
-    /// The encoder outputs of a request's images, rows of the model's width keyed by the image.
-    Content,
+/// Derived attention-plane geometry for an appended context written by attention layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionPlanes {
+    pub layers: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub index_keys: Option<IndexKeys>,
 }
 
 /// The index keys an attention layer keeps beside its keys and values: one key of `width`
@@ -66,7 +36,7 @@ pub struct IndexKeys {
 /// the profile run: its element type and the extents of one request's state of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateField {
-    /// What the field holds, for diagnostics and the cache's field names.
+    /// What the field holds, for diagnostics and the pool's field names.
     pub name: &'static str,
     /// The element type of its state.
     pub dtype: DType,
@@ -104,56 +74,160 @@ pub fn layer_bytes(fields: &[StateField]) -> Result<u64> {
     fields.iter().map(StateField::bytes).sum()
 }
 
-/// An appended context of keys and values as [`Backing::Pages`] and [`Backing::DraftPages`] state
-/// it: `(layers, kv_heads, head_dim, index_keys)`.
+/// Unified declaration-driven layout of one context declared by a model (`specs/core.md` C3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextLayout {
+    /// Declared context name.
+    pub name: String,
+    /// Pure core context declaration (`Kind`, `window`, `by_content`, `bytes_per_position`).
+    pub decl: ContextDecl,
+    /// Attention planes derived when attention kernels write this appended context.
+    pub planes: Option<AttentionPlanes>,
+    /// Per-layer overwritten state fields when recurrent/overwrite kernels write this context.
+    pub fields: Vec<Vec<StateField>>,
+    /// Function that writes these planes when restricted to a secondary function (e.g. `"draft"`).
+    pub writer: Option<String>,
+    /// True when this appended context carries ephemeral step rows rather than pool blocks.
+    pub ephemeral: bool,
+}
+
+impl ContextLayout {
+    /// Appended attention-plane context (optionally restricted to `writer` and/or sliding `window`).
+    pub fn appended_planes(
+        name: impl Into<String>,
+        window: usize,
+        bytes_per_position: u64,
+        planes: AttentionPlanes,
+        writer: Option<String>,
+    ) -> Self {
+        let name = name.into();
+        let mut decl = ContextDecl::new(name.clone(), Kind::Append, window, false);
+        decl.bytes_per_position = bytes_per_position;
+        Self {
+            name,
+            decl,
+            planes: Some(planes),
+            fields: Vec::new(),
+            writer,
+            ephemeral: false,
+        }
+    }
+
+    /// Overwritten context backed by live pool blocks and block-boundary COW snapshots.
+    pub fn overwritten(
+        name: impl Into<String>,
+        bytes_per_position: u64,
+        fields: Vec<Vec<StateField>>,
+    ) -> Self {
+        let name = name.into();
+        let mut decl = ContextDecl::new(name.clone(), Kind::Overwrite, 0, false);
+        decl.bytes_per_position = bytes_per_position;
+        Self {
+            name,
+            decl,
+            planes: None,
+            fields,
+            writer: None,
+            ephemeral: false,
+        }
+    }
+
+    /// Content-keyed appended context (encoder outputs keyed by content digest).
+    pub fn content(name: impl Into<String>, bytes_per_position: u64) -> Self {
+        let name = name.into();
+        let mut decl = ContextDecl::new(name.clone(), Kind::Append, 0, true);
+        decl.bytes_per_position = bytes_per_position;
+        Self {
+            name,
+            decl,
+            planes: None,
+            fields: Vec::new(),
+            writer: None,
+            ephemeral: false,
+        }
+    }
+
+    /// Ephemeral appended context carrying per-step rows (e.g. hidden rows forwarded to a drafter).
+    pub fn ephemeral_rows(name: impl Into<String>, bytes_per_position: u64) -> Self {
+        let name = name.into();
+        let mut decl = ContextDecl::new(name.clone(), Kind::Append, 0, false);
+        decl.bytes_per_position = bytes_per_position;
+        Self {
+            name,
+            decl,
+            planes: None,
+            fields: Vec::new(),
+            writer: None,
+            ephemeral: true,
+        }
+    }
+
+    /// Whether this context is keyed by content.
+    pub fn is_content(&self) -> bool {
+        self.decl.by_content
+    }
+
+    /// Whether this context is overwritten in place with COW snapshots.
+    pub fn is_overwrite(&self) -> bool {
+        self.decl.kind == Kind::Overwrite
+    }
+
+    /// Whether `function` writes this context's attention planes.
+    pub fn written_by(&self, function: &str) -> bool {
+        if self.planes.is_none() {
+            return false;
+        }
+        match self.writer.as_deref() {
+            Some(writer) => writer == function,
+            None => function != "draft",
+        }
+    }
+}
+
+/// An appended context of keys and values: `(layers, kv_heads, head_dim, index_keys)`.
 pub type KeyValues = (u32, u32, u32, Option<IndexKeys>);
 
-/// The context of `contexts` the model's forward writes its keys and values into; `None` for a
-/// model that declares none.
-pub fn pages(contexts: &[(String, Backing)]) -> Option<KeyValues> {
-    contexts.iter().find_map(|(_, backing)| match *backing {
-        Backing::Pages {
-            layers,
-            kv_heads,
-            head_dim,
-            index_keys,
-        } => Some((layers, kv_heads, head_dim, index_keys)),
-        _ => None,
+/// The primary appended attention-plane context of `contexts`; `None` for a model that declares none.
+pub fn pages(contexts: &[ContextLayout]) -> Option<KeyValues> {
+    contexts.iter().find_map(|ctx| {
+        if ctx.writer.is_some() {
+            return None;
+        }
+        ctx.planes
+            .map(|p| (p.layers, p.kv_heads, p.head_dim, p.index_keys))
     })
 }
 
-/// The context of `contexts` the draft function writes its keys and values into, in the terms
-/// of [`pages`]; `None` for a model that computes no draft function.
-pub fn draft_pages(contexts: &[(String, Backing)]) -> Option<KeyValues> {
-    contexts.iter().find_map(|(_, backing)| match *backing {
-        Backing::DraftPages {
-            layers,
-            kv_heads,
-            head_dim,
-            index_keys,
-        } => Some((layers, kv_heads, head_dim, index_keys)),
-        _ => None,
+/// The secondary (`"draft"`) attention-plane context of `contexts`; `None` when none is declared.
+pub fn draft_pages(contexts: &[ContextLayout]) -> Option<KeyValues> {
+    contexts.iter().find_map(|ctx| {
+        if ctx.writer.as_deref() != Some("draft") {
+            return None;
+        }
+        ctx.planes
+            .map(|p| (p.layers, p.kv_heads, p.head_dim, p.index_keys))
     })
 }
 
-/// Every layer of the overwritten contexts of `contexts`, the first context's first: the fields
-/// each keeps. Empty for a model that declares none.
-pub fn state_layers(contexts: &[(String, Backing)]) -> Vec<Vec<StateField>> {
+/// Every layer of the overwritten contexts of `contexts`, in declaration order.
+pub fn state_layers(contexts: &[ContextLayout]) -> Vec<Vec<StateField>> {
     contexts
         .iter()
-        .filter_map(|(_, backing)| match backing {
-            Backing::State(layers) => Some(layers.iter().cloned()),
-            _ => None,
-        })
-        .flatten()
+        .filter(|ctx| ctx.is_overwrite())
+        .flat_map(|ctx| ctx.fields.iter().cloned())
         .collect()
+}
+
+/// Whether `contexts` declares any content-keyed context.
+pub fn has_content(contexts: &[ContextLayout]) -> bool {
+    contexts.iter().any(ContextLayout::is_content)
 }
 
 #[cfg(test)]
 mod tests {
     use tensor::DType;
 
-    use super::StateField;
+    use super::*;
 
     /// A field's state is its elements' bytes; an element narrower than a byte has no byte count.
     #[test]
@@ -166,5 +240,45 @@ mod tests {
 
         assert_eq!(field(DType::BF16).bytes().unwrap(), 3 * 32 * 2);
         assert!(field(DType::F4).bytes().is_err());
+    }
+
+    #[test]
+    fn context_layout_supports_windows_and_multiple_contexts() {
+        let layouts = vec![
+            ContextLayout::appended_planes(
+                "kv_full",
+                0,
+                512,
+                AttentionPlanes {
+                    layers: 2,
+                    kv_heads: 4,
+                    head_dim: 64,
+                    index_keys: None,
+                },
+                None,
+            ),
+            ContextLayout::appended_planes(
+                "kv_window",
+                128,
+                512,
+                AttentionPlanes {
+                    layers: 2,
+                    kv_heads: 4,
+                    head_dim: 64,
+                    index_keys: None,
+                },
+                None,
+            ),
+            ContextLayout::overwritten("video_state", 1024, vec![vec![StateField {
+                name: "latent",
+                dtype: DType::F32,
+                dims: vec![16, 16],
+            }]]),
+            ContextLayout::content("vision", 256),
+        ];
+        assert_eq!(pages(&layouts), Some((2, 4, 64, None)));
+        assert_eq!(layouts[1].decl.window, 128);
+        assert_eq!(state_layers(&layouts).len(), 1);
+        assert!(has_content(&layouts));
     }
 }

@@ -217,6 +217,12 @@ pub(crate) struct StoreState {
     /// Named boundary fault that aborted the call in progress (`NoHandle`, `WrongInterface`,
     /// `ReadOnly`, `Aliased`, `Sealed`).
     pub(crate) fault: Option<Fault>,
+    /// Remaining wasm-only execution time for the active call in nanoseconds (`None` when
+    /// `deadline_ms == 0`). Host time spent inside base imports (reading checkpoint files, GPU
+    /// copies, collectives) is excluded per `specs/core.md` §4.2.
+    pub(crate) wasm_remaining_ns: Option<u64>,
+    /// Timestamp when control last entered wasm execution for the active call.
+    pub(crate) wasm_entered_at: Option<std::time::Instant>,
     pub(crate) limits: StoreLimits,
     pub(crate) observer: Option<Observer>,
 }
@@ -253,6 +259,8 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
         error: String::new(),
         panic: None,
         fault: None,
+        wasm_remaining_ns: None,
+        wasm_entered_at: None,
         limits: StoreLimitsBuilder::new()
             .memory_size(budget.memory)
             .memories(16)
@@ -262,10 +270,51 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
     };
     let mut store = Store::new(engine, state);
     store.limiter(|state| &mut state.limits);
-    store.epoch_deadline_trap();
-    store.call_hook(|_, hook| {
-        if matches!(hook, CallHook::CallingWasm | CallHook::CallingHost) {
-            CROSSINGS.set(CROSSINGS.get() + 1);
+    store.epoch_deadline_callback(|mut store| {
+        let state = store.data_mut();
+        if let Some(remaining_ns) = state.wasm_remaining_ns.as_mut() {
+            if let Some(entered) = state.wasm_entered_at.replace(std::time::Instant::now()) {
+                let elapsed = u64::try_from(entered.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                *remaining_ns = remaining_ns.saturating_sub(elapsed);
+            }
+            if *remaining_ns == 0 {
+                state.fault = Some(Fault::EpochTimeout);
+                return Err(wasmtime::Error::msg(Fault::EpochTimeout.to_string()));
+            }
+            let tick_ns = EPOCH_TICK_MS.saturating_mul(1_000_000).max(1);
+            let ticks = remaining_ns.div_ceil(tick_ns).max(1);
+            Ok(wasmtime::UpdateDeadline::Continue(ticks))
+        } else {
+            Ok(wasmtime::UpdateDeadline::Continue(u64::MAX / 2))
+        }
+    });
+    store.call_hook(|mut store, hook| {
+        match hook {
+            CallHook::CallingWasm | CallHook::ReturningFromHost => {
+                if matches!(hook, CallHook::CallingWasm) {
+                    CROSSINGS.set(CROSSINGS.get() + 1);
+                }
+                let state = store.data_mut();
+                if let Some(remaining_ns) = state.wasm_remaining_ns {
+                    if remaining_ns == 0 {
+                        state.fault = Some(Fault::EpochTimeout);
+                        return Err(wasmtime::Error::msg(Fault::EpochTimeout.to_string()));
+                    }
+                    state.wasm_entered_at = Some(std::time::Instant::now());
+                }
+            }
+            CallHook::CallingHost | CallHook::ReturningFromWasm => {
+                if matches!(hook, CallHook::CallingHost) {
+                    CROSSINGS.set(CROSSINGS.get() + 1);
+                }
+                let state = store.data_mut();
+                if let Some(entered) = state.wasm_entered_at.take()
+                    && let Some(remaining_ns) = state.wasm_remaining_ns.as_mut()
+                {
+                    let elapsed = u64::try_from(entered.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    *remaining_ns = remaining_ns.saturating_sub(elapsed);
+                }
+            }
         }
         Ok(())
     });
@@ -278,8 +327,16 @@ pub(crate) fn arm_budget(store: &mut Store<StoreState>, budget: Budget) -> Resul
         .set_fuel(budget.fuel)
         .map_err(|error| Error::Ended(format!("setting the call's fuel: {error}")))?;
     match budget.epoch_ticks() {
-        Some(ticks) => store.set_epoch_deadline(ticks),
-        None => store.set_epoch_deadline(u64::MAX / 2),
+        Some(ticks) => {
+            store.data_mut().wasm_remaining_ns = Some(budget.deadline_ms.saturating_mul(1_000_000));
+            store.data_mut().wasm_entered_at = None;
+            store.set_epoch_deadline(ticks);
+        }
+        None => {
+            store.data_mut().wasm_remaining_ns = None;
+            store.data_mut().wasm_entered_at = None;
+            store.set_epoch_deadline(u64::MAX / 2);
+        }
     }
     Ok(())
 }
@@ -710,30 +767,6 @@ fn compared_module(
     Ok(operators.compare(handles, key, arguments, &written))
 }
 
-/// Paired shadow-comparison launch of a base operator kernel.
-fn compared_base(
-    caller: &mut Caller<'_, StoreState>,
-    key: &str,
-    arguments: &[Argument],
-) -> std::result::Result<(), String> {
-    let written: Vec<u32> = arguments
-        .iter()
-        .filter_map(|arg| match arg {
-            Argument::Write(handle) => Some(*handle),
-            _ => None,
-        })
-        .collect();
-    let (handles, operators) = caller.data_mut().objects.handles_and_operators();
-    let Some(operators) = operators else {
-        return Err(format!("no kernel covers `{key}`"));
-    };
-    operators.lend(handles, &written)?;
-    let candidate = operators.call(handles, key, arguments).map(drop);
-    let restored = operators.restore(handles, &written);
-    candidate.and(restored)?;
-    operators.compare(handles, key, arguments, &written)
-}
-
 /// Links the 6 unified `uniserve` boundary imports (`register`, `object`, `call`, `error`,
 /// `panic`, `probe`) onto `linker`.
 pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
@@ -858,60 +891,9 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                         .objects
                         .operators_mut()
                         .map_or(Ok(()), |operators| operators.end_call(&key, &path));
-                    (path, true, result.and(ended))
+                    (path, entry.origin == Origin::Deployment, result.and(ended))
                 }
-                None => {
-                    let compares = outputs.is_empty()
-                        && caller
-                            .data_mut()
-                            .objects
-                            .operators_mut()
-                            .is_some_and(|operators| operators.compares(&key));
-                    if compares {
-                        let result = compared_base(&mut caller, &key, &arguments);
-                        let span = Span {
-                            interface: "Kernel".to_owned(),
-                            key,
-                            method: 0,
-                            module: false,
-                            start,
-                            end: Clock::now(),
-                        };
-                        observe(caller.data_mut(), &span);
-                        return Ok(match result {
-                            Ok(()) => abi::OK,
-                            Err(error) => failed(&mut caller, error),
-                        });
-                    }
-
-                    let call_result = {
-                        let (handles, operators) = caller.data_mut().objects.handles_and_operators();
-                        match operators {
-                            Some(operators) => operators.call(handles, &key, &arguments),
-                            None => Err(format!("no kernel covers `{key}`")),
-                        }
-                    };
-                    let result = match call_result {
-                        Ok(handles) if handles.len() == outputs.len() => {
-                            let memory = caller_memory(&mut caller)?;
-                            for (address, handle) in outputs.iter().zip(handles) {
-                                memory.write(
-                                    &mut caller,
-                                    *address as usize,
-                                    &handle.to_le_bytes(),
-                                )?;
-                            }
-                            Ok(())
-                        }
-                        Ok(handles) => Err(format!(
-                            "the kernel at `{key}` made {} tensors for {} outputs",
-                            handles.len(),
-                            outputs.len()
-                        )),
-                        Err(error) => Err(error),
-                    };
-                    (key, false, result)
-                }
+                None => (key.clone(), false, Err(format!("no kernel covers `{key}`"))),
             };
 
             let span = Span {

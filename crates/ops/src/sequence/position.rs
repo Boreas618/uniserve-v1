@@ -55,7 +55,7 @@ pub struct Args {
 pub struct PositionInterpolate;
 
 impl Op for PositionInterpolate {
-    const NAME: &'static str = proto::module::operator::POSITION_INTERPOLATE;
+    const NAME: &'static str = "position_interpolate";
 
     type Args<'a> = Args;
 }

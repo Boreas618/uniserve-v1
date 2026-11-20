@@ -75,6 +75,12 @@ impl Tensor {
         Self { id }
     }
 
+    /// Reconstructs a borrowed tensor handle for custom cross-instance `Op::launch_listed`
+    /// implementations (caller must wrap in `ManuallyDrop` so the handle is not released).
+    pub fn from_handle_raw(id: u32) -> Self {
+        Self { id }
+    }
+
     /// The handle the base names the tensor by.
     pub fn handle(&self) -> u32 {
         self.id
@@ -91,9 +97,24 @@ impl Tensor {
         base::tensor_shape(self.id)
     }
 
+    /// The element strides along each axis of this view.
+    pub fn strides(&self) -> Vec<usize> {
+        base::tensor_strides(self.id)
+    }
+
+    /// The element offset into the underlying storage where this view starts.
+    pub fn offset(&self) -> usize {
+        base::tensor_offset(self.id)
+    }
+
     /// The tensor's element type.
     pub fn dtype(&self) -> DType {
         base::tensor_dtype(self.id)
+    }
+
+    /// Raw little-endian bytes of a host-resident tensor.
+    pub fn read_bytes(&self) -> Result<Vec<u8>> {
+        base::tensor_read_bytes(self.id)
     }
 
     /// The extent of the first axis: the tokens of a batch's hidden states.
@@ -183,6 +204,35 @@ impl Tensor {
     /// A range beyond the axis.
     pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
         base::tensor_narrow(self.id, axis, start, len).map(Self::from_handle)
+    }
+
+    /// The tensor with axes `first` and `second` swapped, as a view.
+    pub fn transpose(&self, first: usize, second: usize) -> Result<Self> {
+        base::tensor_transpose(self.id, first, second).map(Self::from_handle)
+    }
+
+    /// The tensor with its axes reordered to `dims`, as a view.
+    pub fn permute(&self, dims: &[usize]) -> Result<Self> {
+        base::tensor_permute(self.id, dims).map(Self::from_handle)
+    }
+
+    /// The tensor broadcast to `shape`, as a zero-stride view (`Tensor.expand`).
+    pub fn broadcast_as(&self, shape: &[usize]) -> Result<Self> {
+        base::tensor_broadcast_as(self.id, shape).map(Self::from_handle)
+    }
+
+    /// The tensor's bytes reinterpreted as elements of `dtype`, as a view.
+    pub fn view_as(&self, dtype: DType) -> Result<Self> {
+        base::tensor_view_as(self.id, dtype).map(Self::from_handle)
+    }
+
+    /// The axes from `axis` onward folded into one, as a view.
+    pub fn flatten_from(&self, axis: usize) -> Result<Self> {
+        let shape = self.shape();
+        let split = axis.min(shape.len());
+        let mut folded = shape[..split].to_vec();
+        folded.push(shape[split..].iter().product());
+        self.reshape(&folded)
     }
 }
 

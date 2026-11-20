@@ -60,7 +60,7 @@ pub struct Args {
 pub struct DynamicScale;
 
 impl Op for DynamicScale {
-    const NAME: &'static str = proto::module::operator::DYNAMIC_SCALE;
+    const NAME: &'static str = "dynamic_scale";
 
     type Args<'a> = Args;
 }

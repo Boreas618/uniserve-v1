@@ -86,11 +86,12 @@ pub enum StagedModule {
         bytes: Vec<u8>,
         metadata: crate::kernel::CubinMetadata,
     },
-    /// A native shared library (`module.so`) and its directory (passed to [`LOAD_ENTRY`] if
-    /// exported).
+    /// A native shared library (`module.so`), its optional `metadata.json` for positional
+    /// `launch`, and its directory (passed to [`LOAD_ENTRY`] if exported).
     Native {
         directory: std::path::PathBuf,
         library: std::path::PathBuf,
+        metadata: Option<crate::kernel::NativeMetadata>,
     },
 }
 
@@ -102,9 +103,18 @@ pub enum StagedModule {
 pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
     let library = directory.join("module.so");
     if library.is_file() {
+        let meta_path = directory.join("metadata.json");
+        let metadata = if meta_path.is_file() {
+            let bytes = std::fs::read(&meta_path)
+                .map_err(|error| Error::Metadata(format!("{}: {error}", meta_path.display())))?;
+            Some(crate::kernel::NativeMetadata::parse(&bytes)?)
+        } else {
+            None
+        };
         return Ok(StagedModule::Native {
             directory: directory.to_path_buf(),
             library,
+            metadata,
         });
     }
     let read = |name: &str| {
@@ -125,9 +135,16 @@ pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
 /// A driver or native-library refusal.
 pub fn load_staged(device: &platform::Device, staged: &StagedModule) -> Result<Image> {
     match staged {
-        StagedModule::Native { directory, library } => {
+        StagedModule::Native {
+            directory,
+            library,
+            metadata,
+        } => {
             let opened = platform::NativeLibrary::open(library)?;
-            let image = Image::load_native(opened, LAUNCH_ENTRY)?;
+            let entry = metadata
+                .as_ref()
+                .map_or(LAUNCH_ENTRY, |meta| meta.name.as_str());
+            let image = Image::load_native_with_metadata(opened, entry, metadata.clone())?;
             // SAFETY: a native module's load entry has the signature every load entry has; probing
             // for it reads the library's symbol table and calls nothing.
             if unsafe { image.native_symbol::<crate::kernel::Entry>(LOAD_ENTRY) }.is_ok() {
@@ -200,8 +217,14 @@ where
             )));
         }
     };
-    if let Some(reached) = state.reached.as_mut() {
+    if let Some(reached) = state.reached.last_mut() {
         reached.push(key.clone());
+    } else if state.launches.is_some() {
+        let range = crate::base::path(&state.paths);
+        let entry = format!("launch module {}", key.as_str());
+        if let Some(launches) = state.launches.as_mut() {
+            launches.push((Cow::Borrowed("launch"), entry, range, 0));
+        }
     }
     drop(state);
     remember(&key, source, constants);
@@ -340,12 +363,7 @@ pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> R
                 // declares, laid out as the module's header states it.
                 unsafe { image.native_raw(pointer, &**call, stream) }
             }
-            _ => Err(Error::KernelForm {
-                operator: "launch",
-                kernel: image.name().to_owned(),
-                expected: "cubin",
-                actual: "native",
-            }),
+            positional => image.native_positional(positional, Some(stream)),
         },
     }
 }
@@ -419,7 +437,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     };
 
     if recording {
-        context.state().reached = Some(Vec::new());
+        context.state().reached.push(Vec::new());
     }
     let launched = kernel.launch(arguments).map_err(refused);
     if recording {
@@ -432,7 +450,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
                 shadow.unwrap_or(0),
             );
         } else {
-            context.state().reached = None;
+            let _ = context.state().reached.pop();
         }
     }
     launched?;
@@ -464,7 +482,7 @@ pub fn begin_call(key: &str) -> Result<()> {
         let mut state = context.state();
         let recording = state.launches.is_some();
         if recording {
-            state.reached = Some(Vec::new());
+            state.reached.push(Vec::new());
         }
         (state.profiler.clone(), recording)
     };
@@ -542,7 +560,7 @@ fn record(
     shadow: u64,
 ) {
     let mut state = context.state();
-    let reached = state.reached.take().unwrap_or_default();
+    let reached = state.reached.pop().unwrap_or_default();
     let range = crate::base::path(&state.paths);
 
     let mut entry = format!("{path} {identity}");

@@ -47,7 +47,7 @@ pub struct FramePadArgs {
 pub struct FramePad;
 
 impl Op for FramePad {
-    const NAME: &'static str = proto::module::operator::FRAME_PAD;
+    const NAME: &'static str = "frame_pad";
 
     type Args<'a> = FramePadArgs;
 }
@@ -73,7 +73,7 @@ pub struct FrameMomentsArgs {
 pub struct FrameMoments;
 
 impl Op for FrameMoments {
-    const NAME: &'static str = proto::module::operator::FRAME_MOMENTS;
+    const NAME: &'static str = "frame_moments";
 
     type Args<'a> = FrameMomentsArgs;
 }
@@ -115,7 +115,7 @@ pub struct FrameNormPadArgs {
 pub struct FrameNormPad;
 
 impl Op for FrameNormPad {
-    const NAME: &'static str = proto::module::operator::FRAME_NORM_PAD;
+    const NAME: &'static str = "frame_norm_pad";
 
     type Args<'a> = FrameNormPadArgs;
 }

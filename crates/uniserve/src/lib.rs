@@ -5,22 +5,17 @@
 //! packages it is composed of. The base builds the deployment into one WebAssembly module and
 //! runs `main` once in each instance of it.
 //!
-//! This crate holds what every package is written against:
+//! This crate holds only mechanism, standard interfaces, and the boundary ABI (`specs/core.md`
+//! §7):
 //!
-//! - the one mechanism of the core, [`interface`]: a trait is an interface, an implementation is
-//!   registered under a key, and every call to it goes through the base;
-//! - the standard interfaces: [`model::Model`], [`schedule::Schedule`], [`runner::Runner`] and
-//!   [`handler::Handler`], which the base's loop calls, and [`video::Video`], which a video
-//!   model states its pipeline and the rules of its requests through; [`probe::Probe`] and
-//!   [`controller::Controller`], which the core's two actions on packages call; and
-//!   [`ops::Kernel`] and [`handler::Processor`], which packages call;
-//! - the calls a package makes to the base: [`compute`] and [`stats`];
-//! - the layer library models are written with: [`tensor`], [`ops`] and [`nn`].
+//! - the one mechanism of the core, [`interface`], and operator/kernel dispatch, [`kernel`];
+//! - the standard interfaces: [`tier::Tier`], [`model::Model`], [`handler::Handler`],
+//!   [`schedule::Schedule`], [`runner::Runner`], [`controller::Controller`], [`probe::Probe`],
+//!   [`kv::KvPolicy`], and [`speculative::Accept`];
+//! - the calls a package makes to the base: [`checkpoint`], [`compute`], [`stats`], [`tensor`],
+//!   and [`mesh`].
 //!
-//! Everything the base provides is reached through [`base`], whose functions are the imports of
-//! a package's module; [`abi`] states their byte layout and the exports the base calls a
-//! package through. Natively (outside a module) this crate holds the types the base and its
-//! packages share, and a call to the base fails with [`Error`].
+//! Numerical operators and neural network layers live in the independent `layers` crate.
 
 // The handles of base objects (a checkpoint, a compiled module, a graph, a series) are read by
 // the base functions, which exist inside a module only.
@@ -30,10 +25,9 @@ extern crate self as uniserve;
 
 pub mod abi;
 pub mod base;
+pub mod kernel;
 pub mod mesh;
-pub mod nn;
 pub mod objects;
-pub mod ops;
 pub mod prelude;
 pub mod register;
 pub mod request;
@@ -132,7 +126,7 @@ pub mod time {
 }
 
 pub use runtime::{
-    checkpoint, compute, context, controller, handler, kv, model, probe, runner, speculative, video,
+    checkpoint, compute, context, controller, handler, kv, model, probe, runner, speculative, tier,
 };
 pub use wire::{interface, options, phase};
 

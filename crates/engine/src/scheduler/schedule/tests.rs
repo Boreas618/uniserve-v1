@@ -1,10 +1,10 @@
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::batch::Phase;
-use crate::batch::cache::CacheGroupKind;
+use crate::batch::cache::ContextPolicy;
 use proto::config::{KvCacheConfig, WorkerGroupRole};
 use proto::request::{GenerationFeatures, GenerationLimits, GenerationRequest, RequestId};
-use storage::runtime::{self, Completion, OwnerId, Tier};
+use storage::runtime::{self, Completion, OwnerId, Medium};
 
 use super::super::tests::{A, Bench, KV, OWNER_A, bench, key};
 use super::super::{Blocks, Output, Request, RequestStatus};
@@ -33,11 +33,14 @@ fn tokens(id: u64, prompt: &[u32], max: usize) -> GenerationRequest {
     }
 }
 
-/// Group `index` of the bench runs `phases` under `role`.
-fn serve(bench: &mut Bench, index: usize, role: WorkerGroupRole, phases: &[Phase]) {
+/// Group `index` of the bench runs `functions` under `role`.
+fn serve(bench: &mut Bench, index: usize, role: WorkerGroupRole, functions: &[&str]) {
     let group = &mut bench.scheduler.groups[index];
     group.config.role = role;
-    group.capacity.phases = phases.iter().map(|phase| 1 << phase.index()).sum();
+    group.capacity.functions = functions
+        .iter()
+        .map(|name| ((*name).to_owned(), group.capacity.slots))
+        .collect();
 }
 
 /// Request 1 of the bench, attached to group A, running with its prefill placed there.
@@ -47,7 +50,7 @@ fn running(bench: &mut Bench) -> RequestId {
     let request = bench.scheduler.requests.get_mut(&id).unwrap();
     request.status = RequestStatus::Running;
     request.queued = false;
-    request.placement[Phase::Prefill.index()] = Some(A);
+    request.placement.insert("prefill".to_owned(), A);
     bench.scheduler.running.push(id);
     id
 }
@@ -63,36 +66,36 @@ fn a_call_takes_its_tokens_and_one_call_from_the_step() {
     let mut request = Request::new(tokens(1, &[1; 20], 4).into(), 1, Instant::now(), WINDOW, 0);
 
     let mut budget = (100, 3);
-    let charge = |request: &Request, phase, asked, budget: &mut (u32, usize)| {
-        scheduler.charge(request, phase, asked, budget)
+    let charge = |request: &Request, function, asked, budget: &mut (u32, usize)| {
+        scheduler.charge(request, function, asked, budget)
     };
-    assert_eq!(charge(&request, Phase::Prefill, 0, &mut budget), Some(8));
-    assert_eq!(charge(&request, Phase::Prefill, 5, &mut budget), Some(5));
-    assert_eq!(charge(&request, Phase::Prefill, 50, &mut budget), Some(8));
+    assert_eq!(charge(&request, "prefill", 0, &mut budget), Some(8));
+    assert_eq!(charge(&request, "prefill", 5, &mut budget), Some(5));
+    assert_eq!(charge(&request, "prefill", 50, &mut budget), Some(8));
     assert_eq!(budget, (79, 0));
     assert_eq!(
-        charge(&request, Phase::Decode, 0, &mut budget),
+        charge(&request, "decode", 0, &mut budget),
         None,
         "no call left"
     );
 
     let mut budget = (6, 4);
-    assert_eq!(charge(&request, Phase::Prefill, 0, &mut budget), Some(6));
+    assert_eq!(charge(&request, "prefill", 0, &mut budget), Some(6));
     request.num_computed_tokens = 17;
     let mut budget = (100, 4);
     assert_eq!(
-        charge(&request, Phase::Prefill, 0, &mut budget),
+        charge(&request, "prefill", 0, &mut budget),
         Some(3),
         "the prompt left"
     );
-    assert_eq!(charge(&request, Phase::Decode, 0, &mut budget), Some(1));
-    assert_eq!(charge(&request, Phase::Mux, 0, &mut budget), Some(0));
+    assert_eq!(charge(&request, "decode", 0, &mut budget), Some(1));
+    assert_eq!(charge(&request, "encode_image", 0, &mut budget), Some(0));
     assert_eq!(budget, (96, 1));
 
     let mut budget = (0, 4);
-    assert_eq!(charge(&request, Phase::Prefill, 0, &mut budget), None);
+    assert_eq!(charge(&request, "prefill", 0, &mut budget), None);
     assert_eq!(
-        charge(&request, Phase::Mux, 0, &mut budget),
+        charge(&request, "encode_image", 0, &mut budget),
         Some(0),
         "a budget of 0"
     );
@@ -146,32 +149,27 @@ fn a_resumed_request_waits_ahead_of_new_requests() {
 #[test]
 fn a_token_request_is_placed_by_the_roles_of_the_groups() {
     let mut bench = bench(1024);
-    serve(
-        &mut bench,
-        0,
-        WorkerGroupRole::Model,
-        &[Phase::Prefill, Phase::Decode],
-    );
+    serve(&mut bench, 0, WorkerGroupRole::Model, &["prefill", "decode"]);
     let scheduler = &mut bench.scheduler;
     let place = |scheduler: &mut super::Scheduler, id: u64| {
         let request = Request::new(tokens(id, &[1, 2], 4).into(), 1, Instant::now(), WINDOW, 0);
         scheduler.requests.insert(RequestId(id), request);
         let placed = scheduler.place(RequestId(id), None);
-        (placed, scheduler.requests[&RequestId(id)].placement)
+        (placed, scheduler.requests[&RequestId(id)].placement.clone())
     };
 
     let (placed, placement) = place(scheduler, 1);
     assert!(placed);
-    assert_eq!(placement[Phase::Prefill.index()], Some(A));
-    assert_eq!(placement[Phase::Decode.index()], Some(A));
+    assert_eq!(placement.get("prefill").copied(), Some(A));
+    assert_eq!(placement.get("decode").copied(), Some(A));
     assert_eq!(scheduler.groups[0].occupancy.requests(), 1);
 
-    serve(&mut bench, 0, WorkerGroupRole::Model, &[Phase::Prefill]);
-    serve(&mut bench, 1, WorkerGroupRole::Experts, &[Phase::Decode]);
+    serve(&mut bench, 0, WorkerGroupRole::Model, &["prefill"]);
+    serve(&mut bench, 1, WorkerGroupRole::Experts, &["decode"]);
     let scheduler = &mut bench.scheduler;
     let (placed, placement) = place(scheduler, 2);
     assert!(!placed);
-    assert_eq!(placement, [None; Phase::COUNT]);
+    assert!(placement.is_empty());
     assert_eq!(scheduler.groups[0].occupancy.requests(), 1);
 }
 
@@ -181,7 +179,7 @@ fn a_token_request_is_placed_by_the_roles_of_the_groups() {
 #[test]
 fn draft_tables_are_given_up_fewest_tokens_left_first() {
     let mut bench = bench(1024);
-    bench.scheduler.groups[0].capacity.cache_groups = vec![(CacheGroupKind::Draft, 16)];
+    bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::optional_lookahead(), 16)];
     let first = running(&mut bench);
     let scheduler = &mut bench.scheduler;
     let table = |end| Blocks {
@@ -229,9 +227,19 @@ fn draft_tables_are_given_up_fewest_tokens_left_first() {
     );
 
     // Request 1 has a call in flight: it keeps its table, and the shortage stays.
-    scheduler.requests.get_mut(&first).unwrap().scheduled[Phase::Decode.index()] = 1;
+    scheduler
+        .requests
+        .get_mut(&first)
+        .unwrap()
+        .scheduled
+        .insert("decode".to_owned(), 1);
     assert_eq!(scheduler.give_up_drafts(0, 2), 2);
-    scheduler.requests.get_mut(&first).unwrap().completed[Phase::Decode.index()] = 1;
+    scheduler
+        .requests
+        .get_mut(&first)
+        .unwrap()
+        .completed
+        .insert("decode".to_owned(), 1);
     assert_eq!(scheduler.give_up_drafts(0, 5), 2);
     let stamps: Vec<_> = bench
         .stamps()
@@ -246,27 +254,29 @@ fn draft_tables_are_given_up_fewest_tokens_left_first() {
 /// one of drafts runs them as verifications and refills again, on the same group.
 #[test]
 fn a_generation_of_no_drafts_gives_up_the_draft_tables_and_decodes() {
-    let bit = |phase: Phase| 1_u32 << phase.index();
-    let verifying = bit(Phase::Prefill) | bit(Phase::Verify) | bit(Phase::Refill);
-    let decoding = bit(Phase::Prefill) | bit(Phase::Decode) | bit(Phase::Refill);
-    let limits = |draft_tokens, phases| super::super::GraphLimits {
+    let functions = |names: &[&str]| -> BTreeMap<String, u32> {
+        names.iter().map(|name| ((*name).to_owned(), 16)).collect()
+    };
+    let verifying = functions(&["prefill", "verify", "refill"]);
+    let decoding = functions(&["prefill", "decode", "refill"]);
+    let limits = |draft_tokens, functions: &BTreeMap<String, u32>| super::super::GraphLimits {
         config: proto::config::SchedulerConfig {
             draft_tokens,
             ..proto::config::SchedulerConfig::default()
         },
         buckets: Vec::new(),
-        phases: vec![(A, phases)],
+        functions: vec![(A, functions.clone())],
         max_logprobs: 0,
     };
 
     let mut bench = bench(1024);
-    bench.scheduler.groups[0].capacity.cache_groups = vec![(CacheGroupKind::Draft, 16)];
-    bench.scheduler.groups[0].capacity.phases = verifying;
+    bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::optional_lookahead(), 16)];
+    bench.scheduler.groups[0].capacity.functions = verifying.clone();
     bench.scheduler.config.draft_tokens = 2;
     let id = running(&mut bench);
     let request = bench.scheduler.requests.get_mut(&id).unwrap();
-    request.placement[Phase::Verify.index()] = Some(A);
-    request.placement[Phase::Refill.index()] = Some(A);
+    request.placement.insert("verify".to_owned(), A);
+    request.placement.insert("refill".to_owned(), A);
     request.blocks[usize::from(KV)] = Blocks {
         first: 0,
         shared: 0,
@@ -275,16 +285,16 @@ fn a_generation_of_no_drafts_gives_up_the_draft_tables_and_decodes() {
     };
     request.num_draft_tokens = 32;
 
-    bench.scheduler.set_graphs(&limits(0, decoding));
+    bench.scheduler.set_graphs(&limits(0, &decoding));
     let scheduler = &bench.scheduler;
     assert_eq!(scheduler.config.draft_tokens, 0);
-    assert!(scheduler.groups[0].serves(Phase::Decode));
-    assert!(!scheduler.groups[0].serves(Phase::Verify));
+    assert!(scheduler.groups[0].serves("decode"));
+    assert!(!scheduler.groups[0].serves("verify"));
     let request = &scheduler.requests[&id];
     assert_eq!(request.blocks[usize::from(KV)], Blocks::default());
     assert_eq!(request.num_draft_tokens, 0);
-    assert_eq!(request.placement[Phase::Decode.index()], Some(A));
-    assert_eq!(request.placement[Phase::Verify.index()], None);
+    assert_eq!(request.placement.get("decode").copied(), Some(A));
+    assert_eq!(request.placement.get("verify").copied(), None);
     let release = runtime::Request::Release {
         owner: OWNER_A,
         class: KV,
@@ -300,11 +310,11 @@ fn a_generation_of_no_drafts_gives_up_the_draft_tables_and_decodes() {
     assert_eq!(stamps, [(A, release)]);
 
     // Drafts again: the request verifies and refills on the same group.
-    bench.scheduler.set_graphs(&limits(2, verifying));
+    bench.scheduler.set_graphs(&limits(2, &verifying));
     let request = &bench.scheduler.requests[&id];
-    assert_eq!(request.placement[Phase::Verify.index()], Some(A));
-    assert_eq!(request.placement[Phase::Decode.index()], None);
-    assert_eq!(request.placement[Phase::Refill.index()], Some(A));
+    assert_eq!(request.placement.get("verify").copied(), Some(A));
+    assert_eq!(request.placement.get("decode").copied(), None);
+    assert_eq!(request.placement.get("refill").copied(), Some(A));
     assert_eq!(bench.scheduler.config.draft_tokens, 2);
 }
 
@@ -315,7 +325,7 @@ fn a_generation_of_no_drafts_gives_up_the_draft_tables_and_decodes() {
 #[test]
 fn headroom_leaves_the_units_a_short_request_waits_for() {
     let mut bench = bench(1024);
-    bench.scheduler.groups[0].capacity.cache_groups = vec![(CacheGroupKind::Full, 4)];
+    bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::append(), 4)];
     let first = running(&mut bench);
     let scheduler = &mut bench.scheduler;
     let table = |end| Blocks {
@@ -374,7 +384,7 @@ fn a_group_with_a_copy_to_run_is_sent_an_empty_batch() {
 
     let batches = bench.scheduler.schedule();
     assert_eq!(batches.len(), 1);
-    assert_eq!((batches[0].group, batches[0].phase), (A, Phase::Prefill));
+    assert_eq!((batches[0].group, batches[0].function.as_ref()), (A, "prefill"));
     assert!(batches[0].requests.is_empty());
 
     bench.scheduler.groups[0].occupancy.set_in_flight(1);
@@ -425,8 +435,8 @@ fn a_copy_past_its_bound_is_given_up_through_its_group() {
 fn copying() -> (Bench, runtime::RequestId) {
     let mut bench = bench(4096);
     for index in [0, 1] {
-        let phases = [Phase::Prefill, Phase::Decode];
-        serve(&mut bench, index, WorkerGroupRole::Model, &phases);
+        let functions = ["prefill", "decode"];
+        serve(&mut bench, index, WorkerGroupRole::Model, &functions);
     }
     bench.attach(&[(A, OWNER_A, 3)]);
     bench.scheduler.submit(runtime::Request::Load {
@@ -509,7 +519,7 @@ fn a_block_offloaded_is_stored_once_until_its_store_is_responded() {
     let store = runtime::Request::Store {
         group: A,
         keys: vec![key(1)],
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     let written = |bench: &mut Bench| -> Vec<runtime::Request> {
         bench.scheduler.post().unwrap();
@@ -551,7 +561,7 @@ fn a_block_whose_store_stored_nothing_is_offered_again_once_its_host_region_stor
     let store = runtime::Request::Store {
         group: A,
         keys: vec![key(1)],
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
 
     // The host region has no room for it.

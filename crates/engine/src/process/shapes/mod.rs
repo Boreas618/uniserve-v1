@@ -13,6 +13,7 @@
 //! generation of other options switches every scheduler to its bounds and a rollback back to
 //! the serving ones (`crate::process::generation`); the control thread's copy follows each.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -22,8 +23,7 @@ use proto::request::GenerationLimits;
 use storage::runtime::GroupId;
 
 use super::ranks::graph_buckets;
-use crate::batch::capacity::variants;
-use crate::batch::{Capacity, Phase, Shape};
+use crate::batch::{Capacity, Shape};
 use crate::runner::GraphOptions;
 use crate::scheduler::GraphLimits;
 use crate::scheduler::{Ceilings, ceilings};
@@ -72,9 +72,9 @@ impl Bounds {
             .iter()
             .map(|(group, capacity)| (*group, capacity.buckets.clone()))
             .collect();
-        let phases = capacities
+        let functions = capacities
             .iter()
-            .map(|(group, capacity)| (*group, capacity.phases))
+            .map(|(group, capacity)| (*group, capacity.functions.clone()))
             .collect();
         let max_logprobs = limits.max_logprobs;
         Self {
@@ -84,18 +84,12 @@ impl Bounds {
             scheduling: Arc::new(GraphLimits {
                 config: scheduling,
                 buckets,
-                phases,
+                functions,
                 max_logprobs,
             }),
         }
     }
 
-    /// These bounds, of an engine of `config`, under `options`, the runners' options of a
-    /// generation of other graph options: every group that serves token phases states the
-    /// shapes of the options' buckets with their drafts, the ceilings and the generation limits
-    /// follow from them, `max_logprobs` candidates are what a request may ask for, and the
-    /// schedulers are configured with the options' drafts, the batched tokens the new ceilings
-    /// leave and the new graph tiers.
     pub(crate) fn under(
         &self,
         config: &EngineConfig,
@@ -103,7 +97,7 @@ impl Bounds {
         max_logprobs: u32,
     ) -> Self {
         let drafted = options.buckets.with_drafts(options.drafts);
-        let phases = drafted.phases();
+        let functions = drafted.functions();
         let shapes: Vec<Shape> = drafted
             .iter()
             .filter(|bucket| batched(bucket))
@@ -115,14 +109,15 @@ impl Bounds {
             .map(|(group, capacity)| {
                 let mut capacity = capacity.clone();
                 if capacity.buckets.iter().any(token_shape) {
-                    capacity.phases = token_phases(capacity.phases, &phases);
+                    capacity.functions =
+                        token_functions(&capacity.functions, &functions, capacity.slots.max(1));
                     let mut buckets = shapes.clone();
                     buckets.extend(
                         capacity
                             .buckets
                             .iter()
                             .filter(|shape| !token_shape(shape))
-                            .copied(),
+                            .cloned(),
                     );
                     capacity.buckets = buckets;
                 }
@@ -156,9 +151,9 @@ impl Bounds {
                     .iter()
                     .map(|(group, capacity)| (*group, capacity.buckets.clone()))
                     .collect(),
-                phases: capacities
+                functions: capacities
                     .iter()
-                    .map(|(group, capacity)| (*group, capacity.phases))
+                    .map(|(group, capacity)| (*group, capacity.functions.clone()))
                     .collect(),
                 max_logprobs,
             }),
@@ -169,41 +164,41 @@ impl Bounds {
     }
 }
 
-/// The phases a group that served `served` (bit [`Phase::index`] per phase) serves once its
-/// token phases are those its workers' buckets under a generation's options serve, `phases`
-/// (`Buckets::phases`): drafts make its decodes verifications and none make them decodes again,
-/// a group whose runners refill serves refills under any drafts, and one whose model keeps a
-/// recurrent state serves none (`CausalLmRunner::served_phases`), and every other phase stays.
-fn token_phases(served: u32, phases: &[Phase]) -> u32 {
-    let bit = |phase: Phase| 1_u32 << phase.index();
-    let tokens = [Phase::Prefill, Phase::Decode, Phase::Verify, Phase::Refill];
-    let refills = served & bit(Phase::Refill) != 0;
+/// The functions a group that served `served` serves once its token functions are replaced by
+/// `functions` (`Buckets::functions`): drafts make its decodes verifications and none make them
+/// decodes again, a group whose runners refill serves refills under any drafts, and one whose
+/// model keeps a recurrent state serves none (`StepRunner::served_functions`), while every other
+/// function stays.
+fn token_functions(
+    served: &BTreeMap<String, u32>,
+    functions: &[String],
+    rows: u32,
+) -> BTreeMap<String, u32> {
+    const TOKENS: [&str; 4] = ["prefill", "decode", "verify", "refill"];
+    let refills = served.contains_key("refill");
 
-    let mut stated = tokens
-        .iter()
-        .fold(served, |stated, phase| stated & !bit(*phase));
-    for phase in phases {
-        if tokens.contains(phase) && (*phase != Phase::Refill || refills) {
-            stated |= bit(*phase);
+    let mut stated = served.clone();
+    for token in TOKENS {
+        stated.remove(token);
+    }
+    for function in functions {
+        if TOKENS.contains(&function.as_str()) && (function != "refill" || refills) {
+            stated.insert(function.clone(), rows);
         }
     }
     stated
 }
 
-/// Whether a batch of a token phase is formed against `shape`: a prefill's, a decode's or a
+/// Whether a batch of a token function is formed against `shape`: a prefill's, a decode's or a
 /// verification's.
 fn token_shape(shape: &Shape) -> bool {
-    [Phase::Prefill, Phase::Decode, Phase::Verify]
-        .iter()
-        .any(|phase| variants(*phase).contains(&shape.variant))
+    matches!(shape.function.as_ref(), "prefill" | "decode" | "verify")
 }
 
 /// Whether a batch is formed against `bucket`: a drafter's bucket and an expert join serve no
-/// phase, and no batch states them.
+/// scheduled function, and no batch states them.
 fn batched(bucket: &crate::runner::buckets::Bucket) -> bool {
-    Phase::ALL
-        .iter()
-        .any(|phase| variants(*phase).contains(&bucket.variant))
+    !matches!(bucket.function.as_ref(), "draft" | "expert_join")
 }
 
 /// The tokens one scheduling step holds (`SchedulerConfig::max_num_batched_tokens`, SD §7.1): the
@@ -242,13 +237,11 @@ pub(crate) fn lowered(
     let mut limits = configured;
     let tokens = ceilings.tokens;
 
-    // The grid tokens and the feature bytes a group of the kind that computes `phase` holds;
-    // nothing when no group does.
-    let held = |phase: Phase, grid: u32, bytes: u64| -> (u32, u64) {
+    let held = |function: &str, grid: u32, bytes: u64| -> (u32, u64) {
         let rows = capacities
             .iter()
             .map(|(_, capacity)| capacity)
-            .filter(|capacity| capacity.serves(phase))
+            .filter(|capacity| capacity.serves(function))
             .map(|capacity| u64::from(capacity.feature_bytes))
             .max();
         match rows {
@@ -260,18 +253,18 @@ pub(crate) fn lowered(
         }
     };
     (limits.max_vit_grid_tokens, limits.max_vision_feature_bytes) = held(
-        Phase::VisionEncode,
+        "encode_image",
         limits.max_vit_grid_tokens,
         limits.max_vision_feature_bytes,
     );
     (limits.max_vae_grid_tokens, limits.max_latent_feature_bytes) = held(
-        Phase::LatentEncode,
+        "encode_latent",
         limits.max_vae_grid_tokens,
         limits.max_latent_feature_bytes,
     );
 
     let encodes = capacities.iter().any(|(_, capacity)| {
-        capacity.serves(Phase::VisionEncode) || capacity.serves(Phase::LatentEncode)
+        capacity.serves("encode_image") || capacity.serves("encode_latent")
     });
     if !encodes {
         limits.encoder_cache_entries = 0;

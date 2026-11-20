@@ -11,11 +11,30 @@
 
 use std::sync::Mutex;
 
-use platform::Event;
+use platform::{Event, EventFlags};
 use service::lock;
 
 /// The issues whose events have not both completed yet, as `(start, end)`, oldest first.
 static PENDING: Mutex<Vec<(Event, Event)>> = Mutex::new(Vec::new());
+
+/// Completed timing event pairs kept for reuse so frequent host-tier transfers do not churn
+/// `cuEventCreate` / `cuEventDestroy` on the hot step path.
+static RECYCLED: Mutex<Vec<(Event, Event)>> = Mutex::new(Vec::new());
+
+/// Cap on cached event pairs to keep driver handle count bounded.
+const MAX_RECYCLED: usize = 32;
+
+/// Returns a timing `(start, end)` event pair, reusing a completed pair when available.
+pub(crate) fn take_pair() -> (Event, Event) {
+    if let Some(pair) = lock(&RECYCLED).pop() {
+        return pair;
+    }
+    let timing = EventFlags {
+        timing: true,
+        ..EventFlags::default()
+    };
+    (Event::new(timing), Event::new(timing))
+}
 
 /// Counts the copies between `start` and `end`, two timing events recorded on one copy stream
 /// before and after them, once both completed.
@@ -27,23 +46,40 @@ pub(crate) fn record(start: Event, end: Event) {
 /// an issue still running stays for a later take. Never waits for the device. An issue whose
 /// time cannot be read (a device fault) is logged and dropped.
 pub(crate) fn take_us() -> u64 {
-    let mut pending = lock(&PENDING);
+    let pending = std::mem::take(&mut *lock(&PENDING));
+    let mut still_pending = Vec::new();
+    let mut recycled = Vec::new();
     let mut total_ms = 0.0_f64;
-    pending.retain(|(start, end)| {
+    for (start, end) in pending {
         match end.query() {
-            Ok(false) => return true,
+            Ok(false) => {
+                still_pending.push((start, end));
+                continue;
+            }
             Ok(true) => {}
             Err(error) => {
                 tracing::warn!("a host copy's end could not be read: {error}");
-                return false;
+                continue;
             }
         }
-        match start.elapsed_ms(end) {
-            Ok(milliseconds) => total_ms += f64::from(milliseconds),
+        match start.elapsed_ms(&end) {
+            Ok(milliseconds) => {
+                total_ms += f64::from(milliseconds);
+                recycled.push((start, end));
+            }
             Err(error) => tracing::warn!("a host copy's time could not be read: {error}"),
         }
-        false
-    });
+    }
+    if !still_pending.is_empty() {
+        let mut guard = lock(&PENDING);
+        still_pending.extend(guard.drain(..));
+        *guard = still_pending;
+    }
+    if !recycled.is_empty() {
+        let mut pool = lock(&RECYCLED);
+        let room = MAX_RECYCLED.saturating_sub(pool.len());
+        pool.extend(recycled.into_iter().take(room));
+    }
     // Rounded once per take, so that issues shorter than a microsecond still add up.
     (total_ms * 1000.0).round() as u64
 }

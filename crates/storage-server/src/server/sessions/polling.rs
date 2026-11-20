@@ -381,6 +381,7 @@ struct Handoff<P> {
 #[derive(Serialize, Deserialize)]
 struct QueueHandoff {
     queue: QueueId,
+    #[serde(with = "storage::serde_core::vec_group_id_pair")]
     completed: Vec<(GroupId, u64)>,
     capacity: Vec<(u8, u64)>,
     pending: Vec<Vec<u8>>,
@@ -604,6 +605,17 @@ impl Deployment {
         }
 
         let mut notices = Vec::new();
+        while let Some(span) = self.pool.next_span() {
+            match span {
+                crate::buffer_pool::SpanEvent::Begin { trace, bytes } => {
+                    service::span::bytes(service::span::Stage::Handoff, trace, bytes);
+                    service::span::begin(service::span::Stage::Handoff, trace);
+                }
+                crate::buffer_pool::SpanEvent::End { trace } => {
+                    service::span::end(service::span::Stage::Handoff, trace);
+                }
+            }
+        }
         while let Some(task) = self.pool.next_started() {
             self.watch.started(deployment, task);
             notices.extend(self.start(deployment, task));
@@ -1260,7 +1272,12 @@ impl Pools {
                     broken: served.broken,
                 });
             }
-            deployments.push((deployment.clone(), &hosted.pool, hosted.next, queues));
+            deployments.push((
+                deployment.clone(),
+                crate::buffer_pool::serde_image::PoolRef(&hosted.pool),
+                hosted.next,
+                queues,
+            ));
         }
         let bytes = rmp_serde::to_vec(&Handoff { deployments }).map_err(io::Error::other)?;
         self.deployments.clear();
@@ -1275,11 +1292,12 @@ impl Pools {
         descriptors: Vec<OwnedFd>,
         limits: (u64, u64),
     ) -> io::Result<BTreeMap<String, Deployment>> {
-        let handoff: Handoff<BufferPool> =
+        let handoff: Handoff<crate::buffer_pool::serde_image::PoolOwned> =
             rmp_serde::from_slice(bytes).map_err(io::Error::other)?;
         let mut descriptors = descriptors.into_iter();
         let mut deployments = BTreeMap::new();
-        for (deployment, mut pool, next, queues) in handoff.deployments {
+        for (deployment, pool_owned, next, queues) in handoff.deployments {
+            let mut pool = pool_owned.0;
             pool.check().map_err(|inconsistency| {
                 io::Error::other(format!(
                     "the buffer pool of {deployment} passed on is inconsistent: {inconsistency}"

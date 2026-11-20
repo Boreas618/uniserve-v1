@@ -41,7 +41,7 @@ impl fmt::Debug for Key {
 /// A level of KV storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Tier {
+pub enum Medium {
     /// A replica's device memory.
     Device,
     /// The node's host memory, which its Storage Server holds.
@@ -81,7 +81,7 @@ pub struct Handoff {
 /// The leading full pages of a handoff one tier holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Found {
-    pub tier: Tier,
+    pub tier: Medium,
     pub pages: u32,
 }
 
@@ -94,7 +94,7 @@ pub enum Path {
     /// The decode reads the pages from the prefill's device memory, under a lease.
     Read(Transport),
     /// The decode pulls the pages by key from the node's host memory or from Mooncake Store.
-    Pull(Tier),
+    Pull(Medium),
 }
 
 /// The input of [`KvPolicy::tiering`]: the step's instant and the cluster directory.
@@ -130,7 +130,7 @@ pub struct Node {
 /// The pages one tier of a node holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holding {
-    pub tier: Tier,
+    pub tier: Medium,
     /// The keys it holds, least recently used first.
     pub keys: Vec<Key>,
     /// The pages it can hold.
@@ -152,7 +152,7 @@ pub struct Move {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Location {
     pub node: usize,
-    pub tier: Tier,
+    pub tier: Medium,
 }
 
 /// The KV movement policy interface hosted by every Storage Server through the unified registry.

@@ -9,13 +9,13 @@
 //! sampled from the condition's moments under a fixed seed, rounded through FP16 as the
 //! reference does, and normalized by the latent space's statistics.
 
-use serde_json::Value;
-use uniserve::ops::{
+use layers::ops::{
     Affine, AffineArgs, CausalPad, CausalPadArgs, Clamp, ClampArgs, Conv3d, Conv3dArgs, Exp,
     ExpArgs, FrameNormPad, FrameNormPadArgs, PhiloxNormalLike, PhiloxNormalLikeArgs, StitchTiles,
     StitchTilesArgs, padding, precision,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
+use serde_json::Value;
 
 use crate::config::FRAMES;
 use crate::vae::tile_ranges;
@@ -112,8 +112,8 @@ struct Convolution {
 impl Convolution {
     fn new(weights: &Weights<'_>, stride: [usize; 3]) -> Result<Self> {
         Ok(Self {
-            weight: weights.at("weight").tensor(Parallel::None)?,
-            bias: weights.at("bias").tensor(Parallel::None)?,
+            weight: weights.at("weight").tensor(&[], Parallel::None)?,
+            bias: weights.at("bias").tensor(&[], Parallel::None)?,
             stride,
         })
     }
@@ -148,8 +148,8 @@ struct FrameNorm {
 impl FrameNorm {
     fn new(weights: &Weights<'_>) -> Result<Self> {
         Ok(Self {
-            weight: weights.at("weight").tensor(Parallel::None)?,
-            bias: weights.at("bias").tensor(Parallel::None)?,
+            weight: weights.at("weight").tensor(&[], Parallel::None)?,
+            bias: weights.at("bias").tensor(&[], Parallel::None)?,
         })
     }
 
@@ -349,7 +349,7 @@ impl VideoEncoder {
                     tiles.push(self.moments(&batched)?);
                 }
             }
-            let stacked = Tensor::concat(&tiles.iter().collect::<Vec<_>>(), 0)?;
+            let stacked = concat(&tiles.iter().collect::<Vec<_>>(), 0)?;
             drop(tiles);
 
             let stitched = made(|out| {
@@ -364,7 +364,7 @@ impl VideoEncoder {
         }
 
         // The posterior of the whole condition: its mean and its clamped log-variance.
-        let moments = Tensor::concat(&clips.iter().collect::<Vec<_>>(), 1)?;
+        let moments = concat(&clips.iter().collect::<Vec<_>>(), 1)?;
         drop(clips);
         let mean = moments.narrow(0, 0, channels)?;
         let log_variance = made(|out| {

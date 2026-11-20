@@ -7,10 +7,10 @@
 //! the tokens it generated and the lend as the daemon submits it, asks the KV program how the
 //! lent pages arrive ([`Harness::route`] responds for it) and runs from what arrived.
 
-use engine::batch::cache::CacheGroupKind;
+use engine::batch::cache::ContextPolicy;
 use proto::request::{Event, GenerationRequest, Lend, MigrationCause, RequestId};
 use storage::runtime::{Completion, Request};
-use uniserve::kv::{Path, Tier, Transport};
+use uniserve::kv::{Path, Medium, Transport};
 
 use crate::harness::{BLOCK, Deployment, Harness, token};
 
@@ -140,7 +140,7 @@ fn a_pull_reads_the_full_pages_and_computes_the_tail() {
     let mut harness = Deployment::tokens().build();
     let request = transferring(1, 4);
     let lent = prefill(&mut harness, request.clone());
-    let skip = decode(&mut harness, request, lent, Path::Pull(Tier::Host));
+    let skip = decode(&mut harness, request, lent, Path::Pull(Medium::Host));
 
     let id = RequestId(1);
     let [(Request::Import { tables, .. }, Completion::Imported { runs, .. })] =
@@ -173,7 +173,7 @@ fn a_handoff_states_the_lent_pages_and_what_the_tiers_hold() {
     let device = handoff
         .found
         .iter()
-        .find(|found| found.tier == Tier::Device);
+        .find(|found| found.tier == Medium::Device);
     assert_eq!(device.map(|found| found.pages), Some(PROMPT / BLOCK));
 }
 
@@ -205,8 +205,8 @@ fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_a
     for path in [Path::Read(Transport::Nixl), Path::Push(Transport::Nixl)] {
         let mut harness = Deployment::tokens()
             .cache(&[
-                (CacheGroupKind::Full, BLOCK),
-                (CacheGroupKind::State, BLOCK),
+                (ContextPolicy::append(), BLOCK),
+                (ContextPolicy::overwrite(), BLOCK),
             ])
             .build();
         let request = transferring(1, 4);
@@ -222,7 +222,7 @@ fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_a
         let pulled = handoff
             .found
             .iter()
-            .filter(|found| found.tier != Tier::Device)
+            .filter(|found| found.tier != Medium::Device)
             .map(|found| found.pages)
             .max();
         assert_eq!(

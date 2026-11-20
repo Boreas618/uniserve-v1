@@ -110,7 +110,7 @@ pub struct FactorsArgs<'a> {
 pub struct RotaryFactors;
 
 impl Op for RotaryFactors {
-    const NAME: &'static str = proto::module::operator::ROTARY_FACTORS;
+    const NAME: &'static str = "rotary_factors";
 
     type Args<'a> = FactorsArgs<'a>;
 }
@@ -165,7 +165,7 @@ pub struct QkNormRopeArgs {
 pub struct QkNormRope;
 
 impl Op for QkNormRope {
-    const NAME: &'static str = proto::module::operator::QK_NORM_ROPE;
+    const NAME: &'static str = "qk_norm_rope";
 
     type Args<'a> = QkNormRopeArgs;
 }
@@ -198,7 +198,7 @@ pub struct RopeApplyArgs {
 pub struct RopeApply;
 
 impl Op for RopeApply {
-    const NAME: &'static str = proto::module::operator::ROPE_APPLY;
+    const NAME: &'static str = "rope_apply";
 
     type Args<'a> = RopeApplyArgs;
 }

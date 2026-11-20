@@ -46,6 +46,7 @@ pub mod queue;
 mod quota;
 mod records;
 pub mod runtime;
+pub mod serde_core;
 pub mod settings;
 mod transfer;
 
@@ -74,5 +75,5 @@ pub fn socket(
 }
 pub use handshake::{Claim, Claimant, Role, Scope};
 pub use quota::{Item, Quota, Reservation};
-pub use records::{Access, HostStorage, Key, Location, Mode, Segment, StorageRecord, TensorRecord};
+pub use records::{HostStorage, Key, Location, Mode, Segment, Sharing, StorageRecord, TensorRecord};
 pub use transfer::Listing;

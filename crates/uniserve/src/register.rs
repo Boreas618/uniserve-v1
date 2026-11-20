@@ -11,15 +11,16 @@ use crate::context::Context;
 use crate::controller::Controller;
 use crate::handler::{Handler, Processor};
 use crate::interface::{self, Interface, output, unknown};
+use crate::kernel::{Kernel, Op};
 use crate::kv::KvPolicy;
 use crate::mesh::DeviceMesh;
 use crate::model::{Batch, Call, Model, Outputs, State};
-use crate::ops::{Kernel, Op};
 use crate::probe::Probe;
 use crate::request::Request;
 use crate::runner::Runner;
 use crate::schedule::Schedule;
 use crate::tensor::Tensor;
+use crate::tier::Tier;
 use crate::{Error, Result, abi};
 
 /// A model as the loop calls it: its type's functions without its type.
@@ -225,15 +226,9 @@ pub fn model<M: Model>(architecture: &str) {
     interface::register::<dyn Architecture>(architecture, Box::new(Typed::<M>(PhantomData)));
 }
 
-/// Registers the video model `M` and its rules `V` for checkpoints whose pipeline index states
-/// `architecture`: `M` computes the pipeline's functions, `V` states its pipeline and the rules of
-/// its requests ([`crate::video::Video`]).
-pub fn video<M: Model, V: crate::video::Video>(architecture: &str) {
-    model::<M>(architecture);
-    interface::register::<dyn crate::video::Rules>(
-        architecture,
-        Box::new(crate::video::Typed::<V>(PhantomData)),
-    );
+/// Registers a storage [`Tier`] implementation under `name` (such as `"mock"` or `"host"`).
+pub fn tier(name: &str, tier: impl Tier + 'static) {
+    interface::register::<dyn Tier>(name, Box::new(tier));
 }
 
 /// Registers `kernel` for the calls of the operator `O` whose key path begins with `path`

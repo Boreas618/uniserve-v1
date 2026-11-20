@@ -18,20 +18,19 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::batch::Capacity;
-use crate::batch::{Phase, Shape, Variant};
+use crate::batch::{Capacity, Shape, StepMode};
 use crate::executor::peers::Liveness;
 use crate::memory::buffers::UNIT_BYTES;
 use crate::memory::encoders;
 use proto::config::EngineArgs;
 use proto::request::GenerationLimits;
-use storage::runtime::{GroupId, Open, Tier};
+use storage::runtime::{GroupId, Open, Medium};
 
 use super::{Engine, FIRST_GENERATION, lowered, start};
 use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::process::epoch::{drain, kv_regions, promote};
 use crate::process::ranks::layout;
-use crate::process::ranks::tests::{loaded, video_launch};
+use crate::process::ranks::tests::loaded;
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, StorageServer, launch};
 
@@ -63,7 +62,7 @@ fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch 
 
 /// `launch`'s engine, started on the meta device at `server` with the built-in schedule.
 fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
-    let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
+    let registry = nn::family::Registry::new([nn::family::QWEN3]).unwrap();
     // An engine of one main process has no peer link to lose.
     let liveness = Liveness::new(Arc::new(|| {}));
     start(
@@ -186,7 +185,7 @@ fn shared(serving: &Engine, target: &Engine) -> BTreeSet<String> {
     let pools: Vec<&String> = open
         .regions
         .iter()
-        .filter(|region| region.tier == Tier::Host)
+        .filter(|region| region.tier == Medium::Host)
         .map(|region| &region.name)
         .collect();
     assert!(!pools.is_empty(), "the launch keeps a host tier");
@@ -283,7 +282,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let server = StorageServer::start();
     let mut launch = launch();
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
+    let registry = nn::family::Registry::new([nn::family::QWEN3]).unwrap();
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
@@ -376,7 +375,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     let server = StorageServer::start();
     let mut launch = launch();
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
+    let registry = nn::family::Registry::new([nn::family::QWEN3]).unwrap();
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
@@ -430,60 +429,6 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     );
 }
 
-#[test]
-#[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
-fn a_meta_start_of_a_media_launch_builds_one_engine_whose_close_ends_the_session() {
-    let server = StorageServer::start();
-    let mut launch = video_launch();
-    launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    // The media launch's checkpoint resolves to the family of its deployment's module, so the
-    // engine holds no family of its own for it.
-    let registry = nn::family::Registry::new([]).unwrap();
-    let storage = crate::memory::client::StorageLaunch {
-        socket: server.socket.to_string_lossy().into_owned(),
-        deployment: launch.deployment.clone(),
-        claim: [0; 16],
-        tcp: None,
-        peers: Vec::new(),
-        epoch: launch.epoch,
-        standby: false,
-        standby_storage: Default::default(),
-    };
-    let liveness = Liveness::new(Arc::new(|| {}));
-
-    // One scheduler over the one media group of the one rank, whose worker is warm, with no
-    // KV region to grow: every video phase on the group, with its steps and product sizes.
-    let engine = start(&launch, &registry, &storage, None, liveness, no_room()).unwrap();
-    assert_eq!(engine.schedulers.len(), 1);
-    assert_eq!(engine.workers.len(), 1);
-    let (id, capacity) = &engine.capacities[0];
-    assert_eq!(id.0, 0);
-    assert!(
-        capacity.serves(crate::batch::Phase::Denoise) && capacity.serves(crate::batch::Phase::Mux)
-    );
-    assert!(capacity.denoise_steps > 0 && !capacity.media_bytes.is_empty());
-    // The daemon binds the video processor with the denoiser the engine states.
-    assert!(!engine.video.is_empty());
-    {
-        let head = service::lock(engine.head.as_ref().unwrap());
-        let (open, _) = head.session().unwrap();
-        assert!(kv_regions(open).is_empty());
-    }
-    assert_eq!(engine.shares_regions, None);
-
-    // The close ends the epoch's session.
-    let mut outputs = Vec::new();
-    engine
-        .close(|scheduler, output| outputs.push((scheduler, output)))
-        .unwrap();
-    assert!(
-        outputs
-            .iter()
-            .all(|(_, output)| !matches!(output, crate::scheduler::Output::Failed(_))),
-        "{outputs:?}"
-    );
-}
-
 /// The released Qwen3.6 checkpoint (`Qwen3_5MoeForConditionalGeneration`) whose headers the
 /// start of a model with a vision tower loads: a tower whole on every rank, which merges
 /// `2 × 2` patches into a row of `2048` BF16 features over three rotary axes.
@@ -501,7 +446,7 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
     launch.engine_config.model.model = qwen_vision().to_string_lossy().into_owned();
     launch.engine_config.model.generation_limits = unbounded();
-    let registry = nn::family::Registry::new([models::qwen3::family::HYBRID_FAMILY]).unwrap();
+    let registry = nn::family::Registry::new([nn::family::QWEN3_5_MOE]).unwrap();
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
@@ -519,11 +464,11 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     // its vision runner. A row of an encoder output is a row of features and its coordinates.
     let feature_bytes: u32 = 2048 * 2 + 3 * 4;
     assert_eq!(engine.workers.len(), 1);
-    for phase in [Phase::Prefill, Phase::Decode, Phase::VisionEncode] {
-        assert!(engine.workers[0].serves(phase), "{phase:?}");
+    for function in ["prefill", "decode", "encode_image"] {
+        assert!(engine.workers[0].serves(function), "{function}");
     }
     let (_, capacity) = &engine.capacities[0];
-    assert!(capacity.serves(Phase::VisionEncode));
+    assert!(capacity.serves("encode_image"));
     assert_eq!(capacity.feature_bytes, feature_bytes);
     assert_ne!(capacity.encoder_identity, "");
 
@@ -533,7 +478,7 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     let encodes: Vec<u32> = capacity
         .buckets
         .iter()
-        .filter(|shape| shape.variant == Variant::ConditionEncode)
+        .filter(|shape| shape.function == "encode_image")
         .map(|shape| shape.tokens)
         .collect();
     assert_eq!(encodes, [128, 64, 32, 16, 8, 4]);
@@ -563,13 +508,13 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
         assert!(host.name.starts_with("host encoders"), "{}", host.name);
         assert_eq!(
             (host.tier, host.part_bytes),
-            (Tier::Host, encoders::PAGE_BYTES)
+            (Medium::Host, encoders::PAGE_BYTES)
         );
 
         let regions = &open.groups[0].regions[class];
         assert_eq!(regions.len(), 1);
         let region = &open.regions[usize::from(regions[0])];
-        assert_eq!((region.tier, region.part_bytes), (Tier::Device, UNIT_BYTES));
+        assert_eq!((region.tier, region.part_bytes), (Medium::Device, UNIT_BYTES));
         let largest = 32 * u64::from(feature_bytes);
         assert_eq!(u64::from(region.units), 8 * largest.div_ceil(UNIT_BYTES));
     }
@@ -586,36 +531,25 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     );
 }
 
-/// What a worker group serving `phases` states, with a prefill bucket of `tokens` tokens and
+/// What a worker group serving `functions` states, with a prefill bucket of `tokens` tokens and
 /// encoder outputs of `feature_bytes` a token.
-fn capacity(phases: &[Phase], tokens: u32, feature_bytes: u32) -> Capacity {
-    let mut served = 0;
-    let mut rows = [0; Phase::COUNT];
-    for phase in phases {
-        served |= 1 << phase.index();
-        rows[phase.index()] = 4;
-    }
+fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {
     Capacity {
-        phases: served,
+        functions: functions.iter().map(|f| ((*f).to_owned(), 4)).collect(),
         slots: 4,
         kv_cache: None,
         cache_groups: Vec::new(),
         seeds: Vec::new(),
         buckets: vec![
-            Shape::prefill(4, tokens, Variant::PrefillOutput),
-            Shape::decode(4, Variant::DecodeSampled),
+            Shape::prefill(4, tokens, StepMode::PREFILL_OUTPUT),
+            Shape::decode(4, false),
         ],
-        rows,
         max_model_len: 4096,
-        denoise_steps: 0,
         bos_token_id: 1,
         eos_token_ids: vec![2],
         token_history: 0,
         feature_bytes,
         encoder_identity: String::new(),
-        latent_seed: 0,
-        media_bytes: Vec::new(),
-        pipeline: None,
         call_window: 2,
     }
 }
@@ -637,10 +571,7 @@ fn unbounded() -> GenerationLimits {
 fn the_limits_an_engine_reports_are_the_lower_of_the_launch_s_and_its_groups() {
     // Groups that encode no image hold no encoding: whatever the launch states, a request with
     // an image is refused for want of a bound.
-    let text = vec![(
-        GroupId(0),
-        capacity(&[Phase::Prefill, Phase::Decode], 2048, 0),
-    )];
+    let text = vec![(GroupId(0), capacity(&["prefill", "decode"], 2048, 0))];
     let ceilings = crate::scheduler::ceilings(text.iter().map(|(_, capacity)| capacity));
     let limits = lowered(unbounded(), &text, &ceilings);
     assert_eq!(
@@ -658,11 +589,7 @@ fn the_limits_an_engine_reports_are_the_lower_of_the_launch_s_and_its_groups() {
     // the bytes of a row of its encoder output.
     let vision = vec![(
         GroupId(0),
-        capacity(
-            &[Phase::Prefill, Phase::Decode, Phase::VisionEncode],
-            2048,
-            4096,
-        ),
+        capacity(&["prefill", "decode", "encode_image"], 2048, 4096),
     )];
     let ceilings = crate::scheduler::ceilings(vision.iter().map(|(_, capacity)| capacity));
     let limits = lowered(unbounded(), &vision, &ceilings);

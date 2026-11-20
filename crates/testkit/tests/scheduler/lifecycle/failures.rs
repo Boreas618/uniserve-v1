@@ -8,7 +8,7 @@
 //!   non-finite logits fail it and are reported with the batch (`Output::NumericalFault`), and a
 //!   rank that can no longer serve stops the scheduler.
 
-use engine::batch::{BatchOutput, ErrorCode, Phase};
+use engine::batch::{BatchOutput, ErrorCode};
 use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, RequestId};
 
@@ -170,7 +170,7 @@ fn a_numerical_fault_fails_its_request_alone_and_is_reported_with_its_batch() {
         .iter()
         .position(|id| *id == faulted)
         .unwrap();
-    let call = format!("call {}.{row} ({:?}) failed", batch.0, Phase::Decode);
+    let call = format!("call {}.{row} (decode) failed", batch.0);
     assert!(message.starts_with(&call), "{message}");
     assert_eq!(harness.tokens(other).len(), 8);
     assert_eq!(harness.failure(), None);

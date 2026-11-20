@@ -23,7 +23,7 @@
 
 use proto::request::Lend;
 use storage::runtime::{self, Completion, Lender, OwnerId};
-use uniserve::kv::{Found, Handoff, Path, Tier, Transport};
+use uniserve::kv::{Found, Handoff, Path, Medium, Transport};
 
 use super::super::{Blocks, Request, WorkerGroup};
 use super::tables::{commit, kv_group, kv_owner, shapes, state_position, state_shape, whole_lend};
@@ -89,15 +89,15 @@ impl Kv {
             tail: lend.tokens % block,
             found: vec![
                 Found {
-                    tier: Tier::Device,
+                    tier: Medium::Device,
                     pages: leading(DEVICE),
                 },
                 Found {
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     pages: leading(HOST),
                 },
                 Found {
-                    tier: Tier::Store,
+                    tier: Medium::Store,
                     pages: if pulls {
                         leading(REMOTE).max(lend.stored.min(pages))
                     } else {
@@ -144,7 +144,7 @@ impl Kv {
                     tables: Vec::new(),
                     lender,
                     push: false,
-                    transport: Transport::Nixl,
+                    transport: storage::runtime::transport_code(Transport::Nixl),
                     trace,
                 });
                 return asks;
@@ -177,7 +177,7 @@ impl Kv {
             tables,
             lender,
             push,
-            transport,
+            transport: storage::runtime::transport_code(transport),
             trace,
         }]
     }
@@ -227,7 +227,7 @@ impl Kv {
                 continue;
             };
             let keys = request.keys.get(usize::from(class));
-            if kind.is_state() {
+            if kind.is_overwrite() {
                 // The checkpoint is the table's base. At a block boundary it is committed under
                 // its key as a checkpoint the request computed itself would be; inside a block it
                 // holds the state of the lend's tokens, which no block's key names.

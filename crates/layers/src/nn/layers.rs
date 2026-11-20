@@ -1,0 +1,809 @@
+//! Core neural network layers with explicit weight shape declarations (`specs/core.md` §5.1).
+
+use uniserve::Result;
+use uniserve::checkpoint::Weights;
+use uniserve::compute::collective;
+use uniserve::context::Context;
+use uniserve::kernel::call;
+use uniserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
+use uniserve::tensor::{DType, Tensor};
+
+use crate::ops::{
+    AddRmsNorm, AddRmsNormArgs, Embedding as EmbeddingOp, EmbeddingArgs, Gemm, GemmArgs,
+    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, Linear as LinearOp, LinearArgs,
+    PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs, RmsNorm as RmsNormOp,
+    RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs,
+    RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt,
+    VocabUnpad, VocabUnpadArgs, concat, made,
+};
+
+/// A token embedding table, whole or split by vocabulary rows over the tensor axis.
+pub struct Embedding {
+    table: Tensor,
+    first: usize,
+    split: bool,
+}
+
+impl Embedding {
+    /// The whole table of `vocabulary` rows and `width` features at `weights`.
+    pub fn new(weights: Weights<'_>, vocabulary: usize, width: usize) -> Result<Self> {
+        Ok(Self {
+            table: weights
+                .at("weight")
+                .tensor(&[vocabulary, width], Parallel::None)?,
+            first: 0,
+            split: false,
+        })
+    }
+
+    /// The table at `weights` of `vocabulary` rows and `width` features, sharded by `split`.
+    pub fn vocab_parallel(
+        weights: Weights<'_>,
+        vocabulary: usize,
+        width: usize,
+        split: Split,
+    ) -> Result<Self> {
+        let rows = split.range(vocabulary);
+        let table = match split.parts {
+            1 => weights
+                .at("weight")
+                .tensor(&[vocabulary, width], Parallel::None)?,
+            _ => weights
+                .at("weight")
+                .select(&[rows.len(), width], &[(0, std::slice::from_ref(&rows))])?,
+        };
+
+        Ok(Self {
+            table,
+            first: rows.start,
+            split: split.parts > 1,
+        })
+    }
+
+    /// The element type of the table.
+    pub fn dtype(&self) -> DType {
+        self.table.dtype()
+    }
+
+    /// The rows of `ids`, `[tokens, width]`, all-reduced when split.
+    pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
+        let mut out = Tensor::temporary(&[ids.len(), self.table.width()], self.table.dtype());
+
+        call::<EmbeddingOp>(EmbeddingArgs {
+            ids,
+            table: &self.table,
+            first: self.first,
+            out: &mut out,
+        })?;
+
+        if self.split {
+            collective::all_reduce(Axis::Tensor, &mut out)?;
+        }
+        Ok(out)
+    }
+}
+
+/// A linear map from `input` features to `output` features, sharded along the tensor axis as
+/// `parallel` states, with an optional bias.
+pub struct Linear {
+    weight: Tensor,
+    bias: Option<Tensor>,
+    parallel: Parallel,
+}
+
+impl Linear {
+    /// A linear map without bias from `input` features to `output` features.
+    pub fn new(
+        weights: Weights<'_>,
+        input: usize,
+        output: usize,
+        parallel: Parallel,
+    ) -> Result<Self> {
+        Ok(Self {
+            weight: weights.at("weight").tensor(&[output, input], parallel)?,
+            bias: None,
+            parallel,
+        })
+    }
+
+    /// A linear map with bias from `input` features to `output` features.
+    pub fn biased(
+        weights: Weights<'_>,
+        input: usize,
+        output: usize,
+        parallel: Parallel,
+    ) -> Result<Self> {
+        let bias_parallel = match parallel {
+            Parallel::Column(split) => Parallel::Column(split),
+            Parallel::None | Parallel::Row(_) => Parallel::None,
+        };
+        Ok(Self {
+            weight: weights.at("weight").tensor(&[output, input], parallel)?,
+            bias: Some(weights.at("bias").tensor(&[output], bias_parallel)?),
+            parallel,
+        })
+    }
+
+    /// Constructs a linear map from an already-loaded `[out_features, in_features]` weight tensor.
+    pub fn from_weight(weight: Tensor, parallel: Parallel) -> Self {
+        Self {
+            weight,
+            bias: None,
+            parallel,
+        }
+    }
+
+    /// Attaches `bias` to an already-constructed linear map.
+    pub fn with_bias(self, bias: Tensor) -> Self {
+        Self {
+            bias: Some(bias),
+            ..self
+        }
+    }
+
+    /// Casts weight and optional bias to `dtype`.
+    pub fn to_dtype(self, dtype: DType) -> Result<Self> {
+        let cast = |tensor: Tensor| -> Result<Tensor> {
+            match tensor.dtype() == dtype {
+                true => Ok(tensor),
+                false => tensor.to_dtype(dtype),
+            }
+        };
+
+        Ok(Self {
+            weight: cast(self.weight)?,
+            bias: self.bias.map(cast).transpose()?,
+            parallel: self.parallel,
+        })
+    }
+
+    /// Flattens axes after axis 0 into the input feature dimension.
+    pub fn flattened(self) -> Result<Self> {
+        Ok(Self {
+            weight: self.weight.flatten_from(1)?,
+            ..self
+        })
+    }
+
+    /// The weight's element type.
+    pub fn dtype(&self) -> DType {
+        self.weight.dtype()
+    }
+
+    /// Zeros of `shape` in this projection's dtype on its device.
+    pub fn zeros_like(&self, shape: &[usize]) -> Result<Tensor> {
+        self.weight.zeros_on(shape, self.weight.dtype())
+    }
+
+    /// Moves a host tensor onto the device this projection's weight lies on.
+    pub fn to_device(&self, tensor: &Tensor) -> Result<Tensor> {
+        tensor.to_device(&self.weight)
+    }
+
+    /// `x · weightᵀ + bias`, `[rows, out_features]`.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if let Some(bias) = &self.bias {
+            return made(|out| {
+                call::<LinearOp>(LinearArgs {
+                    x,
+                    weight: &self.weight,
+                    bias,
+                    out,
+                })
+            });
+        }
+        let mut out = Tensor::temporary(&[x.len(), self.weight.len()], x.dtype());
+
+        call::<Gemm>(GemmArgs {
+            x,
+            weight: &self.weight,
+            out: &mut out,
+        })?;
+
+        if let Parallel::Row(_) = self.parallel {
+            collective::all_reduce(Axis::Tensor, &mut out)?;
+        }
+
+        Ok(out)
+    }
+
+    /// Output features on this rank.
+    pub fn features(&self) -> usize {
+        self.weight.len()
+    }
+}
+
+/// RMS normalization over `width` features, alone or fused with residual addition.
+pub struct RmsNorm {
+    weight: Tensor,
+    eps: f32,
+    centred: bool,
+}
+
+impl RmsNorm {
+    /// RMS normalization over `width` features with gain `weight`.
+    pub fn new(weights: Weights<'_>, width: usize, eps: f32) -> Result<Self> {
+        Ok(Self {
+            weight: weights.at("weight").tensor(&[width], Parallel::None)?,
+            eps,
+            centred: false,
+        })
+    }
+
+    /// Zero-centred RMS normalization over `width` features (`1 + weight`).
+    pub fn centred(weights: Weights<'_>, width: usize, eps: f32) -> Result<Self> {
+        Ok(Self {
+            centred: true,
+            ..Self::new(weights, width, eps)?
+        })
+    }
+
+    /// Returns normalized `x`.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let mut out = x.like();
+
+        call::<RmsNormOp>(RmsNormArgs {
+            x,
+            weight: &self.weight,
+            eps: self.eps,
+            centred: self.centred,
+            out: &mut out,
+        })?;
+
+        Ok(out)
+    }
+
+    /// Adds `x` into `residual` and returns normalized sum.
+    pub fn add(&self, x: &Tensor, residual: &mut Tensor) -> Result<Tensor> {
+        let mut out = x.like();
+
+        call::<AddRmsNorm>(AddRmsNormArgs {
+            x,
+            residual,
+            weight: &self.weight,
+            eps: self.eps,
+            centred: self.centred,
+            out: &mut out,
+        })?;
+
+        Ok(out)
+    }
+
+    pub fn weight(&self) -> &Tensor {
+        &self.weight
+    }
+
+    pub fn eps(&self) -> f32 {
+        self.eps
+    }
+
+    pub fn is_centred(&self) -> bool {
+        self.centred
+    }
+}
+
+/// Pipeline-parallel stage over a decoder stack.
+pub struct Pipeline {
+    split: Split,
+}
+
+impl Pipeline {
+    pub fn new(split: Split) -> Self {
+        Self { split }
+    }
+
+    pub fn layers(
+        &self,
+        layers: usize,
+        attends: impl Fn(usize) -> bool,
+    ) -> Result<std::ops::Range<usize>> {
+        let stages = self.split.parts.max(1) as usize;
+        let share = layers / stages;
+        let attention = |stage: usize| {
+            (stage * share..(stage + 1) * share)
+                .filter(|layer| attends(*layer))
+                .count()
+        };
+        if !layers.is_multiple_of(stages)
+            || share == 0
+            || (1..stages).any(|stage| attention(stage) != attention(0))
+        {
+            return Err(uniserve::Error::new(format!(
+                "a pipeline of {stages} stages over {layers} decoder layers: every stage holds as \
+                 many layers, and as many attention layers, as every other"
+            )));
+        }
+        let first = self.split.index as usize * share;
+        Ok(first..first + share)
+    }
+
+    pub fn input(&self, hidden: Tensor) -> Result<(Tensor, Option<Tensor>)> {
+        let mut input = (hidden, None);
+        for root in 0..self.split.index as usize {
+            let (output, stream) = Self::handoff(root, (&input.0, &input.0))?;
+            input = (output, Some(stream));
+        }
+        Ok(input)
+    }
+
+    pub fn output(&self, hidden: Tensor, mut residual: Tensor, norm: &RmsNorm) -> Result<Tensor> {
+        let (stage, last) = (
+            self.split.index as usize,
+            self.split.parts.max(1) as usize - 1,
+        );
+        if stage < last {
+            for root in stage..last {
+                Self::handoff(root, (&hidden, &residual))?;
+            }
+            return collective::broadcast(Axis::Pipeline, &hidden, last);
+        }
+
+        let normalized = norm.add(&hidden, &mut residual)?;
+        match last {
+            0 => Ok(normalized),
+            _ => collective::broadcast(Axis::Pipeline, &normalized, last),
+        }
+    }
+
+    fn handoff(root: usize, (output, stream): (&Tensor, &Tensor)) -> Result<(Tensor, Tensor)> {
+        Ok((
+            collective::broadcast(Axis::Pipeline, output, root)?,
+            collective::broadcast(Axis::Pipeline, stream, root)?,
+        ))
+    }
+}
+
+/// Rotary position embedding and its `(cos, sin)` factor tables.
+pub struct Rotary {
+    inv_freq: Tensor,
+    sections: Vec<usize>,
+    interleaved: bool,
+}
+
+impl Rotary {
+    pub fn new(theta: f32, dim: usize) -> Result<Self> {
+        let mut inv_freq = Tensor::unbound();
+
+        call::<InvFreq>(InvFreqArgs {
+            theta,
+            dim,
+            out: &mut inv_freq,
+        })?;
+
+        Ok(Self {
+            inv_freq,
+            sections: Vec::new(),
+            interleaved: false,
+        })
+    }
+
+    pub fn repeated(theta: f32, dim: usize, axes: usize) -> Result<Self> {
+        let inv_freq = made(|out| {
+            call::<RopeFrequencies>(RopeFrequenciesArgs {
+                theta,
+                dim,
+                axes,
+                out,
+            })
+        })?;
+
+        Ok(Self {
+            inv_freq,
+            sections: vec![dim / axes.max(1); axes],
+            interleaved: false,
+        })
+    }
+
+    pub fn interleaved(theta: f32, dim: usize, widths: &[usize]) -> Result<Self> {
+        let Self { inv_freq, .. } = Self::new(theta, dim)?;
+
+        Ok(Self {
+            inv_freq,
+            sections: widths.iter().map(|width| 2 * width).collect(),
+            interleaved: true,
+        })
+    }
+
+    pub fn forward(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
+        if !self.sections.is_empty() {
+            let sections = self
+                .sections
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut cos = Tensor::unbound();
+            let mut sin = Tensor::unbound();
+            call::<RotaryFactors>(RotaryFactorsArgs {
+                positions,
+                inv_freq: &self.inv_freq,
+                sections: &sections,
+                interleaved: usize::from(self.interleaved),
+                cos: &mut cos,
+                sin: &mut sin,
+            })?;
+            return Ok((cos, sin));
+        }
+
+        let pairs = self.inv_freq.len();
+        let mut cos = Tensor::temporary(&[positions.len(), pairs], DType::F32);
+        let mut sin = Tensor::temporary(&[positions.len(), pairs], DType::F32);
+
+        call::<RotaryOp>(RotaryArgs {
+            positions,
+            inv_freq: &self.inv_freq,
+            cos: &mut cos,
+            sin: &mut sin,
+        })?;
+
+        Ok((cos, sin))
+    }
+}
+
+/// Attention head dimensions and KV context bound.
+#[derive(Clone, Copy, Debug)]
+pub struct Heads {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub max_kv_len: usize,
+}
+
+impl Heads {
+    /// This rank's share of the heads under `split`.
+    pub fn split(self, split: Split) -> Result<Self> {
+        let parts = split.parts.max(1) as usize;
+        if !self.heads.is_multiple_of(parts) || !self.kv_heads.is_multiple_of(parts) {
+            return Err(uniserve::Error::new(format!(
+                "a tensor split of {parts} does not divide {} query and {} key/value heads",
+                self.heads, self.kv_heads
+            )));
+        }
+
+        Ok(Self {
+            heads: self.heads / parts,
+            kv_heads: self.kv_heads / parts,
+            ..self
+        })
+    }
+}
+
+/// Causal self-attention with Q/K RMSNorm + RoPE and paged KV context.
+pub struct Attention {
+    query: Linear,
+    key: Linear,
+    value: Linear,
+    output: Linear,
+    query_norm: RmsNorm,
+    key_norm: RmsNorm,
+    heads: Heads,
+    scale: f32,
+    sequence: Split,
+    projection: Projection,
+}
+
+impl Attention {
+    /// Attention over `hidden` features with full model head layout `heads`, sharded by `parallel`.
+    pub fn new(
+        weights: Weights<'_>,
+        hidden: usize,
+        heads: Heads,
+        parallel: Parallel,
+        eps: f32,
+    ) -> Result<Self> {
+        let (split, reduce, tensor_split) = match parallel {
+            Parallel::Column(split) | Parallel::Row(split) => {
+                (Parallel::Column(split), Parallel::Row(split), split)
+            }
+            Parallel::None => (Parallel::None, Parallel::None, Split::WHOLE),
+        };
+        let query_width = heads.heads * heads.head_dim;
+        let kv_width = heads.kv_heads * heads.head_dim;
+
+        Ok(Self {
+            query: Linear::new(weights.at("q_proj"), hidden, query_width, split)?,
+            key: Linear::new(weights.at("k_proj"), hidden, kv_width, split)?,
+            value: Linear::new(weights.at("v_proj"), hidden, kv_width, split)?,
+            output: Linear::new(weights.at("o_proj"), query_width, hidden, reduce)?,
+            query_norm: RmsNorm::new(weights.at("q_norm"), heads.head_dim, eps)?,
+            key_norm: RmsNorm::new(weights.at("k_norm"), heads.head_dim, eps)?,
+            heads: heads.split(tensor_split)?,
+            scale: 1.0 / (heads.head_dim as f32).sqrt(),
+            sequence: Split::WHOLE,
+            projection: Projection::Gather,
+        })
+    }
+
+    /// Ulysses sequence-parallel attention over `hidden` features with full head layout `heads`.
+    pub fn sequence(
+        weights: Weights<'_>,
+        hidden: usize,
+        heads: Heads,
+        eps: f32,
+        mesh: &DeviceMesh,
+    ) -> Result<Self> {
+        let split = mesh.sequence;
+        let projections = match mesh.projection {
+            Projection::Gather => Parallel::Column(split),
+            Projection::Exchange => Parallel::None,
+        };
+        let query_width = heads.heads * heads.head_dim;
+        let kv_width = heads.kv_heads * heads.head_dim;
+
+        Ok(Self {
+            query: Linear::new(weights.at("q_proj"), hidden, query_width, projections)?,
+            key: Linear::new(weights.at("k_proj"), hidden, kv_width, projections)?,
+            value: Linear::new(weights.at("v_proj"), hidden, kv_width, projections)?,
+            output: Linear::new(weights.at("o_proj"), query_width, hidden, Parallel::None)?,
+            query_norm: RmsNorm::new(weights.at("q_norm"), heads.head_dim, eps)?,
+            key_norm: RmsNorm::new(weights.at("k_norm"), heads.head_dim, eps)?,
+            heads: heads.split(split)?,
+            scale: 1.0 / (heads.head_dim as f32).sqrt(),
+            sequence: split,
+            projection: mesh.projection,
+        })
+    }
+
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        rope: (&Tensor, &Tensor),
+        context: &mut Context,
+        layer: usize,
+    ) -> Result<Tensor> {
+        let (own, tokens) = (x.len(), rope.0.len());
+        let Heads {
+            heads,
+            kv_heads,
+            head_dim,
+            max_kv_len,
+        } = self.heads;
+
+        let [query, key, value] = self.project(x, tokens)?;
+        let mut query = query.reshape(&[tokens, heads, head_dim])?;
+        let mut key = key.reshape(&[tokens, kv_heads, head_dim])?;
+        let value = value.reshape(&[tokens, kv_heads, head_dim])?;
+
+        call::<QkNormRope>(QkNormRopeArgs {
+            query: &mut query,
+            key: &mut key,
+            query_weight: self.query_norm.weight(),
+            key_weight: self.key_norm.weight(),
+            cos: rope.0,
+            sin: rope.1,
+            eps: self.query_norm.eps(),
+            centred: self.query_norm.is_centred(),
+        })?;
+
+        let (past, present) = context.split();
+        let mut attended = query.like();
+
+        call::<PagedAttention>(PagedAttentionArgs {
+            query: &query,
+            key: &key,
+            value: &value,
+            past,
+            present,
+            layer,
+            scale: self.scale,
+            max_kv_len,
+            out: &mut attended,
+        })?;
+        drop((query, key, value));
+
+        self.project_out(&attended.reshape(&[tokens, heads * head_dim])?, own)
+    }
+
+    fn project(&self, x: &Tensor, rows: usize) -> Result<[Tensor; 3]> {
+        let projections = [&self.query, &self.key, &self.value];
+        let members = self.sequence.parts as usize;
+        if members <= 1 {
+            let [query, key, value] = projections.map(|projection| projection.forward(x));
+            return Ok([query?, key?, value?]);
+        }
+
+        match self.projection {
+            Projection::Gather => {
+                let mut gathered = Tensor::temporary(&[members * x.len(), x.width()], x.dtype());
+                collective::all_gather(Axis::Sequence, x, &mut gathered)?;
+                let sequence = gathered.narrow(0, 0, rows)?;
+                let [query, key, value] =
+                    projections.map(|projection| projection.forward(&sequence));
+                Ok([query?, key?, value?])
+            }
+            Projection::Exchange => {
+                let own = x.len();
+                let deliver = |projection: &Linear| -> Result<Tensor> {
+                    let projected = projection.forward(x)?;
+                    let block = projected.width() / members;
+                    let blocks = projected
+                        .reshape(&[own, members, block])?
+                        .transpose(0, 1)?
+                        .contiguous()?;
+                    let mut received = blocks.like();
+                    collective::all_to_all(Axis::Sequence, &blocks, &mut received)?;
+
+                    received
+                        .reshape(&[members * own, block])?
+                        .narrow(0, 0, rows)
+                };
+                let [query, key, value] = projections.map(deliver);
+                Ok([query?, key?, value?])
+            }
+        }
+    }
+
+    fn project_out(&self, attended: &Tensor, own: usize) -> Result<Tensor> {
+        let members = self.sequence.parts as usize;
+        if members <= 1 {
+            return self.output.forward(attended);
+        }
+
+        let (rows, width) = (attended.len(), attended.width());
+        let padded = members * own;
+        let padding;
+        let send = match padded > rows {
+            true => {
+                padding = concat(
+                    &[
+                        attended,
+                        &attended.zeros_on(&[padded - rows, width], attended.dtype())?,
+                    ],
+                    0,
+                )?;
+                &padding
+            }
+            false => attended,
+        };
+
+        let mut received = send.like();
+        collective::all_to_all(Axis::Sequence, send, &mut received)?;
+        let merged = received
+            .reshape(&[members, own, width])?
+            .transpose(0, 1)?
+            .contiguous()?
+            .reshape(&[own, members * width])?;
+        self.output.forward(&merged)
+    }
+}
+
+/// Gated feed-forward network: `down(silu(gate(x)) · up(x))`.
+pub struct Mlp {
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+}
+
+impl Mlp {
+    /// Network from `hidden` features through `intermediate` and back.
+    pub fn new(
+        weights: Weights<'_>,
+        hidden: usize,
+        intermediate: usize,
+        parallel: Parallel,
+    ) -> Result<Self> {
+        let (split, reduce) = match parallel {
+            Parallel::Column(split) | Parallel::Row(split) => {
+                (Parallel::Column(split), Parallel::Row(split))
+            }
+            Parallel::None => (Parallel::None, Parallel::None),
+        };
+
+        Ok(Self {
+            gate: Linear::new(weights.at("gate_proj"), hidden, intermediate, split)?,
+            up: Linear::new(weights.at("up_proj"), hidden, intermediate, split)?,
+            down: Linear::new(weights.at("down_proj"), intermediate, hidden, reduce)?,
+        })
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let gate = self.gate.forward(x)?;
+        let up = self.up.forward(x)?;
+        let mut hidden = gate.like();
+
+        call::<SiluAndMul>(SiluAndMulArgs {
+            gate: &gate,
+            up: &up,
+            out: &mut hidden,
+        })?;
+        drop((gate, up));
+
+        self.down.forward(&hidden)
+    }
+}
+
+/// Language model head projecting `[rows, hidden]` to FP32 `[rows, vocabulary]` logits.
+pub struct Head {
+    projection: Linear,
+    vocabulary: usize,
+    ranks: usize,
+}
+
+impl Head {
+    /// Whole head of `[vocabulary, hidden]`.
+    pub fn new(weights: Weights<'_>, hidden: usize, vocabulary: usize) -> Result<Self> {
+        Self::vocab_parallel(weights, hidden, vocabulary, Split::WHOLE)
+    }
+
+    /// Vocabulary-sharded head of `[vocabulary, hidden]` under `split`.
+    pub fn vocab_parallel(
+        weights: Weights<'_>,
+        hidden: usize,
+        vocabulary: usize,
+        split: Split,
+    ) -> Result<Self> {
+        let rows = split.range(vocabulary);
+        let ranks = split.parts as usize;
+        if ranks > 1 && rows.len() != vocabulary.div_ceil(ranks) {
+            return Err(uniserve::Error::new(format!(
+                "a head of {vocabulary} rows over {ranks} ranks leaves rank {} a shorter shard",
+                split.index
+            )));
+        }
+        let projection = match ranks {
+            1 => Linear::new(weights, hidden, vocabulary, Parallel::None)?,
+            _ => Linear::from_weight(
+                weights
+                    .at("weight")
+                    .select(&[rows.len(), hidden], &[(0, std::slice::from_ref(&rows))])?,
+                Parallel::None,
+            ),
+        };
+
+        Ok(Self {
+            projection,
+            vocabulary,
+            ranks,
+        })
+    }
+
+    pub fn forward(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        let mut gathered = Tensor::temporary(&[rows.len(), hidden.width()], hidden.dtype());
+
+        call::<IndexSelect>(IndexSelectArgs {
+            x: hidden,
+            indices: rows,
+            out: &mut gathered,
+        })?;
+
+        self.project(&gathered)
+    }
+
+    pub fn project(&self, hidden: &Tensor) -> Result<Tensor> {
+        let rows = hidden.len();
+        let projected = self.projection.forward(hidden)?;
+
+        let shards = match self.ranks {
+            1 => projected,
+            ranks => {
+                let width = self.projection.features();
+                let mut shards = Tensor::temporary(&[rows, width * ranks], projected.dtype());
+                collective::all_gather(Axis::Tensor, &projected, &mut shards)?;
+                shards
+            }
+        };
+        let mut logits = Tensor::temporary(&[rows, self.vocabulary], DType::F32);
+
+        call::<VocabUnpad>(VocabUnpadArgs {
+            projected: &shards,
+            vocabulary: self.vocabulary,
+            ranks: self.ranks,
+            out: &mut logits,
+        })?;
+
+        Ok(logits)
+    }
+}
+
+/// Chooses each row's token from its logits.
+pub fn sample(logits: &Tensor, sampling: &Tensor) -> Result<Tensor> {
+    let mut tokens = Tensor::temporary(&[logits.len()], DType::U32);
+
+    call::<Sample>(SampleArgs {
+        logits,
+        sampling,
+        tokens: &mut tokens,
+    })?;
+
+    Ok(tokens)
+}

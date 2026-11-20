@@ -105,7 +105,7 @@ pub struct Args {
 pub struct Index;
 
 impl Op for Index {
-    const NAME: &'static str = proto::module::operator::INDEX;
+    const NAME: &'static str = "index";
 
     type Args<'a> = Args;
 }

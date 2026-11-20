@@ -27,14 +27,14 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::memory::cache::info::CacheTable;
+use crate::memory::pool::info::CacheTable;
 use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::ParallelConfig;
 use proto::request::MigrationCause;
 use service::lock;
 use storage::Segment;
-use storage::runtime::{GroupId, Open, Opened, Tier};
+use storage::runtime::{GroupId, Open, Opened, Medium};
 
 use crate::memory::client::StorageClient;
 use crate::memory::room::RoomAsk;
@@ -497,7 +497,7 @@ pub(super) fn kv_regions(open: &Open) -> Vec<usize> {
         .filter(|&index| {
             open.regions
                 .get(index)
-                .is_some_and(|region| region.tier == Tier::Device)
+                .is_some_and(|region| region.tier == Medium::Device)
         })
         .collect();
 
@@ -683,7 +683,7 @@ pub(super) fn grow_regions(
                 let Some(stated) = open.regions.get(index) else {
                     continue;
                 };
-                if stated.tier == Tier::Remote {
+                if stated.tier == Medium::Remote {
                     continue;
                 }
                 // The units the region serves, never past the numbering it shares with the

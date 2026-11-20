@@ -118,7 +118,10 @@ impl Input {
             Self::Open(client, open, response) => {
                 body.extend_from_slice(&client.to_le_bytes());
                 responded(&mut body, response)?;
-                body.extend(rmp_serde::to_vec(open).map_err(io::Error::other)?);
+                body.extend(
+                    rmp_serde::to_vec(&storage::serde_core::OpenRef(open))
+                        .map_err(io::Error::other)?,
+                );
                 OPEN
             }
             Self::Close(client) => {
@@ -308,13 +311,13 @@ impl Trace {
             inputs: BufWriter::new(inputs),
             completions: BufWriter::new(open(&completions)?),
             position,
-            clock: (pool.now, pool.now),
+            clock: (pool.now(), pool.now()),
         };
-        let image = rmp_serde::to_vec(pool).map_err(io::Error::other)?;
+        let image = super::serde_image::to_vec(pool).map_err(io::Error::other)?;
         trace.record(&Input::Image(image))?;
         // A pool told no time yet (a new one) states no clock to pair with the real time.
-        if pool.now > 0 {
-            trace.stamp(pool.now)?;
+        if pool.now() > 0 {
+            trace.stamp(pool.now())?;
         }
         Ok(trace)
     }

@@ -35,10 +35,12 @@
 //! and everything above that seam is the same code.
 
 pub(crate) mod binding;
+mod chat;
 mod daemon;
 mod epoch;
 pub(crate) mod family;
 mod generation;
+pub mod handlers;
 mod lifecycle;
 mod operations;
 pub(crate) mod ranks;
@@ -130,6 +132,13 @@ enum Completed {
         front: usize,
         id: u64,
         result: Result<Option<wire::operated::Reports>>,
+    },
+    HandleCompute {
+        front: usize,
+        id: u64,
+        consumed: usize,
+        key: String,
+        request: uniserve::request::Request,
     },
     FractionsLowered {
         front: usize,
@@ -398,6 +407,14 @@ pub(crate) struct MainProcess {
     /// states, each with where its response goes; and the id the next ask takes.
     rooms: BTreeMap<u64, Sender<std::result::Result<(), String>>>,
     next_room: u64,
+    /// Engine-hosted wasm protocol `Handler` (`specs/core.md` C6), lazily opened over
+    /// `uniserve-builtins` and the deployment's module when `HandleBytes` first arrives.
+    handler: Arc<std::sync::Mutex<Option<handlers::HandlerHost>>>,
+    /// Lazily loaded checkpoint tokenizer, chat template renderer, image processor, and output
+    /// parser for `HandleBytes` chat requests.
+    chat: Option<Arc<chat::ChatEngine>>,
+    /// In-flight requests submitted directly from `HandleBytes` -> `HandlerHost::accept`.
+    handler_requests: HashMap<RequestId, requests::HandlerCompute>,
     /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
     ending: Option<Result<()>>,
 }
@@ -473,6 +490,9 @@ impl MainProcess {
             announced: None,
             rooms: BTreeMap::new(),
             next_room: 1,
+            handler: Arc::new(std::sync::Mutex::new(None)),
+            chat: None,
+            handler_requests: HashMap::new(),
             ending: None,
         })
     }
@@ -510,6 +530,101 @@ impl MainProcess {
             Err(room.refused)
         };
         let _ = response.send(responded);
+    }
+
+    /// `HandleBytes`: runs raw connection bytes from the daemon's shared-memory buffer through
+    /// the engine-hosted wasm `Handler` (`uniserve-builtins` + optional deployment module) on a
+    /// background work thread (`specs/core.md` C6).
+    fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
+        let slot = Arc::clone(&self.handler);
+        let package = self.options.package.clone();
+        self.work(Box::new(move || {
+            enum HandleOutcome {
+                Replied(wire::HandledBytes),
+                Compute {
+                    consumed: usize,
+                    key: String,
+                    request: uniserve::request::Request,
+                },
+            }
+            let outcome = (|| -> Result<HandleOutcome> {
+                let mut guard = service::lock(&slot);
+                let context = handlers::HandlerContext {
+                    models: req.models,
+                    capabilities: req.capabilities,
+                    stats_json: req.stats_json,
+                    events_json: req.events_json,
+                };
+                if let Some(host) = guard.as_ref() {
+                    host.set_context(context);
+                } else {
+                    let module = package
+                        .as_ref()
+                        .map(crate::package::module)
+                        .transpose()
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    let host = handlers::HandlerHost::new(module.as_ref(), "/", context)
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    *guard = Some(host);
+                }
+                let host = guard
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("handler host missing"))?;
+                match host
+                    .accept(&req.input)
+                    .map_err(|err| anyhow::anyhow!("{err}"))?
+                {
+                    handlers::AcceptedFrame::NeedMore => {
+                        Ok(HandleOutcome::Replied(wire::HandledBytes {
+                            need_more: true,
+                            consumed: 0,
+                            response: Vec::new(),
+                            close_after: false,
+                        }))
+                    }
+                    handlers::AcceptedFrame::Reply { consumed, bytes } => {
+                        Ok(HandleOutcome::Replied(wire::HandledBytes {
+                            need_more: false,
+                            consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                            response: bytes,
+                            close_after: false,
+                        }))
+                    }
+                    handlers::AcceptedFrame::Compute {
+                        consumed,
+                        key,
+                        request,
+                    } => Ok(HandleOutcome::Compute {
+                        consumed,
+                        key,
+                        request,
+                    }),
+                }
+            })();
+            match outcome {
+                Ok(HandleOutcome::Replied(handled)) => Completed::Operated {
+                    front,
+                    id: req.id,
+                    result: Ok(Some(wire::operated::Reports::HandledBytes(handled))),
+                },
+                Ok(HandleOutcome::Compute {
+                    consumed,
+                    key,
+                    request,
+                }) => Completed::HandleCompute {
+                    front,
+                    id: req.id,
+                    consumed,
+                    key,
+                    request,
+                },
+                Err(err) => Completed::Operated {
+                    front,
+                    id: req.id,
+                    result: Err(err),
+                },
+            }
+        }));
     }
 
     fn link_closed(&self) -> crate::worker::completion::Waker {
@@ -663,6 +778,13 @@ impl MainProcess {
             },
             Completed::Attached { address, result } => self.attached(&address, result),
             Completed::Operated { front, id, result } => self.operated(front, id, result),
+            Completed::HandleCompute {
+                front,
+                id,
+                consumed,
+                key,
+                request,
+            } => self.handle_compute(front, id, consumed, key, request),
             Completed::FractionsLowered {
                 front,
                 id,
@@ -1793,6 +1915,7 @@ impl MainProcess {
                 self.on_ranks(front, unload.id, Ok(operation));
             }
             Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
+            Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::MeasureRoom(measure) => self.measure_room(front, measure),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),

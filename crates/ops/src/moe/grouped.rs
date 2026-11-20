@@ -61,7 +61,7 @@ pub struct GatherGemmArgs {
 pub struct GatherGemm;
 
 impl Op for GatherGemm {
-    const NAME: &'static str = proto::module::operator::GATHER_GEMM;
+    const NAME: &'static str = "gather_gemm";
 
     type Args<'a> = GatherGemmArgs;
 }
@@ -93,7 +93,7 @@ pub struct RouteGemmArgs {
 pub struct RouteGemm;
 
 impl Op for RouteGemm {
-    const NAME: &'static str = proto::module::operator::ROUTE_GEMM;
+    const NAME: &'static str = "route_gemm";
 
     type Args<'a> = RouteGemmArgs;
 }
@@ -216,7 +216,7 @@ impl GatherGemmNvfp4 {
 }
 
 impl Op for GatherGemmNvfp4 {
-    const NAME: &'static str = proto::module::operator::GATHER_GEMM_NVFP4;
+    const NAME: &'static str = "gather_gemm_nvfp4";
 
     type Args<'a> = GatherGemmNvfp4Args;
 }
@@ -288,7 +288,7 @@ impl RouteGemmNvfp4 {
 }
 
 impl Op for RouteGemmNvfp4 {
-    const NAME: &'static str = proto::module::operator::ROUTE_GEMM_NVFP4;
+    const NAME: &'static str = "route_gemm_nvfp4";
 
     type Args<'a> = RouteGemmNvfp4Args;
 }

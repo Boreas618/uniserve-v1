@@ -1,86 +1,97 @@
-//! DeepSeek-V4.1's attention (the reference's `Attention`, `Compressor` and `Indexer`): one key
-//! head of `head_dim` channels whose rows are the keys and the values alike, over a sliding
-//! window of the last positions and the compressed entries an indexer selects, with a learned
-//! sink in each head's softmax.
+//! DeepSeek-V4.1's attention (`Attention`, `Compressor` and two-level 128K `Indexer`) over
+//! the 16-plane compact MXFP8/NVFP4 paged context layout.
 //!
-//! ```text
-//! qr   = q_norm(wq_a(x));  q = rope(wq_b(qr))_h                          per head
-//! k    = fp8_round(rope(kv_norm(wkv(x))))                                one row a position
-//! c_g  = fp4_round(rope(norm(Σ_j softmax_j(score_j) · kv_j)))           every ratio positions
-//! sel  = top-k_g Σ_h relu(fp4(rope(iq_h)) · fp4(rope(k_norm(wk(c_g))))) · w_h
-//! o_h  = softmax(q_h · [k window, c sel] / √d, sink_h) · [k, c]
-//! out  = wo_b(wo_a(fp8_round(unrope(o))) per group)
-//! ```
-//!
-//! Entries are shared along the stack: a source layer (`kv_source_layer_ids`) compresses its
-//! input into entries and their index keys, which the layers up to the next source attend; an
-//! index source (`index_source_layer_ids`) selects the entries by its indexer, and the layers
-//! up to the next one attend its selection.
-//!
-//! A request keeps its attention state in the appended context, one row a position
-//! ([`Layout`]): every layer's window key, and for every source the entry and the index key of
-//! a group in the row of the group's last position, and a pooling source's projections of the
-//! position. A step first writes its tokens' window keys and projections into their rows, then
-//! a source writes the entries and index keys its tokens complete, so the selection and the
-//! attention read every key and entry from the rows. The context is the base's: it pages it,
-//! shares the pages of a common prefix between requests, and offloads them to the host tier; a
-//! group never spans a page, so a prefix the base shares ends at a group's end.
-//!
-//! The indexer's first level (the candidate blocks of `candidate_source_layer_id`) keeps every
-//! entry within `candidate_topk_blocks · candidate_block_size` positions, the longest context
-//! the deployment admits (`Config::positions`): the selection is the second level's alone.
+//! Layout (`PLANES = 16`, `PLANE_WIDTH = 1216` BF16 = `2,432 B` per plane):
+//! - Planes `0..10`: 40 layers' packed MXFP8 sliding-window keys (4 layers/plane, `272` BF16
+//!   = `544 B` each: `512` E4M3 codes + `16` U8 UE8M0 scales + `16 B` pad).
+//! - Planes `10..16`:
+//!   - Ratio-2 sources `s in 0..3` (layers `2, 8, 14`): FP32 `pool_kv` (`1024` BF16) at plane
+//!     `10 + 2*s` offset `0`, FP32 `pool_score` (`1024` BF16) at plane `10 + 2*s + 1` offset `0`.
+//!   - All 4 KV sources `s in 0..4` (layers `2, 8, 14, 20`): packed NVFP4 `entry` (`144` BF16 =
+//!     `288 B`) at plane `10 + s` offset `1024`, packed MXFP4 `index_key` (`48` BF16 = `96 B`) at
+//!     plane `10 + s` offset `1168`. (`1024 + 144 + 48 = 1216` exact.)
 
+use std::cell::RefCell;
+
+use layers::nn::RmsNorm;
+use layers::ops::{InvFreq, InvFreqArgs};
+use layers::prelude::*;
 use uniserve::checkpoint::Selection;
-use uniserve::nn::RmsNorm;
-use uniserve::ops::{InvFreq, InvFreqArgs};
-use uniserve::prelude::*;
 
 use crate::config::Config;
 use crate::kernels::{
-    Attend, AttendArgs, Commit, CommitArgs, Compress, CompressArgs, Place, RopeHeads,
-    RopeHeadsArgs, Rotation, SelectEntries, SelectEntriesArgs, SourceRows, SplitQKvNorm,
-    SplitQKvNormArgs,
+    AttendInvQuant, AttendInvQuantArgs, Compress, CompressArgs, IndexScoreCandidates,
+    IndexScoreCandidatesArgs, IndexScoreFull, IndexScoreFullArgs, IndexScoreFullBlkmax,
+    IndexScoreFullBlkmaxArgs, Place, RopeHeads, RopeHeadsArgs, RopeHeadsIndex, RopeHeadsIndexArgs,
+    Rotation, SelectCandidateBlocks, SelectCandidateBlocksArgs, SelectCandidateBlocksBlkmax,
+    SelectCandidateBlocksBlkmaxArgs, SelectTopkAndBlocks, SelectTopkAndBlocksArgs,
+    SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull, SelectTopkFullArgs,
+    SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows, SplitQKvNormCommit,
+    SplitQKvNormCommitArgs,
 };
 use crate::linear::BlockScaled;
 
-/// Where one layer's values lie in a position's row, in BF16 elements.
+/// Number of context layers (planes) in the target appended KV cache.
+/// Using 16 target layers ensures the draft cache (`1` layer) shares `span_of(16, 1) = 16`,
+/// yielding 1,024 tokens per draft unit and keeping 128K × BS=128 KV cache compact in HBM.
+pub const PLANES: usize = 16;
+
+/// Width of each plane in BF16 elements (`1216 * 2 = 2432 B`).
+pub const PLANE_WIDTH: usize = 1216;
+
+/// Packed MXFP8 window key stride in BF16 elements (`512 E4M3 + 16 UE8M0 + 16 pad = 544 B`).
+pub const WIN_STRIDE_BF16: usize = 272;
+
+/// Offset in BF16 elements of the packed NVFP4 compressed entry (`288 B = 144 BF16`).
+const ENTRY_OFF_BF16: usize = 1024;
+
+/// Offset in BF16 elements of the packed MXFP4 index key (`96 B = 48 BF16`).
+const KEY_OFF_BF16: usize = 1168;
+
+/// Maximum query rows scored per scratch chunk during full-context Level-1 indexing (`128 MB` max).
+const INDEX_Q_CHUNK: usize = 256;
+
+/// Where one layer's window key and optional compressed source lie in the 16-plane layout.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerRows {
-    /// The layer's window key, `head_dim` BF16.
-    pub window: usize,
-    /// The positions one of the entries it attends pools, `0` for none.
+    /// Plane index holding this layer's packed MXFP8 window key (`0..10`).
+    pub win_plane: usize,
+    /// Offset in BF16 elements inside `win_plane` (`0, 272, 544, 816`).
+    pub win_off: usize,
+    /// Positions one compressed entry pools (`0` for pure sliding-window layers).
     pub ratio: usize,
-    /// The source whose entries it attends, an index of [`Layout::sources`].
+    /// Index into [`Layout::sources`].
     pub source: Option<usize>,
 }
 
-/// A position's row of the appended context: every layer's window key and every source's
-/// values, `width` BF16 elements.
+/// The 16-plane compact context layout for all 40 backbone layers and 4 KV sources.
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub layers: Vec<LayerRows>,
     pub sources: Vec<SourceRows>,
-    /// The positions a window holds.
     pub window: usize,
-    pub width: usize,
+    pub planes: usize,
+    pub plane_width: usize,
 }
 
 impl Layout {
-    /// The layout of `config`'s layers.
+    /// Builds the 16-plane compact layout for `config`.
     pub fn new(config: &Config) -> Result<Self> {
-        let dim = config.head_dim;
         let positions = config.positions();
+        if config.num_hidden_layers > 40 {
+            return Err(Error::new(format!(
+                "compact 16-plane layout supports at most 40 layers, got {}",
+                config.num_hidden_layers
+            )));
+        }
 
-        let mut width = 0;
-        let mut take = |elements: usize| {
-            let at = width;
-            width += elements.div_ceil(16) * 16;
-            at
-        };
         let mut sources = Vec::new();
         let mut layers = Vec::new();
+        let mut pool_pair = 0usize;
+
         for layer in 0..config.num_hidden_layers {
-            let window = take(dim);
+            let win_plane = layer / 4;
+            let win_off = (layer % 4) * WIN_STRIDE_BF16;
             let ratio = config.ratio(layer);
             let source = match ratio {
                 0 => None,
@@ -96,17 +107,43 @@ impl Layout {
                         )));
                     }
                     if owner == layer {
-                        // A pooling source keeps the position's keys and scores, FP32, two
-                        // elements of the row each.
-                        let pool = match ratio {
-                            1 => 0,
-                            _ => take(2 * dim * 2),
+                        let s_idx = sources.len();
+                        // Assign `src_plane` disjoint from each source's own `(pool_kv, pool_sc)`
+                        // planes so `Compress` borrows all three planes mutably/immutably without
+                        // aliasing:
+                        //   s=0 (L2,  r=2): pool=(10,11), src=12
+                        //   s=1 (L8,  r=2): pool=(12,13), src=14
+                        //   s=2 (L14, r=2): pool=(14,15), src=10
+                        //   s=3 (L20, r=1): pool=(0,1),   src=11
+                        const SRC_PLANES: [usize; 4] = [12, 14, 10, 11];
+                        if s_idx >= SRC_PLANES.len() {
+                            return Err(Error::new(format!(
+                                "too many KV sources ({}) for 16-plane layout",
+                                s_idx + 1
+                            )));
+                        }
+                        let src_plane = SRC_PLANES[s_idx];
+                        let (pool_kv_plane, pool_sc_plane) = match ratio {
+                            1 => (0, 1),
+                            _ => {
+                                let kv_p = 10 + 2 * pool_pair;
+                                let sc_p = kv_p + 1;
+                                pool_pair += 1;
+                                if sc_p >= PLANES {
+                                    return Err(Error::new(
+                                        "too many ratio>1 pooling sources for 16-plane layout",
+                                    ));
+                                }
+                                (kv_p, sc_p)
+                            }
                         };
                         sources.push(SourceRows {
                             ratio,
-                            entry: take(dim),
-                            key: take(config.index_head_dim),
-                            pool,
+                            src_plane,
+                            entry_off: ENTRY_OFF_BF16,
+                            key_off: KEY_OFF_BF16,
+                            pool_kv_plane,
+                            pool_sc_plane,
                             capacity: positions / ratio,
                         });
                     }
@@ -114,7 +151,8 @@ impl Layout {
                 }
             };
             layers.push(LayerRows {
-                window,
+                win_plane,
+                win_off,
                 ratio,
                 source,
             });
@@ -124,13 +162,13 @@ impl Layout {
             layers,
             sources,
             window: config.sliding_window,
-            width,
+            planes: PLANES,
+            plane_width: PLANE_WIDTH,
         })
     }
 }
 
-/// The rotary embeddings of the model's layers: each a base's inverse frequencies, FP32 `[rope
-/// / 2]`, and for the layers with entries YaRN's interpolation of them.
+/// The rotary embeddings of the model's layers (plain base theta and YaRN compressed theta).
 pub struct Rope {
     plain: Tensor,
     compressed: Tensor,
@@ -138,7 +176,6 @@ pub struct Rope {
 }
 
 impl Rope {
-    /// The two embeddings of `config`'s layers.
     pub fn new(config: &Config) -> Result<Self> {
         let frequencies = |theta: f32| -> Result<Tensor> {
             let mut out = Tensor::unbound();
@@ -157,7 +194,6 @@ impl Rope {
         })
     }
 
-    /// The rotation of a layer with entries (`true`) or without.
     pub fn of(&self, compresses: bool) -> Rotation<'_> {
         match compresses {
             true => Rotation {
@@ -170,49 +206,45 @@ impl Rope {
             },
         }
     }
+
+    /// Plain inverse frequencies (`rope_theta`), used by pure sliding-window and DSpark layers.
+    pub fn plain_freq(&self) -> &Tensor {
+        &self.plain
+    }
 }
 
-/// A source layer's compressor: the projections of its pooled keys and their scores, the
-/// latents' norm, and the index keys' projection and norm.
 struct Compressor {
-    /// `[ratio > 1 ? 2 · head_dim : head_dim, hidden]` BF16: `wkv`'s rows, then `wgate`'s;
-    /// FP32 products.
     projections: BlockScaled,
     norm: RmsNorm,
-    /// `[index_head_dim, head_dim]` BF16 and `[index_head_dim]`.
     wk: Tensor,
     k_norm: Tensor,
     rows: SourceRows,
 }
 
-/// An index source's indexer: its queries' projection and their heads' weights, whole on every
-/// rank.
 struct Indexer {
-    /// `[heads · index_head_dim, q_lora_rank]` E4M3.
     wq_b: BlockScaled,
-    /// `[heads, hidden]` BF16.
     weights_proj: BlockScaled,
     heads: usize,
     dim: usize,
     topk: usize,
+    is_candidate_source: bool,
+    uses_candidates: bool,
+    candidate_topk_blocks: usize,
+    candidate_block_size: usize,
 }
 
-/// One layer's attention on one rank: its share of the query heads, the whole key head.
+/// One backbone layer's attention on one rank.
 pub struct Attention {
-    /// `[q_lora_rank + head_dim, hidden]` E4M3: `wq_a`'s rows followed by `wkv`'s.
     wq_kv: BlockScaled,
     q_norm: Tensor,
     wq_b: BlockScaled,
     kv_norm: Tensor,
-    /// `[groups · o_lora_rank, heads · head_dim / groups]` E4M3, computed per group.
     wo_a: BlockScaled,
     wo_b: BlockScaled,
-    /// `[heads]` FP32: each head's sink logit.
     sink: Tensor,
     compressor: Option<Compressor>,
     indexer: Option<Indexer>,
     rows: LayerRows,
-    /// The entries this layer attends: its source's.
     source: Option<SourceRows>,
     window: usize,
     heads: usize,
@@ -223,8 +255,6 @@ pub struct Attention {
 }
 
 impl Attention {
-    /// The attention at `weights` (`layers.<layer>.attn`) of layer `layer`, at the rank `mesh`
-    /// places: each rank holds a share of the query heads and of the output groups.
     pub fn new(
         config: &Config,
         weights: Weights<'_>,
@@ -252,57 +282,114 @@ impl Attention {
         let owns = config.kv_source_layer_ids.contains(&layer) && rows.ratio > 0;
         let indexes = config.index_source_layer_ids.contains(&layer) && rows.ratio > 0;
 
+        let hidden = config.hidden_size;
+        let dim = config.head_dim;
+        let q_lora_rank = config.q_lora_rank;
+        let total_heads = config.num_attention_heads;
+        let total_groups = config.o_groups;
+        let o_lora_rank = config.o_lora_rank;
+        let fp8 = weights.with_dtype(DType::Fp8);
+        let u8_weights = weights.with_dtype(DType::U8);
+
         let compressor = match (owns, source) {
             (true, Some(source)) => {
                 let compressor = weights.at("compressor");
                 let indexer = weights.at("indexer");
                 let whole: Selection<'_> = &[];
                 let mut joined = vec![(compressor.at("wkv").at("weight"), whole)];
-                if source.ratio > 1 {
+                let proj_rows = if source.ratio > 1 {
                     joined.push((compressor.at("wgate").at("weight"), whole));
-                }
+                    2 * dim
+                } else {
+                    dim
+                };
                 Some(Compressor {
-                    projections: BlockScaled::from_parts(Weights::concat(&joined)?, None),
-                    norm: RmsNorm::new(compressor.at("norm"), eps)?,
-                    wk: indexer.at("wk").at("weight").tensor(Parallel::None)?,
-                    k_norm: indexer.at("k_norm").at("weight").tensor(Parallel::None)?,
+                    projections: BlockScaled::from_parts(
+                        Weights::concat(&[proj_rows, hidden], &joined)?,
+                        None,
+                    )?,
+                    norm: RmsNorm::new(compressor.at("norm"), dim, eps)?,
+                    wk: indexer
+                        .at("wk")
+                        .at("weight")
+                        .tensor(&[config.index_head_dim, dim], Parallel::None)?,
+                    k_norm: indexer
+                        .at("k_norm")
+                        .at("weight")
+                        .tensor(&[config.index_head_dim], Parallel::None)?,
                     rows: source,
                 })
             }
             _ => None,
         };
+
+        let cand_layer = config.candidate_source_layer_id;
         let indexer = match indexes {
             true => {
                 let indexer = weights.at("indexer");
                 Some(Indexer {
-                    wq_b: BlockScaled::new(indexer.at("wq_b"), Parallel::None)?,
-                    weights_proj: BlockScaled::new(indexer.at("weights_proj"), Parallel::None)?,
+                    wq_b: BlockScaled::new(
+                        indexer.with_dtype(DType::Fp8).at("wq_b"),
+                        q_lora_rank,
+                        config.index_n_heads * config.index_head_dim,
+                        Parallel::None,
+                    )?,
+                    weights_proj: BlockScaled::new(
+                        indexer.at("weights_proj"),
+                        hidden,
+                        config.index_n_heads,
+                        Parallel::None,
+                    )?,
                     heads: config.index_n_heads,
                     dim: config.index_head_dim,
                     topk: config.index_topk,
+                    is_candidate_source: cand_layer == Some(layer),
+                    uses_candidates: cand_layer.is_some_and(|src| layer > src),
+                    candidate_topk_blocks: config.candidate_topk_blocks,
+                    candidate_block_size: config.candidate_block_size,
                 })
             }
             false => None,
         };
 
         let whole: Selection<'_> = &[];
-        let wq_kv_weight = Weights::concat(&[
-            (weights.at("wq_a").at("weight"), whole),
-            (weights.at("wkv").at("weight"), whole),
-        ])?;
-        let wq_kv_scale = Weights::concat(&[
-            (weights.at("wq_a").at("scale"), whole),
-            (weights.at("wkv").at("scale"), whole),
-        ])?;
+        let wq_kv_weight = Weights::concat(
+            &[q_lora_rank + dim, hidden],
+            &[
+                (fp8.at("wq_a").at("weight"), whole),
+                (fp8.at("wkv").at("weight"), whole),
+            ],
+        )?;
+        let wq_kv_scale = Weights::concat(
+            &[(q_lora_rank + dim) / 32, hidden / 32],
+            &[
+                (u8_weights.at("wq_a").at("scale"), whole),
+                (u8_weights.at("wkv").at("scale"), whole),
+            ],
+        )?;
 
         Ok(Self {
-            wq_kv: BlockScaled::from_parts(wq_kv_weight, Some(wq_kv_scale)),
-            q_norm: weights.at("q_norm").at("weight").tensor(Parallel::None)?,
-            wq_b: BlockScaled::new(weights.at("wq_b"), column)?,
-            kv_norm: weights.at("kv_norm").at("weight").tensor(Parallel::None)?,
-            wo_a: BlockScaled::new(weights.at("wo_a"), column)?,
-            wo_b: BlockScaled::new(weights.at("wo_b"), row)?,
-            sink: weights.at("attn_sink").tensor(column)?,
+            wq_kv: BlockScaled::from_parts(wq_kv_weight, Some(wq_kv_scale))?,
+            q_norm: weights
+                .at("q_norm")
+                .at("weight")
+                .tensor(&[q_lora_rank], Parallel::None)?,
+            wq_b: BlockScaled::new(fp8.at("wq_b"), q_lora_rank, total_heads * dim, column)?,
+            kv_norm: weights
+                .at("kv_norm")
+                .at("weight")
+                .tensor(&[dim], Parallel::None)?,
+            wo_a: BlockScaled::new(
+                fp8.at("wo_a"),
+                total_heads * dim / total_groups,
+                total_groups * o_lora_rank,
+                column,
+            )?,
+            wo_b: BlockScaled::new(fp8.at("wo_b"), total_groups * o_lora_rank, hidden, row)?,
+            sink: weights
+                .with_dtype(DType::F32)
+                .at("attn_sink")
+                .tensor(&[total_heads], column)?,
             compressor,
             indexer,
             rows,
@@ -316,38 +403,76 @@ impl Attention {
         })
     }
 
-    /// The layer over the step's tokens `x` `[tokens, hidden]` BF16, writing their rows and
-    /// reading every earlier one: `[tokens, hidden]` BF16. `selection` is the entries the last
-    /// index source selected, `[tokens, topk]` I32, which an index source replaces.
-    pub fn forward(
+    /// Attention over pre-quantized `(x_codes, x_scales)` alongside BF16 `x` (for BF16 compressor /
+    /// indexer weight projections). Returns FP32 directly from `all_reduce` when tensor-parallel so
+    /// the caller's `hc_post` fuses `cast(F32 -> BF16) + hc_post` with zero intermediate cast.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_quantized(
         &self,
         x: &Tensor,
+        x_codes: &Tensor,
+        x_scales: &Tensor,
         batch: &Lent<'_>,
         rope: &Rope,
         selection: &mut Option<Tensor>,
+        candidates: &mut Option<Tensor>,
     ) -> Result<Tensor> {
         let tokens = x.len();
         let (heads, dim) = (self.heads, self.head_dim);
         let rotation = rope.of(self.rows.ratio > 0);
         let place = batch.place();
 
-        // Fused `wq_a` + `wkv` projection, then fused `q_norm` + quantize(`qr`) and `kv_norm` +
-        // RoPE + FP8 round (`keys`) in one kernel launch.
-        let q_kv = self.wq_kv.forward(x, DType::Bf16)?;
+        // Fused `wq_a` + `wkv` projection using pre-quantized activations, plus optional
+        // compressor pool projections, followed by a single fused `SplitQKvNormCommit` kernel
+        // that produces MXFP8 `qr` and writes packed MXFP8 window keys (and ratio-2 pools)
+        // directly into `win_plane` without temporary key buffers or a separate `Commit` launch.
+        let q_kv = self
+            .wq_kv
+            .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
+        let compressor = self.compressor.as_ref();
+        let projections = match compressor {
+            Some(compressor) => Some(compressor.projections.forward(x, DType::F32)?),
+            None => None,
+        };
+        let pools = compressor.map(|c| c.rows);
+        let ratio = pools.map_or(0, |r| r.ratio);
         let mut qr_codes = Tensor::temporary(&[tokens, self.q_lora_rank], DType::Fp8);
         let mut qr_scales = Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8);
-        let mut keys = Tensor::temporary(&[tokens, dim], DType::Bf16);
-        call::<SplitQKvNorm>(SplitQKvNormArgs {
-            q_kv: &q_kv,
-            q_norm: &self.q_norm,
-            kv_norm: &self.kv_norm,
-            positions: batch.positions,
-            rotation,
-            eps: self.eps,
-            qr_codes: &mut qr_codes,
-            qr_scales: &mut qr_scales,
-            keys: &mut keys,
-        })?;
+        {
+            let mut planes = batch.planes.borrow_mut();
+            let win_idx = self.rows.win_plane;
+            // Disjoint plane borrows: win_plane is always in 0..10, while pool planes are in 10..16.
+            let (win_part, pool_part) = planes.split_at_mut(10);
+            let win_plane = &mut win_part[win_idx];
+            let (pool_kv_plane, pool_sc_plane) = match pools {
+                Some(r) if r.ratio > 1 => {
+                    let kv_i = r.pool_kv_plane - 10;
+                    let sc_i = r.pool_sc_plane - 10;
+                    let (lo, hi) = pool_part.split_at_mut(sc_i);
+                    (&mut lo[kv_i], &mut hi[0])
+                }
+                _ => {
+                    let (lo, hi) = pool_part.split_at_mut(1);
+                    (&mut lo[0], &mut hi[0])
+                }
+            };
+            call::<SplitQKvNormCommit>(SplitQKvNormCommitArgs {
+                q_kv: &q_kv,
+                q_norm: &self.q_norm,
+                kv_norm: &self.kv_norm,
+                projections: projections.as_ref().unwrap_or(&self.sink),
+                rotation,
+                place,
+                window: self.rows.win_off,
+                ratio,
+                eps: self.eps,
+                qr_codes: &mut qr_codes,
+                qr_scales: &mut qr_scales,
+                win_plane,
+                pool_kv_plane,
+                pool_sc_plane,
+            })?;
+        }
         drop(q_kv);
 
         let mut query = self
@@ -362,41 +487,43 @@ impl Attention {
             inverse: false,
         })?;
 
-        // The step's rows first: its window keys and a pooling source's projections; then the
-        // entries and index keys its tokens complete.
-        let compressor = self.compressor.as_ref();
-        let projections = match compressor {
-            Some(compressor) => Some(compressor.projections.forward(x, DType::F32)?),
-            None => None,
-        };
-        let pools = compressor.map(|compressor| compressor.rows);
-        call::<Commit>(CommitArgs {
-            keys: &keys,
-            projections: projections.as_ref().unwrap_or(&keys),
-            rows: &mut batch.rows.borrow_mut(),
-            place,
-            window: self.rows.window,
-            ratio: pools.map_or(0, |rows| rows.ratio),
-            pool: pools.map_or(0, |rows| rows.pool),
-        })?;
-        drop(keys);
         if let (Some(compressor), Some(projections)) = (compressor, &projections) {
+            let mut planes = batch.planes.borrow_mut();
+            let s = compressor.rows;
+            // `src_plane`, `pool_kv_plane`, and `pool_sc_plane` are guaranteed pairwise distinct
+            // by `Layout::new`, so split the slice safely into disjoint borrows.
+            let (src_plane, pool_kv_plane, pool_sc_plane): (&mut Tensor, &Tensor, &Tensor) =
+                if s.src_plane > s.pool_sc_plane {
+                    let (lo, hi) = planes.split_at_mut(s.src_plane);
+                    (&mut hi[0], &lo[s.pool_kv_plane], &lo[s.pool_sc_plane])
+                } else {
+                    let (lo, hi) = planes.split_at_mut(s.src_plane + 1);
+                    (
+                        &mut lo[s.src_plane],
+                        &hi[s.pool_kv_plane - (s.src_plane + 1)],
+                        &hi[s.pool_sc_plane - (s.src_plane + 1)],
+                    )
+                };
             call::<Compress>(CompressArgs {
                 projections,
                 norm: compressor.norm.weight(),
                 wk: &compressor.wk,
                 k_norm: &compressor.k_norm,
                 rotation,
-                rows: &mut batch.rows.borrow_mut(),
+                src_plane,
+                pool_kv_plane,
+                pool_sc_plane,
                 place,
-                source: compressor.rows,
+                source: s,
                 eps: compressor.norm.eps(),
             })?;
         }
         drop(projections);
 
         if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
-            *selection = Some(indexer.select(&qr_codes, &qr_scales, x, batch, rotation, source)?);
+            *selection = Some(indexer.select(
+                &qr_codes, &qr_scales, x, batch, rotation, source, candidates,
+            )?);
         }
         drop((qr_codes, qr_scales));
 
@@ -404,43 +531,51 @@ impl Attention {
             (Some(source), Some(list)) => (list, Some(source)),
             _ => (&query, None),
         };
-        let mut attended = query.like();
-        call::<Attend>(AttendArgs {
-            query: &query,
-            list,
-            rows: &batch.rows.borrow(),
-            place,
-            sink: &self.sink,
-            window: self.rows.window,
-            positions: self.window,
-            source,
-            scale: 1.0 / (dim as f32).sqrt(),
-            out: &mut attended,
-        })?;
+        let mut att_codes = Tensor::temporary(&[tokens, heads * dim], DType::Fp8);
+        let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::U8);
+        {
+            let planes = batch.planes.borrow();
+            let win_plane = &planes[self.rows.win_plane];
+            let src_plane = match source {
+                Some(s) => &planes[s.src_plane],
+                None => win_plane,
+            };
+            call::<AttendInvQuant>(AttendInvQuantArgs {
+                query: &query,
+                list,
+                win_plane,
+                src_plane,
+                place,
+                sink: &self.sink,
+                rotation,
+                window: self.rows.win_off,
+                positions: self.window,
+                source,
+                scale: 1.0 / (dim as f32).sqrt(),
+                codes: &mut att_codes,
+                scales: &mut att_scales,
+            })?;
+        }
         drop(query);
-
-        // Each head's output turned back from its position, then the grouped low-rank output
-        // projection of its E4M3 rounding.
-        call::<RopeHeads>(RopeHeadsArgs {
-            x: &mut attended,
-            positions: batch.positions,
-            rotation,
-            quantize: false,
-            inverse: true,
-        })?;
-        let grouped = self.wo_a.grouped(
-            &attended.reshape(&[tokens, heads * dim])?,
-            self.groups,
-            DType::Bf16,
-        )?;
-        drop(attended);
+        if self.wo_b.is_fp8() && !self.wo_a.reduces() {
+            let (grp_codes, grp_scales) =
+                self.wo_a
+                    .forward_quantized_to_mxfp8(&att_codes, &att_scales, self.groups)?;
+            drop((att_codes, att_scales));
+            return self
+                .wo_b
+                .forward_quantized(&grp_codes, &grp_scales, 1, DType::Bf16);
+        }
+        let grouped =
+            self.wo_a
+                .forward_quantized(&att_codes, &att_scales, self.groups, DType::Bf16)?;
+        drop((att_codes, att_scales));
         self.wo_b.forward(&grouped, DType::Bf16)
     }
 }
 
 impl Indexer {
-    /// The entries of `source` each token attends: the top `topk` of its scores ([`SelectEntries`]),
-    /// `[tokens, topk]` I32.
+    #[allow(clippy::too_many_arguments)]
     fn select(
         &self,
         qr_codes: &Tensor,
@@ -449,49 +584,211 @@ impl Indexer {
         batch: &Lent<'_>,
         rotation: Rotation<'_>,
         source: SourceRows,
+        candidates: &mut Option<Tensor>,
     ) -> Result<Tensor> {
         let tokens = x.len();
-        let mut query = self
+        let query = self
             .wq_b
             .forward_quantized(qr_codes, qr_scales, 1, DType::Bf16)?
             .reshape(&[tokens, self.heads, self.dim])?;
-        call::<RopeHeads>(RopeHeadsArgs {
-            x: &mut query,
+        let mut q_codes = Tensor::temporary(&[tokens, self.heads, self.dim], DType::Fp8);
+        let mut q_scales = Tensor::temporary(&[tokens, self.heads, self.dim / 32], DType::U8);
+        call::<RopeHeadsIndex>(RopeHeadsIndexArgs {
+            x: &query,
             positions: batch.positions,
             rotation,
-            quantize: true,
-            inverse: false,
+            q_codes: &mut q_codes,
+            q_scales: &mut q_scales,
         })?;
-        let weights = self.weights_proj.forward(x, DType::Bf16)?;
+        drop(query);
 
-        let mut scores = Tensor::temporary(&[tokens, source.capacity], DType::F32);
+        let weights = self.weights_proj.forward(x, DType::Bf16)?;
+        let scale = 1.0 / ((self.dim * self.heads) as f32).sqrt();
+        let place = batch.place();
+        let planes = batch.planes.borrow();
+        let src_plane = &planes[source.src_plane];
+
         let mut list = Tensor::temporary(&[tokens, self.topk], DType::I32);
-        call::<SelectEntries>(SelectEntriesArgs {
-            query: &query,
-            weights: &weights,
-            rows: &batch.rows.borrow(),
-            place: batch.place(),
-            source,
-            scale: 1.0 / ((self.dim * self.heads) as f32).sqrt(),
-            scores: &mut scores,
-            out: &mut list,
-        })?;
+
+        // Level-2 candidate-filtered indexing (layers 24, 28, 32, 36): score ONLY the
+        // `candidate_topk_blocks * candidate_block_size = 16,384` entries selected by layer 20.
+        if self.uses_candidates
+            && let Some(cand) = candidates.as_ref()
+        {
+            let cand_cap = self.candidate_topk_blocks * self.candidate_block_size;
+            let mut scores = Tensor::temporary(&[tokens, cand_cap], DType::U32);
+            call::<IndexScoreCandidates>(IndexScoreCandidatesArgs {
+                q_codes: &q_codes,
+                q_scales: &q_scales,
+                weights: &weights,
+                candidates: cand,
+                src_plane,
+                place,
+                source,
+                topk: self.topk,
+                block_size: self.candidate_block_size,
+                scale,
+                scores: &mut scores,
+            })?;
+            call::<SelectTopkCandidates>(SelectTopkCandidatesArgs {
+                scores: &scores,
+                candidates: cand,
+                place,
+                source,
+                block_size: self.candidate_block_size,
+                out: &mut list,
+            })?;
+            return Ok(list);
+        }
+
+        // Full-context indexing (layers 2, 8, 14, and candidate-source layer 20): chunk queries
+        // into blocks of at most `INDEX_Q_CHUNK` rows so score scratch stays <= 128 MB at 128K.
+        let q_chunk = if tokens <= 512 {
+            tokens.max(1)
+        } else {
+            INDEX_Q_CHUNK
+        };
+        let mut scores = Tensor::temporary(&[q_chunk, source.capacity], DType::U32);
+
+        let mut cand_out = match self.is_candidate_source {
+            true => Some(Tensor::temporary(
+                &[tokens, self.candidate_topk_blocks],
+                DType::I32,
+            )),
+            false => None,
+        };
+        let max_blocks = source.capacity.div_ceil(self.candidate_block_size.max(1));
+        let requests = batch.offsets.len().saturating_sub(1);
+        let page_size = src_plane.shape()[1];
+        let plane_width = src_plane.width();
+        let use_blkmax = self.heads == 32
+            && self.dim == 128
+            && self.topk <= 512
+            && self.candidate_block_size == 8
+            && self.candidate_topk_blocks <= 3840
+            && page_size == 64
+            && matches!(source.ratio, 1 | 2)
+            && source.capacity.is_multiple_of(8)
+            && (source.key_off * 2).is_multiple_of(16)
+            && (plane_width * 2).is_multiple_of(16)
+            && tokens <= 4 * requests;
+
+        let mut block_scores = match self.is_candidate_source || use_blkmax {
+            true => Some(Tensor::temporary(&[q_chunk, max_blocks], DType::U32)),
+            false => None,
+        };
+
+        let mut q_offset = 0;
+        while q_offset < tokens {
+            let q_count = (tokens - q_offset).min(q_chunk);
+            if use_blkmax && let Some(blk_max) = block_scores.as_mut() {
+                call::<IndexScoreFullBlkmax>(IndexScoreFullBlkmaxArgs {
+                    q_codes: &q_codes,
+                    q_scales: &q_scales,
+                    weights: &weights,
+                    src_plane,
+                    place,
+                    source,
+                    q_offset,
+                    q_count,
+                    topk: self.topk,
+                    scale,
+                    scores: &mut scores,
+                    blk_max,
+                })?;
+                call::<SelectTopkFullBlkmax>(SelectTopkFullBlkmaxArgs {
+                    scores: &scores,
+                    blk_max,
+                    place,
+                    source,
+                    q_offset,
+                    q_count,
+                    out: &mut list,
+                })?;
+                if let Some(cand) = cand_out.as_mut() {
+                    call::<SelectCandidateBlocksBlkmax>(SelectCandidateBlocksBlkmaxArgs {
+                        blk_max,
+                        place,
+                        source,
+                        q_offset,
+                        q_count,
+                        block_size: self.candidate_block_size,
+                        out: cand,
+                    })?;
+                }
+            } else {
+                call::<IndexScoreFull>(IndexScoreFullArgs {
+                    q_codes: &q_codes,
+                    q_scales: &q_scales,
+                    weights: &weights,
+                    src_plane,
+                    place,
+                    source,
+                    q_offset,
+                    q_count,
+                    topk: self.topk,
+                    scale,
+                    scores: &mut scores,
+                })?;
+                if let (Some(cand), Some(bscores)) = (cand_out.as_mut(), block_scores.as_mut())
+                    && self.candidate_block_size == 8
+                    && self.topk <= 3840
+                    && self.candidate_topk_blocks <= 3840
+                {
+                    call::<SelectTopkAndBlocks>(SelectTopkAndBlocksArgs {
+                        scores: &scores,
+                        block_scores: bscores,
+                        place,
+                        source,
+                        q_offset,
+                        q_count,
+                        block_size: self.candidate_block_size,
+                        out_topk: &mut list,
+                        out_cands: cand,
+                    })?;
+                } else {
+                    call::<SelectTopkFull>(SelectTopkFullArgs {
+                        scores: &scores,
+                        place,
+                        source,
+                        q_offset,
+                        q_count,
+                        out: &mut list,
+                    })?;
+                    if let (Some(cand), Some(bscores)) = (cand_out.as_mut(), block_scores.as_mut()) {
+                        call::<SelectCandidateBlocks>(SelectCandidateBlocksArgs {
+                            scores: &scores,
+                            block_scores: bscores,
+                            place,
+                            source,
+                            q_offset,
+                            q_count,
+                            block_size: self.candidate_block_size,
+                            out: cand,
+                        })?;
+                    }
+                }
+            }
+            q_offset += q_count;
+        }
+
+        if let Some(cand) = cand_out {
+            *candidates = Some(cand);
+        }
         Ok(list)
     }
 }
 
-/// What a layer reads of the batch: each token's position, where each request's tokens begin,
-/// and the step's place in the appended context ([`Place`]) with its rows, written in place.
+/// What a layer reads of the batch: positions, offsets, page tables, cache slots and all 16 planes.
 pub struct Lent<'a> {
     pub positions: &'a Tensor,
     pub offsets: &'a Tensor,
     pub tables: Tensor,
     pub slots: Tensor,
-    pub rows: std::cell::RefCell<Tensor>,
+    pub planes: RefCell<Vec<Tensor>>,
 }
 
 impl Lent<'_> {
-    /// The step's place in the context.
     pub fn place(&self) -> Place<'_> {
         Place {
             tables: &self.tables,

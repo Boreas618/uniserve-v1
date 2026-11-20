@@ -71,7 +71,7 @@ pub struct Args {
 pub struct Rows;
 
 impl Op for Rows {
-    const NAME: &'static str = proto::module::operator::ROWS;
+    const NAME: &'static str = "rows";
 
     type Args<'a> = Args;
 }

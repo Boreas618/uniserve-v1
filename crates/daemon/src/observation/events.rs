@@ -144,9 +144,4 @@ impl Table {
 
         self.rows.range(skip.min(self.rows.len())..)
     }
-
-    /// The id of the last appended event; 0 before the first.
-    pub(crate) fn last(&self) -> u64 {
-        self.next - 1
-    }
 }

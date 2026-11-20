@@ -2,11 +2,10 @@
 //! a worker over a runner that holds no model. The tests read what reaches the
 //! scheduler's channel.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
-use crate::batch::{
-    Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, Phase, Shape, Variant,
-};
+use crate::batch::{Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, Shape};
 use crate::executor::Route;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::Bucket;
@@ -18,7 +17,7 @@ use crossbeam_channel::{Receiver, Sender};
 use proto::request::RequestId;
 use service::lock;
 use storage::Key;
-use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Tier};
+use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Medium};
 use tensor::Tensor;
 
 use super::{Shadow, WorkerExecutor};
@@ -39,7 +38,7 @@ const FAILING: u64 = 13;
 /// number, a copy is issued with the batch, and the batches it prepares paired forwards for are
 /// recorded.
 struct Stub {
-    phases: Vec<Phase>,
+    functions: Vec<String>,
     graphs: Graphs,
     shadowed: Arc<Mutex<Vec<u64>>>,
 }
@@ -65,8 +64,8 @@ impl Forward for Stub {
 }
 
 impl Runner for Stub {
-    fn phases(&self) -> &[Phase] {
-        &self.phases
+    fn functions(&self) -> &[String] {
+        &self.functions
     }
 
     fn capturer(&self, graphs: Graphs) -> crate::worker::Result<Box<dyn Forward>> {
@@ -74,7 +73,7 @@ impl Runner for Stub {
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<Bucket> {
-        Ok(Bucket::decode(batch.shape.rows, batch.shape.variant))
+        Ok(Bucket::decode(batch.shape.rows, batch.shape.mode.greedy))
     }
 
     fn prepare_shadow_inputs(
@@ -139,7 +138,7 @@ pub(crate) fn node(
     let workers: Vec<Arc<crate::worker::Worker>> = (0..ranks)
         .map(|rank| {
             let runner = Stub {
-                phases: vec![Phase::Decode],
+                functions: vec!["decode".to_owned()],
                 graphs: Graphs::meta(Arc::clone(&kernels), 0),
                 shadowed: Arc::clone(shadowed),
             };
@@ -188,12 +187,12 @@ fn decode(id: u64, rows: u32) -> Batch {
     Batch {
         id: BatchId(id),
         group: GROUP,
-        phase: Phase::Decode,
+        function: Cow::Borrowed("decode"),
         kernels: 1,
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: Shape::decode(rows, Variant::DecodeGreedy),
+        shape: Shape::decode(rows, true),
         requests: (0..u64::from(rows))
             .map(|row| RequestId(100 * id + row))
             .collect(),
@@ -203,9 +202,9 @@ fn decode(id: u64, rows: u32) -> Batch {
     }
 }
 
-/// Host batch `id` of `phase`, launched as `variant`, on `group`: one row of one request, which
-/// names no rank and reads one result and writes another.
-pub(crate) fn host_batch(id: u64, group: GroupId, phase: Phase, variant: Variant) -> Batch {
+/// Host batch `id` of `function` on `group`: one row of one request, which names no rank and reads
+/// one result and writes another.
+pub(crate) fn host_batch(id: u64, group: GroupId, function: &'static str, dealt: bool) -> Batch {
     let row = crate::batch::MediaRow {
         request: RequestId(9),
         slot: 1,
@@ -227,17 +226,12 @@ pub(crate) fn host_batch(id: u64, group: GroupId, phase: Phase, variant: Variant
     Batch {
         id: BatchId(id),
         group,
-        phase,
+        function: Cow::Borrowed(function),
         kernels: 1,
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: Shape {
-            rows: 1,
-            tokens: 0,
-            variant,
-            extent: crate::batch::Extent::None,
-        },
+        shape: Shape::host(function, 1, dealt),
         requests: vec![row.request],
         columns: Columns::default(),
         media: vec![row],
@@ -271,7 +265,7 @@ fn every_batch_s_output_reaches_the_scheduler_once_as_output() {
     let mut stray = decode(4, 1);
     stray.group = GroupId(9);
     let mut unserved = decode(2, 1);
-    unserved.phase = Phase::Prefill;
+    unserved.function = Cow::Borrowed("prefill");
 
     groups.submit(decode(1, 2));
     groups.submit(unserved);
@@ -298,7 +292,7 @@ fn every_batch_s_output_reaches_the_scheduler_once_as_output() {
     // A batch no rank serves, one the runners fail, and one of a group that is not the
     // scheduler's arrive as their errors.
     assert_eq!(refused.id, BatchId(2));
-    assert!(refusal.to_string().contains("Prefill"), "{refusal}");
+    assert!(refusal.to_string().contains("prefill"), "{refusal}");
     assert_eq!(failed.id, BatchId(FAILING));
     assert!(
         failure.to_string().contains("the runner fails this batch"),
@@ -368,7 +362,7 @@ fn a_copy_s_finish_arrives_just_before_the_output_of_the_batch_that_ran_it() {
     let store = Request::Store {
         group: GROUP,
         keys: vec![Key([4; 32])],
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     let copy = Completion::Copy {
         group: GROUP,
@@ -498,7 +492,7 @@ fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_en
 fn a_peer_passes_a_video_encode_its_ranks_do_not_serve_and_refuses_host_work_it_must_run() {
     let (route, _) = node(1, &Arc::default());
 
-    let encode = host_batch(1, GROUP, Phase::VideoEncode, Variant::VideoEncode);
+    let encode = host_batch(1, GROUP, "video_encode", true);
     let submission = route.run(1, encode, false, false).unwrap();
     let Some(Status::Success((output, _))) = submission.wait_timeout(LONG) else {
         panic!("the encode was not passed");
@@ -506,6 +500,6 @@ fn a_peer_passes_a_video_encode_its_ranks_do_not_serve_and_refuses_host_work_it_
     assert!(output.calls.is_empty());
     assert_eq!(route.completed(GROUP).unwrap(), 1);
 
-    let track = host_batch(2, GROUP, Phase::AudioEncode, Variant::AudioEncode);
+    let track = host_batch(2, GROUP, "audio_encode", false);
     assert!(route.run(2, track, false, false).is_err());
 }

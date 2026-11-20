@@ -5,7 +5,7 @@
 //! that ask for them at every position but the first; `min_tokens` holds the end of a request
 //! back; and a banned word bans its last token wherever the history ends with its prefix.
 
-use engine::batch::{Batch, Phase, Variant};
+use engine::batch::{Batch, StepMode};
 use proto::request::{Event, FinishReason, RequestId};
 
 use crate::harness::{
@@ -84,7 +84,7 @@ fn a_long_prompt_is_computed_in_chunks_between_the_decodes_of_a_running_request(
     harness.settle(100);
 
     let chunks: Vec<Vec<i32>> = harness
-        .batches_of_phase(long, Phase::Prefill)
+        .batches_of_function(long, "prefill")
         .iter()
         .map(|batch| row_positions(batch, long))
         .collect();
@@ -96,14 +96,14 @@ fn a_long_prompt_is_computed_in_chunks_between_the_decodes_of_a_running_request(
     let prefills = |formed: &Vec<Batch>| {
         formed
             .iter()
-            .any(|batch| batch.phase == Phase::Prefill && batch.requests.contains(&long))
+            .any(|batch| batch.function == "prefill" && batch.requests.contains(&long))
     };
     let first = steps.iter().position(prefills).unwrap();
     let last = steps.iter().rposition(prefills).unwrap();
     let beside = steps[first..=last]
         .iter()
         .flatten()
-        .filter(|batch| batch.phase == Phase::Decode && batch.requests.contains(&decoding));
+        .filter(|batch| batch.function == "decode" && batch.requests.contains(&decoding));
     assert!(
         beside.count() >= 4,
         "the running request decodes between the chunks"
@@ -121,7 +121,7 @@ fn only_the_chunk_that_ends_the_prompt_samples() {
     let id = harness.submit(token(1, 20, 3));
     harness.settle(100);
 
-    let prefills = harness.batches_of_phase(id, Phase::Prefill);
+    let prefills = harness.batches_of_function(id, "prefill");
     let chunks: Vec<Vec<i32>> = prefills
         .iter()
         .map(|batch| row_positions(batch, id))
@@ -136,19 +136,19 @@ fn only_the_chunk_that_ends_the_prompt_samples() {
     );
     let logits: Vec<i32> = prefills.iter().map(|batch| logits_row(batch, id)).collect();
     assert_eq!(logits, [-1, -1, 0]);
-    let variants: Vec<Variant> = prefills.iter().map(|batch| batch.shape.variant).collect();
+    let modes: Vec<StepMode> = prefills.iter().map(|batch| batch.shape.mode).collect();
     assert_eq!(
-        variants,
+        modes,
         [
-            Variant::PrefillWrite,
-            Variant::PrefillWrite,
-            Variant::PrefillGreedy
+            StepMode::PREFILL_WRITE,
+            StepMode::PREFILL_WRITE,
+            StepMode::PREFILL_GREEDY
         ]
     );
 
     // Three tokens: the last chunk's and two decodes'.
     assert_eq!(harness.tokens(id).len(), 3);
-    assert_eq!(harness.batches_of_phase(id, Phase::Decode).len(), 2);
+    assert_eq!(harness.batches_of_function(id, "decode").len(), 2);
 }
 
 /// A context that ends with an image block samples nothing from its prompt: its prefill names no
@@ -163,7 +163,7 @@ fn a_context_that_ends_with_an_image_samples_nothing_and_decodes_from_the_first_
     let id = harness.submit(request);
     harness.settle(100);
 
-    let prefills = harness.batches_of_phase(id, Phase::Prefill);
+    let prefills = harness.batches_of_function(id, "prefill");
     assert_eq!(prefills.len(), 1);
     assert_eq!(
         row_positions(&prefills[0], id),
@@ -173,7 +173,7 @@ fn a_context_that_ends_with_an_image_samples_nothing_and_decodes_from_the_first_
 
     // Every token is a decode's; the first decode reads BOS after the block, at the rotary
     // position after the image's.
-    let decodes = harness.batches_of_phase(id, Phase::Decode);
+    let decodes = harness.batches_of_function(id, "decode");
     assert_eq!(decodes.len(), 3);
     let first = &decodes[0];
     let at = row_span(first, id).unwrap().start;
@@ -206,7 +206,7 @@ fn prompt_scores_cover_every_position_but_the_first_and_only_reach_the_requests_
     harness.settle(100);
 
     let targets = |id: RequestId| -> Vec<i32> {
-        let prefills = harness.batches_of_phase(id, Phase::Prefill);
+        let prefills = harness.batches_of_function(id, "prefill");
         let mut targets = Vec::new();
         for batch in &prefills {
             let span = row_span(batch, id).unwrap();
@@ -223,8 +223,8 @@ fn prompt_scores_cover_every_position_but_the_first_and_only_reach_the_requests_
     expected.push(-1);
     assert_eq!(targets(asking), expected);
     assert!(targets(silent).iter().all(|target| *target == -1));
-    for batch in harness.batches_of_phase(asking, Phase::Prefill) {
-        assert_eq!(batch.shape.variant, Variant::PrefillScored);
+    for batch in harness.batches_of_function(asking, "prefill") {
+        assert_eq!(batch.shape.mode, StepMode::PREFILL_SCORED);
         assert!(batch.requests.contains(&silent));
     }
 

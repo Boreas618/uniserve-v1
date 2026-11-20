@@ -4,7 +4,7 @@
 //! model declares; the values here are the batch of one forward, assembled from the columns a
 //! test states.
 
-use nn::{Phase, Tensor, TokenBatch};
+use nn::{Tensor, TokenBatch};
 
 /// Tokens of one cache page: the page a deployment's cache holds when its
 /// `kv_cache_config.block_size` states none, the largest the attention packages read. It holds
@@ -24,12 +24,13 @@ const ATTENDED_PAIRS: u64 = 4096 * 64;
 /// multiprocessors of its own, so a profile run clears them as a deployment does.
 pub const WORKSPACE_BYTES: usize = ops::attention::counter_bytes(ATTENDED_PAIRS) as usize;
 
-/// The batch of one forward of `phase` over pages of `page_size` tokens whose rows read at most
-/// `max_kv_len` keys: `columns` holds its `positions`, `slot_mapping`, `seq_lens`,
-/// `query_offsets` and `logits_rows`, in that order, and `ngram` the tokens' ids and the ids
-/// before each row (`TokenBatch::token_history`) for a model that reads them.
+/// The batch of one forward (`decode` = true for decode, false for prefill) over pages of
+/// `page_size` tokens whose rows read at most `max_kv_len` keys: `columns` holds its `positions`,
+/// `slot_mapping`, `seq_lens`, `query_offsets` and `logits_rows`, in that order, and `ngram` the
+/// tokens' ids and the ids before each row (`TokenBatch::token_history`) for a model that reads
+/// them.
 pub fn batch(
-    phase: Phase,
+    decode: bool,
     columns: [Tensor; 5],
     ngram: Option<(Tensor, Tensor)>,
     page_size: u32,
@@ -51,7 +52,7 @@ pub fn batch(
         seq_lens,
         query_offsets,
         logits_rows,
-        phase,
+        decode,
         page_size,
         num_tokens,
         max_kv_len,

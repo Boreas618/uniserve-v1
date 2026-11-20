@@ -10,8 +10,7 @@
 //!
 //! Every deployment here roots its chains at the zero seed: its groups state no page seeds.
 
-use engine::batch::Phase;
-use engine::batch::cache::CacheGroupKind;
+use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
 use proto::request::{Event, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
@@ -83,7 +82,7 @@ fn reads(harness: &Harness, owner: OwnerId) -> bool {
 fn first_written(harness: &Harness, id: RequestId, skip: usize) -> i32 {
     let batches = harness.batches().into_iter().skip(skip);
     let mut prefills =
-        batches.filter(|batch| batch.phase == Phase::Prefill && batch.requests.contains(&id));
+        batches.filter(|batch| batch.function == "prefill" && batch.requests.contains(&id));
     let prefill = prefills.next().expect("a prefill of the request");
     row_positions(&prefill, id)[0]
 }
@@ -373,9 +372,9 @@ fn an_admission_pins_the_device_part_of_its_hit_and_loads_the_host_part_after_it
 /// `free`).
 #[test]
 fn a_migrating_request_commits_its_partial_last_block_of_each_class_under_its_tail_key() {
-    let window = CacheGroupKind::SlidingWindow { window: 8 };
+    let window = ContextPolicy::windowed(8);
     let mut harness = Deployment::tokens()
-        .cache(&[(CacheGroupKind::Full, BLOCK), (window, BLOCK)])
+        .cache(&[(ContextPolicy::append(), BLOCK), (window, BLOCK)])
         .build();
     let id = harness.submit(token(1, 6, 20));
     let (owner, generated, written) = migrate(&mut harness, id, 5);

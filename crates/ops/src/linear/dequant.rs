@@ -82,7 +82,7 @@ pub struct DequantGemmArgs {
 pub struct DequantGemm;
 
 impl Op for DequantGemm {
-    const NAME: &'static str = proto::module::operator::DEQUANT_GEMM;
+    const NAME: &'static str = "dequant_gemm";
 
     type Args<'a> = DequantGemmArgs;
 }
@@ -125,7 +125,7 @@ pub struct GatherDequantGemmArgs {
 pub struct GatherDequantGemm;
 
 impl Op for GatherDequantGemm {
-    const NAME: &'static str = proto::module::operator::GATHER_DEQUANT_GEMM;
+    const NAME: &'static str = "gather_dequant_gemm";
 
     type Args<'a> = GatherDequantGemmArgs;
 }
@@ -163,7 +163,7 @@ pub struct RouteDequantGemmArgs {
 pub struct RouteDequantGemm;
 
 impl Op for RouteDequantGemm {
-    const NAME: &'static str = proto::module::operator::ROUTE_DEQUANT_GEMM;
+    const NAME: &'static str = "route_dequant_gemm";
 
     type Args<'a> = RouteDequantGemmArgs;
 }

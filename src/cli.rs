@@ -35,22 +35,22 @@ pub(crate) struct LogLevels {
     /// Log level of every target, `info` when unset.
     #[arg(long, global = true)]
     pub log_level: Option<LevelFilter>,
-    /// Log level of the daemon's HTTP stack (`daemon::http::LOG_TARGETS`), the
+    /// Log level of the daemon's connection layer (`daemon::connections::LOG_TARGETS`), the
     /// `--log-level` when unset.
     #[arg(long, global = true)]
     pub log_level_http: Option<LevelFilter>,
 }
 
 impl LogLevels {
-    /// The levels of a process that runs no HTTP stack.
+    /// The levels of a process that runs no connection layer.
     pub(crate) fn levels(&self) -> logging::Levels {
         logging::Levels::new(self.log_level)
     }
 
-    /// The levels of a process that serves the daemon's HTTP stack.
+    /// The levels of a process that serves the daemon's connection layer.
     pub(crate) fn serving(&self) -> logging::Levels {
         self.levels()
-            .with(daemon::http::LOG_TARGETS, self.log_level_http)
+            .with(daemon::connections::LOG_TARGETS, self.log_level_http)
     }
 }
 

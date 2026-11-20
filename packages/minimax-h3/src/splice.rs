@@ -6,8 +6,8 @@
 //! and the clip that ends the timeline its tail too. A clip after the first fades its first
 //! `overlap` frames against its predecessor's tail.
 
-use uniserve::ops::{Blend, BlendArgs};
-use uniserve::prelude::*;
+use layers::ops::{Blend, BlendArgs};
+use layers::prelude::*;
 
 use crate::config::FRAMES;
 

@@ -19,9 +19,9 @@
 //! the streams a block read with that block's output and logits, folds them, and normalizes and
 //! mixes the folded streams.
 
-use uniserve::nn::{Linear, RmsNorm};
-use uniserve::ops::unary;
-use uniserve::prelude::*;
+use layers::nn::{Linear, RmsNorm};
+use layers::ops::unary;
+use layers::prelude::*;
 
 /// A gated hyper-connection, its modules named as the checkpoint names them.
 pub struct HyperConnection {
@@ -51,22 +51,31 @@ impl HyperConnection {
         eps: f32,
         injects: bool,
     ) -> Result<Self> {
+        let width = streams * hidden;
         let down = weights.at("input_mix_weight_down").at("weight");
         let input_mix_weight_down = match injects {
             true => Linear::from_weight(
-                Weights::concat(&[
-                    (down, &[]),
-                    (weights.at("block_inject_weight").at("weight"), &[]),
-                ])?,
+                Weights::concat(
+                    &[rank + streams, width],
+                    &[
+                        (down, &[]),
+                        (weights.at("block_inject_weight").at("weight"), &[]),
+                    ],
+                )?,
                 Parallel::None,
             ),
-            false => Linear::from_weight(down.tensor(Parallel::None)?, Parallel::None),
+            false => Linear::from_weight(down.tensor(&[rank, width], Parallel::None)?, Parallel::None),
         };
 
         Ok(Self {
-            hc_norm: RmsNorm::centred(weights.at("hc_norm"), eps)?,
+            hc_norm: RmsNorm::centred(weights.at("hc_norm"), width, eps)?,
             input_mix_weight_down,
-            input_mix_weight_up: Linear::new(weights.at("input_mix_weight_up"), Parallel::None)?,
+            input_mix_weight_up: Linear::new(
+                weights.at("input_mix_weight_up"),
+                rank,
+                width,
+                Parallel::None,
+            )?,
             hidden,
             streams,
             rank,

@@ -11,9 +11,9 @@ members = [
     "crates/core",
     "crates/platform",
     "crates/daemon",
+    "crates/download",
     "crates/engine",
     "crates/media",
-    "crates/models",
     "crates/nn",
     "crates/nn/testing",
     "crates/ops",
@@ -25,6 +25,7 @@ members = [
     "crates/testkit/tests/deployment",
     "crates/compile",
     "crates/kernels",
+    "crates/layers",
     "crates/proto",
     "crates/proto/derive",
     "crates/service",
@@ -40,6 +41,7 @@ members = [
     "packages/accept",
     "packages/agreement",
     "packages/arrival",
+    "packages/builtin-kernels",
     "packages/builtins",
     "packages/graph-runner",
     "packages/cache-aware",
@@ -49,14 +51,19 @@ members = [
     "packages/chunked-rms-norm",
     "packages/deepseek-v41",
     "packages/disaggregation",
+    "packages/dynamo",
     "packages/f16-weights",
+    "packages/http-api",
+    "packages/kv-events",
     "packages/latency",
     "packages/layout",
     "packages/minimax-h3",
+    "packages/mock",
     "packages/openai",
     "packages/pd-schedule",
     "packages/prefill-share",
     "packages/priority",
+    "packages/processors",
     "packages/qwen3",
     "packages/qwen3-vl",
     "packages/qwen36",
@@ -66,7 +73,9 @@ members = [
     "packages/request-probes",
     "packages/shortest-first",
     "packages/speculation",
+    "packages/sql-query",
     "packages/step-probes",
+    "packages/telemetry",
     "tests/deployments/cache-aware",
     "tests/deployments/chunked-prefill",
     "tests/deployments/deepseek-v41",
@@ -76,12 +85,14 @@ members = [
     "tests/deployments/priority",
     "tests/deployments/qwen3",
     "tests/deployments/qwen3-chunked-norm",
+    "tests/deployments/qwen3-mock",
     "tests/deployments/qwen3-successor",
     "tests/deployments/qwen3-echo",
     "tests/deployments/qwen3-trap",
     "tests/deployments/qwen36",
     "tests/deployments/qwen36-chunked-delta",
     "tests/deployments/qwen36-f16",
+    "tests/deployments/qwen36-mock",
     "tests/deployments/qwen36-mtp",
     "tests/deployments/qwen36-trap",
     "tests/deployments/qwen4-exp",
@@ -158,13 +169,13 @@ uniserve-core = { path = "crates/core" }
 platform = { path = "crates/platform" }
 tensor = { path = "crates/tensor" }
 daemon = { path = "crates/daemon" }
+download = { path = "crates/download" }
 engine = { path = "crates/engine" }
 media = { path = "crates/media" }
 nn = { path = "crates/nn" }
 nn-testing = { path = "crates/nn/testing" }
 ops = { path = "crates/ops" }
 ops-derive = { path = "crates/ops/derive" }
-models = { path = "crates/models" }
 processing = { path = "crates/processing" }
 processing-testing = { path = "crates/processing/testing" }
 registry = { path = "crates/registry" }
@@ -173,13 +184,22 @@ request-probes = { path = "packages/request-probes" }
 step-probes = { path = "packages/step-probes" }
 arrival = { path = "packages/arrival" }
 graph-runner = { path = "packages/graph-runner" }
-# The built-in endpoints of the OpenAI API, which the daemon serves natively.
+# The built-in protocol packages compiled to wasm32.
+dynamo = { path = "packages/dynamo" }
+http-api = { path = "packages/http-api" }
+kv-events = { path = "packages/kv-events" }
 openai = { path = "packages/openai" }
+processors = { path = "packages/processors" }
+sql-query = { path = "packages/sql-query" }
+telemetry = { path = "packages/telemetry" }
 qwen3 = { path = "packages/qwen3" }
 qwen36-mtp = { path = "packages/qwen36-mtp" }
 qwen4-exp = { path = "packages/qwen4-exp" }
+builtin-kernels = { path = "packages/builtin-kernels" }
+mock = { path = "packages/mock" }
 compile = { path = "crates/compile" }
 kernels = { path = "crates/kernels" }
+layers = { path = "crates/layers" }
 proto = { path = "crates/proto" }
 proto-derive = { path = "crates/proto/derive" }
 testkit = { path = "crates/testkit" }

@@ -100,9 +100,17 @@ fn binding(family: &str, files: BTreeMap<String, String>) -> Bind {
     }
 }
 
+/// Fixture families exercised by unit tests of the processor primitives.
+const TEST_FAMILIES: [crate::Family; 4] = [
+    crate::qwen::QWEN3,
+    crate::qwen::QWEN3_5_MOE,
+    crate::qwen::QWEN4_EXP,
+    crate::minimax_h3::FAMILY,
+];
+
 /// The instance `bind` binds, and its facts.
 fn bound(bind: Bind) -> (Processor, Bound) {
-    Processor::bind(&crate::FAMILIES, bind, &Characters::chat()).unwrap()
+    Processor::bind(&TEST_FAMILIES, bind, &Characters::chat()).unwrap()
 }
 
 /// The facts of a chat binding.
@@ -127,7 +135,7 @@ fn hello(bind: Bind) -> Vec<Segment> {
 /// it.
 #[test]
 fn every_family_is_declared_with_its_claims_and_files() {
-    let declared: Vec<interface::Family> = crate::FAMILIES.iter().map(declare).collect();
+    let declared: Vec<interface::Family> = TEST_FAMILIES.iter().map(declare).collect();
     let ids: Vec<&str> = declared.iter().map(|family| family.id.as_str()).collect();
     assert_eq!(ids, ["qwen3", "qwen3_5_moe", "qwen4_exp", "minimax_h3"]);
 
@@ -196,7 +204,7 @@ fn a_qwen3_checkpoint_binds_to_the_facts_its_files_state() {
 /// so are options the family does not take.
 #[test]
 fn a_checkpoint_without_what_its_family_reads_is_refused() {
-    let refused = |bind: Bind| match Processor::bind(&crate::FAMILIES, bind, &Characters::chat()) {
+    let refused = |bind: Bind| match Processor::bind(&TEST_FAMILIES, bind, &Characters::chat()) {
         Ok(_) => panic!("the binding is refused"),
         Err(error) => error,
     };
@@ -284,7 +292,7 @@ fn a_template_renders_from_where_its_checkpoint_keeps_it() {
     let mut neither = qwen3_export_files();
     neither.remove("chat_template.jinja");
     let Err(error) = Processor::bind(
-        &crate::FAMILIES,
+        &TEST_FAMILIES,
         binding("qwen3", neither),
         &Characters::chat(),
     ) else {
@@ -591,7 +599,7 @@ fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
         ..Bind::default()
     };
     let (program, bound) =
-        Processor::bind(&crate::FAMILIES, bind.clone(), &Characters::chat()).unwrap();
+        Processor::bind(&TEST_FAMILIES, bind.clone(), &Characters::chat()).unwrap();
     let Bound::Video(facts) = bound else {
         panic!("a video family binds to video facts");
     };
@@ -630,5 +638,5 @@ fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
         video: None,
         ..bind
     };
-    assert!(Processor::bind(&crate::FAMILIES, unbound, &Characters::chat()).is_err());
+    assert!(Processor::bind(&TEST_FAMILIES, unbound, &Characters::chat()).is_err());
 }

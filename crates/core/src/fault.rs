@@ -1,8 +1,11 @@
 //! What a package did that the core refuses.
 
 use core::fmt;
+use vstd::prelude::*;
 
 use crate::handles::Handle;
+
+verus! {
 
 /// A request's number in the base's request records.
 pub type RequestId = u64;
@@ -17,7 +20,6 @@ pub type GroupId = u32;
 /// causes one is unregistered ([`crate::Registry::unregister`]) and its key resolves to the
 /// registration it covered.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Fault {
     /// The handle names nothing: it was never lent to this instance, or the call that lent it
     /// returned.
@@ -74,6 +76,8 @@ pub enum Fault {
     /// The package trapped, exhausted fuel, or violated the boundary encoding.
     Trapped(String),
 }
+
+} // verus!
 
 impl fmt::Display for Fault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

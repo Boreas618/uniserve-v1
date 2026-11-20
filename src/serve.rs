@@ -26,7 +26,7 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use daemon::http::command::{Report, Submit};
+use daemon::connections::command::{Report, Submit};
 use daemon::package::Package;
 use daemon::package::revision::{Record, Status};
 
@@ -47,7 +47,7 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
         .address
         .context("`serve` takes the address of the package")?;
     let package = Package::read(&address)?;
-    let socket = daemon::http::command::socket(&package.name)?;
+    let socket = daemon::connections::command::socket(&package.name)?;
     if let Ok(stream) = UnixStream::connect(&socket) {
         return update(stream, &package);
     }

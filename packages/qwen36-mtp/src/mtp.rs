@@ -1,9 +1,9 @@
 //! The drafter and the composition.
 
+use layers::nn::{Linear, RmsNorm, sample};
+use layers::ops::{Cat, CatArgs};
+use layers::prelude::*;
 use qwen36::{Config, DecoderLayer, LayerType, Qwen36, Qwen36State};
-use uniserve::nn::{Linear, RmsNorm, sample};
-use uniserve::ops::{Cat, CatArgs};
-use uniserve::prelude::*;
 
 /// What the drafter keeps for a request: the target's last hidden states, which each
 /// verification keeps for the draft after it, and the keys and values of its own layer.
@@ -41,15 +41,29 @@ impl Mtp {
                 text.mtp_num_hidden_layers
             )));
         }
-        let mtp = checkpoint.weights().at("mtp");
+        let dtype = text.dtype();
+        let mtp = checkpoint.weights(dtype).at("mtp");
         let eps = text.rms_norm_eps;
-        let element = DType::Bf16.size();
+        let element = dtype.size();
         let kv_heads = text.kv_heads(mesh);
 
         Ok(Self {
-            pre_fc_norm_embedding: RmsNorm::centred(mtp.at("pre_fc_norm_embedding"), eps)?,
-            pre_fc_norm_hidden: RmsNorm::centred(mtp.at("pre_fc_norm_hidden"), eps)?,
-            fc: Linear::new(mtp.at("fc"), Parallel::None)?,
+            pre_fc_norm_embedding: RmsNorm::centred(
+                mtp.at("pre_fc_norm_embedding"),
+                text.hidden_size,
+                eps,
+            )?,
+            pre_fc_norm_hidden: RmsNorm::centred(
+                mtp.at("pre_fc_norm_hidden"),
+                text.hidden_size,
+                eps,
+            )?,
+            fc: Linear::new(
+                mtp.at("fc"),
+                2 * text.hidden_size,
+                text.hidden_size,
+                Parallel::None,
+            )?,
             layer: DecoderLayer::new(
                 text,
                 mtp.at("layers").at(0),
@@ -58,7 +72,7 @@ impl Mtp {
                 0,
                 String::new(),
             )?,
-            norm: RmsNorm::centred(mtp.at("norm"), eps)?,
+            norm: RmsNorm::centred(mtp.at("norm"), text.hidden_size, eps)?,
             hidden_bytes: text.hidden_size * element,
             kv_bytes: 2 * kv_heads * text.head_dim * element,
         })

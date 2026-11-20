@@ -4,7 +4,7 @@
 use std::os::fd::AsFd;
 
 use ::storage::protocol::{ErrorKind, Item};
-use ::storage::{Access, Claimant, Client, Error, Mode, Role, Scope};
+use ::storage::{Sharing, Claimant, Client, Error, Mode, Role, Scope};
 
 use crate::server::{
     GPU, Running, contents, device, epoch_worker, head, host, key, memfd, quota_of, reserved,
@@ -46,9 +46,9 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
     first
         .put(
             vec![
-                tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(2), "values#0/0", 1, 0, Access::Exclusive),
-                tensor(key(3), "buffer", 2, 0, Access::Exclusive),
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
+                tensor(key(3), "buffer", 2, 0, Sharing::Private),
             ],
             &[
                 (device(200, None), storages[0].as_fd()),
@@ -90,13 +90,13 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
     let own = memfd(&[4; 4]);
     second
         .put(
-            vec![tensor(key(4), "values#0/0", 0, 0, Access::Exclusive)],
+            vec![tensor(key(4), "values#0/0", 0, 0, Sharing::Private)],
             &[(device(30, segment(2, 0)), own.as_fd())],
         )
         .unwrap();
     let more = memfd(&[5; 4]);
     let refused = second.put(
-        vec![tensor(key(5), "values#0/1", 0, 0, Access::Exclusive)],
+        vec![tensor(key(5), "values#0/1", 0, 0, Sharing::Private)],
         &[(device(1, segment(2, 1)), more.as_fd())],
     );
     match refused {
@@ -163,9 +163,9 @@ fn a_epoch_kept_as_its_weights_leaves_its_successor_the_rest() {
     first
         .put(
             vec![
-                tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(2), "values#0/0", 1, 0, Access::Exclusive),
-                tensor(key(3), "buffer", 2, 0, Access::Exclusive),
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
+                tensor(key(3), "buffer", 2, 0, Sharing::Private),
             ],
             &[
                 (device(200, None), storages[0].as_fd()),
@@ -323,8 +323,8 @@ fn a_weight_move_without_a_transfer_server_is_refused_and_moves_nothing() {
     first
         .put(
             vec![
-                tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(2), "values#0/0", 1, 0, Access::Exclusive),
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
             ],
             &[
                 (device(200, None), storages[0].as_fd()),
@@ -565,7 +565,7 @@ fn a_put_in_place_of_a_tensor_its_caller_does_not_see_is_admitted_against_the_qu
     let weights = memfd(&[1; 4]);
     trial
         .put(
-            vec![tensor(key(3), "weights", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(3), "weights", 0, 0, Sharing::Shared)],
             &[(device(100, None), weights.as_fd())],
         )
         .unwrap();
@@ -574,7 +574,7 @@ fn a_put_in_place_of_a_tensor_its_caller_does_not_see_is_admitted_against_the_qu
     // place of the trial's, in a storage of their own past the quota.
     let larger = memfd(&[2; 4]);
     let result = serving.put(
-        vec![tensor(key(3), "weights", 0, 0, Access::ReadOnly)],
+        vec![tensor(key(3), "weights", 0, 0, Sharing::Shared)],
         &[(device(150, None), larger.as_fd())],
     );
     assert_eq!(server_error(result), ErrorKind::Quota);
@@ -596,7 +596,7 @@ fn a_process_of_a_previous_claim_reads_reserves_and_copies_nothing() {
     let weights = memfd(&[1; 4]);
     serving
         .put(
-            vec![tensor(key(4), "weights", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(4), "weights", 0, 0, Sharing::Shared)],
             &[(host(4), weights.as_fd())],
         )
         .unwrap();
@@ -643,7 +643,7 @@ fn a_deployment_s_tensors_are_not_seen_by_another_deployment() {
     let weights = memfd(&[1; 4]);
     owner
         .put(
-            vec![tensor(key(6), "weights", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
             &[(host(4), weights.as_fd())],
         )
         .unwrap();
@@ -673,7 +673,7 @@ fn a_deployment_s_tensors_are_not_seen_by_another_deployment() {
     assert_eq!(other.retain(vec![key(6)], Vec::new()).unwrap(), 0);
     let copy = memfd(&[2; 4]);
     let result = other.put(
-        vec![tensor(key(6), "weights", 0, 0, Access::ReadOnly)],
+        vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
         &[(host(4), copy.as_fd())],
     );
     assert_eq!(server_error(result), ErrorKind::Invalid);
@@ -699,7 +699,7 @@ fn a_standby_promotes_only_a_copy_it_still_reads() {
     let planes = memfd(&[1; 4]);
     first
         .put(
-            vec![tensor(key(12), "planes", 0, 0, Access::Exclusive)],
+            vec![tensor(key(12), "planes", 0, 0, Sharing::Private)],
             &[(host(4), planes.as_fd())],
         )
         .unwrap();
@@ -744,7 +744,7 @@ fn a_standby_of_the_scope_adopts_its_storage_by_promotion() {
     let storage = memfd(&[7; 4]);
     writer
         .put(
-            vec![tensor(key(9), "planes", 0, 0, Access::Exclusive)],
+            vec![tensor(key(9), "planes", 0, 0, Sharing::Private)],
             &[(host(4), storage.as_fd())],
         )
         .unwrap();

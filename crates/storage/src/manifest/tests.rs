@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::records::{Access, Location};
+use crate::records::{Sharing, Location};
 use crate::transfer::{Link, LinkEnd, Listing, Region, Retainer, TensorListing, TransferListing};
 
 use super::*;
@@ -1341,7 +1341,7 @@ fn listed(key: Key, name: &str, location: Location, epoch: u64) -> TensorListing
         storage_bytes: 0,
         dtype: "uint8".into(),
         shape: vec![0],
-        access: Access::ReadOnly,
+        access: Sharing::Shared,
         writer: None,
     }
 }

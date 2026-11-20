@@ -23,12 +23,12 @@
 //! muxing call's output its generated artifact ([`MediaOutput`]), each a sealed memory file the
 //! process shares.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use proto::phase::Phase;
 use proto::video::Layout;
 use serde::{Deserialize, Serialize};
 use storage::runtime::GroupId;
@@ -83,6 +83,7 @@ macro_rules! ensure_valid {
 
 pub mod cache;
 pub mod capacity;
+pub(crate) mod columns;
 pub mod philox;
 
 pub use capacity::Capacity;
@@ -140,9 +141,11 @@ pub struct Batch {
     /// The batch's number, which its output and a stall report name it by.
     pub id: BatchId,
     /// The worker group whose ranks run the batch.
+    #[serde(with = "storage::serde_core::group_id")]
     pub group: GroupId,
-    /// What every call of the batch computes.
-    pub phase: Phase,
+    /// What every call of the batch computes: an opaque model-defined function name
+    /// (for example `"prefill"`, `"decode"`, `"verify"`, `"refill"`, `"encode_image"`).
+    pub function: Cow<'static, str>,
     /// The newest kernel generation whose graphs the batch may replay. Each bucket serves from
     /// the newest generation its graphs were switched to on the group's ranks, at most this one:
     /// the scheduler stamps the number of a generation whose buckets are being switched from the
@@ -499,7 +502,7 @@ pub struct Columns {
     /// each of its tokens, the prompt token after it: the next input token, and for its last the
     /// first prompt token after the call, so a prompt is scored at every position but its first
     /// however it is chunked (vLLM's alignment). A batch that names one is served by
-    /// [`Variant::PrefillScored`].
+    /// [`StepMode::PREFILL_SCORED`].
     pub targets: Vec<i32>,
 }
 
@@ -541,293 +544,143 @@ impl Rows {
 pub struct Row {
     /// The request slot the call runs on, in the batch's worker group.
     pub slot: u32,
-    /// What the call computes: a prefill (or a refill) chunk, a decode or a verification.
-    pub kind: Phase,
+    /// What the call computes (for example `"prefill"`, `"refill"`, `"decode"`, `"verify"`).
+    pub function: Cow<'static, str>,
     /// The attention cache group the call's keys and values belong to.
     pub cache_group: u32,
     /// The half-open row range the call owns in the batch's device columns.
     pub rows: std::ops::Range<u32>,
 }
 
-/// The kind of forward a captured graph serves: the bucket key the worker selects by.
+/// Per-step execution modifiers that distinguish captured graphs of the same function.
 ///
-/// A bucket only ever holds a forward of its own variant: a decode row cannot be served by a
-/// prefill graph, and a prefill that projects logits has different outputs from one that only
-/// writes the KV cache.
-///
-/// # The token variants
-///
-/// | variant | writes | sampler |
-/// --- | --- | ---
-/// | [`Variant::PrefillWrite`] | the KV cache | runs over every row, and every row's draw is discarded (`logits_rows` are all `-1`) |
-/// | [`Variant::PrefillOutput`] | the KV cache **and** every sampling row's logits | runs over every row of the bucket; a row that ends a prompt keeps its token |
-/// | [`Variant::PrefillGreedy`] | the same, for a batch whose prompt endings are all greedy | runs, greedily |
-/// | [`Variant::PrefillScored`] | the same, and the scores of every prompt token the batch's `targets` name | runs over every row, one draw per row |
-/// | [`Variant::DecodeGreedy`] | one token per row | runs, greedily |
-/// | [`Variant::DecodeSampled`] | one token per row | runs, one draw per row |
-///
-/// A prefill bucket carries the sampler because the logits are computed anyway, and because it is
-/// what makes a first token possible without a decode step spent only on choosing it. The draw is
-/// the expensive tail: its candidate selection visits every row of the bucket for milliseconds,
-/// which a batch of greedy prompt endings and a batch that ends no prompt both have no use for. So
-/// those two take the greedy tail, and only a batch with a drawing row pays for the draw.
-///
-/// **A greedy row in a drawing bucket is served by the draw:** the runner stages it with a top-k
-/// width of one, so its candidate set is its largest shaped logit and its draw selects it, the
-/// token the greedy launch sequence would choose (ties to the lowest id on both paths). A batch may
-/// therefore mix greedy and drawn rows, prompt endings or decodes, and is served as a drawing one.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
-pub enum Variant {
-    /// Decode rows drawn from the slot state, sampled greedily.
-    DecodeGreedy,
-    /// Decode rows drawn from the slot state, sampled with the bucket's sampler graph.
-    DecodeSampled,
-    /// Prefill rows of host tokens writing the KV cache, keeping no hidden state.
-    PrefillWrite,
-    /// Prefill rows of host tokens that also project each row's last hidden state.
-    PrefillOutput,
-    /// A [`Self::PrefillOutput`] whose rows that end a prompt are all greedy: each row's first
-    /// token is the argmax of its shaped logits, and nothing is drawn.
-    PrefillGreedy,
-    /// A [`Self::PrefillOutput`] that also scores prompt tokens (`prompt_logprobs`): every token
-    /// whose target the batch names ([`Columns::targets`]) has its logits projected and its
-    /// target's log-probability, rank and candidates reported on the raw distribution.
-    ///
-    /// A variant of its own because the scoring projects every token of the bucket rather than
-    /// one per row, which a prefill that scores nothing does not pay for: a batch none of whose
-    /// requests asks for prompt logprobs is served by the other prefill variants, with their
-    /// launches. Its prompt endings are drawn, a greedy one as a draw over its largest candidate.
-    PrefillScored,
-    /// One encode of prompt rows: the text model's and the vision tower's outputs, kept as the
-    /// conditioning the denoiser reads.
-    Encode,
-    /// One denoising step of one latent layout: the diffusion model's velocity, applied to the
-    /// latents in place (a request's steps are one batch each, never a loop inside a batch).
-    Denoise,
-    /// One clip decoded from latents into a raster.
-    Decode,
-    /// One audio track decoded from latents into interleaved PCM.
-    ///
-    /// A variant of its own because the graph is: a clip's decode is a stack of three-dimensional
-    /// convolutions over a voxel grid, and a track's is the vocoder's upsampling and dilated
-    /// one-dimensional convolutions. One bucket cannot hold both, and a capture is keyed by the
-    /// graph a bucket runs.
-    AudioDecode,
-    /// One video unit encoded on the host: the postprocessor's `[frames, rows, columns, 3]` raster
-    /// into the encoded unit the assembly appends.
-    VideoEncode,
-    /// One request's audio track encoded on the host: the decoder's interleaved PCM into the track
-    /// the assembly carries.
-    AudioEncode,
-    /// One request's encoded units and track assembled into its MP4, on the host.
-    Mux,
-    /// One request's trajectory opened. The denoiser draws the request's noise at its first step,
-    /// so this call computes nothing: it is the scheduler's step between a prompt's encoding and
-    /// the first denoising call.
-    LatentPrepare,
-    /// One request's condition media read on the host: its bytes decoded and laid out as the
-    /// model's encoders read them, in storage a later call of the request reads.
-    MediaRead,
-    /// An encoder's call over an image: a chat request's image encoded by its vision or latent
-    /// encoder ([`Phase::VisionEncode`], [`Phase::LatentEncode`]) into the encoder output its
-    /// prefill reads. A video request has no such call: its text encoding runs the vision tower
-    /// over its conditions' vision blocks, under this key and eagerly, and its latent preparation
-    /// encodes its condition latents.
-    ConditionEncode,
-    /// A rank's part in an expert step it has no tokens for: every expert layer, and nothing else.
-    ExpertJoin,
-    /// One verification per row: a committed token followed by its drafts, each token evaluated
-    /// as the decode step at its position and sampled greedily; the row commits the drafts its
-    /// own samples agree with and the sample after them. A bucket of `rows` verifications holds
-    /// `rows` times one more than the deployment's drafts tokens.
-    VerifyGreedy,
-    /// A [`Self::VerifyGreedy`] whose tokens are drawn, a greedy row as a draw over its one
-    /// largest candidate.
-    VerifySampled,
-    /// The drafter's forward behind a prefill or a verification of the same rows and tokens:
-    /// its entries over the positions whose next token the step before it committed, then the
-    /// drafts each row proposes, chained on the device. No batch states it: the worker issues
-    /// it behind the batch it follows.
-    Draft,
+/// A function like `"prefill"` may execute with KV-write only (`outputs = false`), greedy token
+/// selection (`greedy = true`), distribution drawing (`greedy = false`), or full-prompt scoring
+/// (`scores = true`). Host work (`host = true`) runs outside device graphs and imposes no row
+/// bucket bound; `dealt = true` runs in every process holding ranks of the group.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct StepMode {
+    /// Picks each row's token by argmax rather than drawing from the shaped distribution.
+    pub greedy: bool,
+    /// Scores every prompt token whose target the batch names ([`Columns::targets`]).
+    pub scores: bool,
+    /// Projects sampling rows' logits (`false` for write-only prefills).
+    pub outputs: bool,
+    /// Executed on host threads rather than a device graph; captures no bucket bound.
+    pub host: bool,
+    /// Host batch executed in every process holding ranks of its group.
+    pub dealt: bool,
 }
 
-/// The stage a forward is measured under: the variants of one computation together, as the
-/// worker's host ranges and a media batch's log line name it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum Stage {
-    Decode,
-    Verify,
-    Draft,
-    Prefill,
-    TextEncoding,
-    Denoising,
-    VideoDecoding,
-    AudioDecoding,
-    VideoEncoding,
-    AudioEncoding,
-    Muxing,
-    LatentPreparation,
-    MediaReading,
-    ConditionEncoding,
-    ExpertJoin,
-}
+impl StepMode {
+    pub const DEFAULT: Self = Self {
+        greedy: false,
+        scores: false,
+        outputs: false,
+        host: false,
+        dealt: false,
+    };
 
-impl Stage {
-    /// The stage's name, as a log line and a range name it.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Decode => "decode",
-            Self::Verify => "verify",
-            Self::Draft => "draft",
-            Self::Prefill => "prefill",
-            Self::TextEncoding => "text_encoding",
-            Self::Denoising => "denoising",
-            Self::VideoDecoding => "video_decoding",
-            Self::AudioDecoding => "audio_decoding",
-            Self::VideoEncoding => "video_encoding",
-            Self::AudioEncoding => "audio_encoding",
-            Self::Muxing => "muxing",
-            Self::LatentPreparation => "latent_preparation",
-            Self::MediaReading => "media_reading",
-            Self::ConditionEncoding => "condition_encoding",
-            Self::ExpertJoin => "expert_join",
+    pub const DECODE_GREEDY: Self = Self {
+        greedy: true,
+        scores: false,
+        outputs: true,
+        host: false,
+        dealt: false,
+    };
+
+    pub const DECODE_SAMPLED: Self = Self {
+        greedy: false,
+        scores: false,
+        outputs: true,
+        host: false,
+        dealt: false,
+    };
+
+    pub const VERIFY_GREEDY: Self = Self::DECODE_GREEDY;
+    pub const VERIFY_SAMPLED: Self = Self::DECODE_SAMPLED;
+
+    pub const PREFILL_WRITE: Self = Self {
+        greedy: true,
+        scores: false,
+        outputs: false,
+        host: false,
+        dealt: false,
+    };
+
+    pub const PREFILL_GREEDY: Self = Self {
+        greedy: true,
+        scores: false,
+        outputs: true,
+        host: false,
+        dealt: false,
+    };
+
+    pub const PREFILL_OUTPUT: Self = Self {
+        greedy: false,
+        scores: false,
+        outputs: true,
+        host: false,
+        dealt: false,
+    };
+
+    pub const PREFILL_SCORED: Self = Self {
+        greedy: false,
+        scores: true,
+        outputs: true,
+        host: false,
+        dealt: false,
+    };
+
+    pub const HOST: Self = Self {
+        greedy: false,
+        scores: false,
+        outputs: false,
+        host: true,
+        dealt: false,
+    };
+
+    pub const HOST_DEALT: Self = Self {
+        greedy: false,
+        scores: false,
+        outputs: false,
+        host: true,
+        dealt: true,
+    };
+
+    /// Human-readable step label combining `function` and this mode for logs and error messages.
+    pub fn label<'a>(&self, function: &'a str) -> Cow<'a, str> {
+        match function {
+            "decode" => Cow::Borrowed(if self.greedy {
+                "decode_greedy"
+            } else {
+                "decode_sampled"
+            }),
+            "verify" => Cow::Borrowed(if self.greedy {
+                "verify_greedy"
+            } else {
+                "verify_sampled"
+            }),
+            "prefill" => Cow::Borrowed(if self.scores {
+                "prefill_scored"
+            } else if !self.outputs {
+                "prefill_write"
+            } else if self.greedy {
+                "prefill_greedy"
+            } else {
+                "prefill_output"
+            }),
+            other => Cow::Borrowed(other),
         }
     }
 }
 
-impl fmt::Display for Stage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
-    }
-}
-
-impl Variant {
-    /// The stage this variant is measured under.
-    pub const fn stage(self) -> Stage {
-        match self {
-            Self::DecodeGreedy | Self::DecodeSampled => Stage::Decode,
-            Self::VerifyGreedy | Self::VerifySampled => Stage::Verify,
-            Self::Draft => Stage::Draft,
-            Self::PrefillWrite
-            | Self::PrefillOutput
-            | Self::PrefillGreedy
-            | Self::PrefillScored => Stage::Prefill,
-            Self::Encode => Stage::TextEncoding,
-            Self::Denoise => Stage::Denoising,
-            Self::Decode => Stage::VideoDecoding,
-            Self::AudioDecode => Stage::AudioDecoding,
-            Self::VideoEncode => Stage::VideoEncoding,
-            Self::AudioEncode => Stage::AudioEncoding,
-            Self::Mux => Stage::Muxing,
-            Self::LatentPrepare => Stage::LatentPreparation,
-            Self::MediaRead => Stage::MediaReading,
-            Self::ConditionEncode => Stage::ConditionEncoding,
-            Self::ExpertJoin => Stage::ExpertJoin,
-        }
-    }
-
-    /// The variant's name, as a capture report prints it.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::DecodeGreedy => "decode_greedy",
-            Self::DecodeSampled => "decode_sampled",
-            Self::PrefillWrite => "prefill_write",
-            Self::PrefillOutput => "prefill_output",
-            Self::PrefillGreedy => "prefill_greedy",
-            Self::PrefillScored => "prefill_scored",
-            Self::Encode => "encode",
-            Self::Denoise => "denoise",
-            Self::Decode => "decode",
-            Self::AudioDecode => "audio_decode",
-            Self::VideoEncode => "video_encode",
-            Self::AudioEncode => "audio_encode",
-            Self::Mux => "mux",
-            Self::LatentPrepare => "latent_prepare",
-            Self::MediaRead => "media_read",
-            Self::ConditionEncode => "condition_encode",
-            Self::ExpertJoin => "expert_join",
-            Self::VerifyGreedy => "verify_greedy",
-            Self::VerifySampled => "verify_sampled",
-            Self::Draft => "draft",
-        }
-    }
-
-    /// Whether this variant is a media computation rather than a causal-LM forward: a batch of
-    /// it carries [`MediaRow`]s, and its bucket an [`Extent`].
-    ///
-    /// The two families never share a bucket: a causal-LM runner refuses a media variant by name
-    /// rather than serving it from a graph shaped for another computation.
-    pub const fn media(self) -> bool {
-        matches!(
-            self,
-            Self::Encode
-                | Self::Denoise
-                | Self::Decode
-                | Self::AudioDecode
-                | Self::VideoEncode
-                | Self::AudioEncode
-                | Self::Mux
-                | Self::LatentPrepare
-                | Self::MediaRead
-                | Self::ConditionEncode
-        )
-    }
-
-    /// Whether this variant is performed on the host rather than on a device.
-    ///
-    /// These calls capture no graph: their work is reading, encoding and muxing, which the
-    /// process's media thread pool does. A bucket of one states which device serves the call and
-    /// never an extent, so no resolution narrows it.
-    pub const fn host(self) -> bool {
-        matches!(
-            self,
-            Self::VideoEncode
-                | Self::AudioEncode
-                | Self::Mux
-                | Self::MediaRead
-                | Self::ConditionEncode
-        )
-    }
-
-    /// Whether a batch of this host variant is the work of every process that holds ranks of its
-    /// group, each doing the part of it whose blocks its own ranks hold: a video encode round
-    /// reads each of its units in the run of the rank that decoded it (the decode rounds' deal,
-    /// `runner::decoder::RoundConfig`), and the process that holds that rank encodes the unit
-    /// into the unit's own encoded block there. A batch of any other host variant reads blocks
-    /// one process holds, and runs once (`crate::executor::Route`).
-    pub const fn dealt(self) -> bool {
-        matches!(self, Self::VideoEncode)
-    }
-
-    /// Whether a bucket of this variant picks each row's token by taking the largest candidate
-    /// rather than by drawing one.
-    ///
-    /// A greedy request states temperature zero, whose shaping divides by one, so the row's largest
-    /// candidate *is* its token. A bucket of greedy rows takes the argmax launch sequence; one with
-    /// a drawn row draws, and serves its greedy rows as a draw over their one largest candidate. A
-    /// prefill that ends no prompt keeps no token, so it takes the cheaper of the two.
-    pub const fn greedy(self) -> bool {
-        matches!(
-            self,
-            Self::DecodeGreedy | Self::PrefillGreedy | Self::PrefillWrite | Self::VerifyGreedy
-        )
-    }
-
-    /// Whether a bucket of this variant scores the prompt tokens its batch's targets name.
-    pub const fn scores(self) -> bool {
-        matches!(self, Self::PrefillScored)
-    }
-
-    /// Whether a forward of this variant draws its inputs from the slot state one token per row.
-    pub const fn is_decode(self) -> bool {
-        matches!(self, Self::DecodeGreedy | Self::DecodeSampled)
-    }
-}
-
-impl fmt::Display for Variant {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
-    }
+/// Whether `function` is one of the causal token-step functions rather than a media function.
+pub fn is_token_function(function: &str) -> bool {
+    matches!(
+        function,
+        "prefill" | "refill" | "decode" | "verify" | "draft" | "expert_join"
+    )
 }
 
 /// One forward's size: what it asks a captured graph to hold.
@@ -837,33 +690,133 @@ impl fmt::Display for Variant {
 /// prefill a chunk of host tokens, which may be more than its rows. A media computation is
 /// captured for one extent as well, so its shape states it; a token forward's is
 /// [`Extent::None`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct Shape {
+    pub function: Cow<'static, str>,
+    pub mode: StepMode,
     pub rows: u32,
     pub tokens: u32,
-    pub variant: Variant,
     pub extent: Extent,
 }
 
 impl Shape {
     /// A decode forward of `rows` rows.
-    pub const fn decode(rows: u32, variant: Variant) -> Self {
+    pub const fn decode(rows: u32, greedy: bool) -> Self {
         Self {
+            function: Cow::Borrowed("decode"),
+            mode: if greedy {
+                StepMode::DECODE_GREEDY
+            } else {
+                StepMode::DECODE_SAMPLED
+            },
             rows,
             tokens: rows,
-            variant,
             extent: Extent::None,
         }
     }
 
-    /// A prefill or encode forward of `rows` rows holding `tokens` tokens.
-    pub const fn prefill(rows: u32, tokens: u32, variant: Variant) -> Self {
+    /// A prefill forward of `rows` rows holding `tokens` tokens with `mode`.
+    pub const fn prefill(rows: u32, tokens: u32, mode: StepMode) -> Self {
         Self {
+            function: Cow::Borrowed("prefill"),
+            mode,
             rows,
             tokens,
-            variant,
             extent: Extent::None,
         }
+    }
+
+    /// A verification forward of `rows` rows holding `tokens` tokens.
+    pub const fn verify(rows: u32, tokens: u32, greedy: bool) -> Self {
+        Self {
+            function: Cow::Borrowed("verify"),
+            mode: if greedy {
+                StepMode::VERIFY_GREEDY
+            } else {
+                StepMode::VERIFY_SAMPLED
+            },
+            rows,
+            tokens,
+            extent: Extent::None,
+        }
+    }
+
+    /// A drafter forward of `rows` rows holding `tokens` tokens.
+    pub const fn draft(rows: u32, tokens: u32) -> Self {
+        Self {
+            function: Cow::Borrowed("draft"),
+            mode: StepMode::DEFAULT,
+            rows,
+            tokens,
+            extent: Extent::None,
+        }
+    }
+
+    /// An expert-union join step.
+    pub const fn expert_join() -> Self {
+        Self {
+            function: Cow::Borrowed("expert_join"),
+            mode: StepMode::DEFAULT,
+            rows: 1,
+            tokens: 1,
+            extent: Extent::None,
+        }
+    }
+
+    /// A host call shape of `function` over `rows` rows.
+    pub fn host(function: impl Into<Cow<'static, str>>, rows: u32, dealt: bool) -> Self {
+        Self {
+            function: function.into(),
+            mode: if dealt {
+                StepMode::HOST_DEALT
+            } else {
+                StepMode::HOST
+            },
+            rows,
+            tokens: 0,
+            extent: Extent::None,
+        }
+    }
+
+    /// A vision/image encoding shape of `rows` rows and `tokens` patches.
+    pub const fn encode_image(rows: u32, tokens: u32) -> Self {
+        Self {
+            function: Cow::Borrowed("encode_image"),
+            mode: StepMode::HOST,
+            rows,
+            tokens,
+            extent: Extent::None,
+        }
+    }
+
+    /// Whether this shape is a decode forward.
+    pub fn is_decode(&self) -> bool {
+        self.function == "decode"
+    }
+
+    /// Whether this shape is a prefill forward.
+    pub fn is_prefill(&self) -> bool {
+        self.function == "prefill"
+    }
+
+    /// Whether this shape is a verification forward.
+    pub fn is_verify(&self) -> bool {
+        self.function == "verify"
+    }
+
+    /// Whether this shape is an expert-union join.
+    pub fn is_expert_join(&self) -> bool {
+        self.function == "expert_join"
+    }
+
+    /// Whether this shape is a media computation rather than a causal-LM forward.
+    pub fn is_media(&self) -> bool {
+        !is_token_function(&self.function)
+    }
+
+    /// Display label combining function name and mode.
+    pub fn label(&self) -> Cow<'_, str> {
+        self.mode.label(&self.function)
     }
 }
 
@@ -872,7 +825,9 @@ impl fmt::Display for Shape {
         write!(
             formatter,
             "{}/{} rows/{} tokens",
-            self.variant, self.rows, self.tokens
+            self.label(),
+            self.rows,
+            self.tokens
         )
     }
 }
@@ -1043,7 +998,7 @@ pub struct MediaRow {
     /// alone. `None` when every rank of the group runs its share: a video decode round, whose
     /// units are dealt to the ranks of the decoder group, in order in an even round and in reverse
     /// in an odd one, each decoding its own, and the encode of a round, which each process runs
-    /// over the units its ranks decoded ([`Variant::dealt`]).
+    /// over the units its ranks decoded ([`StepMode::dealt`]).
     pub rank: Option<u32>,
     /// A chat image's encoded file, for the vision or latent encoding of a token request's
     /// image; `None` for every other row.
@@ -1084,7 +1039,7 @@ impl Batch {
             "a batch repeats a request"
         );
 
-        if self.shape.variant.media() {
+        if self.shape.is_media() {
             self.check_media()?;
         } else {
             self.check_tokens()?;
@@ -1099,7 +1054,7 @@ impl Batch {
         ensure_valid!(
             self.media.is_empty(),
             "a {} batch carries media rows",
-            self.shape.variant
+            self.shape.label()
         );
         ensure_valid!(
             self.columns.calls() == self.requests.len(),
@@ -1123,16 +1078,16 @@ impl Batch {
     /// The rules of a media batch: one row per request within the shape, the extent its graph is
     /// captured for, each row's read count within its results, and one rank or none.
     fn check_media(&self) -> ValidationResult<()> {
-        let variant = self.shape.variant;
+        let label = self.shape.label();
         ensure_valid!(
             self.media.len() == self.requests.len(),
-            "a {variant} batch of {} requests carries {} media rows",
+            "a {label} batch of {} requests carries {} media rows",
             self.requests.len(),
             self.media.len()
         );
         ensure_valid!(
             self.media.len() <= self.shape.rows as usize,
-            "a {variant} batch carries {} media rows, more than its shape's {}",
+            "a {label} batch carries {} media rows, more than its shape's {}",
             self.media.len(),
             self.shape.rows
         );
@@ -1141,8 +1096,10 @@ impl Batch {
         // device computation is captured for one resolution, so a batch that states none cannot
         // say which graph serves it.
         ensure_valid!(
-            self.shape.extent != Extent::None || variant.host() || variant == Variant::Encode,
-            "a {variant} batch states no extent: its kernels are captured for one resolution, \
+            self.shape.extent != Extent::None
+                || self.shape.mode.host
+                || self.shape.function == "encode",
+            "a {label} batch states no extent: its kernels are captured for one resolution, \
              and a batch cannot say which"
         );
 
@@ -1156,7 +1113,7 @@ impl Batch {
             self.media
                 .windows(2)
                 .all(|pair| pair[0].rank == pair[1].rank),
-            "a {variant} batch's rows name different ranks to run on"
+            "a {label} batch's rows name different ranks to run on"
         );
         Ok(())
     }
@@ -1272,14 +1229,14 @@ impl Columns {
         Ok(())
     }
 
-    /// Checks that prompt-scoring targets match `shape.variant` and banned token lists are sorted.
+    /// Checks that prompt-scoring targets match `shape.mode.scores` and banned token lists are sorted.
     fn check_targets_and_bans(&self, shape: &Shape) -> ValidationResult<()> {
         let scores = self.targets.iter().any(|target| *target >= 0);
         ensure_valid!(
-            scores == shape.variant.scores(),
+            scores == shape.mode.scores,
             "a {} batch {} prompt targets",
-            shape.variant,
-            if shape.variant.scores() {
+            shape.label(),
+            if shape.mode.scores {
                 "names no"
             } else {
                 "names"
@@ -1372,25 +1329,25 @@ mod tests {
         Batch {
             id: BatchId(4),
             group: GroupId(1),
-            phase: Phase::Verify,
+            function: Cow::Borrowed("verify"),
             kernels: 0,
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape::prefill(4, 8, Variant::VerifyGreedy),
+            shape: Shape::verify(4, 8, true),
             requests: vec![RequestId(7), RequestId(9)],
             columns: Columns {
                 rows: Rows {
                     calls: vec![
                         Row {
                             slot: 1,
-                            kind: Phase::Verify,
+                            function: Cow::Borrowed("verify"),
                             cache_group: 0,
                             rows: 0..2,
                         },
                         Row {
                             slot: 2,
-                            kind: Phase::Verify,
+                            function: Cow::Borrowed("verify"),
                             cache_group: 0,
                             rows: 2..3,
                         },
@@ -1500,15 +1457,16 @@ mod tests {
         let denoise = Batch {
             id: BatchId(5),
             group: GroupId(0),
-            phase: Phase::Denoise,
+            function: Cow::Borrowed("denoise"),
             kernels: 0,
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape {
+                function: Cow::Borrowed("denoise"),
+                mode: StepMode::DEFAULT,
                 rows: 1,
                 tokens: 0,
-                variant: Variant::Denoise,
                 extent: Extent::Latents(layout),
             },
             requests: vec![RequestId(3)],
@@ -1530,8 +1488,8 @@ mod tests {
         assert!(refusal(&no_extent).contains("states no extent"));
 
         let mut encode = no_extent;
-        encode.phase = Phase::TextEncode;
-        encode.shape.variant = Variant::Encode;
+        encode.function = Cow::Borrowed("encode");
+        encode.shape.function = Cow::Borrowed("encode");
         encode.check().unwrap();
     }
 

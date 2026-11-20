@@ -102,6 +102,7 @@ pub struct Reservation {
     /// none for the Transfer Server's items.
     pub epochs: Vec<u64>,
     /// The segment of an [`Item::CacheSegment`].
+    #[serde(with = "crate::serde_core::opt_segment")]
     pub segment: Option<Segment>,
     pub bytes: u64,
 }

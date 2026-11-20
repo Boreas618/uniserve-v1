@@ -79,12 +79,9 @@ impl Core {
         self.clock.now()
     }
 
+    #[cfg(test)]
     pub(super) fn fine_width(&self) -> i64 {
         self.limits.fine_width
-    }
-
-    pub(super) fn subscribe_appended(&self) -> watch::Receiver<u64> {
-        self.appended.subscribe()
     }
 
     pub(super) fn record(

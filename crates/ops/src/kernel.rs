@@ -642,6 +642,168 @@ impl Arguments {
     }
 }
 
+/// Packed C-aligned native call bytes and the optional `(offset, len)` span of its error buffer.
+pub(crate) type PackedNativeCall = (Vec<u8>, Option<(usize, usize)>);
+
+/// Launch signature metadata written beside a native library (`metadata.json` beside `module.so`),
+/// enabling positional [`crate::compute::Arg`] packing into the C entry's `#[repr(C)]` call
+/// structure through the exact same `launch` call a cubin uses.
+#[derive(Clone, PartialEq, Eq, Debug, serde::Deserialize)]
+pub struct NativeMetadata {
+    /// The C entry symbol name (typically `"uniserve_launch"`).
+    pub name: String,
+    /// Fields of the C call structure in declaration order.
+    #[serde(deserialize_with = "ordered_parameters")]
+    pub signature: Vec<Parameter>,
+    /// Trailing NUL-terminated error buffer size in bytes (`char error[error_bytes]`), or `0`.
+    #[serde(default)]
+    pub error_bytes: usize,
+}
+
+impl NativeMetadata {
+    /// Parses a native module's `metadata.json`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Metadata`] if the record is not valid JSON or lacks required fields.
+    pub fn parse(json: &[u8]) -> Result<Self> {
+        serde_json::from_slice(json)
+            .map_err(|error| Error::Metadata(format!("native module metadata: {error}")))
+    }
+
+    /// Packs positional [`crate::compute::Arg`] values into a C-aligned byte buffer matching
+    /// [`Self::signature`] plus trailing [`Self::error_bytes`]. Returns the buffer and optional
+    /// `(offset, len)` of the error field.
+    pub(crate) fn pack_positional(
+        &self,
+        arguments: &[crate::compute::Arg<'_>],
+    ) -> Result<PackedNativeCall> {
+        if arguments.len() != self.signature.len() {
+            return Err(Error::Signature {
+                operator: "launch",
+                kernel: self.name.clone(),
+                problem: format!(
+                    "passed {} arguments to native entry taking {} fields",
+                    arguments.len(),
+                    self.signature.len()
+                ),
+            });
+        }
+        let mut buffer = Vec::new();
+        let mut max_align = 1usize;
+        for (position, (parameter, arg)) in self.signature.iter().zip(arguments).enumerate() {
+            let Some(reads) = Reads::of(&parameter.ty) else {
+                return Err(Error::Signature {
+                    operator: "launch",
+                    kernel: self.name.clone(),
+                    problem: format!(
+                        "field {position} `{}` has unsupported type `{}`",
+                        parameter.name, parameter.ty
+                    ),
+                });
+            };
+            let (size, align) = field_layout(&parameter.ty);
+            max_align = max_align.max(align);
+            let pad = (align - (buffer.len() % align)) % align;
+            buffer.resize(buffer.len() + pad, 0);
+
+            let value = match arg {
+                crate::compute::Arg::Read(op) | crate::compute::Arg::Write(op) => {
+                    Value::Address(op.ptr.address())
+                }
+                crate::compute::Arg::Pointer(ptr) => Value::Address(ptr.address()),
+                crate::compute::Arg::I32(v) => Value::Integer(i128::from(*v)),
+                crate::compute::Arg::U32(v) => Value::Integer(i128::from(*v)),
+                crate::compute::Arg::I64(v) => Value::Integer(i128::from(*v)),
+                crate::compute::Arg::U64(v) => Value::Integer(i128::from(*v)),
+                crate::compute::Arg::F32(v) => Value::F32(*v),
+                crate::compute::Arg::F64(v) => Value::F64(*v),
+                crate::compute::Arg::Native(_) => {
+                    return Err(Error::KernelForm {
+                        operator: "launch",
+                        kernel: self.name.clone(),
+                        expected: "positional",
+                        actual: "native",
+                    });
+                }
+            };
+            let word = match (reads, value) {
+                // Native C entries accept a null pointer (`0`) for optional `*T` fields (e.g.
+                // `bias = None` in `gemm`). Non-zero integers remain refused so packages cannot
+                // forge arbitrary device addresses.
+                (Reads::Address, Value::Integer(0)) => Some(0),
+                _ => reads.encode(value),
+            };
+            let Some(word) = word else {
+                return Err(Error::Signature {
+                    operator: "launch",
+                    kernel: self.name.clone(),
+                    problem: format!(
+                        "argument {position} `{}`: {} does not fit `{}`",
+                        parameter.name,
+                        value.describe(),
+                        parameter.ty
+                    ),
+                });
+            };
+            buffer.extend_from_slice(&word.to_le_bytes()[..size]);
+        }
+
+        let error_span = if self.error_bytes > 0 {
+            let offset = buffer.len();
+            buffer.resize(offset + self.error_bytes, 0);
+            Some((offset, self.error_bytes))
+        } else {
+            None
+        };
+        let tail_pad = (max_align - (buffer.len() % max_align)) % max_align;
+        buffer.resize(buffer.len() + tail_pad, 0);
+        Ok((buffer, error_span))
+    }
+}
+
+/// Byte size and C alignment of a parameter type string.
+fn field_layout(ty: &str) -> (usize, usize) {
+    if ty.starts_with('*') {
+        return (8, 8);
+    }
+    match ty {
+        "i8" | "u8" => (1, 1),
+        "i16" | "u16" => (2, 2),
+        "i32" | "u32" | "fp32" => (4, 4),
+        "i64" | "u64" | "fp64" => (8, 8),
+        _ => (8, 8),
+    }
+}
+
+/// Packs positional [`crate::compute::Arg`]s as 8-byte little-endian slots when a native module
+/// carries no `metadata.json`.
+pub(crate) fn pack_native_words(arguments: &[crate::compute::Arg<'_>]) -> Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(arguments.len() * 8);
+    for arg in arguments {
+        let word = match arg {
+            crate::compute::Arg::Read(op) | crate::compute::Arg::Write(op) => op.ptr.address(),
+            crate::compute::Arg::Pointer(ptr) => ptr.address(),
+            crate::compute::Arg::I32(v) => i64::from(*v) as u64,
+            crate::compute::Arg::U32(v) => u64::from(*v),
+            crate::compute::Arg::I64(v) => *v as u64,
+            crate::compute::Arg::U64(v) => *v,
+            crate::compute::Arg::F32(v) => u64::from(v.to_bits()),
+            crate::compute::Arg::F64(v) => v.to_bits(),
+            crate::compute::Arg::Native(_) => {
+                return Err(Error::KernelForm {
+                    operator: "launch",
+                    kernel: String::new(),
+                    expected: "positional",
+                    actual: "native",
+                });
+            }
+        };
+        buffer.extend_from_slice(&word.to_le_bytes());
+    }
+    Ok(buffer)
+}
+
 /// A C entry of a loaded native library, with the name the package declares for it.
 pub struct NativeEntry {
     name: String,
@@ -686,6 +848,8 @@ pub enum Image {
         library: NativeLibrary,
         /// The entry the package declares.
         entry: NativeEntry,
+        /// Optional signature metadata enabling unified positional `launch`.
+        metadata: Option<NativeMetadata>,
     },
 }
 
@@ -721,8 +885,21 @@ impl Image {
     /// resolves the package's C entry and keeps the two together, so the library stays loaded while
     /// any generation or captured graph can call it.
     pub fn load_native(library: NativeLibrary, entry: &str) -> Result<Self> {
+        Self::load_native_with_metadata(library, entry, None)
+    }
+
+    /// Wraps a native library with optional [`NativeMetadata`] for unified positional `launch`.
+    pub fn load_native_with_metadata(
+        library: NativeLibrary,
+        entry: &str,
+        metadata: Option<NativeMetadata>,
+    ) -> Result<Self> {
         let entry = NativeEntry::resolve(&library, entry)?;
-        Ok(Self::Native { library, entry })
+        Ok(Self::Native {
+            library,
+            entry,
+            metadata,
+        })
     }
 
     /// Hand this native kernel's module the directory of its files through its load entry.
@@ -940,6 +1117,64 @@ impl Image {
             })
         }
     }
+
+    /// Calls this native module's entry with positional [`crate::compute::Arg`] values packed into
+    /// its C call struct according to [`NativeMetadata`], on `stream` (or null stream in host-only
+    /// unit tests).
+    pub fn native_positional(
+        &self,
+        arguments: &[crate::compute::Arg<'_>],
+        stream: Option<&Stream>,
+    ) -> Result<()> {
+        let Self::Native {
+            entry, metadata, ..
+        } = self
+        else {
+            return Err(Error::KernelForm {
+                operator: "launch",
+                kernel: self.name().to_owned(),
+                expected: "native",
+                actual: "cubin",
+            });
+        };
+
+        let (mut buffer, error_span) = match metadata {
+            Some(meta) => meta.pack_positional(arguments)?,
+            None => (pack_native_words(arguments)?, None),
+        };
+        let ptr = buffer.as_mut_ptr().cast::<c_void>();
+        let status = match stream {
+            Some(stream) => stream
+                .with_context(|| {
+                    // SAFETY: `ptr` points to a C-aligned buffer matching the module's declared
+                    // `NativeMetadata` signature (or 8-byte word slots) for the duration of this
+                    // synchronous FFI call.
+                    unsafe { (entry.function)(ptr.cast_const(), stream_handle(stream)) }
+                })
+                .map_err(Error::Platform)?,
+            None => {
+                // SAFETY: same layout guarantee; null stream is used only for host-only tests.
+                unsafe { (entry.function)(ptr.cast_const(), std::ptr::null_mut()) }
+            }
+        };
+
+        if status == 0 {
+            return Ok(());
+        }
+        let message = error_span.and_then(|(offset, len)| {
+            let slice = buffer.get(offset..offset + len)?;
+            let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            if nul == 0 {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&slice[..nul]).into_owned())
+        });
+        Err(Error::Native {
+            entry: entry.name().to_owned(),
+            status,
+            message,
+        })
+    }
 }
 
 impl std::fmt::Debug for Image {
@@ -949,9 +1184,12 @@ impl std::fmt::Debug for Image {
                 .debug_struct("Image::Cubin")
                 .field("metadata", metadata)
                 .finish_non_exhaustive(),
-            Self::Native { entry, .. } => formatter
+            Self::Native {
+                entry, metadata, ..
+            } => formatter
                 .debug_struct("Image::Native")
                 .field("entry", &entry.name())
+                .field("metadata", metadata)
                 .finish_non_exhaustive(),
         }
     }
@@ -1721,5 +1959,119 @@ pub(crate) fn join(name: &str, path: &str) -> String {
         name.to_owned()
     } else {
         format!("{name}/{path}")
+    }
+}
+
+#[cfg(test)]
+mod native_positional_tests {
+    use std::process::Command;
+
+    use crate::compute::Arg;
+
+    use super::*;
+
+    /// Compiles a minimal C native library with `metadata.json`, loads it via
+    /// [`Image::load_native_with_metadata`], and verifies unified positional packing (matching
+    /// cubin launches) for both successful execution and error-buffer propagation.
+    #[test]
+    fn native_so_launches_via_unified_positional_arguments() {
+        let dir = std::env::temp_dir().join(format!(
+            "uniserve_native_positional_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let c_src = r#"
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    void* out;
+    uint32_t count;
+    int32_t fail;
+    float scale;
+    char error[128];
+} TestCall;
+
+int32_t uniserve_launch(TestCall* call, void* stream) {
+    (void)stream;
+    if (call->fail != 0) {
+        strncpy(call->error, "intentional native failure", sizeof(call->error) - 1);
+        call->error[sizeof(call->error) - 1] = '\0';
+        return 7;
+    }
+    float* data = (float*)call->out;
+    for (uint32_t i = 0; i < call->count; ++i) {
+        data[i] = (float)(i + 1) * call->scale;
+    }
+    return 0;
+}
+"#;
+        let c_path = dir.join("test_mod.c");
+        let so_path = dir.join("module.so");
+        std::fs::write(&c_path, c_src).expect("write C source");
+
+        let compiled = Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&so_path)
+            .output()
+            .expect("cc runs");
+        assert!(
+            compiled.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
+        let metadata: NativeMetadata = serde_json::from_str(
+            r#"{
+                "name": "uniserve_launch",
+                "signature": {
+                    "out": "*fp32",
+                    "count": "u32",
+                    "fail": "i32",
+                    "scale": "fp32"
+                },
+                "error_bytes": 128
+            }"#,
+        )
+        .expect("parse metadata");
+
+        let library = platform::NativeLibrary::open(&so_path).expect("open native so");
+        let image = Image::load_native_with_metadata(library, "uniserve_launch", Some(metadata))
+            .expect("load native so");
+        let mut output = [0.0f32; 4];
+
+        // 1. Success path: positional arguments packed into C-aligned struct fields.
+        let args = [
+            Arg::Pointer(DevicePtr::from_address(output.as_mut_ptr() as u64)),
+            Arg::U32(4),
+            Arg::I32(0),
+            Arg::F32(2.5),
+        ];
+        image
+            .native_positional(&args, None)
+            .expect("positional native launch succeeds");
+        assert_eq!(output, [2.5, 5.0, 7.5, 10.0]);
+
+        // 2. Error path: non-zero return reads trailing C error buffer.
+        let fail_args = [
+            Arg::Pointer(DevicePtr::from_address(output.as_mut_ptr() as u64)),
+            Arg::U32(4),
+            Arg::I32(1),
+            Arg::F32(2.5),
+        ];
+        let err = image
+            .native_positional(&fail_args, None)
+            .expect_err("nonzero status fails");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("intentional native failure"),
+            "unexpected error: {msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

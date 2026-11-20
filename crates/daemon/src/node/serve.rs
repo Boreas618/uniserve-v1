@@ -1,5 +1,9 @@
-//! The node server: what one daemon process serves on its listeners, whether it starts a
-//! package directly or adopts a deployment handed across an exec (`super::handoff`).
+//! The node server: supervises engine processes, binds client & command sockets through
+//! [`ConnectionManager`] (`specs/core.md` C6), and converges deployment policy revisions.
+//!
+//! Zero protocol parsing, zero HTTP framework, and zero wasm execution live here: the daemon
+//! owns OS sockets, shared-memory byte buffers, supervision, and the observation time-series
+//! store.
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -7,34 +11,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::{Next, from_fn};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
 use futures::future::BoxFuture;
 use proto::admin::Phase;
-use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
-use tower::ServiceExt as _;
 use tracing::{info, warn};
 
 use super::handoff::{self, Change, ExecContext, Resumed};
 use super::status::{self, NodeState};
-use super::streams::{self, Takeover};
-use crate::api::openai::ApiError;
 use crate::config::{AdminConfig, Config, ServerConfig, Stated};
-use crate::controllers::{Controllers, Output};
-use crate::http::command::CommandService;
-use crate::http::handlers::video_jobs::VideoJobs;
-use crate::http::handoff::Handoff;
-use crate::http::listener::{Listener, ListenerHandoff};
-use crate::http::{Ready, create_instance, middleware, router, video_body_limit};
+use crate::connections::ConnectionManager;
+use crate::connections::command::{self, CommandService};
+use crate::connections::listener::{Listener, ListenerHandoff};
+use crate::connections::ready::{Ready, create_instance};
 use crate::leader::{DeploymentSpans, Leader};
-use crate::observation::probes;
+use crate::observation::Kind;
+use crate::observation::format;
 use crate::observation::record::Recorder;
-use crate::observation::{Format, Kind};
 use crate::package::Package;
 use crate::package::revision::{KEPT, Record, Revisions, Status};
 use crate::package::trace::Trace;
@@ -51,22 +43,18 @@ const OPERATOR: &str = "operator";
 /// Why a change ended when the command that submitted it ended first.
 const INTERRUPTED: &str = "the command that submitted the change ended before it converged";
 
-/// What the node serves.
 enum Serving {
     Idle,
     Starting,
-    Deployment(Arc<Routes>),
+    Deployment(Arc<LiveDeployment>),
     Stopping,
 }
 
-/// A serving deployment: its client API's routes and what applies a change to it.
-pub(crate) struct Routes {
-    client: Router,
+/// Active deployment owned by a serving leader node.
+struct LiveDeployment {
     leader: Arc<Leader>,
-    jobs: Arc<VideoJobs>,
     daemon: Arc<Mutex<Option<Daemon>>>,
     stated: Stated,
-    controllers: Arc<Controllers>,
 }
 
 /// A deployment brought up and not yet served.
@@ -74,9 +62,6 @@ pub(crate) struct Deployment {
     pub(crate) config: Config,
     pub(crate) stated: Stated,
     pub(crate) leader: Arc<Leader>,
-    pub(crate) jobs: Arc<VideoJobs>,
-    pub(crate) adopted: Vec<Takeover>,
-    pub(crate) idle: Vec<(OwnedFd, Vec<u8>)>,
     pub(crate) daemon: Option<Daemon>,
     pub(crate) token: CancellationToken,
     pub(crate) change: Option<Change>,
@@ -102,11 +87,12 @@ pub(crate) struct Start {
     pub(crate) recorder: Recorder,
     pub(crate) instance: service::Instance,
     pub(crate) ready: Ready,
+    pub(crate) connections: Arc<ConnectionManager>,
     pub(crate) shutdown: CancellationToken,
 }
 
 /// The node's state.
-pub(crate) struct Node {
+struct Node {
     server: ServerConfig,
     address: AdminConfig,
     deployment: String,
@@ -114,10 +100,10 @@ pub(crate) struct Node {
     recorder: Recorder,
     instance: PathBuf,
     ready: Mutex<Ready>,
-    handoff: Arc<Handoff>,
+    connections: Arc<ConnectionManager>,
     #[expect(
         clippy::type_complexity,
-        reason = "each listener's handoff beside its descriptors, as an exec takes them"
+        reason = "client, admin, and command listener handoffs beside their descriptors"
     )]
     listeners: Mutex<Option<[(ListenerHandoff, Vec<OwnedFd>); 3]>>,
     accepting: CancellationToken,
@@ -127,34 +113,22 @@ pub(crate) struct Node {
     trace: std::sync::OnceLock<Option<Arc<Trace>>>,
 }
 
-/// Why a change of the deployment did not converge, with the status its request is responded to
-/// with.
 struct ChangeError {
-    status: StatusCode,
     message: String,
 }
 
 impl ChangeError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    fn new(message: impl Into<String>) -> Self {
         Self {
-            status,
             message: message.into(),
         }
     }
 
     fn state(error: anyhow::Error) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+        Self::new(format!("{error:#}"))
     }
 }
 
-impl IntoResponse for ChangeError {
-    fn into_response(self) -> Response {
-        let body = serde_json::json!({ "error": { "message": self.message } });
-        (self.status, Json(body)).into_response()
-    }
-}
-
-/// What a run of `uniserve serve` submits beside its package.
 struct Submission {
     held: CancellationToken,
     image: Option<PathBuf>,
@@ -197,18 +171,24 @@ pub async fn serve(
     let mut ready = Ready::new(ready, instance.path());
     let listener = Listener::bind(&package.config.admin_config)
         .await
-        .context("failed to bind the daemon's listener")?;
-    let admin = crate::http::admin::Listener::bind(instance.path())?;
-    let command = crate::http::command::Listener::bind(&deployment)?;
+        .context("failed to bind the daemon's client listener")?;
+    let admin_path = instance.path().join("admin.sock");
+    let admin = Listener::bind_over(&admin_path, 0o600)
+        .with_context(|| format!("binding the admin socket {}", admin_path.display()))?;
+    let command = command::Listener::bind(&deployment)?;
     let join = identity.join.as_ref().map(Daemon::bind_join).transpose()?;
     ready.set_endpoints(
         Some(listener.endpoint()?),
-        Some(admin.endpoint()),
+        // Use the renamed path directly because `getsockname` on Linux keeps the pre-rename
+        // temporary path bound by `Listener::bind_over`.
+        Some(service::Endpoint::unix(&admin_path)),
         join.as_ref().map(|(_, endpoint)| endpoint.clone()),
     );
     ready.report(service::State::Listening);
     crate::package::copy::keep(&package).context("keeping the source of the package's module")?;
 
+    let connections =
+        ConnectionManager::new(package.config.server_config.max_request_body.max(64 * 1024));
     let start = Start {
         options: package.config.clone(),
         deployment,
@@ -223,13 +203,14 @@ pub async fn serve(
         revisions,
         instance,
         ready,
+        connections,
         shutdown,
     };
     let first = First::Package {
         package: Box::new(package),
         join,
     };
-    run(start, listener, admin, command, first).await
+    run_with_admin(start, listener, admin, command, first).await
 }
 
 /// Runs a member node whose daemon joins the leader's and supervises this node's processes.
@@ -252,8 +233,8 @@ async fn member(
         runtime,
         &deployment,
     );
-    let command = crate::http::command::Listener::bind(&deployment)?;
-    crate::http::command::serve_member(command, crate::config::leader_host(&config), &shutdown);
+    let command = command::Listener::bind(&deployment)?;
+    command::serve_member(command, crate::config::leader_host(&config), &shutdown);
     let start = Starting::new(options, None).context("failed to start this node's daemon")?;
     let Some(daemon) = start_daemon(start, &shutdown)
         .await
@@ -289,9 +270,7 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         instance,
         ready,
         leader,
-        jobs,
-        adopted,
-        idle,
+        connections,
         daemon,
         listener,
         admin,
@@ -309,15 +288,13 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         recorder,
         instance,
         ready,
+        connections,
         shutdown,
     };
     let brought = Deployment {
         config,
         stated,
         leader,
-        jobs,
-        adopted,
-        idle,
         daemon: Some(daemon),
         token,
         change,
@@ -325,7 +302,7 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         commanded,
         previous,
     };
-    run(
+    run_with_admin(
         start,
         listener,
         admin,
@@ -335,12 +312,30 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
     .await
 }
 
-/// Runs a node started with `start` on `listener`, `admin` and `command`, serving `first`.
+/// Runs a node started with `start` on `listener` and `command`, binding its admin Unix socket in
+/// `start.instance`, and serving `first`.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "test helper binding the admin socket in the instance dir")
+)]
 pub(crate) async fn run(
     start: Start,
+    listener: Listener,
+    command: command::Listener,
+    first: First,
+) -> Result<()> {
+    let admin_path = start.instance.path().join("admin.sock");
+    let admin = Listener::bind_over(&admin_path, 0o600)
+        .with_context(|| format!("binding the admin socket {}", admin_path.display()))?;
+    run_with_admin(start, listener, admin, command, first).await
+}
+
+/// Runs a node started with `start` on `listener`, `admin`, and `command`, serving `first`.
+pub(crate) async fn run_with_admin(
+    start: Start,
     mut listener: Listener,
-    mut admin: crate::http::admin::Listener,
-    mut command: crate::http::command::Listener,
+    mut admin: Listener,
+    mut command: command::Listener,
     first: First,
 ) -> Result<()> {
     let Start {
@@ -350,13 +345,16 @@ pub(crate) async fn run(
         recorder,
         instance,
         ready,
+        connections,
         shutdown,
     } = start;
     let listeners = [
         listener
             .hand_over()
             .context("duplicating the client listener")?,
-        admin.hand_over().context("duplicating the admin socket")?,
+        admin
+            .hand_over()
+            .context("duplicating the admin socket")?,
         command
             .hand_over()
             .context("duplicating the command's socket")?,
@@ -369,7 +367,7 @@ pub(crate) async fn run(
         recorder,
         instance: instance.path().to_owned(),
         ready: Mutex::new(ready),
-        handoff: Arc::new(Handoff::new()),
+        connections: Arc::clone(&connections),
         listeners: Mutex::new(Some(listeners)),
         accepting: CancellationToken::new(),
         shutdown,
@@ -378,18 +376,11 @@ pub(crate) async fn run(
         trace: std::sync::OnceLock::new(),
     });
 
-    crate::http::admin::serve(admin, node.admin_routes(), &node.shutdown);
-    crate::http::command::serve(
+    command::serve(
         command,
         Arc::clone(&node) as Arc<dyn CommandService>,
         &node.shutdown,
     );
-    tokio::spawn(crate::observation::export::run(
-        node.recorder.store().clone(),
-        options.export_config.clone(),
-        node.deployment.clone(),
-        node.shutdown.clone(),
-    ));
     let (routed, routes) = tokio::sync::oneshot::channel();
     let mut own = Some(match first {
         First::Package { package, join } => {
@@ -399,9 +390,14 @@ pub(crate) async fn run(
         First::Serving(brought) => tokio::spawn(Arc::clone(&node).serve(*brought, Some(routed))),
     });
     let _ = routes.await;
-    let mut server = tokio::spawn(crate::http::conn::serve(
+    let mut server = tokio::spawn(Arc::clone(&connections).serve_on(
+        crate::connections::CLIENT_LISTENER,
         listener,
-        node.connections(),
+        node.accepting.clone(),
+    ));
+    let mut admin_server = tokio::spawn(connections.serve_on(
+        crate::connections::ADMIN_LISTENER,
+        admin,
         node.accepting.clone(),
     ));
 
@@ -436,17 +432,29 @@ pub(crate) async fn run(
     }
     let served = match tokio::time::timeout_at(deadline, &mut server).await {
         Ok(served) => served
-            .context("the HTTP server's task did not complete")?
-            .context("HTTP server failed"),
+            .context("the connection server's task did not complete")?
+            .context("connection server failed"),
         Err(_) => {
             warn!(
                 timeout = ?node.server.shutdown_timeout,
-                "graceful shutdown deadline elapsed; the connections still open close"
+                "graceful shutdown deadline elapsed; remaining connections close"
             );
             server.abort();
             Ok(())
         }
     };
+    match tokio::time::timeout_at(deadline, &mut admin_server).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => warn!(%error, "admin connection server failed"),
+        Ok(Err(error)) => warn!(%error, "admin connection server task did not complete"),
+        Err(_) => {
+            warn!(
+                timeout = ?node.server.shutdown_timeout,
+                "graceful shutdown deadline elapsed; remaining admin connections close"
+            );
+            admin_server.abort();
+        }
+    }
     if let Some(error) = failed {
         return Err(error);
     }
@@ -468,23 +476,12 @@ impl CommandService for Node {
         self.phases()
     }
 
-    fn serving_package(&self) -> Option<proto::config::Package> {
-        self.routes()
-            .and_then(|routes| routes.controllers.current().config.package.clone())
-    }
-
-    fn load_probes(&self, package: Option<&proto::config::Package>) {
-        if let Some(probes) = self.recorder.probes() {
-            probes.load(package);
-        }
-    }
-
     fn probe_line(&self, span: Duration) -> Option<String> {
         self.probe_line_inner(span)
     }
 
     fn probe_comparison(&self, switched: i64, span: Duration) -> Vec<String> {
-        probes::comparison(
+        format::comparison(
             &self.recorder.store().stats(),
             &self.recorder.probed(),
             switched,
@@ -497,7 +494,7 @@ impl CommandService for Node {
             [] => self.recorder.probed(),
             names => names.to_vec(),
         };
-        probes::series(&self.recorder.store().stats(), &names, last, every)
+        format::series(&self.recorder.store().stats(), &names, last, every)
     }
 }
 
@@ -528,11 +525,11 @@ impl Node {
     }
 
     fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
-        self.routes().map(|routes| routes.leader.update_watch())
+        self.live().map(|live| live.leader.update_watch())
     }
 
     fn probe_line_inner(&self, span: Duration) -> Option<String> {
-        probes::line(
+        format::line(
             &self.recorder.store().stats(),
             &self.recorder.probed(),
             span,
@@ -574,25 +571,23 @@ impl Node {
             .map_err(|refused| refused.message)
     }
 
-    fn routes(&self) -> Option<Arc<Routes>> {
+    fn live(&self) -> Option<Arc<LiveDeployment>> {
         match &*service::lock(&self.serving) {
-            Serving::Deployment(routes) => Some(Arc::clone(routes)),
+            Serving::Deployment(live) => Some(Arc::clone(live)),
             Serving::Idle | Serving::Starting | Serving::Stopping => None,
         }
     }
 
-    /// Snapshots node state for [`handoff::exec`].
-    fn exec_context(&self, routes: &Routes) -> anyhow::Result<ExecContext> {
+    fn exec_context(&self, live: &LiveDeployment) -> anyhow::Result<ExecContext> {
         Ok(ExecContext {
             address: self.address.clone(),
             deployment: self.deployment.clone(),
             instance: self.instance.clone(),
-            handoff: Arc::clone(&self.handoff),
+            connections: Arc::clone(&self.connections),
             listeners: self.listeners()?,
-            leader: Arc::clone(&routes.leader),
-            jobs: Arc::clone(&routes.jobs),
-            daemon: Arc::clone(&routes.daemon),
-            stated: routes.stated.clone(),
+            leader: Arc::clone(&live.leader),
+            daemon: Arc::clone(&live.daemon),
+            stated: live.stated.clone(),
         })
     }
 
@@ -794,17 +789,10 @@ impl Node {
             }
             return Err(error);
         }
-        let jobs = Arc::new(VideoJobs::new(
-            config.video_job_config.clone(),
-            token.child_token(),
-        ));
         Ok(Some(Deployment {
             config,
             stated,
             leader,
-            jobs,
-            adopted: Vec::new(),
-            idle: Vec::new(),
             daemon: Some(daemon),
             token,
             change: None,
@@ -812,14 +800,6 @@ impl Node {
             commanded: None,
             previous: None,
         }))
-    }
-
-    fn connections(self: &Arc<Self>) -> crate::http::conn::Server {
-        crate::http::conn::Server {
-            app: self.client_routes(),
-            limits: crate::http::conn::Limits::of(&self.server),
-            handoff: (*self.handoff).clone(),
-        }
     }
 
     async fn serve(
@@ -831,9 +811,6 @@ impl Node {
             config,
             stated,
             leader,
-            jobs,
-            adopted,
-            idle,
             daemon,
             token,
             change,
@@ -845,35 +822,87 @@ impl Node {
             leader.trace_updates(trace);
         }
         let name = leader.served_model_name().to_string();
-        let controllers = Arc::clone(&self).run_controllers();
-        let sidecar = crate::sidecar::Sidecar::start(
-            &config.dynamo_config,
-            Arc::clone(&leader),
-            Arc::clone(&controllers),
-            self.recorder.clone(),
-        );
         let daemon = Arc::new(Mutex::new(daemon));
         status::watch(&leader, self.recorder.clone(), &token);
         leader.spawn_room_maker(&token);
         self.recorder
             .store()
             .read_spans(Some(Arc::new(DeploymentSpans(Arc::downgrade(&leader)))));
-        let client = router(
-            Arc::clone(&leader),
-            Arc::clone(&jobs),
-            self.recorder.clone(),
-            &config.server_config,
-            video_body_limit(&config.media_config, &config.server_config),
-            Arc::clone(&self.handoff),
-        );
-        self.set(Serving::Deployment(Arc::new(Routes {
-            client: client.clone(),
+        self.set(Serving::Deployment(Arc::new(LiveDeployment {
             leader: Arc::clone(&leader),
-            jobs: Arc::clone(&jobs),
             daemon: Arc::clone(&daemon),
             stated,
-            controllers: Arc::clone(&controllers),
         })));
+        // Bridge daemon OS sockets (`ConnectionManager`) to the serving engine's wasm `HandlerHost`
+        // over `EngineOp::HandleBytes` so the daemon never parses HTTP or executes package code.
+        let installed_bridge = !self.connections.has_consumer();
+        if installed_bridge {
+            let bridge_leader = Arc::clone(&leader);
+            let bridge_store = self.recorder.store().clone();
+            let bridge_connections = Arc::downgrade(&self.connections);
+            let handle = tokio::runtime::Handle::current();
+            self.connections.set_consumer(Some(Arc::new(move |conn_id, _gen, bytes| {
+                let Some(client) = bridge_leader
+                    .replicas()
+                    .into_iter()
+                    .find_map(|replica| replica.client())
+                else {
+                    return crate::connections::ByteDecision::NeedMore;
+                };
+                let mut models = vec![bridge_leader.served_model_name().to_string()];
+                models.extend(bridge_leader.adapter_names());
+                let capabilities = serde_json::to_vec(&serde_json::json!({
+                    "models": &models,
+                }))
+                .unwrap_or_default();
+                let stats_json = bridge_store.stats_snapshot_json(&[]);
+                let is_admin = bridge_connections
+                    .upgrade()
+                    .and_then(|conns| conns.listener_of(conn_id))
+                    == Some(crate::connections::ADMIN_LISTENER);
+                let input = bytes.to_vec();
+                let reply = tokio::task::block_in_place(|| {
+                    handle.block_on(async {
+                        // Only connections accepted on the admin Unix socket collect distributed
+                        // spans (ReadSpans + NodeSpans) so client traffic pays zero RPC overhead.
+                        let events_json = if is_admin {
+                            bridge_store
+                                .events_with_spans_snapshot_json(&[], 0, 65_536)
+                                .await
+                        } else {
+                            bridge_store.events_snapshot_json(&[], 0, 65_536)
+                        };
+                        client
+                            .operate(crate::engine::client::EngineOp::HandleBytes {
+                                connection: conn_id,
+                                input,
+                                models,
+                                capabilities,
+                                stats_json,
+                                events_json,
+                            })
+                            .await
+                    })
+                });
+                match reply {
+                    Ok(crate::engine::client::EngineReply::HandledBytes {
+                        need_more: true, ..
+                    }) => crate::connections::ByteDecision::NeedMore,
+                    Ok(crate::engine::client::EngineReply::HandledBytes {
+                        need_more: false,
+                        consumed,
+                        response,
+                        close_after,
+                    }) => crate::connections::ByteDecision::Commit {
+                        consumed,
+                        response,
+                        close_after,
+                    },
+                    Ok(_) | Err(_) => crate::connections::ByteDecision::NeedMore,
+                }
+            })));
+            self.connections.restart_engine();
+        }
         if let Some(routed) = routed {
             let _ = routed.send(());
         }
@@ -902,22 +931,6 @@ impl Node {
                 }
             })
         };
-        let connections = crate::http::conn::Server {
-            app: client.clone(),
-            limits: crate::http::conn::Limits::of(&config.server_config),
-            handoff: (*self.handoff).clone(),
-        };
-        adopt_streams(adopted, &connections);
-        for (descriptor, read_ahead) in idle {
-            let connections = connections.clone();
-            tokio::spawn(async move {
-                if let Err(error) =
-                    crate::http::conn::resume(descriptor, read_ahead, connections).await
-                {
-                    warn!("a connection passed on by the exec failed: {error:#}");
-                }
-            });
-        }
         if let Some(change) = change {
             let node = Arc::clone(&self);
             tokio::spawn(async move {
@@ -931,6 +944,10 @@ impl Node {
             info!("probes over the run: {line}");
         }
         self.set(Serving::Stopping);
+        self.connections.lose_engine();
+        if installed_bridge {
+            self.connections.set_consumer(None);
+        }
         status::node(&self.recorder, NodeState::Stopping, &name, None);
         let drained =
             tokio::time::timeout(config.server_config.shutdown_timeout, leader.drained()).await;
@@ -940,12 +957,7 @@ impl Node {
                 "the shutdown budget ran out; requests in flight abort"
             );
         }
-        jobs.wait().await;
         let ended = finish(&leader, daemon).await;
-        if let Some(sidecar) = sidecar {
-            sidecar.stop().await;
-        }
-        controllers.stop().await;
         match &ended {
             Ok(()) => status::node(&self.recorder, NodeState::Idle, &name, None),
             Err(error) => status::node(
@@ -970,21 +982,15 @@ impl Node {
         submission: Option<&Submission>,
     ) -> Result<Record, ChangeError> {
         let _turn = self.applying.lock().await;
-        let routes = self.routes().ok_or_else(|| {
-            ChangeError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the deployment does not serve: no change applies until it does",
-            )
-        })?;
+        let live = self
+            .live()
+            .ok_or_else(|| ChangeError::new("the deployment does not serve: no change applies until it does"))?;
         let current = self.revisions.current().map_err(ChangeError::state)?;
         if expected.is_some_and(|expected| Some(expected) != current) {
-            return Err(ChangeError::new(
-                StatusCode::PRECONDITION_FAILED,
-                format!(
-                    "the deployment changed since revision {}: read it again",
-                    expected.unwrap_or_default()
-                ),
-            ));
+            return Err(ChangeError::new(format!(
+                "the deployment changed since revision {}: read it again",
+                expected.unwrap_or_default()
+            )));
         }
         let stored = current
             .map(|number| self.revisions.load(number))
@@ -994,7 +1000,7 @@ impl Node {
         if let Some((serving, record)) = &stored
             && crate::package::same(serving, &package)
             && image.is_none()
-            && !routes.leader.runs_other_build()
+            && !live.leader.runs_other_build()
         {
             return Ok(record.clone());
         }
@@ -1005,12 +1011,12 @@ impl Node {
             .revisions
             .begin(&package, submitter, previous, &changes, image.is_some())
             .map_err(ChangeError::state)?;
-        Box::pin(self.converge(&routes, number, package, force, submission, image)).await
+        Box::pin(self.converge(&live, number, package, force, submission, image)).await
     }
 
     async fn converge(
         &self,
-        routes: &Routes,
+        live: &LiveDeployment,
         number: u64,
         package: Package,
         force: bool,
@@ -1019,7 +1025,7 @@ impl Node {
     ) -> Result<Record, ChangeError> {
         let began = Instant::now();
         let id = number;
-        let leader = &routes.leader;
+        let leader = &live.leader;
         let mut phases = leader.update_watch();
         let serving_storage = leader.storage_settings();
         let target_storage = crate::supervision::storage_settings(&package.config);
@@ -1059,7 +1065,7 @@ impl Node {
         let ended = match applied {
             Ok(Convergence::Unchanged) => Ok(()),
             Ok(Convergence::InPlace) => match &held {
-                Some(held) => Box::pin(self.hold(routes, &package, number, held)).await,
+                Some(held) => Box::pin(self.hold(live, &package, number, held)).await,
                 None => Ok(()),
             },
             Ok(Convergence::Update(_)) => loop {
@@ -1074,7 +1080,7 @@ impl Node {
                                 || "the update did not commit".to_owned(),
                                 |failure| format!("{}: {}", failure.kind, failure.reason),
                             );
-                        break Err(ChangeError::new(StatusCode::CONFLICT, reason));
+                        break Err(ChangeError::new(reason));
                     }
                     Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
                 }
@@ -1086,17 +1092,14 @@ impl Node {
                 };
                 tokio::select! {
                     changed = phases.changed() => if changed.is_err() {
-                        break Err(ChangeError::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "the updater ended before the update did",
-                        ));
+                        break Err(ChangeError::new("the updater ended before the update did"));
                     },
                     () = interrupted => {
                         leader.rollback_update(proto::admin::Failure::new(
                             proto::admin::FailureKind::Decision,
                             INTERRUPTED.to_owned(),
                         ));
-                        break Err(ChangeError::new(StatusCode::CONFLICT, INTERRUPTED));
+                        break Err(ChangeError::new(INTERRUPTED));
                     }
                 }
             },
@@ -1114,7 +1117,7 @@ impl Node {
                             .and_then(|image| {
                                 let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
                                     .context("opening this daemon's own image")?;
-                                let ctx = self.exec_context(routes)?;
+                                let ctx = self.exec_context(live)?;
                                 Ok((ctx, OwnedFd::from(image), OwnedFd::from(own)))
                             });
                         match prepared {
@@ -1142,16 +1145,12 @@ impl Node {
                 };
                 match executed {
                     Ok(never) => match never {},
-                    Err(error) => Err(ChangeError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("the daemon could not execute its next image: {error:#}"),
-                    )),
+                    Err(error) => Err(ChangeError::new(format!(
+                        "the daemon could not execute its next image: {error:#}"
+                    ))),
                 }
             }
-            Err(error) => Err(ChangeError::new(
-                crate::http::admin::update_status(&error),
-                format!("{:#}", anyhow::Error::from(error)),
-            )),
+            Err(error) => Err(ChangeError::new(format!("{:#}", anyhow::Error::from(error)))),
         };
         if storage_changed
             && ended.is_err()
@@ -1163,19 +1162,7 @@ impl Node {
         }
         let seconds = began.elapsed().as_secs_f64();
         let recorded = match &ended {
-            Ok(()) => {
-                let previous = routes.controllers.current();
-                if previous.config.package != package.config.package
-                    && let Err(error) = leader.reprocess(&package.config, &package.stated).await
-                {
-                    warn!("the deployment's processors are not reloaded: {error:#}");
-                }
-                if let Some(probes) = self.recorder.probes() {
-                    probes.load(package.config.package.as_ref());
-                }
-                routes.controllers.replace(package.clone()).await;
-                self.revisions.converged(number, seconds, KEPT)
-            }
+            Ok(()) => self.revisions.converged(number, seconds, KEPT),
             Err(refused) => {
                 self.revisions
                     .ended(number, Status::RolledBack, refused.message.clone(), seconds)
@@ -1195,7 +1182,7 @@ impl Node {
 
     async fn hold(
         &self,
-        routes: &Routes,
+        live: &LiveDeployment,
         package: &Package,
         number: u64,
         held: &CancellationToken,
@@ -1208,7 +1195,7 @@ impl Node {
         let current = self.revisions.current().map_err(ChangeError::state)?;
         if let Some(current) = current {
             let (serving, _) = self.revisions.load(current).map_err(ChangeError::state)?;
-            let restored = Box::pin(routes.leader.apply(
+            let restored = Box::pin(live.leader.apply(
                 serving.config,
                 serving.stated,
                 true,
@@ -1224,7 +1211,7 @@ impl Node {
                 );
             }
         }
-        Err(ChangeError::new(StatusCode::CONFLICT, INTERRUPTED))
+        Err(ChangeError::new(INTERRUPTED))
     }
 
     fn listeners(&self) -> anyhow::Result<[(ListenerHandoff, Vec<OwnedFd>); 3]> {
@@ -1259,7 +1246,7 @@ impl Node {
         } = change;
         let _turn = self.applying.lock().await;
         let mut command = commanded.and_then(|descriptor| {
-            crate::http::command::Connection::resume(descriptor, self.phases())
+            command::Connection::resume(descriptor, self.phases())
                 .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
                 .ok()
         });
@@ -1277,7 +1264,7 @@ impl Node {
                     )
                     .map_err(ChangeError::state);
                 self.observe_revision(number);
-                recorded.and(Err(ChangeError::new(StatusCode::CONFLICT, message)))
+                recorded.and(Err(ChangeError::new(message)))
             }
             None => {
                 let converged = self.converge_after_exec(number, force, command.as_ref());
@@ -1307,7 +1294,7 @@ impl Node {
             .current()
             .and_then(|current| current.context("the deployment has no current revision"))
             .and_then(|current| self.revisions.load(current));
-        let (Some(routes), Ok((current, _))) = (self.routes(), current) else {
+        let (Some(live), Ok((current, _))) = (self.live(), current) else {
             warn!("the previous image cannot be executed again: the deployment does not serve");
             return;
         };
@@ -1315,7 +1302,7 @@ impl Node {
             revision = number,
             "the change rolled back: the daemon executes its previous image again"
         );
-        let executed = match self.exec_context(&routes) {
+        let executed = match self.exec_context(&live) {
             Ok(ctx) => {
                 Box::pin(handoff::exec(
                     ctx,
@@ -1339,21 +1326,15 @@ impl Node {
         &self,
         number: u64,
         force: bool,
-        command: Option<&crate::http::command::Connection>,
+        command: Option<&command::Connection>,
     ) -> Result<Record, ChangeError> {
-        let routes = self.routes().ok_or_else(|| {
-            ChangeError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the deployment does not serve",
-            )
-        })?;
+        let live = self
+            .live()
+            .ok_or_else(|| ChangeError::new("the deployment does not serve"))?;
         let began = Instant::now();
-        routes.leader.replicas()[0].start_standby();
+        live.leader.replicas()[0].start_standby();
         let (stored, _) = self.revisions.load(number).map_err(ChangeError::state)?;
-        let held = command.map_or_else(
-            CancellationToken::new,
-            crate::http::command::Connection::held,
-        );
+        let held = command.map_or_else(CancellationToken::new, command::Connection::held);
         let submission = Submission {
             held: held.clone(),
             image: None,
@@ -1362,9 +1343,9 @@ impl Node {
         };
         let trial = stored.config.update_config.trial;
         let converged =
-            Box::pin(self.converge(&routes, number, stored, force, Some(&submission), None)).await;
+            Box::pin(self.converge(&live, number, stored, force, Some(&submission), None)).await;
         let record = converged?;
-        if routes.leader.update_phase(number).is_none() {
+        if live.leader.update_phase(number).is_none() {
             tokio::select! {
                 () = tokio::time::sleep(trial) => {}
                 () = held.cancelled() => {
@@ -1373,86 +1354,11 @@ impl Node {
                         .ended(number, Status::RolledBack, INTERRUPTED.to_owned(), seconds)
                         .map_err(ChangeError::state)?;
                     self.observe_revision(number);
-                    return Err(ChangeError::new(StatusCode::CONFLICT, INTERRUPTED));
+                    return Err(ChangeError::new(INTERRUPTED));
                 }
             }
         }
         Ok(record)
-    }
-
-    fn run_controllers(self: Arc<Self>) -> Arc<Controllers> {
-        let (outputs, written) = tokio::sync::mpsc::unbounded_channel();
-        let stored = self.revisions.current().and_then(|current| {
-            current
-                .map(|number| self.revisions.load(number))
-                .transpose()
-        });
-        let current = match stored {
-            Ok(Some((package, _))) => package,
-            Ok(None) | Err(_) => {
-                if let Err(error) = &stored {
-                    warn!("the current revision does not read, so no controller runs: {error:#}");
-                }
-                Package::of(&self.deployment, Config::default())
-                    .unwrap_or_else(|_| unreachable!("the default configuration prints"))
-            }
-        };
-        let controllers = Arc::new(Controllers::new(
-            self.recorder.store().clone(),
-            current.clone(),
-            outputs,
-        ));
-        tokio::spawn(Arc::clone(&self).start_controllers(Arc::clone(&controllers), current));
-        tokio::spawn(self.write_outputs(written));
-        controllers
-    }
-
-    async fn start_controllers(self: Arc<Self>, controllers: Arc<Controllers>, current: Package) {
-        let _turn = self.applying.lock().await;
-        if let Some(probes) = self.recorder.probes() {
-            probes.load(current.config.package.as_ref());
-        }
-        controllers.replace(current).await;
-    }
-
-    async fn write_outputs(
-        self: Arc<Self>,
-        mut written: tokio::sync::mpsc::UnboundedReceiver<Output>,
-    ) {
-        while let Some(output) = written.recv().await {
-            let result = Box::pin(self.write_output(&output)).await;
-            let _ = output.done.send(result);
-        }
-    }
-
-    async fn write_output(&self, output: &Output) -> Result<u64, String> {
-        loop {
-            let current = self
-                .revisions
-                .current()
-                .map_err(|error| format!("{error:#}"))?;
-            let stored = current
-                .map(|number| self.revisions.load(number))
-                .transpose()
-                .map_err(|error| format!("{error:#}"))?
-                .ok_or("the deployment has no revision to change")?
-                .0;
-            let merged = crate::controllers::merge(&output.input, &output.output, &stored.config)
-                .map_err(|error| format!("the output does not merge: {error:#}"))?;
-            let package = crate::package::with_config(&stored, merged)
-                .map_err(|error| format!("{error:#}"))?;
-            crate::config::validate(&package.config, &package.stated)
-                .and_then(|()| crate::config::engine_config(&package.config).map(drop))
-                .map_err(|error| format!("{error:#}"))?;
-            match self
-                .apply(package, &output.submitter, current, false, None)
-                .await
-            {
-                Ok(record) => return Ok(record.revision),
-                Err(refused) if refused.status == StatusCode::PRECONDITION_FAILED => continue,
-                Err(refused) => return Err(refused.message),
-            }
-        }
     }
 
     fn observe_revision(&self, number: u64) {
@@ -1478,134 +1384,6 @@ impl Node {
         self.recorder
             .store()
             .append(Kind::Revision, labels, fields, number);
-    }
-
-    /// Serves a client API request through the active deployment's router, or 503 while idle.
-    async fn dispatch_client(&self, request: Request) -> Response {
-        let routes = self.routes().map(|routes| routes.client.clone());
-        serve_routes(routes, request).await
-    }
-
-    /// Serves `GET`/`POST /admin/query` over this node's observation store.
-    async fn query(&self, request: Request) -> Response {
-        let (parts, body) = request.into_parts();
-        let accept = parts
-            .headers
-            .get(header::ACCEPT)
-            .and_then(|value| value.to_str().ok());
-        let format = Format::negotiate(accept);
-        let after = parts
-            .headers
-            .get("last-event-id")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok());
-        let parameters = if parts.method == axum::http::Method::POST {
-            let body = match axum::body::to_bytes(body, self.server.max_request_body).await {
-                Ok(body) => body,
-                Err(error) => {
-                    return ChangeError::new(StatusCode::BAD_REQUEST, error.to_string())
-                        .into_response();
-                }
-            };
-            serde_urlencoded::from_bytes::<QueryParameters>(&body)
-                .map_err(|error| error.to_string())
-        } else {
-            serde_urlencoded::from_str::<QueryParameters>(parts.uri.query().unwrap_or_default())
-                .map_err(|error| error.to_string())
-        };
-        let sql = match parameters {
-            Ok(parameters) => parameters.q,
-            Err(error) => {
-                return ChangeError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("`/admin/query` takes the statement as `q`: {error}"),
-                )
-                .into_response();
-            }
-        };
-        let content = [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(format.media()),
-        )];
-        match format {
-            Format::Sse => match self.recorder.store().subscribe(&sql, after).await {
-                Ok(stream) => (content, axum::body::Body::from_stream(stream)).into_response(),
-                Err(error) => {
-                    ChangeError::new(StatusCode::BAD_REQUEST, error.to_string()).into_response()
-                }
-            },
-            Format::Json | Format::Ipc => {
-                let encoded = match self.recorder.store().query(&sql).await {
-                    Ok(rows) if format == Format::Json => rows.json(),
-                    Ok(rows) => rows.ipc(),
-                    Err(error) => {
-                        return ChangeError::new(StatusCode::BAD_REQUEST, error.to_string())
-                            .into_response();
-                    }
-                };
-                match encoded {
-                    Ok(bytes) => (content, bytes).into_response(),
-                    Err(error) => ChangeError::state(anyhow::Error::new(error)).into_response(),
-                }
-            }
-        }
-    }
-
-    fn client_routes(self: &Arc<Self>) -> Router {
-        let mut routes = Router::new()
-            .fallback(
-                |State(node): State<Arc<Node>>, request: Request| async move {
-                    node.dispatch_client(request).await
-                },
-            )
-            .with_state(Arc::clone(self));
-        if let Some(key) = &self.server.api_key {
-            let key: Arc<str> = Arc::from(key.as_str());
-            routes = routes.route_layer(from_fn(move |request: Request, next: Next| {
-                middleware::require_api_key(Arc::clone(&key), request, next)
-            }));
-        }
-        routes
-    }
-
-    fn admin_routes(self: &Arc<Self>) -> Router {
-        let handle = |State(node): State<Arc<Node>>, request: Request| async move {
-            node.query(request).await
-        };
-        Router::new()
-            .route("/admin/query", get(handle).post(handle))
-            .with_state(Arc::clone(self))
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QueryParameters {
-    q: String,
-}
-
-fn adopt_streams(adopted: Vec<Takeover>, server: &crate::http::conn::Server) {
-    for stream in adopted {
-        let server = server.clone();
-        tokio::spawn(async move {
-            let request_id = stream.request_id.clone();
-            let stopped_ns = stream.stopped_ns;
-            let adopted = request_id.clone();
-            let ended = request_id.clone();
-            let error = crate::http::conn::adopt(
-                stream.descriptor,
-                stream.http,
-                stream.body,
-                server,
-                move || streams::adopted(&adopted, stopped_ns),
-                move || streams::finished(&ended),
-            )
-            .await
-            .err();
-            if let Some(error) = error {
-                warn!(%request_id, %error, "a connection of the handoff ended");
-            }
-        });
     }
 }
 
@@ -1642,18 +1420,4 @@ async fn stop_daemon(daemon: Option<Daemon>) -> Result<()> {
     })
     .await
     .context("the daemon's stop did not complete")?
-}
-
-async fn serve_routes(routes: Option<Router>, request: Request) -> Response {
-    match routes {
-        Some(routes) => match routes.oneshot(request).await {
-            Ok(response) => response,
-            Err(never) => match never {},
-        },
-        None => ApiError::service_unavailable(
-            "no_deployment",
-            "the node serves no deployment: it starts or stops its deployment",
-        )
-        .into_response(),
-    }
 }

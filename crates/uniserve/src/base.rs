@@ -10,9 +10,9 @@ pub use crate::abi::Part;
 use crate::interface::Proxy;
 use crate::mesh::{Axis, DeviceMesh, Split};
 use crate::objects::{
-    CheckpointObject, ClockObject, DeviceObject, GraphObject, HandlerHostObject, LogObject,
-    ModuleObject, QueueObject, RequestStoreObject, RunnerHostObject, SeriesObject, SpanStoreObject,
-    StatsObject, TensorObject,
+    CheckpointObject, ClockObject, ConnectionObject, DeviceObject, GraphObject, HandlerHostObject,
+    LogObject, ModuleObject, ObservationObject, QueueObject, RequestStoreObject, RunnerHostObject,
+    SeriesObject, SpanStoreObject, StatsObject, TensorObject,
 };
 use crate::{Error, Result};
 
@@ -214,6 +214,21 @@ pub fn checkpoint_tensor(checkpoint: u32, name: &str, (axis, split): (u32, Split
     Proxy::<dyn CheckpointObject>::new(checkpoint).tensor(name, axis, split)
 }
 
+/// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
+pub fn checkpoint_format(checkpoint: u32) -> String {
+    Proxy::<dyn CheckpointObject>::new(checkpoint).format()
+}
+
+/// Step-scoped runtime metadata tensors lent to built-in kernels.
+pub fn device_step_tensors(kind: &str, args: &[u64]) -> Result<Vec<u32>> {
+    Proxy::<dyn DeviceObject>::new(0).step_tensors(kind, args)
+}
+
+/// The device backend kind (`"cuda"` or `"meta"`).
+pub fn device_kind() -> String {
+    Proxy::<dyn DeviceObject>::new(0).device_kind()
+}
+
 /// The handles of what a kernel of `operator` reads and writes of layer `layer` of the
 /// overwritten context whose present half is `present`.
 pub fn context_field(present: u32, layer: usize, operator: &str) -> Result<Vec<u32>> {
@@ -311,6 +326,49 @@ pub fn tensor_reshape(tensor: u32, shape: &[usize]) -> Result<u32> {
 /// `len` entries of `tensor` along `axis` from `start`, viewed in place.
 pub fn tensor_narrow(tensor: u32, axis: usize, start: usize, len: usize) -> Result<u32> {
     Proxy::<dyn TensorObject>::new(tensor).narrow(axis as u32, start as u64, len as u64)
+}
+
+/// The element strides along each axis of `tensor`.
+pub fn tensor_strides(tensor: u32) -> Vec<usize> {
+    match Proxy::<dyn TensorObject>::new(tensor).strides() {
+        Ok(strides) => strides.into_iter().map(|stride| stride as usize).collect(),
+        Err(error) => panic!("tensor_strides({tensor}): {error}"),
+    }
+}
+
+/// The element offset into underlying storage where `tensor` begins.
+pub fn tensor_offset(tensor: u32) -> usize {
+    match Proxy::<dyn TensorObject>::new(tensor).offset() {
+        Ok(offset) => offset as usize,
+        Err(error) => panic!("tensor_offset({tensor}): {error}"),
+    }
+}
+
+/// `tensor` with axes `first` and `second` swapped, as a derived view.
+pub fn tensor_transpose(tensor: u32, first: usize, second: usize) -> Result<u32> {
+    Proxy::<dyn TensorObject>::new(tensor).transpose(first as u32, second as u32)
+}
+
+/// `tensor` with its axes reordered to `dims`, as a derived view.
+pub fn tensor_permute(tensor: u32, dims: &[usize]) -> Result<u32> {
+    let dims: Vec<u32> = dims.iter().map(|&axis| axis as u32).collect();
+    Proxy::<dyn TensorObject>::new(tensor).permute(&dims)
+}
+
+/// `tensor` broadcast to `shape` (stride 0 on expanded axes), as a derived view.
+pub fn tensor_broadcast_as(tensor: u32, shape: &[usize]) -> Result<u32> {
+    let shape = extents(shape);
+    Proxy::<dyn TensorObject>::new(tensor).broadcast_as(&shape)
+}
+
+/// `tensor`'s bytes reinterpreted as `dtype`, as a derived view.
+pub fn tensor_view_as(tensor: u32, dtype: DType) -> Result<u32> {
+    Proxy::<dyn TensorObject>::new(tensor).view_as(crate::abi::dtype_code(dtype))
+}
+
+/// Raw little-endian bytes of a host-resident tensor.
+pub fn tensor_read_bytes(tensor: u32) -> Result<Vec<u8>> {
+    Proxy::<dyn TensorObject>::new(tensor).read_bytes()
 }
 
 /// Calls the operator at `key`.
@@ -496,4 +554,34 @@ pub(crate) fn span_field(span: u64, field: SpanField) -> Vec<u8> {
 /// Emits a log record to the host at `level`.
 pub fn log(level: Level, message: &str) {
     Proxy::<dyn LogObject>::new(0).log(level as u32, message);
+}
+
+/// Opens an outbound connection via the daemon's `Connections` OS backend.
+pub fn connect(address: &str) -> Result<u32> {
+    Proxy::<dyn ConnectionObject>::new(0).connect(address)
+}
+
+/// Writes outbound wire bytes to the connection handle `connection`.
+pub fn connection_write(connection: u32, bytes: &[u8]) -> Result<()> {
+    Proxy::<dyn ConnectionObject>::new(connection).write(bytes)
+}
+
+/// Reads up to `max_bytes` inbound wire bytes from the connection handle `connection`.
+pub fn connection_read(connection: u32, max_bytes: u32) -> Result<Vec<u8>> {
+    Proxy::<dyn ConnectionObject>::new(connection).read(max_bytes)
+}
+
+/// Closes the connection handle `connection`.
+pub fn connection_close(connection: u32) -> Result<()> {
+    Proxy::<dyn ConnectionObject>::new(connection).close()
+}
+
+/// Reads a JSON snapshot of the daemon's `stats` observation table.
+pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {
+    Proxy::<dyn ObservationObject>::new(0).stats_snapshot(names)
+}
+
+/// Reads a JSON snapshot of the daemon's `events` observation table.
+pub fn observation_events(kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>> {
+    Proxy::<dyn ObservationObject>::new(0).events_snapshot(kinds, after_id, limit)
 }

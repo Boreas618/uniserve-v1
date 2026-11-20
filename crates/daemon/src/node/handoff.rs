@@ -1,6 +1,7 @@
-//! In-place exec handoff: freezing a running daemon's sockets, responses, engines, and
-//! supervision state into an anonymous file, executing the next image via `fexecve`, and
-//! restoring that state on the next image before the node resumes serving.
+//! In-place exec handoff: freezing a running daemon's listeners, OS connections + shared-memory
+//! buffers (`ConnectionsHandoff`), engines, and supervision state into an anonymous file,
+//! executing the next image via `fexecve`, and restoring that state on the next image before
+//! the node resumes serving.
 
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd, RawFd};
@@ -8,21 +9,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
-use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use service::SocketHandoff;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-use uniserve::handler::Job;
 
-use super::streams::{self, Takeover};
 use crate::config::{AdminConfig, Config, Stated};
+use crate::connections::listener::{Listener, ListenerHandoff};
+use crate::connections::ready::Ready;
+use crate::connections::{ConnectionManager, ConnectionsHandoff};
 use crate::engine::control::EngineControl;
-use crate::http::Ready;
-use crate::http::handlers::video_jobs::{RetainedMedia, VideoJobs};
-use crate::http::handoff::{Decision, Handoff as ConnectionHandoff};
-use crate::http::listener::{Listener, ListenerHandoff};
-use crate::leader::prepare::{prepare, processors, stats_sink};
+use crate::leader::prepare::stats_sink;
 use crate::leader::{Adapter, Leader};
 use crate::observation::record::Recorder;
 use crate::package::revision::Revisions;
@@ -31,7 +28,7 @@ use crate::updates::observe::{Observer, span as observe_span};
 use crate::updates::{Updater, spawn_advancer};
 
 /// The formats of the handoff this build writes and reads.
-pub(crate) const FORMATS: service::Versions = service::Versions::one(1);
+pub(crate) const FORMATS: service::Versions = service::Versions::one(2);
 
 /// The option of `uniserve serve` that names the handoff's descriptor in the next image.
 pub const OPTION: &str = "exec";
@@ -43,16 +40,14 @@ pub(crate) struct Change {
     pub(crate) force: bool,
 }
 
-/// Plain snapshot of the live node state passed into [`exec`], keeping handoff free of any
-/// dependency on the node server type.
+/// Plain snapshot of the live node state passed into [`exec`].
 pub(crate) struct ExecContext {
     pub(crate) address: AdminConfig,
     pub(crate) deployment: String,
     pub(crate) instance: PathBuf,
-    pub(crate) handoff: Arc<ConnectionHandoff>,
+    pub(crate) connections: Arc<ConnectionManager>,
     pub(crate) listeners: [(ListenerHandoff, Vec<OwnedFd>); 3],
     pub(crate) leader: Arc<Leader>,
-    pub(crate) jobs: Arc<VideoJobs>,
     pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
     pub(crate) stated: Stated,
 }
@@ -67,13 +62,11 @@ pub(crate) struct Resumed {
     pub(crate) instance: service::Instance,
     pub(crate) ready: Ready,
     pub(crate) leader: Arc<Leader>,
-    pub(crate) jobs: Arc<VideoJobs>,
-    pub(crate) adopted: Vec<Takeover>,
-    pub(crate) idle: Vec<(OwnedFd, Vec<u8>)>,
+    pub(crate) connections: Arc<ConnectionManager>,
     pub(crate) daemon: Daemon,
     pub(crate) listener: Listener,
-    pub(crate) admin: crate::http::admin::Listener,
-    pub(crate) command: crate::http::command::Listener,
+    pub(crate) admin: Listener,
+    pub(crate) command: crate::connections::command::Listener,
     pub(crate) change: Option<Change>,
     pub(crate) refused: Option<String>,
     pub(crate) commanded: Option<OwnedFd>,
@@ -108,23 +101,22 @@ struct Handoff {
     admin: Indexed<(ListenerHandoff, usize)>,
     command: Indexed<(ListenerHandoff, usize)>,
     commanded: Option<usize>,
-    streams: Vec<Indexed<Vec<u8>>>,
-    idle: Vec<Indexed<Vec<u8>>>,
-    jobs: Vec<(Job, Option<(u64, usize)>)>,
+    connections: ConnectionsHandoff,
+    /// Three descriptor indices `(socket_fd, rx_memfd, tx_memfd)` per connection in
+    /// `connections.connections`.
+    connection_fds: Vec<[usize; 3]>,
     then: Option<Change>,
     admissions_paused: bool,
     previous: Option<usize>,
     descriptors: Vec<RawFd>,
 }
 
-/// A value of the handoff and the index of its first descriptor.
 #[derive(Debug, Serialize, Deserialize)]
 struct Indexed<T> {
     value: T,
     at: usize,
 }
 
-/// One replica's control connection and executing epoch.
 #[derive(Debug, Serialize, Deserialize)]
 struct ReplicaHandoff {
     control: Option<(usize, bool, Vec<u8>)>,
@@ -138,7 +130,6 @@ struct ReplicaHandoff {
     unavailable: Vec<proto::admin::Unavailable>,
 }
 
-/// The descriptors a handoff names, in order.
 #[derive(Default)]
 struct Descriptors(Vec<OwnedFd>);
 
@@ -194,10 +185,9 @@ pub(crate) async fn exec(
         address,
         deployment,
         instance,
-        handoff,
+        connections,
         listeners,
         leader,
-        jobs,
         daemon,
         stated,
     } = ctx;
@@ -237,7 +227,19 @@ pub(crate) async fn exec(
     );
 
     let mut descriptors = Descriptors::default();
-    let (streams, idle) = handoff.pause().await;
+    let (connections_handoff, conn_fd_triples) = connections
+        .hand_over()
+        .context("handing over live connections and shared-memory buffers")?;
+    let connection_fds: Vec<[usize; 3]> = conn_fd_triples
+        .into_iter()
+        .map(|(sock, rx, tx)| {
+            [
+                descriptors.push(sock),
+                descriptors.push(rx),
+                descriptors.push(tx),
+            ]
+        })
+        .collect();
     let (service, service_descriptors) = {
         let mut daemon = service::lock(&daemon);
         daemon
@@ -288,37 +290,6 @@ pub(crate) async fn exec(
         value: control.request_address().to_owned(),
         at: descriptors.push(control.duplicate_requests()?),
     };
-    let mut stream_records = Vec::with_capacity(streams.len());
-    for stream in &streams {
-        let at = descriptors.push(
-            stream
-                .descriptor
-                .try_clone()
-                .context("duplicating a response's socket")?,
-        );
-        stream_records.push(Indexed {
-            value: stream.state.encode_to_vec(),
-            at,
-        });
-    }
-    let idle = idle
-        .into_iter()
-        .map(|(descriptor, read_ahead)| Indexed {
-            at: descriptors.push(descriptor),
-            value: read_ahead,
-        })
-        .collect();
-    let mut job_records = Vec::new();
-    for (record, media) in jobs.hand_over(Box::new(|_, _| {})) {
-        let artifact = match media {
-            Some(media) => {
-                let length = media.len() as u64;
-                Some((length, descriptors.push(artifact_descriptor(&media)?)))
-            }
-            None => None,
-        };
-        job_records.push((record, artifact));
-    }
     for replica in &engines {
         replica.client.attach(&requests.value);
     }
@@ -346,17 +317,13 @@ pub(crate) async fn exec(
         admin: admin_at,
         command: command_at,
         commanded,
-        streams: stream_records,
-        idle,
-        jobs: job_records,
+        connections: connections_handoff,
+        connection_fds,
         then,
         admissions_paused: leader.paused(),
         previous,
         descriptors: Vec::new(),
     };
-    for stream in streams {
-        stream.decide(Decision::Adopt);
-    }
     Err(execute(handoff, descriptors, &image))
 }
 
@@ -460,19 +427,8 @@ fn c_strings<'a>(
         .collect()
 }
 
-fn artifact_descriptor(media: &Arc<RetainedMedia>) -> anyhow::Result<OwnedFd> {
-    if let Some(descriptor) = media.descriptor() {
-        return Ok(descriptor.try_clone_to_owned()?);
-    }
-    let mut file = proto::shared_memory::anonymous(media.len())
-        .context("creating shared memory for a video artifact")?;
-    std::io::Write::write_all(&mut file, media)?;
-    proto::shared_memory::seal(&file).context("sealing a video artifact")?;
-    Ok(OwnedFd::from(file))
-}
-
 /// Reads the handoff at `descriptor`, validates compatibility (re-executing the previous image
-/// on refusal), and rebuilds the live leader, daemon, listeners, and adopted streams.
+/// on refusal), and rebuilds the live leader, daemon, listeners, and adopted connections.
 pub(crate) async fn resume_handoff(
     descriptor: RawFd,
     shutdown: &CancellationToken,
@@ -499,7 +455,7 @@ pub(crate) async fn resume_handoff(
         warn!(%reason, "the next image refused the handoff; this image goes on as it was");
         return Box::pin(restore(handoff, taken, shutdown, Some(reason))).await;
     }
-    if let Err(reason) = accepts(&handoff).await {
+    if let Err(reason) = accepts(&handoff) {
         warn!("this image refuses the handoff: {reason:#}");
         let previous = handoff
             .previous
@@ -519,7 +475,7 @@ pub(crate) async fn resume_handoff(
     Box::pin(restore(handoff, taken, shutdown, None)).await
 }
 
-async fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
+fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
     anyhow::ensure!(
         FORMATS.speaks(handoff.format),
         "the handoff is of format {}; this image reads formats {FORMATS}",
@@ -592,9 +548,8 @@ async fn restore(
         admin,
         command,
         commanded,
-        streams,
-        idle,
-        jobs,
+        connections,
+        connection_fds,
         then,
         admissions_paused,
         previous,
@@ -627,11 +582,8 @@ async fn restore(
             "the client listener moved to the address the options state"
         );
     }
-    let admin = crate::http::admin::Listener::resume(
-        resume_listener(admin, &mut taken).context("resuming the admin socket")?,
-        &instance,
-    );
-    let command = crate::http::command::Listener::resume(
+    let admin = resume_listener(admin, &mut taken).context("resuming the admin socket")?;
+    let command = crate::connections::command::Listener::resume(
         resume_listener(command, &mut taken).context("resuming the command's socket")?,
         &deployment,
     )?;
@@ -643,8 +595,6 @@ async fn restore(
         crate::config::leader_host(&config),
         deployment.clone(),
     )?;
-    let active_processors = processors(&config).await?;
-    let (model, _) = prepare(&active_processors, &config, &stated).await?;
 
     let replicas = replicas
         .into_iter()
@@ -733,8 +683,6 @@ async fn restore(
     let leader = Arc::new(
         Leader::finish(
             &config,
-            model,
-            active_processors,
             Arc::clone(&control),
             client,
             served,
@@ -801,50 +749,26 @@ async fn restore(
     let mut ready = Ready::new(None, instance.path());
     ready.set_endpoints(
         Some(listener_resumed.endpoint()?),
-        Some(admin.endpoint()),
+        Some(service::Endpoint::unix(instance.path().join("admin.sock"))),
         None,
     );
-    let video_jobs = Arc::new(VideoJobs::new(
-        config.video_job_config.clone(),
-        shutdown.child_token(),
-    ));
-    for (record, artifact) in jobs {
-        let media = match artifact {
-            Some((length, at)) => Some(proto::MappedMedia::map(take(&mut taken, at)?, length)?),
-            None => None,
-        };
-        video_jobs.adopt(
-            record,
-            media.map(|media| Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
-        );
-    }
-    let mut records = Vec::with_capacity(streams.len());
-    let mut sockets = Vec::with_capacity(streams.len());
-    for stream in streams {
-        sockets.push(take(&mut taken, stream.at)?);
-        records.push(stream.value);
-    }
-    let mut sockets = sockets.into_iter();
-    let adopted = streams::adopt(
-        &leader,
-        &records,
-        &video_jobs,
-        config.server_config.stream_keep_alive,
-        &mut || {
-            sockets
-                .next()
-                .context("the handoff lacks a response's socket")
-        },
-    )?;
-    let idle = idle
+
+    let conn_fds = connection_fds
         .into_iter()
-        .map(|idle| Ok((take(&mut taken, idle.at)?, idle.value)))
+        .map(|[sock, rx, tx]| {
+            Ok((
+                take(&mut taken, sock)?,
+                take(&mut taken, rx)?,
+                take(&mut taken, tx)?,
+            ))
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let conn_count = conn_fds.len();
+    let connections = ConnectionManager::resume(connections, conn_fds, None, shutdown.clone())?;
     info!(
         pid = std::process::id(),
         build = proto::BUILD,
-        responses = adopted.len(),
-        connections = idle.len(),
+        connections = conn_count,
         "this image goes on with the deployment the exec handed over"
     );
 
@@ -857,9 +781,7 @@ async fn restore(
         instance,
         ready,
         leader,
-        jobs: video_jobs,
-        adopted,
-        idle,
+        connections,
         daemon,
         listener: listener_resumed,
         admin,

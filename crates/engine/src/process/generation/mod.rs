@@ -1088,8 +1088,9 @@ pub(crate) fn rollback(
     })
 }
 
-/// Reclaims evicted GPU module images (LRU cap) and retired page-locked buffers on this process's
-/// workers, flushing `cuda-reclaim` synchronously before returning.
+/// Reclaims evicted GPU module images (LRU cap), retired page-locked buffers, deferred CUDA
+/// graph/buffer releases (`platform::reclaim::flush()`), and unused CUDA graph memory pools
+/// (`cuDeviceGraphMemTrim`) on this process's workers.
 ///
 /// Caller invariant: invoked only while every scheduler is paused at a quiescent batch boundary so
 /// zero NCCL collectives are in flight on any rank (local or peer).
@@ -1105,13 +1106,37 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>]) -> Result<()> {
     }
     let unloaded_images = crate::modules::kernels::compiler()
         .map_or(0, |compiler| compiler.reclaim_unused_images(true));
-    if drained_buffers > 0 || unloaded_images > 0 {
-        platform::reclaim::flush()
-            .context("flushing deferred CUDA releases at quiescent generation boundary")?;
+
+    // Always flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuMemFreeHost`
+    // queued during generation commit or rollback, then trim each device's CUDA graph memory pool
+    // so superseded generations do not retain device memory across consecutive hot-updates.
+    platform::reclaim::flush()
+        .context("flushing deferred CUDA releases at quiescent generation boundary")?;
+
+    let mut seen_devices = BTreeSet::new();
+    for worker in workers {
+        let Some(device) = worker.device() else {
+            continue;
+        };
+        if !seen_devices.insert(device) {
+            continue;
+        }
+        let before_graph = device.graph_memory_bytes().ok();
+        if let Err(error) = device.trim_graph_memory() {
+            tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
+        }
+        let after_graph = device.graph_memory_bytes().ok();
+        let free = device.memory_info().ok().map(|info| info.free);
         tracing::info!(
+            %device,
             drained_buffers,
             unloaded_images,
-            "reclaimed retired buffers and evicted module images at batch boundary"
+            graph_used_before = before_graph.map(|(u, _)| u),
+            graph_reserved_before = before_graph.map(|(_, r)| r),
+            graph_used_after = after_graph.map(|(u, _)| u),
+            graph_reserved_after = after_graph.map(|(_, r)| r),
+            free_bytes = free,
+            "reclaimed deferred CUDA resources and trimmed graph memory at batch boundary"
         );
     }
     Ok(())
@@ -1134,33 +1159,15 @@ fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> 
     })
 }
 
-/// Returns whether any local worker holds retired page-locked buffers eligible for reclamation.
-fn has_retired_buffers(workers: &[Arc<Worker>]) -> Result<bool> {
-    for worker in workers {
-        let retired = worker.call("checking retired page-locked buffers", |runners| {
-            Ok(runners.iter().any(|runner| runner.has_retired()))
-        })?;
-        if retired {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Pauses schedulers at a quiescent batch boundary to reclaim evicted GPU module images and
-/// retired page-locked buffers across local and peer ranks. Skips pausing schedulers on single-
-/// node deployments when nothing is eligible for reclamation.
+/// Pauses schedulers at a quiescent batch boundary to flush deferred CUDA releases (dropped
+/// graphs, shapes, and buffers), evict unused GPU module images, trim CUDA graph memory pools,
+/// and drain retired page-locked buffers across local and peer ranks.
 pub(crate) fn reclaim_at_boundary(
     schedulers: &[Sender<Message>],
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
 ) -> Result<()> {
     if schedulers.is_empty() {
-        return Ok(());
-    }
-    let has_evictable = crate::modules::kernels::compiler()
-        .is_some_and(|compiler| compiler.reclaim_unused_images(false) > 0);
-    if !binding.has_peers() && !has_evictable && !has_retired_buffers(workers)? {
         return Ok(());
     }
     at_boundary(schedulers, || reclaim_inside_boundary(workers, binding))

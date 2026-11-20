@@ -32,7 +32,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ::storage::protocol::{Access, Claim, Key, Location, Role, Scope, StorageRecord, VERSIONS};
+use ::storage::protocol::{Sharing, Claim, Key, Location, Role, Scope, StorageRecord, VERSIONS};
 use ::storage::runtime;
 use serde::{Deserialize, Serialize};
 use service::host::SocketLock;
@@ -110,6 +110,7 @@ struct State {
     /// ([`crate::moves`]).
     moved: Vec<(u64, [u8; 16])>,
     next_storage: u64,
+    #[serde(with = "storage::serde_core::vec_key_pair")]
     tensors: Vec<(Key, TensorHandoff)>,
     /// Each deployment's claim, its head and its epochs.
     deployments: Vec<(String, Deployment)>,
@@ -181,7 +182,8 @@ struct TensorHandoff {
     dtype: String,
     shape: Vec<u64>,
     strides: Vec<u64>,
-    access: Access,
+    #[serde(with = "storage::serde_core::sharing")]
+    access: Sharing,
     retainers: BTreeSet<Retainer>,
     /// The deployment and epoch that published the tensor.
     publisher: (String, u64),
@@ -544,7 +546,7 @@ impl Server {
                     format!("the handoff's tensor {} names no storage", tensor.name),
                 )
             })?;
-            if tensor.access == ::storage::protocol::Access::Exclusive {
+            if tensor.access == ::storage::protocol::Sharing::Private {
                 *exclusive_by_storage.entry(tensor.storage).or_default() += 1;
             }
             copies.entry(key).or_default().push(location);
@@ -756,7 +758,7 @@ mod tests {
                     dtype: "uint8".into(),
                     shape: vec![4],
                     strides: vec![1],
-                    access: Access::ReadOnly,
+                    access: Sharing::Shared,
                 }],
                 &[(
                     StorageRecord {
@@ -800,7 +802,7 @@ mod tests {
                         dtype: "uint8".into(),
                         shape: vec![4],
                         strides: vec![1],
-                        access: Access::ReadOnly,
+                        access: Sharing::Shared,
                     }],
                     &[(
                         StorageRecord {
@@ -907,7 +909,7 @@ mod tests {
     #[test]
     fn a_session_survives_an_exec_with_a_request_deferred_across_it() {
         use ::storage::runtime::{
-            Class, Completion, Group, GroupId, Open, OwnerId, Region, Request, RequestId, Tier,
+            Class, Completion, Group, GroupId, Open, OwnerId, Region, Request, RequestId, Medium,
             VERSIONS,
         };
 
@@ -926,7 +928,7 @@ mod tests {
 
         let region = |name: &str, units| Region {
             name: name.into(),
-            tier: Tier::Device,
+            tier: Medium::Device,
             space: name.into(),
             unit_bytes: 64,
             part_bytes: 64,

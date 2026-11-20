@@ -20,6 +20,8 @@ anyhow.workspace = true
 # The step values every scheduler reads from its next step on, one snapshot the control thread
 # replaces (`proto::config::Tuning`).
 arc-swap.workspace = true
+# Base64 decoding for inline `data:image/...;base64,...` chat inputs (`process::chat`).
+base64.workspace = true
 # Byte views of plain numeric slices passed to device copies.
 bytemuck.workspace = true
 # The `engine` command's arguments (`command::Args`), a command of the `uniserve` executable.
@@ -31,13 +33,13 @@ kernels.workspace = true
 crossbeam-channel.workspace = true
 # A shadow comparison reads 16-bit floating elements as the tensor library does.
 half.workspace = true
+# Image header decoding for multimodal chat inputs (`process::chat`).
+image.workspace = true
 indexmap.workspace = true
 libc.workspace = true
 # The encoders, muxers and readers a media rank's host work runs on (`media::MediaRunner`), one
 # per process.
 media.workspace = true
-# The model families the `engine` command loads.
-models.workspace = true
 service.workspace = true
 nn.workspace = true
 nvtx.workspace = true
@@ -66,9 +68,9 @@ storage.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 time.workspace = true
+# Hugging Face `tokenizer.json` loading for chat request tokenization and decoding (`process::chat`).
+tokenizers.workspace = true
 tokio = { workspace = true, features = ["sync"] }
-# The thread each scheduler's KV event publisher runs its sockets on (`scheduler::events`).
-zeromq.workspace = true
 # A package's arguments, which the daemon's `Prepare` carries as the TOML text of each value
 # (`proto::module::PackageRevision::arguments`).
 toml.workspace = true
@@ -76,6 +78,7 @@ tracing.workspace = true
 # The interface crate: the messages and the byte layout a model package's calls cross the module
 # boundary with.
 uniserve.workspace = true
+uniserve-core.workspace = true
 # The runtime a scheduler compiles and instantiates its policy module in, configured by the
 # policy host (`scheduler::policy`).
 wasmtime.workspace = true
@@ -88,8 +91,6 @@ sha2.workspace = true
 # released checkpoints an ignored test reads (`testkit::assets`). The unit tests link it beside
 # their own build of this crate, whose types that support names none of.
 testkit.workspace = true
-# The tiny checkpoints of the `models` crate a rank's tests load (`models::fixtures`).
-models = { workspace = true, features = ["fixtures"] }
 # The released checkpoints and the recorded meta forwards a model package is compared against
 # its native family with (`package::profile`).
 nn-testing.workspace = true

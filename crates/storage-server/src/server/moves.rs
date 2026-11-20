@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Access, Allocation, ErrorKind, Event, Location, Response, StorageRecord, TaskStatus,
+    Allocation, ErrorKind, Event, Location, Response, Sharing, StorageRecord, TaskStatus,
 };
 
 use super::{Handling, Server, StorageEntry, StorageId, TensorId, invalid};
@@ -94,7 +94,7 @@ impl Server {
         // restore).
         let mut candidates: BTreeMap<StorageId, bool> = BTreeMap::new();
         for tensor in self.tensors.values() {
-            let alone = tensor.access == Access::ReadOnly
+            let alone = tensor.access == Sharing::Shared
                 && !tensor.retainers.is_empty()
                 && tensor.retainers.iter().all(|retainer| {
                     retainer.scope.deployment == deployment && retainer.epoch == epoch
@@ -430,7 +430,7 @@ impl Server {
             match self.tensors.get_mut(&(id.0, location)) {
                 Some(existing) => existing.retainers.append(&mut tensor.retainers),
                 None => {
-                    if tensor.access == ::storage::protocol::Access::Exclusive {
+                    if tensor.access == ::storage::protocol::Sharing::Private {
                         exclusive += 1;
                     }
                     tensor.storage = target;

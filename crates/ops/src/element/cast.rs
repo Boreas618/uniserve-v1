@@ -39,7 +39,7 @@ pub struct Args {
 pub struct Cast;
 
 impl Op for Cast {
-    const NAME: &'static str = proto::module::operator::CAST;
+    const NAME: &'static str = "cast";
 
     type Args<'a> = Args;
 }

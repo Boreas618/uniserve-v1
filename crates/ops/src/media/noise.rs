@@ -89,7 +89,7 @@ pub struct NoiseArgs {
 pub struct PhiloxNoise;
 
 impl Op for PhiloxNoise {
-    const NAME: &'static str = proto::module::operator::PHILOX_NOISE;
+    const NAME: &'static str = "philox_noise";
 
     type Args<'a> = NoiseArgs;
 }
