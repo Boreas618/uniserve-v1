@@ -3,8 +3,10 @@
 //! Each value plane, and each state plane of a cache that keeps recurrent state, is made of
 //! segments along the units, each column's part of a segment one allocation, mapped back to back
 //! so the plane keeps its layout and addresses. A segment is the fewest units whose part of a
-//! plane's column is multiples of the allocation granularity ([`segment_units`]): 32 units of 64 KiB planes on
-//! a device of a 2 MiB allocation granularity. Each column's part of a plane is its own allocation at its own
+//! plane's column fills one allocation ([`segment_units`]): 32 units of 64 KiB planes on a device
+//! of 2 MiB allocations. The allocation is the device's allocation granularity times the fewest
+//! power of two that keeps the mappings of a process's caches within the driver's
+//! (`ModelRunner::segment_granularity`); the functions here take it as `granularity`. Each column's part of a plane is its own allocation at its own
 //! address, so this is the finest step in which the planes' memory can exist, and every creation,
 //! release and creation again of memory is in whole segments: a region holds what its GPU's quota
 //! holds to within one allocation granularity of each of its allocations, at a start, a grow, a wake and a
