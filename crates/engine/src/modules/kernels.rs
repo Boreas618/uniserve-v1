@@ -41,6 +41,19 @@ pub(crate) type Keys = std::collections::BTreeSet<(Cow<'static, str>, String)>;
 /// Per-device loaded module map paired with its monotonic LRU tick.
 type ImageMap<T> = (u64, HashMap<(DeviceId, Key), (Arc<T>, u64)>);
 
+/// Counts unreferenced entries (`Arc::strong_count == 1`) above `max_unused` without mutating
+/// `entries`.
+fn evictable_count<T>(
+    entries: &HashMap<(DeviceId, Key), (Arc<T>, u64)>,
+    max_unused: usize,
+) -> usize {
+    entries
+        .values()
+        .filter(|(image, _)| Arc::strong_count(image) == 1)
+        .count()
+        .saturating_sub(max_unused)
+}
+
 /// Evicts oldest unreferenced entries (`Arc::strong_count == 1`) above `max_unused`, returning
 /// the evicted image handles (to be dropped inside a quiescent batch boundary outside the lock)
 /// and keys no longer cached on any device.
@@ -374,14 +387,27 @@ impl Compiler {
         Ok(cached)
     }
 
-    /// Removes oldest unreferenced images above `MAX_UNUSED_IMAGES` from the cache without
-    /// unloading them yet. Dropping the returned handles inside a quiescent batch boundary
-    /// followed by `platform::reclaim::flush()` unloads their CUDA libraries safely, and calling
-    /// `ops::compute::Module::forget_requests` on the returned keys frees remembered compile
-    /// requests no longer cached on any device.
-    pub(crate) fn take_unused_images(&self) -> (Vec<Arc<Image>>, Vec<Key>) {
-        let mut guard = service::lock(&self.images);
-        prune_unused_entries(&mut guard.1, MAX_UNUSED_IMAGES)
+    /// Probes (`evict == false`) or evicts (`evict == true`) oldest unreferenced images above
+    /// `MAX_UNUSED_IMAGES` from the process cache, returning the number of evictable or unloaded
+    /// images.
+    ///
+    /// When `evict` is false, counts evictable entries without removing or dropping any handles.
+    /// When `evict` is true, removes and drops the evicted handles outside the cache lock and
+    /// forgets their remembered compile requests; pass `true` only inside a quiescent batch
+    /// boundary followed by `platform::reclaim::flush()`.
+    pub(crate) fn reclaim_unused_images(&self, evict: bool) -> usize {
+        if !evict {
+            let guard = service::lock(&self.images);
+            return evictable_count(&guard.1, MAX_UNUSED_IMAGES);
+        }
+        let (evicted_images, evicted_keys) = {
+            let mut guard = service::lock(&self.images);
+            prune_unused_entries(&mut guard.1, MAX_UNUSED_IMAGES)
+        };
+        let unloaded = evicted_images.len();
+        drop(evicted_images);
+        ops::compute::Module::forget_requests(&evicted_keys);
+        unloaded
     }
 
     /// The modules of `sources`, each a source and its constants, loaded on `device`: what a
@@ -507,7 +533,7 @@ mod tests {
     use compile::Key;
     use platform::DeviceId;
 
-    use super::{MAX_UNUSED_IMAGES, prune_unused_entries};
+    use super::{MAX_UNUSED_IMAGES, evictable_count, prune_unused_entries};
 
     fn key(byte: char) -> Key {
         Key::parse(&byte.to_string().repeat(64)).unwrap()
@@ -533,6 +559,7 @@ mod tests {
         entries.insert((dev0, k3.clone()), (Arc::new(3), 3));
         entries.insert((dev0, k4.clone()), (Arc::new(4), 4));
 
+        assert_eq!(evictable_count(&entries, 1), 2);
         // Retaining 1 unused image keeps k1 (active) + k2 (most recently used unused), evicts k3 & k4.
         let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 1);
         assert_eq!(dropped.len(), 2);
@@ -541,14 +568,16 @@ mod tests {
         assert!(entries.contains_key(&(dev0, k2.clone())));
         assert!(!entries.contains_key(&(dev0, k3)));
         assert!(!entries.contains_key(&(dev0, k4)));
+        assert_eq!(evictable_count(&entries, 1), 0);
         assert!(prune_unused_entries(&mut entries, 1).0.is_empty());
 
         // Dropping active_k1 makes k1 eligible for eviction on the next boundary prune.
         drop(active_k1);
+        assert_eq!(evictable_count(&entries, 0), 2);
         let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0);
         assert_eq!(dropped.len(), 2);
         assert_eq!(evicted_keys.len(), 2);
-        assert!(prune_unused_entries(&mut entries, 0).0.is_empty());
+        assert_eq!(evictable_count(&entries, 0), 0);
     }
 
     #[test]
@@ -570,7 +599,9 @@ mod tests {
             }
             // Previous generation retires at commit/rollback; boundary prune runs.
             active = next_active;
-            let _ = prune_unused_entries(&mut entries, MAX_UNUSED_IMAGES);
+            if evictable_count(&entries, MAX_UNUSED_IMAGES) > 0 {
+                let _ = prune_unused_entries(&mut entries, MAX_UNUSED_IMAGES);
+            }
             assert!(entries.len() <= MAX_UNUSED_IMAGES + active.len());
         }
         assert_eq!(entries.len(), MAX_UNUSED_IMAGES + active.len());
