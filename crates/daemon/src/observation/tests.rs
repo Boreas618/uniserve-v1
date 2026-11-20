@@ -492,6 +492,67 @@ async fn a_selection_split_by_a_label_combines_each_values_series() {
     );
 }
 
+/// A selection read per label set is one window per set, keyed as Prometheus writes it, and a
+/// window cut into intervals holds each interval's buckets, oldest first, an interval of no
+/// bucket empty.
+#[tokio::test]
+async fn a_selection_reads_each_label_set_interval_by_interval() {
+    let (store, clock) = store(Retention::default());
+    let time = "kernel_seconds";
+
+    for second in [0_u32, 1, 2, 5, 6] {
+        at(&clock, 100.0 + f64::from(second));
+        store
+            .add(time, &labels(&[("kernel", "kernel::accept")]), 1, 1.0)
+            .unwrap();
+        if second < 2 {
+            store
+                .add(
+                    time,
+                    &labels(&[("kernel", "kernel::gemm"), ("rank", "0")]),
+                    1,
+                    2.0,
+                )
+                .unwrap();
+        }
+    }
+    store.add("plain_total", &Labels::new(), 1, 3.0).unwrap();
+
+    let span = Duration::from_secs(10);
+    let each = store.stats().series(time).each(span);
+    let sums: Vec<(&str, Option<f64>)> = each
+        .iter()
+        .map(|(set, window)| (set.as_str(), window.sum()))
+        .collect();
+    assert_eq!(
+        sums,
+        [
+            (r#"{kernel="kernel::accept"}"#, Some(5.0)),
+            (r#"{kernel="kernel::gemm",rank="0"}"#, Some(4.0)),
+        ]
+    );
+    let plain = store.stats().series("plain_total").each(span);
+    assert_eq!(plain.keys().collect::<Vec<_>>(), [""]);
+
+    // Intervals of 3 s aligned to the epoch: 99-102 holds 100 and 101, 102-105 holds 102, and
+    // 105-108 holds 105 and 106.
+    let intervals: Vec<(i64, Option<f64>)> = each[r#"{kernel="kernel::accept"}"#]
+        .intervals(Duration::from_secs(3))
+        .into_iter()
+        .map(|(start, window)| (start / 1_000_000_000 - 86_400, window.sum()))
+        .collect();
+    assert_eq!(
+        intervals,
+        [(99, Some(2.0)), (102, Some(1.0)), (105, Some(2.0))]
+    );
+    let gaps: Vec<Option<f64>> = each[r#"{kernel="kernel::gemm",rank="0"}"#]
+        .intervals(Duration::from_secs(1))
+        .into_iter()
+        .map(|(_, window)| window.sum())
+        .collect();
+    assert_eq!(gaps, [Some(2.0), Some(2.0)]);
+}
+
 #[tokio::test]
 async fn event_views_select_by_kind_and_writer() {
     let (store, clock) = store(Retention::default());

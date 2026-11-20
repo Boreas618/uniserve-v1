@@ -5,7 +5,8 @@
 //! its own image, and `storage-server`, whose commands are its crate's own. `compile` builds a
 //! deployment's read-only module root ahead of serving by running its start. A daemon that moves
 //! to a new image therefore starts its next engines from that image: what makes an engine of
-//! another build run is that the daemon's image changed.
+//! another build run is that the daemon's image changed. `stats` reads a serving deployment's
+//! time series from its daemon.
 //!
 //! `main` parses the command line and runs its command. `serve` installs tracing and builds the
 //! Tokio runtime; its module hands the policy package it reads to `daemon::serve` with a
@@ -19,6 +20,7 @@
 mod cli;
 mod compile;
 mod serve;
+mod stats;
 
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
@@ -80,6 +82,7 @@ fn main() -> Result<std::process::ExitCode> {
     match cli.command {
         Command::Serve(args) => serve::run(*args, &cli.log),
         Command::Compile(args) => compile::run(*args, &cli.log),
+        Command::Stats(args) => stats::run(&args),
         Command::Engine(args) => {
             engine::command::run(&args, &cli.log.levels()).map(|()| std::process::ExitCode::SUCCESS)
         }

@@ -2,7 +2,8 @@
 //!
 //! One executable runs every UniServe process, each as a command. The public
 //! commands are `serve` (a node's daemon, and on the leader the application),
-//! `compile` (a read-only module root built for a package ahead of serving) and
+//! `compile` (a read-only module root built for a package ahead of serving), `stats` (the time
+//! series of the deployment a package names, read from its daemon) and
 //! `storage-server` (a deployment's Storage Server on a node, whose commands are
 //! its crate's own, `storage_server::command`). `engine` (a node's
 //! main process for one epoch, `engine::command`) is started by the daemon from
@@ -69,6 +70,11 @@ pub(crate) enum Command {
     /// identity they were compiled with; a release ships it, and a deployment names it in
     /// `compile_config.read_only_roots`.
     Compile(Box<CompileArgs>),
+    /// Print the time series of the deployment the package at ADDRESS names, read from its daemon
+    /// on this node (the leader's): each metric's reading over the last `--last` seconds and in
+    /// each interval of `--every` seconds, oldest first; every metric the deployment's probes
+    /// wrote when no NAME is given.
+    Stats(Box<StatsArgs>),
     /// A node's main process for one epoch, which the node's daemon starts from its own image
     /// with the launch and the lifeline it passes (`proto::ENGINE_COMMAND`).
     #[command(hide = true)]
@@ -96,6 +102,24 @@ pub(crate) struct ServeArgs {
     /// one, whose deployment this image goes on with (`daemon::exec`).
     #[arg(long = daemon::exec::OPTION, hide = true, value_name = "FD")]
     pub exec: Option<i32>,
+}
+
+/// `uniserve stats`' arguments.
+#[derive(Debug, Args)]
+pub(crate) struct StatsArgs {
+    /// The package, addressed as `serve` addresses it: its name is the deployment's.
+    #[arg(value_name = "ADDRESS")]
+    pub address: String,
+    /// The metrics to print, by name (`inter_token_latency_seconds`,
+    /// `uniserve_spec_decode_accepted_length`); every metric the probes wrote when none is named.
+    #[arg(value_name = "NAME")]
+    pub names: Vec<String>,
+    /// The span to read, in seconds before now.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60.0)]
+    pub last: f64,
+    /// The length of each interval printed, in seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = 10.0)]
+    pub every: f64,
 }
 
 /// `uniserve compile`'s arguments.
@@ -171,11 +195,13 @@ mod tests {
                 "storage-server",
             ),
             (vec!["uniserve", "compile", "qwen3", "modules"], "compile"),
+            (vec!["uniserve", "stats", "qwen3", "--last", "300"], "stats"),
         ] {
             let cli = Cli::try_parse_from(args).expect("parses");
             let name = match cli.command {
                 Command::Serve(_) => "serve",
                 Command::Compile(_) => "compile",
+                Command::Stats(_) => "stats",
                 Command::Engine(_) => "engine",
                 Command::StorageServer(_) => "storage-server",
             };
