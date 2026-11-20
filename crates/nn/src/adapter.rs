@@ -41,7 +41,7 @@
 //! shares retained storage with the base weight or another adapter's.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tensor::DType;
 
@@ -343,9 +343,12 @@ impl Adapter {
             placed.insert(target.clone());
         }
 
+        // The adapter's file lies in the directory it was opened from.
+        let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
         Ok(Fusion {
             edits: fused,
             assigned: placed,
+            directory,
         })
     }
 }
@@ -361,14 +364,21 @@ pub(crate) struct Delta {
     diff: Option<TensorLocation>,
 }
 
-/// An adapter fused into a checkpoint: what it changed.
+/// An adapter fused into a checkpoint: what it changed, and the directory it was read from,
+/// whose files state what the adapter makes of the checkpoint (a student's contract).
 #[derive(Clone, Debug)]
 pub struct Fusion {
     edits: BTreeMap<String, Delta>,
     assigned: BTreeSet<String>,
+    directory: PathBuf,
 }
 
 impl Fusion {
+    /// The directory the adapter was read from.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     /// Whether the adapter edits the checkpoint tensor `name`.
     pub fn edits(&self, name: &str) -> bool {
         self.edits.contains_key(name)

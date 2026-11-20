@@ -18,7 +18,6 @@
 //! (`conditioning`) and the latents (`video`, `audio`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nn::family::{
@@ -70,8 +69,8 @@ const ENCODER_AXES: &[Axis] = &[Axis::Tensor];
 const DECODER_AXES: &[Axis] = &[];
 
 /// The model a deployment's module registers for `architecture`, opened on this rank over
-/// `loader`'s weights of `checkpoint`, with the directory of the `adapter` fused into it, as the
-/// rank's video pipeline. Each component reads its weights by its declaration of
+/// `loader`'s weights of `checkpoint`, the files of the adapter fused into it among its own, as
+/// the rank's video pipeline. Each component reads its weights by its declaration of
 /// `declarations`: a projection its representation encodes is the base's.
 ///
 /// `rules` are the package's rules of the blocks the rank places: what it states of requests and
@@ -87,7 +86,7 @@ const DECODER_AXES: &[Axis] = &[];
 /// do not state the facts a stage is sized by.
 pub(crate) fn load(
     module: &Module,
-    (architecture, checkpoint, adapter): (&str, &nn::Checkpoint, Option<PathBuf>),
+    (architecture, checkpoint): (&str, &nn::Checkpoint),
     declarations: BTreeMap<String, nn::quantization::Declaration>,
     loader: &WeightLoader<'_>,
     rules: Arc<RankRules>,
@@ -127,9 +126,7 @@ pub(crate) fn load(
 
     // The checkpoint the model opens presents the network the deployment denoises with, and
     // the student contract of an adapter fused into it.
-    let files = Files::of(checkpoint)
-        .with_adapter(adapter)
-        .without(rules.unplaced_networks().iter().map(String::as_str));
+    let files = Files::of(checkpoint).without(rules.unplaced_networks().iter().map(String::as_str));
     let host = TensorHost::new(files)
         .components(components)
         .declaring(declarations);
