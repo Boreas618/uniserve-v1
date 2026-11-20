@@ -111,6 +111,7 @@ use crate::memory::allocation::Storage;
 use crate::memory::cache::CacheLayout;
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
+use crate::runner::model::StateViews;
 use crate::runner::sampler::{self, Sampler};
 use crate::worker::{Error, Result};
 use ops::allocator::ALIGNMENT;
@@ -1205,13 +1206,16 @@ impl CausalLmRunner {
         Ok(bucket)
     }
 
-    /// Copies the recurrent state of each state row's live block into the block a paired
-    /// verification advances in its place (`columns::paired_state`): what each side's forward
-    /// begins with.
-    fn copy_paired_state(&self, rows: usize) -> Result<()> {
-        let Some(views) = &self.state else {
-            return Ok(());
-        };
+    /// Copies the recurrent state of each state row's live block, a block of the views
+    /// `views.0`, into the block a paired forward advances in its place, a block of `views.1`
+    /// (`columns::paired_state`, `columns::scratch_state`): what each side's forward begins
+    /// with. A verification advances a block of the cache's own views; a decode or a prompt one
+    /// of the scratch set's.
+    pub(super) fn copy_paired_state(
+        &self,
+        (from, into): (&StateViews, &StateViews),
+        rows: usize,
+    ) -> Result<()> {
         let frames = self.config.state_frames as usize;
         let live = self.column(Column::LiveFrames, (rows, frames))?;
         let advanced = self.column(Column::AdvancedFrames, (rows, frames))?;
@@ -1219,11 +1223,12 @@ impl CausalLmRunner {
         // Each field spans as many frames of a block as its state holds; a row on no block
         // names no frame, which the gather reads as zero and the scatter skips.
         let fields = crate::memory::context::state_layers(&self.model.contexts());
-        for (view, field) in views.iter().flatten().zip(fields.iter().flatten()) {
-            let held = field_frames(view, field);
-            let from = live.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
-            let into = advanced.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
-            write_rows(view, &into, &view.index_select(&from, 0)?)?;
+        let views = from.iter().flatten().zip(into.iter().flatten());
+        for ((source, target), field) in views.zip(fields.iter().flatten()) {
+            let held = field_frames(source, field);
+            let read = live.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
+            let written = advanced.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
+            write_rows(target, &written, &source.index_select(&read, 0)?)?;
         }
         Ok(())
     }
@@ -1248,8 +1253,8 @@ impl CausalLmRunner {
 
         // A paired forward begins from the live state, copied into the block it advances.
         let paired = self.verification.get();
-        if paired {
-            self.copy_paired_state(rows)?;
+        if let Some(views) = self.state.as_ref().filter(|_| paired) {
+            self.copy_paired_state((views, views), rows)?;
         }
 
         let slots = self.column(Column::Slots, tokens)?;

@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex};
 use crate::batch::Stage;
 use crate::memory::buffers::BufferMemory;
 use crate::memory::cache::{CacheLayout, KvCacheMemory};
-use crate::memory::context::state_layers;
 use crate::runner::causal_lm::experts::Member;
 use crate::runner::causal_lm::speculation::DraftPool;
 use crate::runner::causal_lm::wiring::page_work;
@@ -55,9 +54,9 @@ impl ModelRunner {
     ///
     /// The scratch page set is one set the rows of a paired forward share,
     /// `ceil(T / page) + R` pages for the `T` tokens and `R` rows of the largest bucket
+    /// and for a model that keeps a recurrent state a state block for each of the `R` rows
     /// (`CausalLmRunner::scratch_pages`); a batch whose rows' contexts need more is not
-    /// compared. A model that keeps a recurrent state has no scratch state to advance and
-    /// computes no paired forward.
+    /// compared.
     ///
     /// # Errors
     ///
@@ -69,11 +68,6 @@ impl ModelRunner {
         units: u32,
     ) -> Result<CausalLmConfig> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
-        let scratch_pages = if state_layers(&model.contexts()).is_empty() {
-            CausalLmRunner::scratch_pages(&self.buckets, self.page_tokens())
-        } else {
-            0
-        };
         let draft_pool = match (drafts, layout.draft_group()) {
             (0, None) => None,
             _ => Some(DraftPool::of(layout, units)?),
@@ -90,6 +84,9 @@ impl ModelRunner {
             .map(|cells| cells.bytes.div_ceil(layout.plane_bytes.max(1)) as u32)
             .max()
             .unwrap_or(0);
+        let state_units = layout.state_units();
+        let scratch_pages =
+            CausalLmRunner::scratch_pages(&self.buckets, self.page_tokens(), state_units);
 
         Ok(CausalLmConfig {
             phases: CausalLmRunner::served_phases(&self.buckets, model),
@@ -103,6 +100,7 @@ impl ModelRunner {
             draft_pool,
             state_class,
             state_frames,
+            state_units,
         })
     }
 

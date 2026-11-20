@@ -339,6 +339,28 @@ impl ScratchPages {
         })
     }
 
+    /// The state group's fields over the set's pages, in the layout [`Planes::state_views`]
+    /// lends them over the cache's pool with the set's pages in place of its units: a paired
+    /// forward of a model that keeps a recurrent state advances its rows' states in blocks of
+    /// the set, each the units of one block of the cache's state group.
+    ///
+    /// # Errors
+    ///
+    /// Fields that are not the layout's, or an element type that does not divide a plane.
+    pub(crate) fn state_views(
+        &self,
+        fields: &[Vec<crate::memory::context::StateField>],
+    ) -> Result<Vec<Vec<Tensor>>> {
+        super::planes::state_views(
+            &self.layout,
+            fields,
+            self.pages,
+            |field, offset, shape, dtype| {
+                self.tensor(|buffers| &buffers.values[field], offset, &shape, dtype)
+            },
+        )
+    }
+
     /// The set's page table, `[pages, width]` U32: row `i` names the pages from page `i` on, so
     /// a row of a shadow forward whose pages begin at page `i` gathers row `i`.
     ///

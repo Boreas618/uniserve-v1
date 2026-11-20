@@ -111,8 +111,9 @@ impl CausalLmRunner {
     }
 
     /// Lends the runner the scratch page set `cache` opened, for its paired forwards: each
-    /// attention group's planes over the scratch pages, and the set's page table, whose row `i`
-    /// names the set's pages from page `i` on.
+    /// attention group's planes over the scratch pages, the set's page table, whose row `i`
+    /// names the set's pages from page `i` on, and for a model that keeps a recurrent state the
+    /// views of its fields over the set.
     ///
     /// # Errors
     ///
@@ -125,7 +126,12 @@ impl CausalLmRunner {
         for group in attention_groups(cache) {
             groups.push(cache.lend_scratch(group, table.clone())?);
         }
-        self.set_scratch(groups)
+        let fields = state_layers(&self.model.contexts());
+        let state = match fields.is_empty() {
+            true => None,
+            false => Some(cache.scratch_state_views(&fields)?),
+        };
+        self.set_scratch(groups, state)
     }
 }
 

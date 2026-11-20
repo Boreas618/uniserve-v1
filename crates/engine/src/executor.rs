@@ -46,8 +46,9 @@
 //!
 //! A shadow batch of a prompt goes right after the batch it shadows; one of a decode or a
 //! verification right before it: its paired forward reads the requests' state as the step finds
-//! it, and writes only what the served step writes again after it (`runner::causal_lm`, paired
-//! forwards), so a model that keeps a recurrent state pairs its verifications too.
+//! it, and writes only what the served step writes again after it or the scratch page set
+//! (`runner::causal_lm`, paired forwards), so a model that keeps a recurrent state pairs its
+//! decodes and verifications on the state they find.
 //!
 //! While a generation is on trial and a probe judges `Model::forward` (`agreement`), the engine
 //! keeps a trial open on the [`Shadow`] ([`Shadow::trial`]): a decode or a verification of each

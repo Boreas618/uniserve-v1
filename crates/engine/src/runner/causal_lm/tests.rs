@@ -423,6 +423,7 @@ fn config() -> CausalLmConfig {
         draft_pool: None,
         state_class: None,
         state_frames: 0,
+        state_units: 0,
     }
 }
 
@@ -431,6 +432,7 @@ fn stated(config: CausalLmConfig) -> CausalLmConfig {
     CausalLmConfig {
         state_class: Some(1),
         state_frames: 1,
+        state_units: 1,
         ..config
     }
 }
@@ -1658,13 +1660,20 @@ fn the_scratch_page_set_holds_the_largest_bucket_s_tokens_and_a_page_a_row() {
     // The buckets of a deployment of 128 running requests with prefill chunks of 16384 tokens,
     // over pages of 64 tokens: 256 pages of the chunk's tokens and 128 more, one per row.
     let buckets = Buckets::causal_lm(&[1, 2, 4, 8, 16, 32, 64, 128], &[512, 8192, 16384], true);
-    assert_eq!(CausalLmRunner::scratch_pages(&buckets, 64), 256 + 128);
+    assert_eq!(CausalLmRunner::scratch_pages(&buckets, 64, 0), 256 + 128);
 
     // A partial page of tokens takes a whole one: the tests' eighty tokens of pages of sixteen
     // are five pages, with the four rows' four.
     assert_eq!(
-        CausalLmRunner::scratch_pages(&config().buckets, PAGE),
+        CausalLmRunner::scratch_pages(&config().buckets, PAGE, 0),
         SCRATCH_PAGES
+    );
+
+    // A model that keeps a recurrent state in blocks of three units advances each of the 128
+    // rows' states in a block of the set's own.
+    assert_eq!(
+        CausalLmRunner::scratch_pages(&buckets, 64, 3),
+        256 + 128 + 128 * 3
     );
 }
 
@@ -1786,9 +1795,9 @@ fn a_paired_forward_is_prepared_over_a_scratch_set_the_cache_lends() {
 
     // A set of other pages than the config's, then the config's.
     let other = meta((SCRATCH_PAGES as usize - 1, TABLE_WIDTH), DType::U32);
-    assert!(runner.set_scratch(vec![group(8, other)]).is_err());
+    assert!(runner.set_scratch(vec![group(8, other)], None).is_err());
     runner
-        .set_scratch(vec![group(SCRATCH_PAGES as usize, scratch_table())])
+        .set_scratch(vec![group(SCRATCH_PAGES as usize, scratch_table())], None)
         .unwrap();
 
     let bucket = runner.prepare_shadow_inputs(&batch, &tables).unwrap();
@@ -1915,31 +1924,61 @@ fn a_shadow_batch_of_a_generation_that_changes_no_function_issues_no_page_work()
     worker.close().unwrap();
 }
 
-/// A prompt of a model that keeps a recurrent state has no scratch state to advance: it has no
-/// paired forward, and the comparison its bucket is asked for reports it uncompared.
+/// A prompt of a model that keeps a recurrent state is paired over the scratch set: each row
+/// reads its state from its request's live block and advances it in a block of the set after the
+/// pages of the rows' contexts, and keeps no checkpoint, so no block a serving request reads is
+/// written.
 #[test]
-fn a_prompt_of_a_model_that_keeps_a_recurrent_state_is_reported_uncompared() {
-    let mut runner = runner(true);
-    runner.graphs().profile_run(&runner).unwrap();
-    for bucket in runner.buckets() {
-        crate::runner::graphs::tests::warm(&runner, &bucket).unwrap();
-    }
+fn a_prompt_of_a_model_that_keeps_a_recurrent_state_advances_a_block_of_the_scratch_set() {
+    let config = cache_config(true);
+    let class = config.layout.state_group().unwrap() as u8;
+    let mut cache = KvCacheMemory::meta(config).unwrap();
+    let pages = config_over(cache.layout()).scratch_pages;
+    cache.open_scratch(pages, None).unwrap();
+    let mut runner = over(&cache);
 
-    let bucket = runner
-        .prepare_shadow_inputs(&prefill(Variant::PrefillOutput), &held(&[2, 4]))
-        .unwrap();
-    let compared = runner
-        .graphs()
-        .compare(&runner, &bucket, (&["rms_norm".to_owned()], 0.016))
-        .unwrap();
-    assert_eq!(compared, None);
-    let uncompared = runner.graphs().uncompared();
-    assert!(
-        uncompared
-            .iter()
-            .any(|reason| reason.contains("recurrent state")),
-        "{uncompared:?}"
+    // Slots 2 and 4 hold their live blocks at units 26 and 27.
+    let live = crate::batch::cache::LIVE;
+    let mut tables = held(&[2, 4]);
+    allocate(&mut tables, 2, class, live, &[(UNITS, 26, 1)]);
+    allocate(&mut tables, 4, class, live, &[(UNITS, 27, 1)]);
+
+    let batch = prefill(Variant::PrefillOutput);
+    let bucket = runner.prepare_shadow_inputs(&batch, &tables).unwrap();
+    assert_eq!(bucket, Bucket::prefill(4, 8, Variant::PrefillOutput));
+
+    // The two rows' contexts take the set's pages 0 and 1, and their states the blocks at
+    // pages 2 and 3; the bucket's padding rows name none.
+    let (layout, block) = (&runner.layout, &runner.inputs);
+    assert_eq!(
+        read::<u32>(layout, block, Column::StateBlocks, 4),
+        [2, 3, NO_SLOT, NO_SLOT]
     );
+    assert_eq!(
+        read::<u32>(layout, block, Column::LiveFrames, 4),
+        [26, 27, NO_SLOT, NO_SLOT]
+    );
+    assert_eq!(
+        read::<u32>(layout, block, Column::CheckpointBlocks, 4),
+        [NO_SLOT; 4]
+    );
+
+    // The forward copies each row's live state into its block, then makes the serving
+    // forward's launches.
+    let serving = operators(&runner, &bucket);
+    let context = ops::Context::meta(None);
+    context.record_launches();
+    {
+        let _guard = context.enter();
+        runner.forward(&bucket).unwrap();
+    }
+    let paired: Vec<&str> = context
+        .take_launches()
+        .into_iter()
+        .map(|(operator, ..)| operator)
+        .collect();
+    assert!(paired.ends_with(&serving), "{paired:?}");
+    assert!(paired.len() > serving.len(), "{paired:?}");
 }
 
 // ---- The completion -----------------------------------------------------------------------------
@@ -2441,8 +2480,9 @@ fn cache_config(stateful: bool) -> KvCacheConfig {
     }
 }
 
-/// The runner config of [`config`] over a cache of `layout`: the class and the frames of its
-/// state group, for a layout that keeps one.
+/// The runner config of [`config`] over a cache of `layout`: the class, the frames and the units
+/// of its state group, for a layout that keeps one, and a scratch set with a state block for
+/// each row of the largest bucket.
 fn config_over(layout: &CacheLayout) -> CausalLmConfig {
     let frames = layout
         .state
@@ -2451,9 +2491,12 @@ fn config_over(layout: &CacheLayout) -> CausalLmConfig {
         .map(|cells| cells.bytes.div_ceil(layout.plane_bytes) as u32)
         .max()
         .unwrap_or(0);
+    let units = layout.state_units();
     CausalLmConfig {
+        scratch_pages: CausalLmRunner::scratch_pages(&config().buckets, PAGE, units),
         state_class: layout.state_group().map(|group| group as u8),
         state_frames: frames,
+        state_units: units,
         ..config()
     }
 }
@@ -3872,9 +3915,22 @@ fn a_speculating_runner_serves_a_verification_from_its_verification_bucket() {
     assert!(super::verifies(bucket.variant));
     assert!(runner.verification.get());
     let rows = runner.layout.rows();
-    let table = read::<i32>(&runner.layout, &runner.inputs, Column::Commit, COMMIT_FIELDS * rows);
-    assert!(table[column::SLOT * rows..][..rows].iter().all(|slot| *slot == -1));
-    assert!(table[column::TASK * rows..][..rows].iter().all(|task| *task == -1));
+    let table = read::<i32>(
+        &runner.layout,
+        &runner.inputs,
+        Column::Commit,
+        COMMIT_FIELDS * rows,
+    );
+    assert!(
+        table[column::SLOT * rows..][..rows]
+            .iter()
+            .all(|slot| *slot == -1)
+    );
+    assert!(
+        table[column::TASK * rows..][..rows]
+            .iter()
+            .all(|task| *task == -1)
+    );
 
     // Graphs that hold no device replay nothing: the step is refused at its replay, after
     // both graphs' columns were padded.
