@@ -3006,6 +3006,16 @@ impl Updater {
         if is_gen {
             match stage {
                 Stage::Preparing => self.abandon(failure, now_ns),
+                // A node that exits while a rollback is already underway will never send
+                // `RolledBack`; count it as acknowledged so rollback settles once every
+                // surviving node rolls back instead of hanging indefinitely.
+                Stage::Switching if back => {
+                    if let Some(mut u) = self.active.take() {
+                        let ghost nlen = u.nodes@.len();
+                        let _ = idx_set_insert(&mut u.acknowledged, index, Ghost(nlen));
+                        self.active = Some(u);
+                    }
+                }
                 Stage::Switching | Stage::Trial => self.roll_back(failure, Some(index), now_ns),
                 _ => {}
             }

@@ -27,11 +27,7 @@ impl Scheduler {
     /// The message the request is rejected with as `Invalid`.
     pub(super) fn validate_video(&self, video: &DiffusionRequest) -> Result<(), String> {
         video.validate().map_err(|error| error.to_string())?;
-        let served = |phase: Phase| {
-            self.groups
-                .iter()
-                .any(|group| group.serves(phase.name()))
-        };
+        let served = |phase: Phase| self.groups.iter().any(|group| group.serves(phase.name()));
 
         let produces = [
             Phase::TextEncode,

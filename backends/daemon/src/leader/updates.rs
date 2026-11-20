@@ -420,6 +420,63 @@ impl Leader {
         record.previous = None;
         record.generation = None;
 
+        // If the target raises `mem_fraction_static` above a moved serving replica's current limit,
+        // raise the serving replica's quota limit first so the Storage Server's S1 min-across-epochs
+        // limit does not trap the starting target epoch under the predecessor's lower fraction.
+        let mut raised_fractions = Vec::new();
+        for &index in &moved {
+            let Some(replica) = replicas.get(index) else {
+                continue;
+            };
+            let (Some(client), Some(served)) = (replica.client(), replica.served()) else {
+                continue;
+            };
+            let prev_dep = served.engine_config.mem_fraction_static;
+            let prev_groups: BTreeMap<String, f64> = served
+                .engine_config
+                .parallel
+                .worker_groups
+                .iter()
+                .filter_map(|group| Some((group.id.0.clone(), group.mem_fraction_static?)))
+                .collect();
+            let raised_dep = prev_dep.max(engine.mem_fraction_static);
+            let mut raised_groups = prev_groups.clone();
+            let mut any_raised = raised_dep > prev_dep;
+            for (group_id, frac) in &mut raised_groups {
+                let target_group_frac = engine
+                    .parallel
+                    .worker_groups
+                    .iter()
+                    .find(|g| g.id.0 == *group_id)
+                    .and_then(|g| g.mem_fraction_static)
+                    .unwrap_or(engine.mem_fraction_static);
+                if target_group_frac > *frac {
+                    *frac = target_group_frac;
+                    any_raised = true;
+                }
+            }
+            if any_raised {
+                client
+                    .operate(EngineOp::LowerFractions {
+                        deployment: raised_dep,
+                        groups: raised_groups,
+                    })
+                    .await
+                    .map_err(|error| {
+                        UpdateError::Failed(anyhow::anyhow!(
+                            "raising the serving replica's GPU fraction limit before epoch start: {error}"
+                        ))
+                    })?;
+                info!(
+                    replica = replica.ordinal(),
+                    previous = prev_dep,
+                    raised = raised_dep,
+                    "raised serving replica GPU quota fraction ahead of epoch update"
+                );
+                raised_fractions.push((index, prev_dep, prev_groups));
+            }
+        }
+
         let update = Update::epoch(
             number,
             next.clone(),
@@ -441,7 +498,22 @@ impl Leader {
             },
             options.trial,
         );
-        let report = self.updates.apply(update)?;
+        let report = match self.updates.apply(update) {
+            Ok(report) => report,
+            Err(error) => {
+                for (index, prev_dep, prev_groups) in raised_fractions {
+                    if let Some(client) = replicas.get(index).and_then(|r| r.client()) {
+                        let _ = client
+                            .operate(EngineOp::LowerFractions {
+                                deployment: prev_dep,
+                                groups: prev_groups,
+                            })
+                            .await;
+                    }
+                }
+                return Err(error);
+            }
+        };
         let epoch_target = EpochTarget {
             control: Arc::clone(&control),
             targets,
@@ -449,6 +521,7 @@ impl Leader {
             config: Box::new(target.clone()),
             epoch: target_epoch,
             keep: options.in_flight == InFlight::Keep,
+            raised_fractions,
         };
         let (registry, first, updater, kept) = (
             Arc::clone(&self.replicas),
@@ -485,12 +558,19 @@ impl Leader {
 
     /// Spawns the background task that makes room in serving engines' KV caches whenever an
     /// epoch update's target requests GPU quota room, until `stop` is cancelled.
+    ///
+    /// Asks for disjoint GPUs run concurrently so multi-host and multi-replica reshapes reclaim
+    /// KV cache segments in parallel, while asks that touch the same GPU serialize on per-GPU
+    /// locks acquired in sorted UUID order to prevent deadlock.
     pub(crate) fn spawn_room_maker(self: &Arc<Self>, stop: &tokio_util::sync::CancellationToken) {
         let Some(mut asks) = self.updates.room_asks() else {
             return;
         };
         let weak = Arc::downgrade(self);
         let stop = stop.clone();
+        let gpu_locks: Arc<
+            std::sync::Mutex<BTreeMap<storage::manifest::Gpu, Arc<tokio::sync::Mutex<()>>>>,
+        > = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         tokio::spawn(async move {
             loop {
                 let wanted = tokio::select! {
@@ -503,23 +583,59 @@ impl Leader {
                 let Some(leader) = weak.upgrade() else {
                     return;
                 };
-                let made = leader.make_room(&wanted).await;
-                match &made {
-                    Ok(()) => info!(
-                        update = wanted.update,
-                        host = %wanted.host,
-                        launch = wanted.launch,
-                        "the serving engines made the room the target asked for"
-                    ),
-                    Err(reason) => warn!(
-                        update = wanted.update,
-                        host = %wanted.host,
-                        launch = wanted.launch,
-                        %reason,
-                        "the serving engines could not make the room the target asked for"
-                    ),
-                }
-                leader.updates.room_made(&wanted, made);
+                let gpu_locks = Arc::clone(&gpu_locks);
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    // Serialize only asks that overlap on a GPU; acquire per-GPU locks in
+                    // sorted UUID order so multi-GPU asks cannot deadlock.
+                    let mut gpus: Vec<storage::manifest::Gpu> =
+                        wanted.devices.iter().map(|&(gpu, _)| gpu).collect();
+                    gpus.sort_unstable();
+                    gpus.dedup();
+                    let locks: Vec<Arc<tokio::sync::Mutex<()>>> = {
+                        let mut table = service::lock(&gpu_locks);
+                        gpus.into_iter()
+                            .map(|gpu| {
+                                Arc::clone(
+                                    table
+                                        .entry(gpu)
+                                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                                )
+                            })
+                            .collect()
+                    };
+                    let mut guards = Vec::with_capacity(locks.len());
+                    for lock in locks {
+                        let guard = tokio::select! {
+                            () = stop.cancelled() => return,
+                            guard = lock.lock_owned() => guard,
+                        };
+                        guards.push(guard);
+                    }
+
+                    let made = tokio::select! {
+                        () = stop.cancelled() => return,
+                        made = leader.make_room(&wanted) => made,
+                    };
+                    drop(guards);
+
+                    match &made {
+                        Ok(()) => info!(
+                            update = wanted.update,
+                            host = %wanted.host,
+                            launch = wanted.launch,
+                            "the serving engines made the room the target asked for"
+                        ),
+                        Err(reason) => warn!(
+                            update = wanted.update,
+                            host = %wanted.host,
+                            launch = wanted.launch,
+                            %reason,
+                            "the serving engines could not make the room the target asked for"
+                        ),
+                    }
+                    leader.updates.room_made(&wanted, made);
+                });
             }
         });
     }
@@ -540,11 +656,18 @@ impl Leader {
         if clients.is_empty() {
             return Err("no serving engine holds a KV cache to give room from".to_owned());
         }
-        for client in clients {
-            client
-                .operate(EngineOp::ReserveStorage(Room::Devices(devices.clone())))
-                .await?;
-        }
+
+        // Fan out across all serving engines concurrently so independent replicas on distinct
+        // GPUs shrink their KV cache tails in parallel rather than sequentially.
+        futures::future::try_join_all(clients.into_iter().map(|client| {
+            let devices = devices.clone();
+            async move {
+                client
+                    .operate(EngineOp::ReserveStorage(Room::Devices(devices)))
+                    .await
+            }
+        }))
+        .await?;
         Ok(())
     }
 }
@@ -878,10 +1001,27 @@ impl Replicas {
             config,
             epoch,
             keep,
+            raised_fractions,
         } = target;
         let config = *config;
         let recorder = first.recorder();
         let deployment: Vec<Arc<Replica>> = self.list();
+        let restore_fractions = || {
+            let deployment = deployment.clone();
+            let raised = raised_fractions.clone();
+            async move {
+                for (index, prev_dep, prev_groups) in raised {
+                    if let Some(client) = deployment.get(index).and_then(|r| r.client()) {
+                        let _ = client
+                            .operate(EngineOp::LowerFractions {
+                                deployment: prev_dep,
+                                groups: prev_groups,
+                            })
+                            .await;
+                    }
+                }
+            }
+        };
         let previous: Vec<Arc<Replica>> = moved
             .iter()
             .filter_map(|index| deployment.get(*index).cloned())
@@ -959,6 +1099,7 @@ impl Replicas {
                      with it"
                 );
                 abandon.cancel();
+                restore_fractions().await;
                 return;
             }
         };
@@ -978,6 +1119,7 @@ impl Replicas {
                 proto::admin::FailureKind::PrepareFailed,
                 reason,
             ));
+            restore_fractions().await;
             return;
         }
 
@@ -988,6 +1130,7 @@ impl Replicas {
                 break;
             }
             if phase.is_none_or(Phase::ended) {
+                restore_fractions().await;
                 return;
             }
             tokio::select! {
@@ -1158,6 +1301,9 @@ impl Replicas {
             let mut everyone = previous.clone();
             everyone.extend(routed.iter().skip(previous.len()).cloned());
             route(&everyone, &previous, &serving_again, false);
+        }
+        if phase != Some(Phase::Committed) {
+            restore_fractions().await;
         }
         let active = self.list();
         for replica in previous.iter().chain(&routed) {

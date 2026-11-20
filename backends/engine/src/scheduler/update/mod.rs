@@ -40,9 +40,7 @@ use std::fmt;
 use std::ops::Range;
 use std::time::Instant;
 
-use crate::batch::{
-    Batch, BatchId, BatchOutput, CallOutput, CallStatus, ErrorCode, MediaOutput,
-};
+use crate::batch::{Batch, BatchId, BatchOutput, CallOutput, CallStatus, ErrorCode, MediaOutput};
 use proto::request::{
     ArtifactEvent, Event, FinishReason, MediaKind, MigrationCause, PositionLogprobs, RejectionKind,
     RequestId, TokenLogprob,

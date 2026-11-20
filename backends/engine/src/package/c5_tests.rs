@@ -343,7 +343,9 @@ fn reload_under_meta_context_preserves_opened_device_tensors() {
     let _guard = meta_ctx.enter();
 
     let mut loaded = service::lock(&model.instance.0);
-    model.reload(&mut loaded).expect("reload under meta context");
+    model
+        .reload(&mut loaded)
+        .expect("reload under meta context");
 
     let leaked_launches = meta_ctx.take_launches();
     assert!(

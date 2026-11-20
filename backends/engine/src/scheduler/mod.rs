@@ -78,7 +78,7 @@ use proto::report::SchedulerStats;
 use proto::request::{
     Event, FinishReason, GenerationLimits, MigrationCause, RequestId, StopReason,
 };
-use storage::runtime::{self, Completion, GroupId, OwnerId, Medium};
+use storage::runtime::{self, Completion, GroupId, Medium, OwnerId};
 use storage::{Interest, Key, QueuePair, Signals};
 
 pub(crate) use group::WorkerGroup;
@@ -624,6 +624,10 @@ impl Scheduler {
 
         let mut stated = limits.config.clone();
         stated.report_period = self.config.report_period;
+        // `storage` is resolved from the engine's launch rather than the wire config (`#[serde(skip)]`);
+        // preserve it across generation switches so cross-host handoff lends keep naming this host's
+        // Storage Server endpoint.
+        stated.storage = self.config.storage.clone();
         match resolved(stated.clone(), &self.groups) {
             Ok(config) => {
                 self.stated = stated;
@@ -685,10 +689,7 @@ impl Scheduler {
                 }
                 placement.remove(from);
                 placement.insert(to.to_owned(), group);
-                if to == "verify"
-                    && !placement.contains_key("refill")
-                    && serves(group, "refill")
-                {
+                if to == "verify" && !placement.contains_key("refill") && serves(group, "refill") {
                     placement.insert("refill".to_owned(), group);
                 }
             }

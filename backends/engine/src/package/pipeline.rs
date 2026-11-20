@@ -143,10 +143,13 @@ impl VideoFamily for PackageFamily {
         let mut instance = Instance::new(&self.module, objects, Budget::MODEL).map_err(refused)?;
         let checkpoint_handle = handles[0];
         let base = sources.base.as_ref().map(|_| handles[1]);
-        let adapter = sources
-            .adapter
-            .as_ref()
-            .map(|_| if base.is_some() { handles[2] } else { handles[1] });
+        let adapter = sources.adapter.as_ref().map(|_| {
+            if base.is_some() {
+                handles[2]
+            } else {
+                handles[1]
+            }
+        });
         let components: Vec<Component> = instance
             .call(
                 VIDEO,
@@ -446,7 +449,10 @@ mod tests {
         }]);
         let read_file = |objects: &mut registry::Objects, handle: u32, name: &str| {
             let input = uniserve::abi::encode(&(name,)).unwrap();
-            let reply = objects.dispatch_object(handle, "Checkpoint", 0, &input).ok()?.ok()?;
+            let reply = objects
+                .dispatch_object(handle, "Checkpoint", 0, &input)
+                .ok()?
+                .ok()?;
             let (_, payload) = reply.split_first()?;
             uniserve::abi::decode::<Vec<u8>>(payload).ok()
         };
@@ -455,7 +461,12 @@ mod tests {
         assert!(read_file(&mut objects, handles[0], "../escape").is_none());
         assert!(
             objects
-                .dispatch_object(99, "Checkpoint", 0, &uniserve::abi::encode(&("vae/config.json",)).unwrap())
+                .dispatch_object(
+                    99,
+                    "Checkpoint",
+                    0,
+                    &uniserve::abi::encode(&("vae/config.json",)).unwrap()
+                )
                 .is_err()
         );
 

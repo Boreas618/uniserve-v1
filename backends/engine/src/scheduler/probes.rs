@@ -61,11 +61,7 @@ impl Scheduler {
         prune_completed_requests(self);
         let view = |id: &super::RequestId| {
             let request = self.requests.get(id)?;
-            let group = request
-                .placement
-                .values()
-                .next()
-                .map(|group| group.0);
+            let group = request.placement.values().next().map(|group| group.0);
             Some((
                 View::new(ViewId(id.0), group.map(usize::from)),
                 record(request, None),

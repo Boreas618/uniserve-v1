@@ -16,7 +16,7 @@ use nn::functional::{embedding, rms_norm};
 use ops::Generation;
 use proto::request::RequestId;
 use storage::QueuePair;
-use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Run, Medium};
+use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Request, Run};
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
@@ -365,7 +365,12 @@ fn worker(names: &[&'static str], log: &Log) -> (Worker, Arc<Generation>) {
         .iter()
         .zip(FUNCTIONS)
         .map(|(name, function)| {
-            Box::new(LoggingRunner::new(name, function, Arc::clone(&kernels), log)) as Box<dyn Runner>
+            Box::new(LoggingRunner::new(
+                name,
+                function,
+                Arc::clone(&kernels),
+                log,
+            )) as Box<dyn Runner>
         })
         .collect();
 
@@ -574,9 +579,7 @@ fn a_step_that_fails_as_it_lands_fails_its_batch_and_the_one_behind_it_ends() {
     let (worker, sequences, launched) = in_flight(&log);
 
     let refused = worker.submit(1, batch(REFUSED, "decode", 2)).unwrap();
-    let behind = worker
-        .submit(2, batch(REFUSED + 1, "decode", 2))
-        .unwrap();
+    let behind = worker.submit(2, batch(REFUSED + 1, "decode", 2)).unwrap();
     let (_, land_refused) = launched.recv_timeout(LONG).unwrap();
     let (_, land_behind) = launched.recv_timeout(LONG).unwrap();
 
@@ -1825,4 +1828,85 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
     drop(release);
     peer.join().unwrap();
     assert_eq!(liveness.lost(), None);
+}
+
+#[test]
+fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_another_alone_batch() {
+    let log = Log::default();
+    let kernels = serving();
+
+    let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
+    let (release_tx, release_rx) = crossbeam_channel::unbounded();
+
+    let mut rank0 = LoggingRunner::new("rank-0", "decode", Arc::clone(&kernels), &log);
+    rank0.held = Some((vec![1, 3], entered_tx, release_rx));
+    let rank1 = LoggingRunner::new("rank-1", "decode", Arc::clone(&kernels), &log);
+
+    let (route, _, sequences) = group((vec![rank0, rank1], kernels), Vec::new());
+
+    let alone_on = |id: u64, rank: u32| {
+        let mut b = batch(id, "decode", 1);
+        b.media = vec![MediaRow {
+            request: RequestId(id),
+            slot: 1,
+            conditioning: Vec::new(),
+            media: Vec::new(),
+            step: 0,
+            steps: 1,
+            seed: 0,
+            width: 64,
+            height: 64,
+            frames: 1,
+            rounds: 1,
+            unit: 0,
+            rank: Some(rank),
+            image: None,
+            results: Vec::new(),
+            reads: 0,
+        }];
+        b
+    };
+
+    // 1. Batch 1 runs alone on rank 0 (held); batch 2 is collective. Rank 1 must pass batch 1
+    //    without launching collective batch 2 until rank 0 completes batch 1.
+    let sub1 = route.submit(alone_on(1, 0)).unwrap();
+    let sub2 = route.submit(batch(2, "decode", 1)).unwrap();
+
+    assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 1);
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        !entries(&log)
+            .iter()
+            .any(|line| line.starts_with("rank-1: execute 2")),
+        "rank 1 entered collective batch 2 while rank 0 was still running single-rank batch 1: {:?}",
+        entries(&log)
+    );
+
+    // 2. Release batch 1; both batch 1 and collective batch 2 now complete cleanly.
+    release_tx.send(()).unwrap();
+    let _ = output_of(&sub1);
+    let _ = output_of(&sub2);
+    assert_eq!(sequences.completed(), 2);
+
+    // 3. Two consecutive single-rank batches on DIFFERENT ranks (`3` on rank 0, `4` on rank 1)
+    //    do NOT serialize: rank 1 executes batch 4 while rank 0 is still holding batch 3.
+    let sub3 = route.submit(alone_on(3, 0)).unwrap();
+    let sub4 = route.submit(alone_on(4, 1)).unwrap();
+    assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 3);
+    let deadline = Instant::now() + LONG;
+    while !entries(&log)
+        .iter()
+        .any(|line| line.starts_with("rank-1: execute 4"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "rank 1 should run its own single-rank batch 4 concurrently with rank 0's batch 3: {:?}",
+            entries(&log)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(release_tx);
+    let _ = output_of(&sub3);
+    let _ = output_of(&sub4);
+    assert_eq!(sequences.completed(), 4);
 }

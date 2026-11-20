@@ -73,9 +73,9 @@ use storage::runtime::{Cause, Completion, GroupId, Open, Opened, Registers, Requ
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
 use super::{PoolTask, Session};
+use crate::buffer_pool::trace::Input;
 #[cfg(feature = "verification")]
 use crate::buffer_pool::trace::Trace;
-use crate::buffer_pool::trace::Input;
 use crate::buffer_pool::{BufferPool, ClientId, ImportWork, QueueId, Validity};
 use crate::timer::monotonic;
 
@@ -602,7 +602,9 @@ impl Deployment {
         self.watch.ticked(deployment, now, late);
 
         let delivered = self.deliver(deployment);
-        self.dirty |= busy || delivered;
+        // Expiring a lend in `tick` reclaims its slot and blocks without emitting a completion;
+        // mark the deployment dirty so updated capacity words are published and waiting schedulers wake.
+        self.dirty |= busy || delivered || late;
         for (queue, served) in &mut self.queues {
             served.flush(deployment, *queue);
         }

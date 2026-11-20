@@ -209,8 +209,8 @@ use self::speculation::{DraftPool, Entry, Kept, Speculation};
 use crate::error::Waker;
 use crate::error::{Error, Result};
 use crate::memory::buffers::BufferMemory;
-use crate::memory::pool::{Blocks, CacheLayout, scratch};
 use crate::memory::context::{self, state_layers};
+use crate::memory::pool::{Blocks, CacheLayout, scratch};
 use crate::memory::tables::{BlockCopy, BlockTables, Change};
 use crate::runner::DeviceCopy;
 use crate::runner::buckets::{Bucket, Buckets};
@@ -493,13 +493,7 @@ impl StepRunner {
         }
         let frames = self.config.state_frames as usize;
 
-        columns::idle_state(
-            &self.layout,
-            frames,
-            bucket.is_verify(),
-            bucket,
-            columns,
-        )
+        columns::idle_state(&self.layout, frames, bucket.is_verify(), bucket, columns)
     }
 
     /// The bytes of the input tensors of a runner of `model` under `config`: the `inputs` its
@@ -580,7 +574,10 @@ impl StepRunner {
     ///
     /// [`Error::Invalid`] for a config with no bucket, or one that states drafts and no draft
     /// pool.
-    pub(crate) fn kept_bytes(config: &StepConfig, model: &crate::package::PackageModel) -> Result<u64> {
+    pub(crate) fn kept_bytes(
+        config: &StepConfig,
+        model: &crate::package::PackageModel,
+    ) -> Result<u64> {
         if config.drafts == 0 {
             return Ok(0);
         }
@@ -603,7 +600,10 @@ impl StepRunner {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a config with no bucket.
-    pub(crate) fn slot_bytes(config: &StepConfig, model: &crate::package::PackageModel) -> Result<u64> {
+    pub(crate) fn slot_bytes(
+        config: &StepConfig,
+        model: &crate::package::PackageModel,
+    ) -> Result<u64> {
         let layout = stated(config, model)?.1;
 
         Ok(Slots::bytes(
@@ -899,7 +899,10 @@ impl StepRunner {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a config with no bucket.
-    pub(crate) fn image_bytes(config: &StepConfig, model: &crate::package::PackageModel) -> Result<u64> {
+    pub(crate) fn image_bytes(
+        config: &StepConfig,
+        model: &crate::package::PackageModel,
+    ) -> Result<u64> {
         Features::bytes(model, stated(config, model)?.1.tokens())
     }
 
@@ -1221,7 +1224,11 @@ impl StepRunner {
     /// # Errors
     ///
     /// What allocating the instance's own tensors fails with.
-    fn paired(&self, model: Arc<crate::package::PackageModel>, graphs: Graphs) -> Result<Box<dyn Forward>> {
+    fn paired(
+        &self,
+        model: Arc<crate::package::PackageModel>,
+        graphs: Graphs,
+    ) -> Result<Box<dyn Forward>> {
         let speculation = instance_speculation(self.speculation.as_ref(), &graphs)?;
         let shape = Form {
             model,
@@ -1639,8 +1646,8 @@ impl StepRunner {
         let verify = bucket.is_verify();
 
         let masks = if verify {
-            // Each token of a verification is a sampling row.
-            let rows = speculation::token_rows(&batch.columns);
+            // Each verification call occupies a uniform `drafts + 1` token slice.
+            let rows = speculation::token_rows(&batch.columns, self.layout.drafts());
 
             speculation::fill_verification(
                 &self.layout,

@@ -202,7 +202,9 @@ fn effective_capabilities_bytes(
     serde_json::to_vec(&doc).unwrap_or_default()
 }
 
-fn decode_bridge_denoiser(bridge: &VideoBridgeContext) -> Option<processing::minimax_h3::DenoiserInfo> {
+fn decode_bridge_denoiser(
+    bridge: &VideoBridgeContext,
+) -> Option<processing::minimax_h3::DenoiserInfo> {
     bridge
         .video_denoiser_b64
         .as_deref()
@@ -1003,7 +1005,10 @@ impl HandlerHost {
         {
             let authorized = req
                 .header("authorization")
-                .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+                .and_then(|v| {
+                    v.strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                })
                 .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()));
             if !authorized {
                 let reply = http_error_response(
@@ -1202,14 +1207,10 @@ impl HandlerHost {
                         JobStatus::Failed => (
                             409,
                             "video_failed",
-                            entry
-                                .job
-                                .error
-                                .as_ref()
-                                .map_or_else(
-                                    || format!("video job {id:?} failed"),
-                                    |err| err.message.clone(),
-                                ),
+                            entry.job.error.as_ref().map_or_else(
+                                || format!("video job {id:?} failed"),
+                                |err| err.message.clone(),
+                            ),
                         ),
                         _ => (
                             409,
@@ -1302,11 +1303,8 @@ impl HandlerHost {
                         })
                     }
                     Err(failure) => {
-                        let wire = self.respond_without_probe(
-                            key,
-                            request,
-                            &[Output::Failed(failure)],
-                        )?;
+                        let wire =
+                            self.respond_without_probe(key, request, &[Output::Failed(failure)])?;
                         Ok(reply_frame(wire))
                     }
                 }
@@ -1371,7 +1369,11 @@ impl HandlerHost {
         }
     }
 
-    fn call_accept(&mut self, key: &str, bytes: &[u8]) -> registry::Result<Option<(usize, Request)>> {
+    fn call_accept(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+    ) -> registry::Result<Option<(usize, Request)>> {
         self.registry.call(INTERFACE, key, ACCEPT, &(bytes,))
     }
 
@@ -1390,8 +1392,12 @@ impl HandlerHost {
         architecture: &str,
         messages: &Messages,
     ) -> registry::Result<String> {
-        self.registry
-            .call(PROCESSOR_INTERFACE, architecture, PROCESSOR_RENDER, &(messages,))
+        self.registry.call(
+            PROCESSOR_INTERFACE,
+            architecture,
+            PROCESSOR_RENDER,
+            &(messages,),
+        )
     }
 
     fn call_processor_parse(
@@ -1582,7 +1588,10 @@ mod tests {
             sql_body.len(),
             std::str::from_utf8(sql_body).unwrap()
         );
-        match host.accept_with(sql_req.as_bytes(), &public_policy).unwrap() {
+        match host
+            .accept_with(sql_req.as_bytes(), &public_policy)
+            .unwrap()
+        {
             AcceptedFrame::Reply { consumed, bytes } => {
                 assert_eq!(consumed, sql_req.len());
                 let text = String::from_utf8_lossy(&bytes);
@@ -1603,7 +1612,10 @@ mod tests {
         // 2. API key enforcement on `/v1/*` routes (both direct built-in paths and chat compute),
         //    while `/health` and `/metrics` remain accessible without a key.
         match host
-            .accept_with(b"GET /v1/models HTTP/1.1\r\nHost: local\r\n\r\n", &public_policy)
+            .accept_with(
+                b"GET /v1/models HTTP/1.1\r\nHost: local\r\n\r\n",
+                &public_policy,
+            )
             .unwrap()
         {
             AcceptedFrame::Reply { bytes, .. } => {
@@ -1645,7 +1657,10 @@ mod tests {
             chat_body.len(),
             std::str::from_utf8(chat_body).unwrap()
         );
-        match host.accept_with(chat_no_auth.as_bytes(), &public_policy).unwrap() {
+        match host
+            .accept_with(chat_no_auth.as_bytes(), &public_policy)
+            .unwrap()
+        {
             AcceptedFrame::Reply { bytes, .. } => {
                 let text = String::from_utf8_lossy(&bytes);
                 assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{text}");
@@ -1694,7 +1709,10 @@ mod tests {
             AcceptedFrame::Close { consumed, bytes } => {
                 assert_eq!(consumed, 0);
                 let text = String::from_utf8_lossy(&bytes);
-                assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "{text}");
+                assert!(
+                    text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+                    "{text}"
+                );
                 assert!(text.contains("connection: close"), "{text}");
             }
             other => panic!("expected Close(413) for oversized Content-Length, got {other:?}"),
@@ -1773,7 +1791,10 @@ mod tests {
         let rendered = host
             .render_processor("Qwen3ForCausalLM", &messages)
             .expect("QwenProcessor renders prompt");
-        assert!(rendered.contains("<|im_start|>user\nhello<|im_end|>"), "{rendered}");
+        assert!(
+            rendered.contains("<|im_start|>user\nhello<|im_end|>"),
+            "{rendered}"
+        );
 
         let completion = Completion::new("<think>step</think>\nworld".to_owned(), true);
         let parsed_bytes = host
@@ -1965,8 +1986,7 @@ mod tests {
         }
 
         // 5. POST /v1/videos and POST /v1/videos/sync lower to valid DiffusionRequest dispatches.
-        let body =
-            br#"{"prompt":"ocean waves at sunset","seconds":5,"size":"1344x768","seed":42}"#;
+        let body = br#"{"prompt":"ocean waves at sunset","seconds":5,"size":"1344x768","seed":42}"#;
         let expected_tokens: Vec<u32> = "ocean waves at sunset"
             .bytes()
             .map(|byte| u32::from(byte) + 1)

@@ -230,12 +230,16 @@ impl Projection {
                 let shape = extents(&[local_out, local_in]);
                 let activation = match vb.dtype() {
                     Some(dt) => dt,
-                    None => vb.loader().checkpoint().locate(&weight_name).map_err(fail)?.dtype,
+                    None => {
+                        vb.loader()
+                            .checkpoint()
+                            .locate(&weight_name)
+                            .map_err(fail)?
+                            .dtype
+                    }
                 };
-                let (weight, weight_amax) = vb
-                    .loader()
-                    .dynamic_fp8(&source, &shape)
-                    .map_err(fail)?;
+                let (weight, weight_amax) =
+                    vb.loader().dynamic_fp8(&source, &shape).map_err(fail)?;
                 (
                     EncodedWeight::Fp8 {
                         weight,
@@ -259,12 +263,16 @@ impl Projection {
                 let shape = extents(&[local_out, local_in]);
                 let activation = match vb.dtype() {
                     Some(dt) => dt,
-                    None => vb.loader().checkpoint().locate(&weight_name).map_err(fail)?.dtype,
+                    None => {
+                        vb.loader()
+                            .checkpoint()
+                            .locate(&weight_name)
+                            .map_err(fail)?
+                            .dtype
+                    }
                 };
-                let (values, scales, weight_amax) = vb
-                    .loader()
-                    .dynamic_nvfp4(&source, &shape)
-                    .map_err(fail)?;
+                let (values, scales, weight_amax) =
+                    vb.loader().dynamic_nvfp4(&source, &shape).map_err(fail)?;
                 (
                     EncodedWeight::Nvfp4 {
                         values,

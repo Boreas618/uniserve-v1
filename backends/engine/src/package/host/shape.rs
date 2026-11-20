@@ -369,11 +369,8 @@ impl ShapeHost {
         let host = Arc::new(Mutex::new(self));
         let mut objects = Objects::new();
         objects.register_backend(ShapeCheckpointBackend(Arc::clone(&host)));
-        let checkpoint = objects.adopt_payload(
-            <dyn CheckpointObject as Interface>::NAME,
-            (),
-            Access::Read,
-        );
+        let checkpoint =
+            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
         objects.register_backend(ShapeTensorBackend(Arc::clone(&host)));
         objects.register_backend_service(ShapeDeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ShapeModuleBackend);
@@ -414,11 +411,31 @@ impl ShapeHost {
         self.opening = false;
         self.drafting = drafting;
         let inputs = [
-            lend_meta(handles, MetaTensor::contiguous(vec![1], DType::U32), Access::Read),
-            lend_meta(handles, MetaTensor::contiguous(vec![1], DType::I32), Access::Read),
-            lend_meta(handles, MetaTensor::contiguous(vec![2], DType::U32), Access::Read),
-            lend_meta(handles, MetaTensor::contiguous(vec![1], DType::U32), Access::Read),
-            lend_meta(handles, MetaTensor::contiguous(vec![1], DType::F32), Access::Read),
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::U32),
+                Access::Read,
+            ),
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::I32),
+                Access::Read,
+            ),
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![2], DType::U32),
+                Access::Read,
+            ),
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::U32),
+                Access::Read,
+            ),
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::F32),
+                Access::Read,
+            ),
         ];
         let lent = contexts
             .iter()
@@ -776,7 +793,8 @@ impl ShapeHost {
                         .unwrap_or(0);
                     self.experts.insert(experts);
                     if !payload.is_empty() {
-                        self.routed_blocks.insert(payload.to_owned(), experts as u32);
+                        self.routed_blocks
+                            .insert(payload.to_owned(), experts as u32);
                     }
                     self.route(Some(experts as u32), Some(*top as u32), None);
                 }
@@ -989,7 +1007,8 @@ impl ShapeHost {
         start: u64,
         len: u64,
     ) -> Result<u32, String> {
-        let viewed = meta_ref(handles, tensor)?.narrow(axis as usize, start as usize, len as usize)?;
+        let viewed =
+            meta_ref(handles, tensor)?.narrow(axis as usize, start as usize, len as usize)?;
         derive_meta(handles, tensor, viewed)
     }
 
@@ -1159,7 +1178,10 @@ impl InterfaceBackend for ShapeTensorBackend {
         let mut host = lock(&self.0);
         match method {
             0 => reply(meta_ref(handles, handle).map(|m| {
-                m.shape.iter().map(|&extent| extent as u64).collect::<Vec<_>>()
+                m.shape
+                    .iter()
+                    .map(|&extent| extent as u64)
+                    .collect::<Vec<_>>()
             })),
             1 => reply(meta_ref(handles, handle).and_then(|m| code(m.dtype))),
             2 => {
@@ -1185,9 +1207,7 @@ impl InterfaceBackend for ShapeTensorBackend {
             }
             9 => {
                 let (_axis, send): (u32, u32) = uniserve::abi::decode(input)?;
-                reply(
-                    meta_ref(handles, send).and_then(|_| meta_ref(handles, handle).map(|_| 0u32)),
-                )
+                reply(meta_ref(handles, send).and_then(|_| meta_ref(handles, handle).map(|_| 0u32)))
             }
             10 => reply(meta_ref(handles, handle).map(|_| 0u32)),
             11 => reply(
@@ -1198,9 +1218,10 @@ impl InterfaceBackend for ShapeTensorBackend {
             12 => Err(uniserve::Error::new(
                 "context_field is not served on meta device",
             )),
-            13 => reply(meta_ref(handles, handle).map(|m| {
-                m.strides.iter().map(|&s| s as u64).collect::<Vec<_>>()
-            })),
+            13 => reply(
+                meta_ref(handles, handle)
+                    .map(|m| m.strides.iter().map(|&s| s as u64).collect::<Vec<_>>()),
+            ),
             14 => reply(meta_ref(handles, handle).map(|m| m.offset as u64)),
             15 => {
                 let (first, second): (u32, u32) = uniserve::abi::decode(input)?;

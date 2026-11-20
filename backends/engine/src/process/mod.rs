@@ -171,10 +171,11 @@ pub(crate) enum Input {
 }
 
 /// A prepared generation's graph options where they differ from the serving ones, with the
-/// bounds they hold the engine to ([`shapes::Bounds`]).
+/// bounds they hold the engine to ([`shapes::Bounds`]) and whether workers reshaped their graphs.
 struct Shaped {
     options: proto::config::GraphOptions,
     bounds: shapes::Bounds,
+    reshaped: bool,
 }
 
 /// What a preparation made ready: the deployment's module the generation's schedulers serve
@@ -249,10 +250,15 @@ pub fn run(launch: EngineArgs) -> Result<()> {
     if let Err(failed) = main.serve(start, filed) {
         let error = format!("{:#}", failed.error);
         tracing::error!(%error, "the main process ends: the epoch failed");
-        // The process ends holding the failed epoch: `exit` runs no destructor, so nothing of it
-        // is released while a device or a peer may still address it, and the daemon learns of
-        // the end from the process's exit.
-        std::process::exit(1);
+        // Flush stderr/stdout and terminate immediately via `_exit(1)` without running Rust or
+        // C/C++ `atexit` destructors (including CUDA/NCCL library teardown, which can block
+        // indefinitely on a wedged device or collective). The OS reclaims all process memory and
+        // GPU contexts, and the daemon learns of the failure from the process exit status.
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        // SAFETY: `_exit` terminates the current process immediately with status 1 and requires no
+        // invariants beyond being called on a live process.
+        unsafe { libc::_exit(1) };
     }
     tracing::warn!("the main process ends: a shutdown was commanded");
     Ok(())
@@ -357,7 +363,7 @@ pub(crate) struct MainProcess {
     /// The graph options the executing generation's graphs are captured for, and those a trial
     /// of a generation of other options keeps, with the bounds they held the engine to.
     options: proto::config::GraphOptions,
-    kept_options: Option<(proto::config::GraphOptions, shapes::Bounds)>,
+    kept_options: Option<Shaped>,
     /// Whether the KV cache gave segments back for the graphs of the generation update in
     /// flight, which it grows back into once the update ends.
     update_yielded: Arc<std::sync::atomic::AtomicBool>,
@@ -365,6 +371,12 @@ pub(crate) struct MainProcess {
     engine: Option<Engine>,
     /// The admitted requests' streams, by the engine's identity of each request.
     streams: HashMap<RequestId, RequestStream>,
+    /// Recently completed requests' event journals retained across a daemon `execve` handoff
+    /// (and any rollback `execve`) so a `Takeover` arriving after the terminal event left the
+    /// old front still replays every unconsumed token and the terminal event cleanly.
+    finished: HashMap<RequestId, RequestStream>,
+    /// Insertion order of `finished`, bounded so completed journals never grow without bound.
+    finished_order: VecDeque<RequestId>,
     /// The engine's identity of each admitted request, by its stream's front and the identity
     /// that front gives it: each front numbers its own requests.
     named: HashMap<(usize, RequestId), RequestId>,
@@ -470,6 +482,8 @@ impl MainProcess {
             update_yielded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             engine: None,
             streams: HashMap::new(),
+            finished: HashMap::new(),
+            finished_order: VecDeque::new(),
             named: HashMap::new(),
             next_request: 1,
             held: VecDeque::new(),
@@ -615,40 +629,41 @@ impl MainProcess {
                         key,
                         request,
                     } => {
-                        let respond_failed = |host: &mut handlers::HandlerHost,
-                                              key: &str,
-                                              request: &uniserve::request::Request,
-                                              failure: uniserve::handler::Failure|
-                         -> Result<wire::HandledBytes> {
-                            let response = if request.is_streamed() {
-                                let mut wire = host
-                                    .respond(key, request, &[])
-                                    .map_err(|err| anyhow::anyhow!("{err}"))?;
-                                let body = host
-                                    .respond(
+                        let respond_failed =
+                            |host: &mut handlers::HandlerHost,
+                             key: &str,
+                             request: &uniserve::request::Request,
+                             failure: uniserve::handler::Failure|
+                             -> Result<wire::HandledBytes> {
+                                let response = if request.is_streamed() {
+                                    let mut wire = host
+                                        .respond(key, request, &[])
+                                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                    let body = host
+                                        .respond(
+                                            key,
+                                            request,
+                                            &[uniserve::handler::Output::Failed(failure)],
+                                        )
+                                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                    wire.extend_from_slice(&body);
+                                    wire
+                                } else {
+                                    host.respond(
                                         key,
                                         request,
                                         &[uniserve::handler::Output::Failed(failure)],
                                     )
-                                    .map_err(|err| anyhow::anyhow!("{err}"))?;
-                                wire.extend_from_slice(&body);
-                                wire
-                            } else {
-                                host.respond(
-                                    key,
-                                    request,
-                                    &[uniserve::handler::Output::Failed(failure)],
-                                )
-                                .map_err(|err| anyhow::anyhow!("{err}"))?
+                                    .map_err(|err| anyhow::anyhow!("{err}"))?
+                                };
+                                Ok(wire::HandledBytes {
+                                    need_more: false,
+                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                    response,
+                                    close_after: false,
+                                    compute: None,
+                                })
                             };
-                            Ok(wire::HandledBytes {
-                                need_more: false,
-                                consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                                response,
-                                close_after: false,
-                                compute: None,
-                            })
-                        };
                         let body = match request.action() {
                             Some(uniserve::request::Action::Chat(body)) => body.clone(),
                             _ => {
@@ -693,26 +708,32 @@ impl MainProcess {
                             &slots,
                         );
                         let (prefill_slot, decode_slot) = match route {
-                            Some((prefill, decode)) => (
-                                u32::try_from(prefill).ok(),
-                                u32::try_from(decode).ok(),
-                            ),
+                            Some((prefill, decode)) => {
+                                (u32::try_from(prefill).ok(), u32::try_from(decode).ok())
+                            }
                             None => (None, None),
                         };
 
                         let streamed = request.is_streamed();
                         let has_stop_strings = !lowered.stop_strings.is_empty();
                         let return_logprobs = lowered.return_logprobs;
+                        // Strip the raw HTTP body immediately after lowering so neither the
+                        // initial SSE head nor subsequent `FormatEvents` IPC calls copy or
+                        // serialize large prompts through msgpack or wasm linear memory.
+                        let request = request.accepted();
                         let initial = if streamed {
                             host.respond(&key, &request, &[])
                                 .map_err(|err| anyhow::anyhow!("{err}"))?
                         } else {
                             Vec::new()
                         };
+                        let prompt_tail =
+                            chat.prompt_reasoning_tail(&lowered.generation.prompt_token_ids);
                         let session = chat::ChatFormatSession::new(
                             key,
                             request,
                             &lowered,
+                            prompt_tail,
                             probe_request_id,
                             arrived_at,
                         );
@@ -758,8 +779,9 @@ impl MainProcess {
 
         self.work(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let mut session: chat::ChatFormatSession = service::msgpack::decode(&req.session)
-                    .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
+                let mut session: chat::ChatFormatSession =
+                    service::msgpack::decode(&req.session)
+                        .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
                 let mut decoded = Vec::with_capacity(req.events.len());
                 for timed in req.events {
                     if let Some(ev) = timed.event {
@@ -768,26 +790,36 @@ impl MainProcess {
                         decoded.push((timed.at_ns, event));
                     }
                 }
-                let mut guard = service::lock(&slot);
-                if guard.is_none() {
-                    let module = package
-                        .as_ref()
-                        .map(crate::package::module)
-                        .transpose()
-                        .map_err(|err| anyhow::anyhow!("{err}"))?;
-                    let host = handlers::HandlerHost::new(
-                        module.as_ref(),
-                        "/",
-                        handlers::HandlerContext::default(),
-                    )
-                    .map_err(|err| anyhow::anyhow!("{err}"))?;
-                    *guard = Some(host);
-                }
-                let host = guard
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("handler host missing"))?;
+                let respond_fn = |key: &str,
+                                  request: &uniserve::request::Request,
+                                  outputs: &[uniserve::handler::Output]|
+                 -> std::result::Result<Vec<u8>, String> {
+                    // Lock `HandlerHost` only around the short wasm `respond` call so tokenization,
+                    // stop-string matching, and reasoning/tool parsing run concurrently across
+                    // worker threads.
+                    let mut guard = service::lock(&slot);
+                    if guard.is_none() {
+                        let module = package
+                            .as_ref()
+                            .map(crate::package::module)
+                            .transpose()
+                            .map_err(|err| err.to_string())?;
+                        let host = handlers::HandlerHost::new(
+                            module.as_ref(),
+                            "/",
+                            handlers::HandlerContext::default(),
+                        )
+                        .map_err(|err| err.to_string())?;
+                        *guard = Some(host);
+                    }
+                    let host = guard
+                        .as_mut()
+                        .ok_or_else(|| "handler host missing".to_owned())?;
+                    host.respond_without_probe(key, request, outputs)
+                        .map_err(|err| err.to_string())
+                };
                 let formatted = chat
-                    .format_events(&mut session, host, decoded)
+                    .format_events(&mut session, respond_fn, decoded)
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
                 let encoded_session = service::msgpack::encode(&session)
                     .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
@@ -1398,7 +1430,7 @@ impl MainProcess {
         // state, or the serving one.
         let package = shaped
             .as_ref()
-            .map_or(&self.options, |(options, _)| &options.stated)
+            .map_or(&self.options, |(_, shaped)| &shaped.options)
             .package
             .clone();
 
@@ -1432,7 +1464,7 @@ impl MainProcess {
         let parts = self.segment_parts().ok();
         let yielded = Arc::clone(&self.update_yielded);
         let room_workers = workers.clone();
-        let options = shaped.as_ref().map(|(options, _)| options.clone());
+        let options = shaped.as_ref().and_then(|(options, _)| options.clone());
         let stated = options.as_ref().map(|options| options.stated.clone());
         let room = move |operators: &BTreeSet<String>, shapes: &generation::Shapes| -> Result<()> {
             let Some((schedulers, head, binding)) = &parts else {
@@ -1457,10 +1489,7 @@ impl MainProcess {
             yielded.store(true, std::sync::atomic::Ordering::Release);
             operations::make_room(schedulers, head, binding, 0, &lacking, true)
         };
-        let shaped = shaped.map(|(options, bounds)| Shaped {
-            options: options.stated,
-            bounds,
-        });
+        let shaped = shaped.map(|(_, shaped)| shaped);
         self.work(Box::new(move || {
             let prepared = generation::kernels(
                 &workers,
@@ -1537,7 +1566,7 @@ impl MainProcess {
     fn shaped(
         &self,
         stated: Option<proto::process::GraphOptions>,
-    ) -> std::result::Result<Option<(generation::Options, shapes::Bounds)>, String> {
+    ) -> std::result::Result<Option<(Option<generation::Options>, Shaped)>, String> {
         let Some(stated) = stated else {
             return Ok(None);
         };
@@ -1558,15 +1587,32 @@ impl MainProcess {
         // graph again, with the stamps moved.
         let recapture = crate::probes::device(stated.package.as_ref())
             != crate::probes::device(self.options.package.as_ref());
+        // When only CPU-side package code (`Schedule`, `Handler`, host-only `Probe`s) changed,
+        // skip device model reload, KV cache yielding, and CUDA graph recapture while still
+        // updating `self.options`, host probes, handlers, and routing schedule at switch time.
+        if reports::device_graphs_unchanged(&self.options, &stated, recapture)? {
+            return Ok(Some((
+                None,
+                Shaped {
+                    options: stated,
+                    bounds,
+                    reshaped: false,
+                },
+            )));
+        }
         let compared = compared(&self.options, &stated, &self.launch.engine_config)?;
         Ok(Some((
-            generation::Options {
-                stated,
+            Some(generation::Options {
+                stated: stated.clone(),
                 runners,
                 recapture,
                 compared,
+            }),
+            Shaped {
+                options: stated,
+                bounds,
+                reshaped: true,
             },
-            bounds,
         )))
     }
 
@@ -1657,12 +1703,15 @@ impl MainProcess {
         let route = engine.groups.clone();
         let served = Arc::clone(&engine.served);
         let workers = engine.workers.clone();
-        let limits = shaped.as_ref().map(|shaped| {
-            (
-                Arc::clone(&shaped.bounds.scheduling),
-                Arc::clone(&engine.graphs),
-            )
-        });
+        let limits = shaped
+            .as_ref()
+            .filter(|shaped| shaped.reshaped)
+            .map(|shaped| {
+                (
+                    Arc::clone(&shaped.bounds.scheduling),
+                    Arc::clone(&engine.graphs),
+                )
+            });
         self.serial(Box::new(move || {
             let switched = generation::switch(
                 &schedulers,
@@ -1701,10 +1750,11 @@ impl MainProcess {
         // The engine holds its requests to the generation's graphs from its switch on, and
         // states them to its daemons.
         if let (Some(shaped), Some(engine)) = (shaped, self.engine.as_mut()) {
-            let kept = (
-                std::mem::replace(&mut self.options, shaped.options),
-                engine.bounds(),
-            );
+            let kept = Shaped {
+                options: std::mem::replace(&mut self.options, shaped.options),
+                bounds: engine.bounds(),
+                reshaped: shaped.reshaped,
+            };
             engine.set_bounds(shaped.bounds);
             self.kept_options = Some(kept);
             self.announce(true);
@@ -1802,7 +1852,8 @@ impl MainProcess {
         let limits = self
             .kept_options
             .as_ref()
-            .map(|(_, bounds)| Arc::clone(&bounds.scheduling));
+            .filter(|kept| kept.reshaped)
+            .map(|kept| Arc::clone(&kept.bounds.scheduling));
         self.serial(Box::new(move || {
             let rolled = generation::rollback(
                 &schedulers,
@@ -1868,11 +1919,9 @@ impl MainProcess {
             self.generation = kept;
         }
         self.end_trial();
-        if let (Some((options, bounds)), Some(engine)) =
-            (self.kept_options.take(), self.engine.as_mut())
-        {
-            self.options = options;
-            engine.set_bounds(bounds);
+        if let (Some(kept), Some(engine)) = (self.kept_options.take(), self.engine.as_mut()) {
+            self.options = kept.options;
+            engine.set_bounds(kept.bounds);
             self.announce(true);
             crate::probes::serve(self.options.package.as_ref());
             *service::lock(&self.handler) = None;

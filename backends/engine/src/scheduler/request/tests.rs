@@ -269,13 +269,19 @@ fn a_decode_pipelines_within_the_call_window() {
     input.stop_strings = vec!["end".to_owned()];
     let mut request = running(input);
     assert!(request.ready("prefill", &groups));
-    assert!(!request.ready("decode", &groups), "the prompt is not computed");
+    assert!(
+        !request.ready("decode", &groups),
+        "the prompt is not computed"
+    );
 
     schedule(&mut request, "prefill", 1, 3);
     assert!(request.ready("decode", &groups));
     assert!(!request.ready("prefill", &groups));
     schedule(&mut request, "decode", 1, 1);
-    assert!(!request.ready("decode", &groups), "two calls fill the window");
+    assert!(
+        !request.ready("decode", &groups),
+        "two calls fill the window"
+    );
     request.completed.insert("prefill".to_owned(), 1);
     assert!(request.ready("decode", &groups));
 
@@ -468,7 +474,10 @@ fn an_image_is_encoded_ahead_of_the_chunk_that_reaches_it() {
     schedule(&mut request, "prefill", 1, 8);
     request.completed.insert("prefill".to_owned(), 1);
     assert!(request.ready("encode_image", &groups));
-    assert_eq!(request.ready_functions(&groups).next(), Some("encode_image"));
+    assert_eq!(
+        request.ready_functions(&groups).next(),
+        Some("encode_image")
+    );
 
     schedule(&mut request, "prefill", 1, 4);
     request.completed.insert("prefill".to_owned(), 2);

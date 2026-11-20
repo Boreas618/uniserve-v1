@@ -118,7 +118,10 @@ impl Queue {
     pub(super) fn submit(&self, job: Job) -> Result<Submission> {
         if let Some(batch) = job.batch() {
             let functions = lock(&self.functions);
-            if !functions.iter().any(|served| served == batch.function.as_ref()) {
+            if !functions
+                .iter()
+                .any(|served| served == batch.function.as_ref())
+            {
                 return Err(Error::Invalid(format!(
                     "no runner of this worker serves function {:?} of batch {}; its runners serve \
                      {:?}",

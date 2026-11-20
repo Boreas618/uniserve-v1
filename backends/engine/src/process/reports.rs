@@ -522,11 +522,16 @@ impl MainProcess {
             .map_err(|error| anyhow::anyhow!("the generation's graph options: {error}"));
         let options = stated.and_then(|stated| match stated {
             Some(stated) if stated != self.options => {
-                let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
                 // A generation whose package's probes attach to other device functions captures every
                 // graph again, with the stamps moved.
                 let recapture = crate::probes::device(stated.package.as_ref())
                     != crate::probes::device(self.options.package.as_ref());
+                if device_graphs_unchanged(&self.options, &stated, recapture)
+                    .map_err(anyhow::Error::msg)?
+                {
+                    return Ok(None);
+                }
+                let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
                 let compared = compared(&self.options, &stated, &self.launch.engine_config)
                     .map_err(anyhow::Error::msg)?;
                 Ok(Some(generation::Options {
@@ -650,6 +655,12 @@ impl MainProcess {
                     Ok(devices) => devices,
                     Err(error) => return self.operated(front, id, Err(error)),
                 };
+                // A device-targeted `MakeRoom` (`room == 0`) is a no-op for engines with no rank
+                // on any listed GPU; answer immediately instead of queuing behind an in-flight
+                // KV drain on this engine's own GPUs.
+                if room == 0 && !binding.touches_devices(&devices) {
+                    return self.operated(front, id, Ok(None));
+                }
                 Box::new(move || {
                     let made =
                         operations::make_room(&schedulers, &head, &binding, room, &devices, false);
@@ -799,6 +810,38 @@ pub(super) fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8
             Ok((gpu, device.bytes))
         })
         .collect()
+}
+
+/// Whether `stated` leaves every device-side graph input identical to `serving`: same bucket
+/// sizes, logprobs, draft count, device probe attachments (`!recapture`), and neither package
+/// registers any `Model` or `Kernel` implementation.
+///
+/// When true, a generation update only swaps CPU-side package interfaces (`Schedule`, `Handler`,
+/// or host-only `Probe`s), so the engine keeps its serving model, KV cache, and CUDA graphs intact.
+pub(super) fn device_graphs_unchanged(
+    serving: &proto::config::GraphOptions,
+    stated: &proto::config::GraphOptions,
+    recapture: bool,
+) -> std::result::Result<bool, String> {
+    if recapture {
+        return Ok(false);
+    }
+    let serving_shape = proto::config::GraphOptions {
+        package: None,
+        ..serving.clone()
+    };
+    let stated_shape = proto::config::GraphOptions {
+        package: None,
+        ..stated.clone()
+    };
+    if serving_shape != stated_shape {
+        return Ok(false);
+    }
+    let serving_device = crate::modules::registers_device_code(serving.package.as_ref())
+        .map_err(|error| error.to_string())?;
+    let stated_device = crate::modules::registers_device_code(stated.package.as_ref())
+        .map_err(|error| error.to_string())?;
+    Ok(!serving_device && !stated_device)
 }
 
 /// The functions a generation of the graph options `stated` changes against the serving ones,

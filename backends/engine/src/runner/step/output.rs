@@ -49,14 +49,14 @@
 //! accepted prefix, the drafts its own samples agreed with and the sample after them, each
 //! with its scores. The drafts a call proposes are added by `speculation::propose`.
 
-use crate::batch::{CallOutput, CallStatus, Columns, ErrorCode};
-use tensor::DType;
 use super::columns::Refusal;
 use super::readback::HostSlice;
+use crate::batch::columns::scored;
+use crate::batch::{CallOutput, CallStatus, Columns, ErrorCode};
 use crate::error::{Error, Result};
 use crate::runner::buckets::Bucket;
 use crate::runner::performed;
-use crate::batch::columns::scored;
+use tensor::DType;
 
 /// A position the device holds as I32, which is never negative.
 const fn length(value: i32) -> u32 {
@@ -358,6 +358,7 @@ fn verification_output_from_slices(
     };
 
     let offset = |index: usize| rows.query_offsets.get(index).copied().unwrap_or(0).max(0) as usize;
+    let stride_q = (bucket.tokens / bucket.rows.max(1)) as usize;
 
     let mut output: Vec<CallOutput> = Vec::with_capacity(rows.calls.len());
     for (index, call) in rows.calls.iter().enumerate() {
@@ -371,18 +372,17 @@ fn verification_output_from_slices(
 
         let first = offset(row);
         let last = offset(row + 1).min(tokens_total);
+        let real_len = last.saturating_sub(first).min(stride_q);
+        let slot_base = index * stride_q;
         // Check every token of the verification for sampling faults (matching `calls_output`
         // semantics where a fault on any token fails the call) while collecting only the accepted
         // prefix (`agreed + 1` tokens).
         let accepted = agreed[index] as usize + 1;
-        entry
-            .tokens
-            .reserve(accepted.min(last.saturating_sub(first)));
-        entry
-            .token_logprobs
-            .reserve(accepted.min(last.saturating_sub(first)));
+        entry.tokens.reserve(accepted.min(real_len));
+        entry.token_logprobs.reserve(accepted.min(real_len));
 
-        for (ahead, token_idx) in (first..last).enumerate() {
+        for ahead in 0..real_len {
+            let token_idx = slot_base + ahead;
             let token = slices.tokens[token_idx];
             let drawable = slices
                 .valid

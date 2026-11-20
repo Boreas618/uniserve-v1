@@ -181,9 +181,7 @@ impl Scheduler {
         // after it: the next input, after the last the next prompt token, after the prompt's last
         // none. A chunk with image blocks scores nothing.
         let mut targets = vec![-1; tokens as usize];
-        if function == "prefill"
-            && input.sampling.prompt_logprobs_requested()
-            && vision.is_empty()
+        if function == "prefill" && input.sampling.prompt_logprobs_requested() && vision.is_empty()
         {
             let next = match input.prompt_token_ids.get(text_end) {
                 Some(&token) => i32::try_from(token).ok()?,

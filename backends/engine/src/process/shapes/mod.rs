@@ -138,11 +138,14 @@ impl Bounds {
 
         let mut speculating = config.clone();
         speculating.speculative.num_draft_tokens = options.drafts;
-        let scheduling = SchedulerConfig::of(
+        let mut scheduling = SchedulerConfig::of(
             &speculating,
             self.scheduling.config.max_batch.get(),
             step_budget(config, &ceilings),
         );
+        if scheduling.storage.is_none() {
+            scheduling.storage = self.scheduling.config.storage.clone();
+        }
 
         Self {
             scheduling: Arc::new(GraphLimits {
@@ -263,9 +266,9 @@ pub(crate) fn lowered(
         limits.max_latent_feature_bytes,
     );
 
-    let encodes = capacities.iter().any(|(_, capacity)| {
-        capacity.serves("encode_image") || capacity.serves("encode_latent")
-    });
+    let encodes = capacities
+        .iter()
+        .any(|(_, capacity)| capacity.serves("encode_image") || capacity.serves("encode_latent"));
     if !encodes {
         limits.encoder_cache_entries = 0;
     }

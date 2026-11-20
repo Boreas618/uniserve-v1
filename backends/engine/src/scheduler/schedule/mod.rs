@@ -549,8 +549,12 @@ impl Scheduler {
                 );
                 // A model with a recurrent state ends the chunk where it keeps a checkpoint it
                 // holds writable.
-                let tokens =
-                    kv::fit_chunk(request, function, chunk.min(left).min(budget.0), &self.groups);
+                let tokens = kv::fit_chunk(
+                    request,
+                    function,
+                    chunk.min(left).min(budget.0),
+                    &self.groups,
+                );
                 request.clip_to_images(tokens).max(1)
             }
             "refill" => {
@@ -830,7 +834,8 @@ impl Scheduler {
             .map(|request| request.id)
             .min();
         let starved_waiting = if starved_running.is_none()
-            && self.running.len().saturating_add(self.admitting()) < self.config.max_running_requests
+            && self.running.len().saturating_add(self.admitting())
+                < self.config.max_running_requests
         {
             self.waiting
                 .iter()
@@ -847,12 +852,11 @@ impl Scheduler {
         };
 
         self.trace_starved(id, now);
-        // Reset progress clocks for the fallback schedule so `arrival` gets a clean window to
-        // schedule the stalled requests without immediately re-triggering the watchdog.
+        // Reset progress clocks for every active request so the fallback `arrival` schedule gets a
+        // full clean window to make progress on all requests inherited from the faulted schedule
+        // (including ones that were nearly at `starvation_timeout`).
         for request in self.requests.values_mut() {
-            if now.saturating_duration_since(request.last_progress) > timeout {
-                request.last_progress = now;
-            }
+            request.last_progress = now;
         }
         self.schedule_failed(super::types::Fault::Stalled(id));
         true
@@ -910,8 +914,20 @@ impl Scheduler {
         let step = self.kv_step();
         let call = kv::next_call(request, &step);
         let holds = call.map(|(phase, start, end)| {
-            let call = (phase, end.saturating_sub(start));
-            kv::holds_blocks_for(request, call, &self.groups, &self.config)
+            // Match `judge_calls`: a verification charges its token plus drafts, beyond which
+            // proposals write (`holds_blocks_for`).
+            let tokens = match phase {
+                "verify" => {
+                    let group = request
+                        .placement
+                        .get(phase)
+                        .and_then(|group_id| self.group(*group_id));
+                    let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
+                    1 + request.drafts(eos)
+                }
+                _ => end.saturating_sub(start),
+            };
+            kv::holds_blocks_for(request, (phase, tokens), &self.groups, &self.config)
         });
         let short = self.short.get(&id).map(|(region, units, awaited)| {
             let available = self.kv.available(*region);

@@ -124,6 +124,16 @@ fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
         ..idle
     };
     assert_eq!(Room::of(&unlimited, 8 * GIB, 1).quota, 8 * GIB);
+
+    // When usage + unheld_context exceeds the quota limit, `holds` must require `given_back`
+    // to clear the deficit on top of the requested room.
+    let over_limit = quota(vec![reservation(Item::Weights, 70 * GIB)]);
+    let over_room = Room::of(&over_limit, 100 * GIB, 1);
+    assert_eq!(over_room.quota, 0);
+    assert_eq!(over_room.quota_deficit, GIB);
+    assert!(over_room.holds(0, 0));
+    assert!(!over_room.holds(8 * GIB, 8 * GIB));
+    assert!(over_room.holds(8 * GIB, 9 * GIB));
 }
 
 /// A warm rank keeps the segments its quota holds beside its warm process: it gives back the
@@ -154,14 +164,20 @@ fn a_warm_rank_counts_its_own_tail_segments_past_the_first() {
     const UNIT: u64 = 1 << 20;
     let segment = 16 * UNIT;
 
-    assert_eq!(own_tail_bytes(&table(3), UNIT, 1), 2 * segment);
-    assert_eq!(own_tail_bytes(&table(1), UNIT, 1), 0);
-    assert_eq!(own_tail_bytes(&table(0), UNIT, 1), 0);
+    assert_eq!(own_tail_bytes(&table(3), UNIT, 1, 0), 2 * segment);
+    assert_eq!(own_tail_bytes(&table(1), UNIT, 1, 0), 0);
+    assert_eq!(own_tail_bytes(&table(0), UNIT, 1, 0), 0);
     // Another epoch's segments stay that epoch's storage.
-    assert_eq!(own_tail_bytes(&table(3), UNIT, 2), 0);
+    assert_eq!(own_tail_bytes(&table(3), UNIT, 2, 0), 0);
     let mut mixed = table(3);
     mixed.segments[1].epoch = 2;
-    assert_eq!(own_tail_bytes(&mixed, UNIT, 1), segment);
+    assert_eq!(own_tail_bytes(&mixed, UNIT, 1, 0), segment);
+
+    // Hybrid stateful models whose single-request working state spans multiple segments protect
+    // those leading segments so `ask_warm_room` asks the serving epoch instead of shrinking below
+    // one runnable request.
+    assert_eq!(own_tail_bytes(&table(3), UNIT, 1, 17), segment);
+    assert_eq!(own_tail_bytes(&table(3), UNIT, 1, 33), 0);
 }
 
 /// The ranks of a region keep, once warm, the fewest segments any of them, a peer's included,
@@ -331,6 +347,7 @@ fn a_preparation_reports_what_peers_ranks_did_not_compare_once_the_shadow_pass_e
 fn a_load_fits_both_the_quota_and_the_device() {
     let room = Room {
         quota: 100,
+        quota_deficit: 0,
         free: 60,
         elsewhere: 0,
     };

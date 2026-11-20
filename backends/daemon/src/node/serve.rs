@@ -393,7 +393,10 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
 /// `start.instance`, and serving `first`.
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "test helper binding the admin socket in the instance dir")
+    allow(
+        dead_code,
+        reason = "test helper binding the admin socket in the instance dir"
+    )
 )]
 pub(crate) async fn run(
     start: Start,
@@ -429,9 +432,7 @@ pub(crate) async fn run_with_admin(
         listener
             .hand_over()
             .context("duplicating the client listener")?,
-        admin
-            .hand_over()
-            .context("duplicating the admin socket")?,
+        admin.hand_over().context("duplicating the admin socket")?,
         command
             .hand_over()
             .context("duplicating the command's socket")?,
@@ -937,353 +938,373 @@ impl Node {
             let bridge_streams = Arc::clone(&self.active_streams);
             let bridge_in_flight = Arc::clone(&in_flight);
             let bridge_videos = Arc::clone(&video_jobs);
-            self.connections.set_async_consumer(Some(Arc::new(move |conn_id, _gen, bytes| {
-                let bridge_leader = Arc::clone(&bridge_leader);
-                let bridge_recorder = bridge_recorder.clone();
-                let bridge_connections = std::sync::Weak::clone(&bridge_connections);
-                let bridge_streams = Arc::clone(&bridge_streams);
-                let bridge_in_flight = Arc::clone(&bridge_in_flight);
-                let bridge_videos = Arc::clone(&bridge_videos);
-                Box::pin(async move {
-                    let Some(client) = bridge_leader
-                        .any_client()
-                        .filter(|candidate| candidate.is_alive())
-                    else {
-                        return crate::connections::ByteDecision::NeedMore;
-                    };
-                    let conns_opt = bridge_connections.upgrade();
-                    let is_admin = conns_opt
-                        .as_ref()
-                        .and_then(|conns| conns.listener_of(conn_id))
-                        == Some(crate::connections::ADMIN_LISTENER);
-                    let server_cfg = bridge_leader.server_config();
-                    if let Some(conns) = conns_opt.as_ref() {
-                        conns.set_max_buffer_bytes(
-                            server_cfg
-                                .max_request_body
-                                .saturating_add(server_cfg.max_request_head),
-                        );
-                    }
-                    let target_path = request_path_prefix(&bytes);
-                    let is_admin_route =
-                        is_admin && target_path.is_some_and(is_admin_target);
-                    let needs_stats = is_admin_route
-                        || target_path.is_some_and(is_metrics_target);
-                    let needs_events = is_admin_route;
-                    let is_video_route =
-                        target_path.is_some_and(is_video_or_capabilities_target);
-                    let needs_slots = target_path.is_none_or(might_compute_target);
-
-                    struct BridgeOpInputs {
-                        slot_coords: Vec<(u32, u32)>,
-                        models: Vec<String>,
-                        capabilities: Vec<u8>,
-                        stats_json: Vec<u8>,
-                        slots: Vec<proto::request::wire::ReplicaSlot>,
-                        input: Vec<u8>,
-                    }
-                    let build_op = |input: Vec<u8>,
-                                    target: &crate::engine::client::EngineClient|
-                     -> BridgeOpInputs {
-                        let mut models = vec![bridge_leader.served_model_name().to_string()];
-                        models.extend(bridge_leader.adapter_names());
-                        let capabilities = if is_video_route {
-                            build_video_bridge_capabilities(
-                                &bridge_leader,
-                                target,
-                                &bridge_videos,
-                            )
-                        } else {
-                            Vec::new()
+            self.connections
+                .set_async_consumer(Some(Arc::new(move |conn_id, _gen, bytes| {
+                    let bridge_leader = Arc::clone(&bridge_leader);
+                    let bridge_recorder = bridge_recorder.clone();
+                    let bridge_connections = std::sync::Weak::clone(&bridge_connections);
+                    let bridge_streams = Arc::clone(&bridge_streams);
+                    let bridge_in_flight = Arc::clone(&bridge_in_flight);
+                    let bridge_videos = Arc::clone(&bridge_videos);
+                    Box::pin(async move {
+                        let Some(client) = bridge_leader
+                            .any_client()
+                            .filter(|candidate| candidate.is_alive())
+                        else {
+                            return crate::connections::ByteDecision::NeedMore;
                         };
-                        let stats_json = if needs_stats {
-                            bridge_recorder.store().stats_snapshot_json(&[])
-                        } else {
-                            Vec::new()
-                        };
-                        let slots = if needs_slots {
-                            bridge_leader.routing_slots()
-                        } else {
-                            Vec::new()
-                        };
-                        let slot_coords = slots
-                            .iter()
-                            .map(|slot| (slot.replica, slot.scheduler))
-                            .collect();
-                        BridgeOpInputs {
-                            slot_coords,
-                            models,
-                            capabilities,
-                            stats_json,
-                            slots,
-                            input,
+                        let conns_opt = bridge_connections.upgrade();
+                        let is_admin = conns_opt
+                            .as_ref()
+                            .and_then(|conns| conns.listener_of(conn_id))
+                            == Some(crate::connections::ADMIN_LISTENER);
+                        let server_cfg = bridge_leader.server_config();
+                        if let Some(conns) = conns_opt.as_ref() {
+                            conns.set_max_buffer_bytes(
+                                server_cfg
+                                    .max_request_body
+                                    .saturating_add(server_cfg.max_request_head),
+                            );
                         }
-                    };
+                        let target_path = request_path_prefix(&bytes);
+                        let is_admin_route = is_admin && target_path.is_some_and(is_admin_target);
+                        let needs_stats =
+                            is_admin_route || target_path.is_some_and(is_metrics_target);
+                        let needs_events = is_admin_route;
+                        let is_video_route =
+                            target_path.is_some_and(is_video_or_capabilities_target);
+                        let needs_slots = target_path.is_none_or(might_compute_target);
 
-                    let max_request_body =
-                        u64::try_from(server_cfg.max_request_body).unwrap_or(u64::MAX);
-                    let max_request_head =
-                        u64::try_from(server_cfg.max_request_head).unwrap_or(u64::MAX);
-                    let accept_timeout =
-                        (!is_admin).then_some(server_cfg.request_timeout).flatten();
-
-                    let run_once = |target: Arc<crate::engine::client::EngineClient>,
-                                    input: Vec<u8>| {
-                        let BridgeOpInputs {
-                            slot_coords,
-                            models,
-                            capabilities,
-                            stats_json,
-                            slots,
-                            input,
-                        } = build_op(input, &target);
-                        let store = bridge_recorder.store().clone();
-                        let api_key = server_cfg.api_key.clone();
-                        async move {
-                            let work = async {
-                                // Only `/admin*` requests accepted on the admin Unix socket gather
-                                // events and distributed spans so public client traffic and
-                                // non-admin probes pay zero RPC/serialization overhead.
-                                let events_json = if needs_events {
-                                    store
-                                        .events_with_spans_snapshot_json(&[], 0, 65_536)
-                                        .await
-                                } else {
-                                    Vec::new()
-                                };
-                                target
-                                    .operate(crate::engine::client::EngineOp::HandleBytes {
-                                        connection: conn_id,
-                                        input,
-                                        models,
-                                        capabilities,
-                                        stats_json,
-                                        events_json,
-                                        slots,
-                                        is_admin,
-                                        api_key,
-                                        max_request_body,
-                                        max_request_head,
-                                    })
-                                    .await
-                            };
-                            let result = match accept_timeout {
-                                Some(timeout) => match tokio::time::timeout(timeout, work).await {
-                                    Ok(res) => Ok(res),
-                                    Err(_) => Err(()),
-                                },
-                                None => Ok(work.await),
-                            };
-                            (slot_coords, result)
+                        struct BridgeOpInputs {
+                            slot_coords: Vec<(u32, u32)>,
+                            models: Vec<String>,
+                            capabilities: Vec<u8>,
+                            stats_json: Vec<u8>,
+                            slots: Vec<proto::request::wire::ReplicaSlot>,
+                            input: Vec<u8>,
                         }
-                    };
-
-                    let mut active_client = client;
-                    let mut status_changes = bridge_leader.status_changes();
-                    let watched_client = Arc::clone(&active_client);
-                    let watched_leader = Arc::clone(&bridge_leader);
-                    let wait_replacement = async move {
-                        loop {
-                            if let Some(replacement) = watched_leader
-                                .any_client()
-                                .filter(|c| c.is_alive() && !Arc::ptr_eq(c, &watched_client))
-                            {
-                                return replacement;
+                        let build_op = |input: Vec<u8>,
+                                        target: &crate::engine::client::EngineClient|
+                         -> BridgeOpInputs {
+                            let mut models = vec![bridge_leader.served_model_name().to_string()];
+                            models.extend(bridge_leader.adapter_names());
+                            let capabilities = if is_video_route {
+                                build_video_bridge_capabilities(
+                                    &bridge_leader,
+                                    target,
+                                    &bridge_videos,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            let stats_json = if needs_stats {
+                                bridge_recorder.store().stats_snapshot_json(&[])
+                            } else {
+                                Vec::new()
+                            };
+                            let slots = if needs_slots {
+                                bridge_leader.routing_slots()
+                            } else {
+                                Vec::new()
+                            };
+                            let slot_coords = slots
+                                .iter()
+                                .map(|slot| (slot.replica, slot.scheduler))
+                                .collect();
+                            BridgeOpInputs {
+                                slot_coords,
+                                models,
+                                capabilities,
+                                stats_json,
+                                slots,
+                                input,
                             }
-                            status_changes.changed().await;
-                        }
-                    };
-                    let (mut slot_coords, mut reply) = tokio::select! {
-                        res = run_once(Arc::clone(&active_client), bytes) => res,
-                        replacement = wait_replacement => {
-                            let Some(retry_bytes) = conns_opt
+                        };
+
+                        let max_request_body =
+                            u64::try_from(server_cfg.max_request_body).unwrap_or(u64::MAX);
+                        let max_request_head =
+                            u64::try_from(server_cfg.max_request_head).unwrap_or(u64::MAX);
+                        let accept_timeout =
+                            (!is_admin).then_some(server_cfg.request_timeout).flatten();
+
+                        let run_once = |target: Arc<crate::engine::client::EngineClient>,
+                                        input: Vec<u8>| {
+                            let BridgeOpInputs {
+                                slot_coords,
+                                models,
+                                capabilities,
+                                stats_json,
+                                slots,
+                                input,
+                            } = build_op(input, &target);
+                            let store = bridge_recorder.store().clone();
+                            let api_key = server_cfg.api_key.clone();
+                            async move {
+                                let work = async {
+                                    // Only `/admin*` requests accepted on the admin Unix socket gather
+                                    // events and distributed spans so public client traffic and
+                                    // non-admin probes pay zero RPC/serialization overhead. When a
+                                    // `/admin/query` SQL statement only touches `stats` or filters
+                                    // non-span event kinds (e.g. `kind = 'revision'`), skip fetching
+                                    // distributed spans and unrelated log rows so WASM `sql-query`
+                                    // never stalls parsing tens of megabytes of unused rows.
+                                    let events_json = if needs_events {
+                                        match admin_query_events_filter(&input) {
+                                            AdminEventFetch::Skip => Vec::new(),
+                                            AdminEventFetch::Kinds(kinds) => {
+                                                store
+                                                    .events_with_spans_snapshot_json(
+                                                        &kinds, 0, 65_536,
+                                                    )
+                                                    .await
+                                            }
+                                            AdminEventFetch::All => {
+                                                store
+                                                    .events_with_spans_snapshot_json(&[], 0, 65_536)
+                                                    .await
+                                            }
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    target
+                                        .operate(crate::engine::client::EngineOp::HandleBytes {
+                                            connection: conn_id,
+                                            input,
+                                            models,
+                                            capabilities,
+                                            stats_json,
+                                            events_json,
+                                            slots,
+                                            is_admin,
+                                            api_key,
+                                            max_request_body,
+                                            max_request_head,
+                                        })
+                                        .await
+                                };
+                                let result = match accept_timeout {
+                                    Some(timeout) => {
+                                        match tokio::time::timeout(timeout, work).await {
+                                            Ok(res) => Ok(res),
+                                            Err(_) => Err(()),
+                                        }
+                                    }
+                                    None => Ok(work.await),
+                                };
+                                (slot_coords, result)
+                            }
+                        };
+
+                        let mut active_client = client;
+                        let mut status_changes = bridge_leader.status_changes();
+                        let watched_client = Arc::clone(&active_client);
+                        let watched_leader = Arc::clone(&bridge_leader);
+                        let wait_replacement = async move {
+                            loop {
+                                if let Some(replacement) = watched_leader
+                                    .any_client()
+                                    .filter(|c| c.is_alive() && !Arc::ptr_eq(c, &watched_client))
+                                {
+                                    return replacement;
+                                }
+                                status_changes.changed().await;
+                            }
+                        };
+                        let (mut slot_coords, mut reply) = tokio::select! {
+                            res = run_once(Arc::clone(&active_client), bytes) => res,
+                            replacement = wait_replacement => {
+                                let Some(retry_bytes) = conns_opt
+                                    .as_ref()
+                                    .map(|conns| conns.unread_bytes(conn_id))
+                                    .filter(|buf| !buf.is_empty())
+                                else {
+                                    return crate::connections::ByteDecision::NeedMore;
+                                };
+                                active_client = replacement;
+                                run_once(Arc::clone(&active_client), retry_bytes).await
+                            }
+                        };
+
+                        // If the engine died or switched mid-call and a replacement is already live,
+                        // re-read the still-uncommitted bytes from `ConnectionManager` and retry once
+                        // without having cloned the input on the happy path.
+                        if let Ok(Err(_)) = &reply
+                            && let Some(replacement) = bridge_leader
+                                .any_client()
+                                .filter(|c| c.is_alive() && !Arc::ptr_eq(c, &active_client))
+                            && let Some(retry_bytes) = conns_opt
                                 .as_ref()
                                 .map(|conns| conns.unread_bytes(conn_id))
                                 .filter(|buf| !buf.is_empty())
-                            else {
-                                return crate::connections::ByteDecision::NeedMore;
-                            };
+                        {
                             active_client = replacement;
-                            run_once(Arc::clone(&active_client), retry_bytes).await
+                            let (coords, retry_reply) =
+                                run_once(Arc::clone(&active_client), retry_bytes).await;
+                            slot_coords = coords;
+                            reply = retry_reply;
                         }
-                    };
 
-                    // If the engine died or switched mid-call and a replacement is already live,
-                    // re-read the still-uncommitted bytes from `ConnectionManager` and retry once
-                    // without having cloned the input on the happy path.
-                    if let Ok(Err(_)) = &reply
-                        && let Some(replacement) = bridge_leader
-                            .any_client()
-                            .filter(|c| c.is_alive() && !Arc::ptr_eq(c, &active_client))
-                        && let Some(retry_bytes) = conns_opt
-                            .as_ref()
-                            .map(|conns| conns.unread_bytes(conn_id))
-                            .filter(|buf| !buf.is_empty())
-                    {
-                        active_client = replacement;
-                        let (coords, retry_reply) =
-                            run_once(Arc::clone(&active_client), retry_bytes).await;
-                        slot_coords = coords;
-                        reply = retry_reply;
-                    }
-
-                    let client = active_client;
-                    let reply = match reply {
-                        Ok(res) => res,
-                        Err(()) => {
-                            warn!(conn_id, "HandleBytes timed out before response head");
-                            crate::observation::record::REQUESTS.record_completed(true);
-                            return crate::connections::ByteDecision::Close {
-                                response: http_error_response(
-                                    504,
-                                    "Gateway Timeout",
-                                    "request_timeout",
-                                    "Request timed out before response head was sent",
-                                    None,
-                                    true,
-                                ),
-                            };
-                        }
-                    };
-
-                    match reply {
-                        Ok(crate::engine::client::EngineReply::HandledBytes {
-                            need_more: true, ..
-                        }) => crate::connections::ByteDecision::NeedMore,
-                        Ok(crate::engine::client::EngineReply::HandledBytes {
-                            need_more: false,
-                            consumed: 0,
-                            response,
-                            close_after: true,
-                            compute: None,
-                        }) => {
-                            crate::observation::record::REQUESTS.record_http_reply(&response);
-                            crate::connections::ByteDecision::Close { response }
-                        }
-                        Ok(crate::engine::client::EngineReply::HandledBytes {
-                            need_more: false,
-                            consumed,
-                            response,
-                            close_after,
-                            compute: None,
-                        }) => {
-                            if let Some(payload) = response.strip_prefix(VIDEO_DISPATCH_MAGIC) {
-                                return handle_video_dispatch(
-                                    conn_id,
-                                    consumed,
-                                    payload,
-                                    &bridge_leader,
-                                    &bridge_videos,
-                                    &bridge_in_flight,
-                                    conns_opt,
-                                    &server_cfg,
-                                );
+                        let client = active_client;
+                        let reply = match reply {
+                            Ok(res) => res,
+                            Err(()) => {
+                                warn!(conn_id, "HandleBytes timed out before response head");
+                                crate::observation::record::REQUESTS.record_completed(true);
+                                return crate::connections::ByteDecision::Close {
+                                    response: http_error_response(
+                                        504,
+                                        "Gateway Timeout",
+                                        "request_timeout",
+                                        "Request timed out before response head was sent",
+                                        None,
+                                        true,
+                                    ),
+                                };
                             }
-                            crate::observation::record::REQUESTS.record_http_reply(&response);
-                            crate::connections::ByteDecision::Commit {
+                        };
+
+                        match reply {
+                            Ok(crate::engine::client::EngineReply::HandledBytes {
+                                need_more: true,
+                                ..
+                            }) => crate::connections::ByteDecision::NeedMore,
+                            Ok(crate::engine::client::EngineReply::HandledBytes {
+                                need_more: false,
+                                consumed: 0,
+                                response,
+                                close_after: true,
+                                compute: None,
+                            }) => {
+                                crate::observation::record::REQUESTS.record_http_reply(&response);
+                                crate::connections::ByteDecision::Close { response }
+                            }
+                            Ok(crate::engine::client::EngineReply::HandledBytes {
+                                need_more: false,
                                 consumed,
                                 response,
                                 close_after,
-                            }
-                        }
-                        Ok(crate::engine::client::EngineReply::HandledBytes {
-                            need_more: false,
-                            consumed,
-                            response,
-                            compute: Some(task),
-                            ..
-                        }) => {
-                            let max_inflight = server_cfg
-                                .max_concurrent_requests
-                                .map_or(usize::MAX, |limit| {
-                                    usize::try_from(limit.get()).unwrap_or(usize::MAX)
-                                });
-                            let Some(permit) = bridge_in_flight.try_acquire(max_inflight) else {
-                                let retry_secs = server_cfg.retry_after.as_secs().max(1);
-                                crate::observation::record::REQUESTS.record_completed(true);
-                                return crate::connections::ByteDecision::Commit {
+                                compute: None,
+                            }) => {
+                                if let Some(payload) = response.strip_prefix(VIDEO_DISPATCH_MAGIC) {
+                                    return handle_video_dispatch(
+                                        conn_id,
+                                        consumed,
+                                        payload,
+                                        &bridge_leader,
+                                        &bridge_videos,
+                                        &bridge_in_flight,
+                                        conns_opt,
+                                        &server_cfg,
+                                    );
+                                }
+                                crate::observation::record::REQUESTS.record_http_reply(&response);
+                                crate::connections::ByteDecision::Commit {
                                     consumed,
-                                    response: http_error_response(
-                                        503,
-                                        "Service Unavailable",
-                                        "server_overloaded",
-                                        "Too many concurrent requests",
-                                        Some(retry_secs),
-                                        false,
-                                    ),
-                                    close_after: false,
-                                };
-                            };
-                            let prefill_target = task
-                                .prefill_slot
-                                .and_then(|idx| slot_coords.get(idx as usize).copied());
-                            let decode_target = task
-                                .decode_slot
-                                .and_then(|idx| slot_coords.get(idx as usize).copied());
-                            if let Some(conns) = conns_opt {
-                                let commit_seq = conns.commit_seq(conn_id).unwrap_or(0);
-                                let task_leader = Arc::clone(&bridge_leader);
-                                let task_recorder = bridge_recorder.clone();
-                                let task_streams = Arc::clone(&bridge_streams);
-                                tokio::spawn(drive_compute_request(
-                                    conn_id,
-                                    commit_seq,
-                                    task_leader,
-                                    task_recorder,
-                                    conns,
-                                    task_streams,
-                                    task,
-                                    prefill_target,
-                                    decode_target,
-                                    permit,
-                                    server_cfg.request_timeout,
-                                ));
+                                    response,
+                                    close_after,
+                                }
                             }
-                            crate::connections::ByteDecision::Stream {
+                            Ok(crate::engine::client::EngineReply::HandledBytes {
+                                need_more: false,
                                 consumed,
-                                initial: response,
+                                response,
+                                compute: Some(task),
+                                ..
+                            }) => {
+                                let max_inflight = server_cfg
+                                    .max_concurrent_requests
+                                    .map_or(usize::MAX, |limit| {
+                                        usize::try_from(limit.get()).unwrap_or(usize::MAX)
+                                    });
+                                let Some(permit) = bridge_in_flight.try_acquire(max_inflight)
+                                else {
+                                    let retry_secs = server_cfg.retry_after.as_secs().max(1);
+                                    crate::observation::record::REQUESTS.record_completed(true);
+                                    return crate::connections::ByteDecision::Commit {
+                                        consumed,
+                                        response: http_error_response(
+                                            503,
+                                            "Service Unavailable",
+                                            "server_overloaded",
+                                            "Too many concurrent requests",
+                                            Some(retry_secs),
+                                            false,
+                                        ),
+                                        close_after: false,
+                                    };
+                                };
+                                let prefill_target = task
+                                    .prefill_slot
+                                    .and_then(|idx| slot_coords.get(idx as usize).copied());
+                                let decode_target = task
+                                    .decode_slot
+                                    .and_then(|idx| slot_coords.get(idx as usize).copied());
+                                if let Some(conns) = conns_opt {
+                                    let commit_seq = conns.commit_seq(conn_id).unwrap_or(0);
+                                    let task_leader = Arc::clone(&bridge_leader);
+                                    let task_recorder = bridge_recorder.clone();
+                                    let task_streams = Arc::clone(&bridge_streams);
+                                    tokio::spawn(drive_compute_request(
+                                        conn_id,
+                                        commit_seq,
+                                        task_leader,
+                                        task_recorder,
+                                        conns,
+                                        task_streams,
+                                        task,
+                                        prefill_target,
+                                        decode_target,
+                                        permit,
+                                        server_cfg.request_timeout,
+                                    ));
+                                }
+                                crate::connections::ByteDecision::Stream {
+                                    consumed,
+                                    initial: response,
+                                }
                             }
-                        }
-                        Ok(other) => {
-                            warn!(?other, conn_id, "unexpected engine reply to HandleBytes");
-                            crate::observation::record::REQUESTS.record_completed(true);
-                            crate::connections::ByteDecision::Close {
-                                response: http_error_response(
-                                    500,
-                                    "Internal Server Error",
-                                    "internal_error",
-                                    "Unexpected engine response",
-                                    None,
-                                    true,
-                                ),
-                            }
-                        }
-                        Err(error) => {
-                            warn!(%error, conn_id, "engine HandleBytes failed");
-                            let engine_lost = !client.is_alive()
-                                || !bridge_leader
-                                    .any_client()
-                                    .filter(|current| current.is_alive())
-                                    .is_some_and(|current| Arc::ptr_eq(&current, &client));
-                            if engine_lost {
-                                crate::connections::ByteDecision::NeedMore
-                            } else {
+                            Ok(other) => {
+                                warn!(?other, conn_id, "unexpected engine reply to HandleBytes");
                                 crate::observation::record::REQUESTS.record_completed(true);
                                 crate::connections::ByteDecision::Close {
                                     response: http_error_response(
                                         500,
                                         "Internal Server Error",
                                         "internal_error",
-                                        &error,
+                                        "Unexpected engine response",
                                         None,
                                         true,
                                     ),
                                 }
                             }
+                            Err(error) => {
+                                warn!(%error, conn_id, "engine HandleBytes failed");
+                                let engine_lost = !client.is_alive()
+                                    || !bridge_leader
+                                        .any_client()
+                                        .filter(|current| current.is_alive())
+                                        .is_some_and(|current| Arc::ptr_eq(&current, &client));
+                                if engine_lost {
+                                    crate::connections::ByteDecision::NeedMore
+                                } else {
+                                    crate::observation::record::REQUESTS.record_completed(true);
+                                    crate::connections::ByteDecision::Close {
+                                        response: http_error_response(
+                                            500,
+                                            "Internal Server Error",
+                                            "internal_error",
+                                            &error,
+                                            None,
+                                            true,
+                                        ),
+                                    }
+                                }
+                            }
                         }
-                    }
-                })
-            })));
+                    })
+                })));
             // Drive any already-buffered bytes (for example connections resumed across `exec`)
             // without emitting a redundant `Input::RestartEngine` when the engine is already live.
             self.connections.drive_pending();
@@ -1312,14 +1333,15 @@ impl Node {
             let weak_leader = Arc::downgrade(&leader);
             let weak_connections = Arc::downgrade(&self.connections);
             let token = token.clone();
-            let live_clients = |l: &Leader| -> Vec<std::sync::Weak<crate::engine::client::EngineClient>> {
-                l.replicas()
-                    .into_iter()
-                    .filter_map(|replica| replica.client())
-                    .filter(|client| client.is_alive())
-                    .map(|client| Arc::downgrade(&client))
-                    .collect()
-            };
+            let live_clients =
+                |l: &Leader| -> Vec<std::sync::Weak<crate::engine::client::EngineClient>> {
+                    l.replicas()
+                        .into_iter()
+                        .filter_map(|replica| replica.client())
+                        .filter(|client| client.is_alive())
+                        .map(|client| Arc::downgrade(&client))
+                        .collect()
+                };
             let mut previous = live_clients(&leader);
             tokio::spawn(async move {
                 loop {
@@ -1434,9 +1456,9 @@ impl Node {
         submission: Option<&Submission>,
     ) -> Result<Record, ChangeError> {
         let _turn = self.applying.lock().await;
-        let live = self
-            .live()
-            .ok_or_else(|| ChangeError::new("the deployment does not serve: no change applies until it does"))?;
+        let live = self.live().ok_or_else(|| {
+            ChangeError::new("the deployment does not serve: no change applies until it does")
+        })?;
         let current = self.revisions.current().map_err(ChangeError::state)?;
         if expected.is_some_and(|expected| Some(expected) != current) {
             return Err(ChangeError::new(format!(
@@ -1602,7 +1624,10 @@ impl Node {
                     ))),
                 }
             }
-            Err(error) => Err(ChangeError::new(format!("{:#}", anyhow::Error::from(error)))),
+            Err(error) => Err(ChangeError::new(format!(
+                "{:#}",
+                anyhow::Error::from(error)
+            ))),
         };
         if storage_changed
             && ended.is_err()
@@ -1647,14 +1672,12 @@ impl Node {
         let current = self.revisions.current().map_err(ChangeError::state)?;
         if let Some(current) = current {
             let (serving, _) = self.revisions.load(current).map_err(ChangeError::state)?;
-            let restored = Box::pin(live.leader.apply(
-                serving.config,
-                serving.stated,
-                true,
-                number,
-                current,
-            ))
-            .await;
+            let restored =
+                Box::pin(
+                    live.leader
+                        .apply(serving.config, serving.stated, true, number, current),
+                )
+                .await;
             if let Err(error) = restored {
                 warn!(
                     revision = current,
@@ -1934,7 +1957,13 @@ async fn send_format(
                     samples,
                 );
             }
-            Err(error) if attempt < 8 && (!client.is_serving() || leader.any_client().is_none_or(|c| !Arc::ptr_eq(&c, &client))) => {
+            Err(error)
+                if attempt < 8
+                    && (!client.is_serving()
+                        || leader
+                            .any_client()
+                            .is_none_or(|c| !Arc::ptr_eq(&c, &client))) =>
+            {
                 warn!(conn_id, attempt, %error, "FormatEvents hit replaced/ended engine; waiting for live engine");
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2017,8 +2046,7 @@ impl InFlightTracker {
     }
 
     fn acquire_unbounded(self: &Arc<Self>) -> InFlightGuard {
-        self.count
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         InFlightGuard(Arc::clone(self))
     }
 
@@ -2305,6 +2333,106 @@ fn is_admin_target(path: &str) -> bool {
     path == "/admin" || path.starts_with("/admin/")
 }
 
+enum AdminEventFetch {
+    Skip,
+    Kinds(Vec<String>),
+    All,
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Inspects an `/admin/query` HTTP request so queries over `stats` alone or single non-span event
+/// kinds (`kind = 'revision'`, `kind = 'log'`) do not fetch distributed spans or serialize tens of
+/// thousands of unrelated rows into the WASM SQL evaluator.
+fn admin_query_events_filter(input: &[u8]) -> AdminEventFetch {
+    let head_end = input
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(input.len());
+    let head = std::str::from_utf8(&input[..head_end]).unwrap_or("");
+    let Some(first_line) = head.lines().next() else {
+        return AdminEventFetch::All;
+    };
+    let mut parts = first_line.split_whitespace();
+    let _method = parts.next();
+    let Some(target) = parts.next() else {
+        return AdminEventFetch::All;
+    };
+    let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
+    if path != "/admin/query" {
+        return AdminEventFetch::All;
+    }
+
+    let mut sql = String::new();
+    for pair in query_str.split('&') {
+        if let Some(val) = pair.strip_prefix("q=") {
+            sql = percent_decode_lossy(val);
+            break;
+        }
+    }
+    if sql.is_empty() && head_end + 4 <= input.len() {
+        let body = std::str::from_utf8(&input[head_end + 4..])
+            .unwrap_or("")
+            .trim();
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body)
+            && let Some(q) = json.get("q").and_then(|v| v.as_str())
+        {
+            sql = q.to_owned();
+        } else {
+            sql = body.to_owned();
+        }
+    }
+    if sql.is_empty() {
+        return AdminEventFetch::All;
+    }
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("events") {
+        return AdminEventFetch::Skip;
+    }
+    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let has_negation_or_or = lower.contains(" or ")
+        || lower.contains("not ")
+        || compact.contains("!=")
+        || compact.contains("<>");
+    if !has_negation_or_or && !lower.contains("span") {
+        if compact.contains("kind='revision'") {
+            return AdminEventFetch::Kinds(vec!["revision".to_owned()]);
+        }
+        if compact.contains("kind='log'") {
+            return AdminEventFetch::Kinds(vec!["log".to_owned()]);
+        }
+    }
+    AdminEventFetch::All
+}
+
 fn is_metrics_target(path: &str) -> bool {
     path == "/metrics"
 }
@@ -2464,26 +2592,27 @@ fn handle_video_dispatch(
             queued_response,
             close_after,
         } => {
-            let wire_req: proto::request::wire::Request =
-                match prost::Message::decode(&diffusion_request[..]) {
-                    Ok(req) => req,
-                    Err(error) => {
-                        warn!(conn_id, %error, "decoding video DiffusionRequest wire payload failed");
-                        crate::observation::record::REQUESTS.record_completed(true);
-                        return crate::connections::ByteDecision::Commit {
-                            consumed,
-                            response: http_error_response(
-                                500,
-                                "Internal Server Error",
-                                "internal_error",
-                                "Failed to decode lowered video request",
-                                None,
-                                close_after,
-                            ),
+            let wire_req: proto::request::wire::Request = match prost::Message::decode(
+                &diffusion_request[..],
+            ) {
+                Ok(req) => req,
+                Err(error) => {
+                    warn!(conn_id, %error, "decoding video DiffusionRequest wire payload failed");
+                    crate::observation::record::REQUESTS.record_completed(true);
+                    return crate::connections::ByteDecision::Commit {
+                        consumed,
+                        response: http_error_response(
+                            500,
+                            "Internal Server Error",
+                            "internal_error",
+                            "Failed to decode lowered video request",
+                            None,
                             close_after,
-                        };
-                    }
-                };
+                        ),
+                        close_after,
+                    };
+                }
+            };
             let engine_req = match proto::request::Request::from_wire(wire_req) {
                 Ok(req) => req,
                 Err(error) => {
@@ -2712,13 +2841,7 @@ async fn drive_background_video_job(
                     );
                     crate::observation::record::REQUESTS.record_completed(true);
                 } else if let Some((content_type, media)) = artifact.take() {
-                    video_jobs.complete(
-                        &job_id,
-                        content_type,
-                        media,
-                        elapsed_s,
-                        stage_durations,
-                    );
+                    video_jobs.complete(&job_id, content_type, media, elapsed_s, stage_durations);
                     crate::observation::record::REQUESTS.record_completed(false);
                 } else {
                     video_jobs.fail(
@@ -3128,9 +3251,11 @@ async fn drive_compute_request(
                 return;
             }
         },
-        None => leader
-            .submit_routed(request, prefill_target, decode_target)
-            .await,
+        None => {
+            leader
+                .submit_routed(request, prefill_target, decode_target)
+                .await
+        }
     };
     let events = match submitted {
         Ok((events, _served)) => events,
@@ -3289,10 +3414,7 @@ async fn run_compute_loop(
         let acknowledgement = events.acknowledgement().map(AcknowledgementHandoff::from);
         let record = events.record();
         events.hand_over();
-        let buffered_events = pending
-            .iter()
-            .map(prost::Message::encode_to_vec)
-            .collect();
+        let buffered_events = pending.iter().map(prost::Message::encode_to_vec).collect();
         Some(StreamHandoff {
             conn_id,
             replica,
@@ -3370,18 +3492,31 @@ async fn run_compute_loop(
                     }
                 }
             };
+            let mut terminal = ev.is_terminal();
             let mut batch = vec![(at_ns, ev)];
-            // Pair each `TextToken` with its immediately following `TokenLogprobs` so streamed
-            // OpenAI chunks include both `delta` and `logprobs` in one SSE event.
-            if return_logprobs
-                && let Event::TextToken { id, .. } = batch[0].1
-                && let Some(next_ev) = events.recv().await
-            {
-                let next_ns = now_unix_ns();
-                if matches!(&next_ev, Event::TokenLogprobs { id: lid, .. } if *lid == id) {
-                    batch.push((next_ns, next_ev));
+            // Drain any additional events already buffered in the channel (e.g. all accepted
+            // tokens emitted together by one speculative verification step) so they share a
+            // single `EngineOp::FormatEvents` IPC round-trip.
+            const MAX_COALESCED_EVENTS: usize = 64;
+            while !terminal && batch.len() < MAX_COALESCED_EVENTS {
+                if let Some(next_ev) = events.try_recv() {
+                    terminal = next_ev.is_terminal();
+                    batch.push((now_unix_ns(), next_ev));
                 } else {
-                    lookahead = Some((next_ns, next_ev));
+                    break;
+                }
+            }
+            // Pair a trailing `TextToken` with its immediately following `TokenLogprobs` so
+            // streamed OpenAI chunks include both `delta` and `logprobs` in one SSE event.
+            if return_logprobs && let Some((_, Event::TextToken { id, .. })) = batch.last() {
+                let id = *id;
+                if let Some(next_ev) = events.recv().await {
+                    let next_ns = now_unix_ns();
+                    if matches!(&next_ev, Event::TokenLogprobs { id: lid, .. } if *lid == id) {
+                        batch.push((next_ns, next_ev));
+                    } else {
+                        lookahead = Some((next_ns, next_ev));
+                    }
                 }
             }
             let wire_events: Vec<wire::TimedEvent> = batch
@@ -3391,15 +3526,8 @@ async fn run_compute_loop(
                     event: Some(ev.to_wire(RequestId(0)).0),
                 })
                 .collect();
-            let Some(formatted) = send_format(
-                &leader,
-                &recorder,
-                &conns,
-                conn_id,
-                session,
-                wire_events,
-            )
-            .await
+            let Some(formatted) =
+                send_format(&leader, &recorder, &conns, conn_id, session, wire_events).await
             else {
                 events.cancel();
                 conns.close_connection(conn_id);

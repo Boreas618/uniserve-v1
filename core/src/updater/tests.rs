@@ -204,9 +204,12 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                 "{:?}|{:?}|{:?}",
                 s.in_flight(),
                 s.ended_updates(),
-                s.active
-                    .as_ref()
-                    .map(|u| (&u.acknowledged, u.back, u.commit_asked, u.rollback_asked.is_some()))
+                s.active.as_ref().map(|u| (
+                    &u.acknowledged,
+                    u.back,
+                    u.commit_asked,
+                    u.rollback_asked.is_some()
+                ))
             )
         },
         |_| alphabet.clone(),
@@ -222,4 +225,110 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
     assert!(report.states > 3 && report.transitions > 10);
     assert!(ends.contains(&Stage::Committed));
     assert!(ends.contains(&Stage::Abandoned));
+}
+
+#[test]
+fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
+    let mut u = Updater::new();
+    u.record_epoch(
+        1,
+        EpochRecord {
+            status: EpochStatus::Serving,
+            modules: "base".to_owned(),
+            previous: None,
+            generation: Some(1),
+        },
+    );
+
+    // Prepare and switch both nodes into Trial.
+    for input in [
+        Input::Apply {
+            spec: gen_spec(),
+            now_ns: 10,
+        },
+        Input::Events {
+            events: vec![
+                EngineEvent::Report {
+                    host: "rank-0".to_owned(),
+                    launch: 4,
+                    report: EngineReport::Prepared {
+                        generation: 2,
+                        uncompared: Vec::new(),
+                    },
+                },
+                EngineEvent::Report {
+                    host: "rank-1".to_owned(),
+                    launch: 5,
+                    report: EngineReport::Prepared {
+                        generation: 2,
+                        uncompared: Vec::new(),
+                    },
+                },
+            ],
+            now_ns: 20,
+        },
+        Input::Events {
+            events: vec![
+                EngineEvent::Report {
+                    host: "rank-0".to_owned(),
+                    launch: 4,
+                    report: EngineReport::Switched { generation: 2 },
+                },
+                EngineEvent::Report {
+                    host: "rank-1".to_owned(),
+                    launch: 5,
+                    report: EngineReport::Switched { generation: 2 },
+                },
+            ],
+            now_ns: 30,
+        },
+    ] {
+        u.take(input);
+        let _ = drain(&mut u);
+        assert!(u.check().is_ok());
+    }
+    assert_eq!(u.stage_of(1), Some(Stage::Trial));
+
+    // Node 1 faults in Trial (triggering rollback across both nodes), node 0 rolls back,
+    // and node 1 exits instead of reporting RolledBack: the update must settle to RolledBack.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "rank-1".to_owned(),
+            launch: 5,
+            report: EngineReport::Fault(Failure::new(
+                FailureKind::Fault,
+                "batch failed".to_owned(),
+            )),
+        }],
+        now_ns: 40,
+    });
+    let _ = drain(&mut u);
+    assert!(u.check().is_ok());
+
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "rank-0".to_owned(),
+            launch: 4,
+            report: EngineReport::RolledBack {
+                reason: "rollback requested".to_owned(),
+            },
+        }],
+        now_ns: 50,
+    });
+    let _ = drain(&mut u);
+    assert!(u.check().is_ok());
+    assert_eq!(u.stage_of(1), Some(Stage::Switching));
+
+    u.take(Input::Events {
+        events: vec![EngineEvent::Exit {
+            host: "rank-1".to_owned(),
+            launch: 5,
+            status: "exit status: 1".to_owned(),
+            reason: "engine crashed".to_owned(),
+        }],
+        now_ns: 60,
+    });
+    let _ = drain(&mut u);
+    assert!(u.check().is_ok());
+    assert_eq!(u.stage_of(1), Some(Stage::RolledBack));
 }

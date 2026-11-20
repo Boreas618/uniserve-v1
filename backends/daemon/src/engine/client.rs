@@ -957,9 +957,7 @@ impl EngineClient {
                 )
                 .await
             }
-            EngineOp::FormatEvents { session, events } => {
-                self.format_events(session, events).await
-            }
+            EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
         }
     }
 
@@ -1668,6 +1666,21 @@ impl EventStream {
             None => self.finish(),
         }
         event
+    }
+
+    /// Receives the next event if one is already buffered in the stream channel without blocking.
+    pub fn try_recv(&mut self) -> Option<Event> {
+        match self.events.try_recv() {
+            Ok(event) => {
+                self.observe(&event);
+                Some(event)
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                self.finish();
+                None
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+        }
     }
 
     /// Polls the next event, registering `cx`'s waker; the same stream

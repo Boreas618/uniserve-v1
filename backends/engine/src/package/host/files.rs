@@ -469,11 +469,7 @@ pub(super) fn concatenated(
 }
 
 /// Constructs a CPU-resident [`Tensor`] of `shape` and `dtype` from raw little-endian `bytes`.
-pub(super) fn host_tensor(
-    shape: &[usize],
-    dtype: DType,
-    bytes: &[u8],
-) -> Result<Tensor, String> {
+pub(super) fn host_tensor(shape: &[usize], dtype: DType, bytes: &[u8]) -> Result<Tensor, String> {
     let count: usize = shape.iter().product();
     let expected = count
         * dtype

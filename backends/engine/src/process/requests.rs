@@ -447,35 +447,63 @@ impl MainProcess {
     /// dropped. Either way the scheduler gets the credit once, and the new consumer, which counts
     /// its reports from `from`, never waits on credit that only the dropped report would return.
     fn take_over(&mut self, front: usize, local: RequestId, id: RequestId, from: u64) {
-        let Some(stream) = self.streams.get_mut(&id) else {
-            // A request that ended before its takeover, or a front that named another identity:
-            // only the log can say which.
-            tracing::warn!(
-                request = id.0,
-                front,
-                from,
-                "a takeover names no request in flight"
-            );
-            return;
-        };
-        match stream.replay(from) {
-            Ok(replay) => {
-                let (previous, scheduler, taken) = stream.rebind(front, local, from);
-                self.named.remove(&previous);
-                self.named.insert((front, local), id);
-                for (mut event, media) in replay {
-                    // The journal holds the events as the previous front read them.
-                    event.request = local.0;
-                    self.send(front, from_engine::Kind::Event(event), media.as_ref());
+        if let Some(stream) = self.streams.get_mut(&id) {
+            match stream.replay(from) {
+                Ok(replay) => {
+                    let (previous, scheduler, taken) = stream.rebind(front, local, from);
+                    self.named.remove(&previous);
+                    self.named.insert((front, local), id);
+                    for (mut event, media) in replay {
+                        // The journal holds the events as the previous front read them.
+                        event.request = local.0;
+                        self.send(front, from_engine::Kind::Event(event), media.as_ref());
+                    }
+                    self.return_credit(id, scheduler, taken);
+                    tracing::info!(request = id.0, front, from, "a request was taken over");
                 }
-                self.return_credit(id, scheduler, taken);
-                tracing::info!(request = id.0, front, from, "a request was taken over");
+                Err(refusal) => {
+                    tracing::error!(request = id.0, front, from, %refusal, "a takeover was refused");
+                    self.reject(front, local.0, RejectionKind::Overloaded, refusal);
+                }
             }
-            Err(refusal) => {
-                tracing::error!(request = id.0, front, from, %refusal, "a takeover was refused");
-                self.reject(front, local.0, RejectionKind::Overloaded, refusal);
-            }
+            return;
         }
+
+        // The request may have emitted its terminal event while the previous daemon front was
+        // mid-execve; replay any unconsumed tail (including `Finished`) from the retained journal
+        // without removing it, so a rollback execve can also take over from the same cursor.
+        if let Some(stream) = self.finished.get(&id) {
+            match stream.replay(from) {
+                Ok(replay) => {
+                    let replayed = replay.len();
+                    for (mut event, media) in replay {
+                        event.request = local.0;
+                        self.send(front, from_engine::Kind::Event(event), media.as_ref());
+                    }
+                    tracing::info!(
+                        request = id.0,
+                        front,
+                        from,
+                        replayed,
+                        "a completed request was taken over"
+                    );
+                }
+                Err(refusal) => {
+                    tracing::error!(request = id.0, front, from, %refusal, "a takeover was refused");
+                    self.reject(front, local.0, RejectionKind::Overloaded, refusal);
+                }
+            }
+            return;
+        }
+
+        // A request that aged out before its takeover, or a front that named another identity:
+        // only the log can say which.
+        tracing::warn!(
+            request = id.0,
+            front,
+            from,
+            "a takeover names no request in flight"
+        );
     }
 
     /// The events of one output of a scheduler (`Output::Events`), in order: each written to its
@@ -503,7 +531,16 @@ impl MainProcess {
             let front = stream.front();
             if terminal {
                 let local = stream.local();
-                self.streams.remove(&id);
+                if let Some(done) = self.streams.remove(&id) {
+                    const FINISHED_JOURNAL_CAP: usize = 4096;
+                    self.finished.insert(id, done);
+                    self.finished_order.push_back(id);
+                    while self.finished_order.len() > FINISHED_JOURNAL_CAP {
+                        if let Some(oldest) = self.finished_order.pop_front() {
+                            self.finished.remove(&oldest);
+                        }
+                    }
+                }
                 self.named.remove(&(front, local));
             }
             self.queue(front, from_engine::Kind::Event(event), media.as_ref());
@@ -552,7 +589,9 @@ impl MainProcess {
 
     /// Lazily binds and caches the checkpoint's [`super::video::VideoEngine`] once the engine has
     /// started a video model and reported its denoiser description.
-    pub(super) fn video_engine(&mut self) -> Option<Result<Arc<super::video::VideoEngine>, String>> {
+    pub(super) fn video_engine(
+        &mut self,
+    ) -> Option<Result<Arc<super::video::VideoEngine>, String>> {
         let denoiser = self
             .engine
             .as_ref()

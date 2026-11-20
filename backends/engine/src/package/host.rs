@@ -98,7 +98,10 @@ pub(super) fn rebind_slot(
 }
 
 /// Takes a [`Slot`] payload out of `handles`.
-pub(super) fn take_slot(handles: &mut Handles<ObjectEntry>, handle: Handle) -> Result<Slot, String> {
+pub(super) fn take_slot(
+    handles: &mut Handles<ObjectEntry>,
+    handle: Handle,
+) -> Result<Slot, String> {
     handles
         .take(handle, Objects::TENSOR_INTERFACE)
         .map_err(|fault| fault.to_string())?
@@ -157,7 +160,9 @@ impl<'de> serde::Deserialize<'de> for StepArgs {
                         len += 1;
                     } else {
                         let mut vec = Vec::with_capacity(
-                            seq.size_hint().unwrap_or(0).saturating_add(INLINE_STEP_ARGS + 1),
+                            seq.size_hint()
+                                .unwrap_or(0)
+                                .saturating_add(INLINE_STEP_ARGS + 1),
                         );
                         vec.extend_from_slice(&values);
                         vec.push(item);
@@ -256,7 +261,21 @@ fn visit_step_tensors_borrows(
             }
         }
         "gated_delta_rule" => {
-            if let [query, key, value, a, b, a_log, dt_bias, _, past, present, _, out] = args {
+            if let [
+                query,
+                key,
+                value,
+                a,
+                b,
+                a_log,
+                dt_bias,
+                _,
+                past,
+                present,
+                _,
+                out,
+            ] = args
+            {
                 for &arg in [query, key, value, a, b, a_log, dt_bias, past] {
                     record(arg, Access::Read)?;
                 }
@@ -566,7 +585,10 @@ impl StoredRead {
 /// of `Model::open`, or an encoded expert/projection weight.
 #[derive(Clone, Debug)]
 pub(super) enum Slot {
-    Declared { shape: Vec<usize>, dtype: DType },
+    Declared {
+        shape: Vec<usize>,
+        dtype: DType,
+    },
     Bound(Tensor),
     /// A checkpoint tensor read during `Model::open` that has not yet been loaded onto the
     /// device: a cast of it loads the target dtype directly into retained storage without
@@ -1003,23 +1025,37 @@ impl TensorHost {
     }
 
     /// Materializes expert slot-map constants for routed models during `open`.
-    pub(crate) fn hold_experts(&mut self, counts: &BTreeSet<usize>) -> Result<(), String> {
+    ///
+    /// Every routed block declared in `routed_blocks` always materializes its own block-scoped
+    /// constant (`expert_slots/<block>`, identity when unpermuted) so a live `moe_config.expert_order`
+    /// hot-update produces the exact same weight count and 1-to-1 pairing as the served model and
+    /// rebinds the permuted slot map in place at the graph-captured address.
+    pub(crate) fn hold_experts(
+        &mut self,
+        counts: &BTreeSet<usize>,
+        routed_blocks: &BTreeMap<String, u32>,
+    ) -> Result<(), String> {
         if self.files.load_format() == "dummy" || self.loader.is_none() {
             return Ok(());
         }
         let identity = counts
             .iter()
             .map(|&experts| (expert_slots(experts), (0..experts as u32).collect()));
-        let ordered = self.order.iter().map(|(block, order)| {
-            let mut slots = vec![0u32; order.len()];
-            for (slot, expert) in order.iter().enumerate() {
-                if let Some(held) = slots.get_mut(*expert as usize) {
-                    *held = slot as u32;
+        let per_block = routed_blocks.iter().map(|(block, &count)| {
+            let slots = if let Some(order) = self.order.get(block) {
+                let mut slots = vec![0u32; order.len()];
+                for (slot, expert) in order.iter().enumerate() {
+                    if let Some(held) = slots.get_mut(*expert as usize) {
+                        *held = slot as u32;
+                    }
                 }
-            }
+                slots
+            } else {
+                (0..count).collect()
+            };
             (ordered_slots(block), slots)
         });
-        let maps: Vec<(String, Vec<u32>)> = identity.chain(ordered).collect();
+        let maps: Vec<(String, Vec<u32>)> = identity.chain(per_block).collect();
         for (name, slots) in maps {
             self.opened(name.clone(), |loader| {
                 let order = Tensor::new(slots.as_slice(), &tensor::Device::Cpu)
@@ -1240,7 +1276,10 @@ impl TensorHost {
             let tensor = self.load_stored(&read, &shape, None)?;
             self.stored_handles.remove(&handle);
             handles
-                .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(tensor.clone()))))
+                .replace_object(
+                    handle,
+                    ObjectEntry::Payload(Box::new(Slot::Bound(tensor.clone()))),
+                )
                 .map_err(|fault| fault.to_string())?;
             return Ok(tensor);
         }
@@ -1380,9 +1419,8 @@ impl TensorHost {
             .iter()
             .zip(contexts)
             .map(|(name, (past, present))| {
-                let past = past.map_or(0, |tensor| {
-                    self.lend(handles, tensor.clone(), Access::Read)
-                });
+                let past =
+                    past.map_or(0, |tensor| self.lend(handles, tensor.clone(), Access::Read));
                 let present = present.map_or(0, |tensor| {
                     self.lend(handles, tensor.clone(), Access::Write)
                 });
@@ -2036,10 +2074,7 @@ mod tests {
             }
 
             fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
-                self.writable
-                    .lock()
-                    .unwrap()
-                    .push(key.tensors.join(","));
+                self.writable.lock().unwrap().push(key.tensors.join(","));
                 Ok(Tensor::zeros(shape.clone(), key.dtype, &Device::Cpu)?)
             }
         }
@@ -2049,10 +2084,7 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        let keep_bytes: Vec<u8> = [5.0f32, 6.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let keep_bytes: Vec<u8> = [5.0f32, 6.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let tensors = BTreeMap::from([
             (
                 "cast.weight".to_owned(),
@@ -2083,7 +2115,11 @@ mod tests {
             .checkpoint_tensor(&mut handles, "cast.weight", 0, Split::WHOLE)
             .unwrap();
         let cast_out = host
-            .tensor_temporary(&mut handles, &[2, 2], abi::dtype_code(uniserve::tensor::DType::F16))
+            .tensor_temporary(
+                &mut handles,
+                &[2, 2],
+                abi::dtype_code(uniserve::tensor::DType::F16),
+            )
             .unwrap();
         let handled = host
             .step_tensors(
@@ -2109,7 +2145,11 @@ mod tests {
         host.release_stored(reshaped_raw);
         handles.release(reshaped_raw);
         let reshaped_out = host
-            .tensor_temporary(&mut handles, &[2, 2], abi::dtype_code(uniserve::tensor::DType::F16))
+            .tensor_temporary(
+                &mut handles,
+                &[2, 2],
+                abi::dtype_code(uniserve::tensor::DType::F16),
+            )
             .unwrap();
         let handled = host
             .step_tensors(
@@ -2135,7 +2175,10 @@ mod tests {
 
         assert_eq!(host.tensor(&handles, cast_out).unwrap().dtype(), DType::F16);
         assert_eq!(host.tensor(&handles, reshaped_out).unwrap().dims(), [2, 2]);
-        assert_eq!(host.tensor(&handles, reshaped_out).unwrap().dtype(), DType::F16);
+        assert_eq!(
+            host.tensor(&handles, reshaped_out).unwrap().dtype(),
+            DType::F16
+        );
         assert_eq!(host.tensor(&handles, keep).unwrap().dtype(), DType::F32);
 
         // Zero process-private writable tables allocated, and only converted F16 weights
@@ -2152,10 +2195,8 @@ mod tests {
         );
 
         // Reopen without a loader replays cast and uncast reads from cached extents + opened map.
-        let mut reopened = TensorHost::reopened(
-            Files::at(PathBuf::from("/nonexistent")),
-            host.take_opened(),
-        );
+        let mut reopened =
+            TensorHost::reopened(Files::at(PathBuf::from("/nonexistent")), host.take_opened());
         let mut reopen_handles = Handles::new();
         let r_src = reopened
             .checkpoint_tensor(&mut reopen_handles, "cast.weight", 0, Split::WHOLE)

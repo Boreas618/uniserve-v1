@@ -24,7 +24,7 @@ use crate::memory::buffers::UNIT_BYTES;
 use crate::memory::encoders;
 use proto::config::EngineArgs;
 use proto::request::GenerationLimits;
-use storage::runtime::{GroupId, Open, Medium};
+use storage::runtime::{GroupId, Medium, Open};
 
 use super::{Engine, FIRST_GENERATION, lowered, start};
 use crate::memory::client::{StorageClient, StorageLaunch};
@@ -509,7 +509,10 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
         let regions = &open.groups[0].regions[class];
         assert_eq!(regions.len(), 1);
         let region = &open.regions[usize::from(regions[0])];
-        assert_eq!((region.tier, region.part_bytes), (Medium::Device, UNIT_BYTES));
+        assert_eq!(
+            (region.tier, region.part_bytes),
+            (Medium::Device, UNIT_BYTES)
+        );
         let largest = 32 * u64::from(feature_bytes);
         assert_eq!(u64::from(region.units), 8 * largest.div_ceil(UNIT_BYTES));
     }

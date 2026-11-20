@@ -16,8 +16,8 @@ use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, Waker, add_stamp};
 use super::queue::{Entry, Queue};
 use super::{
-    COUNT_PERIOD, Counters, Error, Fault, Job, MODEL_FORWARD, Reshape, Result, Sequences, Started,
-    admitted, alone, empty, forwards,
+    COUNT_PERIOD, Counters, Error, Fault, Job, MODEL_FORWARD, PassGate, PassGuard, Reshape, Result,
+    Sequences, Started, admitted, alone, empty, forwards,
 };
 use crate::batch::{Batch, BatchOutput};
 use crate::memory::tables::{BlockCopy, BlockTables};
@@ -76,6 +76,9 @@ pub(super) struct Thread {
     /// The numbered jobs the rank launched that have not ended: a job of several turns ends with
     /// its last, after later jobs; a failed job ends once the device has passed it.
     open: BTreeSet<u64>,
+    /// Gates for earlier subset-dispatched local jobs (such as `encode_image` on a sibling TP
+    /// rank) that this worker passed; drained before entering any subsequent collective batch.
+    pending_passes: Vec<PassGate>,
 }
 
 impl Thread {
@@ -120,6 +123,7 @@ impl Thread {
             rank,
             launched: 0,
             open: BTreeSet::new(),
+            pending_passes: Vec::new(),
         }
     }
 
@@ -322,7 +326,7 @@ impl Thread {
         let (sequence, first) = match &job {
             Job::Execute { sequence, .. } => (*sequence, true),
             Job::Resume { sequence, .. } => (Some(*sequence), false),
-            Job::Pass(sequence) => (Some(*sequence), true),
+            Job::Pass { sequence, .. } => (Some(*sequence), true),
             Job::Shadow { sequence, .. } => (Some(*sequence), true),
             _ => (None, false),
         };
@@ -387,12 +391,17 @@ impl Thread {
         let done = ControlFlow::Break((BatchOutput::default(), Vec::new()));
 
         match job {
-            Job::Execute { batch, sequence } => self.execute(batch, sequence, queued),
+            Job::Execute {
+                batch,
+                sequence,
+                guard,
+            } => self.execute(batch, sequence, queued, guard),
             Job::Resume {
                 batch,
                 sequence,
                 copies,
                 queued,
+                guard: _guard,
             } => {
                 let index = self.runner_of(&batch.function)?;
                 let output = self.runners[index].execute(&batch, &self.tables);
@@ -400,8 +409,16 @@ impl Thread {
                     self.ended(&batch, sequence, output, copies, queued)?,
                 ))
             }
-            Job::Pass(_) => Ok(done),
+            Job::Pass { wait, .. } => {
+                if let Some(gate) = wait {
+                    self.pending_passes.push(gate);
+                }
+                Ok(done)
+            }
             Job::Shadow { batch, .. } => {
+                for gate in self.pending_passes.drain(..) {
+                    gate.wait();
+                }
                 self.shadow(&batch)?;
                 Ok(done)
             }
@@ -486,13 +503,24 @@ impl Thread {
         batch: Arc<Batch>,
         sequence: Option<u64>,
         queued: Duration,
+        guard: Option<PassGuard>,
     ) -> Result<ControlFlow<(BatchOutput, Vec<Request>), Job>> {
         let index = self.runner_of(&batch.function)?;
         let step = batch.id.0;
         let queued = (queued, Instant::now());
+        let is_alone = alone(&batch)?.is_some();
+
+        // Wait for any earlier subset-dispatched local jobs (such as `encode_image` on a sibling
+        // TP rank) to finish before entering a collective step, preventing cross-GPU collective
+        // kernels from spinning while a sibling rank holds CUDA driver alloc/load/copy locks.
+        if !is_alone && !empty(&batch) && !self.pending_passes.is_empty() {
+            for gate in self.pending_passes.drain(..) {
+                gate.wait();
+            }
+        }
 
         self.write_tables()?;
-        let copies = if sequence.is_some() && alone(&batch)?.is_none() {
+        let copies = if sequence.is_some() && !is_alone {
             self.start_copies(index, batch.copy_budget)
         } else {
             (Vec::new(), Vec::new())
@@ -524,6 +552,7 @@ impl Thread {
                         sequence,
                         copies,
                         queued,
+                        guard,
                     }));
                 }
                 Err(error) => return Err(self.failed(error, Some(sequence), copies.0)),
@@ -531,13 +560,15 @@ impl Thread {
         }
 
         let output = self.runners[index].execute(&batch, &self.tables);
-        Ok(ControlFlow::Break(self.ended(
+        let result = self.ended(
             &batch,
             sequence.unwrap_or(self.launched),
             output,
             copies,
             queued,
-        )?))
+        )?;
+        drop(guard);
+        Ok(ControlFlow::Break(result))
     }
 
     /// Ends `batch`, numbered `sequence`, whose runner returned `output`, with `copies`, the

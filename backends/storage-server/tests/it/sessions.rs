@@ -18,8 +18,8 @@ use ::storage::protocol::{
     BlockState, ErrorKind, Listing, PageLayout, UnitLayout, UnitRun, Waiting, planes,
 };
 use ::storage::runtime::{
-    Cause, Class, Completion, Group, GroupId, Lender, Open, Opened, OwnerId, Region, Registers,
-    Request, RequestId, Medium, VERSIONS,
+    Cause, Class, Completion, Group, GroupId, Lender, Medium, Open, Opened, OwnerId, Region,
+    Registers, Request, RequestId, VERSIONS,
 };
 use ::storage::{
     Claim, Claimant, Client, Interest, Key, Location, Mode, QueueDescriptors, QueuePair, Role,
@@ -75,8 +75,20 @@ pub(crate) fn layout(epoch: u64) -> Open {
         trial: false,
         regions: vec![
             region("units", Medium::Device, (64, 32), 1, 8),
-            region(&format!("prefill rows {epoch}"), Medium::Device, (8, 8), 1, 2),
-            region(&format!("decode rows {epoch}"), Medium::Device, (8, 8), 1, 2),
+            region(
+                &format!("prefill rows {epoch}"),
+                Medium::Device,
+                (8, 8),
+                1,
+                2,
+            ),
+            region(
+                &format!("decode rows {epoch}"),
+                Medium::Device,
+                (8, 8),
+                1,
+                2,
+            ),
             region("host", Medium::Host, (32, 16), 0, 4),
         ],
         classes: vec![Class {
@@ -972,6 +984,39 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
             );
         }
     }
+}
+
+#[test]
+fn an_expired_lend_publishes_reclaimed_slot_capacity_without_further_requests() {
+    let server = Running::with_children(None);
+    let mut engine = engine_head(&server.socket, 0);
+    let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
+    let slots = opened.regions[1].0;
+    let mut prefill = Scheduler::all(&opened, descriptors).remove(0);
+    prefill.await_capacity(slots, (2, 0, 0));
+
+    for owner in [OwnerId(1), OwnerId(2)] {
+        assert!(matches!(
+            prefill.ask(Request::Attach {
+                owner,
+                group: PREFILL,
+            }),
+            Completion::Attached { .. }
+        ));
+        assert_eq!(
+            prefill.ask(Request::Lend {
+                owner,
+                lease: 50_000_000,
+                after: Vec::new(),
+            }),
+            Completion::Done
+        );
+    }
+    prefill.await_capacity(slots, (0, 0, 0));
+
+    // When the 50ms leases expire in `BufferPool::tick` with no further scheduler traffic,
+    // the polling loop must still publish the reclaimed slots and wake the waiting scheduler.
+    prefill.await_capacity(slots, (2, 0, 0));
 }
 
 #[test]

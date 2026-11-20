@@ -7,10 +7,10 @@ use std::time::Instant;
 use proto::config::SchedulerConfig;
 use proto::request::RequestId;
 use storage::Key;
-use storage::runtime::{self, Completion, GroupId, OwnerId, Medium};
+use storage::runtime::{self, Completion, GroupId, Medium, OwnerId};
 
-use crate::batch::cache::LIVE;
 use crate::batch::Batch;
+use crate::batch::cache::LIVE;
 use crate::scheduler::types::{monotonic_nanos, span};
 use crate::scheduler::{Blocks, Budget, Request, RequestStatus, WorkerGroup};
 
@@ -423,17 +423,22 @@ pub(crate) fn settled(request: &Request, groups: &[WorkerGroup], budget: &Budget
     let hit = request.num_cached_tokens;
     let end = hit.saturating_add(first_chunk(request, hit, budget));
     let interval = state_shape(request, groups).map_or(1, |(_, _, interval)| interval);
-    let shapes = shapes(request, groups).iter().zip(&request.blocks);
+    let group_shapes = shapes(request, groups);
+    if request.blocks.len() < group_shapes.len() {
+        return false;
+    }
+    let shapes = group_shapes.iter().zip(&request.blocks);
     shapes
         .filter(|((kind, _), _)| !kind.is_optional())
         .all(|(&(kind, block), blocks)| {
             let range = needed(kind, block, hit);
             let read = if kind.is_overwrite()
                 && whole_lend(request) == Some(hit)
-                && !hit.is_multiple_of(block)
+                && (!hit.is_multiple_of(block) || !keyed(request))
             {
-                // A handoff's continuation from inside a block reads the checkpoint its import
-                // brought, of the state after the lend's tokens: the table's base, its own.
+                // A handoff's continuation reads the checkpoint its import brought, of the state
+                // after the lend's tokens: committed under its key only for keyed prompts at a
+                // block boundary, and the request's own otherwise.
                 (blocks.first..blocks.end).contains(&state_position(hit, block))
             } else {
                 range.is_empty() || (blocks.first <= range.start && range.end <= blocks.shared)

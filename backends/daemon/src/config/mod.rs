@@ -838,6 +838,11 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
             devices.len()
         );
     }
+    anyhow::ensure!(
+        !(config.moe_config.expert_parallel && config.speculative_config.num_draft_tokens > 0),
+        "`moe_config.expert_parallel` cannot be combined with `speculative_config.num_draft_tokens > 0`: \
+         expert-parallel transport buffers do not yet support speculative verification and drafting"
+    );
     // Each rank grants itself this share of every device's total
     // storage, so any finite value in (0, 1] is meaningful.
     anyhow::ensure!(

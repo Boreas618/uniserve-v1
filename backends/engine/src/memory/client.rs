@@ -50,8 +50,8 @@ use platform::{DeviceId, Protection};
 use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use service::lock;
-use storage::protocol::{Sharing, ErrorKind, TensorListing, Tensors, UnitRun};
-use storage::runtime::{GroupId, Open, Opened, Segments, Medium};
+use storage::protocol::{ErrorKind, Sharing, TensorListing, Tensors, UnitRun};
+use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 use storage::{
     Claim, Client, HostStorage, Item, Key, Location, Mode, QueuePair, Quota, Role, Scope, Segment,
     StorageRecord, TensorRecord,
@@ -268,6 +268,21 @@ impl StorageClient {
     ) -> Result<u64> {
         let scope = self.rank_scope()?;
         division::unreserved(quota, scope, self.epoch, kept, process, free)
+    }
+
+    /// Absolute room (`Room::quota` and `Room::free`) required for [`Self::unreserved`] to reach
+    /// `target` (`division::room_needed`).
+    pub(crate) fn room_needed(
+        &self,
+        quota: &Quota,
+        kept: u64,
+        process: u64,
+        target: u64,
+    ) -> Result<u64> {
+        let scope = self.rank_scope()?;
+        Ok(division::room_needed(
+            quota, scope, self.epoch, kept, process, target,
+        ))
     }
 
     /// Whether this rank's scope already holds a reservation for its epoch in `quota`.

@@ -7,7 +7,14 @@ impl StepRunner {
     /// [`Runner::execute`] but waiting for the copies the batch took.
     fn serve(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
         if let Some(vision) = &self.vision {
-            return vision.serve(self, &self.model, &self.graphs, self.stream.as_ref(), batch, tables);
+            return vision.serve(
+                self,
+                &self.model,
+                &self.graphs,
+                self.stream.as_ref(),
+                batch,
+                tables,
+            );
         }
         let started = Instant::now();
 
@@ -77,7 +84,11 @@ impl StepRunner {
         // whichever drafter's graph the runner named.
         let drafter = match &self.speculation {
             Some(_) => {
-                let drafter = Bucket::draft(base.rows, base.tokens);
+                let drafter = if base.is_verify() {
+                    Bucket::draft_verify(base.rows, base.tokens)
+                } else {
+                    Bucket::draft(base.rows, base.tokens)
+                };
                 let eager = matches!(self.drafting.take(), Some(Decision::Execute));
                 if !eager && self.graphs.select(|held| *held == drafter).is_none() {
                     return Err(Error::State(
@@ -377,8 +388,8 @@ impl Forward for StepRunner {
             Some(regions) => Some(regions.exchange(bucket.capacity)?),
             None => None,
         };
-        let joins = bucket.is_expert_join()
-            || self.regions.as_ref().is_some_and(Regions::experts_only);
+        let joins =
+            bucket.is_expert_join() || self.regions.as_ref().is_some_and(Regions::experts_only);
         if joins {
             let exchange = exchange.ok_or_else(|| {
                 Error::Invariant(format!(
@@ -693,11 +704,43 @@ impl Forward for StepRunner {
                 self.config.slots,
                 vocabulary,
                 &idle,
-                &speculation::token_rows(&idle),
+                &speculation::token_rows(&idle, self.layout.drafts()),
                 bucket,
                 &[],
                 columns,
             )?;
+            return self.idle_state(bucket, columns);
+        }
+
+        if bucket.is_verify_draft() {
+            let verify_bucket = Bucket::verify(bucket.rows, self.config.drafts, true);
+            let idle = speculation::idle_verification(
+                &verify_bucket,
+                self.config.drafts,
+                page_size,
+                max_kv_len,
+            );
+            speculation::fill_verification(
+                &self.layout,
+                self.config.slots,
+                vocabulary,
+                &idle,
+                &speculation::token_rows(&idle, self.layout.drafts()),
+                &verify_bucket,
+                &[],
+                columns,
+            )?;
+            if let Some(speculation) = &self.speculation {
+                speculation::fill_drafter(
+                    &self.layout,
+                    &speculation.pool,
+                    vocabulary,
+                    &idle,
+                    &[],
+                    bucket,
+                    columns,
+                )?;
+            }
             return self.idle_state(bucket, columns);
         }
 
@@ -1285,10 +1328,9 @@ impl Runner for StepRunner {
                 .iter()
                 .filter(|copy| {
                     !copy.runs.is_empty()
-                        && copy
-                            .runs
-                            .iter()
-                            .all(|(from, to)| vision.memory.holds(from.0) && vision.memory.holds(to.0))
+                        && copy.runs.iter().all(|(from, to)| {
+                            vision.memory.holds(from.0) && vision.memory.holds(to.0)
+                        })
                 })
                 .cloned()
                 .collect();
@@ -1335,7 +1377,10 @@ impl Runner for StepRunner {
 
 /// The buckets a runner of `config` states outside an expert union, and the layout of its
 /// input tensors.
-pub(super) fn stated(config: &StepConfig, model: &crate::package::PackageModel) -> Result<(Buckets, Layout)> {
+pub(super) fn stated(
+    config: &StepConfig,
+    model: &crate::package::PackageModel,
+) -> Result<(Buckets, Layout)> {
     let buckets = config.buckets.with_drafts(config.drafts);
     let history = model.token_history().map_or(0, |history| history.width);
 
@@ -1456,7 +1501,10 @@ pub(super) fn check_cache(
 /// `[frames, frame_elements]` of the field's element type over at least one state of the field:
 /// a forward addresses a block's state by an id no kernel bounds. A model that keeps no state
 /// is lent none.
-pub(super) fn check_state(model: &crate::package::PackageModel, state: Option<&StateViews>) -> Result<()> {
+pub(super) fn check_state(
+    model: &crate::package::PackageModel,
+    state: Option<&StateViews>,
+) -> Result<()> {
     let layers = state_layers(&model.contexts());
     let views = match (layers.is_empty(), state) {
         (true, None) => return Ok(()),
@@ -1510,7 +1558,10 @@ pub(super) fn check_state(model: &crate::package::PackageModel, state: Option<&S
 
 /// Refuses `draft`, a draft cache a runner of `model` verifies over, when it is not the
 /// drafter's layers: a model that loaded no drafter reads none.
-pub(super) fn check_draft_cache(model: &crate::package::PackageModel, draft: &Blocks) -> Result<()> {
+pub(super) fn check_draft_cache(
+    model: &crate::package::PackageModel,
+    draft: &Blocks,
+) -> Result<()> {
     let layers = model
         .has_drafter()
         .then(|| context::draft_pages(&model.contexts()))

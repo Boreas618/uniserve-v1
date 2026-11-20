@@ -1290,9 +1290,7 @@ impl ModelRunner {
                 phases
                     .iter()
                     .filter(|phase| host_phase(**phase))
-                    .map(|phase| {
-                        Bucket::host(phase.name(), *phase == Phase::VideoEncode).shape()
-                    }),
+                    .map(|phase| Bucket::host(phase.name(), *phase == Phase::VideoEncode).shape()),
             );
         for shape in shapes {
             let stated = phases.iter().any(|phase| {

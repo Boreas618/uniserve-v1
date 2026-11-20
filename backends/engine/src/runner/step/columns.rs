@@ -163,17 +163,17 @@
 use std::ops::Range;
 
 use crate::batch::philox::DrawAddress;
-use std::borrow::Cow;
 use crate::batch::{Columns, Row, Rows};
 use nn::NO_SLOT;
 use proto::module::commit::{COMMIT_FIELDS, column};
 use proto::module::sampler::PARAMETER_COLUMNS;
+use std::borrow::Cow;
 use tensor::DType;
 
+use crate::batch::columns;
 use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
-use crate::batch::columns;
 use ops::allocator::ALIGNMENT;
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 
@@ -897,12 +897,7 @@ pub(crate) fn fill(
 
     let masks = {
         let adj = layout.slice_mut::<u32>(block, Column::Adjustments, 2 * bucket_rows)?;
-        columns::write_adjustments(
-            &columns.biased,
-            &columns.banned,
-            vocabulary,
-            adj,
-        )?
+        columns::write_adjustments(&columns.biased, &columns.banned, vocabulary, adj)?
     };
 
     {
@@ -1081,10 +1076,12 @@ pub(crate) fn fill_state(
                     .get(at)
                     .map_or(0, |at| (*at).max(0) as usize)
             };
-            let (first, last) = (offset(row), offset(row + 1).min(bucket_tokens));
-            for (ahead, token) in (first..last).enumerate() {
+            let stride_q = bucket_tokens / bucket_rows.max(1);
+            let slot_base = index * stride_q;
+            let (first, last) = (offset(row), offset(row + 1).min(rows.tokens()));
+            for ahead in 0..last.saturating_sub(first).min(stride_q) {
                 let position = crate::batch::cache::LIVE + 1 + ahead as u32;
-                token_blocks[token] = writable(slot, position, "verification's block")?;
+                token_blocks[slot_base + ahead] = writable(slot, position, "verification's block")?;
             }
         }
     }

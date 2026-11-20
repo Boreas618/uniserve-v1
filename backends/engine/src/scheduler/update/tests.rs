@@ -498,9 +498,7 @@ fn an_output_of_other_calls_than_its_batch_stops_the_scheduler() {
         timing: TimingCounters::default(),
         forward_stats: None,
     };
-    bench
-        .scheduler
-        .update(batch("decode", 3, 1), Ok(output));
+    bench.scheduler.update(batch("decode", 3, 1), Ok(output));
     assert!(
         outputs
             .try_iter()
@@ -952,7 +950,10 @@ fn outputs_are_counted_in_call_order() {
     let request = bench.scheduler.requests.get_mut(&ID).unwrap();
     super::complete(request, "encode_image", 1);
     super::complete(request, "encode_image", 2);
-    assert_eq!(request.completed.get("encode_image").copied().unwrap_or(0), 0);
+    assert_eq!(
+        request.completed.get("encode_image").copied().unwrap_or(0),
+        0
+    );
     super::complete(request, "encode_image", 0);
     assert_eq!(request.completed.get("encode_image").copied(), Some(3));
     assert!(request.early.is_empty());

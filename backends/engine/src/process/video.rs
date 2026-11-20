@@ -317,14 +317,13 @@ impl VideoEngine {
             message: format!("invalid processed conditions: {reason}"),
             param: None,
         })?;
-        let enc_inputs = encoder_inputs(&conditions, &input.prompt_token_ids, &[]).map_err(
-            |error| Failure {
+        let enc_inputs =
+            encoder_inputs(&conditions, &input.prompt_token_ids, &[]).map_err(|error| Failure {
                 status: 500,
                 code: "server_error".to_owned(),
                 message: format!("digesting video encoder inputs failed: {error}"),
                 param: None,
-            },
-        )?;
+            })?;
 
         let diffusion = DiffusionRequest {
             trace: 0,
@@ -535,7 +534,8 @@ pub(crate) fn lower_video_request_fallback(
                     format!("{frames} is not a legal frame count (must satisfy 17n + 5 >= 22)"),
                 ));
             }
-            let max_frames = FRAMES.align_up(processing::requested_frames(max_seconds, default_fps));
+            let max_frames =
+                FRAMES.align_up(processing::requested_frames(max_seconds, default_fps));
             if frames > max_frames {
                 return Err(invalid(
                     Some("num_frames"),
@@ -569,12 +569,13 @@ pub(crate) fn lower_video_request_fallback(
         prompt_tokens: u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX),
         vision_spans: Vec::new(),
     };
-    let enc_inputs = encoder_inputs(&conditions, &prompt_token_ids, &[]).map_err(|error| Failure {
-        status: 500,
-        code: "server_error".to_owned(),
-        message: format!("digesting video encoder inputs failed: {error}"),
-        param: None,
-    })?;
+    let enc_inputs =
+        encoder_inputs(&conditions, &prompt_token_ids, &[]).map_err(|error| Failure {
+            status: 500,
+            code: "server_error".to_owned(),
+            message: format!("digesting video encoder inputs failed: {error}"),
+            param: None,
+        })?;
     let video_units = FRAMES.units(num_frames).max(1);
     let diffusion = DiffusionRequest {
         request_id: RequestId(0),
@@ -680,10 +681,7 @@ fn input_error_to_failure(error: InputError) -> Failure {
 }
 
 /// Parses a JSON or `multipart/form-data` body into a validated [`VideoGenerationRequest`].
-fn parse_video_request(
-    content_type: &str,
-    body: &[u8],
-) -> Result<VideoGenerationRequest, Failure> {
+fn parse_video_request(content_type: &str, body: &[u8]) -> Result<VideoGenerationRequest, Failure> {
     let invalid = |message: String| Failure {
         status: 400,
         code: "invalid_request_error".to_owned(),
@@ -762,7 +760,10 @@ fn parse_size(raw: &str) -> Result<Resolution, InputError> {
             format!("size must be WxH positive integers, got {raw:?}"),
         )
     };
-    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X')).ok_or_else(invalid)?;
+    let (w, h) = raw
+        .split_once('x')
+        .or_else(|| raw.split_once('X'))
+        .ok_or_else(invalid)?;
     let width: u32 = w.trim().parse().map_err(|_| invalid())?;
     let height: u32 = h.trim().parse().map_err(|_| invalid())?;
     if width == 0 || height == 0 {
@@ -785,7 +786,10 @@ pub(crate) fn encoder_inputs(
     prompt_token_ids: &[u32],
     contents: &[[u8; 32]],
 ) -> Result<EncoderInputs, serde_json::Error> {
-    fn condition_key(condition: &Condition, content: &[u8; 32]) -> Result<[u8; 32], serde_json::Error> {
+    fn condition_key(
+        condition: &Condition,
+        content: &[u8; 32],
+    ) -> Result<[u8; 32], serde_json::Error> {
         #[derive(Serialize)]
         struct ConditionInputs<'a> {
             role: &'a ConditionRole,
@@ -1042,6 +1046,10 @@ mod tests {
     fn queued_job_seconds_preserves_generated_duration_precision() {
         let job = build_queued_job("FastH3".to_owned(), 1344, 768, 124, 24, 8);
         let parsed: f64 = job.seconds.parse().expect("numeric seconds string");
-        assert!((parsed - (124.0 / 24.0)).abs() < 1e-9, "got {}", job.seconds);
+        assert!(
+            (parsed - (124.0 / 24.0)).abs() < 1e-9,
+            "got {}",
+            job.seconds
+        );
     }
 }
