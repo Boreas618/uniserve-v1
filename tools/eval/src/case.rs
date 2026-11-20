@@ -382,7 +382,7 @@ pub fn case_report(run: &Path, options: &Options) -> Result<Value> {
     let moves = moves(&timeline);
     let unknown: BTreeSet<&String> = moves
         .iter()
-        .map(|(_, _, name)| name)
+        .map(|(_, _, name, _)| name)
         .filter(|name| !references.contains_key(&Some((*name).clone())))
         .collect();
     ensure!(

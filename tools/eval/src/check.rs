@@ -313,20 +313,33 @@ pub(crate) fn first_outputs(records: &[Request]) -> BTreeMap<String, Request> {
 }
 
 /// The applied changes to another configuration, by their end: each its issue,
-/// its end and the configuration it moved to. A failed change moves nothing.
-pub(crate) fn moves(timeline: &Map<String, Value>) -> Vec<(f64, f64, String)> {
-    let mut moves: Vec<(f64, f64, String)> = changes_of(timeline)
+/// its end, the configuration it moved to, and whether that configuration
+/// persists after the change ends (`true` for `configuration`, `false` for
+/// `trial_configuration`, such as a rolled-back update's trial). A failed
+/// change moves nothing.
+pub(crate) fn moves(timeline: &Map<String, Value>) -> Vec<(f64, f64, String, bool)> {
+    let mut moves: Vec<(f64, f64, String, bool)> = changes_of(timeline)
         .into_iter()
         .filter(|change| change.get("error").is_none())
         .filter_map(|change| {
-            let name = change
+            let (name, persists) = if let Some(name) = change
                 .get("configuration")
                 .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())?;
+                .filter(|name| !name.is_empty())
+            {
+                (name, true)
+            } else {
+                let name = change
+                    .get("trial_configuration")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())?;
+                (name, false)
+            };
             Some((
                 number(change, "issued_s")?,
                 number(change, "ended_s")?,
                 name.to_owned(),
+                persists,
             ))
         })
         .collect();
@@ -335,17 +348,21 @@ pub(crate) fn moves(timeline: &Map<String, Value>) -> Vec<(f64, f64, String)> {
 }
 
 /// The configurations a request may have ended on: the one serving when it was
-/// submitted (the target of the last move ended by then; `None`, the run's own,
-/// before any), then each target of a move that overlapped its life.
-pub(crate) fn ended_on(record: &Request, moves: &[(f64, f64, String)]) -> Vec<Option<String>> {
+/// submitted (the target of the last persistent move ended by then; `None`, the
+/// run's own, before any), then each target of a persistent or trial move that
+/// overlapped its life.
+pub(crate) fn ended_on(
+    record: &Request,
+    moves: &[(f64, f64, String, bool)],
+) -> Vec<Option<String>> {
     let mut serving = None;
-    for (_, end, name) in moves {
-        if *end <= record.submit_s {
+    for (_, end, name, persists) in moves {
+        if *persists && *end <= record.submit_s {
             serving = Some(name.clone());
         }
     }
     let mut names = vec![serving];
-    for (issued, end, name) in moves {
+    for (issued, end, name, _) in moves {
         let candidate = Some(name.clone());
         if *end > record.submit_s && *issued < record.end_s && !names.contains(&candidate) {
             names.push(candidate);
@@ -578,7 +595,7 @@ pub fn change_report(
     let moves = moves(&timeline);
     let unknown: BTreeSet<&String> = moves
         .iter()
-        .map(|(_, _, name)| name)
+        .map(|(_, _, name, _)| name)
         .filter(|name| !references.contains_key(&Some((*name).clone())))
         .collect();
     ensure!(
@@ -893,4 +910,72 @@ pub fn render_faults(report: &Value) -> String {
     lines.push(String::new());
     lines.extend(change_lines(&report["changes"]));
     lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(submit_s: f64, end_s: f64) -> Request {
+        Request {
+            index: 0,
+            row: "row-0".into(),
+            raw: Map::new(),
+            submit_s,
+            send_s: submit_s,
+            token_s: vec![submit_s + 0.1, end_s],
+            first_s: Some(submit_s + 0.1),
+            end_s,
+        }
+    }
+
+    #[test]
+    fn trial_configuration_overlaps_window_without_persisting_after_rollback() {
+        let timeline: Map<String, Value> = serde_json::from_value(json!({
+            "changes": [
+                {
+                    "name": "nvfp4-rollback",
+                    "issued_s": 100.0,
+                    "ended_s": 200.0,
+                    "trial_configuration": "nvfp4"
+                },
+                {
+                    "name": "nvfp4",
+                    "issued_s": 260.0,
+                    "ended_s": 500.0,
+                    "configuration": "nvfp4"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let parsed = moves(&timeline);
+        assert_eq!(
+            parsed,
+            vec![
+                (100.0, 200.0, "nvfp4".to_owned(), false),
+                (260.0, 500.0, "nvfp4".to_owned(), true),
+            ]
+        );
+
+        // Before rollback: base (BF16) only.
+        assert_eq!(ended_on(&req(10.0, 50.0), &parsed), vec![None]);
+        // Overlapping rollback trial: base (BF16) or trial (NVFP4).
+        assert_eq!(
+            ended_on(&req(150.0, 180.0), &parsed),
+            vec![None, Some("nvfp4".to_owned())]
+        );
+        // Between rollback end and commit start: restored to base (BF16) only.
+        assert_eq!(ended_on(&req(210.0, 250.0), &parsed), vec![None]);
+        // Overlapping commit preparation and switch: base (BF16) or NVFP4.
+        assert_eq!(
+            ended_on(&req(300.0, 350.0), &parsed),
+            vec![None, Some("nvfp4".to_owned())]
+        );
+        // After commit ends: NVFP4 only.
+        assert_eq!(
+            ended_on(&req(520.0, 560.0), &parsed),
+            vec![Some("nvfp4".to_owned())]
+        );
+    }
 }
