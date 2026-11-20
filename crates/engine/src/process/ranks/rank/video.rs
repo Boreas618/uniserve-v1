@@ -339,29 +339,6 @@ impl ModelRunner {
             let module = crate::package::module(package)?;
             let architecture = crate::package::architecture(&opened)?;
             if crate::package::serves(Some(&module), &opened, &architecture)? {
-                // A package's model splits a request's rows over a Ulysses group, gathering
-                // every member's rows around each attention; every other split of the denoiser
-                // and a split text encoder are the families'.
-                let split = placement.denoiser;
-                let ulysses = nn::family::DenoiserSplit {
-                    ulysses: nn::family::SequenceSplit {
-                        split: split.ulysses.split,
-                        projection: nn::family::Projection::Gather,
-                    },
-                    ..nn::family::DenoiserSplit::WHOLE
-                };
-                if ![nn::family::DenoiserSplit::WHOLE, ulysses].contains(&split)
-                    || placement.tensor.size() > 1
-                {
-                    bail!(
-                        "{architecture} of the deployment's module splits a denoiser over a \
-                         Ulysses group gathering its rows, and the deployment splits it as {:?} \
-                         with a text encoder of a tensor split of {}",
-                        placement.denoiser,
-                        placement.tensor.size()
-                    );
-                }
-
                 // The family's pipeline over extents alone states its rules; the package's
                 // model computes every stage of it.
                 let meta = nn::MetaWeights::new();
@@ -376,7 +353,7 @@ impl ModelRunner {
                     (&architecture, &opened),
                     &loader,
                     rules,
-                    (placement.capacity, split, placement.tensor),
+                    (placement.capacity, placement.denoiser, placement.tensor),
                 )?);
             }
         }

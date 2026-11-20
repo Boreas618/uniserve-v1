@@ -35,6 +35,7 @@ pub(crate) struct TextConfig {
     rope_theta: f32,
     mrope_section: Vec<usize>,
     max_position_embeddings: usize,
+    vocab_size: usize,
 }
 
 impl TextConfig {
@@ -81,6 +82,7 @@ impl TextConfig {
             rope_theta: theta as f32,
             mrope_section,
             max_position_embeddings: count("max_position_embeddings")?,
+            vocab_size: count("vocab_size")?,
         })
     }
 }
@@ -103,38 +105,58 @@ struct Layer {
     mlp: Mlp,
 }
 
-/// The text encoder's language model, its retained layers.
+/// The text encoder's language model, its retained layers, tensor parallel over the text
+/// encoder's block (Megatron's split: each rank holds its block of the query and key/value
+/// heads and of the MLP's gated width, the output and down projections sum their partial
+/// products over the block's tensor axis, and the embedding table is split by vocabulary rows).
+/// The vision tower is whole on every rank: every rank reads the merged rows it sets in place.
 pub(crate) struct TextEncoder {
     visual: VisionTower,
     vision: VisionConfig,
     embed_tokens: Embedding,
     rotary: Rotary,
     layers: Vec<Layer>,
+    /// The query and key/value heads this rank attends.
+    heads: (usize, usize),
     config: TextConfig,
 }
 
 impl TextEncoder {
-    /// The encoder at `weights` (the text encoder's directory).
+    /// The encoder at `weights` (the text encoder's directory), as rank `tensor.index` of the
+    /// text encoder's tensor split holds it.
     pub(crate) fn new(
         (config, vision): (TextConfig, VisionConfig),
         weights: &Weights<'_>,
+        tensor: Split,
     ) -> Result<Self> {
         let model = weights.at("model").at("language_model");
         let eps = config.eps;
+        let parts = tensor.parts as usize;
+        if !config.heads.is_multiple_of(parts) || !config.kv_heads.is_multiple_of(parts) {
+            return Err(Error::new(format!(
+                "a tensor split of {parts} does not divide the text encoder's {} query and {} \
+                 key/value heads",
+                config.heads, config.kv_heads
+            )));
+        }
+        let (columns, rows) = match parts {
+            1 => (Parallel::None, Parallel::None),
+            _ => (Parallel::Column(tensor), Parallel::Row(tensor)),
+        };
 
         let layers = (0..RETAINED_LAYERS)
             .map(|index| {
                 let layer = model.at("layers").at(index);
                 let attention = layer.at("self_attn");
-                let linear = |name: &str| Linear::new(attention.at(name), Parallel::None);
+                let linear = |name: &str, parallel| Linear::new(attention.at(name), parallel);
 
                 Ok(Layer {
                     input_layernorm: RmsNorm::new(layer.at("input_layernorm"), eps)?,
                     self_attn: SelfAttention {
-                        query: linear("q_proj")?,
-                        key: linear("k_proj")?,
-                        value: linear("v_proj")?,
-                        output: linear("o_proj")?,
+                        query: linear("q_proj", columns)?,
+                        key: linear("k_proj", columns)?,
+                        value: linear("v_proj", columns)?,
+                        output: linear("o_proj", rows)?,
                         query_norm: RmsNorm::new(attention.at("q_norm"), eps)?,
                         key_norm: RmsNorm::new(attention.at("k_norm"), eps)?,
                     },
@@ -142,7 +164,7 @@ impl TextEncoder {
                         layer.at("post_attention_layernorm"),
                         eps,
                     )?,
-                    mlp: Mlp::new(layer.at("mlp"), Parallel::None)?,
+                    mlp: Mlp::new(layer.at("mlp"), columns)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -150,9 +172,14 @@ impl TextEncoder {
         Ok(Self {
             visual: VisionTower::new(vision.clone(), &weights.at("model").at("visual"))?,
             vision,
-            embed_tokens: Embedding::new(model.at("embed_tokens"))?,
+            embed_tokens: Embedding::vocab_parallel(
+                model.at("embed_tokens"),
+                config.vocab_size,
+                tensor,
+            )?,
             rotary: Rotary::interleaved(config.rope_theta, config.head_dim, &config.mrope_section)?,
             layers,
+            heads: (config.heads / parts, config.kv_heads / parts),
             config,
         })
     }
@@ -165,12 +192,8 @@ impl TextEncoder {
         (cos, sin): (&Tensor, &Tensor),
         offsets: &Tensor,
     ) -> Result<Tensor> {
-        let TextConfig {
-            heads,
-            kv_heads,
-            head_dim,
-            ..
-        } = self.config;
+        let head_dim = self.config.head_dim;
+        let (heads, kv_heads) = self.heads;
         let tokens = x.len();
 
         let mut query = attention
