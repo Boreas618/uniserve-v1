@@ -47,16 +47,6 @@ impl PartialEq for Family {
 
 impl Eq for Family {}
 
-/// The request-processing side of every model family this tree serves: the families the built-in
-/// processor binds (`crate::processor`) on the leader daemon. The engine executable registers the
-/// numerical side of the same families, each of which holds its value of this list.
-pub const FAMILIES: [Family; 4] = [
-    crate::qwen::QWEN3,
-    crate::qwen::QWEN3_5_MOE,
-    crate::qwen::QWEN4_EXP,
-    crate::minimax_h3::FAMILY,
-];
-
 /// Two families claim one class: a checkpoint of it would resolve to either.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("two model families claim the class {0}")]

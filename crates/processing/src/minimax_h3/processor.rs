@@ -8,33 +8,40 @@
 //! aligns up to the `17n + 5` frame rule, and a frame count must already be one of it. Every
 //! refusal names the public request parameter at fault.
 
-use scheduling::processing::video::Resolution;
+use scheduling::processing::video::{ConditionRole, Resolution};
 use serde_json::{Value, json};
 
 use super::prompt::present;
-use super::rules::{KEYFRAME_ANCHORS, REFERENCES, ReferenceSizing};
+use super::rules::{
+    Generation, KEYFRAME_ANCHORS, Preparation, PreparedCondition, REFERENCES, ReferenceSizing,
+    SIZE, Vision, audio_clip, check_media, check_references, frame_count, is_keyframe, reference,
+    reference_image_size, soundtrack, start_offset, task, unstated_length, video_reference,
+};
 use super::{
     AUDIO_SAMPLE_RATE, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS, PROCESSOR_FILES,
     RESOLUTION_RULE, VideoTask,
 };
-use crate::media::MediaMetadata;
 use crate::qwen_vl::ProcessorConfig;
-use crate::video::{InputError, VideoBinding, VideoInput, VideoProcessor, VideoSpec};
+use crate::video::media::{AudioMetadata, MediaMetadata};
+use crate::video::{
+    InputError, Length, Reference, ReferenceKind, VideoBinding, VideoInput, VideoProcessor,
+    VideoSpec,
+};
 use crate::vocabulary::Vocabulary;
 
 /// A deployment's MiniMax-H3 processor: what its placed denoiser serves and how it sizes
 /// references.
 pub struct H3Processor {
     /// What the placed denoiser serves, as its workers described it.
-    pub(super) denoiser: DenoiserInfo,
+    denoiser: DenoiserInfo,
     /// The resolution of a request that states no size: the first the deployment serves.
-    pub(super) default_resolution: Resolution,
+    default_resolution: Resolution,
     /// The deployment's longest output, in seconds (`video_config.max_seconds`).
-    pub(super) max_seconds: f64,
+    max_seconds: f64,
     /// How the deployment sizes references.
-    pub(super) sizing: ReferenceSizing,
+    sizing: ReferenceSizing,
     /// The conditioner's vision processor.
-    pub(super) vision: ProcessorConfig,
+    vision: ProcessorConfig,
 }
 
 impl H3Processor {
@@ -123,6 +130,370 @@ impl H3Processor {
             ));
         }
         Ok(())
+    }
+}
+
+impl H3Processor {
+    /// The sizes the deployment serves, as a request names them.
+    fn served_sizes(&self) -> Vec<String> {
+        self.denoiser
+            .resolutions
+            .iter()
+            .map(|served| format!("{}x{}", served.resolution.width, served.resolution.height))
+            .collect()
+    }
+
+    /// The resolution a request names without consulting media; `None` for an `fl2va` request without
+    /// a size, whose resolution follows its first keyframe.
+    ///
+    /// A stated size must be one of the resolutions the deployment serves. Without one, a `t2va` or
+    /// `ref2va` request takes the deployment's first resolution, the default its configuration
+    /// declares by naming it first.
+    fn named_resolution(
+        &self,
+        task: VideoTask,
+        size: Option<Resolution>,
+    ) -> Result<Option<Resolution>, InputError> {
+        let resolutions = &self.denoiser.resolutions;
+        if let Some(size) = size {
+            if resolutions.iter().any(|served| served.resolution == size) {
+                return Ok(Some(size));
+            }
+            return Err(InputError::invalid(
+                SIZE,
+                format!(
+                    "{}x{} is not served; this deployment serves {}",
+                    size.width,
+                    size.height,
+                    self.served_sizes().join(", ")
+                ),
+            ));
+        }
+        if task == VideoTask::FirstLastToVideoAudio {
+            return Ok(None);
+        }
+        Ok(Some(self.default_resolution))
+    }
+
+    /// The length a request states, as its duration in seconds and its frame count; `None` when
+    /// it states none.
+    ///
+    /// A duration is aligned up to the frame rule ([`frame_count`]). A frame count must be one of
+    /// the frame rule and lie between the counts the shortest and the longest served durations
+    /// align to, which are the counts the deployment prepares layouts for: a 5-second deployment
+    /// serves the 124 frames its own 5 seconds generate, although 124 frames last 5.17 seconds.
+    fn stated_length(&self, request: &VideoSpec) -> Result<Option<(f64, u32)>, InputError> {
+        let max_seconds = self.max_seconds;
+        Ok(match request.length {
+            None => None,
+            Some(Length::Seconds(seconds)) => {
+                let frames = frame_count(seconds, max_seconds)
+                    .map_err(|message| InputError::invalid("seconds", message))?;
+                Some((seconds, frames))
+            }
+            Some(Length::Frames(frames)) => {
+                if !FRAMES.is_legal(frames) {
+                    return Err(InputError::invalid(
+                        "num_frames",
+                        format!(
+                            "{frames} is not a frame count MiniMax-H3 generates: {} frames and {} \
+                             more per clip",
+                            FRAMES.min_frames, FRAMES.clip_frames
+                        ),
+                    ));
+                }
+                let served =
+                    |seconds| frame_count(seconds, max_seconds).map_err(InputError::Internal);
+                let (fewest, most) = (served(MIN_SECONDS)?, served(max_seconds)?);
+                if !(fewest..=most).contains(&frames) {
+                    return Err(InputError::invalid(
+                        "num_frames",
+                        format!(
+                            "must lie between {fewest} and {most} frames, the frame counts of \
+                             {MIN_SECONDS} to {max_seconds} seconds at {FPS} fps, got {frames}"
+                        ),
+                    ));
+                }
+                Some((f64::from(frames) / f64::from(FPS), frames))
+            }
+        })
+    }
+
+    /// Applies every rule that needs no media, in a fixed order: the served task, the size, each
+    /// reference's fields, the task's reference counts and keyframe order, then the length.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the first public parameter at fault.
+    pub fn check_request(&self, request: &VideoSpec) -> Result<(), InputError> {
+        let task = task(request);
+        if !self.denoiser.tasks.contains(&task) {
+            let served: Vec<&str> = self
+                .denoiser
+                .tasks
+                .iter()
+                .map(|task| task.as_str())
+                .collect();
+            return Err(InputError::invalid(
+                REFERENCES,
+                format!(
+                    "select {}, which is not served; this deployment serves {}",
+                    task.as_str(),
+                    served.join(", ")
+                ),
+            ));
+        }
+
+        self.named_resolution(task, request.size)?;
+        check_references(task, &request.references, &self.denoiser.references)?;
+
+        if self.stated_length(request)?.is_none() {
+            // Before its media is probed an audio reference carries audio and a video reference
+            // may.
+            let count = |kind: ReferenceKind| {
+                request
+                    .references
+                    .iter()
+                    .filter(|reference| !is_keyframe(reference) && reference.kind == kind)
+                    .count()
+            };
+            let (audios, videos) = (count(ReferenceKind::Audio), count(ReferenceKind::Video));
+            if !(task == VideoTask::ReferenceToVideoAudio && audios <= 1 && audios + videos >= 1) {
+                return Err(unstated_length(request, audios));
+            }
+        }
+        Ok(())
+    }
+
+    /// The generated frame count, from the stated length or from the one soundtrack.
+    fn resolve_frames(
+        &self,
+        request: &VideoSpec,
+        soundtracks: &[(usize, &AudioMetadata, f64)],
+    ) -> Result<(f64, u32), InputError> {
+        if let Some(stated) = self.stated_length(request)? {
+            return Ok(stated);
+        }
+        let (VideoTask::ReferenceToVideoAudio, [(index, track, start_seconds)]) =
+            (task(request), soundtracks)
+        else {
+            return Err(unstated_length(request, soundtracks.len()));
+        };
+        let rate = f64::from(track.sample_rate);
+        let start_sample = start_offset(*start_seconds, rate);
+        if start_sample >= track.samples {
+            return Err(reference(
+                *index,
+                "start_time_seconds lies past the end of the audio track",
+            ));
+        }
+        let seconds = (track.samples - start_sample) as f64 / rate;
+        frame_count(seconds, self.max_seconds)
+            .map(|frames| (seconds, frames))
+            .map_err(|message| {
+                reference(
+                    *index,
+                    format!("the audio track sets the duration, but {message}"),
+                )
+            })
+    }
+
+    /// The generated resolution: the one the request names, or the one the first keyframe sets through
+    /// the resolution rule, which must be a resolution the deployment serves.
+    fn target_resolution(
+        &self,
+        task: VideoTask,
+        request: &VideoSpec,
+        media: &[MediaMetadata],
+    ) -> Result<Resolution, InputError> {
+        let resolution = match self.named_resolution(task, request.size)? {
+            Some(size) => size,
+            None => {
+                // `fl2va` without a size: the first keyframe sets the resolution by the resolution rule,
+                // which must be one the deployment serves.
+                let Some(MediaMetadata::Image(first)) = media.first() else {
+                    return Err(reference(0, "the first keyframe is not an image"));
+                };
+                RESOLUTION_RULE
+                    .resolution(f64::from(first.width), f64::from(first.height))
+                    .map_err(|error| {
+                        reference(
+                            0,
+                            format!("the first keyframe sets the resolution, but its {error}"),
+                        )
+                    })?
+            }
+        };
+        if !self
+            .denoiser
+            .resolutions
+            .iter()
+            .any(|served| served.resolution == resolution)
+        {
+            return Err(InputError::invalid(
+                SIZE,
+                format!(
+                    "resolves to {}x{}, which this deployment does not serve",
+                    resolution.width, resolution.height
+                ),
+            ));
+        }
+        Ok(resolution)
+    }
+
+    /// Prepares a reference that is not a keyframe, for a generation of `frames` frames.
+    fn prepare_reference(
+        &self,
+        index: usize,
+        reference_: &Reference,
+        media: &MediaMetadata,
+        frames: u32,
+    ) -> Result<PreparedCondition, InputError> {
+        let reject = |message: String| reference(index, message);
+        let prepared = |preparation, vision, audio_rows| PreparedCondition {
+            index,
+            preparation,
+            vision,
+            audio_rows,
+        };
+        match media {
+            MediaMetadata::Image(image) => {
+                let size = reference_image_size(image.width, image.height, &self.sizing)
+                    .map_err(reject)?;
+                let grid = self
+                    .vision
+                    .image_grid(size.height, size.width)
+                    .map_err(|error| reject(error.to_string()))?;
+                let seen = Vision::Image {
+                    grid,
+                    tokens: self.vision.block_tokens(grid),
+                };
+                Ok(prepared(Preparation::Image(size), Some(seen), 0))
+            }
+            MediaMetadata::Audio(audio) => {
+                let clip = audio_clip(audio, 0.0, frames).map_err(reject)?;
+                Ok(prepared(Preparation::Audio(clip), None, clip.rows()))
+            }
+            MediaMetadata::Video(video) => {
+                let start = reference_.start_time_seconds.unwrap_or(0.0);
+                let (clip, seen) =
+                    video_reference(video, start, frames, &self.sizing, &self.vision)
+                        .map_err(reject)?;
+                let audio_rows = clip.soundtrack.map_or(0, |track| track.rows());
+                Ok(prepared(Preparation::Video(clip), Some(seen), audio_rows))
+            }
+        }
+    }
+
+    /// Resolves what a request generates and prepares every condition from the probed media.
+    ///
+    /// `media` holds the probed facts of each reference, in request order. The caller applies
+    /// [`Self::check_request`] first, which needs no media and so runs before it is fetched.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the first public parameter at fault, and fails internally when `media` and the
+    /// references differ in length.
+    pub fn prepare(
+        &self,
+        request: &VideoSpec,
+        media: &[MediaMetadata],
+    ) -> Result<Generation, InputError> {
+        let references = &request.references;
+        if media.len() != references.len() {
+            return Err(InputError::Internal(format!(
+                "{} references were prepared with {} probed media",
+                references.len(),
+                media.len()
+            )));
+        }
+        let task = task(request);
+
+        let mut soundtracks = Vec::new();
+        for (index, (reference_, facts)) in references.iter().zip(media).enumerate() {
+            check_media(index, reference_, facts)?;
+            if let Some(track) = soundtrack(reference_, facts) {
+                soundtracks.push((index, track, reference_.start_time_seconds.unwrap_or(0.0)));
+            }
+        }
+        let (duration_seconds, frames) = self.resolve_frames(request, &soundtracks)?;
+        let resolution = self.target_resolution(task, request, media)?;
+
+        let mut conditions = Vec::with_capacity(references.len());
+        let mut keyframes = 0;
+        for (index, (reference_, facts)) in references.iter().zip(media).enumerate() {
+            let condition = match (reference_.frame_index, facts) {
+                (Some(frame_index), MediaMetadata::Image(image)) => {
+                    let role = if frame_index == 0 {
+                        ConditionRole::FirstFrame
+                    } else {
+                        ConditionRole::LastFrame
+                    };
+                    let presented = task == VideoTask::FirstLastToVideoAudio;
+                    keyframes += 1;
+                    PreparedCondition::keyframe(
+                        index,
+                        role,
+                        image,
+                        resolution,
+                        keyframes - 1,
+                        presented,
+                        &self.vision,
+                    )
+                    .map_err(|message| reference(index, message))?
+                }
+                (Some(_), _) => return Err(reference(index, "a keyframe must be an image")),
+                (None, _) => self.prepare_reference(index, reference_, facts, frames)?,
+            };
+            conditions.push(condition);
+        }
+        Ok(Generation {
+            task,
+            resolution,
+            duration_seconds,
+            num_frames: frames,
+            conditions,
+        })
+    }
+}
+
+#[cfg(test)]
+impl H3Processor {
+    pub(super) fn from_parts(
+        denoiser: DenoiserInfo,
+        max_seconds: f64,
+        sizing: ReferenceSizing,
+        vision: ProcessorConfig,
+    ) -> Self {
+        let default_resolution = denoiser.resolutions[0].resolution;
+        Self {
+            denoiser,
+            default_resolution,
+            max_seconds,
+            sizing,
+            vision,
+        }
+    }
+
+    pub(super) fn with_resolutions(mut self, resolutions: Vec<super::ServedResolution>) -> Self {
+        self.default_resolution = resolutions[0].resolution;
+        self.denoiser.resolutions = resolutions;
+        self
+    }
+
+    pub(super) fn with_max_seconds(mut self, max_seconds: f64) -> Self {
+        self.max_seconds = max_seconds;
+        self
+    }
+
+    pub(super) fn with_references(mut self, references: super::ReferenceLimits) -> Self {
+        self.denoiser.references = references;
+        self
+    }
+
+    pub(super) fn with_tasks(mut self, tasks: Vec<VideoTask>) -> Self {
+        self.denoiser.tasks = tasks;
+        self
     }
 }
 

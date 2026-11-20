@@ -1,0 +1,819 @@
+//! Model, parallelism, engine-wide configuration, layout, and process launch arguments.
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::device::{
+    CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
+    MoeConfig, Package, WorkerConfig, positive,
+};
+use super::media::{MediaConfig, VideoConfig};
+use super::serving::{
+    DEFAULT_BLOCK_SIZE, DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE,
+    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig, KvEventsConfig, LoadConfig,
+    ProfilingConfig, SpeculativeConfig,
+};
+use super::values;
+use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
+use crate::request::wire::Predecessor;
+use crate::request::{PrefixCacheDtype, StandbyStorage};
+use uniserve::options::Quantization;
+
+/// Default maximum calls selected by one generation scheduling pass.
+pub const DEFAULT_MAX_BATCH: usize = 128;
+/// Default token budget for one generation scheduling pass.
+pub const DEFAULT_MAX_NUM_BATCHED_TOKENS: usize = 8192;
+/// Default maximum number of concurrently running requests.
+pub const DEFAULT_MAX_RUNNING_REQUESTS: usize = 128;
+
+/// Admission and batching (`scheduler_config`), and the limits a scheduler runs with once the
+/// engine resolved them.
+///
+/// The section states the waiting queue, the prefill chunk and the batch; the scheduling policy
+/// is the policy package's scheduling program (`[programs.<name>]`). When the
+/// engine starts a scheduler it resolves the rest from the configuration and the ranks' captured
+/// buckets ([`SchedulerConfig::of`]): those fields are never read from a configuration file and
+/// never written to one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchedulerConfig {
+    /// Waiting requests, and finished ones with undelivered events, before
+    /// a submission is refused as overloaded; unbounded when unset.
+    #[reload(step)]
+    pub max_queued_requests: Option<NonZeroUsize>,
+    /// Prompt tokens one request prefills in one step, the scheduling policy's
+    /// `chunked_prefill_size` argument; unset, the policy package's manifest declares it
+    /// (`[parameters]`), which is its one source. Token models only.
+    #[reload(step)]
+    pub chunked_prefill_size: Option<NonZeroUsize>,
+    /// Calls assembled into one forward batch; once resolved, the largest bucket of the ranks'
+    /// buckets, which is what the workers accept.
+    #[reload(step)]
+    pub max_batch: NonZeroUsize,
+    /// Token budget of one generation scheduling pass, resolved: the configuration's
+    /// `max_num_batched_tokens`, or what the ranks' buckets bound a step to. Each selected call is
+    /// charged its token work, which for a denoising call covers its latent units and guidance
+    /// branches.
+    #[serde(skip)]
+    #[reload(epoch)]
+    pub max_num_batched_tokens: usize,
+    /// Maximum concurrently running requests, token and media together, resolved from the
+    /// configuration's `max_running_requests`.
+    #[serde(skip)]
+    #[reload(epoch)]
+    pub max_running_requests: usize,
+    /// The most draft tokens a verification carries per request
+    /// (`speculative_config.num_draft_tokens`); zero when the deployment does not speculate.
+    #[serde(skip)]
+    #[reload(generation)]
+    pub draft_tokens: usize,
+    /// The fuel (wasmtime's count of executed instructions) of each call into the deployment's
+    /// schedule (`specs/design.md` §4.4); a call that runs past it is the package's fault.
+    #[reload(generation)]
+    pub schedule_fuel: NonZeroU64,
+    /// How long a running request that waits for no transfer may go without progressing before
+    /// the scheduler ends it as starved.
+    #[serde(with = "values::duration")]
+    #[reload(step)]
+    pub starvation_timeout: Duration,
+    /// The smallest prefix-hit deepening worth fetching from another tier, in tokens: a shorter
+    /// hit is computed faster than it is fetched.
+    #[reload(step)]
+    pub prefetch_min_tokens: u32,
+    /// The tokens of the deployment's KV page, resolved from `kv_cache_config.block_size`
+    /// ([`KvCacheConfig::block_tokens`]): the block a class whose blocks hold no tokens is counted
+    /// in.
+    #[serde(skip)]
+    #[reload(epoch)]
+    pub block_tokens: u32,
+    /// The time a copy may take whatever its size, resolved from
+    /// `kv_cache_config.prefetch_timeout_base`.
+    #[serde(skip)]
+    #[reload(epoch)]
+    pub prefetch_timeout_base: Duration,
+    /// The time a copy may take for every 1024 tokens it moves, resolved from
+    /// `kv_cache_config.prefetch_timeout_per_ki_token`.
+    #[serde(skip)]
+    #[reload(epoch)]
+    pub prefetch_timeout_per_ki_token: Duration,
+    /// How often the scheduler reports its statistics, resolved from
+    /// `worker_config.report_period`, which each step's snapshot carries ([`Tuning`]).
+    #[serde(skip)]
+    #[reload(step)]
+    pub report_period: Duration,
+    /// How long a handoff's lend lasts at most, resolved from `kv_cache_config.lease`.
+    #[serde(skip)]
+    #[reload(epoch)]
+    pub lease: Duration,
+    /// The TCP endpoint of the Storage Server of the scheduler's host, which a handoff's lend
+    /// names; `None` for a server that listens on none. Resolved from the engine's launch.
+    #[serde(skip)]
+    #[reload(epoch)]
+    pub storage: Option<String>,
+}
+
+/// The fuel of one call into the deployment's schedule when the deployment states none
+/// (`scheduler_config.schedule_fuel`): far above what a schedule's `pick` of a step over a
+/// thousand running requests consumes, and a bound on a call that never returns.
+pub const DEFAULT_SCHEDULE_FUEL: NonZeroU64 = match NonZeroU64::new(10_000_000) {
+    Some(fuel) => fuel,
+    None => NonZeroU64::MIN,
+};
+
+/// The starvation bound when the deployment states none (`scheduler_config.starvation_timeout`):
+/// 30 seconds, past which a starved request is better refused than kept.
+pub const DEFAULT_STARVATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The smallest prefetch worth its copy when the deployment states none
+/// (`scheduler_config.prefetch_min_tokens`).
+pub const DEFAULT_PREFETCH_MIN_TOKENS: u32 = 256;
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_queued_requests: None,
+            chunked_prefill_size: None,
+            max_batch: positive(DEFAULT_MAX_BATCH),
+            max_num_batched_tokens: DEFAULT_MAX_NUM_BATCHED_TOKENS,
+            max_running_requests: DEFAULT_MAX_RUNNING_REQUESTS,
+            draft_tokens: 0,
+            schedule_fuel: DEFAULT_SCHEDULE_FUEL,
+            starvation_timeout: DEFAULT_STARVATION_TIMEOUT,
+            prefetch_min_tokens: DEFAULT_PREFETCH_MIN_TOKENS,
+            block_tokens: DEFAULT_BLOCK_SIZE,
+            prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
+            prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
+            report_period: DEFAULT_REPORT_PERIOD,
+            lease: DEFAULT_LEASE,
+            storage: None,
+        }
+    }
+}
+
+impl SchedulerConfig {
+    /// How long a copy of `tokens` tokens may take before the scheduler gives it up:
+    /// `prefetch_timeout_base`, and `prefetch_timeout_per_ki_token` for every 1024 tokens.
+    pub fn copy_timeout(&self, tokens: u32) -> Duration {
+        let share = self.prefetch_timeout_per_ki_token.saturating_mul(tokens) / 1024;
+        self.prefetch_timeout_base.saturating_add(share)
+    }
+}
+
+impl SchedulerConfig {
+    /// The limits of a scheduler of `engine` whose ranks' captured buckets bound a step to
+    /// `max_batch` calls and `max_num_batched_tokens` tokens (§4.4, §4.5).
+    ///
+    /// The rest is the configuration's: its running requests, its waiting queue and the prefill
+    /// chunk it states (the policy package's own when it states none), the drafter's tokens, the
+    /// KV cache's copy timeouts and the workers' report period.
+    pub fn of(engine: &EngineConfig, max_batch: usize, max_num_batched_tokens: usize) -> Self {
+        Self {
+            max_queued_requests: engine.scheduler.max_queued_requests,
+            chunked_prefill_size: engine.scheduler.chunked_prefill_size,
+            max_batch: positive(max_batch),
+            max_num_batched_tokens,
+            max_running_requests: engine.max_running_requests.get(),
+            draft_tokens: engine.speculative.num_draft_tokens as usize,
+            schedule_fuel: engine.scheduler.schedule_fuel,
+            starvation_timeout: engine.scheduler.starvation_timeout,
+            prefetch_min_tokens: engine.scheduler.prefetch_min_tokens,
+            block_tokens: engine.kv_cache.block_tokens(),
+            prefetch_timeout_base: engine.kv_cache.prefetch_timeout_base,
+            prefetch_timeout_per_ki_token: engine.kv_cache.prefetch_timeout_per_ki_token,
+            report_period: engine.worker.report_period,
+            lease: engine.kv_cache.lease,
+            storage: engine.scheduler.storage.clone(),
+        }
+    }
+}
+
+/// The model an epoch serves, and how its parameters are represented.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfig {
+    /// Local model directory or Hugging Face repository.
+    pub model: String,
+    /// The local snapshot of the base release the checkpoint continues, whose directories it
+    /// omits; `None` for a checkpoint that holds every directory. The leader resolves it when it
+    /// reads the checkpoint, and an engine opens the checkpoint and its base as one.
+    pub base: Option<String>,
+    /// The directory of the weight adapter fused into the checkpoint at load (`lora_path`): the
+    /// adapter beside the contract of the student it is, from which the model family reads the
+    /// module it edits, and every request of the deployment is served by the adapted weights;
+    /// `None` serves the checkpoint as it is.
+    pub lora_path: Option<String>,
+    /// Longest sequence a request may reach, in tokens: the configured `max_model_len`, else
+    /// what the model's files allow. The options state only the configured one (zero when
+    /// unset); the leader resolves it when it reads the checkpoint.
+    pub max_model_len: u32,
+    /// Element type of parameters and activations.
+    pub dtype: crate::request::ModelDtype,
+    /// The precision policy (`quantization`), which the model family interprets when it reads
+    /// the checkpoint; empty serves the checkpoint's own representation.
+    pub quantization: Quantization,
+    /// The model's generation requirements, which the engine intersects with its workers'
+    /// capacities. The rest of the fields below are read from the checkpoint as well: they keep
+    /// their defaults until the leader, and then the engine process, read it.
+    pub generation_limits: crate::request::GenerationLimits,
+    pub bos: u32,
+    /// Every end-of-sequence token, the primary one first.
+    pub eos: Vec<u32>,
+}
+
+impl ModelConfig {
+    /// Whether `other` processes requests as this model does: the same generation limits,
+    /// control tokens and context length, read from the checkpoint.
+    pub fn processes_as(&self, other: &Self) -> bool {
+        self.generation_limits == other.generation_limits
+            && self.bos == other.bos
+            && self.eos == other.eos
+            && self.max_model_len == other.max_model_len
+    }
+}
+
+/// How an epoch's ranks divide the model and the requests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParallelConfig {
+    /// Tensor-parallel workers of each scheduler's group when no deployment file is given.
+    pub tensor_parallel_size: NonZeroUsize,
+    /// Schedulers, each with its own KV cache and worker groups.
+    pub data_parallel_size: NonZeroUsize,
+    /// The host whose engine processes serve requests, where a rank without a host runs.
+    pub engine_host: String,
+    /// The worker groups: the deployment file's, placed on their hosts, or the command line's
+    /// shorthand ([`WorkerGroupConfig::shorthand`]).
+    pub worker_groups: Vec<WorkerGroupConfig>,
+}
+
+/// Everything an epoch's engine processes are built from (§7.1, §7.7).
+///
+/// The leader daemon resolves it once from the serving options and hands the same value to every
+/// engine process of the epoch. Any change to it is a new epoch, except a change to a value that
+/// is a package's parameter or that the serving engine takes in place;
+/// [`EngineConfig::build_part`] tells the two apart. Which package fills each kernel is no part
+/// of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineConfig {
+    /// The build the epoch's engines run ([`crate::BUILD`]): the build of the daemon image that
+    /// started them, which every engine reports at its hello. A daemon that moved to an image of
+    /// another build serves the epoch on, and its next update is an epoch, whose engines it starts
+    /// from its own image (`docs/admin.md`, Updates).
+    pub executable: String,
+    /// The model and its numerical representation.
+    pub model: ModelConfig,
+    /// The ranks' division of the model and the requests.
+    pub parallel: ParallelConfig,
+    /// Concurrently running requests: the request slots every rank holds, or the fewer its share
+    /// of its GPU holds.
+    pub max_running_requests: NonZeroUsize,
+    /// Token work admitted in one scheduling step; the engine's default when unset.
+    pub max_num_batched_tokens: Option<NonZeroUsize>,
+    /// The most likely tokens a request may ask for at a generated or a prompt position
+    /// (`top_logprobs`, `prompt_logprobs`): every sampling graph computes this many for each row
+    /// it samples, so it is a property of the captured graphs and a request asking for more is
+    /// refused. Zero reports no candidate.
+    pub max_logprobs: u32,
+    pub device: DeviceConfig,
+    pub scheduler: SchedulerConfig,
+    pub media: MediaConfig,
+    /// Each rank's share of its device's storage.
+    pub mem_fraction_static: f64,
+    pub load: LoadConfig,
+    pub kv_cache: KvCacheConfig,
+    pub moe: MoeConfig,
+    pub cuda_graph: CudaGraphConfig,
+    /// The compile cache each engine process compiles and finds its modules through, read at
+    /// the process's start.
+    #[serde(default)]
+    pub compile: CompileConfig,
+    pub worker: WorkerConfig,
+    pub speculative: SpeculativeConfig,
+    pub video: VideoConfig,
+    pub profiling: ProfilingConfig,
+    /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
+    pub kv_events: KvEventsConfig,
+    /// The deployment's root package, when it depends on the interface crate: the base builds
+    /// it into the deployment's module, and a model the module registers for the checkpoint's
+    /// architecture serves in place of the engine's own family of it. `None` serves the engine's
+    /// families alone.
+    #[serde(default)]
+    pub package: Option<Package>,
+}
+
+impl EngineConfig {
+    /// Whether `moe_config.expert_parallel` shards the routed experts over an expert union,
+    /// whose ranks exchange tokens at every expert layer and so run in one engine: the
+    /// deployment's dedicated expert workers (a group of role `experts`) and the ranks that
+    /// route tokens to them, or several schedulers of one rank each (`data_parallel_size` above
+    /// one). Otherwise the flag shards each serving group's experts over the group's own
+    /// tensor-parallel ranks, whose every rank holds every token: no token moves between
+    /// groups, so their schedulers are independent replicas, as without the flag.
+    pub fn expert_union(&self) -> bool {
+        let groups = &self.parallel.worker_groups;
+        let dedicated = groups
+            .iter()
+            .any(|group| group.role == WorkerGroupRole::Experts);
+        let single_ranks = groups
+            .iter()
+            .filter(|group| group.role.serves_requests())
+            .all(|group| group.ranks.len() == 1);
+        self.moe.expert_parallel
+            && (dedicated || (self.parallel.data_parallel_size.get() > 1 && single_ranks))
+    }
+
+    /// The part of this configuration that makes the epoch's build ([`BuildPart`]): two
+    /// configurations whose build parts differ need a new epoch, and two whose build parts agree
+    /// differ at most in what the generation layer changes in place (§7.7).
+    ///
+    /// Every field of the configuration, and of each of its sections that holds a value of both
+    /// layers, is classified by name here, and the destructuring is exhaustive: a field added to
+    /// any of these types does not compile until it is placed in the build part or named as a
+    /// generation-layer value. The generation layer's values are the scheduling policy's
+    /// parameters (the scheduler section, the batched token budget, the speculative cost
+    /// figures); the graph options a kernel generation captures the engine's graphs for (the
+    /// the buckets, `max_logprobs` and the drafts); the values the serving engine takes at a step boundary
+    /// (the probes' switches, the NVTX ranges, the queue depth, the workers' bounds, report
+    /// period and copy budget); and the media section, which the frontend reads. A switch the engine takes in place only
+    /// when it is switched off (`kv_cache_config.prefix_caching`, `host_tier`) stays in the
+    /// build part.
+    pub fn build_part(&self) -> BuildPart<'_> {
+        let Self {
+            executable,
+            model,
+            parallel,
+            max_running_requests,
+            max_num_batched_tokens: _,
+            max_logprobs: _,
+            device,
+            scheduler: _,
+            media: _,
+            mem_fraction_static,
+            load,
+            kv_cache,
+            moe,
+            cuda_graph: _,
+            compile,
+            worker,
+            speculative,
+            video,
+            profiling,
+            kv_events: _,
+            // The deployment's root crate: a generation captures its graphs with the model its
+            // module registers.
+            package: _,
+        } = self;
+        let MoeConfig {
+            expert_parallel,
+            microbatches: _,
+            beside_rows,
+            expert_order: _,
+        } = moe;
+        let WorkerConfig {
+            watchdog_timeout: _,
+            join_timeout: _,
+            compare_timeout: _,
+            compare_tolerance: _,
+            mesh,
+            standby,
+            standby_storage,
+            report_period: _,
+            copy_budget: _,
+            host_threads,
+            host_queue_depth,
+        } = worker;
+        let DeviceConfig {
+            device,
+            devices,
+            worker_hosts,
+            queue_depth: _,
+        } = device;
+        let SpeculativeConfig {
+            num_draft_tokens: _,
+        } = speculative;
+        let ProfilingConfig {
+            nvtx_ranges: _,
+            span_window: _,
+        } = profiling;
+        BuildPart {
+            executable,
+            model,
+            parallel,
+            max_running_requests: *max_running_requests,
+            device: *device,
+            devices,
+            worker_hosts,
+            mem_fraction_static: *mem_fraction_static,
+            load,
+            kv_cache,
+            compile,
+            expert_parallel: *expert_parallel,
+            beside_rows: *beside_rows,
+            mesh,
+            standby: *standby,
+            standby_storage: *standby_storage,
+            host_threads: *host_threads,
+            host_queue_depth: *host_queue_depth,
+            video,
+        }
+    }
+
+    /// Takes from `target` the values a kernel generation moves the serving engines to
+    /// (`moe_config.microbatches`, and the graph options: the buckets, `max_logprobs` and
+    /// `speculative_config.num_draft_tokens`): what a relaunch and a standby start from once the
+    /// generation committed.
+    pub fn take_generation(&mut self, target: &EngineConfig) {
+        self.moe.microbatches = target.moe.microbatches;
+        self.cuda_graph.clone_from(&target.cuda_graph);
+        self.max_logprobs = target.max_logprobs;
+        self.speculative.num_draft_tokens = target.speculative.num_draft_tokens;
+    }
+
+    /// The options this configuration's kernel generations capture the CUDA graphs for
+    /// ([`GraphOptions`]).
+    pub fn graph_options(&self) -> GraphOptions {
+        GraphOptions {
+            cuda_graph: self.cuda_graph.clone(),
+            max_logprobs: self.max_logprobs,
+            num_draft_tokens: self.speculative.num_draft_tokens,
+            package: self.package.clone(),
+        }
+    }
+
+    /// The layout this configuration lays an epoch's device memory out in ([`Layout`]).
+    pub fn layout(&self) -> Layout {
+        Layout {
+            parallel: self.parallel.clone(),
+            max_running_requests: self.max_running_requests,
+            block_size: self.kv_cache.block_size,
+            dtype: self.kv_cache.dtype,
+        }
+    }
+}
+
+/// The part of an [`EngineConfig`] that makes an epoch's build ([`EngineConfig::build_part`]),
+/// every field of it entering the build's identity ([`BuildPart::identity`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BuildPart<'a> {
+    pub executable: &'a str,
+    pub model: &'a ModelConfig,
+    pub parallel: &'a ParallelConfig,
+    pub max_running_requests: NonZeroUsize,
+    pub device: DeviceKind,
+    pub devices: &'a [u32],
+    pub worker_hosts: &'a [String],
+    pub mem_fraction_static: f64,
+    pub load: &'a LoadConfig,
+    pub kv_cache: &'a KvCacheConfig,
+    /// The compile cache's roots and job bounds, which an engine process reads at its start.
+    pub compile: &'a CompileConfig,
+    pub expert_parallel: bool,
+    /// The expert union's middle capture class, which the captured graphs are shaped for.
+    pub beside_rows: NonZeroU32,
+    pub mesh: &'a Option<String>,
+    pub standby: bool,
+    pub standby_storage: StandbyStorage,
+    pub host_threads: Option<NonZeroUsize>,
+    pub host_queue_depth: NonZeroUsize,
+    pub video: &'a VideoConfig,
+}
+
+impl BuildPart<'_> {
+    /// The build's identity: the digest of the whole build part, in lowercase hexadecimal.
+    #[expect(
+        clippy::expect_used,
+        reason = "a configuration is plain data with string keys, which JSON always encodes"
+    )]
+    pub fn identity(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("a configuration serializes");
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// What lays an epoch's device memory out (`specs/buffer-pool.md` §14, "A change of layout"): the
+/// parallel configuration, whose worker groups state the devices and the hosts; the request slots;
+/// and the KV cache's block size and element type. The graph buckets are not part of it: a kernel
+/// generation changes them in place, and the KV units lie as they lay. Two epochs of one layout
+/// name the same device KV regions and share their blocks, and an epoch of another layout opens
+/// regions of its own, into which the serving epoch's device memory moves as it drains, so the
+/// engine names its regions by the layout's identity and the daemon drains with `shrink` exactly
+/// when the layouts differ.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Layout {
+    pub parallel: ParallelConfig,
+    pub max_running_requests: NonZeroUsize,
+    pub block_size: Option<NonZeroU32>,
+    pub dtype: Option<PrefixCacheDtype>,
+}
+
+impl Layout {
+    /// The layout's identity: the digest of the whole layout, in lowercase hexadecimal.
+    #[expect(
+        clippy::expect_used,
+        reason = "a configuration is plain data with string keys, which JSON always encodes"
+    )]
+    pub fn identity(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("a configuration serializes");
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// Everything one engine process starts with (`uniserve engine --launch <path>`): the epoch's
+/// engine configuration, which every engine process of the epoch shares; the epoch's number and
+/// what the process takes over from the one it succeeds; where this process sits in the epoch; and the
+/// interfaces it reaches.
+///
+/// A replica's record of what serves is the arguments its engine process started with: the daemon
+/// keeps one per replica, and starts a replacement or a standby from it. The daemon's engine
+/// control states the process's own place and interfaces when it launches one, so arguments built
+/// from a configuration alone ([`EngineArgs::new`]) state none yet. The claim token and the
+/// Storage Server's socket are runtime facts of the node, which the daemon responds when the
+/// process asks, so they are not here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineArgs {
+    /// The epoch's engine configuration, the same for every engine process of the epoch.
+    pub engine_config: EngineConfig,
+    /// The epoch's number, which keys the storage the epoch creates. It is zero until the first
+    /// process of a new epoch starts, and that process's engine number becomes the epoch's.
+    pub epoch: u64,
+    /// The engine this one succeeds: present for an epoch switch's target and for the serving
+    /// process's standby (§2.5), each of which parks once it is prepared and serves when it is
+    /// promoted. It maps nothing of its predecessor: both open sessions with the host's buffer
+    /// pool, which keeps two epochs from writing one block.
+    pub predecessor: Option<Predecessor>,
+    /// The configuration revision the process starts with: its schedulers' first snapshot of
+    /// the step values ([`Tuning`]), which every batch they assemble names until another
+    /// revision's values arrive.
+    #[serde(default)]
+    pub revision: u64,
+    /// The ordinal of the process's replica among the epoch's replicas, in the order the
+    /// deployment's worker groups state them: what numbers its schedulers across the
+    /// deployment, scheduler `s` of replica `r` being the deployment's scheduler `r + s` (an
+    /// engine of several schedulers is the deployment's one replica, whose experts they share).
+    /// It offsets the ports of each scheduler's own endpoints (`kv_events_config.endpoint`).
+    #[serde(default)]
+    pub replica: u32,
+    /// The deployment, by its package's name: the name its daemon and storage server on every
+    /// node serve it under, which keys its claims and pages at the storage server.
+    pub deployment: String,
+    /// This node's host identity, which keys this rank's storage claim.
+    pub host: String,
+    /// The leader daemon's request interface, `unix:<path>` or
+    /// `<host>:<port>`.
+    pub requests: String,
+    /// The daemon's process interface, `unix:<path>` or `<host>:<port>`: the
+    /// supervision frames this process claims its storage with and reports to,
+    /// and the one place a generation command can reach it. A different
+    /// vocabulary from `requests`, not a second address of the same one.
+    pub processes: String,
+    /// The identity the daemon started this process under: the engine number,
+    /// or the launch generation in the epoch-switch path, where that is the
+    /// only allocator.
+    pub engine: u64,
+    /// The keys of the compiled modules the deployment's revision records
+    /// (`specs/design.md` §7): every module the revision's engines loaded, which the daemon's
+    /// engine control states when it launches the process. The engine finds each module of its
+    /// start that the record holds in the compile cache's roots by its key alone, and compiles
+    /// none of them; a module outside the record is found or compiled by a compile job and
+    /// reported, and the daemon adds it to the record.
+    #[serde(default)]
+    pub module_keys: Vec<String>,
+    /// The devices this rank serves, as CUDA ordinals.
+    pub devices: Vec<u32>,
+    /// This rank's worker group, which keys its storage claims.
+    pub group: String,
+    /// The deployment rank of the first rank this process serves, in the numbering of every worker
+    /// group's ranks in the order the groups are stated. A text process's other devices' ranks
+    /// follow it; a media process serves every rank the deployment places on its host, which
+    /// need not be consecutive.
+    pub rank: u32,
+    /// Whether this node holds the epoch's schedulers.
+    pub scheduler_node: bool,
+    /// The epoch's other main processes and where this one meets them, when the epoch's worker
+    /// group has ranks on several hosts; `None` when this process holds every rank.
+    pub world: Option<World>,
+    /// How this process, started as a standby ([`Self::standby`]), keeps the device storage of its
+    /// graph pools while it parks: the daemon resolves `worker_config.standby_storage` for the
+    /// failure domain, so it states `resident` or `suspended` and never `auto`.
+    pub standby_storage: StandbyStorage,
+    /// The number of the deployment's ranks, every worker group's on every host: this process's
+    /// ranks and those of its peers, the members of the host group they meet in.
+    pub world_size: u32,
+}
+
+/// Where the main processes of one epoch meet when its worker group has ranks on several hosts
+/// (`docs/architecture.md`, The channel).
+///
+/// The scheduler node's main process holds the group's rank 0 and its schedulers; each other
+/// host's main process (a peer) holds that host's ranks. The leader's daemon reserves two sockets
+/// on the scheduler node before it starts any process of the epoch, so both addresses are live
+/// before a peer dials them: the peer channel's listener and the group's host-collective
+/// rendezvous.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct World {
+    /// The engine number of the scheduler node's main process, which a peer's registration states:
+    /// the channel of another epoch is refused.
+    pub scheduler: u64,
+    /// Where the scheduler node's main process accepts its peers (`host:port`).
+    pub channel: String,
+    /// Where the group's ranks form their host collectives (`host:port`), served by the process
+    /// that holds rank 0.
+    pub store: String,
+    /// How many peers the scheduler node's process accepts before its ranks load.
+    pub peers: u32,
+    /// The descriptors at which the scheduler node's process inherits the two reserved sockets;
+    /// `None` on a peer, which dials them.
+    pub inherited: Option<Sockets>,
+}
+
+/// The descriptors of the sockets the scheduler node's main process inherits from its daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sockets {
+    /// The peer channel's listener.
+    pub channel: i32,
+    /// The host-collective rendezvous.
+    pub store: i32,
+}
+
+impl EngineArgs {
+    /// The arguments of an engine process of `engine_config`, before the daemon's engine control
+    /// states the process's place and interfaces: a new epoch, succeeding no process, with the
+    /// expert order its configuration states (`moe.expert_order`).
+    pub fn new(engine_config: EngineConfig) -> Self {
+        Self {
+            engine_config,
+            epoch: 0,
+            predecessor: None,
+            revision: 0,
+            replica: 0,
+            deployment: String::new(),
+            host: String::new(),
+            requests: String::new(),
+            processes: String::new(),
+            engine: 0,
+            module_keys: Vec::new(),
+            devices: Vec::new(),
+            group: String::new(),
+            rank: 0,
+            scheduler_node: false,
+            world: None,
+            standby_storage: StandbyStorage::Resident,
+            world_size: 0,
+        }
+    }
+
+    /// Whether this engine starts parked: it states the engine it succeeds, whose storage it
+    /// maps read-only until it is promoted. A switch's target and a standby both start so.
+    pub fn parked(&self) -> bool {
+        self.predecessor.is_some()
+    }
+}
+
+/// The options an engine reads at its next step (`specs/configuration.md` §7, step values), with
+/// the configuration revision they belong to: the schedulers' limits, and what every main process
+/// of the epoch reads beside its batches (its watchdog's bound, its report period, its
+/// comparison bound, its NVTX ranges).
+///
+/// An engine keeps the current values in one snapshot its schedulers share; each step takes the
+/// snapshot once when it begins and uses it for the whole step, and every batch it assembles
+/// names the snapshot's revision and carries the values its ranks read with it (the copy
+/// budget), so all ranks of a batch read one configuration. A change of them replaces the
+/// snapshot (the engine command `Tune`), which the scheduler node relays to every peer, and
+/// takes effect at each scheduler's next step and each process's next turn of its control
+/// loop, without a new policy instance or a new process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tuning {
+    /// The configuration revision the values are of.
+    pub revision: u64,
+    /// Prompt tokens one request prefills in one step; the step's tokens when unstated.
+    pub chunked_prefill_size: Option<NonZeroUsize>,
+    /// Calls one batch assembles at most.
+    pub max_batch: NonZeroUsize,
+    /// Token work one step admits; the widest captured prefill bucket's, else the longest
+    /// sequence, when unstated.
+    pub max_num_batched_tokens: Option<NonZeroUsize>,
+    /// Waiting requests before a submission is refused as overloaded; unbounded when unstated.
+    pub max_queued_requests: Option<NonZeroUsize>,
+    /// Batches each worker group keeps in flight, by the group's id
+    /// (`device_config.queue_depth`, or the group's own `queue_depth`).
+    pub queue_depths: BTreeMap<String, NonZeroUsize>,
+    /// Whether the schedulers read and write cached prefixes (`kv_cache_config.prefix_caching`).
+    pub prefix_caching: bool,
+    /// Whether the schedulers offload pages to the host tier (`kv_cache_config.host_tier`).
+    pub host_tier: bool,
+    /// The bytes the copies started with one batch move together over a group's ranks
+    /// (`worker_config.copy_budget`).
+    pub copy_budget: u64,
+    /// How often each process and scheduler reports (`worker_config.report_period`).
+    pub report_period: Duration,
+    /// How long a job may stay in flight before it is reported stalled
+    /// (`worker_config.watchdog_timeout`).
+    pub watchdog_timeout: Duration,
+    /// How long a generation update's shadow pass and a peer's own preparation are waited for
+    /// (`worker_config.compare_timeout`).
+    pub compare_timeout: Duration,
+    /// Whether the processes emit their NVTX ranges (`profiling_config.nvtx_ranges`).
+    pub nvtx_ranges: bool,
+    /// Where and how the schedulers publish their KV events (`kv_events_config`).
+    #[serde(default)]
+    pub kv_events: KvEventsConfig,
+}
+
+impl Tuning {
+    /// The step values `config` states, as of `revision`.
+    pub fn of(config: &EngineConfig, revision: u64) -> Self {
+        let queue_depths = config
+            .parallel
+            .worker_groups
+            .iter()
+            .map(|group| (group.id.0.clone(), positive(group.queue_depth.max(1))))
+            .collect();
+        Self {
+            revision,
+            chunked_prefill_size: config.scheduler.chunked_prefill_size,
+            max_batch: config.scheduler.max_batch,
+            max_num_batched_tokens: config.max_num_batched_tokens,
+            max_queued_requests: config.scheduler.max_queued_requests,
+            queue_depths,
+            prefix_caching: config.kv_cache.prefix_caching,
+            host_tier: config.kv_cache.host_tier,
+            copy_budget: config.worker.copy_budget,
+            report_period: config.worker.report_period,
+            watchdog_timeout: config.worker.watchdog_timeout,
+            compare_timeout: config.worker.compare_timeout,
+            nvtx_ranges: config.profiling.nvtx_ranges,
+            kv_events: config.kv_events.clone(),
+        }
+    }
+
+    /// The engine command that delivers these values, numbered `id`.
+    pub fn command(&self, id: u64) -> crate::request::wire::Tune {
+        let count = |value: NonZeroUsize| u64::try_from(value.get()).unwrap_or(u64::MAX);
+        let millis = |value: Duration| u64::try_from(value.as_millis()).unwrap_or(u64::MAX);
+        crate::request::wire::Tune {
+            id,
+            revision: self.revision,
+            chunked_prefill_size: self.chunked_prefill_size.map(count),
+            max_batch: count(self.max_batch),
+            max_num_batched_tokens: self.max_num_batched_tokens.map(count),
+            max_queued_requests: self.max_queued_requests.map(count),
+            queue_depths: self
+                .queue_depths
+                .iter()
+                .map(|(group, depth)| (group.clone(), count(*depth)))
+                .collect(),
+            prefix_caching: self.prefix_caching,
+            host_tier: self.host_tier,
+            copy_budget: self.copy_budget,
+            report_period_ms: millis(self.report_period),
+            watchdog_timeout_ms: millis(self.watchdog_timeout),
+            compare_timeout_ms: millis(self.compare_timeout),
+            nvtx_ranges: self.nvtx_ranges,
+            kv_events_endpoint: self.kv_events.endpoint.clone(),
+            kv_events_replay_endpoint: self.kv_events.replay_endpoint.clone(),
+            kv_events_topic: self.kv_events.topic.clone(),
+            kv_events_buffer_steps: count(self.kv_events.buffer_steps),
+        }
+    }
+
+    /// The values a `Tune` command delivers; `None` for one whose batch, or a group's depth, is
+    /// zero calls, which no deployment states.
+    pub fn of_command(command: &crate::request::wire::Tune) -> Option<Self> {
+        let count = |value: u64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
+        let queue_depths = command
+            .queue_depths
+            .iter()
+            .map(|(group, depth)| Some((group.clone(), count(*depth)?)))
+            .collect::<Option<_>>()?;
+        Some(Self {
+            revision: command.revision,
+            chunked_prefill_size: command.chunked_prefill_size.and_then(count),
+            max_batch: count(command.max_batch)?,
+            max_num_batched_tokens: command.max_num_batched_tokens.and_then(count),
+            max_queued_requests: command.max_queued_requests.and_then(count),
+            queue_depths,
+            prefix_caching: command.prefix_caching,
+            host_tier: command.host_tier,
+            copy_budget: command.copy_budget,
+            report_period: Duration::from_millis(command.report_period_ms),
+            watchdog_timeout: Duration::from_millis(command.watchdog_timeout_ms),
+            compare_timeout: Duration::from_millis(command.compare_timeout_ms),
+            nvtx_ranges: command.nvtx_ranges,
+            kv_events: KvEventsConfig {
+                endpoint: command.kv_events_endpoint.clone(),
+                replay_endpoint: command.kv_events_replay_endpoint.clone(),
+                topic: command.kv_events_topic.clone(),
+                buffer_steps: count(command.kv_events_buffer_steps)?,
+            },
+        })
+    }
+}

@@ -6,24 +6,9 @@
 
 #![cfg(test)]
 
-mod columns;
-mod drain;
-mod failures;
-mod groups;
-mod handoff;
+mod capacity;
+mod diffusion;
+mod execution;
 mod harness;
-mod images;
-mod keys;
-mod l6;
-mod limits;
-mod memory;
-mod pause_flush_resize;
-mod preemption;
-mod prefill;
-mod queue_pair;
-mod schedule;
-mod speculation;
-mod statistics;
-mod status;
-mod video;
-mod video_preemption;
+mod lifecycle;
+mod observability;

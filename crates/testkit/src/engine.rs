@@ -305,8 +305,7 @@ fn grant(pool: &mut InProcessPool, open: &Open, opened: &Opened) -> Result<(), S
                 epoch: open.epoch,
                 ordinal: 0,
             };
-            pool.pool()
-                .grant_segment(number, segment, 0, stated.limit)?;
+            pool.grant_segment(number, segment, 0, stated.limit)?;
         }
     }
     Ok(())

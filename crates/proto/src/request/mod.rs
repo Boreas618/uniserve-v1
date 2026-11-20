@@ -15,12 +15,15 @@ mod sampling;
 mod spec;
 mod values;
 
+use serde::{Deserialize, Serialize};
+
+pub use crate::media::ArtifactMedia;
 pub use convert::WireError;
 pub use dtype::ModelDtype;
 pub use event::{
-    ArtifactEvent, ArtifactMedia, ConditionExtent, DiffusionRequest, DiffusionRequestError,
-    EncoderInputs, Event, FinishReason, Lend, MediaKind, MigrationCause, PositionLogprobs,
-    RejectionKind, Request, StopReason, Trajectory,
+    ArtifactEvent, ConditionExtent, DiffusionRequest, DiffusionRequestError, EncoderInputs, Event,
+    FinishReason, Lend, MediaKind, MigrationCause, PositionLogprobs, RejectionKind, StopReason,
+    Trajectory,
 };
 pub use generation::{
     CachePolicy, CacheResume, GenerationFeatures, GenerationLimits, GenerationRequest,
@@ -30,6 +33,53 @@ pub use generation::{
 pub use sampling::{SamplingParams, SamplingParamsError};
 pub use spec::{PrefixCacheDtype, StandbyStorage};
 pub use values::{DiffusionSamplingParams, ImageEncoder, RequestId, TokenLogprob};
+
+/// Immutable request payload selected before it enters the engine.
+///
+/// The engine serves each kind on the workers whose capabilities cover it and
+/// refuses one they cannot serve.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Request {
+    /// Token generation: autoregressive text. Boxed, as each kind is hundreds of bytes and the
+    /// request moves through channels and queues.
+    Generation(Box<GenerationRequest>),
+    /// Video diffusion, boxed as a generation request is.
+    Diffusion(Box<DiffusionRequest>),
+}
+
+impl From<GenerationRequest> for Request {
+    /// Wraps a token generation request in the shared request enum.
+    fn from(request: GenerationRequest) -> Self {
+        Self::Generation(Box::new(request))
+    }
+}
+
+impl Request {
+    /// Returns the request's trace id, which its spans name; zero for a request nothing traces.
+    pub fn trace(&self) -> u64 {
+        match self {
+            Self::Generation(request) => request.trace,
+            Self::Diffusion(request) => request.trace,
+        }
+    }
+
+    /// Returns the request identifier.
+    pub fn request_id(&self) -> RequestId {
+        match self {
+            Self::Generation(request) => request.request_id,
+            Self::Diffusion(request) => request.request_id,
+        }
+    }
+
+    /// Returns the scheduling priority.
+    pub fn priority(&self) -> i32 {
+        match self {
+            Self::Generation(request) => request.priority,
+            Self::Diffusion(request) => request.priority,
+        }
+    }
+}
 
 /// The messages of the request interface (`request.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]

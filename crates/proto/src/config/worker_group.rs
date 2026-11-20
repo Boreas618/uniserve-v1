@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use strum::{EnumIter, IntoEnumIterator as _};
 
-use super::{BlockConfig, DeviceKind, RankDevice};
+use super::block::{BlockConfig, Partition};
+use super::device::{DeviceKind, RankDevice};
 
 /// The block used when a deployment does not partition a model by capability.
 pub const DEFAULT_BLOCK: &str = "model";
@@ -59,10 +60,10 @@ impl HostBlock {
 
     /// How the block's work divides over its ranks: the reader and the muxer each serve on one
     /// rank, a group of one; the codec encodes each unit of a round on the rank that decoded it.
-    pub const fn partition(self) -> super::Partition {
+    pub const fn partition(self) -> Partition {
         match self {
-            Self::MediaReader | Self::Muxer => super::Partition::Group,
-            Self::VideoCodec => super::Partition::Units { carries: false },
+            Self::MediaReader | Self::Muxer => Partition::Group,
+            Self::VideoCodec => Partition::Units { carries: false },
         }
     }
 }
@@ -932,7 +933,7 @@ mod tests {
         assert_eq!(HostBlock::Muxer.phases(), [Phase::AudioEncode, Phase::Mux]);
         assert_eq!(
             HostBlock::VideoCodec.partition(),
-            super::super::Partition::Units { carries: false }
+            super::Partition::Units { carries: false }
         );
     }
 

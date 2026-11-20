@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::DeviceId;
 use crate::sys::cuda as sys;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -121,8 +120,8 @@ pub enum Error {
 
     /// NVML attributes no device storage on the device to this process, for
     /// example inside a PID namespace NVML does not report.
-    #[error("NVML reports no device storage for process {pid} on {device}")]
-    ProcessNotFound { pid: u32, device: DeviceId },
+    #[error("NVML reports no device storage for process {pid} on cuda:{device}")]
+    ProcessNotFound { pid: u32, device: i32 },
 
     /// Deferred releases failed since the previous [`crate::reclaim::flush`].
     #[error("{failed} deferred CUDA releases failed; first failure: {first}")]
@@ -245,10 +244,7 @@ mod tests {
 
     #[test]
     fn process_errors_name_the_device() {
-        let error = Error::ProcessNotFound {
-            pid: 42,
-            device: DeviceId(3),
-        };
+        let error = Error::ProcessNotFound { pid: 42, device: 3 };
 
         assert_eq!(
             error.to_string(),

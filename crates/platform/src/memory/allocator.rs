@@ -24,160 +24,10 @@
 use std::fmt;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::pool::VirtualPool;
-use crate::vmm::{HandleType, ShareableHandle};
-use crate::{Device, DeviceId, Error, PrimaryContext, Protection, Result};
-
-const POOLS: usize = 3;
-
-/// The three uses device storage is separated into, each with its own
-/// reserved range (design 4.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PoolKind {
-    /// Activations a captured graph reads and writes. Their addresses must
-    /// stay fixed for the graph's life, and the generations of one stream's
-    /// graphs share the same range because the stream runs them in order.
-    Graph,
-    /// An operator's workspace, valid for one launch.
-    Scratch,
-    /// Storage that lives as long as the epoch: KV planes, latents, products
-    /// and request slots, named and retained by the Storage Server's rules.
-    Resident,
-}
-
-impl PoolKind {
-    /// Every pool kind, each at its [`Self::index`].
-    pub const ALL: [Self; POOLS] = [Self::Graph, Self::Scratch, Self::Resident];
-
-    /// The kind's place in [`Self::ALL`], by which a table of one entry per pool is indexed.
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Graph => 0,
-            Self::Scratch => 1,
-            Self::Resident => 2,
-        }
-    }
-
-    /// The kind's name, as a usage report and an error name the pool.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Graph => "graph",
-            Self::Scratch => "scratch",
-            Self::Resident => "resident",
-        }
-    }
-}
-
-impl fmt::Display for PoolKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
-    }
-}
-
-/// A device's budget, reserved as the Storage Server's quota reserves it: `bytes`
-/// is the new cumulative total for `(device, pool)`, not a delta, so a
-/// reservation either fits and is recorded or is refused and changes nothing.
-///
-/// The worker implements this over the storage client's reservation request;
-/// `platform` never talks to the Storage Server itself.
-pub trait Budget: Send + Sync {
-    /// Reserves `bytes` as the total of `pool` on `device`, failing with no room.
-    ///
-    /// One call carries one pool's total, never the total over the device: the
-    /// allocator reserves each of its pools separately, so a budget that enforces
-    /// a device-wide or deployment-wide limit adds the kinds up itself. A
-    /// refused reservation must leave the allocator nothing to undo — the reservation
-    /// comes before the storage is created, and a refusal maps nothing.
-    ///
-    /// One budget instance serves one allocator. A device that holds several
-    /// allocators of the same pool — a rank's graph pools are several — cannot
-    /// hand them all the same instance and record `bytes` as that pool's
-    /// total: the second allocator's call would replace the first's total and
-    /// the quota would count less than the device holds. Give each allocator
-    /// an adapter that keeps that allocator's last total and passes the
-    /// difference on, so the quota behind all of them sums them.
-    fn reserve(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> Result<()>;
-}
-
-/// The physical storage behind a [`Buffer`]: the driver's allocation handle,
-/// how it is shared, and the context that owns it.
-///
-/// A block outlives the buffers that describe it inside its pool, which keeps
-/// it mapped and gives it out again after it is freed.
-pub(crate) struct Block {
-    /// The driver's handle of the storage mapped here, or 0 while the pool has
-    /// released it (a suspended pool). A buffer held across a suspension and a
-    /// restore keeps this block, so the handle is the block's own state rather
-    /// than a value copied when the buffer was given out: exporting a buffer
-    /// after a restore exports the storage the restore created, and exporting
-    /// one while suspended is refused instead of naming a released handle.
-    handle: AtomicU64,
-    bytes: usize,
-    handle_type: HandleType,
-    context: PrimaryContext,
-}
-
-impl Block {
-    pub(crate) fn new(
-        raw: u64,
-        bytes: usize,
-        handle_type: HandleType,
-        context: PrimaryContext,
-    ) -> Self {
-        Self {
-            handle: AtomicU64::new(raw),
-            bytes,
-            handle_type,
-            context,
-        }
-    }
-
-    /// The handle of the storage mapped here now; 0 while the pool released it.
-    pub(crate) fn raw(&self) -> u64 {
-        self.handle.load(Ordering::Acquire)
-    }
-
-    /// Whether the pool maps this block's storage now.
-    pub(crate) fn is_mapped(&self) -> bool {
-        self.raw() != 0
-    }
-
-    /// The pool mapped new storage at the block's address: this is its handle.
-    pub(crate) fn remap(&self, raw: u64) {
-        self.handle.store(raw, Ordering::Release);
-    }
-
-    /// The pool released the block's storage; its address and contents stay
-    /// with the pool until the restore.
-    pub(crate) fn unmap(&self) {
-        self.handle.store(0, Ordering::Release);
-    }
-
-    /// The storage this block maps, rounded up to the allocation granularity.
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    /// Exports one reference to the block as a POSIX file descriptor, which a
-    /// Unix socket passes to the Storage Server or to another process.
-    pub(crate) fn export(&self) -> Result<OwnedFd> {
-        if !self.is_mapped() {
-            return Err(Error::invalid(format!(
-                "the block of {} has no storage to export while its pool is suspended",
-                self.context.device()
-            )));
-        }
-        match ShareableHandle::export(self.raw(), self.handle_type)? {
-            ShareableHandle::Descriptor(descriptor) => Ok(descriptor),
-            ShareableHandle::Fabric(_) => Err(Error::invalid(format!(
-                "{}'s allocator maps POSIX descriptor handles, not fabric handles",
-                self.context.device()
-            ))),
-        }
-    }
-}
+use super::pool::{Block, Budget, POOLS, PoolKind, VirtualPool};
+use super::vmm::HandleType;
+use crate::{Device, DeviceId, DevicePtr, DeviceRange, Error, Protection, Result};
 
 /// A block of device storage given out by an [`Allocator`]: its address, the
 /// storage mapped there, its pool, and the descriptor it exports to other
@@ -201,83 +51,15 @@ pub struct Buffer {
     pool: PoolKind,
 }
 
-/// A device address passed to a kernel, a collective or a library call.
-///
-/// It is a plain address, not an owner: nothing here keeps the storage it
-/// points into alive. It exists so that code outside this crate names a place
-/// in device memory without an `unsafe` block and without the crate publishing
-/// raw pointers; the storage's owner keeps it mapped for as long as the call
-/// (or the stream work, or the graph replay that captured it) needs it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DevicePtr(u64);
-
-impl DevicePtr {
-    /// Names the device address `address`.
-    pub const fn from_address(address: u64) -> Self {
-        Self(address)
-    }
-
-    /// The address itself.
-    pub const fn address(self) -> u64 {
-        self.0
-    }
-
-    /// The address `bytes` further on, failing rather than wrapping around the
-    /// end of the address space.
-    pub fn offset(self, bytes: usize) -> Result<Self> {
-        let bytes = u64::try_from(bytes)
-            .map_err(|_| Error::invalid(format!("{bytes} bytes do not fit an address offset")))?;
-        self.0.checked_add(bytes).map(Self).ok_or_else(|| {
-            Error::invalid(format!(
-                "{bytes} bytes past {:#x} run past the address space",
-                self.0
-            ))
-        })
-    }
-}
-
 impl From<&Buffer> for DevicePtr {
     fn from(buffer: &Buffer) -> Self {
-        Self(buffer.address)
-    }
-}
-
-/// A stretch of device memory: where it starts and how many bytes from there
-/// are valid. Like [`DevicePtr`] it owns nothing; it exists so a caller states
-/// the length an operation may touch, which this crate checks against what the
-/// operation needs before it runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeviceRange {
-    ptr: DevicePtr,
-    bytes: usize,
-}
-
-impl DeviceRange {
-    /// The range of `bytes` from `ptr`.
-    pub const fn new(ptr: DevicePtr, bytes: usize) -> Self {
-        Self { ptr, bytes }
-    }
-
-    /// Where the range starts.
-    pub const fn ptr(self) -> DevicePtr {
-        self.ptr
-    }
-
-    /// How many bytes from [`Self::ptr`] are valid.
-    pub const fn bytes(self) -> usize {
-        self.bytes
+        Self::from_address(buffer.address)
     }
 }
 
 impl From<&Buffer> for DeviceRange {
     fn from(buffer: &Buffer) -> Self {
         Self::new(DevicePtr::from(buffer), buffer.len())
-    }
-}
-
-impl fmt::Display for DevicePtr {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{:#x}", self.0)
     }
 }
 
@@ -314,7 +96,7 @@ impl Buffer {
     /// created the storage with, so **exporting does not move this process's
     /// NVML attribution**: design 8's rule is for storage whose attribution
     /// belongs elsewhere, and it is met by creating and exporting such storage
-    /// through [`crate::vmm::SegmentedMapping::create`], which maps its own
+    /// through [`crate::SegmentedMapping::create`], which maps its own
     /// import of the exported descriptor and drops the creating handle. Storage
     /// retained by the Storage Server is created that way (the retired worker's
     /// `retainable` allocation); a pool block

@@ -51,7 +51,6 @@ use proto::request::{
     MigrationCause, RequestId, Trajectory,
 };
 use service::lock;
-use storage::protocol::BlockState;
 use storage::runtime::{self, Class, Completion, GroupId, OwnerId, Region, Tier};
 use storage::{Key, QueuePair};
 use testkit::executor::output_of;
@@ -1258,7 +1257,7 @@ impl Harness {
     /// The number the buffer pool gives the session's region `name` (`kv-0`, `slots-0`,
     /// `buffers`, `host`, `latents`), which `Message::Resize` and the capacity words name.
     pub(crate) fn region(&mut self, name: &str) -> u8 {
-        self.pool.pool().region_number(name).unwrap()
+        self.pool.region_number(name).unwrap()
     }
 
     /// Resizes the session's region `name` to `units` as the engine does (`Message::Resize`),
@@ -1568,11 +1567,7 @@ impl Harness {
     /// The blocks the buffer pool holds for requests: slot rows and private blocks, in every
     /// region.
     pub(crate) fn held(&mut self) -> u32 {
-        let counts = self.pool.pool().counts();
-        let held = counts
-            .iter()
-            .filter(|((_, _, state), _)| *state == BlockState::Private);
-        held.map(|(_, blocks)| *blocks).sum()
+        self.pool.held_blocks()
     }
 }
 

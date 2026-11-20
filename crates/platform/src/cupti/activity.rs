@@ -309,6 +309,7 @@ impl StreamActivity {
         streams: impl IntoIterator<Item = (&'a str, &'a Stream)>,
         whole_graphs: bool,
     ) -> Result<Self> {
+        subscriber::register_activity_handler(on_activity_buffer);
         subscriber::subscribe()?;
         let cupti = cupti()?;
         if RECORDING.swap(true, Ordering::AcqRel) {
@@ -366,14 +367,34 @@ impl Drop for StreamActivity {
     }
 }
 
+/// Deliver one completed CUPTI activity buffer to the active stream timelines.
+///
+/// # Safety
+/// `buffer` points to `valid` readable bytes of a buffer completed by CUPTI.
+unsafe fn on_activity_buffer(buffer: *mut u8, valid: usize) {
+    let Ok(cupti) = cupti() else {
+        return;
+    };
+    let mut accounting = Delivery::begin();
+    let mut record = std::ptr::null_mut();
+    // SAFETY: CUPTI traverses the valid bytes of its own buffer and points
+    // `record` at each record, until it reports none left.
+    while unsafe { (cupti.next_record)(buffer, valid, &mut record) } == 0 {
+        // SAFETY: the record lies in the buffer and starts with its
+        // kind; its kind gives its layout.
+        unsafe { accounting.record(record) };
+    }
+    accounting.end();
+}
+
 /// One delivered buffer's records, merged into the registered streams'
 /// timelines while the delivery holds them.
-pub(super) struct Delivery {
+struct Delivery {
     timelines: MutexGuard<'static, Option<HashMap<(u32, u32), Timeline>>>,
 }
 
 impl Delivery {
-    pub(super) fn begin() -> Self {
+    fn begin() -> Self {
         Self {
             timelines: lock(&TIMELINES),
         }
@@ -383,7 +404,7 @@ impl Delivery {
     ///
     /// # Safety
     /// `record` points at a whole activity record.
-    pub(super) unsafe fn record(&mut self, record: *const u8) {
+    unsafe fn record(&mut self, record: *const u8) {
         if let Some(timelines) = self.timelines.as_mut() {
             // SAFETY: forwarded from the caller.
             unsafe { merge(timelines, record) };
@@ -391,7 +412,7 @@ impl Delivery {
     }
 
     /// Publish the merged time of every registered stream.
-    pub(super) fn end(mut self) {
+    fn end(mut self) {
         if let Some(timelines) = self.timelines.as_mut() {
             for timeline in timelines.values_mut() {
                 timeline.publish();

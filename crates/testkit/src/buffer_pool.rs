@@ -504,9 +504,31 @@ impl InProcessPool {
         &self.written
     }
 
-    /// The buffer pool itself: its capacity words, its listing, its consistency check.
-    pub fn pool(&mut self) -> &mut BufferPool {
-        &mut self.pool
+    /// Grants `count` units of `segment` starting at `start` to `region`, as the head does after
+    /// ranks create segments for a short device region.
+    pub fn grant_segment(
+        &mut self,
+        region: u8,
+        segment: storage::protocol::Segment,
+        start: u32,
+        count: u32,
+    ) -> Result<(), String> {
+        self.pool.grant_segment(region, segment, start, count)
+    }
+
+    /// The region number assigned to `name` (`kv-0`, `slots-0`, `buffers`, `host`, `latents`).
+    pub fn region_number(&self, name: &str) -> Option<u8> {
+        self.pool.region_number(name)
+    }
+
+    /// Total blocks currently held privately for requests across every region.
+    pub fn held_blocks(&self) -> u32 {
+        self.pool
+            .counts()
+            .iter()
+            .filter(|((_, _, state), _)| *state == storage::protocol::BlockState::Private)
+            .map(|(_, blocks)| *blocks)
+            .sum()
     }
 }
 
@@ -932,7 +954,7 @@ mod tests {
         bench.ask(A, 0, attach(1, A));
         assert!(bench.pool.close(1));
         assert!(!bench.pool.close(1));
-        assert_eq!(bench.pool.pool().session(1), None);
+        assert_eq!(bench.pool.pool.session(1), None);
 
         assert!(bench.submit(&attach(2, A)));
         bench.pool.turn().unwrap();

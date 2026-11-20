@@ -1,10 +1,12 @@
 //! Device allocations, pinned host buffers and host registrations.
 
+use std::ffi::c_void;
+use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
 
+use super::vmm::{Protection, VirtualRange};
 use crate::driver::{driver, in_context};
 use crate::sys::cuda as sys;
-use crate::vmm::{Protection, VirtualRange};
 use crate::{DeviceId, Error, HandleType, PrimaryContext, Result, ShareableHandle, reclaim};
 
 /// Device storage owned by the worker.
@@ -149,7 +151,7 @@ impl DeviceAllocation {
         if retainable {
             // Storage Server records account these physical pages. NVML also
             // attributes them to their creator while this owner stays alive.
-            crate::vmm::count_created(device, rounded, true);
+            crate::memory::vmm::count_created(device, rounded, true);
         }
 
         Ok(Self {
@@ -255,7 +257,7 @@ impl Drop for DeviceAllocation {
                 ..
             }
         ) {
-            crate::vmm::count_created(self.device, self.bytes, false);
+            crate::memory::vmm::count_created(self.device, self.bytes, false);
         }
     }
 }
@@ -476,5 +478,250 @@ impl HostRegistration {
 impl Drop for HostRegistration {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+/// Another allocation (or several) mapped into this process on one device.
+///
+/// The mapping holds its own references to the physical storage, so it stays
+/// valid after the exporter or the aliased allocations release theirs.
+/// Dropping it queues unmap, address free and release to the reclaimer; the
+/// owner guarantees that no device work still reads or writes the mapping.
+pub struct PeerMapping {
+    device: DeviceId,
+    address: u64,
+    bytes: usize,
+    /// The devices granted access, which a change of protection names
+    /// again.
+    access: Vec<DeviceId>,
+    // Declared last so that the fields above stay valid until teardown.
+    range: VirtualRange,
+}
+
+impl PeerMapping {
+    /// Maps one exported allocation of `bytes` (the exporter's allocation
+    /// size, a multiple of the granularity) with read-write access for
+    /// `device`.
+    pub fn import(device: DeviceId, handle: &ShareableHandle, bytes: usize) -> Result<Self> {
+        Self::peers(device, std::slice::from_ref(handle), bytes)
+    }
+
+    /// Maps each exported allocation, `bytes_each` long, back to back in
+    /// `handles` order, so that segment `i` starts at `i * bytes_each`.
+    ///
+    /// The exporters keep their allocations importable until every peer has
+    /// mapped them (a fabric export stays importable only while its source
+    /// allocation exists).
+    pub fn peers(device: DeviceId, handles: &[ShareableHandle], bytes_each: usize) -> Result<Self> {
+        let Some(first) = handles.first() else {
+            return Err(Error::invalid("a peer mapping needs at least one handle"));
+        };
+        let handle_type = first.handle_type();
+        if handles
+            .iter()
+            .any(|handle| handle.handle_type() != handle_type)
+        {
+            return Err(Error::invalid("peer handles must share one handle type"));
+        }
+        let granularity = handle_type.granularity(device)?;
+        if bytes_each == 0 || !bytes_each.is_multiple_of(granularity) {
+            return Err(Error::invalid(format!(
+                "a peer allocation of {bytes_each} bytes is not a positive multiple of \
+                 the {granularity}-byte granularity"
+            )));
+        }
+        let total = bytes_each
+            .checked_mul(handles.len())
+            .ok_or_else(|| Error::invalid("the peer mapping size overflows"))?;
+
+        let context = PrimaryContext::retain(device)?;
+        let _guard = context.enter()?;
+        let mut range = VirtualRange::new(context.clone());
+        let imported = handles
+            .iter()
+            .map(|handle| {
+                let imported = handle.import()?;
+                range.adopt(imported);
+                Ok(imported)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        range.reserve(total, granularity)?;
+        for (index, handle) in imported.into_iter().enumerate() {
+            range.map(index * bytes_each, bytes_each, handle)?;
+        }
+        range.grant(&[device], Protection::ReadWrite)?;
+
+        Ok(Self {
+            device,
+            address: range.address(),
+            bytes: total,
+            access: vec![device],
+            range,
+        })
+    }
+
+    /// Maps a physical allocation a Storage Server retains, through its
+    /// POSIX descriptor, with `protection` for `device` and every device in
+    /// `access`. `bytes` is the allocation's size, a multiple of the
+    /// granularity.
+    ///
+    /// The mapping holds its own reference to the physical storage, which
+    /// lives while any process maps it or the server holds its descriptor.
+    /// An imported allocation exports no handle of its own: other processes
+    /// on the host map the same descriptor, and a fabric handle of the
+    /// allocation stopped importing when its creator released it.
+    pub fn import_retained(
+        device: DeviceId,
+        descriptor: &OwnedFd,
+        bytes: usize,
+        access: &[DeviceId],
+        protection: Protection,
+    ) -> Result<Self> {
+        let granularity = HandleType::Descriptor.granularity(device)?;
+        if bytes == 0 || !bytes.is_multiple_of(granularity) {
+            return Err(Error::invalid(format!(
+                "a retained allocation of {bytes} bytes is not a positive multiple of \
+                 the {granularity}-byte granularity"
+            )));
+        }
+        let descriptor = descriptor
+            .try_clone()
+            .map_err(|error| Error::invalid(format!("duplicating a descriptor: {error}")))?;
+        let handle = ShareableHandle::Descriptor(descriptor);
+
+        let mut devices = vec![device];
+        devices.extend(access.iter().filter(|peer| **peer != device));
+        let context = PrimaryContext::retain(device)?;
+        let _guard = context.enter()?;
+        let mut range = VirtualRange::new(context.clone());
+        let imported = handle.import()?;
+        range.adopt(imported);
+        range.reserve(bytes, granularity)?;
+        range.map(0, bytes, imported)?;
+        range.grant(&devices, protection)?;
+
+        Ok(Self {
+            device,
+            address: range.address(),
+            bytes,
+            access: devices,
+            range,
+        })
+    }
+
+    /// Change the mapping's access in place, at an unchanged address, so
+    /// that pointers into it, captured graphs among them, stay valid. The
+    /// caller has drained every access the old protection allowed and the
+    /// new one does not.
+    pub fn protect(&self, protection: Protection) -> Result<()> {
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        self.range.grant(&self.access, protection)
+    }
+
+    /// Replace this mapping's backing with another mapping's physical pages.
+    ///
+    /// Both ranges must have the same device and byte extent. The destination
+    /// keeps its virtual address, including pointers captured by CUDA graphs.
+    /// The caller drains all accesses before replacing it. Source mappings and
+    /// their creating allocations remain owned independently.
+    ///
+    /// A driver failure after unmapping leaves the destination unusable; its
+    /// execution owner must retire it rather than resume numerical work.
+    ///
+    /// `protection` is what the destination grants afterwards: a retained
+    /// weight stays read-only through the replacement, so no kernel can write
+    /// the storage the Storage Server shares.
+    pub fn remap_from(&mut self, source: &Self, protection: Protection) -> Result<()> {
+        if self.device != source.device || self.bytes != source.bytes {
+            return Err(Error::invalid(
+                "alias replacement requires one device and byte extent",
+            ));
+        }
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        self.range
+            .remap_from(&source.range, source.address, &self.access, protection)
+    }
+
+    /// Maps whole exportable allocations of one device contiguously, without
+    /// copying, so that `parts[i]` starts at the sum of the preceding lengths.
+    pub fn alias(parts: &[&DeviceAllocation]) -> Result<Self> {
+        let Some(first) = parts.first() else {
+            return Err(Error::invalid("an alias needs at least one allocation"));
+        };
+        let device = first.device();
+        let Some(handle_type) = first.handle_type() else {
+            return Err(Error::invalid("only exportable allocations can be aliased"));
+        };
+        if parts
+            .iter()
+            .any(|part| part.device() != device || part.handle_type() != Some(handle_type))
+        {
+            return Err(Error::invalid(
+                "aliased allocations must be exportable allocations of one device and handle type",
+            ));
+        }
+        let total = parts
+            .iter()
+            .try_fold(0_usize, |total, part| total.checked_add(part.len()))
+            .ok_or_else(|| Error::invalid("the alias size overflows"))?;
+        let granularity = handle_type.granularity(device)?;
+
+        let context = PrimaryContext::retain(device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+        let mut range = VirtualRange::new(context.clone());
+        let mut handles = Vec::with_capacity(parts.len());
+        for part in parts {
+            let mut handle = 0;
+            driver.check(
+                // SAFETY: the part's base address is a live VMM mapping; the
+                // driver writes one new reference to its physical allocation.
+                unsafe {
+                    (driver.mem_retain_allocation_handle)(
+                        &mut handle,
+                        part.address() as *mut c_void,
+                    )
+                },
+                "cuMemRetainAllocationHandle",
+            )?;
+            range.adopt(handle);
+            handles.push((handle, part.len()));
+        }
+
+        range.reserve(total, granularity)?;
+        let mut offset = 0;
+        for (handle, bytes) in handles {
+            range.map(offset, bytes, handle)?;
+            offset += bytes;
+        }
+        range.grant(&[device], Protection::ReadWrite)?;
+
+        Ok(Self {
+            device,
+            address: range.address(),
+            bytes: total,
+            access: vec![device],
+            range,
+        })
+    }
+
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether the region holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }

@@ -25,9 +25,9 @@ use std::num::NonZeroU32;
 use scheduling::processing::video::Resolution;
 use serde::{Deserialize, Serialize};
 
-use crate::frames::FrameClips;
 use crate::qwen_vl::ProcessorConfig;
-use crate::resolution::{ResolutionError, ResolutionRule};
+use crate::video::frames::FrameClips;
+use crate::video::resolution::{ResolutionError, ResolutionRule};
 use crate::video::{VideoBinding, VideoFamily, VideoProcessor};
 
 pub use processor::H3Processor;

@@ -1,11 +1,9 @@
 //! Devices, their ordinals, attributes, identity and storage information.
 
-use std::fmt;
-use std::sync::Arc;
-
-use crate::driver::driver;
+use crate::driver::{driver, in_context};
 use crate::sys::cuda as sys;
-use crate::{DeviceGuard, PrimaryContext, Result, Stream};
+use crate::{Error, Result};
+use std::fmt;
 
 /// A CUDA device ordinal as numbered by the driver in this process (after
 /// `CUDA_VISIBLE_DEVICES`). The same ordinal names the device in DLPack.
@@ -69,88 +67,6 @@ impl fmt::Display for DeviceUuid {
         }
         Ok(())
     }
-}
-
-/// A device this process uses: its ordinal, its compute capability and a
-/// retained reference to its primary context.
-///
-/// Cloning shares the retained context; the last handle releases the driver's
-/// reference. Everything in this crate that creates a driver object takes a
-/// `&Device`, so a caller never passes an ordinal whose context this process
-/// did not retain, and the retention outlives every object made through it.
-#[derive(Clone)]
-pub struct Device {
-    id: DeviceId,
-    /// (major, minor) of the compute capability, fixed for the device.
-    architecture: (i32, i32),
-    context: Arc<PrimaryContext>,
-}
-
-impl Device {
-    /// Retains `id`'s primary context and reads the device's fixed attributes.
-    pub fn new(id: DeviceId) -> Result<Self> {
-        let context = PrimaryContext::retain(id)?;
-        let architecture = id.compute_capability()?;
-        // The first call that needs the context finishes its initialization here, on this thread
-        // and outside any capture. Without it the expert exchange cells (alltoall, megamoe) never
-        // finish capturing their `expert_join` bucket: most likely the initialization then falls
-        // inside one device thread's capture while the other device waits on it.
-        id.memory_info()?;
-
-        Ok(Self {
-            id,
-            architecture,
-            context: Arc::new(context),
-        })
-    }
-
-    /// The number of devices visible to this process.
-    pub fn count() -> Result<i32> {
-        DeviceId::count()
-    }
-
-    pub fn id(&self) -> DeviceId {
-        self.id
-    }
-
-    /// The compute capability as (major, minor), such as (10, 0) for sm_100.
-    pub fn architecture(&self) -> (i32, i32) {
-        self.architecture
-    }
-
-    /// Free and total storage now, queried in this device's primary context.
-    pub fn memory_info(&self) -> Result<MemoryInfo> {
-        self.id.memory_info()
-    }
-
-    /// Makes this device's primary context current on the calling thread until
-    /// the guard drops, for driver calls that need a current context on a fresh
-    /// host thread.
-    pub fn enter(&self) -> Result<DeviceGuard> {
-        self.context.enter()
-    }
-
-    /// Creates a new non-blocking stream on this device.
-    pub fn stream(&self) -> Result<Stream> {
-        Stream::new(self.id)
-    }
-}
-
-/// Start the CUDA profiler's capture range for `device`'s primary context
-/// (`cuProfilerStart`), for external profilers launched with capture ranges.
-pub fn profiler_start(device: DeviceId) -> Result<()> {
-    let _guard = DeviceGuard::new(device)?;
-    let driver = driver()?;
-    // SAFETY: takes no arguments; applies to the current context.
-    driver.check(unsafe { (driver.profiler_start)() }, "cuProfilerStart")
-}
-
-/// End the CUDA profiler's capture range (`cuProfilerStop`).
-pub fn profiler_stop(device: DeviceId) -> Result<()> {
-    let _guard = DeviceGuard::new(device)?;
-    let driver = driver()?;
-    // SAFETY: takes no arguments; applies to the current context.
-    driver.check(unsafe { (driver.profiler_stop)() }, "cuProfilerStop")
 }
 
 impl DeviceId {
@@ -280,18 +196,39 @@ impl DeviceId {
 
     /// Free and total device storage, queried in the device's primary context.
     pub fn memory_info(self) -> Result<MemoryInfo> {
-        let _guard = DeviceGuard::new(self)?;
+        struct Retained {
+            handle: i32,
+        }
+        impl Drop for Retained {
+            fn drop(&mut self) {
+                if let Ok(driver) = driver() {
+                    // SAFETY: releases the single primary-context reference retained below.
+                    let _ = unsafe { (driver.primary_ctx_release)(self.handle) };
+                }
+            }
+        }
+
         let driver = driver()?;
-        let (mut free, mut total) = (0, 0);
+        let handle = self.handle()?;
+        let mut raw = std::ptr::null_mut();
         driver.check(
-            // SAFETY: the driver writes two size_t values to the locals `free` and
-            // `total` for the context the guard made current.
-            unsafe { (driver.mem_get_info)(&mut free, &mut total) },
-            "cuMemGetInfo_v2",
+            // SAFETY: the driver writes the primary context handle for valid device `handle`.
+            unsafe { (driver.primary_ctx_retain)(&mut raw, handle) },
+            "cuDevicePrimaryCtxRetain",
         )?;
-        Ok(MemoryInfo {
-            free: free as u64,
-            total: total as u64,
+        let _retained = Retained { handle };
+        in_context(raw, |driver| {
+            let (mut free, mut total) = (0, 0);
+            driver.check(
+                // SAFETY: the driver writes two size_t values to `free` and `total` for the
+                // primary context made current by `in_context`.
+                unsafe { (driver.mem_get_info)(&mut free, &mut total) },
+                "cuMemGetInfo_v2",
+            )?;
+            Ok(MemoryInfo {
+                free: free as u64,
+                total: total as u64,
+            })
         })
     }
 }
@@ -308,5 +245,73 @@ mod tests {
         ]);
 
         assert_eq!(uuid.to_string(), "GPU-12345678-9abc-def0-0123-456789abcdef");
+    }
+}
+
+/// A device address passed to a kernel, a collective or a library call.
+///
+/// It is a plain address, not an owner: nothing here keeps the storage it
+/// points into alive. It exists so that code outside this crate names a place
+/// in device memory without an `unsafe` block and without the crate publishing
+/// raw pointers; the storage's owner keeps it mapped for as long as the call
+/// (or the stream work, or the graph replay that captured it) needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DevicePtr(u64);
+
+impl DevicePtr {
+    /// Names the device address `address`.
+    pub const fn from_address(address: u64) -> Self {
+        Self(address)
+    }
+
+    /// The address itself.
+    pub const fn address(self) -> u64 {
+        self.0
+    }
+
+    /// The address `bytes` further on, failing rather than wrapping around the
+    /// end of the address space.
+    pub fn offset(self, bytes: usize) -> Result<Self> {
+        let bytes = u64::try_from(bytes)
+            .map_err(|_| Error::invalid(format!("{bytes} bytes do not fit an address offset")))?;
+        self.0.checked_add(bytes).map(Self).ok_or_else(|| {
+            Error::invalid(format!(
+                "{bytes} bytes past {:#x} run past the address space",
+                self.0
+            ))
+        })
+    }
+}
+
+impl fmt::Display for DevicePtr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#x}", self.0)
+    }
+}
+
+/// A stretch of device memory: where it starts and how many bytes from there
+/// are valid. Like [`DevicePtr`] it owns nothing; it exists so a caller states
+/// the length an operation may touch, which this crate checks against what the
+/// operation needs before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceRange {
+    ptr: DevicePtr,
+    bytes: usize,
+}
+
+impl DeviceRange {
+    /// The range of `bytes` from `ptr`.
+    pub const fn new(ptr: DevicePtr, bytes: usize) -> Self {
+        Self { ptr, bytes }
+    }
+
+    /// Where the range starts.
+    pub const fn ptr(self) -> DevicePtr {
+        self.ptr
+    }
+
+    /// How many bytes from [`Self::ptr`] are valid.
+    pub const fn bytes(self) -> usize {
+        self.bytes
     }
 }

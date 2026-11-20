@@ -92,6 +92,7 @@ impl BlockingWatch {
     /// Fails when the process could not subscribe to CUPTI
     /// ([`subscriber::subscribe`]).
     pub fn start() -> Result<Self> {
+        subscriber::register_driver_handler(on_driver_call);
         subscriber::subscribe()?;
         for (index, &(cbid, _)) in WATCHED.iter().enumerate() {
             if let Err(error) = subscriber::enable_callback(DRIVER_DOMAIN, cbid) {
@@ -117,7 +118,7 @@ impl Drop for BlockingWatch {
 ///
 /// # Safety
 /// `data` is the `CUpti_CallbackData` of a driver API callback.
-pub(super) unsafe fn on_driver_call(cbid: u32, data: *const CallbackData) {
+unsafe fn on_driver_call(cbid: u32, data: *const CallbackData) {
     if DEPTH.get() == 0 {
         return;
     }
