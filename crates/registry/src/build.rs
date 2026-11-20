@@ -15,6 +15,15 @@ use crate::{Error, Result};
 /// tree: the toolchain the base is built with.
 const TOOLCHAIN_FILE: &str = include_str!("../../../rust-toolchain.toml");
 
+/// Cargo `--config` override selecting `getrandom`'s `custom` backend for `wasm32-unknown-unknown`.
+///
+/// UniServe hosts provide only `uniserve` host functions, never a JavaScript runtime. Without this
+/// setting, crates built outside the workspace (which do not inherit `.cargo/config.toml`) compile
+/// transitive `getrandom` dependencies with the default `wasm_js` backend, pulling `wasm-bindgen`
+/// imports into the module that fail instantiation.
+const WASM_RUSTFLAGS_CONFIG: &str =
+    r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#;
+
 /// The channel of the toolchain the base is built with ([`TOOLCHAIN_FILE`]).
 fn toolchain() -> &'static str {
     channel(TOOLCHAIN_FILE).expect("the repository's rust-toolchain.toml states its channel")
@@ -80,6 +89,7 @@ fn binary(directory: &Path, target: &Path) -> Result<PathBuf> {
         .current_dir(directory)
         .args(["build", "--release", "--offline", "--quiet"])
         .args(["--target", "wasm32-unknown-unknown"])
+        .args(["--config", WASM_RUSTFLAGS_CONFIG])
         .args(["--message-format", "json-render-diagnostics"])
         .arg("--manifest-path")
         .arg(&manifest)
