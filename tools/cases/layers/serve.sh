@@ -120,13 +120,23 @@ fi
 cd /tmp
 # With ROLLBACK_AFTER_S set, the update is rolled back by interrupting the command that many seconds
 # after it entered its trial, as an operator interrupts it; the script then ends with status 0 when
-# the update rolled back and 1 when it committed first.
+# the update rolled back and 1 when it committed first. A change that takes effect in place prints no
+# phase and rolls back by its command's end too (its options set back to the current revision's).
 for attempt in $(seq 1 30); do
   log=$(mktemp "$WORK/tmp/update.XXXXXX")
   env $(environment "$host") "$BIN" serve "$package" "$@" > "$log" 2>&1 &
   command=$!
   if [ -n "${ROLLBACK_AFTER_S:-}" ]; then
-    while kill -0 $command 2>/dev/null && ! grep -q '^uniserve: trial' "$log"; do sleep 0.2; done
+    # The trial begins at the phase `trial` of an update the engines prepare; a change that takes
+    # effect in place (a `step` effect) prints no phase and is on trial from its submission.
+    waited=0
+    while kill -0 $command 2>/dev/null && ! grep -q '^uniserve: trial' "$log"; do
+      if grep -q '^uniserve: updating' "$log" && ! grep -q '^uniserve: preparing' "$log"; then
+        waited=$((waited + 1))
+        [ $waited -ge 10 ] && break
+      fi
+      sleep 0.2
+    done
     if kill -0 $command 2>/dev/null; then
       sleep "$ROLLBACK_AFTER_S"
       kill -INT $command 2>/dev/null
@@ -141,7 +151,7 @@ for attempt in $(seq 1 30); do
     continue
   fi
   if [ -n "${ROLLBACK_AFTER_S:-}" ]; then
-    grep -qE '^uniserve: (rolled_back|rolled back)' "$log" && status=0 || status=1
+    grep -qE '^uniserve: (rolled_back$|revision [0-9]+ rolled back)' "$log" && status=0 || status=1
   fi
   rm -f "$log"
   exit $status
