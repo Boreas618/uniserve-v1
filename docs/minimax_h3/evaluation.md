@@ -361,11 +361,6 @@ Each cell sends one unmeasured warmup at seed 42 and one measured request at see
 
 Every measured video is written to a fixed path under `artifacts/`, `artifacts/minimax_h3/check/<checkpoint>-<task>/<request id>.mp4`, so a confirmed cell keeps the path a person watches and no cell writes into another's directory: `<checkpoint>` is `fasth3-dmd`, `fasth3-omniref` or `base`, `<task>` is `t2va`, `fl2va` or `ref2va`, and `<request id>` is the row's ID, such as `w1-measured-seed0`. Each point's bundle, with its requests, media index and summary, is under `artifacts/minimax_h3/check/results/<point>`.
 
-No server states a precision selector: the launch's default `dtype` is `bfloat16` and an empty
-`quantization` loads the model's first preset, `quality`, so every cell measures the
-representation the shipped performance profiles serve.
-
-
 No server states a precision selector: the launch's default `dtype` is `bfloat16` and an empty `quantization` loads the model's first preset, `quality`, so every cell measures the representation the performance deployments serve.
 
 The six cells run in two orders, and the two runs say different things. The baseline order runs `check-base-ref2va` first, because the reference implementation shares one Storage Server key between the two base servers on one checkpoint and a weight its loader computes has no file, so whichever of them runs second inherits the first's pages. Measured both ways: with the reference cell first, all six pass under `--reuse-deployment`; with it last, after the other five, its warmup fails with `invalid_video_output: nonzero_video_variance`, it passes alone on a fresh host, and it fails again once the earlier servers' Storage Server is alive and holds 61 GiB per GPU. The ordering is how the baseline is measured; it is not a property the delivered service may need.

@@ -42,8 +42,10 @@ The checkpoints and adapters the cases serve are released Hugging Face repositor
 
 | Asset | Repository | Cases |
 | --- | --- | --- |
-| `qwen3` | `Qwen/Qwen3-30B-A3B` | every Qwen3 module |
-| `qwen3.6` | `Qwen/Qwen3.6-35B-A3B` | `test_hybrid_package_http.py`, `test_prefill_decode_http.py` |
+| `qwen3` | `Qwen/Qwen3-30B-A3B` | Qwen3-MoE modules (`test_cross_host_http.py`, `test_data_parallel_routing_http.py`, `test_epoch_changes_http.py`, `test_host_kv_cache_http.py`, `test_kv_cache_dtype_http.py`, `test_live_updates_http.py`, `test_parallel_ranks_http.py`, `test_prefill_decode_http.py`, `test_relaunch_http.py`, `test_selection_graphs_http.py`) |
+| `qwen3-dense` | `Qwen/Qwen3-32B` | `test_compile_root_http.py`, `test_handler_package_http.py`, `test_kernel_package_http.py`, `test_model_package_http.py`, `test_package_trap_http.py`, `test_probes_http.py`, `test_runner_package_http.py` |
+| `qwen3.6` | `Qwen/Qwen3.6-35B-A3B` | `test_hybrid_package_http.py`, `test_prefill_decode_http.py`, `test_speculative_runner_http.py`, `test_vision_package_http.py` |
+| `qwen3.8-flash-next-nvfp4` | `RadixArk/Qwen3.8-Flash-Next-NVFP4` | Qwen4-Exp (`Qwen4ExpForConditionalGeneration`) chat cases |
 | `fasth3` | `FastVideo/FastVideo-FastH3-8-Step-V2` | the FastH3 modules |
 | `minimax-h3` | `MiniMaxAI/MiniMax-H3` | `test_minimax_h3_http.py`, `test_minimax_h3_conditions_http.py` |
 | `fasth3-omniref` | `FastVideo/FastVideo-FastH3-Omni-8-Step-V1` | `test_minimax_h3_conditions_http.py` |

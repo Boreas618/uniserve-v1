@@ -1,6 +1,6 @@
 # Expert parallelism
 
-Mixture-of-experts models can shard their routed experts across GPUs. UniServe supports four deployments: schedulers that shard the experts among themselves and exchange tokens at every expert layer, the tensor-parallel ranks of each scheduler sharding its experts among themselves without exchanging tokens, dedicated expert workers that hold the experts while attention workers route tokens to them, and distributed weight data parallelism (DWDP), in which schedulers read missing expert weights from their peers instead of exchanging tokens.
+Mixture-of-experts models can shard their routed experts across GPUs. UniServe supports three deployments: schedulers that shard the experts among themselves and exchange tokens at every expert layer, the tensor-parallel ranks of each scheduler sharding its experts among themselves without exchanging tokens, and dedicated expert workers that hold the experts while attention workers route tokens to them.
 
 ## Schedulers sharing their experts
 
@@ -61,7 +61,7 @@ data_parallel_size = 2
 expert_parallel = true
 ```
 
-Several such schedulers exchange nothing with each other, so they are independent replicas, each an engine of its own as without the flag, and each shards its experts over its own tensor-parallel ranks: `tensor_parallel_size = 2` with `data_parallel_size = 2` runs two replicas of two ranks, each rank holding half the experts. A deployment layout's tensor-parallel groups shard their experts the same way. `moe_config.exchange` keeps its default, and any other exchange is refused, since the exchanges apply across schedulers of one rank each or to dedicated expert workers; a group split over pipeline stages or sequence members has no tensor-parallel ranks to shard the experts over and is refused with the flag.
+Several such schedulers exchange nothing with each other, so they are independent replicas, each an engine of its own as without the flag, and each shards its experts over its own tensor-parallel ranks: `tensor_parallel_size = 2` with `data_parallel_size = 2` runs two replicas of two ranks, each rank holding half the experts. A deployment layout's tensor-parallel groups shard their experts the same way; a group split over pipeline stages or sequence members has no tensor-parallel ranks to shard the experts over and is refused with the flag.
 
 ## Dedicated expert workers
 
