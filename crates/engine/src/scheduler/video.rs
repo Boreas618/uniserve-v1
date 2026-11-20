@@ -3,18 +3,20 @@
 //! ready, the products its calls read and write, and the trajectory it stores when it is
 //! preempted.
 //!
-//! A video request runs a fixed chain of media phases, vllm-omni's step scheduler with the stages
-//! around it: a conditioned request reads its condition media (`MediaRead`); every request
-//! encodes its prompt (`TextEncode`), whose text encoder computes the vision features of the
-//! conditions' vision blocks inside the call, prepares its latents (`LatentPrepare`), which
-//! encodes the condition latents inside the call (the model's `nn::Encoder::encode` and
-//! `nn::Denoiser::prepare_latents`), denoises them one step per call (`Denoise`), decodes the
-//! video in rounds of media units, every rank of the decoder group decoding its share of a round,
-//! and the audio once (`VideoDecode`, `AudioDecode`), encodes each decoded round and the audio
-//! track (`VideoEncode`, `AudioEncode`) and muxes the encoded rounds into the artifact (`Mux`). No
-//! graph object holds this: the calls of a phase are [`Request::video_needed`], whether one more
-//! may be given now is [`Request::video_ready`], and both read only the request's counters and
-//! its groups.
+//! A video request's model functions are its model's: `Model::next` names, function after function,
+//! what the request computes and how many calls ([`FUNCTIONS`], [`Request::plan`]), and the
+//! scheduler forms one batch per named function, the host's phases around them. The chain,
+//! vllm-omni's step scheduler with the stages around it: a conditioned request reads its condition
+//! media (`MediaRead`); every request encodes its prompt (`TextEncode`), whose text encoder
+//! computes the vision features of the conditions' vision blocks inside the call, prepares its
+//! latents (`LatentPrepare`), which encodes the condition latents inside the call (the model's
+//! `encode` and `condition`), denoises them one step per call (`Denoise`), decodes the video in
+//! rounds of media units, every rank of the decoder group decoding its share of a round, and the
+//! audio once (`VideoDecode`, `AudioDecode`), encodes each decoded round and the audio track
+//! (`VideoEncode`, `AudioEncode`) and muxes the encoded rounds into the artifact (`Mux`). No graph
+//! object holds this: the calls of a phase are [`Request::video_needed`] (the plan's, for a phase a
+//! model function computes), whether one more may be given now is [`Request::video_ready`], and
+//! both read only the request's plan, counters and groups.
 //!
 //! Every product is a block of the buffer pool: one per declared result, allocated at admission
 //! for the owner on the group whose phase writes it, in the class of its product kind (the
@@ -30,6 +32,7 @@
 //! A request whose admission found it makes no text encoding, and its latent preparation reads
 //! the pinned block at the same position.
 
+use std::collections::HashMap;
 use std::iter;
 use std::ops::Range;
 
@@ -61,6 +64,48 @@ pub(super) fn products(groups: &[WorkerGroup]) -> &[ProductSpec] {
     pipeline(groups).map_or(&[], |pipeline| pipeline.products.as_slice())
 }
 
+/// The model function each phase's calls compute, as a video model's `Model::next` names it: the
+/// prompt's encoding, the latent preparation (whose call computes the conditioning the network
+/// reads, `condition`, beside the noise, the condition draws and the schedule's start), the
+/// denoising steps and the decodes of the track and of the video. The host's phases (the media
+/// read, the encodes and the muxing) compute no model function: they are the base's, around them.
+pub(super) const FUNCTIONS: [(Phase, &str); 5] = [
+    (Phase::TextEncode, "encode"),
+    (Phase::LatentPrepare, "condition"),
+    (Phase::Denoise, "denoise"),
+    (Phase::AudioDecode, "decode_audio"),
+    (Phase::VideoDecode, "decode_video"),
+];
+
+/// The phase whose calls compute the model function `function`; `None` for a function no phase
+/// computes.
+pub(super) fn phase_of(function: &str) -> Option<Phase> {
+    FUNCTIONS
+        .iter()
+        .find(|(_, name)| *name == function)
+        .map(|(phase, _)| *phase)
+}
+
+/// The record a video model's `next` reads of a request whose model functions were given the
+/// calls `given` so far, by phase: the field `computed` lists each function's calls
+/// (`encode:1,condition:1,denoise:8`), `video_units` states the media units of its timeline (the
+/// tokens of its video decode), and `generated` its denoising steps.
+pub(super) fn plan_fields(
+    given: &[u32; Phase::COUNT],
+    units: u32,
+) -> (u32, HashMap<String, String>) {
+    let computed: Vec<String> = FUNCTIONS
+        .iter()
+        .filter(|(phase, _)| given[phase.index()] > 0)
+        .map(|(phase, name)| format!("{name}:{}", given[phase.index()]))
+        .collect();
+    let extra = HashMap::from([
+        ("computed".to_owned(), computed.join(",")),
+        ("video_units".to_owned(), units.to_string()),
+    ]);
+    (given[Phase::Denoise.index()], extra)
+}
+
 /// A video request's calls, products and trajectory.
 impl Request {
     /// The video request this request is; `None` for a token request.
@@ -79,29 +124,45 @@ impl Request {
     /// How many calls of `phase` a video request makes in all (SD §3.3); 0 for a token request
     /// and for a phase a video request does not run.
     ///
-    /// The prompt is encoded once, unless the admission's `Pin` found its conditioning. The
-    /// denoising steps are those the group that denoises states. A video decode round covers the
-    /// decoder group's width in media units. Each decoded round is encoded once and passed to the
-    /// muxer once, before a final muxing call that assembles the artifact.
+    /// The calls of a phase that computes a model function are the model's: as many as its
+    /// `next` named for the function ([`Request::plan`]), the tokens of a video decode being the
+    /// timeline's media units, of which a round covers the decoder group's width. A scheduler
+    /// that asks no model counts them itself: one encode, preparation and track decode, the
+    /// denoising steps the group that denoises states, and every unit of the timeline. The
+    /// prompt is encoded only when the admission's `Pin` did not find its conditioning. Each
+    /// decoded round is encoded once and passed to the muxer once, before a final muxing call
+    /// that assembles the artifact; the track is encoded once it was decoded.
     pub(super) fn video_needed(&self, phase: Phase, groups: &[WorkerGroup]) -> u32 {
         let Some(video) = self.video() else {
             return 0;
         };
+        let planned = |phase: Phase, own: u32| self.plan.map_or(own, |plan| plan[phase.index()]);
         match phase {
             Phase::MediaRead => u32::from(!video.conditions.is_empty()),
-            Phase::TextEncode => u32::from(!self.found_conditioning()),
-            Phase::LatentPrepare | Phase::AudioDecode | Phase::AudioEncode => 1,
-            Phase::Denoise => self
-                .serving(Phase::Denoise, groups)
-                .map_or(0, |group| group.capacity.denoise_steps),
+            Phase::TextEncode if self.found_conditioning() => 0,
+            Phase::TextEncode | Phase::LatentPrepare | Phase::AudioDecode => planned(phase, 1),
+            Phase::AudioEncode => u32::from(self.video_needed(Phase::AudioDecode, groups) > 0),
+            Phase::Denoise => {
+                let steps = self.serving(Phase::Denoise, groups);
+                planned(phase, steps.map_or(0, |group| group.capacity.denoise_steps))
+            }
             Phase::VideoDecode | Phase::VideoEncode => {
-                video.sampling.video_units.div_ceil(self.width(groups))
+                let units = planned(Phase::VideoDecode, video.sampling.video_units);
+                units.div_ceil(self.width(groups))
             }
             Phase::Mux => self
                 .video_needed(Phase::VideoEncode, groups)
                 .saturating_add(1),
             _ => 0,
         }
+    }
+
+    /// The denoising steps the request makes on `group`, the group that denoises it: the
+    /// model's plan's, or the steps the group states for a scheduler that asks no model.
+    pub(super) fn denoise_steps(&self, group: &WorkerGroup) -> u32 {
+        self.plan.map_or(group.capacity.denoise_steps, |plan| {
+            plan[Phase::Denoise.index()]
+        })
     }
 
     /// Whether a video request may be given one more call of `phase` now (SD §3.3, with the rules
@@ -1188,6 +1249,7 @@ mod tests {
     use crossbeam_channel::Receiver;
     use nn::pipeline::{Pipeline, Product};
 
+    use super::{phase_of, plan_fields};
     use crate::scheduler::Output;
     use crate::scheduler::kv::DEVICE;
     use crate::scheduler::{Capacity, Executor, Request, RequestStatus, Scheduler, WorkerGroup};
@@ -1397,6 +1459,7 @@ mod tests {
             attachments,
             scheduled: [0; Phase::COUNT],
             completed: [0; Phase::COUNT],
+            plan: None,
             early: Vec::new(),
             blocks: Vec::new(),
             queued: false,
@@ -1600,6 +1663,43 @@ mod tests {
         for phase in [Phase::VisionEncode, Phase::LatentEncode] {
             assert_eq!(conditioned.video_needed(phase, &groups), 0, "{phase:?}");
         }
+    }
+
+    /// A request whose model planned its functions makes the calls the plan names: the plan's
+    /// denoising steps in place of the group's, and its video decode's units in rounds of the
+    /// decoder's width, which its encodes and muxing calls follow.
+    #[test]
+    fn a_planned_request_makes_the_calls_its_model_names() {
+        let groups = groups(&[(A, &phases()[..])]);
+        let mut planned = request(video(3, 40, Vec::new()), &on(A));
+        let mut plan = [0; Phase::COUNT];
+        for (phase, calls) in [
+            (Phase::TextEncode, 1),
+            (Phase::LatentPrepare, 1),
+            (Phase::Denoise, 6),
+            (Phase::AudioDecode, 1),
+            (Phase::VideoDecode, 5),
+        ] {
+            plan[phase.index()] = calls;
+        }
+        planned.plan = Some(plan);
+
+        let needed = |phase| planned.video_needed(phase, &groups);
+        assert_eq!(needed(Phase::Denoise), 6);
+        assert_eq!(needed(Phase::VideoDecode), 3);
+        assert_eq!(needed(Phase::VideoEncode), 3);
+        assert_eq!(needed(Phase::Mux), 4);
+        assert_eq!(needed(Phase::AudioEncode), 1);
+
+        // The record the model reads of the plan states each function's calls given so far.
+        let (generated, extra) = plan_fields(&plan, 5);
+        assert_eq!(generated, 6);
+        assert_eq!(
+            extra["computed"],
+            "encode:1,condition:1,denoise:6,decode_audio:1,decode_video:5"
+        );
+        assert_eq!(phase_of("decode_video"), Some(Phase::VideoDecode));
+        assert_eq!(phase_of("splice"), None);
     }
 
     /// On one group, each phase is offered once the phase before it is scheduled; denoising

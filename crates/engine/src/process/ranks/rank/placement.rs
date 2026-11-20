@@ -15,6 +15,21 @@ use crate::batch::Phase;
 use super::ModelRunner;
 
 impl ModelRunner {
+    /// The checkpoint the deployment's family reads, which the model the executors compute opens
+    /// over: a causal model's shards, or a video pipeline composed from the deployment's sources
+    /// ([`Self::open_video_checkpoint`]).
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint whose headers do not read, or sources that do not compose.
+    pub(crate) fn checkpoint_read(&self) -> Result<nn::Checkpoint> {
+        match self.family.model {
+            Model::Video(_) => Ok(self.open_video_checkpoint()?.0),
+            Model::Text => nn::Checkpoint::open(self.checkpoint())
+                .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display())),
+        }
+    }
+
     /// This rank's video checkpoint as its family composes it from the deployment's sources (the
     /// checkpoint the launch names, the base release it continues and the adapter fused into
     /// it), with the family's reading of it under the epoch's precision policy.

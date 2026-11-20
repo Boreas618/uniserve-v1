@@ -4,7 +4,9 @@
 //!
 //! A request keeps four contexts on the device ([`H3State`]): the prompt's features as the text
 //! encoder wrote them and the conditioning the network reads, both functions of the request's
-//! inputs alone, and its video and audio latents, which every denoising step overwrites. The model
+//! inputs alone, and its video and audio latents, which every denoising step overwrites. `next`
+//! names the functions a request computes in turn, with their calls (`encode`, `condition`, the
+//! schedule's `denoise` steps, `decode_audio`, one `decode_video` per media unit), and the model
 //! computes each function of the pipeline the base asks for:
 //!
 //! | Function | Computes |
@@ -525,6 +527,48 @@ fn euler_step(
     Ok(out)
 }
 
+/// The functions a request computes, in order, and the calls of each: its prompt's encoding, the
+/// preparation of its latents (`condition`, whose call also draws its noise and its conditions'
+/// anchors and starts the schedule), its `steps` denoising steps, its track's decode and one
+/// video decode per media unit of its timeline.
+fn functions(steps: u32, units: u32) -> [(&'static str, u32); 5] {
+    [
+        ("encode", 1),
+        ("condition", 1),
+        ("denoise", steps),
+        ("decode_audio", 1),
+        ("decode_video", units),
+    ]
+}
+
+/// What `request` computes next on a schedule of `steps` steps: the first function of
+/// [`functions`] whose calls its record's `computed` (`encode:1,condition:1,...`) does not yet
+/// count in full, with the calls that wait; `None` once it computed every one.
+fn next_call(steps: u32, request: &Request) -> Option<Call> {
+    let computed = request.extra("computed").unwrap_or_default();
+    let given = |function: &str| -> u32 {
+        computed
+            .split(',')
+            .filter_map(|entry| entry.split_once(':'))
+            .find(|(name, _)| *name == function)
+            .and_then(|(_, calls)| calls.parse().ok())
+            .unwrap_or(0)
+    };
+    let units = request
+        .extra("video_units")
+        .and_then(|units| units.parse().ok())
+        .unwrap_or(0);
+
+    functions(steps, units)
+        .into_iter()
+        .find_map(
+            |(function, calls)| match calls.saturating_sub(given(function)) {
+                0 => None,
+                pending => Some(Call::new(function, pending)),
+            },
+        )
+}
+
 impl Model for MinimaxH3 {
     type State = H3State;
 
@@ -584,12 +628,7 @@ impl Model for MinimaxH3 {
     }
 
     fn next(&self, request: &Request) -> Option<Call> {
-        // The request's denoising steps: the evaluations of the schedule it has not computed.
-        let steps = self.config.schedule.num_steps() as u32;
-        match steps.saturating_sub(request.generated()) {
-            0 => None,
-            pending => Some(Call::new("denoise", pending)),
-        }
+        next_call(self.config.schedule.num_steps() as u32, request)
     }
 
     fn forward(&self, batch: &mut Batch<H3State>) -> Result<Outputs> {
@@ -670,5 +709,53 @@ impl Model for MinimaxH3 {
                 "MiniMax-H3 computes no function `{other}`"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uniserve::request::{Request, RequestId};
+    use uniserve_testing::{Base, Record};
+
+    use super::next_call;
+
+    /// What a request of three media units on a schedule of eight steps computes next, its
+    /// record counting `computed` calls given: the function and its calls that wait.
+    fn named(computed: &str) -> Option<(String, u32)> {
+        let mut base = Base::default();
+        base.record(
+            1,
+            Record {
+                extras: vec![
+                    ("computed".to_owned(), computed.to_owned()),
+                    ("video_units".to_owned(), "3".to_owned()),
+                ],
+                ..Record::default()
+            },
+        );
+        let call = base.run(|| next_call(8, &Request::new(RequestId(1), None)));
+        call.map(|call| (call.name().to_owned(), call.tokens()))
+    }
+
+    #[test]
+    fn a_request_encodes_prepares_denoises_and_decodes_in_turn() {
+        let call = |name: &str, tokens| Some((name.to_owned(), tokens));
+
+        assert_eq!(named(""), call("encode", 1));
+        assert_eq!(named("encode:1"), call("condition", 1));
+        assert_eq!(named("encode:1,condition:1"), call("denoise", 8));
+        assert_eq!(named("encode:1,condition:1,denoise:5"), call("denoise", 3));
+        assert_eq!(
+            named("encode:1,condition:1,denoise:8"),
+            call("decode_audio", 1)
+        );
+        assert_eq!(
+            named("encode:1,condition:1,denoise:8,decode_audio:1,decode_video:1"),
+            call("decode_video", 2)
+        );
+        assert_eq!(
+            named("encode:1,condition:1,denoise:8,decode_audio:1,decode_video:3"),
+            None
+        );
     }
 }

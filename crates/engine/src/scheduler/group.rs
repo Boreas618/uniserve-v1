@@ -156,7 +156,7 @@ impl WorkerGroup {
         let gives_up = match stage {
             Phase::Denoise => {
                 phase == Phase::Denoise
-                    && request.completed[Phase::Denoise.index()] == self.capacity.denoise_steps
+                    && request.completed[Phase::Denoise.index()] == request.denoise_steps(self)
             }
             _ => request.in_flight(phase) == 0,
         };
@@ -205,7 +205,7 @@ impl WorkerGroup {
         match self.stage(phase) {
             Phase::Denoise => {
                 request.scheduled[Phase::LatentPrepare.index()] > 0
-                    && request.completed[Phase::Denoise.index()] < self.capacity.denoise_steps
+                    && request.completed[Phase::Denoise.index()] < request.denoise_steps(self)
             }
             _ => request.in_flight(phase) > 0,
         }
@@ -643,6 +643,7 @@ mod tests {
             attachments: Vec::new(),
             scheduled: [0; Phase::COUNT],
             completed: [0; Phase::COUNT],
+            plan: None,
             early: Vec::new(),
             blocks: vec![Blocks::default()],
             queued: false,

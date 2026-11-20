@@ -322,7 +322,7 @@ fn main() {
 }
 ```
 
-The model reads its checkpoint itself: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 export's `fastvideo_inference.json` (its DMD ladder and its attention, dense or video sparse); the base release runs its 50-point grid. A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the denoising steps a request has left. Its `forward` computes the function each call of the pipeline names:
+The model reads its checkpoint itself: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 export's `fastvideo_inference.json` (its DMD ladder and its attention, dense or video sparse); the base release runs its 50-point grid. A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the functions a request computes in turn and their calls: `encode`, `condition` (the latent preparation), the schedule's `denoise` steps, `decode_audio` and one `decode_video` per media unit; the scheduler plans the request's calls from these answers. Its `forward` computes the function each call of the pipeline names:
 
 | Function | Computes |
 | --- | --- |

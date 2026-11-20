@@ -231,7 +231,7 @@ impl Engine {
         opened: &Opened,
         pairs: Vec<QueuePair>,
         capacities: Vec<(GroupId, Capacity)>,
-        (schedule, model): (Option<registry::Module>, Option<&Path>),
+        (schedule, model): (Option<registry::Module>, Option<Arc<nn::Checkpoint>>),
         mut executor_of: impl FnMut(
             usize,
             &[GroupId],
@@ -319,14 +319,11 @@ impl Engine {
             // Scheduler `index` of replica `launch.replica` is the deployment's scheduler
             // `replica + index` (`EngineArgs::replica`).
             scheduler.number(launch.replica + u32::try_from(index).unwrap_or(u32::MAX));
-            // A text deployment's scheduler asks the model its executors compute what each request
-            // computes next.
-            let text = capacities
-                .iter()
-                .all(|(_, capacity)| capacity.pipeline.is_none());
-            if let Some(model) = model.filter(|_| text) {
+            // The scheduler asks the model its executors compute what each request computes next:
+            // a token request's next call, a video request's functions.
+            if let Some(model) = &model {
                 scheduler
-                    .serve_model(model)
+                    .serve_model(Arc::clone(model))
                     .with_context(|| format!("opening scheduler {index}'s model"))?;
             }
             features |= scheduler.limits().features;
@@ -761,7 +758,7 @@ pub(crate) fn start(
         &opened,
         pairs,
         capacities,
-        (schedule, Some(Path::new(&launch.engine_config.model.model))),
+        (schedule, Some(Arc::new(model_runner.checkpoint_read()?))),
         |_, groups, inbox| {
             let shadow = Arc::new(Mutex::new(Shadow::default()));
             let groups =

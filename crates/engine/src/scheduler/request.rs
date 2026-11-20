@@ -73,6 +73,11 @@ pub(crate) struct Request {
     pub scheduled: [u32; Phase::COUNT],
     /// Per phase, the calls whose output was applied, in index order.
     pub completed: [u32; Phase::COUNT],
+    /// A video request's plan: per phase, the calls of the model function the phase computes,
+    /// as the model's `Model::next` names them in turn (`Request::video_needed`); `None` until
+    /// the model is asked, and for a request of a scheduler that asks no model, whose calls are
+    /// the base's own counts.
+    pub plan: Option<[u32; Phase::COUNT]>,
     /// Outputs that returned ahead of an earlier call of the same phase: the phase and the call's
     /// index.
     pub early: Vec<(Phase, u32)>,
@@ -284,6 +289,7 @@ impl Request {
             attachments: Vec::new(),
             scheduled: [0; Phase::COUNT],
             completed: [0; Phase::COUNT],
+            plan: None,
             early: Vec::new(),
             blocks: Vec::new(),
             queued: true,
