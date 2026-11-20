@@ -128,7 +128,7 @@ A runner serves one stage a rank holds (`crates/engine/src/runner.rs`): it holds
 | Runner | Capability | Serves |
 | --- | --- | --- |
 | `CausalLmRunner` (`runner/causal_lm.rs`) | `runner::model::TextModel` | A causal language model's batches: prefill, decode and verification, served in captured buckets, with the request slots and the KV cache its steps advance |
-| `VisionRunner` (`runner/vision.rs`) | `nn::capability::Vision` of a `TextModel` | A token request's image encoding, into the encoder output its prefills read |
+| `VisionRunner` (`runner/vision.rs`) | A `TextModel`'s image rules and its image encode (`TextModel::images`, the checkpoint's image processor; `TextModel::encode_image`, the model package's `encode`) | A token request's image encoding, into the encoder output its prefills read |
 | `EncoderRunner` (`runner/encoder.rs`) | `nn::capability::Encoder` | A video request's text encoding |
 | `DenoiserRunner` (`runner/denoiser.rs`) | `nn::capability::Denoiser` | A video request's latent preparation and its denoising steps, over its state in its slot's row |
 | `DecoderRunner` (`runner/decoder.rs`) | `nn::capability::Decoder`, with `nn::capability::Splicer` for a video | A video request's decode of its clips and its audio track, from the latents in the rank's media products |

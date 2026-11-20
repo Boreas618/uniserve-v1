@@ -17,7 +17,8 @@
 use std::collections::BTreeMap;
 
 use nn::family::{ExpertShape, TokenHistory};
-use nn::{ExpertExchange, Result, Tensor, TokenBatch, Vision};
+use nn::{ExpertExchange, PatchFormat, PixelNorm, Result, Tensor, TokenBatch};
+use processing::ImageProcessor;
 use tensor::DType;
 
 use crate::memory::cache::Blocks;
@@ -234,11 +235,27 @@ pub trait TextModel: CausalLm + Send + Sync + std::any::Any {
     /// layers), when the model loaded one; `None` for a model that drafts nothing.
     fn drafter(&self) -> Option<&dyn Drafter>;
 
-    /// Its vision tower, when the checkpoint declares one and the placement serves it
-    /// (`nn::family::TextPlacement::vision`): the model then takes image rows in a prefill
-    /// ([`TokenBatch::rope_positions`]).
-    fn vision(&self) -> Option<&dyn Vision> {
+    /// The images it encodes, when the checkpoint declares a vision tower and the placement
+    /// serves it (`nn::family::TextPlacement::vision`): the checkpoint's image processor, by
+    /// which execution sizes an image and places its rows; the model then takes image rows in a
+    /// prefill ([`TokenBatch::rope_positions`]). `None` for a model that encodes none.
+    fn images(&self) -> Option<&Images> {
         None
+    }
+
+    /// The model's encode of one image of `grid`: `pixels` (`[patches, width]` in
+    /// [`Images::patch_format`]) into `out`, the buffer execution keeps the image's rows in,
+    /// `[rows, hidden]` in the model's activation type, `rows` being [`Images::image_rows`].
+    ///
+    /// # Errors
+    ///
+    /// A model that encodes no image, tensors that do not describe `grid`, or what the model
+    /// refuses.
+    fn encode_image(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> Result<()> {
+        let _ = (grid, pixels, out);
+        Err(nn::Error::Unsupported(
+            "a model that encodes no image".to_owned(),
+        ))
     }
 
     /// The token ids its layers read beside the embeddings, such as an n-gram hash embedding
@@ -247,4 +264,137 @@ pub trait TextModel: CausalLm + Send + Sync + std::any::Any {
     /// ([`TokenBatch::token_history`]) to every forward, and lends neither for a model that
     /// states `None`.
     fn token_history(&self) -> Option<TokenHistory>;
+}
+
+/// The images a model encodes, as execution sizes them, lays their pixels out and places their
+/// rows: the checkpoint's image processor (request processing's rules, `processing::ImageProcessor`),
+/// how the tower reads an image's pixels, and the rotary axes of a row's coordinates. The encode
+/// itself is the model's ([`TextModel::encode_image`]).
+pub struct Images {
+    processor: Box<dyn ImageProcessor>,
+    /// The rotary axes of a row's coordinates.
+    axes: u32,
+    /// The processor's patch rows, in the model's activation type.
+    format: PatchFormat,
+}
+
+impl Images {
+    /// The images `processor` sizes, read as patch rows of `dtype`.
+    ///
+    /// # Errors
+    ///
+    /// A processor that states no coordinates of its smallest block.
+    pub fn new(processor: Box<dyn ImageProcessor>, dtype: DType) -> Result<Self> {
+        // The axes of the smallest block's coordinates: one merge block of one frame.
+        let patches = processor.patches();
+        let axes = processor
+            .coordinates([1, patches.merge, patches.merge])
+            .map_err(nn::Error::Unsupported)?
+            .len() as u32;
+        let format = PatchFormat {
+            side: patches.side,
+            temporal: patches.temporal,
+            merge: patches.merge,
+            channels: patches.channels,
+            norm: PixelNorm {
+                mean: patches.mean,
+                std: patches.std,
+            },
+            dtype,
+        };
+        Ok(Self {
+            processor,
+            axes,
+            format,
+        })
+    }
+
+    /// The patch grid `[time, rows, columns]` an image of `height` x `width` pixels is resized
+    /// to: the processor's rule.
+    ///
+    /// # Errors
+    ///
+    /// An image the processor cannot size (an aspect it refuses).
+    pub fn image_grid(&self, height: u32, width: u32) -> Result<[u32; 3]> {
+        self.processor
+            .grid(width, height)
+            .map_err(nn::Error::Unsupported)
+    }
+
+    /// How the tower reads an image's pixels: one patch row per patch of the grid.
+    pub fn patch_format(&self) -> PatchFormat {
+        self.format
+    }
+
+    /// The rows one image of `grid` encodes to: the tokens of its block in the context.
+    ///
+    /// # Errors
+    ///
+    /// A grid of more than one time step, or one the processor states no coordinates of.
+    pub fn image_rows(&self, grid: [u32; 3]) -> Result<u32> {
+        if grid[0] != 1 {
+            return Err(nn::Error::Unsupported(format!(
+                "an image is one time step, not the grid {grid:?}"
+            )));
+        }
+        let coordinates = self
+            .processor
+            .coordinates(grid)
+            .map_err(nn::Error::Unsupported)?;
+
+        Ok(coordinates.first().map_or(0, Vec::len) as u32)
+    }
+
+    /// The most rows an image the processor sizes encodes to: the block of the largest image.
+    pub fn max_image_rows(&self) -> u32 {
+        self.processor.max_tokens()
+    }
+
+    /// The patch grid execution captures an encode of `rows` rows over: one time step, its sides
+    /// the most nearly equal whole merge blocks that make `rows` rows.
+    ///
+    /// # Errors
+    ///
+    /// A row count no grid encodes to.
+    pub fn bucket_grid(&self, rows: u32) -> Result<[u32; 3]> {
+        let merge = self.format.merge;
+        let short = (1..=rows.isqrt())
+            .rev()
+            .find(|side| rows.is_multiple_of(*side));
+        match short {
+            Some(short) => Ok([1, short * merge, rows / short * merge]),
+            None => Err(nn::Error::Unsupported(format!(
+                "no image grid encodes to {rows} rows"
+            ))),
+        }
+    }
+
+    /// The rotary axes of [`TokenBatch::rope_positions`] a batch with image rows states.
+    pub fn position_axes(&self) -> u32 {
+        self.axes
+    }
+
+    /// The rotary coordinates of an image block of `grid` whose first row takes logical position
+    /// `start`: an `[axes, rows]` I32 CPU tensor, axis-major, `rows` being
+    /// [`Images::image_rows`]. A text row reads its own position on every axis.
+    ///
+    /// # Errors
+    ///
+    /// As [`Images::image_rows`].
+    pub fn image_positions(&self, grid: [u32; 3], start: u32) -> Result<Tensor> {
+        let start = i32::try_from(start)
+            .map_err(|_| nn::Error::Unsupported(format!("an image block at position {start}")))?;
+        let axes = self
+            .processor
+            .coordinates(grid)
+            .map_err(nn::Error::Unsupported)?;
+        let rows = axes.first().map_or(0, Vec::len);
+        let values: Vec<i32> = axes.iter().flatten().map(|value| value + start).collect();
+
+        Ok(Tensor::from_vec(
+            values,
+            (axes.len(), rows),
+            &tensor::Device::Cpu,
+        )?)
+    }
 }

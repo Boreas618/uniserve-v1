@@ -107,7 +107,7 @@ impl Features {
     /// The bytes of device memory the feature buffer of `model` takes for buckets of at most
     /// `tokens` tokens; zero for a model without a vision tower.
     pub(super) fn bytes(model: &dyn TextModel, tokens: usize) -> Result<u64> {
-        match model.vision() {
+        match model.images() {
             Some(vision) => Ok(offsets(
                 tokens,
                 model.hidden() as usize,
@@ -134,7 +134,7 @@ impl Features {
         memory: Arc<BufferMemory>,
         class: u8,
     ) -> Result<Self> {
-        let vision = model.vision().ok_or_else(|| {
+        let vision = model.images().ok_or_else(|| {
             Error::Invalid("a feature buffer lent to a runner of a model without vision".into())
         })?;
         let (hidden, dtype) = (model.hidden() as usize, model.dtype());

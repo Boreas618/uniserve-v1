@@ -37,8 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use nn::family::{ExpertOrder, ExpertShape, TextPlacement, TokenHistory};
-use nn::{ExpertExchange, PatchFormat, PixelNorm, TokenBatch, Vision, WeightLoader};
-use processing::ImageProcessor;
+use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use registry::{Budget, Builtin, Host, Instance, Module, Registry};
 use service::lock;
 use tensor::{DType, Tensor};
@@ -49,7 +48,7 @@ use uniserve::request::{Request, RequestId};
 
 use crate::memory::cache::Blocks;
 use crate::memory::context::{self, Backing, Extent, IndexKeys, StateField};
-use crate::runner::model::{Buffers, CausalLm, Drafter, TextModel};
+use crate::runner::model::{Buffers, CausalLm, Drafter, Images, TextModel};
 use host::{ExchangedLayer, Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
@@ -475,7 +474,7 @@ pub(crate) fn load(
         .iter()
         .any(|(_, backing)| *backing == Backing::Content);
     let images = match encodes {
-        true => Some(Images::bind(family, checkpoint, dtype)?),
+        true => Some(images(family, checkpoint, dtype)?),
         false => None,
     };
 
@@ -524,8 +523,7 @@ pub(crate) fn load(
     }
     let drafts = context::draft_pages(&backings).is_some();
 
-    // The rules encode through the model that holds them.
-    Ok(Arc::new_cyclic(|this| PackageModel {
+    Ok(Arc::new(PackageModel {
         instance: Arc::new(Mutex::new((instance, model))),
         retired: Mutex::new(Vec::new()),
         module: served,
@@ -548,10 +546,7 @@ pub(crate) fn load(
         drafts,
         history,
         backings,
-        images: images.map(|rules| Images {
-            model: Weak::clone(this),
-            ..rules
-        }),
+        images,
     }))
 }
 
@@ -592,82 +587,45 @@ fn row_bytes(table: &[usize], dtype: DType) -> nn::Result<usize> {
     Ok(table.get(1).copied().unwrap_or(0) * element)
 }
 
-/// The image processor of a model that encodes images: how the rank sizes an image, lays its
-/// pixels out and places its rows ([`processing::ImageProcessor`]), and the rotary axes of a
-/// row's coordinates.
-struct Images {
-    processor: Box<dyn ImageProcessor>,
-    /// The rotary axes of a row's coordinates.
-    axes: u32,
-    /// The processor's patch rows, in the model's activation type.
-    format: PatchFormat,
-    /// The model whose `encode` computes an image's rows, which holds these rules.
-    model: Weak<PackageModel>,
-}
-
-impl Images {
-    /// The image processor `family` binds to `checkpoint`'s processor files, as request
-    /// processing binds it to size the images' blocks. The worker binds it with no option: a
-    /// deployment's processor options are request processing's.
-    ///
-    /// # Errors
-    ///
-    /// A family that takes no images, processor files the checkpoint lacks or the family
-    /// refuses.
-    fn bind(
-        family: &processing::Family,
-        checkpoint: &nn::Checkpoint,
-        dtype: DType,
-    ) -> nn::Result<Self> {
-        let processing::Serving::Chat(processing::ChatProfile {
-            images: Some(images),
-            ..
-        }) = family.serving
-        else {
-            return Err(refused(format!(
-                "it encodes images, and the family {} takes none",
-                family.id
-            )));
-        };
-        let files = images
-            .processor_files()
-            .iter()
-            .map(|name| {
-                let path = checkpoint.root().join(name);
-                std::fs::read_to_string(&path).map_err(|source| nn::Error::Io { path, source })
-            })
-            .collect::<nn::Result<Vec<_>>>()?;
-        let processor = images
-            .bind(&files, &serde_json::Map::new())
-            .map_err(|problem| nn::Error::Checkpoint {
-                path: checkpoint.root().to_path_buf(),
-                problem,
-            })?;
-
-        // The axes of the smallest block's coordinates: one merge block of one frame.
-        let patches = processor.patches();
-        let axes = processor
-            .coordinates([1, patches.merge, patches.merge])
-            .map_err(refused)?
-            .len() as u32;
-        let format = PatchFormat {
-            side: patches.side,
-            temporal: patches.temporal,
-            merge: patches.merge,
-            channels: patches.channels,
-            norm: PixelNorm {
-                mean: patches.mean,
-                std: patches.std,
-            },
-            dtype,
-        };
-        Ok(Self {
-            processor,
-            axes,
-            format,
-            model: Weak::new(),
+/// The images of a model that encodes images: the image processor `family` binds to
+/// `checkpoint`'s processor files, as request processing binds it to size the images' blocks,
+/// read as patch rows of `dtype`. The worker binds it with no option: a deployment's processor
+/// options are request processing's.
+///
+/// # Errors
+///
+/// A family that takes no images, processor files the checkpoint lacks or the family refuses.
+fn images(
+    family: &processing::Family,
+    checkpoint: &nn::Checkpoint,
+    dtype: DType,
+) -> nn::Result<Images> {
+    let processing::Serving::Chat(processing::ChatProfile {
+        images: Some(images),
+        ..
+    }) = family.serving
+    else {
+        return Err(refused(format!(
+            "it encodes images, and the family {} takes none",
+            family.id
+        )));
+    };
+    let files = images
+        .processor_files()
+        .iter()
+        .map(|name| {
+            let path = checkpoint.root().join(name);
+            std::fs::read_to_string(&path).map_err(|source| nn::Error::Io { path, source })
         })
-    }
+        .collect::<nn::Result<Vec<_>>>()?;
+    let processor = images
+        .bind(&files, &serde_json::Map::new())
+        .map_err(|problem| nn::Error::Checkpoint {
+            path: checkpoint.root().to_path_buf(),
+            problem,
+        })?;
+
+    Images::new(processor, dtype).map_err(refused)
 }
 
 /// Opens the model in `instance` at the rank `mesh` places, over extents, and runs its forward
@@ -1396,80 +1354,25 @@ impl TextModel for PackageModel {
         self.history
     }
 
-    fn vision(&self) -> Option<&dyn Vision> {
-        self.images.as_ref().map(|rules| rules as &dyn Vision)
-    }
-}
-
-/// The images of a model that encodes images, as the rank sizes and places them: the family's
-/// image processor's rules, and the model's `encode` ([`PackageModel::encode`]).
-impl Vision for Images {
-    fn image_grid(&self, height: u32, width: u32) -> nn::Result<[u32; 3]> {
-        self.processor.grid(width, height).map_err(refused)
+    fn images(&self) -> Option<&Images> {
+        self.images.as_ref()
     }
 
-    fn patch_format(&self) -> PatchFormat {
-        self.format
-    }
-
-    fn image_rows(&self, grid: [u32; 3]) -> nn::Result<u32> {
-        if grid[0] != 1 {
-            return Err(refused(format!(
-                "an image is one time step, not the grid {grid:?}"
-            )));
-        }
-        let coordinates = self.processor.coordinates(grid).map_err(refused)?;
-
-        Ok(coordinates.first().map_or(0, Vec::len) as u32)
-    }
-
-    fn max_image_rows(&self) -> u32 {
-        self.processor.max_tokens()
-    }
-
-    /// One time step, its sides the most nearly equal whole merge blocks that make `rows` rows.
-    fn bucket_grid(&self, rows: u32) -> nn::Result<[u32; 3]> {
-        let merge = self.format.merge;
-        let short = (1..=rows.isqrt())
-            .rev()
-            .find(|side| rows.is_multiple_of(*side));
-        match short {
-            Some(short) => Ok([1, short * merge, rows / short * merge]),
-            None => Err(refused(format!("no image grid encodes to {rows} rows"))),
-        }
-    }
-
-    fn position_axes(&self) -> u32 {
-        self.axes
-    }
-
-    fn image_positions(&self, grid: [u32; 3], start: u32) -> nn::Result<Tensor> {
-        let start = i32::try_from(start)
-            .map_err(|_| refused(format!("an image block at position {start}")))?;
-        let axes = self.processor.coordinates(grid).map_err(refused)?;
-        let rows = axes.first().map_or(0, Vec::len);
-        let values: Vec<i32> = axes.iter().flatten().map(|value| value + start).collect();
-
-        Ok(Tensor::from_vec(
-            values,
-            (axes.len(), rows),
-            &tensor::Device::Cpu,
-        )?)
-    }
-
+    /// The model's `encode` of the image ([`PackageModel::encode`]), into `out` of the image's
+    /// rows of the model's width.
     fn encode_image(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
-        let model = self
-            .model
-            .upgrade()
-            .ok_or_else(|| refused("an image is encoded after its model was released"))?;
-        let rows = self.image_rows(grid)? as usize;
-        if out.dims() != [rows, model.hidden as usize] {
+        let images = self
+            .images
+            .as_ref()
+            .ok_or_else(|| refused("it encodes no image"))?;
+        let rows = images.image_rows(grid)? as usize;
+        if out.dims() != [rows, self.hidden as usize] {
             return Err(refused(format!(
                 "an image of {rows} rows written into {:?}",
                 out.dims()
             )));
         }
-        model.encode(grid, pixels, out)
+        self.encode(grid, pixels, out)
     }
 }
 

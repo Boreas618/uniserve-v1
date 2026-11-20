@@ -755,7 +755,7 @@ fn the_qwen36_package_encodes_an_image() {
         Some("qwen36"),
         &WITH_VISION,
     );
-    let encoder = package.vision().expect("the package's tower");
+    let encoder = package.images().expect("the package's images");
 
     let grid = encoder.image_grid(448, 672).expect("an image's grid");
     assert_eq!(grid, [1, 28, 42]);
@@ -769,7 +769,7 @@ fn the_qwen36_package_encodes_an_image() {
             let format = encoder.patch_format();
             let pixels = meta((28 * 42, format.width() as usize), format.dtype);
             let features = meta((rows as usize, package.hidden() as usize), package.dtype());
-            encoder.encode_image(grid, &pixels, &features)
+            package.encode_image(grid, &pixels, &features)
         });
         encoded.unwrap_or_else(|error| panic!("the image's rows: {error}"));
         recording.launches
