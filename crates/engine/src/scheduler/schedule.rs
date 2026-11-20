@@ -702,8 +702,8 @@ impl Scheduler {
             }
             // Waiting for units since its last shortage: it asks again once they show, or once
             // nothing given up is still on its way back, when it is short again.
-            if let Some(&(region, units)) = self.short.get(&id) {
-                if self.kv.available(region) < units && self.returning(region) {
+            if let Some((region, units, awaited)) = self.short.get(&id) {
+                if self.kv.available(*region) < *units && self.returning(*region, awaited) {
                     continue;
                 }
                 self.short.remove(&id);
@@ -727,8 +727,8 @@ impl Scheduler {
                 let waited = |region: usize| {
                     self.short
                         .iter()
-                        .filter(|&(other, &(at, _))| *other != id && at == region)
-                        .map(|(_, &(_, units))| units)
+                        .filter(|&(other, &(at, ..))| *other != id && at == region)
+                        .map(|(_, &(_, units, _))| units)
                         .fold(0, u32::saturating_add)
                 };
                 // The region among the class's whose units do not cover `blocks`: of those left
@@ -780,32 +780,104 @@ impl Scheduler {
         }
     }
 
-    /// Whether units given up may still come back to `region` (an index): the buffer pool
-    /// retires some there, a finished request still holds its blocks, or a `Release`, a `Detach`
-    /// or an `Evict` has not been responded to.
-    fn returning(&self, region: usize) -> bool {
-        let gives_up = |request: &runtime::Request| {
-            matches!(
-                request,
-                runtime::Request::Release { .. }
-                    | runtime::Request::Detach { .. }
-                    | runtime::Request::Evict { .. }
-            )
+    /// Whether what was on its way back to `region` (an index) at a request's shortage,
+    /// `awaited` ([`Self::given_back`] then), is still on its way: a `Release`, a `Detach` or an
+    /// `Evict` of the region not yet responded to, or a finished request that still holds units
+    /// there. What was given back since, or to another region, does not count.
+    fn returning(&self, region: usize, awaited: &[runtime::Request]) -> bool {
+        if awaited.is_empty() {
+            return false;
+        }
+        let now = self.given_back(region);
+        awaited.iter().any(|request| now.contains(request))
+    }
+
+    /// What is on its way back to `region` (an index) now: every `Release`, `Detach` and `Evict`
+    /// whose units lie there, held, being stamped, waiting behind a request being stamped or
+    /// outstanding, and for each finished request that still holds units there the `Detach` of
+    /// its owners that gives them back. Each is stated without its stamps, which gather while it
+    /// is stamped, so that one request is the same through its way to the buffer pool.
+    fn given_back(&self, region: usize) -> Vec<runtime::Request> {
+        let unstamped = |request: &runtime::Request| match request {
+            runtime::Request::Release {
+                owner,
+                class,
+                at,
+                count,
+                ..
+            } => Some(runtime::Request::Release {
+                owner: *owner,
+                class: *class,
+                at: *at,
+                count: *count,
+                after: Vec::new(),
+            }),
+            runtime::Request::Detach { owner, .. } => Some(runtime::Request::Detach {
+                owner: *owner,
+                after: Vec::new(),
+            }),
+            runtime::Request::Evict { keys } => {
+                Some(runtime::Request::Evict { keys: keys.clone() })
+            }
+            _ => None,
         };
-        self.kv.retiring(region) > 0
-            || self
-                .requests
-                .values()
-                .any(|request| request.status == RequestStatus::Finished)
-            || self.held.iter().any(gives_up)
-            || self
-                .stamping
-                .values()
-                .any(|(request, _, _)| gives_up(request))
-            || self
-                .outstanding
-                .values()
-                .any(|(_, request, _)| gives_up(request))
+        let following = self
+            .stamping
+            .values()
+            .flat_map(|(request, _, following)| std::iter::once(request).chain(following));
+        let pending = self
+            .held
+            .iter()
+            .chain(following)
+            .chain(self.outstanding.values().map(|(_, request, _)| request));
+        let mut given: Vec<runtime::Request> = pending
+            .filter(|request| self.gives_back_to(request, region))
+            .filter_map(unstamped)
+            .collect();
+
+        // A finished request gives its units back by its owners' `Detach`, which it may not
+        // have written yet.
+        let finished = self.requests.values().filter(|request| {
+            request.status == RequestStatus::Finished && self.units_held(request, region) > 0
+        });
+        for request in finished {
+            for &(_, owner, ..) in &request.attachments {
+                let detach = runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                };
+                if !given.contains(&detach) {
+                    given.push(detach);
+                }
+            }
+        }
+        given
+    }
+
+    /// Whether `request` gives units of `region` (an index) back: a `Release` of a class, or a
+    /// `Detach` of an owner, whose blocks lie there, or an `Evict` of a key of a class some group
+    /// takes from there. One whose owner the scheduler no longer knows may give back anywhere.
+    fn gives_back_to(&self, request: &runtime::Request, region: usize) -> bool {
+        match request {
+            runtime::Request::Release { owner, class, .. } => self
+                .class_regions(*owner, *class)
+                .is_none_or(|regions| regions.contains(&region)),
+            runtime::Request::Detach { owner, .. } => {
+                self.owner_group(*owner).is_none_or(|group| {
+                    (0..self.kv.classes().len())
+                        .filter_map(|class| u8::try_from(class).ok())
+                        .any(|class| kv::Kv::class_regions(group, class).contains(&region))
+                })
+            }
+            runtime::Request::Evict { keys } => keys.iter().any(|key| {
+                self.kv.class_of(key).is_none_or(|class| {
+                    self.groups
+                        .iter()
+                        .any(|group| kv::Kv::class_regions(group, class).contains(&region))
+                })
+            }),
+            _ => false,
+        }
     }
 
     /// The keys a `Store` to the host held or outstanding names: until its response, `cache` does
@@ -951,10 +1023,12 @@ impl Scheduler {
             let call = (phase, end.saturating_sub(start));
             kv::holds_blocks_for(request, call, &self.groups, &self.config)
         });
-        let short = self.short.get(&id).map(|&(region, units)| {
-            let available = self.kv.available(region);
-            let retiring = self.kv.retiring(region);
-            (region, units, available, retiring)
+        let short = self.short.get(&id).map(|(region, units, awaited)| {
+            let available = self.kv.available(*region);
+            let retiring = self.kv.retiring(*region);
+            let now = self.given_back(*region);
+            let returning = awaited.iter().filter(|request| now.contains(request));
+            (*region, *units, available, retiring, returning.count())
         });
         tracing::warn!(
             request = id.0,
@@ -1678,7 +1752,8 @@ impl Scheduler {
     /// arrive.
     fn wait_for_available(&mut self, id: RequestId, region: usize) {
         let units = self.units_short(id, region);
-        self.short.insert(id, (region, units));
+        let awaited = self.given_back(region);
+        self.short.insert(id, (region, units, awaited));
     }
 
     /// Gives up draft tables until their units in `region` cover `need`, and returns what is left
@@ -2202,7 +2277,7 @@ mod tests {
         scheduler.owners.insert(owner, second.id);
         scheduler.requests.insert(second.id, second);
         scheduler.running.push(RequestId(2));
-        scheduler.short.insert(RequestId(2), (0, 1));
+        scheduler.short.insert(RequestId(2), (0, 1, Vec::new()));
         scheduler.kv.available_mut()[0] = 1;
 
         scheduler.allocate_ahead();
