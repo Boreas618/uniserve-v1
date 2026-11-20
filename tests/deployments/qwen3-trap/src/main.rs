@@ -46,6 +46,10 @@ impl Model for Trapping {
         }
         self.model.forward(batch)
     }
+
+    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.model.compute_logits(hidden)
+    }
 }
 
 fn main() {
