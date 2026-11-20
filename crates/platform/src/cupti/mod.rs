@@ -9,13 +9,7 @@
 //! - [`blocking`]: the driver calls that make a marked thread wait for the
 //!   device, counted by thread;
 //! - [`activity`]: the device time of registered streams, from activity
-//!   records;
-//! - [`timeline`]: every activity record and every runtime and driver API
-//!   call, delivered as decoded [`records`] to a recording's sink;
-//! - [`pm_sampling`], [`range_profiler`] and [`pc_sampling`]: hardware
-//!   counters sampled over time, counters per kernel or per user range in
-//!   one pass, and warp program counters with their stall reasons; the
-//!   counter configurations and their evaluation are [`metrics`].
+//!   records.
 //!
 //! A profiler that injected CUPTI (Nsight Systems) holds the subscription:
 //! [`subscriber::subscribe`] then fails with [`Error::Cupti`] (code 39) and
@@ -33,15 +27,9 @@
 
 pub mod activity;
 pub mod blocking;
-pub mod metrics;
-pub mod pc_sampling;
-pub mod pm_sampling;
-pub mod range_profiler;
-pub mod records;
 pub mod subscriber;
-pub mod timeline;
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
@@ -80,8 +68,6 @@ pub(crate) type CuptiResult = sys::CUptiResult;
 pub(crate) type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void);
 pub(crate) type BufferRequested = unsafe extern "C" fn(*mut *mut u8, *mut usize, *mut usize);
 pub(crate) type BufferCompleted = unsafe extern "C" fn(*mut c_void, u32, *mut u8, usize, usize);
-/// A profiling entry point, which takes its parameter struct.
-pub(crate) type Entry = unsafe extern "C" fn(*mut c_void) -> CuptiResult;
 
 /// Declares the CUPTI table: one typed field per entry point, every one
 /// resolved at load (each is an entry point of every release from
@@ -89,12 +75,10 @@ pub(crate) type Entry = unsafe extern "C" fn(*mut c_void) -> CuptiResult;
 macro_rules! cupti_table {
     (
         api { $($field:ident = $symbol:literal: fn($($arg:ty),* $(,)?);)* }
-        profiling { $($entry:ident = $entry_symbol:literal;)* }
     ) => {
         /// The `libcupti.so.13` entry points this crate calls.
         pub(crate) struct Cupti {
             $(pub(crate) $field: unsafe extern "C" fn($($arg),*) -> CuptiResult,)*
-            $(pub(crate) $entry: Entry,)*
             /// `InitializeInjectionNvtx2`, NVTX's injection entry.
             nvtx_injection: unsafe extern "C" fn(*const c_void) -> c_int,
             // Declared last: the library outlives every copied function pointer.
@@ -108,7 +92,6 @@ macro_rules! cupti_table {
                 unsafe {
                     Ok(Self {
                         $($field: symbol(&library, $symbol)?,)*
-                        $($entry: symbol(&library, $entry_symbol)?,)*
                         nvtx_injection: symbol(&library, "InitializeInjectionNvtx2")?,
                         _library: library,
                     })
@@ -122,7 +105,6 @@ cupti_table! {
     api {
         subscribe = "cuptiSubscribe": fn(*mut *mut c_void, Callback, *mut c_void);
         enable_callback = "cuptiEnableCallback": fn(u32, *mut c_void, u32, u32);
-        enable_domain = "cuptiEnableDomain": fn(u32, *mut c_void, u32);
         register_buffers = "cuptiActivityRegisterCallbacks": fn(BufferRequested, BufferCompleted);
         activity_enable = "cuptiActivityEnable": fn(u32);
         activity_disable = "cuptiActivityDisable": fn(u32);
@@ -133,49 +115,6 @@ cupti_table! {
         dropped_records = "cuptiActivityGetNumDroppedRecords": fn(*mut c_void, u32, *mut usize);
         timestamp = "cuptiGetTimestamp": fn(*mut u64);
         version = "cuptiGetVersion": fn(*mut u32);
-    }
-    profiling {
-        profiler_initialize = "cuptiProfilerInitialize";
-        chip_name = "cuptiDeviceGetChipName";
-        counter_availability = "cuptiProfilerGetCounterAvailability";
-        host_initialize = "cuptiProfilerHostInitialize";
-        host_deinitialize = "cuptiProfilerHostDeinitialize";
-        host_add_metrics = "cuptiProfilerHostConfigAddMetrics";
-        host_config_size = "cuptiProfilerHostGetConfigImageSize";
-        host_config = "cuptiProfilerHostGetConfigImage";
-        host_passes = "cuptiProfilerHostGetNumOfPasses";
-        host_evaluate = "cuptiProfilerHostEvaluateToGpuValues";
-        range_enable = "cuptiRangeProfilerEnable";
-        range_disable = "cuptiRangeProfilerDisable";
-        range_set_config = "cuptiRangeProfilerSetConfig";
-        range_start = "cuptiRangeProfilerStart";
-        range_stop = "cuptiRangeProfilerStop";
-        range_push = "cuptiRangeProfilerPushRange";
-        range_pop = "cuptiRangeProfilerPopRange";
-        range_decode = "cuptiRangeProfilerDecodeData";
-        range_data_size = "cuptiRangeProfilerGetCounterDataSize";
-        range_data_initialize = "cuptiRangeProfilerCounterDataImageInitialize";
-        range_data_info = "cuptiRangeProfilerGetCounterDataInfo";
-        range_info = "cuptiRangeProfilerCounterDataGetRangeInfo";
-        pm_enable = "cuptiPmSamplingEnable";
-        pm_disable = "cuptiPmSamplingDisable";
-        pm_set_config = "cuptiPmSamplingSetConfig";
-        pm_start = "cuptiPmSamplingStart";
-        pm_stop = "cuptiPmSamplingStop";
-        pm_decode = "cuptiPmSamplingDecodeData";
-        pm_availability = "cuptiPmSamplingGetCounterAvailability";
-        pm_data_size = "cuptiPmSamplingGetCounterDataSize";
-        pm_data_initialize = "cuptiPmSamplingCounterDataImageInitialize";
-        pm_data_info = "cuptiPmSamplingGetCounterDataInfo";
-        pm_sample_info = "cuptiPmSamplingCounterDataGetSampleInfo";
-        pc_enable = "cuptiPCSamplingEnable";
-        pc_disable = "cuptiPCSamplingDisable";
-        pc_configure = "cuptiPCSamplingSetConfigurationAttribute";
-        pc_start = "cuptiPCSamplingStart";
-        pc_stop = "cuptiPCSamplingStop";
-        pc_get_data = "cuptiPCSamplingGetData";
-        pc_stall_count = "cuptiPCSamplingGetNumStallReasons";
-        pc_stall_reasons = "cuptiPCSamplingGetStallReasons";
     }
 }
 
@@ -285,16 +224,6 @@ macro_rules! driver_calls {
 }
 pub(crate) use driver_calls;
 
-/// Calls a profiling entry point with its parameter struct.
-///
-/// # Safety
-/// `params` is the entry point's parameter struct, with every field the
-/// call reads set.
-pub(crate) unsafe fn call<P>(entry: &Entry, name: &'static str, params: &mut P) -> Result<()> {
-    // SAFETY: forwarded from the caller.
-    check(unsafe { entry((params as *mut P).cast()) }, name)
-}
-
 pub fn timestamp() -> Result<u64> {
     let cupti = cupti()?;
     let mut now = 0;
@@ -312,106 +241,12 @@ pub fn version() -> Result<u32> {
     Ok(version)
 }
 
-/// A C string CUPTI owns, copied; `None` for a null pointer.
-///
-/// # Safety
-/// `text` is null or a NUL-terminated string valid during the call.
-pub(crate) unsafe fn text(text: *const c_char) -> Option<String> {
-    if text.is_null() {
-        return None;
-    }
-    // SAFETY: forwarded from the caller.
-    Some(
-        unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned(),
-    )
-}
-
-/// The size CUPTI's profiler parameter structs state in `structSize`: the
-/// offset of their last field plus its size (`CUPTI_PROFILER_STRUCT_SIZE`).
-macro_rules! struct_size {
-    ($type:ty, $last:ident) => {{
-        let probe = std::mem::MaybeUninit::<$type>::uninit();
-        let base = probe.as_ptr();
-        // SAFETY: only the field's address is taken, never its value.
-        let field = unsafe { &raw const (*base).$last };
-        const fn size_of_pointee<T>(_: *const T) -> usize {
-            std::mem::size_of::<T>()
-        }
-        (field as usize - base as usize) + size_of_pointee(field)
-    }};
-}
-pub(crate) use struct_size;
-
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::ffi::c_void;
     use std::sync::Mutex;
-
-    use crate::{
-        Capture, CaptureMode, Device, DeviceAllocation, Function, Graph, LaunchConfig, Library,
-        Result, Stream,
-    };
 
     /// CUPTI is process-wide: its device tests run one at a time.
     pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
-
-    /// The spin kernel's PTX (`spin.ptx`): every thread counts to its second
-    /// parameter and stores the count through its first.
-    const SPIN: &[u8] = include_bytes!("spin.ptx");
-
-    /// The spin kernel of `stream`'s device, and the word it stores into.
-    pub(crate) struct Spin {
-        _library: Library,
-        function: Function,
-        out: DeviceAllocation,
-        /// The device's multiprocessors: one block on each keeps the whole
-        /// device busy.
-        multiprocessors: u32,
-    }
-
-    impl Spin {
-        pub(crate) fn load(stream: &Stream) -> Result<Self> {
-            let library = Library::load(&Device::new(stream.device())?, SPIN)?;
-            let function = library.kernel("spin")?;
-            Ok(Self {
-                _library: library,
-                function,
-                out: DeviceAllocation::linear(stream.device(), 4)?,
-                multiprocessors: stream.device().multiprocessors()?,
-            })
-        }
-
-        /// Launch it on `stream` with one block on each multiprocessor of the
-        /// device, every thread counting to `count`.
-        pub(crate) fn occupy(&self, stream: &Stream, count: u32) -> Result<()> {
-            self.launch(stream, self.multiprocessors, count)
-        }
-
-        /// Launch it on `stream` with `blocks` blocks of 128 threads that
-        /// each count to `count`.
-        pub(crate) fn launch(&self, stream: &Stream, blocks: u32, mut count: u32) -> Result<()> {
-            let mut out = self.out.address();
-            let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut count).cast()];
-            let config = LaunchConfig::new([blocks, 1, 1], [128, 1, 1]);
-            // The parameters are the kernel's, and the word outlives the
-            // launch, which the tests synchronize.
-            self.function.launch_ex(stream, &config, &mut parameters)
-        }
-    }
-
-    /// Keep the captured source graph alive while `record` instantiates and
-    /// exercises it. The caller synchronizes its launches before returning.
-    pub(crate) fn with_captured_graph<T>(
-        stream: &Stream,
-        issue: impl FnOnce(&Stream) -> Result<()>,
-        record: impl FnOnce(Graph) -> Result<T>,
-    ) -> Result<T> {
-        let capture = Capture::begin(stream, CaptureMode::Relaxed)?;
-        issue(stream)?;
-        record(capture.end()?)
-    }
 
     /// A CUPTI older than the minimum — CUDA 13.0's own, which faults the
     /// graph replays it records — is refused by name with the package to

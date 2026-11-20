@@ -135,8 +135,7 @@ pub struct Engine {
     pub(crate) liveness: Option<Arc<Liveness>>,
     /// CUPTI's always-on counters of the ranks' streams and of the threads that wait for the
     /// devices, for as long as the engine serves; `None` without devices, or when the process is
-    /// not subscribed to CUPTI. A kernel generation that switches PC sampling restarts them in
-    /// the mode it leaves (`crate::profiling::pc_sampling::switch`).
+    /// not subscribed to CUPTI.
     pub(crate) counters: Arc<Mutex<Option<Counters>>>,
     /// The streams the counters record, by the name they state (`device`, `copy`).
     pub(crate) streams: Arc<Vec<(&'static str, platform::Stream)>>,
@@ -644,9 +643,9 @@ pub(crate) fn start(
     let mut created = open_ranks(&mut ranks, &open, &opened)?;
     bind(&mut ranks, &open, &opened, true)?;
 
-    // Range markers, PC sampling and the tracing mode of a graph's launch attach to what a graph
-    // captures and instantiates, so they precede the warm-up's captures, whose executables are
-    // current at the tracing mode's renewal count of their instantiation.
+    // Range markers and the tracing mode of a graph's launch attach to what a graph captures and
+    // instantiates, so they precede the warm-up's captures, whose executables are current at the
+    // tracing mode's renewal count of their instantiation.
     if !meta {
         instrument(launch, &model_runner, compiler.as_deref())?;
     }
@@ -710,7 +709,7 @@ pub(crate) fn start(
     let counters = if streams.is_empty() {
         None
     } else {
-        Counters::start(&streams, true)
+        Counters::start(&streams)
     };
 
     let peers = binding.served_by_peers()?;
@@ -917,7 +916,7 @@ fn start_peer(
     let counters = if streams.is_empty() {
         None
     } else {
-        Counters::start(&streams, true)
+        Counters::start(&streams)
     };
 
     let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;

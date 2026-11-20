@@ -25,7 +25,7 @@
 //! | [`worker`] | One [`Worker`](worker::Worker) per device, the only thread that issues on its streams: its job queue, sequences, watchdog, the completion of its jobs | one per device |
 //! | [`runner`] | The runners (causal language model, encoder, vision, denoiser, decoder, media host), graphs, buckets, the sampler | worker |
 //! | [`memory`] | A rank's memory: block tables, product buffers, the KV cache's planes, recurrent state, weights, the division of the quota, the client of the Storage Server (head and rank) | worker, start |
-//! | `profiling`, `parallel` | Profiling sessions and markers; the host groups ranks agree over | worker, start |
+//! | `profiling`, `parallel` | The probes' device stamps, range markers and CUPTI's always-on counters; the host groups ranks agree over | worker, start |
 //! | [`modules`] | The built-in kernel package as the base registry and the compile jobs of the modules the profile runs name | start, jobs |
 
 pub mod batch;

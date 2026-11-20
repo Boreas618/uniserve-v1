@@ -34,8 +34,6 @@ pub const FLUSH_PERIOD: Duration = Duration::from_millis(100);
 
 /// `CUPTI_CB_DOMAIN_DRIVER_API`.
 pub(crate) const DRIVER_DOMAIN: sys::CUpti_CallbackDomain = sys::CUPTI_CB_DOMAIN_DRIVER_API;
-/// `CUPTI_CB_DOMAIN_RUNTIME_API`.
-pub(crate) const RUNTIME_DOMAIN: sys::CUpti_CallbackDomain = sys::CUPTI_CB_DOMAIN_RUNTIME_API;
 
 /// `CUPTI_API_ENTER`.
 pub(crate) const API_ENTER: sys::CUpti_ApiCallbackSite = sys::CUPTI_API_ENTER;
@@ -67,8 +65,6 @@ struct Enabled {
     kinds: HashMap<u32, u32>,
     /// Single callbacks, by domain and callback id.
     callbacks: HashMap<(sys::CUpti_CallbackDomain, u32), u32>,
-    /// Whole callback domains.
-    domains: HashMap<sys::CUpti_CallbackDomain, u32>,
 }
 
 static ENABLED: Mutex<Option<Enabled>> = Mutex::new(None);
@@ -215,58 +211,9 @@ pub(crate) fn disable_callback(domain: sys::CUpti_CallbackDomain, cbid: u32) {
         return;
     };
     *count = count.saturating_sub(1);
-    let whole = enabled.domains.get(&domain).is_some_and(|&count| count > 0);
-    if *count == 0 && !whole {
+    if *count == 0 {
         // SAFETY: as in `enable_callback`.
         let _ = unsafe { (cupti.enable_callback)(0, subscriber, domain, cbid) };
-    }
-}
-
-/// Enable every callback of `domain` for one more collector.
-pub(crate) fn enable_domain(domain: sys::CUpti_CallbackDomain) -> Result<()> {
-    let (cupti, subscriber) = (cupti()?, handle()?);
-    let mut enabled = lock(&ENABLED);
-    let enabled = enabled
-        .as_mut()
-        .ok_or_else(|| Error::InvalidArgument("the process has not subscribed to CUPTI".into()))?;
-    let count = enabled.domains.entry(domain).or_default();
-    if *count == 0 {
-        check(
-            // SAFETY: the subscriber is live; the domain is CUPTI's.
-            unsafe { (cupti.enable_domain)(1, subscriber, domain) },
-            "cuptiEnableDomain",
-        )?;
-    }
-    *count += 1;
-    Ok(())
-}
-
-/// Release one collector's enabling of `domain`. The last disables the
-/// domain and enables again the single callbacks other collectors hold in
-/// it.
-pub(crate) fn disable_domain(domain: sys::CUpti_CallbackDomain) {
-    let (Ok(cupti), Ok(subscriber)) = (cupti(), handle()) else {
-        return;
-    };
-    let mut enabled = lock(&ENABLED);
-    let Some(enabled) = enabled.as_mut() else {
-        return;
-    };
-    let Some(count) = enabled.domains.get_mut(&domain) else {
-        return;
-    };
-    *count = count.saturating_sub(1);
-    if *count > 0 {
-        return;
-    }
-    // SAFETY: the subscriber is live; the domain and ids are CUPTI's.
-    unsafe {
-        let _ = (cupti.enable_domain)(0, subscriber, domain);
-        for (&(held, cbid), &count) in &enabled.callbacks {
-            if held == domain && count > 0 {
-                let _ = (cupti.enable_callback)(1, subscriber, domain, cbid);
-            }
-        }
     }
 }
 
@@ -293,8 +240,7 @@ pub(crate) fn take_dropped() -> u64 {
 
 /// The CUPTI callback: hands each callback to the collectors that use it.
 /// Every collector's part only touches atomics, thread locals and its own
-/// locks, and the range profiler's launch ranges also push and pop a CUPTI
-/// range.
+/// locks.
 unsafe extern "C" fn dispatch(
     _userdata: *mut c_void,
     domain: sys::CUpti_CallbackDomain,
@@ -304,18 +250,11 @@ unsafe extern "C" fn dispatch(
     if data.is_null() {
         return;
     }
-    // Both API domains supply `CUpti_CallbackData`; no other domain is enabled.
+    // The driver API domain supplies `CUpti_CallbackData`; no other domain is enabled.
     let data = data.cast::<sys::CUpti_CallbackData>();
     if domain == DRIVER_DOMAIN {
         // SAFETY: CUPTI supplies CUpti_CallbackData for this API domain.
-        unsafe {
-            super::blocking::on_driver_call(cbid, data);
-            super::range_profiler::on_launch(cbid, data);
-        }
-    }
-    if domain == DRIVER_DOMAIN || domain == RUNTIME_DOMAIN {
-        // SAFETY: both API domains supply CUpti_CallbackData.
-        unsafe { super::timeline::on_api(domain, cbid, data) };
+        unsafe { super::blocking::on_driver_call(cbid, data) };
     }
 }
 
@@ -354,20 +293,15 @@ unsafe extern "C" fn on_buffer_completed(
     }
     if let Ok(cupti) = cupti() {
         let mut accounting = super::activity::Delivery::begin();
-        let mut timeline = super::timeline::Delivery::begin();
         let mut record = std::ptr::null_mut();
         // SAFETY: CUPTI traverses the valid bytes of its own buffer and points
         // `record` at each record, until it reports none left.
         while unsafe { (cupti.next_record)(buffer, valid, &mut record) } == 0 {
             // SAFETY: the record lies in the buffer and starts with its
             // kind; its kind gives its layout.
-            unsafe {
-                accounting.record(record);
-                timeline.record(record);
-            }
+            unsafe { accounting.record(record) };
         }
         accounting.end();
-        timeline.end();
         let mut dropped = 0;
         // SAFETY: the context and stream are those CUPTI passed; it writes
         // one count.

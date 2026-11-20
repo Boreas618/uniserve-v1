@@ -8,9 +8,8 @@
 //! graph-level kind (`GRAPH_TRACE`), which the recording holds enabled, and
 //! whose interval is accounted the same way: recording each of a graph's
 //! nodes instead costs every kernel timestamps, 11% of a Qwen3-30B-A3B decode
-//! step on GB200, which an always-on counter cannot pay. A timeline that
-//! traces nodes has the hold given up while it runs ([`hold_graph_trace`]), and
-//! a process whose PC sampling refuses the kind records nodes throughout.
+//! step on GB200, which an always-on counter cannot pay. A recording started
+//! without it records a graph's nodes ([`hold_graph_trace`]).
 //! The device timestamps each operation's start and end, and CUPTI collects
 //! the records in buffers, which the subscription's flush thread has CUPTI
 //! deliver every [`FLUSH_PERIOD`]; the delivery merges each registered
@@ -46,6 +45,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub use super::subscriber::FLUSH_PERIOD;
 use super::subscriber::{self, GRAPH_TRACE};
 use super::{check, cupti};
+use crate::sys::cupti as sys;
 use crate::{Error, Result, Stream, lock};
 
 /// How much device time behind a stream's latest end its union keeps for
@@ -82,10 +82,10 @@ const TRANSFER: Fields = Fields {
 
 /// The enabled `CUpti_ActivityKind`s and their records' fields.
 const KINDS: &[(u32, Fields)] = &[
-    (super::records::CONCURRENT_KERNEL, KERNEL),
-    (super::records::MEMCPY, TRANSFER),
-    (super::records::MEMCPY2, TRANSFER),
-    (super::records::MEMSET, TRANSFER),
+    (sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, KERNEL),
+    (sys::CUPTI_ACTIVITY_KIND_MEMCPY, TRANSFER),
+    (sys::CUPTI_ACTIVITY_KIND_MEMCPY2, TRANSFER),
+    (sys::CUPTI_ACTIVITY_KIND_MEMSET, TRANSFER),
 ];
 
 /// `CUpti_ActivityGraphTrace2`.
@@ -267,46 +267,6 @@ pub fn take() -> Taken {
 fn delta(total: &AtomicU64, taken: &AtomicU64) -> u64 {
     let now = total.load(Ordering::Acquire);
     now.saturating_sub(taken.fetch_max(now, Ordering::AcqRel))
-}
-
-/// The activity kinds of [`StreamActivity`] held enabled ahead of it.
-///
-/// CUPTI refuses to enable activity records once PC sampling is enabled on
-/// a context (`CUPTI_ERROR_NOT_COMPATIBLE`) unless they were enabled before
-/// it: a process that enables PC sampling for its life takes this hold
-/// first, and the stream record and timelines it starts later find the
-/// kinds enabled. Released on drop.
-pub struct KindsHold(());
-
-impl KindsHold {
-    /// Enable the stream record's kinds.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the process could not subscribe to CUPTI or CUPTI refuses
-    /// a kind.
-    pub fn take() -> Result<Self> {
-        subscriber::subscribe()?;
-        let mut enabled = Vec::new();
-        for &(kind, _) in KINDS {
-            if let Err(error) = subscriber::enable_kind(kind) {
-                for kind in enabled {
-                    subscriber::disable_kind(kind);
-                }
-                return Err(error);
-            }
-            enabled.push(kind);
-        }
-        Ok(Self(()))
-    }
-}
-
-impl Drop for KindsHold {
-    fn drop(&mut self) {
-        for &(kind, _) in KINDS {
-            subscriber::disable_kind(kind);
-        }
-    }
 }
 
 /// Whether the recording holds `GRAPH_TRACE` enabled now.
