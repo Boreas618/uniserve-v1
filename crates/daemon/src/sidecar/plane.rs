@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -117,17 +117,60 @@ async fn read_text(stream: &mut TcpStream, length: usize) -> Result<String> {
     String::from_utf8(read_bytes(stream, length).await?).context("an endpoint path is not UTF-8")
 }
 
+/// Parses and validates the `(header, body)` lengths of a two-part frame prefix against
+/// `max_bytes`, rejecting overflow or oversized payloads before allocation.
+fn decode_two_part_lengths(lengths: &[u8; 24], max_bytes: usize) -> Result<(usize, usize)> {
+    let header = u64::from_be_bytes([
+        lengths[0], lengths[1], lengths[2], lengths[3], lengths[4], lengths[5], lengths[6],
+        lengths[7],
+    ]);
+    let body = u64::from_be_bytes([
+        lengths[8],
+        lengths[9],
+        lengths[10],
+        lengths[11],
+        lengths[12],
+        lengths[13],
+        lengths[14],
+        lengths[15],
+    ]);
+    let header = usize::try_from(header).context("a two-part header length")?;
+    let body = usize::try_from(body).context("a two-part body length")?;
+    let total = header
+        .checked_add(body)
+        .context("a two-part message length overflows")?;
+    if total > max_bytes {
+        bail!("a two-part frame of {total} bytes is over {max_bytes}");
+    }
+    Ok((header, body))
+}
+
+/// Reads one control message frame from a frontend response connection, validating its declared
+/// length against `max_bytes` before allocating. Returns `Ok(None)` on clean EOF.
+async fn read_control_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut lengths = [0u8; 24];
+    match reader.read_exact(&mut lengths).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let (header, body) = decode_two_part_lengths(&lengths, max_bytes)?;
+    let mut bytes = vec![0u8; header + body];
+    reader.read_exact(&mut bytes).await?;
+    Ok(serde_json::from_slice(&bytes[..header]).ok())
+}
+
 /// The header and body of a two-part message.
 fn parts(message: &[u8]) -> Result<(&[u8], &[u8])> {
-    let length = |at: usize| -> Result<usize> {
-        let bytes: [u8; 8] = message
-            .get(at..at + 8)
-            .context("a two-part message shorter than its lengths")?
-            .try_into()?;
-        usize::try_from(u64::from_be_bytes(bytes)).context("a two-part length")
-    };
-    let (header, body) = (length(0)?, length(8)?);
+    let prefix: &[u8; 24] = message
+        .get(..24)
+        .context("a two-part message shorter than its lengths")?
+        .try_into()?;
     let rest = &message[24..];
+    let (header, body) = decode_two_part_lengths(prefix, rest.len())?;
     if rest.len() != header + body {
         bail!(
             "a two-part message states {header} and {body} bytes and holds {}",
@@ -198,20 +241,20 @@ pub(super) async fn respond(
     let watching = cancel.clone();
     let watch = tokio::spawn(async move {
         loop {
-            let mut lengths = [0u8; 24];
-            if reader.read_exact(&mut lengths).await.is_err() {
-                return;
-            }
-            let header = u64::from_be_bytes(lengths[..8].try_into().unwrap_or_default());
-            let body = u64::from_be_bytes(lengths[8..16].try_into().unwrap_or_default());
-            let mut bytes = vec![0u8; (header + body) as usize];
-            if reader.read_exact(&mut bytes).await.is_err() {
-                return;
-            }
-            let control: Option<String> = serde_json::from_slice(&bytes[..header as usize]).ok();
-            if matches!(control.as_deref(), Some("stop" | "kill")) {
-                watching.cancel();
-                return;
+            match read_control_frame(&mut reader, MAX_FRAME).await {
+                Ok(Some(control)) if matches!(control.as_str(), "stop" | "kill") => {
+                    watching.cancel();
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return,
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        "ending response stream watch after invalid control frame"
+                    );
+                    return;
+                }
             }
         }
     });
@@ -260,7 +303,9 @@ pub(super) async fn respond(
 
 #[cfg(test)]
 mod tests {
-    use super::{message, parts};
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::{MAX_FRAME, decode_two_part_lengths, message, parts, read_control_frame};
 
     #[test]
     fn a_two_part_message_splits_into_its_header_and_body() {
@@ -268,5 +313,51 @@ mod tests {
         assert_eq!(&encoded[16..24], &[0; 8], "no checksum");
         assert_eq!(parts(&encoded).unwrap(), (&b"head"[..], &b"body!"[..]));
         assert!(parts(&encoded[..encoded.len() - 1]).is_err());
+        assert!(parts(&encoded[..20]).is_err());
+    }
+
+    #[test]
+    fn decode_two_part_lengths_rejects_oversized_and_overflowing_frames() {
+        let mut oversized = [0u8; 24];
+        oversized[..8].copy_from_slice(&((MAX_FRAME as u64) + 1).to_be_bytes());
+        assert!(decode_two_part_lengths(&oversized, MAX_FRAME).is_err());
+
+        let mut overflowing = [0u8; 24];
+        overflowing[..8].copy_from_slice(&u64::MAX.to_be_bytes());
+        overflowing[8..16].copy_from_slice(&1u64.to_be_bytes());
+        assert!(decode_two_part_lengths(&overflowing, MAX_FRAME).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_control_frame_rejects_oversized_header_without_allocating() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let mut prefix = [0u8; 24];
+        prefix[..8].copy_from_slice(&(u64::MAX / 2).to_be_bytes());
+        prefix[8..16].copy_from_slice(&(u64::MAX / 2).to_be_bytes());
+        client.write_all(&prefix).await.unwrap();
+        drop(client);
+
+        let error = read_control_frame(&mut server, MAX_FRAME)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("over"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_control_frame_reads_stop_and_clean_eof() {
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let stop = message(br#""stop""#, &[]);
+        client.write_all(&stop).await.unwrap();
+        drop(client);
+
+        assert_eq!(
+            read_control_frame(&mut server, MAX_FRAME).await.unwrap(),
+            Some("stop".to_owned())
+        );
+        assert_eq!(
+            read_control_frame(&mut server, MAX_FRAME).await.unwrap(),
+            None
+        );
     }
 }
