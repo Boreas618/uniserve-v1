@@ -1414,7 +1414,12 @@ impl CausalLmRunner {
             // A request's live block takes the state its verification left after the last
             // token it accepted: each field's frames, from the block of `last` into the live
             // block. A row on no slot names no frame, which the gather reads as zero and the
-            // scatter skips.
+            // placement skips (`NO_SLOT` read as I32 is negative).
+            //
+            // The frames are placed one program per frame and block of its elements
+            // (`place_rows_`): the live frames are distinct, and a scatter along the frame axis
+            // traverses the rows' thousands of frames one after another in each of a frame's few
+            // element blocks, which took 1.6 ms a field of Qwen3.6-35B-A3B at 128 rows on GB200.
             let frames = self.config.state_frames as usize;
             let read = self
                 .column(Column::TokenFrames, (tokens, frames))?
@@ -1424,8 +1429,12 @@ impl CausalLmRunner {
             for (view, field) in views.iter().flatten().zip(fields.iter().flatten()) {
                 let held = field_frames(view, field);
                 let from = read.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
-                let into = written.narrow(1, 0, held)?.contiguous()?.flatten_all()?;
-                write_rows(view, &into, &view.index_select(&from, 0)?)?;
+                let into = written
+                    .narrow(1, 0, held)?
+                    .contiguous()?
+                    .flatten_all()?
+                    .to_dtype(DType::I32)?;
+                functional::place_rows_(view, &into, &view.index_select(&from, 0)?)?;
             }
         }
 
