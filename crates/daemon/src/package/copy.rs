@@ -14,16 +14,22 @@
 //! directory changed since.
 //!
 //! A copy is written whole or not at all: its files go to a directory of the writing process's
-//! own beside it, renamed to the digest's name once complete. A copy is never changed once
-//! written, as its digest names its content.
+//! own beside it, renamed to the digest's name once complete. Two deployments with the same module
+//! source at different directories share one digest (`super::source`), so writing a second copy of
+//! the same digest adds any missing paths without overwriting existing files.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
 use registry::Module;
 
 use super::Package;
+
+/// Prefix of staging files written beside their destination when adding missing paths to an
+/// existing copy; skipped by [`read_at`].
+const STAGING_PREFIX: &str = ".uniserve-tmp-";
 
 /// The module of `package`, as this node builds it: from this node's copy of its source when it
 /// holds one, else from the package's directory ([`service::module_source`]), with cargo's
@@ -52,7 +58,7 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
     let Some(module) = &package.config.package else {
         return Ok(());
     };
-    if package.config.hosts.len() < 2 || held(&module.digest)? {
+    if package.config.hosts.len() < 2 || held(&module.digest, &package.source.directory)? {
         return Ok(());
     }
     let (digest, files) = super::source(&package.source.directory).with_context(|| {
@@ -75,19 +81,19 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
     write(&digest, &files)
 }
 
-/// Whether this node holds the copy of the source of digest `digest`.
+/// Whether this node holds the copy of the source of digest `digest` placed at `directory`.
 ///
 /// # Errors
 ///
-/// The cache directory is not stated.
-pub(crate) fn held(digest: &str) -> anyhow::Result<bool> {
-    Ok(service::source_copy(digest)
-        .context("finding the user's cache directory")?
-        .is_dir())
+/// The cache directory is not stated, or `directory` is not an absolute path.
+pub(crate) fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
+    let copy = service::source_copy(digest).context("finding the user's cache directory")?;
+    let placed = copy.join(relative(&directory.to_string_lossy())?);
+    Ok(placed.join(super::MANIFEST).is_file())
 }
 
 /// Writes this node's copy of the source of digest `digest`, whose `files` are named by their
-/// absolute paths on the leader, unless the node holds it already.
+/// absolute paths on the leader, adding any missing paths when the digest's copy already exists.
 ///
 /// # Errors
 ///
@@ -102,37 +108,69 @@ pub(crate) fn write(digest: &str, files: &BTreeMap<String, Vec<u8>>) -> anyhow::
     write_at(&copy, files)
 }
 
-/// Writes the copy `copy` of `files`, unless it exists.
+/// Writes the copy `copy` of `files`, creating it atomically if absent and adding any missing
+/// files without overwriting existing ones if `copy` already exists.
 fn write_at(copy: &Path, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()> {
-    if copy.is_dir() {
-        return Ok(());
-    }
-    let parent = copy.parent().context("the copy has no directory")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    // The files go to a directory of this process's own, which becomes the copy once complete.
-    let name = copy.file_name().context("the copy has no name")?;
-    let writing = parent.join(format!(
-        ".{}.{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&writing);
-    let written = files.iter().try_for_each(|(path, contents)| {
-        let file = writing.join(relative(path)?);
-        if let Some(directory) = file.parent() {
-            std::fs::create_dir_all(directory)
-                .with_context(|| format!("creating {}", directory.display()))?;
+    let entries: Vec<(PathBuf, &[u8])> = files
+        .iter()
+        .map(|(path, contents)| Ok((relative(path)?, contents.as_slice())))
+        .collect::<anyhow::Result<_>>()?;
+
+    if !copy.is_dir() {
+        let parent = copy.parent().context("the copy has no directory")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        // The files go to a directory of this process's own, which becomes the copy once complete.
+        let name = copy.file_name().context("the copy has no name")?;
+        let writing = parent.join(format!(
+            ".{}.{}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&writing);
+        let written = entries.iter().try_for_each(|(rel, contents)| {
+            let file = writing.join(rel);
+            if let Some(directory) = file.parent() {
+                std::fs::create_dir_all(directory)
+                    .with_context(|| format!("creating {}", directory.display()))?;
+            }
+            std::fs::write(&file, contents).with_context(|| format!("writing {}", file.display()))
+        });
+        if let Err(error) = written {
+            let _ = std::fs::remove_dir_all(&writing);
+            return Err(error);
         }
-        std::fs::write(&file, contents).with_context(|| format!("writing {}", file.display()))
-    });
-    if let Err(error) = written {
-        let _ = std::fs::remove_dir_all(&writing);
-        return Err(error);
+        match std::fs::rename(&writing, copy) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&writing);
+                // Another process of the node wrote a copy of the same digest first; fall through
+                // to add any paths present in this deployment's tree that the other copy lacked.
+                ensure!(copy.is_dir(), "writing {}: {error}", copy.display());
+            }
+        }
     }
-    if let Err(error) = std::fs::rename(&writing, copy) {
-        let _ = std::fs::remove_dir_all(&writing);
-        // Another process of the node wrote the same copy first.
-        ensure!(copy.is_dir(), "writing {}: {error}", copy.display());
+
+    // Add missing files atomically without overwriting existing content under this digest.
+    let pid = std::process::id();
+    for (index, (rel, contents)) in entries.iter().enumerate() {
+        let file = copy.join(rel);
+        if file.is_file() {
+            continue;
+        }
+        let parent = file.parent().context("the copied file has no directory")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        let staged = parent.join(format!("{STAGING_PREFIX}{pid}-{index}"));
+        std::fs::write(&staged, contents)
+            .with_context(|| format!("writing {}", staged.display()))?;
+        let linked = std::fs::hard_link(&staged, &file);
+        let _ = std::fs::remove_file(&staged);
+        match linked {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("writing {}", file.display())),
+        }
     }
     Ok(())
 }
@@ -170,6 +208,13 @@ fn read_at(copy: &Path) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
             if kind.is_dir() {
                 directories.push(path);
             } else if kind.is_file() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(STAGING_PREFIX))
+                {
+                    continue;
+                }
                 let contents =
                     std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
                 let relative = path.strip_prefix(copy).unwrap_or(&path);
@@ -205,8 +250,9 @@ mod tests {
     use super::*;
 
     /// A copy holds the leader's files at their places under it and gives them back by the same
-    /// paths; a copy that exists is not written again, and a path that leads outside the copy
-    /// is refused with nothing written.
+    /// paths; existing files are not overwritten, a second directory with the same digest adds its
+    /// missing files to the copy, and a path that leads outside the copy is refused with nothing
+    /// written.
     #[test]
     fn a_copy_holds_the_leaders_files_at_their_paths() {
         let cache = tempfile::tempdir().unwrap();
@@ -229,9 +275,26 @@ mod tests {
             b"pub fn f() {}"
         );
         assert_eq!(read_at(&copy).unwrap(), files);
-        let other = BTreeMap::from([("/repo/x".to_owned(), Vec::new())]);
-        write_at(&copy, &other).unwrap();
-        assert_eq!(read_at(&copy).unwrap(), files);
+
+        // Existing paths are kept intact while a second deployment directory sharing the digest
+        // has its missing files added.
+        let second = BTreeMap::from([
+            (
+                "/repo/deployment/Cargo.toml".to_owned(),
+                b"overwritten".to_vec(),
+            ),
+            (
+                "/other/deployment/Cargo.toml".to_owned(),
+                b"[package]".to_vec(),
+            ),
+        ]);
+        write_at(&copy, &second).unwrap();
+        let mut expected = files;
+        expected.insert(
+            "/other/deployment/Cargo.toml".to_owned(),
+            b"[package]".to_vec(),
+        );
+        assert_eq!(read_at(&copy).unwrap(), expected);
 
         let outside = cache.path().join("sources/4567");
         let refused = BTreeMap::from([("/repo/../x".to_owned(), Vec::new())]);
