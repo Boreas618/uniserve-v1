@@ -2,11 +2,13 @@
 //! `forward`, and `draft` over strided/offset [`MetaTensor`] views using `uniserve-builtins`
 //! wasm kernels directly with zero hardcoded operator switches (`specs/core.md` §5.4).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use nn::family::{ExpertOrder, ExpertShape};
 use nn::functional::StateAxes;
+use nn::quantization::{Declaration, Representation, Scheme};
+use ops::moe::grouped::packed_width;
 use registry::{
     Access, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects, module_extra_borrows,
     ok_reply, reply, tensor_extra_borrows,
@@ -292,11 +294,13 @@ pub(crate) struct ShapeHost {
     routed: Option<ExpertShape>,
     exchanged: Vec<ExchangedLayer>,
     sources: HashMap<u32, String>,
+    stacked: HashSet<u32>,
     opening: bool,
     open_tensors: u32,
     order: ExpertOrder,
     contexts: Vec<(u32, String)>,
     record: Option<Record>,
+    representation: Option<Representation>,
     /// Whether the `Model::next` call in progress read any request field other than `pending`.
     pub(crate) accessed_other: bool,
 }
@@ -321,13 +325,31 @@ impl ShapeHost {
             routed: None,
             exchanged: Vec::new(),
             sources: HashMap::new(),
+            stacked: HashSet::new(),
             opening: true,
             open_tensors: 0,
             order: ExpertOrder::new(),
             contexts: Vec::new(),
             record: None,
+            representation: None,
             accessed_other: false,
         }
+    }
+
+    /// Resolves the checkpoint's quantization scheme for `weight` once from its declaration.
+    fn scheme(&mut self, weight: &str) -> Result<Scheme, String> {
+        if self.representation.is_none() {
+            let representation = Declaration::read(&self.checkpoint)
+                .and_then(|declaration| declaration.resolve(&self.checkpoint))
+                .map_err(|error| format!("the checkpoint's representation: {error}"))?;
+            self.representation = Some(representation);
+        }
+        Ok(self
+            .representation
+            .as_ref()
+            .map_or(Scheme::Dense, |representation| {
+                representation.scheme(weight)
+            }))
     }
 
     /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
@@ -767,7 +789,9 @@ impl ShapeHost {
                 Ok(Vec::new())
             }
             "gather_gemm" => {
-                if let [_, up_gate, ..] = args {
+                if let [_, up_gate, ..] = args
+                    && !self.stacked.contains(&(*up_gate as u32))
+                {
                     let width = meta_ref(handles, *up_gate as u32)?
                         .shape
                         .get(1)
@@ -780,13 +804,15 @@ impl ShapeHost {
             }
             "expert_exchange" => {
                 if let [_, _, _, up_gate, down, experts, act, _] = args {
-                    let width = meta_ref(handles, *up_gate as u32)?
-                        .shape
-                        .get(1)
-                        .copied()
-                        .unwrap_or(0)
-                        / 2;
-                    self.route(None, None, Some(width as u32));
+                    if !self.stacked.contains(&(*up_gate as u32)) {
+                        let width = meta_ref(handles, *up_gate as u32)?
+                            .shape
+                            .get(1)
+                            .copied()
+                            .unwrap_or(0)
+                            / 2;
+                        self.route(None, None, Some(width as u32));
+                    }
                     let up_src = self.source(handles, *up_gate as u32)?;
                     let down_src = self.source(handles, *down as u32)?;
                     if !self.drafting {
@@ -798,33 +824,70 @@ impl ShapeHost {
             }
             "experts" => {
                 let parts: Vec<&str> = payload.split('|').collect();
-                let [list, _, block] = parts.as_slice() else {
+                let [list, projections, block] = parts.as_slice() else {
                     return Ok(Vec::new());
                 };
-                let [_experts, first, held, first_column, columns, hidden, dt] = args else {
+                let [_experts, first, held, first_column, columns, hidden_arg, dt] = args else {
                     return Ok(Vec::new());
                 };
-                let element = dtype(*dt as u32)?;
-                let window = held_experts(&self.order, block, *first as usize, *held as usize);
+                let names: Vec<&str> = projections.split(',').collect();
+                let held = *held as usize;
+                let share = *columns as usize;
+                let window = held_experts(&self.order, block, *first as usize, held);
+                let first_expert = window.first().copied().unwrap_or(0);
                 let col_range = (*first_column as u32)..(*first_column as u32 + *columns as u32);
                 let up_key = stack_key(list, "up_gate", &window, &col_range);
                 let down_key = stack_key(list, "down", &window, &col_range);
+
+                let (element, width, inputs, hidden, down_width, packed) = if let [up, _, down] =
+                    names.as_slice()
+                    && self.load_format != "dummy"
+                    && let Some(up_tensor) = self
+                        .checkpoint
+                        .tensor(&format!("{list}.{first_expert}.{up}.weight"))
+                    && let Some(down_tensor) = self
+                        .checkpoint
+                        .tensor(&format!("{list}.{first_expert}.{down}.weight"))
+                    && let (&[rows, inputs], &[hidden, _]) =
+                        (up_tensor.shape.dims(), down_tensor.shape.dims())
+                {
+                    // Packed codes are either calibrated NVFP4 stacks (padded to whole tiles with
+                    // fused exchange encoding) or weight-only NVFP4 stacks decoded on demand.
+                    let element = up_tensor.dtype;
+                    let weight_only = self.scheme(&format!("{list}.{first_expert}.{up}.weight"))?
+                        == Scheme::Nvfp4WeightOnly;
+                    let packed = element == DType::U8 && !weight_only;
+                    let width = match (share < rows, packed) {
+                        (true, true) => packed_width(share as u32) as usize,
+                        _ => share,
+                    };
+                    let down_width = if element == DType::U8 {
+                        width / 2
+                    } else {
+                        width
+                    };
+                    (element, width, inputs, hidden, down_width, packed)
+                } else {
+                    let element = dtype(*dt as u32)?;
+                    let hidden = *hidden_arg as usize;
+                    (element, share, hidden, hidden, share, false)
+                };
+
                 let up = self.adopt_read(
                     handles,
-                    MetaTensor::contiguous(
-                        vec![*held as usize, 2 * (*columns as usize), *hidden as usize],
-                        element,
-                    ),
+                    MetaTensor::contiguous(vec![held, 2 * width, inputs], element),
                     Some(up_key),
                 );
                 let down = self.adopt_read(
                     handles,
-                    MetaTensor::contiguous(
-                        vec![*held as usize, *hidden as usize, *columns as usize],
-                        element,
-                    ),
+                    MetaTensor::contiguous(vec![held, hidden, down_width], element),
                     Some(down_key),
                 );
+                self.stacked.extend([up, down]);
+                self.route(None, None, Some(share as u32));
+                if let Some(routed) = self.routed.as_mut() {
+                    routed.encoded = packed;
+                }
                 Ok(vec![up, down])
             }
             "index_keys" => {
@@ -838,7 +901,7 @@ impl ShapeHost {
                 Ok(vec![
                     lend_meta(
                         handles,
-                        MetaTensor::contiguous(vec![1, *width as usize], DType::BF16),
+                        MetaTensor::contiguous(vec![1, 1, *width as usize], DType::BF16),
                         Access::Write,
                     ),
                     lend_meta(

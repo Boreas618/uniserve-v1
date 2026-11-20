@@ -94,7 +94,7 @@ impl Loaded {
 impl Replaced for Loaded {
     fn has_reference(&self, key: &str) -> bool {
         let loaded = lock(&self.0);
-        loaded.registry.resolves_in_deployment("Kernel", key)
+        loaded.registry.resolves("Kernel", key)
     }
 
     fn launch_reference(
@@ -103,11 +103,15 @@ impl Replaced for Loaded {
         arguments: &[Argument],
         tensors: &mut Handles<ObjectEntry>,
         launched: &mut u64,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<&'static str>, String> {
         let mut loaded = lock(&self.0);
-        if !loaded.registry.resolves_in_deployment("Kernel", key) {
-            return Ok(false);
-        }
+        let reference = if loaded.registry.resolves_in_deployment("Kernel", key) {
+            "module"
+        } else if loaded.registry.resolves("Kernel", key) {
+            "base"
+        } else {
+            return Ok(None);
+        };
 
         let host = Arc::clone(&loaded.host);
         let (listed, lent) = lock(&host).bridge_arguments(
@@ -127,7 +131,7 @@ impl Replaced for Loaded {
             tensors,
             loaded.registry.objects_mut().handles_mut(),
         )?;
-        Ok(true)
+        Ok(Some(reference))
     }
 }
 
@@ -467,6 +471,28 @@ pub(crate) fn load_with_format(
     held.map_err(refused)?;
 
     let model = model.map_err(refused)?;
+    #[derive(Debug)]
+    enum BackingKind {
+        Pages,
+        State,
+        Content,
+        Rows,
+    }
+    let contexts: Vec<(&str, BackingKind)> = backings
+        .iter()
+        .map(|layout| {
+            let kind = if layout.decl.by_content {
+                BackingKind::Content
+            } else if layout.planes.is_some() {
+                BackingKind::Pages
+            } else if !layout.fields.is_empty() {
+                BackingKind::State
+            } else {
+                BackingKind::Rows
+            };
+            (layout.name.as_str(), kind)
+        })
+        .collect();
     let message = if module.is_some() {
         "the deployment's model package serves the checkpoint's architecture"
     } else {
@@ -476,7 +502,7 @@ pub(crate) fn load_with_format(
         %architecture,
         ?mesh,
         %load_format,
-        contexts = ?backings,
+        ?contexts,
         "{message}"
     );
 
@@ -570,30 +596,51 @@ fn images(
     checkpoint: &nn::Checkpoint,
     dtype: DType,
 ) -> nn::Result<Images> {
-    let processing::Serving::Chat(processing::ChatProfile {
-        images: Some(images),
-        ..
-    }) = family.serving
-    else {
-        return Err(refused(format!(
-            "it encodes images, and the family {} takes none",
-            family.id
-        )));
-    };
-    let files = images
-        .processor_files()
-        .iter()
-        .map(|name| {
-            let path = checkpoint.root().join(name);
-            std::fs::read_to_string(&path).map_err(|source| nn::Error::Io { path, source })
-        })
-        .collect::<nn::Result<Vec<_>>>()?;
-    let processor = images
-        .bind(&files, &serde_json::Map::new())
-        .map_err(|problem| nn::Error::Checkpoint {
-            path: checkpoint.root().to_path_buf(),
-            problem,
-        })?;
+    let processor: Box<dyn processing::ImageProcessor> =
+        if let processing::Serving::Chat(processing::ChatProfile {
+            images: Some(images),
+            ..
+        }) = family.serving
+        {
+            let files = images
+                .processor_files()
+                .iter()
+                .map(|name| {
+                    let path = checkpoint.root().join(name);
+                    std::fs::read_to_string(&path).map_err(|source| nn::Error::Io { path, source })
+                })
+                .collect::<nn::Result<Vec<_>>>()?;
+            images
+                .bind(&files, &serde_json::Map::new())
+                .map_err(|problem| nn::Error::Checkpoint {
+                    path: checkpoint.root().to_path_buf(),
+                    problem,
+                })?
+        } else if family.id == "package"
+            && processing::qwen_vl::ProcessorConfig::FILES
+                .iter()
+                .all(|name| checkpoint.root().join(name).is_file())
+        {
+            let [image_name, video_name] = processing::qwen_vl::ProcessorConfig::FILES;
+            let read = |name: &str| {
+                let path = checkpoint.root().join(name);
+                std::fs::read_to_string(&path).map_err(|source| nn::Error::Io { path, source })
+            };
+            let image_text = read(image_name)?;
+            let video_text = read(video_name)?;
+            let rules = processing::qwen_vl::ImageRules::parse(&image_text, &video_text).map_err(
+                |problem| nn::Error::Checkpoint {
+                    path: checkpoint.root().to_path_buf(),
+                    problem,
+                },
+            )?;
+            Box::new(rules)
+        } else {
+            return Err(refused(format!(
+                "it encodes images, and the family {} takes none",
+                family.id
+            )));
+        };
 
     Images::new(processor, dtype).map_err(refused)
 }
@@ -1005,17 +1052,11 @@ impl PackageModel {
         })
     }
 
-    /// Recovers after a deployment model trap: unregisters the faulted model so `uniserve-builtins`
-    /// takes over if covered, otherwise reloads a fresh deployment registry over the cached
-    /// device weights from `open` without rereading any checkpoint files.
+    /// Recovers after a deployment model trap by reloading a fresh instance of `self.module` over
+    /// the cached device weights from `open` without rereading any checkpoint files
+    /// (`specs/design.md` §5.3).
     fn reload(&self, loaded: &mut LoadedState) -> nn::Result<()> {
-        let fell_back_to_builtin = loaded.registry.resolves_in_deployment(MODEL, &self.architecture)
-            && loaded.registry.unregister(MODEL, &self.architecture);
-        let module = if fell_back_to_builtin {
-            None
-        } else {
-            self.module.as_ref()
-        };
+        let module = self.module.as_ref();
         let (objects, host, checkpoint) = lock(&loaded.host)
             .reopened_from(
                 self.files.clone(),

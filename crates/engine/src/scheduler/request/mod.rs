@@ -332,6 +332,24 @@ impl Request {
         }
     }
 
+    /// Whether this resumed request already holds every context position before its last
+    /// generated token (`num_computed_tokens + 1 == num_prompt_tokens`) and can continue directly
+    /// with a single-token `"decode"` step (seeding the slot's commit state via
+    /// `Slots::start_decode`) rather than running that single continuation token through a
+    /// `"prefill"` graph.
+    pub(crate) fn resumes_in_decode(&self, groups: &[WorkerGroup]) -> bool {
+        let Some(request) = self.generation() else {
+            return false;
+        };
+        let speculates = groups.iter().any(|group| group.serves("verify"));
+        self.resumes()
+            && !request.transfer
+            && !speculates
+            && self.num_computed_tokens.saturating_add(1) == self.num_prompt_tokens
+            && self.num_prompt_tokens > 0
+            && !self.awaits_encoding()
+    }
+
     /// Whether the request may be given one more call of `function` now.
     pub(crate) fn ready(&self, function: &str, groups: &[WorkerGroup]) -> bool {
         if self.status != RequestStatus::Running {
@@ -346,13 +364,20 @@ impl Request {
             return false;
         };
 
+        let resumes_decode = self.resumes_in_decode(groups);
         let computed = self.num_computed_tokens >= self.num_prompt_tokens;
         let speculates = groups.iter().any(|group| group.serves("verify"));
         let window = group.capacity.call_window.max(1);
         let acknowledged = request.stop_strings.is_empty() || self.unacknowledged() < window;
-        let generates = computed && !request.transfer;
+        let generates = (computed || resumes_decode) && !request.transfer;
         match function {
-            "prefill" => acknowledged && !computed && self.idle() && !self.awaits_encoding(),
+            "prefill" => {
+                acknowledged
+                    && !computed
+                    && !resumes_decode
+                    && self.idle()
+                    && !self.awaits_encoding()
+            }
             "encode_image" => self.idle() && self.encodes_next(ImageEncoder::Vision, groups),
             "encode_latent" => self.idle() && self.encodes_next(ImageEncoder::Latent, groups),
             "decode" => acknowledged && generates && !speculates && self.pipelines(request, window),

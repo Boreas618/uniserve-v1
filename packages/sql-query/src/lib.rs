@@ -323,17 +323,17 @@ fn extract_column_literals(filter: Option<&Expr>, column: &str) -> Option<BTreeS
     }
 }
 
-fn load_snapshot_for(stmt: &Statement) -> Snapshot {
+fn load_snapshot_for(stmt: &Statement) -> Result<Snapshot, String> {
     let demand = TableDemand::for_statement(stmt);
     let stats = if demand.stats {
         let names: Vec<String> = demand
             .stats_names
             .map(|set| set.into_iter().collect())
             .unwrap_or_default();
-        uniserve::base::observation_stats(&names)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Vec<StatRow>>(&bytes).ok())
-            .unwrap_or_default()
+        let bytes = uniserve::base::observation_stats(&names)
+            .map_err(|err| format!("failed to read stats snapshot: {err}"))?;
+        serde_json::from_slice::<Vec<StatRow>>(&bytes)
+            .map_err(|err| format!("failed to decode stats snapshot: {err}"))?
     } else {
         Vec::new()
     };
@@ -342,14 +342,14 @@ fn load_snapshot_for(stmt: &Statement) -> Snapshot {
             .event_kinds
             .map(|set| set.into_iter().collect())
             .unwrap_or_default();
-        uniserve::base::observation_events(&kinds, 0, 65_536)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Vec<EventRow>>(&bytes).ok())
-            .unwrap_or_default()
+        let bytes = uniserve::base::observation_events(&kinds, 0, 65_536)
+            .map_err(|err| format!("failed to read events snapshot: {err}"))?;
+        serde_json::from_slice::<Vec<EventRow>>(&bytes)
+            .map_err(|err| format!("failed to decode events snapshot: {err}"))?
     } else {
         Vec::new()
     };
-    Snapshot { stats, events }
+    Ok(Snapshot { stats, events })
 }
 
 impl Handler for SqlQuery {
@@ -361,13 +361,13 @@ impl Handler for SqlQuery {
             Err(resp) => resp,
             Ok(sql) => match parser::parse(&sql) {
                 Err(error) => error_response(400, "sql_error", error),
-                Ok(stmt) => {
-                    let snapshot = load_snapshot_for(&stmt);
-                    match execute_statement(&stmt, &snapshot) {
+                Ok(stmt) => match load_snapshot_for(&stmt) {
+                    Err(error) => error_response(500, "snapshot_error", error),
+                    Ok(snapshot) => match execute_statement(&stmt, &snapshot) {
                         Ok(rows) => format_rows_response(&req, rows),
                         Err(error) => error_response(400, "sql_error", error),
-                    }
-                }
+                    },
+                },
             },
         };
         Ok(Some((consumed, Request::reply(response.to_http1_bytes()))))
@@ -742,5 +742,82 @@ mod tests {
         // Unconstrained OR must fall back to loading all stats rows.
         let wide = demand("SELECT value FROM stats WHERE name = 'a' OR value > 1");
         assert!(wide.stats && wide.stats_names.is_none());
+
+        // Subquery appearing before the outer `name` equality still pushes down cleanly.
+        let subquery_first = demand(
+            "SELECT value FROM stats \
+             WHERE time = (SELECT max(time) FROM stats WHERE name = 'uniserve_requests_held') \
+             AND name = 'uniserve_requests_held'",
+        );
+        assert!(subquery_first.stats && !subquery_first.events);
+        assert_eq!(
+            subquery_first.stats_names,
+            Some(BTreeSet::from(["uniserve_requests_held".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn scalar_subquery_pre_evaluates_once_in_linear_time_over_2000_rows() {
+        let base_ns: i64 = 1_795_600_000_000_000_000;
+        let mut stats = Vec::with_capacity(2_000);
+        for i in 0..2_000i64 {
+            let name = if i % 2 == 0 {
+                "uniserve_requests_held"
+            } else {
+                "uniserve_requests_in_flight"
+            };
+            stats.push(StatRow {
+                time: base_ns + (i / 4) * 1_000_000_000,
+                name: name.to_owned(),
+                labels: BTreeMap::from([("replica".to_owned(), (i % 4).to_string())]),
+                value: i as f64,
+                histogram: None,
+                revision: 1,
+            });
+        }
+        let snap = Snapshot {
+            stats,
+            events: Vec::new(),
+        };
+
+        let start = std::time::Instant::now();
+        let rows = execute(
+            "SELECT CAST(time AS BIGINT) AS time, value, \
+                    (SELECT max(time) FROM stats WHERE name = 'uniserve_requests_held') AS latest \
+             FROM stats \
+             WHERE name = 'uniserve_requests_held' \
+               AND time = (SELECT max(time) FROM stats WHERE name = 'uniserve_requests_held') \
+             ORDER BY value ASC",
+            &snap,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        let expected_max = base_ns + 499 * 1_000_000_000;
+        assert_eq!(
+            rows,
+            vec![
+                json!({"time": expected_max, "value": 1996.0, "latest": expected_max}),
+                json!({"time": expected_max, "value": 1998.0, "latest": expected_max}),
+            ]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "scalar subquery took {elapsed:?}, expected linear pre-evaluation"
+        );
+
+        // Nested scalar subquery (second-latest timestamp) also resolves cleanly in linear time.
+        let nested = execute(
+            "SELECT value FROM stats \
+             WHERE name = 'uniserve_requests_held' \
+               AND time = (SELECT max(time) FROM stats \
+                           WHERE name = 'uniserve_requests_held' \
+                             AND time < (SELECT max(time) FROM stats \
+                                         WHERE name = 'uniserve_requests_held')) \
+             ORDER BY value ASC",
+            &snap,
+        )
+        .unwrap();
+        assert_eq!(nested, vec![json!({"value": 1992.0}), json!({"value": 1994.0})]);
     }
 }

@@ -435,7 +435,6 @@ impl Migrator {
     /// consumer reached, with the request's `record` that image held. A request with its
     /// record migrates through this migrator's hold as one submitted here does; one without it
     /// (an image that passed none over) ends with its engine.
-    #[cfg(test)]
     pub(crate) fn take_over(
         &self,
         stream: EventStream,

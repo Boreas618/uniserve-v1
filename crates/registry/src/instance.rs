@@ -9,13 +9,13 @@ use std::time::Instant as Clock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uniserve::abi::{self, ARG_ENTRY, ArgKind, Argument};
-use uniserve_core::{Fault, Registry as CoreRegistry};
+use uniserve_core::{Access, Fault, Handle, Registry as CoreRegistry};
 use wasmtime::{
     AsContextMut, CallHook, Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder,
     TypedFunc,
 };
 
-use crate::objects::{Objects, check_operator_arguments};
+use crate::objects::Objects;
 use crate::{EPOCH_TICK_MS, Error, Result};
 
 /// The name of the base's function a rewritten function calls at its entry and exit.
@@ -445,12 +445,13 @@ impl Instance {
         if let Some(ended) = &self.ended {
             return Err(ended.clone());
         }
+        let observed = self.store.data().observer.is_some();
         let (path, entry) = self
             .store
             .data()
             .table
             .resolve_with_path(interface, key)
-            .map(|(path, entry)| (path.to_owned(), *entry))
+            .map(|(path, entry)| (observed.then(|| path.to_owned()), *entry))
             .ok_or_else(|| Error::Unresolved {
                 interface: interface.to_owned(),
                 key: key.to_owned(),
@@ -461,20 +462,22 @@ impl Instance {
         self.store.data_mut().fault = None;
         self.store.data_mut().panic = None;
 
-        let start = Clock::now();
-        let result = exchange(&mut self.store, &self.exports, entry, method, input);
-        let span = Span {
-            interface: interface.to_owned(),
-            key: path,
-            method,
-            module: true,
-            start,
-            end: Clock::now(),
-        };
-        observe(self.store.data_mut(), &span);
+        let start = observed.then(Clock::now);
+        let result = exchange_respond(&mut self.store, &self.exports, entry, method, input);
+        if let Some(start) = start {
+            let span = Span {
+                interface: interface.to_owned(),
+                key: path.unwrap_or_default(),
+                method,
+                module: true,
+                start,
+                end: Clock::now(),
+            };
+            observe(self.store.data_mut(), &span);
+        }
 
         match result {
-            Ok(message) => respond(&message),
+            Ok(outcome) => outcome,
             Err(error) => {
                 let classified = classify_trap(self.store.data_mut(), &error);
                 self.ended = Some(classified.clone());
@@ -503,7 +506,18 @@ impl Instance {
     }
 }
 
-/// Writes `input` into `exports`'s linear memory, invokes `entry::method`, and reads the reply.
+/// Bounds-checked slice view directly into linear memory without copying.
+fn memory_slice(data: &[u8], pointer: u32, len: u32) -> wasmtime::Result<&[u8]> {
+    let start = pointer as usize;
+    let end = start
+        .checked_add(len as usize)
+        .ok_or_else(|| wasmtime::Error::msg("out of bounds memory access"))?;
+    data.get(start..end)
+        .ok_or_else(|| wasmtime::Error::msg("out of bounds memory access"))
+}
+
+/// Writes `input` into `exports`'s linear memory (skipping `alloc` for empty inputs), invokes
+/// `entry::method`, and reads the raw reply bytes.
 pub(crate) fn exchange(
     mut ctx: impl AsContextMut<Data = StoreState>,
     exports: &ModuleExports,
@@ -511,25 +525,74 @@ pub(crate) fn exchange(
     method: u32,
     input: &[u8],
 ) -> wasmtime::Result<Vec<u8>> {
-    let len = u32::try_from(input.len())?;
-    let pointer = exports.alloc.call(&mut ctx, len)?;
-    exports.memory.write(&mut ctx, pointer as usize, input)?;
+    let (pointer, len) = if input.is_empty() {
+        (0, 0)
+    } else {
+        let len = u32::try_from(input.len())?;
+        let pointer = exports.alloc.call(&mut ctx, len)?;
+        exports.memory.write(&mut ctx, pointer as usize, input)?;
+        (pointer, len)
+    };
 
     let packed = exports
         .invoke
         .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
-    let (pointer, len) = abi::unpack(packed);
-    let mut reply = vec![0; len as usize];
-    exports.memory.read(&ctx, pointer as usize, &mut reply)?;
-    exports.free.call(&mut ctx, (pointer, len))?;
+    let (reply_ptr, reply_len) = abi::unpack(packed);
+    let reply = if reply_len == 0 {
+        Vec::new()
+    } else {
+        memory_slice(exports.memory.data(&ctx), reply_ptr, reply_len)?.to_vec()
+    };
+    if reply_ptr != 0 || reply_len != 0 {
+        exports.free.call(&mut ctx, (reply_ptr, reply_len))?;
+    }
 
     Ok(reply)
+}
+
+/// Variant of [`exchange`] that decodes the `Result<T, String>` envelope directly from linear
+/// memory before freeing, avoiding the second copy in [`respond`] and allocating nothing for
+/// `()`-returning calls.
+fn exchange_respond(
+    mut ctx: impl AsContextMut<Data = StoreState>,
+    exports: &ModuleExports,
+    entry: Entry,
+    method: u32,
+    input: &[u8],
+) -> wasmtime::Result<Result<Vec<u8>>> {
+    let (pointer, len) = if input.is_empty() {
+        (0, 0)
+    } else {
+        let len = u32::try_from(input.len())?;
+        let pointer = exports.alloc.call(&mut ctx, len)?;
+        exports.memory.write(&mut ctx, pointer as usize, input)?;
+        (pointer, len)
+    };
+
+    let packed = exports
+        .invoke
+        .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+    let (reply_ptr, reply_len) = abi::unpack(packed);
+    let outcome = respond(memory_slice(
+        exports.memory.data(&ctx),
+        reply_ptr,
+        reply_len,
+    )?);
+    if reply_ptr != 0 || reply_len != 0 {
+        exports.free.call(&mut ctx, (reply_ptr, reply_len))?;
+    }
+
+    Ok(outcome)
 }
 
 /// The value of a reply `Result<T, String>`: the bytes of `T`, or the implementation's error.
 pub(crate) fn respond(message: &[u8]) -> Result<Vec<u8>> {
     match message.split_first() {
-        Some((0, value)) => Ok(value.to_vec()),
+        Some((0, value)) => Ok(if value.is_empty() {
+            Vec::new()
+        } else {
+            value.to_vec()
+        }),
         Some((1, error)) => Err(Error::Call(
             abi::decode::<String>(error).unwrap_or_else(|error| error.to_string()),
         )),
@@ -560,20 +623,16 @@ pub(crate) fn observe(state: &mut StoreState, span: &Span) {
     }
 }
 
-/// Reads `len` bytes from the calling module's linear memory at `pointer`.
-fn read(caller: &mut Caller<'_, StoreState>, pointer: u32, len: u32) -> wasmtime::Result<Vec<u8>> {
-    let memory = caller_memory(caller)?;
-    let mut bytes = vec![0; len as usize];
-    memory.read(&*caller, pointer as usize, &mut bytes)?;
-    Ok(bytes)
+/// Returns the cached [`ModuleExports`] for the currently active wasm instance.
+fn active_exports(caller: &Caller<'_, StoreState>) -> Option<ModuleExports> {
+    caller.data().exports(caller.data().active_origin)
 }
 
-/// Reads a UTF-8 string from the calling module's linear memory.
-fn text(caller: &mut Caller<'_, StoreState>, pointer: u32, len: u32) -> wasmtime::Result<String> {
-    Ok(String::from_utf8(read(caller, pointer, len)?)?)
-}
-
-fn caller_memory(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<Memory> {
+/// Returns the linear memory of the currently executing module, using cached exports first.
+fn active_memory(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<Memory> {
+    if let Some(exports) = active_exports(caller) {
+        return Ok(exports.memory);
+    }
     caller
         .get_export("memory")
         .and_then(|export| export.into_memory())
@@ -581,15 +640,28 @@ fn caller_memory(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<Memory
 }
 
 /// Allocates and copies `bytes` into the calling module's linear memory, returning packed `(ptr, len)`.
+///
+/// Empty slices return `0` (`pack(0, 0)`) directly without calling `uniserve_alloc`: the guest's
+/// `abi::guest::take(0)` returns an empty `Vec` without calling `uniserve_free`.
 fn give(caller: &mut Caller<'_, StoreState>, bytes: &[u8]) -> wasmtime::Result<u64> {
-    let alloc: TypedFunc<u32, u32> = caller
-        .get_export(abi::ALLOC)
-        .and_then(|export| export.into_func())
-        .ok_or_else(|| wasmtime::Error::msg("the module exports no allocator"))?
-        .typed(&*caller)?;
+    if bytes.is_empty() {
+        return Ok(0);
+    }
     let len = u32::try_from(bytes.len())?;
+    let (alloc, memory) = match active_exports(caller) {
+        Some(exports) => (exports.alloc, exports.memory),
+        None => {
+            let alloc: TypedFunc<u32, u32> = caller
+                .get_export(abi::ALLOC)
+                .and_then(|export| export.into_func())
+                .ok_or_else(|| wasmtime::Error::msg("the module exports no allocator"))?
+                .typed(&*caller)?;
+            let memory = active_memory(caller)?;
+            (alloc, memory)
+        }
+    };
     let pointer = alloc.call(&mut *caller, len)?;
-    caller_memory(caller)?.write(&mut *caller, pointer as usize, bytes)?;
+    memory.write(&mut *caller, pointer as usize, bytes)?;
 
     Ok(abi::pack(pointer, len))
 }
@@ -607,13 +679,71 @@ fn fault_trap(caller: &mut Caller<'_, StoreState>, fault: Fault) -> wasmtime::Er
     wasmtime::Error::msg(message)
 }
 
-/// Decodes operator call arguments from `entries` in the caller's memory.
+/// Validates raw [`ARG_ENTRY`] argument kinds and checks every referenced tensor handle in
+/// `uniserve_core::Handles` directly from linear memory without allocating `Vec<Argument>`.
+fn check_raw_operator_arguments(
+    data: &[u8],
+    handles: &uniserve_core::Handles<crate::objects::ObjectEntry>,
+    pointer: u32,
+    count: u32,
+) -> wasmtime::Result<std::result::Result<(), Fault>> {
+    const INLINE_BORROWS: usize = 16;
+
+    let total_bytes = count
+        .checked_mul(ARG_ENTRY as u32)
+        .ok_or_else(|| wasmtime::Error::msg("argument list byte length overflow"))?;
+    let bytes = memory_slice(data, pointer, total_bytes)?;
+
+    let mut inline = [(0 as Handle, Access::Read); INLINE_BORROWS];
+    let mut len = 0usize;
+    let mut overflow: Option<Vec<(Handle, Access)>> = None;
+
+    for entry in bytes.as_chunks::<ARG_ENTRY>().0 {
+        let kind = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let mut word = [0; 8];
+        word.copy_from_slice(&entry[8..]);
+        let value = u64::from_le_bytes(word);
+
+        let borrow = match ArgKind::of(kind) {
+            Some(ArgKind::Read) => (value as u32, Access::Read),
+            Some(ArgKind::Write) => (value as u32, Access::Write),
+            Some(ArgKind::Float | ArgKind::Integer | ArgKind::Output | ArgKind::Text) => continue,
+            None => return Err(wasmtime::Error::msg(format!("an argument of kind {kind}"))),
+        };
+        if let Some(vec) = overflow.as_mut() {
+            vec.push(borrow);
+        } else if len < INLINE_BORROWS {
+            inline[len] = borrow;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(count as usize);
+            vec.extend_from_slice(&inline);
+            vec.push(borrow);
+            overflow = Some(vec);
+        }
+    }
+
+    if let Some(vec) = overflow {
+        Ok(handles.borrow(Objects::TENSOR_INTERFACE, &vec))
+    } else if len == 0 {
+        Ok(Ok(()))
+    } else {
+        Ok(handles.borrow(Objects::TENSOR_INTERFACE, &inline[..len]))
+    }
+}
+
+/// Decodes operator call arguments from `entries` directly out of the caller's linear memory.
 fn decode_arguments(
     caller: &mut Caller<'_, StoreState>,
+    memory: &Memory,
     pointer: u32,
     count: u32,
 ) -> wasmtime::Result<(Vec<Argument>, Vec<u32>)> {
-    let bytes = read(caller, pointer, count.saturating_mul(ARG_ENTRY as u32))?;
+    let total_bytes = count
+        .checked_mul(ARG_ENTRY as u32)
+        .ok_or_else(|| wasmtime::Error::msg("argument list byte length overflow"))?;
+    let data = memory.data(&*caller);
+    let bytes = memory_slice(data, pointer, total_bytes)?;
     let mut arguments = Vec::with_capacity(count as usize);
     let mut outputs = Vec::new();
 
@@ -633,8 +763,9 @@ fn decode_arguments(
                 Argument::Output
             }
             Some(ArgKind::Text) => {
-                let (pointer, len) = abi::unpack(value);
-                Argument::Text(text(caller, pointer, len)?)
+                let (text_ptr, text_len) = abi::unpack(value);
+                let slice = memory_slice(data, text_ptr, text_len)?;
+                Argument::Text(std::str::from_utf8(slice)?.to_owned())
             }
             None => return Err(wasmtime::Error::msg(format!("an argument of kind {kind}"))),
         });
@@ -643,6 +774,9 @@ fn decode_arguments(
 }
 
 /// Invokes a registered wasm kernel in the SAME instance via method 0 (`launch(typed)`).
+///
+/// Stack-encodes `typed` via `postcard::to_slice` and inspects the `Result<(), String>` reply
+/// directly in linear memory before freeing, eliminating all host heap allocations on success.
 fn launch_same_instance(
     caller: &mut Caller<'_, StoreState>,
     entry: Entry,
@@ -651,23 +785,46 @@ fn launch_same_instance(
     let Some(exports) = caller.data().exports(entry.origin) else {
         return Ok(Err("target module exports are unavailable".to_owned()));
     };
-    let input =
-        abi::encode(&u64::from(typed)).map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+    let mut encoded = [0u8; 10];
+    let input = postcard::to_slice(&u64::from(typed), &mut encoded)
+        .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+
     let previous = caller.data().active_origin;
     caller.data_mut().active_origin = entry.origin;
-    let reply = exchange(&mut *caller, &exports, entry, 0, &input);
-    caller.data_mut().active_origin = previous;
 
-    let reply = reply?;
-    Ok(respond(&reply)
-        .map(|_| ())
-        .map_err(|error| error.to_string()))
+    let outcome = (|| -> wasmtime::Result<std::result::Result<(), String>> {
+        let len = input.len() as u32;
+        let pointer = exports.alloc.call(&mut *caller, len)?;
+        exports.memory.write(&mut *caller, pointer as usize, input)?;
+
+        let packed = exports
+            .invoke
+            .call(&mut *caller, (entry.dispatch, entry.entry, 0, pointer, len))?;
+        let (reply_ptr, reply_len) = abi::unpack(packed);
+        let result = match memory_slice(exports.memory.data(&*caller), reply_ptr, reply_len)?
+            .split_first()
+        {
+            Some((0, _)) => Ok(()),
+            Some((1, error)) => {
+                Err(abi::decode::<String>(error).unwrap_or_else(|err| err.to_string()))
+            }
+            _ => Err("a reply that is no result".to_owned()),
+        };
+        if reply_ptr != 0 || reply_len != 0 {
+            exports.free.call(&mut *caller, (reply_ptr, reply_len))?;
+        }
+        Ok(result)
+    })();
+
+    caller.data_mut().active_origin = previous;
+    outcome
 }
 
 /// Invokes a registered wasm kernel in ANOTHER instance (e.g. `builtins` model calling
 /// `deployment` kernel) via method 1 (`launch_arguments(Vec<Argument>) -> Vec<u32>`).
 fn launch_cross_instance(
     caller: &mut Caller<'_, StoreState>,
+    caller_mem: &Memory,
     entry: Entry,
     arguments: &[Argument],
     outputs: &[u32],
@@ -680,11 +837,10 @@ fn launch_cross_instance(
         abi::encode(arguments).map_err(|error| wasmtime::Error::msg(error.to_string()))?;
     let previous = caller.data().active_origin;
     caller.data_mut().active_origin = entry.origin;
-    let reply = exchange(&mut *caller, &exports, entry, 1, &input);
+    let reply = exchange_respond(&mut *caller, &exports, entry, 1, &input);
     caller.data_mut().active_origin = previous;
 
-    let reply = reply?;
-    let bytes = match respond(&reply) {
+    let bytes = match reply? {
         Ok(bytes) => bytes,
         Err(error) => return Ok(Err(error.to_string())),
     };
@@ -699,16 +855,20 @@ fn launch_cross_instance(
             outputs.len()
         )));
     }
-    let memory = caller_memory(caller)?;
     for (address, handle) in outputs.iter().zip(handles) {
-        memory.write(&mut *caller, *address as usize, &handle.to_le_bytes())?;
+        caller_mem.write(&mut *caller, *address as usize, &handle.to_le_bytes())?;
     }
     Ok(Ok(()))
 }
 
 /// Paired shadow-comparison launch of a module kernel during an update (`specs/design.md` §5.4).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paired shadow comparison needs caller memory, entry, launch mode, and decoded args"
+)]
 fn compared_module(
     caller: &mut Caller<'_, StoreState>,
+    caller_mem: &Memory,
     key: &str,
     entry: Entry,
     same_instance: bool,
@@ -738,23 +898,25 @@ fn compared_module(
         }
     }
 
-    let start = Clock::now();
+    let start = caller.data().observer.is_some().then(Clock::now);
     let candidate = if same_instance {
         launch_same_instance(caller, entry, typed)?
     } else {
-        launch_cross_instance(caller, entry, arguments, outputs, key)?
+        launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key)?
     };
-    observe(
-        caller.data_mut(),
-        &Span {
-            interface: "Kernel".to_owned(),
-            key: key.to_owned(),
-            method: 0,
-            module: true,
-            start,
-            end: Clock::now(),
-        },
-    );
+    if let Some(start) = start {
+        observe(
+            caller.data_mut(),
+            &Span {
+                interface: "Kernel".to_owned(),
+                key: key.to_owned(),
+                method: 0,
+                module: true,
+                start,
+                end: Clock::now(),
+            },
+        );
+    }
 
     let (handles, operators) = caller.data_mut().objects.handles_and_operators();
     let Some(operators) = operators else {
@@ -766,6 +928,9 @@ fn compared_module(
     }
     Ok(operators.compare(handles, key, arguments, &written))
 }
+
+/// Inline stack buffer size for zero-allocation kernel key reads on the hot `uniserve::call` path.
+const INLINE_KEY_BYTES: usize = 128;
 
 /// Links the 6 unified `uniserve` boundary imports (`register`, `object`, `call`, `error`,
 /// `panic`, `probe`) onto `linker`.
@@ -783,18 +948,26 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
          entry: u32,
          dispatch: u32|
          -> wasmtime::Result<i32> {
-            let interface = text(&mut caller, interface, interface_len)?;
-            let key = text(&mut caller, key, key_len)?;
-            let origin = caller.data().active_origin;
-            if let Err(fault) = caller.data_mut().table.register(
-                &interface,
-                &key,
-                Entry {
-                    origin,
-                    entry,
-                    dispatch,
-                },
-            ) {
+            let memory = active_memory(&mut caller)?;
+            let fault = {
+                let (data, state) = memory.data_and_store_mut(&mut caller);
+                let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
+                let key = std::str::from_utf8(memory_slice(data, key, key_len)?)?;
+                let origin = state.active_origin;
+                state
+                    .table
+                    .register(
+                        interface,
+                        key,
+                        Entry {
+                            origin,
+                            entry,
+                            dispatch,
+                        },
+                    )
+                    .err()
+            };
+            if let Some(fault) = fault {
                 return Err(fault_trap(&mut caller, fault));
             }
             Ok(abi::OK)
@@ -812,16 +985,31 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
          input_ptr: u32,
          input_len: u32|
          -> wasmtime::Result<i64> {
-            let interface = text(&mut caller, interface, interface_len)?;
-            let input = read(&mut caller, input_ptr, input_len)?;
+            let memory = active_memory(&mut caller)?;
+            let (is_unit_call, outcome) = {
+                let (data, state) = memory.data_and_store_mut(&mut caller);
+                let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
+                let input = memory_slice(data, input_ptr, input_len)?;
+                // `proxy_unit` base-object methods (`Tensor::release`, `Stats::metric`,
+                // `Log::log`) discard the reply buffer on the guest; returning packed `0` skips
+                // the re-entrant `uniserve_alloc` + `memory.write` + `uniserve_free` roundtrip.
+                let is_unit_call =
+                    matches!((interface, method), ("Tensor", 4) | ("Stats", 1) | ("Log", 0));
+                let outcome = state
+                    .objects
+                    .dispatch_object(handle, interface, method, input);
+                (is_unit_call, outcome)
+            };
 
-            match caller
-                .data_mut()
-                .objects
-                .dispatch_object(handle, &interface, method, &input)
-            {
+            match outcome {
                 Err(fault) => Err(fault_trap(&mut caller, fault)),
-                Ok(Ok(reply)) => Ok(give(&mut caller, &reply)? as i64),
+                Ok(Ok(reply)) => {
+                    if is_unit_call && (reply.is_empty() || reply.as_slice() == [0]) {
+                        Ok(0)
+                    } else {
+                        Ok(give(&mut caller, &reply)? as i64)
+                    }
+                }
                 Ok(Err(error)) => Ok(i64::from(failed(&mut caller, error.to_string()))),
             }
         },
@@ -831,49 +1019,77 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
         M,
         "call",
         |mut caller: Caller<'_, StoreState>,
-         key: u32,
+         key_ptr: u32,
          key_len: u32,
          typed: u32,
          entries: u32,
          count: u32|
          -> wasmtime::Result<i32> {
-            let key = text(&mut caller, key, key_len)?;
-            let (arguments, outputs) = decode_arguments(&mut caller, entries, count)?;
+            let memory = active_memory(&mut caller)?;
 
-            // Check every tensor handle in the operator call via `uniserve_core::Handles::borrow`
-            // BEFORE reaching any module kernel or base operator backend (`NoHandle`,
-            // `WrongInterface`, `ReadOnly`, `Aliased`).
-            if let Err(fault) = check_operator_arguments(caller.data().objects.handles(), &arguments)
+            // Read the kernel key and validate all tensor handles directly from linear memory
+            // before reaching any module kernel or operator backend (`NoHandle`, `WrongInterface`,
+            // `ReadOnly`, `Aliased`).
+            let mut key_buf = [0u8; INLINE_KEY_BYTES];
+            let mut key_heap: Option<String> = None;
+            let key_inline_len: usize;
             {
-                return Err(fault_trap(&mut caller, fault));
-            }
+                let (data, state) = memory.data_and_store_mut(&mut caller);
+                let key_slice = std::str::from_utf8(memory_slice(data, key_ptr, key_len)?)?;
+                if key_slice.len() <= INLINE_KEY_BYTES {
+                    key_inline_len = key_slice.len();
+                    key_buf[..key_inline_len].copy_from_slice(key_slice.as_bytes());
+                } else {
+                    key_inline_len = 0;
+                    key_heap = Some(key_slice.to_owned());
+                }
 
-            let start = Clock::now();
+                if let Err(fault) =
+                    check_raw_operator_arguments(data, state.objects.handles(), entries, count)?
+                {
+                    return Err(fault_trap(&mut caller, fault));
+                }
+            }
+            let key: &str = match key_heap.as_deref() {
+                Some(owned) => owned,
+                None => std::str::from_utf8(&key_buf[..key_inline_len])?,
+            };
+
+            let observed = caller.data().observer.is_some();
+            let has_operators = caller.data().objects.has_operators();
+            let needs_path = observed || has_operators;
+            let start = observed.then(Clock::now);
+
             let caller_origin = caller.data().active_origin;
             let resolved = caller
                 .data()
                 .table
-                .resolve_with_path("Kernel", &key)
-                .map(|(path, entry)| (path.to_owned(), *entry));
+                .resolve_with_path("Kernel", key)
+                .map(|(path, entry)| (needs_path.then(|| path.to_owned()), *entry));
 
             let (path, module, result) = match resolved {
                 Some((path, entry)) => {
+                    let path_str = path.as_deref().unwrap_or("");
                     if let Some(operators) = caller.data_mut().objects.operators_mut()
-                        && let Err(error) = operators.begin_call(&key, &path)
+                        && let Err(error) = operators.begin_call(key, path_str)
                     {
                         return Ok(failed(&mut caller, error));
                     }
                     let same_instance = entry.origin == caller_origin;
-                    let compares = caller
-                        .data_mut()
-                        .objects
-                        .operators_mut()
-                        .is_some_and(|operators| operators.compares(&key));
+                    let compares = has_operators
+                        && caller
+                            .data_mut()
+                            .objects
+                            .operators_mut()
+                            .is_some_and(|operators| operators.compares(key));
 
                     let result = if compares {
+                        let (arguments, outputs) =
+                            decode_arguments(&mut caller, &memory, entries, count)?;
                         compared_module(
                             &mut caller,
-                            &key,
+                            &memory,
+                            key,
                             entry,
                             same_instance,
                             typed,
@@ -883,28 +1099,41 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                     } else if same_instance {
                         launch_same_instance(&mut caller, entry, typed)?
                     } else {
-                        launch_cross_instance(&mut caller, entry, &arguments, &outputs, &key)?
+                        let (arguments, outputs) =
+                            decode_arguments(&mut caller, &memory, entries, count)?;
+                        launch_cross_instance(&mut caller, &memory, entry, &arguments, &outputs, key)?
                     };
 
-                    let ended = caller
-                        .data_mut()
-                        .objects
-                        .operators_mut()
-                        .map_or(Ok(()), |operators| operators.end_call(&key, &path));
+                    let ended = if has_operators {
+                        let path_str = path.as_deref().unwrap_or("");
+                        caller
+                            .data_mut()
+                            .objects
+                            .operators_mut()
+                            .map_or(Ok(()), |operators| operators.end_call(key, path_str))
+                    } else {
+                        Ok(())
+                    };
                     (path, entry.origin == Origin::Deployment, result.and(ended))
                 }
-                None => (key.clone(), false, Err(format!("no kernel covers `{key}`"))),
+                None => (
+                    observed.then(|| key.to_owned()),
+                    false,
+                    Err(format!("no kernel covers `{key}`")),
+                ),
             };
 
-            let span = Span {
-                interface: "Kernel".to_owned(),
-                key: path,
-                method: 0,
-                module,
-                start,
-                end: Clock::now(),
-            };
-            observe(caller.data_mut(), &span);
+            if let Some(start) = start {
+                let span = Span {
+                    interface: "Kernel".to_owned(),
+                    key: path.unwrap_or_default(),
+                    method: 0,
+                    module,
+                    start,
+                    end: Clock::now(),
+                };
+                observe(caller.data_mut(), &span);
+            }
             Ok(match result {
                 Ok(()) => abi::OK,
                 Err(error) => failed(&mut caller, error),
@@ -921,7 +1150,9 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
         M,
         "panic",
         |mut caller: Caller<'_, StoreState>, pointer: u32, len: u32| {
-            let message = text(&mut caller, pointer, len)?;
+            let memory = active_memory(&mut caller)?;
+            let message =
+                std::str::from_utf8(memory_slice(memory.data(&caller), pointer, len)?)?.to_owned();
             caller.data_mut().panic = Some(message);
             Ok(())
         },

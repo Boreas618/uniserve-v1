@@ -36,12 +36,23 @@ fn order(request: &Request) -> (i32, u32, Instant) {
 
 impl Schedule for Priority {
     fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
-        let chunk = queue.options().chunked_prefill_size.max(1);
+        let options = queue.options();
+        let chunk = options.chunked_prefill_size.max(1);
         let mut batches: Vec<Batch> = queue.groups().iter().map(Batch::new).collect();
 
         let mut tokens = budget.tokens;
         let mut requests = budget.requests;
         let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
+        let running_count = u32::try_from(queue.running().count()).unwrap_or(u32::MAX);
+        // Never spend step request budget admitting waiting requests when the deployment is
+        // already at `max_running_requests`; otherwise a waiting request of equal or higher
+        // priority could consume the sole budget slot while the scheduler cannot admit it,
+        // starving the running request.
+        let mut admission_slots = if options.max_running_requests > 0 {
+            options.max_running_requests.saturating_sub(running_count)
+        } else {
+            u32::MAX
+        };
         let mut admitting = true;
 
         let mut ordered: Vec<&Request> = queue
@@ -63,7 +74,7 @@ impl Schedule for Priority {
                     free[group] = free[group].saturating_sub(take);
                 }
                 Some(_) => continue,
-                None if !admitting => continue,
+                None if !admitting || admission_slots == 0 => continue,
                 None => {
                     let Some(group) =
                         (0..free.len()).max_by_key(|&group| (free[group], Reverse(group)))
@@ -77,6 +88,7 @@ impl Schedule for Priority {
 
                     batches[group].push(request, take);
                     free[group] -= request.pending();
+                    admission_slots -= 1;
                 }
             }
 
@@ -218,5 +230,21 @@ mod tests {
             victims(&given),
             ["block 2", "request 2", "request 3", "request 1"]
         );
+    }
+
+    #[test]
+    fn waiting_requests_do_not_starve_running_when_at_max_running_requests() {
+        let mut base = Base::default();
+        base.options_mut().max_running_requests = 1;
+        base.record(1, decoding(1, 0, 70));
+        base.record(2, waiting(2, 3, 12));
+        base.record(3, waiting(3, 1, 12));
+        base.record(4, waiting(4, 2, 12));
+        base.record(5, waiting(5, 0, 12));
+        let queue = base.queue(&[4096]);
+
+        let batches = base.run(|| Priority.pick(&queue, &budget(8192, 1)));
+
+        assert_eq!(work(&batches), [(0, 1, 1)]);
     }
 }

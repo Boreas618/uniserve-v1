@@ -792,6 +792,22 @@ impl Replica {
         self.migrator.submit(request, scheduler, handoff).await
     }
 
+    /// Takes over an in-flight engine request stream adopted across a daemon `exec`.
+    pub(super) fn take_over(
+        &self,
+        engine_request: proto::request::RequestId,
+        consumed: u64,
+        acknowledgement: Option<&proto::handoff::Acknowledgement>,
+        record: Option<Request>,
+    ) -> Result<RequestEvents, SubmitError> {
+        let client = self
+            .hold
+            .client()
+            .ok_or_else(|| SubmitError::Unavailable("adopted replica has no engine client".to_owned()))?;
+        let stream = client.take_over(engine_request, consumed, acknowledgement)?;
+        Ok(self.migrator.take_over(stream, consumed, record))
+    }
+
     /// Collects scheduler routing slots `(scheduler_index, slot)` from this replica.
     pub(super) fn scheduler_slots(&self) -> Vec<(u32, Slot)> {
         let Some(client) = self.hold.client() else {

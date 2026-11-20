@@ -5,6 +5,7 @@
 //! owns OS sockets, shared-memory byte buffers, supervision, and the observation time-series
 //! store.
 
+use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,7 @@ use proto::admin::Phase;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::handoff::{self, Change, ExecContext, Resumed};
+use super::handoff::{self, AcknowledgementHandoff, Change, ExecContext, Resumed, StreamHandoff};
 use super::status::{self, NodeState};
 use crate::config::{AdminConfig, Config, ServerConfig, Stated};
 use crate::connections::ConnectionManager;
@@ -57,12 +58,81 @@ struct LiveDeployment {
     stated: Stated,
 }
 
+/// Registry of in-flight compute response tasks that can pause at a clean event boundary and
+/// serialize their state across an in-place daemon `exec`.
+#[derive(Default)]
+pub(crate) struct ActiveStreams {
+    entries: Mutex<
+        BTreeMap<
+            uniserve_core::connections::ConnId,
+            tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>,
+        >,
+    >,
+}
+
+impl ActiveStreams {
+    fn register(
+        self: &Arc<Self>,
+        conn_id: uniserve_core::connections::ConnId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>,
+        ActiveStreamGuard,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        service::lock(&self.entries).insert(conn_id, tx);
+        (
+            rx,
+            ActiveStreamGuard {
+                streams: Arc::clone(self),
+                conn_id,
+            },
+        )
+    }
+
+    /// Signals every active compute task to pause at its next clean event boundary, detach its
+    /// engine stream without cancelling it, and return its serializable [`StreamHandoff`].
+    pub(crate) async fn pause_all(&self) -> Vec<StreamHandoff> {
+        let pending: Vec<_> = {
+            let mut entries = service::lock(&self.entries);
+            std::mem::take(&mut *entries).into_values().collect()
+        };
+        let mut replies = Vec::with_capacity(pending.len());
+        for trigger in pending {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if trigger.send(reply_tx).is_ok() {
+                replies.push(reply_rx);
+            }
+        }
+        let mut handed = Vec::new();
+        for reply_rx in replies {
+            if let Ok(Ok(Some(stream))) =
+                tokio::time::timeout(Duration::from_secs(5), reply_rx).await
+            {
+                handed.push(stream);
+            }
+        }
+        handed
+    }
+}
+
+struct ActiveStreamGuard {
+    streams: Arc<ActiveStreams>,
+    conn_id: uniserve_core::connections::ConnId,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        service::lock(&self.streams.entries).remove(&self.conn_id);
+    }
+}
+
 /// A deployment brought up and not yet served.
 pub(crate) struct Deployment {
     pub(crate) config: Config,
     pub(crate) stated: Stated,
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Option<Daemon>,
+    pub(crate) streams: Vec<StreamHandoff>,
     pub(crate) token: CancellationToken,
     pub(crate) change: Option<Change>,
     pub(crate) refused: Option<String>,
@@ -101,6 +171,7 @@ struct Node {
     instance: PathBuf,
     ready: Mutex<Ready>,
     connections: Arc<ConnectionManager>,
+    active_streams: Arc<ActiveStreams>,
     #[expect(
         clippy::type_complexity,
         reason = "client, admin, and command listener handoffs beside their descriptors"
@@ -187,8 +258,12 @@ pub async fn serve(
     ready.report(service::State::Listening);
     crate::package::copy::keep(&package).context("keeping the source of the package's module")?;
 
-    let connections =
-        ConnectionManager::new(package.config.server_config.max_request_body.max(64 * 1024));
+    let max_buffer_bytes = package
+        .config
+        .server_config
+        .max_request_body
+        .saturating_add(package.config.server_config.max_request_head);
+    let connections = ConnectionManager::new(max_buffer_bytes);
     let start = Start {
         options: package.config.clone(),
         deployment,
@@ -271,6 +346,7 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         ready,
         leader,
         connections,
+        streams,
         daemon,
         listener,
         admin,
@@ -296,6 +372,7 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         stated,
         leader,
         daemon: Some(daemon),
+        streams,
         token,
         change,
         refused,
@@ -368,6 +445,7 @@ pub(crate) async fn run_with_admin(
         instance: instance.path().to_owned(),
         ready: Mutex::new(ready),
         connections: Arc::clone(&connections),
+        active_streams: Arc::new(ActiveStreams::default()),
         listeners: Mutex::new(Some(listeners)),
         accepting: CancellationToken::new(),
         shutdown,
@@ -584,6 +662,7 @@ impl Node {
             deployment: self.deployment.clone(),
             instance: self.instance.clone(),
             connections: Arc::clone(&self.connections),
+            active_streams: Arc::clone(&self.active_streams),
             listeners: self.listeners()?,
             leader: Arc::clone(&live.leader),
             daemon: Arc::clone(&live.daemon),
@@ -794,6 +873,7 @@ impl Node {
             stated,
             leader,
             daemon: Some(daemon),
+            streams: Vec::new(),
             token,
             change: None,
             refused: None,
@@ -812,6 +892,7 @@ impl Node {
             stated,
             leader,
             daemon,
+            streams,
             token,
             change,
             refused,
@@ -837,59 +918,150 @@ impl Node {
         // over `EngineOp::HandleBytes` + `Leader::submit_routed` + `EngineOp::FormatEvents` so the
         // daemon never parses HTTP or executes package code while preserving live streaming,
         // multi-replica routing, prefill/decode handoff, and transparent epoch migration.
+        self.connections.set_max_buffer_bytes(
+            config
+                .server_config
+                .max_request_body
+                .saturating_add(config.server_config.max_request_head),
+        );
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let installed_bridge = !self.connections.has_consumer();
         if installed_bridge {
             let bridge_leader = Arc::clone(&leader);
             let bridge_recorder = self.recorder.clone();
             let bridge_connections = Arc::downgrade(&self.connections);
+            let bridge_streams = Arc::clone(&self.active_streams);
+            let bridge_in_flight = Arc::clone(&in_flight);
             let handle = tokio::runtime::Handle::current();
             self.connections.set_consumer(Some(Arc::new(move |conn_id, _gen, bytes| {
-                let Some(client) = bridge_leader.any_client() else {
+                let Some(client) = bridge_leader
+                    .any_client()
+                    .filter(|candidate| candidate.is_serving())
+                else {
                     return crate::connections::ByteDecision::NeedMore;
                 };
+                let is_admin = bridge_connections
+                    .upgrade()
+                    .and_then(|conns| conns.listener_of(conn_id))
+                    == Some(crate::connections::ADMIN_LISTENER);
+                let server_cfg = bridge_leader.serving_config().server_config;
+                if let Some(conns) = bridge_connections.upgrade() {
+                    conns.set_max_buffer_bytes(
+                        server_cfg
+                            .max_request_body
+                            .saturating_add(server_cfg.max_request_head),
+                    );
+                }
                 let mut models = vec![bridge_leader.served_model_name().to_string()];
                 models.extend(bridge_leader.adapter_names());
                 let capabilities = serde_json::to_vec(&serde_json::json!({
                     "models": &models,
                 }))
                 .unwrap_or_default();
-                let stats_json = bridge_recorder.store().stats_snapshot_json(&[]);
+                let needs_stats = is_admin
+                    || bytes.starts_with(b"GET /metrics ")
+                    || bytes.starts_with(b"GET /metrics?");
+                let stats_json = if needs_stats {
+                    bridge_recorder.store().stats_snapshot_json(&[])
+                } else {
+                    Vec::new()
+                };
                 let slots = bridge_leader.routing_slots();
-                let is_admin = bridge_connections
-                    .upgrade()
-                    .and_then(|conns| conns.listener_of(conn_id))
-                    == Some(crate::connections::ADMIN_LISTENER);
                 let input = bytes.to_vec();
                 let wire_slots = slots.clone();
                 let bridge_store = bridge_recorder.store().clone();
-                let reply = tokio::task::block_in_place(|| {
-                    handle.block_on(async {
-                        // Only connections accepted on the admin Unix socket collect distributed
-                        // spans (ReadSpans + NodeSpans) so client traffic pays zero RPC overhead.
-                        let events_json = if is_admin {
-                            bridge_store
-                                .events_with_spans_snapshot_json(&[], 0, 65_536)
-                                .await
-                        } else {
-                            bridge_store.events_snapshot_json(&[], 0, 65_536)
-                        };
-                        client
-                            .operate(crate::engine::client::EngineOp::HandleBytes {
-                                connection: conn_id,
-                                input,
-                                models,
-                                capabilities,
-                                stats_json,
-                                events_json,
-                                slots: wire_slots,
-                            })
-                            .await
+                let api_key = server_cfg.api_key.clone();
+                let max_request_body = u64::try_from(server_cfg.max_request_body).unwrap_or(u64::MAX);
+                let max_request_head = u64::try_from(server_cfg.max_request_head).unwrap_or(u64::MAX);
+                let accept_timeout = (!is_admin).then_some(server_cfg.request_timeout).flatten();
+                let run_handle_bytes = |target: Arc<crate::engine::client::EngineClient>| {
+                    let input = input.clone();
+                    let models = models.clone();
+                    let capabilities = capabilities.clone();
+                    let stats_json = stats_json.clone();
+                    let wire_slots = wire_slots.clone();
+                    let api_key = api_key.clone();
+                    let bridge_store = bridge_store.clone();
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(async {
+                            let work = async {
+                                // Only connections accepted on the admin Unix socket collect events and
+                                // distributed spans so public client traffic pays zero RPC/serialization
+                                // overhead and never receives cluster events.
+                                let events_json = if is_admin {
+                                    bridge_store
+                                        .events_with_spans_snapshot_json(&[], 0, 65_536)
+                                        .await
+                                } else {
+                                    Vec::new()
+                                };
+                                target
+                                    .operate(crate::engine::client::EngineOp::HandleBytes {
+                                        connection: conn_id,
+                                        input,
+                                        models,
+                                        capabilities,
+                                        stats_json,
+                                        events_json,
+                                        slots: wire_slots,
+                                        is_admin,
+                                        api_key,
+                                        max_request_body,
+                                        max_request_head,
+                                    })
+                                    .await
+                            };
+                            match accept_timeout {
+                                Some(timeout) => match tokio::time::timeout(timeout, work).await {
+                                    Ok(res) => Ok(res),
+                                    Err(_) => Err(()),
+                                },
+                                None => Ok(work.await),
+                            }
+                        })
                     })
-                });
+                };
+                let mut active_client = client;
+                let mut reply = run_handle_bytes(Arc::clone(&active_client));
+                // If the engine died or was switched out mid-call and a different serving engine
+                // is already live (e.g., trial rollback or standby promotion already completed),
+                // retry immediately on the new engine so we never miss a `status_changes` wakeup.
+                if let Ok(Err(_)) = &reply
+                    && let Some(replacement) = bridge_leader
+                        .any_client()
+                        .filter(|c| c.is_serving() && !Arc::ptr_eq(c, &active_client))
+                {
+                    active_client = replacement;
+                    reply = run_handle_bytes(Arc::clone(&active_client));
+                }
+                let client = active_client;
+                let reply = match reply {
+                    Ok(res) => res,
+                    Err(()) => {
+                        warn!(conn_id, "HandleBytes timed out before response head");
+                        return crate::connections::ByteDecision::Close {
+                            response: http_error_response(
+                                504,
+                                "Gateway Timeout",
+                                "request_timeout",
+                                "Request timed out before response head was sent",
+                                None,
+                                true,
+                            ),
+                        };
+                    }
+                };
                 match reply {
                     Ok(crate::engine::client::EngineReply::HandledBytes {
                         need_more: true, ..
                     }) => crate::connections::ByteDecision::NeedMore,
+                    Ok(crate::engine::client::EngineReply::HandledBytes {
+                        need_more: false,
+                        consumed: 0,
+                        response,
+                        close_after: true,
+                        compute: None,
+                    }) => crate::connections::ByteDecision::Close { response },
                     Ok(crate::engine::client::EngineReply::HandledBytes {
                         need_more: false,
                         consumed,
@@ -908,6 +1080,30 @@ impl Node {
                         compute: Some(task),
                         ..
                     }) => {
+                        let permit = if let Some(limit) = server_cfg.max_concurrent_requests {
+                            let max_inflight =
+                                usize::try_from(limit.get()).unwrap_or(usize::MAX);
+                            match try_acquire_in_flight(&bridge_in_flight, max_inflight) {
+                                Some(guard) => Some(guard),
+                                None => {
+                                    let retry_secs = server_cfg.retry_after.as_secs().max(1);
+                                    return crate::connections::ByteDecision::Commit {
+                                        consumed,
+                                        response: http_error_response(
+                                            503,
+                                            "Service Unavailable",
+                                            "server_overloaded",
+                                            "Too many concurrent requests",
+                                            Some(retry_secs),
+                                            false,
+                                        ),
+                                        close_after: false,
+                                    };
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let prefill_target = task
                             .prefill_slot
                             .and_then(|idx| slots.get(idx as usize))
@@ -919,14 +1115,18 @@ impl Node {
                         if let Some(conns) = bridge_connections.upgrade() {
                             let task_leader = Arc::clone(&bridge_leader);
                             let task_recorder = bridge_recorder.clone();
+                            let task_streams = Arc::clone(&bridge_streams);
                             handle.spawn(drive_compute_request(
                                 conn_id,
                                 task_leader,
                                 task_recorder,
                                 conns,
+                                task_streams,
                                 task,
                                 prefill_target,
                                 decode_target,
+                                permit,
+                                server_cfg.request_timeout,
                             ));
                         }
                         crate::connections::ByteDecision::Stream {
@@ -937,23 +1137,101 @@ impl Node {
                     Ok(other) => {
                         warn!(?other, conn_id, "unexpected engine reply to HandleBytes");
                         crate::connections::ByteDecision::Close {
-                            response: Vec::new(),
+                            response: http_error_response(
+                                500,
+                                "Internal Server Error",
+                                "internal_error",
+                                "Unexpected engine response",
+                                None,
+                                true,
+                            ),
                         }
                     }
                     Err(error) => {
                         warn!(%error, conn_id, "engine HandleBytes failed");
-                        if bridge_leader.any_client().is_some() {
-                            crate::connections::ByteDecision::Close {
-                                response: Vec::new(),
-                            }
-                        } else {
+                        // Distinguish transient engine death or epoch switch (keep unread bytes
+                        // buffered for seamless replay after `restart_engine()`) from a fault on a
+                        // still-serving engine (reply 500 + close).
+                        let engine_lost = !client.is_serving()
+                            || !bridge_leader
+                                .any_client()
+                                .filter(|current| current.is_serving())
+                                .is_some_and(|current| Arc::ptr_eq(&current, &client));
+                        if engine_lost {
                             crate::connections::ByteDecision::NeedMore
+                        } else {
+                            crate::connections::ByteDecision::Close {
+                                response: http_error_response(
+                                    500,
+                                    "Internal Server Error",
+                                    "internal_error",
+                                    &error,
+                                    None,
+                                    true,
+                                ),
+                            }
                         }
                     }
                 }
             })));
             self.connections.restart_engine();
         }
+        for stream in streams {
+            let task_leader = Arc::clone(&leader);
+            let task_recorder = self.recorder.clone();
+            let task_conns = Arc::clone(&self.connections);
+            let task_streams = Arc::clone(&self.active_streams);
+            let request_timeout = config.server_config.request_timeout;
+            tokio::spawn(resume_compute_request(
+                stream,
+                task_leader,
+                task_recorder,
+                task_conns,
+                task_streams,
+                request_timeout,
+            ));
+        }
+        // Wake buffered connections whenever a replica recovers from an engine crash or switches
+        // to a newly serving engine client, and mark engine loss when no replica serves.
+        let recovery_watcher = {
+            let mut changes = leader.status_changes();
+            let weak_leader = Arc::downgrade(&leader);
+            let weak_connections = Arc::downgrade(&self.connections);
+            let token = token.clone();
+            let serving_clients = |l: &Leader| -> Vec<std::sync::Weak<crate::engine::client::EngineClient>> {
+                l.replicas()
+                    .into_iter()
+                    .filter_map(|replica| replica.client())
+                    .filter(|client| client.is_serving())
+                    .map(|client| Arc::downgrade(&client))
+                    .collect()
+            };
+            let mut previous = serving_clients(&leader);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        () = changes.changed() => {}
+                    }
+                    let (Some(leader), Some(connections)) =
+                        (weak_leader.upgrade(), weak_connections.upgrade())
+                    else {
+                        break;
+                    };
+                    let current = serving_clients(&leader);
+                    let had_serving = !previous.is_empty();
+                    let has_new_serving = current
+                        .iter()
+                        .any(|candidate| !previous.iter().any(|old| old.ptr_eq(candidate)));
+                    if current.is_empty() && had_serving {
+                        connections.lose_engine();
+                    } else if has_new_serving {
+                        connections.restart_engine();
+                    }
+                    previous = current;
+                }
+            })
+        };
         if let Some(routed) = routed {
             let _ = routed.send(());
         }
@@ -991,6 +1269,7 @@ impl Node {
 
         token.cancelled().await;
         printer.abort();
+        recovery_watcher.abort();
         if let Some(line) = self.probe_line_inner(served.elapsed()) {
             info!("probes over the run: {line}");
         }
@@ -1496,10 +1775,17 @@ async fn send_format(
     session: Vec<u8>,
     events: Vec<proto::request::wire::TimedEvent>,
 ) -> Option<FormatResult> {
-    // Retry once if the engine we picked ended mid-switch while a successor is promoting.
-    let mut attempt = 0;
+    // Retry across transient engine deaths (such as trial rollback or standby promotion/relaunch)
+    // by awaiting a live serving client via `leader.wait_client()`.
+    let mut attempt = 0u32;
     let reply = loop {
-        let client = leader.wait_client().await.ok()?;
+        let client = match leader.wait_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(conn_id, %error, "no serving engine available for FormatEvents");
+                return None;
+            }
+        };
         match client
             .operate(crate::engine::client::EngineOp::FormatEvents {
                 session: session.clone(),
@@ -1526,11 +1812,19 @@ async fn send_format(
                     samples,
                 );
             }
-            Err(_) if attempt == 0 => {
+            Err(error) if attempt < 8 && (!client.is_serving() || leader.any_client().is_none_or(|c| !Arc::ptr_eq(&c, &client))) => {
+                warn!(conn_id, attempt, %error, "FormatEvents hit replaced/ended engine; waiting for live engine");
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            _ => return None,
+            Err(error) => {
+                warn!(conn_id, %error, "FormatEvents failed on serving engine");
+                return None;
+            }
+            Ok(other) => {
+                warn!(conn_id, ?other, "unexpected engine reply to FormatEvents");
+                return None;
+            }
         }
     };
     let (next_session, response, stop_matched, ack_tokens, finished, failed, samples) = reply;
@@ -1544,7 +1838,7 @@ async fn send_format(
     let live = if response.is_empty() {
         conns.is_live(conn_id)
     } else {
-        conns.send_response(conn_id, conns.engine_generation(), response)
+        conns.send_response_current(conn_id, response)
     };
     Some(FormatResult {
         session: next_session,
@@ -1556,22 +1850,112 @@ async fn send_format(
     })
 }
 
+struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_in_flight(
+    counter: &Arc<std::sync::atomic::AtomicUsize>,
+    limit: usize,
+) -> Option<InFlightGuard> {
+    let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(InFlightGuard(Arc::clone(counter))),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn http_error_response(
+    status: u16,
+    reason: &str,
+    code: &str,
+    message: &str,
+    retry_after_secs: Option<u64>,
+    close: bool,
+) -> Vec<u8> {
+    let body = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "server_error",
+            "param": serde_json::Value::Null,
+            "code": code,
+        }
+    })
+    .to_string();
+    let retry_hdr = retry_after_secs
+        .map(|secs| format!("retry-after: {secs}\r\n"))
+        .unwrap_or_default();
+    let close_hdr = if close { "connection: close\r\n" } else { "" };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{retry_hdr}{close_hdr}content-length: {}\r\n\r\n{body}",
+        body.len(),
+    )
+    .into_bytes()
+}
+
 /// Executes one lowered compute request through `Leader::submit_routed` (preserving multi-replica
 /// routing, prefill/decode KV handoff, and mid-stream epoch migration) and streams formatted wire
 /// chunks back to `conn_id` via `EngineOp::FormatEvents`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries connection, leader, recorder, streams registry, task, routing targets, concurrency permit, and timeout"
+)]
 async fn drive_compute_request(
     conn_id: uniserve_core::connections::ConnId,
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
+    active_streams: Arc<ActiveStreams>,
     task: proto::request::wire::ComputeTask,
     prefill_target: Option<(u32, u32)>,
     decode_target: Option<(u32, u32)>,
+    _permit: Option<InFlightGuard>,
+    request_timeout: Option<Duration>,
 ) {
     use std::sync::atomic::Ordering;
     use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
 
-    let mut session = task.session;
+    let (pause_rx, _guard) = active_streams.register(conn_id);
+    // Per `ServerConfig::request_timeout`, timeout bounds time until response head is sent;
+    // streamed requests have already sent their HTTP response head during `HandleBytes`.
+    let head_deadline = (!task.streamed)
+        .then_some(request_timeout)
+        .flatten()
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let send_timeout_504 = |conns: &ConnectionManager| {
+        let response = http_error_response(
+            504,
+            "Gateway Timeout",
+            "request_timeout",
+            "Request timed out before response head was sent",
+            None,
+            true,
+        );
+        conns.send_response(conn_id, conns.engine_generation(), response);
+        conns.close_connection(conn_id);
+        crate::observation::record::REQUESTS
+            .ended
+            .fetch_add(1, Ordering::Relaxed);
+        crate::observation::record::REQUESTS
+            .failed
+            .fetch_add(1, Ordering::Relaxed);
+    };
+
+    let session = task.session;
     let wire_request: wire::Request = match prost::Message::decode(&task.request[..]) {
         Ok(req) => req,
         Err(error) => {
@@ -1609,10 +1993,24 @@ async fn drive_compute_request(
         }
     };
 
-    let mut events = match leader
-        .submit_routed(request, prefill_target, decode_target)
+    let submitted = match head_deadline {
+        Some(deadline) => match tokio::time::timeout_at(
+            deadline,
+            leader.submit_routed(request, prefill_target, decode_target),
+        )
         .await
-    {
+        {
+            Ok(result) => result,
+            Err(_) => {
+                send_timeout_504(&conns);
+                return;
+            }
+        },
+        None => leader
+            .submit_routed(request, prefill_target, decode_target)
+            .await,
+    };
+    let events = match submitted {
         Ok((events, _served)) => events,
         Err(error) => {
             let (ev, _) = Event::Rejected {
@@ -1642,25 +2040,227 @@ async fn drive_compute_request(
         }
     };
 
-    let incremental = task.streamed || task.has_stop_strings;
+    let replica = prefill_target.map_or(0, |(r, _)| r as usize);
+    run_compute_loop(
+        conn_id,
+        replica,
+        leader,
+        recorder,
+        conns,
+        events,
+        session,
+        task.streamed,
+        task.has_stop_strings,
+        task.return_logprobs,
+        Vec::new(),
+        head_deadline,
+        pause_rx,
+    )
+    .await;
+}
+
+/// Resumes an in-flight compute response handed across daemon `exec` by taking over the
+/// engine's event stream at `stream.consumed` and continuing formatting onto `stream.conn_id`.
+async fn resume_compute_request(
+    stream: StreamHandoff,
+    leader: Arc<Leader>,
+    recorder: Recorder,
+    conns: Arc<ConnectionManager>,
+    active_streams: Arc<ActiveStreams>,
+    request_timeout: Option<Duration>,
+) {
+    use proto::request::{Request as EngineRequest, RequestId, wire};
+
+    let conn_id = stream.conn_id;
+    let (pause_rx, _guard) = active_streams.register(conn_id);
+    let record = stream.record.as_deref().and_then(|bytes| {
+        let wire_req: wire::Request = prost::Message::decode(bytes).ok()?;
+        EngineRequest::from_wire(wire_req).ok()
+    });
+    let ack: Option<proto::handoff::Acknowledgement> = stream.acknowledgement.map(Into::into);
+    let events = match leader.take_over(
+        stream.replica,
+        RequestId(stream.engine_request),
+        stream.consumed,
+        ack.as_ref(),
+        record,
+    ) {
+        Ok(events) => events,
+        Err(error) => {
+            warn!(
+                conn_id,
+                engine_request = stream.engine_request,
+                %error,
+                "taking over in-flight compute stream after exec failed"
+            );
+            conns.close_connection(conn_id);
+            return;
+        }
+    };
+    let buffered: Vec<wire::TimedEvent> = stream
+        .buffered_events
+        .iter()
+        .filter_map(|bytes| prost::Message::decode(&bytes[..]).ok())
+        .collect();
+    let head_deadline = (!stream.streamed)
+        .then_some(request_timeout)
+        .flatten()
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+
+    run_compute_loop(
+        conn_id,
+        stream.replica,
+        leader,
+        recorder,
+        conns,
+        events,
+        stream.session,
+        stream.streamed,
+        stream.has_stop_strings,
+        stream.return_logprobs,
+        buffered,
+        head_deadline,
+        pause_rx,
+    )
+    .await;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drives both fresh and resumed compute event loops with exec-pause handoff support"
+)]
+async fn run_compute_loop(
+    conn_id: uniserve_core::connections::ConnId,
+    replica: usize,
+    leader: Arc<Leader>,
+    recorder: Recorder,
+    conns: Arc<ConnectionManager>,
+    mut events: crate::leader::migration::RequestEvents,
+    mut session: Vec<u8>,
+    streamed: bool,
+    has_stop_strings: bool,
+    return_logprobs: bool,
+    mut buffered: Vec<proto::request::wire::TimedEvent>,
+    head_deadline: Option<tokio::time::Instant>,
+    mut pause_rx: tokio::sync::oneshot::Receiver<
+        tokio::sync::oneshot::Sender<Option<StreamHandoff>>,
+    >,
+) {
+    use std::sync::atomic::Ordering;
+    use proto::request::{Event, RequestId, wire};
+
+    let send_timeout_504 = |conns: &ConnectionManager| {
+        let response = http_error_response(
+            504,
+            "Gateway Timeout",
+            "request_timeout",
+            "Request timed out before response head was sent",
+            None,
+            true,
+        );
+        conns.send_response(conn_id, conns.engine_generation(), response);
+        conns.close_connection(conn_id);
+        crate::observation::record::REQUESTS
+            .ended
+            .fetch_add(1, Ordering::Relaxed);
+        crate::observation::record::REQUESTS
+            .failed
+            .fetch_add(1, Ordering::Relaxed);
+    };
+    let build_handoff = |events: &mut crate::leader::migration::RequestEvents,
+                         session: Vec<u8>,
+                         pending: Vec<wire::TimedEvent>|
+     -> Option<StreamHandoff> {
+        let engine_request = events.engine_request_id()?;
+        let (consumed, _) = events.progress();
+        let acknowledgement = events.acknowledgement().map(AcknowledgementHandoff::from);
+        let record = events.record();
+        events.hand_over();
+        let buffered_events = pending
+            .iter()
+            .map(prost::Message::encode_to_vec)
+            .collect();
+        Some(StreamHandoff {
+            conn_id,
+            replica,
+            engine_request: engine_request.0,
+            consumed,
+            acknowledgement,
+            record,
+            session,
+            streamed,
+            has_stop_strings,
+            return_logprobs,
+            buffered_events,
+        })
+    };
+
+    let incremental = streamed || has_stop_strings;
     if incremental {
-        let mut lookahead: Option<(u64, Event)> = None;
+        let mut lookahead: Option<(u64, Event)> = buffered.drain(..).next().and_then(|timed| {
+            let (_, ev) = timed.event.and_then(|ev| Event::from_wire(ev, None).ok())?;
+            Some((timed.at_ns, ev))
+        });
         loop {
             if !conns.is_live(conn_id) {
                 events.cancel();
                 return;
             }
+            // Check whether a daemon `exec` requested a clean boundary before pulling more events.
+            if let Ok(reply_tx) = pause_rx.try_recv() {
+                let pending = lookahead
+                    .take()
+                    .map(|(at_ns, ev)| wire::TimedEvent {
+                        at_ns,
+                        event: Some(ev.to_wire(RequestId(0)).0),
+                    })
+                    .into_iter()
+                    .collect();
+                let _ = reply_tx.send(build_handoff(&mut events, session, pending));
+                return;
+            }
             let (at_ns, ev) = match lookahead.take() {
                 Some(pair) => pair,
-                None => match events.recv().await {
-                    Some(ev) => (now_unix_ns(), ev),
-                    None => return,
-                },
+                None => {
+                    let next = match head_deadline {
+                        Some(deadline) => {
+                            tokio::select! {
+                                biased;
+                                Ok(reply_tx) = &mut pause_rx => {
+                                    let _ = reply_tx.send(build_handoff(&mut events, session, Vec::new()));
+                                    return;
+                                }
+                                timed = tokio::time::timeout_at(deadline, events.recv()) => match timed {
+                                    Ok(ev) => ev,
+                                    Err(_) => {
+                                        events.cancel();
+                                        send_timeout_504(&conns);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            tokio::select! {
+                                biased;
+                                Ok(reply_tx) = &mut pause_rx => {
+                                    let _ = reply_tx.send(build_handoff(&mut events, session, Vec::new()));
+                                    return;
+                                }
+                                ev = events.recv() => ev,
+                            }
+                        }
+                    };
+                    match next {
+                        Some(ev) => (now_unix_ns(), ev),
+                        None => return,
+                    }
+                }
             };
             let mut batch = vec![(at_ns, ev)];
             // Pair each `TextToken` with its immediately following `TokenLogprobs` so streamed
             // OpenAI chunks include both `delta` and `logprobs` in one SSE event.
-            if task.return_logprobs
+            if return_logprobs
                 && let Event::TextToken { id, .. } = batch[0].1
                 && let Some(next_ev) = events.recv().await
             {
@@ -1689,12 +2289,13 @@ async fn drive_compute_request(
             .await
             else {
                 events.cancel();
+                conns.close_connection(conn_id);
                 return;
             };
             session = formatted.session;
             if formatted.stop_matched {
                 events.stop_at_consumed_prefix();
-            } else if formatted.ack_tokens.is_some() && task.has_stop_strings {
+            } else if formatted.ack_tokens.is_some() && has_stop_strings {
                 events.acknowledge_consumed_prefix();
             }
             if formatted.finished {
@@ -1714,8 +2315,40 @@ async fn drive_compute_request(
             }
         }
     } else {
-        let mut collected = Vec::new();
-        while let Some(ev) = events.recv().await {
+        let mut collected = buffered;
+        loop {
+            let next = match head_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        Ok(reply_tx) = &mut pause_rx => {
+                            let _ = reply_tx.send(build_handoff(&mut events, session, collected));
+                            return;
+                        }
+                        timed = tokio::time::timeout_at(deadline, events.recv()) => match timed {
+                            Ok(ev) => ev,
+                            Err(_) => {
+                                events.cancel();
+                                send_timeout_504(&conns);
+                                return;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        Ok(reply_tx) = &mut pause_rx => {
+                            let _ = reply_tx.send(build_handoff(&mut events, session, collected));
+                            return;
+                        }
+                        ev = events.recv() => ev,
+                    }
+                }
+            };
+            let Some(ev) = next else {
+                break;
+            };
             if !conns.is_live(conn_id) {
                 events.cancel();
                 return;
@@ -1743,6 +2376,8 @@ async fn drive_compute_request(
                     .failed
                     .fetch_add(1, Ordering::Relaxed);
             }
+        } else {
+            conns.close_connection(conn_id);
         }
     }
 }

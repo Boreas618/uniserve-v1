@@ -25,19 +25,95 @@ const ROUTE_EXTRA: &str = "http_api.route";
 #[derive(Clone, Debug, Default)]
 pub struct HttpApi {
     api_key: Option<String>,
+    allow_admin: bool,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    diff == 0
+}
+
+fn is_http_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn validate_request_line(line: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(line)
+        .map_err(|error| format!("HTTP request line is not UTF-8: {error}"))?;
+    let mut parts = text.split(' ');
+    let method = parts
+        .next()
+        .filter(|part| !part.is_empty() && part.bytes().all(is_http_token))
+        .ok_or_else(|| "invalid HTTP method".to_owned())?;
+    let target = parts
+        .next()
+        .filter(|part| !part.is_empty() && !part.bytes().any(|b| b.is_ascii_control()))
+        .ok_or_else(|| "invalid HTTP request target".to_owned())?;
+    let version = parts
+        .next()
+        .ok_or_else(|| "missing HTTP version".to_owned())?;
+    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(format!("unsupported HTTP version {version:?}"));
+    }
+    let _ = (method, target);
+    Ok(())
+}
+
+fn bad_request(message: &str) -> http::Response {
+    openai::failure(&Failure {
+        status: 400,
+        code: "bad_request".to_owned(),
+        message: message.to_owned(),
+        param: None,
+    })
+    .header("connection", "close")
 }
 
 impl HttpApi {
-    /// Creates an unauthenticated HTTP/1.1 API handler.
+    /// Creates an unauthenticated HTTP/1.1 API handler (public listener defaults: `/admin/*` disabled).
     pub fn new() -> Self {
-        Self { api_key: None }
+        Self {
+            api_key: None,
+            allow_admin: false,
+        }
     }
 
     /// Requires `Authorization: Bearer <key>` on `/v1/*` endpoints.
     pub fn with_api_key(api_key: impl Into<String>) -> Self {
         Self {
             api_key: Some(api_key.into()),
+            allow_admin: false,
         }
+    }
+
+    /// Enables or disables `/admin/*` routes on this router instance.
+    #[must_use]
+    pub fn with_admin(mut self, allow_admin: bool) -> Self {
+        self.allow_admin = allow_admin;
+        self
     }
 
     fn authorized(&self, req: &http::Request) -> bool {
@@ -49,7 +125,7 @@ impl HttpApi {
         }
         req.header("authorization")
             .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-            .is_some_and(|token| token == expected)
+            .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
     }
 
     /// Routes one parsed HTTP/1.1 request to either a compute [`Request`] or direct wire reply.
@@ -91,13 +167,13 @@ impl HttpApi {
             "/metrics" => match Prometheus.accept(raw_bytes)? {
                 Some((_, request)) => Ok(request),
                 None => Ok(Request::reply(
-                    http::Response::new(400).to_http1_bytes(),
+                    bad_request("incomplete /metrics request").to_http1_bytes(),
                 )),
             },
-            "/admin/query" => match SqlQuery.accept(raw_bytes)? {
+            "/admin/query" if self.allow_admin => match SqlQuery.accept(raw_bytes)? {
                 Some((_, request)) => Ok(request),
                 None => Ok(Request::reply(
-                    http::Response::new(400).to_http1_bytes(),
+                    bad_request("incomplete /admin/query request").to_http1_bytes(),
                 )),
             },
             "/v1/chat/completions" => match ChatCompletions.accept_http(req) {
@@ -136,9 +212,31 @@ fn method_not_allowed(req: &http::Request) -> http::Response {
 
 impl Handler for HttpApi {
     fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
-        let Some((consumed, req)) = http::parse_request(bytes)? else {
-            return Ok(None);
+        if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+            if nl == 0 || bytes[nl - 1] != b'\r' {
+                return Ok(Some((
+                    bytes.len(),
+                    Request::reply(bad_request("malformed HTTP request line").to_http1_bytes()),
+                )));
+            }
+            if let Err(msg) = validate_request_line(&bytes[..nl - 1]) {
+                return Ok(Some((
+                    bytes.len(),
+                    Request::reply(bad_request(&msg).to_http1_bytes()),
+                )));
+            }
+        }
+        let parsed = match http::parse_request(bytes) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                return Ok(Some((
+                    bytes.len(),
+                    Request::reply(bad_request(&error.to_string()).to_http1_bytes()),
+                )));
+            }
         };
+        let (consumed, req) = parsed;
         let routed = self.route(&req, &bytes[..consumed])?;
         Ok(Some((consumed, routed)))
     }
@@ -314,5 +412,41 @@ mod tests {
         assert!(chunk_str.contains("\"content\":\"hello\""));
         assert!(chunk_str.contains("data: [DONE]\n\n"));
         assert!(chunk_str.ends_with("0\r\n\r\n"));
+    }
+
+    #[test]
+    fn malformed_http_returns_400_with_connection_close_and_admin_query_is_isolated() {
+        let public = HttpApi::new();
+        for bad in [
+            b"GARBAGE\r\n".as_slice(),
+            b"GARBAGE\r\n\r\n".as_slice(),
+            b"GET /health HTTP/9.9\r\n\r\n".as_slice(),
+            b"POST /health HTTP/1.1\r\nContent-Length: nope\r\n\r\n".as_slice(),
+        ] {
+            let (consumed, req) = public
+                .accept(bad)
+                .expect("malformed HTTP returns wire 400, not handler error")
+                .expect("malformed HTTP does not hang waiting for more bytes");
+            assert_eq!(consumed, bad.len());
+            let wire = public.respond(&req, &[]);
+            let text = String::from_utf8(wire).expect("UTF-8 HTTP response");
+            assert!(
+                text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "expected 400 for {bad:?}, got:\n{text}"
+            );
+            assert!(
+                text.to_ascii_lowercase().contains("connection: close"),
+                "expected connection: close for {bad:?}, got:\n{text}"
+            );
+        }
+
+        // Public `HttpApi::new()` refuses `/admin/query` with 404.
+        let sql_req = b"POST /admin/query HTTP/1.1\r\nContent-Length: 8\r\n\r\nSELECT 1";
+        let (_, req) = public.accept(sql_req).unwrap().unwrap();
+        let text = String::from_utf8(public.respond(&req, &[])).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "public HttpApi must not expose /admin/query:\n{text}"
+        );
     }
 }

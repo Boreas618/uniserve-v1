@@ -134,8 +134,9 @@ def chunked(chunk: int) -> str:
 #: `1 + weight` where the checkpoint stores the weight itself, off by a factor
 #: near two.
 DEFECTIVE = """use chunked_rms_norm::ChunkedAddRmsNorm;
+use layers::ops::{AddRmsNorm, AddRmsNormArgs};
 use uniserve::Result;
-use uniserve::ops::{AddRmsNorm, AddRmsNormArgs, Kernel};
+use uniserve::kernel::Kernel;
 
 struct InvertedWeight;
 
@@ -160,7 +161,8 @@ def dependencies(repository: Path, *names: str) -> dict[str, Any]:
     packages `names` of the tree's ``packages`` directory.
     """  # noqa: D205
     stated: dict[str, Any] = {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")}
+        "uniserve": {"path": str(repository / "crates" / "uniserve")},
+        "layers": {"path": str(repository / "crates" / "layers")},
     }
     for name in names:
         stated[name] = {"path": str(repository / "packages" / name)}

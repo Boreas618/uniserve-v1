@@ -13,17 +13,9 @@ use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, base, compute, register};
 
 use crate::triton::{
-    F32_ARG, I32_ARG, I64_ARG, U32_ARG, U64_ARG, cols, extent, launch_copy_strided, launch_gemm,
-    numel, ptr, ptr_unaligned, row_stride, row_tile, row_warps, rows,
-};
-
-const SCALED_ADD_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "scaled_add.py",
-        text: include_str!("../../../crates/kernels/src/element/residual/scaled_add.py"),
-    }],
-    module: "scaled_add",
-    kernel: "_scaled_add_kernel",
+    F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG, cols, extent,
+    launch_copy_strided, launch_gemm, launch_scaled_add, numel, ptr, ptr_unaligned, row_stride,
+    row_tile, row_warps, rows,
 };
 
 const EMBEDDING_SOURCE: Source = Source::Triton {
@@ -69,15 +61,6 @@ const GATED_RMS_NORM_SOURCE: Source = Source::Triton {
     }],
     module: "gated_rms_norm",
     kernel: "_gated_rms_norm_kernel",
-};
-
-const ROTARY_FACTORS_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "rotary_factors.py",
-        text: include_str!("../../../crates/kernels/src/sequence/rope/rotary_factors.py"),
-    }],
-    module: "rotary_factors",
-    kernel: "_rotary_factors_kernel",
 };
 
 const QK_NORM_ROPE_FILES: &[File] = &[File {
@@ -195,32 +178,7 @@ fn launch_act_and_mul(
 struct BuiltinAdd;
 impl Kernel<Add> for BuiltinAdd {
     fn launch(&self, a: AddArgs<'_>) -> Result<()> {
-        const BLOCK: usize = 1024;
-        let count = numel(&a.into.shape());
-        if count == 0 {
-            return Ok(());
-        }
-        let constants: [Constant; 7] = [
-            ("target_ptr", ptr_unaligned(a.into.dtype())),
-            ("source_ptr", ptr_unaligned(a.x.dtype())),
-            ("alpha", F32_ARG),
-            ("beta", F32_ARG),
-            ("elements", I64_ARG),
-            ("BLOCK", Value::from(BLOCK)),
-            ("num_warps", Value::Integer(8)),
-        ];
-        let program = compute::module(SCALED_ADD_SOURCE, &constants)?;
-        compute::launch(
-            &program,
-            Grid::linear(count.div_ceil(BLOCK)),
-            &mut [
-                Arg::Write(a.into),
-                Arg::Read(a.x),
-                Arg::Float(1.0),
-                Arg::Float(1.0),
-                Arg::Integer(count),
-            ],
-        )
+        launch_scaled_add(a.into, a.x, 1.0, 1.0)
     }
 }
 
@@ -310,30 +268,69 @@ impl Kernel<Gemm> for BuiltinGemm {
 struct BuiltinMxfp8Gemm;
 impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
     fn launch(&self, a: Mxfp8GemmArgs<'_>) -> Result<()> {
+        if a.groups == 0 {
+            return Err(Error::new("mxfp8_gemm requires groups >= 1"));
+        }
+        let (out_type, out_bytes) = match a.out.dtype() {
+            DType::Bf16 => ("CUDA_R_16BF", 2_i64),
+            DType::F32 => ("CUDA_R_32F", 4_i64),
+            other => {
+                return Err(Error::new(format!(
+                    "mxfp8_gemm supports bf16 or f32 output, not {}",
+                    other.name()
+                )));
+            }
+        };
         let m = rows(&a.codes.shape());
-        let n = a.out.width();
-        let k = a.codes.width();
-        if m == 0 || n == 0 || k == 0 {
+        let total_k = a.codes.width();
+        let total_n = a.weight.len();
+        let k = a.weight.width();
+        if m == 0 || total_n == 0 || k == 0 {
             return Ok(());
         }
+        if total_k != a.groups * k || !total_n.is_multiple_of(a.groups) {
+            return Err(Error::new(format!(
+                "mxfp8_gemm shape mismatch: codes [{m}, {total_k}], weight [{total_n}, {k}], groups {}",
+                a.groups
+            )));
+        }
+        let n = total_n / a.groups;
+        let w_scale_rows = a.w_scale.len();
+        let w_scale_block_n = if w_scale_rows == total_n {
+            1usize
+        } else if n.is_multiple_of(32) && w_scale_rows == a.groups * (n / 32) {
+            32usize
+        } else {
+            return Err(Error::new(format!(
+                "mxfp8_gemm w_scale rows {w_scale_rows} do not match total_n {total_n} (block 1 or 32)"
+            )));
+        };
+
         let constants: [Constant; 2] = [
-            ("GROUPS", Value::from(a.groups)),
-            ("OUT_DTYPE", Value::Text(a.out.dtype().name())),
+            ("UNISERVE_OUTPUT_TYPE", Value::Text(out_type)),
+            ("UNISERVE_OUTPUT_BYTES", Value::Integer(out_bytes)),
         ];
+        let a_row_stride = row_stride(a.codes);
+        let a_scale_stride = row_stride(a.a_scale);
+        let out_row_stride = row_stride(a.out);
         let program = compute::module(MXFP8_GEMM_SOURCE, &constants)?;
         compute::launch(
             &program,
             Grid::linear(1),
             &mut [
+                Arg::Write(a.out),
                 Arg::Read(a.codes),
                 Arg::Read(a.a_scale),
                 Arg::Read(a.weight),
                 Arg::Read(a.w_scale),
-                Arg::Write(a.out),
                 Arg::Integer(m),
                 Arg::Integer(n),
                 Arg::Integer(k),
                 Arg::Integer(a.groups),
+                Arg::Integer(a_row_stride),
+                Arg::Integer(a_scale_stride),
+                Arg::Integer(w_scale_block_n),
+                Arg::Integer(out_row_stride),
             ],
         )
     }
@@ -429,7 +426,8 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
         if num_rows == 0 || columns == 0 {
             return Ok(());
         }
-        let groups = rows(&a.weight.shape()).max(1);
+        let gain = numel(&a.weight.shape());
+        let groups = gain.checked_div(columns).unwrap_or(1).max(1);
         let tile = row_tile(columns);
         let constants: [Constant; 10] = [
             ("x_ptr", ptr(a.x.dtype())),

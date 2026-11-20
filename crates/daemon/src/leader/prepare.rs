@@ -2,23 +2,238 @@
 //!
 //! Pure configuration-to-launch helpers shared by the leader's start, handoff adoption, and
 //! update paths, independent of live replicas. The daemon itself links no Hugging Face Hub
-//! client, HTTP client, tokenizer, or model processor (`specs/core.md` C6): checkpoint downloads
-//! run in the `uniserve-download` subprocess and model request/output processing runs in
-//! engine-hosted packages (`packages/processors`).
+//! client, HTTP client, tokenizer, or model processor (`specs/core.md` C6): checkpoint resolution
+//! and downloads run in the `uniserve-download` subprocess over a typed [`service::Connection`]
+//! socketpair, and model request/output processing runs in engine-hosted packages
+//! (`packages/processors`).
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context as _, bail, ensure};
+use service::{Connection, Message};
 
 use crate::config::{Config, ModelKind, Stated};
 use crate::engine::client::{Stats, StatsSink};
 use crate::observation::record::{self, Recorder};
 use crate::updates::UpdateError;
 use crate::updates::observe::Observer;
+
+/// Command-line option naming `uniserve-download`'s inherited Unix socketpair descriptor.
+const DOWNLOAD_CHANNEL_OPTION: &str = "--channel";
+
+/// Upper bound on one download control frame (paths and file lists only).
+const DOWNLOAD_MESSAGE_BYTES: usize = 16 << 20;
+
+/// Typed request sent to `uniserve-download` over [`service::Connection`] (`service::msgpack`),
+/// matching `download::protocol::Request` without linking `download` (`hf-hub`) into `daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum DownloadRequest {
+    ResolveCheckpoint {
+        locator: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<Vec<String>>,
+        #[serde(default)]
+        cache_only: bool,
+    },
+}
+
+/// Typed response received from `uniserve-download`, matching `download::protocol::Response`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum DownloadResponse {
+    Pong,
+    Checkpoint {
+        directory: PathBuf,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    NotFound,
+    Error {
+        message: String,
+    },
+}
+
+impl Message for DownloadRequest {
+    const MAX_BYTES: usize = DOWNLOAD_MESSAGE_BYTES;
+
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        service::msgpack::encode(self)
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Self> {
+        service::msgpack::decode(payload)
+    }
+}
+
+impl Message for DownloadResponse {
+    const MAX_BYTES: usize = DOWNLOAD_MESSAGE_BYTES;
+
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        service::msgpack::encode(self)
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Self> {
+        service::msgpack::decode(payload)
+    }
+}
+
+/// Supervised handle to a `uniserve-download` child process over a Unix socketpair, lifeline pipe,
+/// and `service::exit_reason` memory file.
+struct DownloadClient {
+    child: Child,
+    connection: Connection,
+    lifeline: Option<OwnedFd>,
+    reason: OwnedFd,
+}
+
+impl DownloadClient {
+    fn spawn() -> anyhow::Result<Self> {
+        let executable = download_executable();
+        let (ours, theirs) = UnixStream::pair().context("creating uniserve-download socketpair")?;
+        let (lifeline_read, lifeline_write) =
+            create_lifeline().context("creating uniserve-download lifeline pipe")?;
+        let reason = service::exit_reason::create()
+            .context("creating uniserve-download exit reason file")?;
+
+        let channel_fd = theirs.as_raw_fd();
+        let lifeline_fd = lifeline_read.as_raw_fd();
+
+        let mut command = Command::new(&executable);
+        command
+            .arg(DOWNLOAD_CHANNEL_OPTION)
+            .arg(channel_fd.to_string())
+            .arg(proto::LIFELINE_OPTION)
+            .arg(lifeline_fd.to_string())
+            .args(service::logging::arguments())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        service::exit_reason::inherit(&mut command, &reason);
+
+        // SAFETY: runs between fork and exec and only calls async-signal-safe `fcntl` on
+        // descriptors held open in this parent across `spawn()`.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in [channel_fd, lifeline_fd] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let child = command.spawn().with_context(|| {
+            format!(
+                "spawning {} for checkpoint resolution",
+                executable.display()
+            )
+        })?;
+        drop(theirs);
+        drop(lifeline_read);
+
+        let connection =
+            Connection::new(ours).context("initializing uniserve-download connection")?;
+        Ok(Self {
+            child,
+            connection,
+            lifeline: Some(lifeline_write),
+            reason,
+        })
+    }
+
+    fn resolve_checkpoint(
+        &mut self,
+        locator: &str,
+        cache_only: bool,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let request = DownloadRequest::ResolveCheckpoint {
+            locator: locator.to_owned(),
+            files: None,
+            cache_only,
+        };
+        if let Err(error) = self.connection.deliver(&request) {
+            return Err(self.transport_error(locator, "sending request", error));
+        }
+        let response = self
+            .connection
+            .recv_next::<DownloadResponse>()
+            .map_err(|error| self.transport_error(locator, "reading response", error))?;
+        match response {
+            DownloadResponse::Checkpoint { directory, .. } => Ok(Some(directory)),
+            DownloadResponse::NotFound => Ok(None),
+            DownloadResponse::Error { message } => {
+                bail!("resolving checkpoint `{locator}` failed: {message}");
+            }
+            other => bail!("unexpected uniserve-download reply `{other:?}` for `{locator}`"),
+        }
+    }
+
+    fn transport_error(&mut self, locator: &str, action: &str, error: io::Error) -> anyhow::Error {
+        let status = self.child.try_wait().ok().flatten();
+        let reason = service::exit_reason::read(&self.reason);
+        let mut detail = format!("{action} to uniserve-download for `{locator}`: {error}");
+        if let Some(status) = status {
+            detail.push_str(&format!(" (child exited with {status})"));
+        }
+        if !reason.is_empty() {
+            detail.push_str(&format!(": {reason}"));
+        }
+        anyhow::anyhow!(detail)
+    }
+}
+
+impl Drop for DownloadClient {
+    fn drop(&mut self) {
+        self.connection.shutdown();
+        self.lifeline.take();
+        if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn create_lifeline() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut ends = [0; 2];
+    // SAFETY: `pipe2` initializes both pipe descriptors on success.
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` returned two newly owned descriptors.
+    Ok(unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) })
+}
+
+fn download_executable() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNISERVE_DOWNLOAD_BIN").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(path);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-download")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("uniserve-download"))
+}
+
+/// Returns whether `locator` names a checkpoint source handled by `uniserve-download` (an explicit
+/// URI such as `hf://...`, `s3://...`, `oss://...`, `file://...`, or a repository identifier
+/// containing `/` that is not a bare local filesystem path).
+fn is_checkpoint_locator(locator: &str) -> bool {
+    if locator.contains("://") {
+        return true;
+    }
+    locator.contains('/')
+        && !locator.starts_with('/')
+        && !locator.starts_with("./")
+        && !locator.starts_with("../")
+}
 
 /// The id of scheduler `scheduler` of engine `ordinal` among the deployment's replicas.
 pub(crate) fn replica_id(ordinal: usize, scheduler: u32) -> u32 {
@@ -58,7 +273,7 @@ pub(crate) fn request_counts() -> (u64, u64) {
 
 /// Detects whether a checkpoint directory looks like a diffusers/video pipeline or a chat model.
 pub(crate) fn detect_model_kind(config: &Config) -> ModelKind {
-    let dir = resolve_local_checkpoint_dir(config.model.as_deref(), config.model_dir.as_deref());
+    let dir = resolve_cached_checkpoint_dir(config.model.as_deref(), config.model_dir.as_deref());
     detect_model_kind_from_dir(config, dir.as_deref())
 }
 
@@ -86,134 +301,9 @@ fn is_pipeline_dir(dir: &Path) -> bool {
         || dir.join("pipeline_index.json").is_file()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HubAssetSpec {
-    owner: String,
-    name: String,
-    revision: String,
-    subfolder: Option<String>,
-}
-
-impl HubAssetSpec {
-    fn parse(text: &str) -> Option<Self> {
-        let named = |part: &str| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-        };
-        let (owner, rest) = text.split_once('/')?;
-        let (name_rev, subfolder) = match rest.split_once('/') {
-            Some((name_rev, subfolder)) => (name_rev, Some(subfolder)),
-            None => (rest, None),
-        };
-        let (name, revision) = match name_rev.split_once('@') {
-            Some((name, revision)) => (name, Some(revision)),
-            None => (name_rev, None),
-        };
-        let valid_folder = |folder: &str| {
-            folder
-                .split('/')
-                .all(|part| !part.is_empty() && part != "." && part != "..")
-        };
-        if !named(owner)
-            || !named(name)
-            || revision.is_some_and(str::is_empty)
-            || subfolder.is_some_and(|folder| !valid_folder(folder))
-        {
-            return None;
-        }
-        Some(Self {
-            owner: owner.to_owned(),
-            name: name.to_owned(),
-            revision: revision.unwrap_or("main").to_owned(),
-            subfolder: subfolder.map(str::to_owned),
-        })
-    }
-
-    fn folder_name(&self) -> String {
-        format!("models--{}--{}", self.owner, self.name)
-    }
-
-    fn within(&self, snapshot: PathBuf) -> PathBuf {
-        match &self.subfolder {
-            Some(subfolder) => snapshot.join(subfolder),
-            None => snapshot,
-        }
-    }
-}
-
-fn is_commit_sha(revision: &str) -> bool {
-    revision.len() == 40
-        && revision
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn hf_hub_cache() -> Option<PathBuf> {
-    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    if let Some(cache) = var("HF_HUB_CACHE") {
-        return Some(PathBuf::from(cache));
-    }
-    let home = var("HF_HOME").map(PathBuf::from).or_else(|| {
-        var("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| var("HOME").map(|home| Path::new(&home).join(".cache")))
-            .map(|cache| cache.join("huggingface"))
-    })?;
-    Some(home.join("hub"))
-}
-
-fn hf_hub_offline() -> bool {
-    std::env::var("HF_HUB_OFFLINE")
-        .ok()
-        .map(|value| value.to_ascii_uppercase())
-        .is_some_and(|value| matches!(value.as_str(), "1" | "ON" | "YES" | "TRUE"))
-}
-
-/// Candidate Hugging Face Hub cache directories in lookup order: explicit `HF_HUB_CACHE` /
-/// `HF_HOME` / `XDG_CACHE_HOME` first, then `$HOME/.cache/huggingface/hub` as fallback when
-/// `XDG_CACHE_HOME` is redirected per-worker.
-fn hf_hub_cache_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(primary) = hf_hub_cache() {
-        dirs.push(primary);
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        let fallback = Path::new(&home).join(".cache").join("huggingface").join("hub");
-        if !dirs.contains(&fallback) {
-            dirs.push(fallback);
-        }
-    }
-    dirs
-}
-
-/// Resolves a Hugging Face repository spec against the local Hub cache without invoking network
-/// code.
-fn resolve_cached_hub(spec: &HubAssetSpec) -> Option<PathBuf> {
-    for cache in hf_hub_cache_dirs() {
-        let repo_dir = cache.join(spec.folder_name());
-        let commit = if is_commit_sha(&spec.revision) {
-            spec.revision.clone()
-        } else {
-            let Ok(text) = std::fs::read_to_string(repo_dir.join("refs").join(&spec.revision))
-            else {
-                continue;
-            };
-            text.trim().to_owned()
-        };
-        let snapshot = spec.within(repo_dir.join("snapshots").join(commit));
-        if snapshot.is_dir() {
-            return Some(snapshot);
-        }
-    }
-    None
-}
-
-/// Resolves a checkpoint from local disk or the local Hugging Face cache only (no subprocess).
-fn resolve_local_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> Option<PathBuf> {
+/// Resolves a checkpoint from local disk or, for remote locators, via a cache-only lookup against
+/// `uniserve-download`'s checkpoint sources (never performing network I/O).
+fn resolve_cached_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = dir {
         return Some(dir.to_path_buf());
     }
@@ -222,83 +312,22 @@ fn resolve_local_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> Optio
     if path.is_dir() {
         return Some(path.to_path_buf());
     }
-    let spec = HubAssetSpec::parse(repo)?;
-    resolve_cached_hub(&spec)
-}
-
-/// Invokes the `uniserve-download` subprocess to resolve and fetch an uncached Hugging Face Hub
-/// snapshot so the daemon itself stays free of `hf-hub` and `reqwest` (`specs/core.md` C6).
-fn resolve_via_download_subprocess(asset: &str) -> anyhow::Result<PathBuf> {
-    let executable = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-download")))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("uniserve-download"));
-    let mut child = Command::new(&executable)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| {
-            format!(
-                "spawning {} to download checkpoint `{asset}`",
-                executable.display()
-            )
-        })?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("uniserve-download child stdin unavailable")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("uniserve-download child stdout unavailable")?;
-    let request = serde_json::json!({
-        "op": "resolve_hub",
-        "asset": asset,
-    });
-    let mut line = serde_json::to_string(&request)?;
-    line.push('\n');
-    stdin
-        .write_all(line.as_bytes())
-        .and_then(|()| stdin.flush())
-        .context("writing request to uniserve-download")?;
-    drop(stdin);
-
-    let mut reply = String::new();
-    let mut reader = BufReader::new(stdout);
-    let read = reader
-        .read_line(&mut reply)
-        .context("reading response from uniserve-download")?;
-    let _ = child.wait();
-    ensure!(
-        read > 0,
-        "uniserve-download closed stdout before resolving `{asset}`"
-    );
-    let parsed: serde_json::Value =
-        serde_json::from_str(&reply).context("decoding response from uniserve-download")?;
-    match parsed.get("status").and_then(serde_json::Value::as_str) {
-        Some("snapshot") => {
-            let dir = parsed
-                .get("directory")
-                .and_then(serde_json::Value::as_str)
-                .context("uniserve-download snapshot response missing directory")?;
-            Ok(PathBuf::from(dir))
-        }
-        Some("error") => {
-            let message = parsed
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown download error");
-            bail!("downloading `{asset}` failed: {message}");
-        }
-        other => bail!("unexpected uniserve-download status `{other:?}` for `{asset}`"),
+    if !is_checkpoint_locator(repo) {
+        return None;
     }
+    DownloadClient::spawn()
+        .and_then(|mut client| client.resolve_checkpoint(repo, true))
+        .ok()
+        .flatten()
 }
 
-/// Resolves a model or adapter checkpoint source (`<owner>/<name>[@<rev>][/<folder>]` or local
-/// directory) to its local directory.
-fn resolve_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+/// Resolves a model or adapter checkpoint locator (`<owner>/<name>[@<rev>][/<folder>]`,
+/// `hf://...`, `s3://...`, `oss://...`, or local directory) to its local directory.
+fn resolve_checkpoint_dir(
+    repo: Option<&str>,
+    dir: Option<&Path>,
+    download: &mut Option<DownloadClient>,
+) -> anyhow::Result<Option<PathBuf>> {
     if let Some(dir) = dir {
         ensure!(
             dir.is_dir(),
@@ -314,24 +343,22 @@ fn resolve_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> anyhow::Res
     if path.is_dir() {
         return Ok(Some(path.to_path_buf()));
     }
-    let Some(spec) = HubAssetSpec::parse(repo) else {
+    if !is_checkpoint_locator(repo) {
         return Ok(None);
+    }
+    let client = match download {
+        Some(client) => client,
+        None => download.insert(DownloadClient::spawn()?),
     };
-    if let Some(cached) = resolve_cached_hub(&spec) {
-        return Ok(Some(cached));
-    }
-    if hf_hub_offline() {
-        bail!(
-            "checkpoint `{repo}` is not cached under {:?} while HF_HUB_OFFLINE is set",
-            hf_hub_cache()
-        );
-    }
-    resolve_via_download_subprocess(repo).map(Some)
+    client.resolve_checkpoint(repo, false)
 }
 
 /// Resolves the pinned base release (`hf://<owner>/<name>@<revision>`) of a layered video
 /// pipeline export such as FastH3 OmniRef (`fastvideo_inference.json`'s `base_model_revision`).
-fn resolve_pipeline_base(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+fn resolve_pipeline_base(
+    dir: &Path,
+    download: &mut Option<DownloadClient>,
+) -> anyhow::Result<Option<PathBuf>> {
     let path = dir.join("fastvideo_inference.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(None);
@@ -345,20 +372,28 @@ fn resolve_pipeline_base(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     else {
         return Ok(None);
     };
-    let asset = pin.strip_prefix("hf://").unwrap_or(pin);
-    resolve_checkpoint_dir(Some(asset), None)
+    resolve_checkpoint_dir(Some(pin), None, download)
         .with_context(|| format!("resolving pinned base release `{pin}` of {}", dir.display()))
 }
 
 /// Resolves the deployment's `EngineConfig` from `config` and `stated`, refusing options
-/// belonging to the wrong model kind, resolving Hugging Face cache snapshots (falling back to the
-/// `uniserve-download` subprocess when uncached), and populating local `config.json` defaults.
+/// belonging to the wrong model kind, delegating remote/cached checkpoint resolution to
+/// `uniserve-download`, and populating local `config.json` defaults.
 pub(crate) fn prepare_engine(
     config: &Config,
     stated: &Stated,
 ) -> anyhow::Result<proto::config::EngineConfig> {
-    let resolved_dir = resolve_checkpoint_dir(config.model.as_deref(), config.model_dir.as_deref())?;
-    let resolved_lora = resolve_checkpoint_dir(config.lora.as_deref(), config.lora_dir.as_deref())?;
+    let mut download = None;
+    let resolved_dir = resolve_checkpoint_dir(
+        config.model.as_deref(),
+        config.model_dir.as_deref(),
+        &mut download,
+    )?;
+    let resolved_lora = resolve_checkpoint_dir(
+        config.lora.as_deref(),
+        config.lora_dir.as_deref(),
+        &mut download,
+    )?;
     let kind = detect_model_kind_from_dir(config, resolved_dir.as_deref());
     let label = match kind {
         ModelKind::Chat => "chat",
@@ -367,6 +402,9 @@ pub(crate) fn prepare_engine(
     crate::config::refuse_foreign_options(stated, kind, label)?;
 
     let mut engine = crate::config::engine_config(config)?;
+    if kind == ModelKind::Chat {
+        engine.model.generation_limits.max_logprobs = u32::MAX;
+    }
     if let Some(dir) = resolved_dir.as_deref() {
         engine.model.model = dir.to_string_lossy().into_owned();
         if let Some(meta) = read_local_model_meta(dir) {
@@ -376,9 +414,16 @@ pub(crate) fn prepare_engine(
             if engine.model.eos.is_empty() && !meta.eos.is_empty() {
                 engine.model.eos = meta.eos;
             }
+            if kind == ModelKind::Chat && meta.has_vision {
+                // Vision checkpoints declare no family-level cap; the engine lowers these
+                // maxima to what its ranks' prefill buckets and encoder cache actually hold.
+                engine.model.generation_limits.max_vision_feature_bytes = u64::MAX;
+                engine.model.generation_limits.max_vit_grid_tokens = u32::MAX;
+                engine.model.generation_limits.encoder_cache_entries = u32::MAX;
+            }
         }
         if kind == ModelKind::Video
-            && let Some(base) = resolve_pipeline_base(dir)?
+            && let Some(base) = resolve_pipeline_base(dir, &mut download)?
         {
             engine.model.base = Some(base.to_string_lossy().into_owned());
         }
@@ -402,20 +447,31 @@ pub(crate) fn prepare_engine(
 struct LocalModelMeta {
     max_position_embeddings: u32,
     eos: Vec<u32>,
+    has_vision: bool,
 }
 
 fn read_local_model_meta(dir: &Path) -> Option<LocalModelMeta> {
     let mut max_position_embeddings = 0_u32;
     let mut eos = Vec::new();
+    let mut has_vision = dir.join("preprocessor_config.json").is_file();
     if let Ok(text) = std::fs::read_to_string(dir.join("config.json"))
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
     {
         if let Some(n) = val
             .get("max_position_embeddings")
-            .or_else(|| val.get("text_config").and_then(|t| t.get("max_position_embeddings")))
+            .or_else(|| {
+                val.get("text_config")
+                    .and_then(|t| t.get("max_position_embeddings"))
+            })
             .and_then(serde_json::Value::as_u64)
         {
             max_position_embeddings = u32::try_from(n).unwrap_or(u32::MAX);
+        }
+        if val
+            .get("vision_config")
+            .is_some_and(|vision| !vision.is_null())
+        {
+            has_vision = true;
         }
         collect_eos_ids(val.get("eos_token_id"), &mut eos);
     }
@@ -427,6 +483,7 @@ fn read_local_model_meta(dir: &Path) -> Option<LocalModelMeta> {
     Some(LocalModelMeta {
         max_position_embeddings,
         eos,
+        has_vision,
     })
 }
 
@@ -520,30 +577,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hub_asset_spec_parses_revisions_and_subfolders() {
-        let bare = HubAssetSpec::parse("Qwen/Qwen3-30B-A3B").unwrap();
-        assert_eq!(bare.owner, "Qwen");
-        assert_eq!(bare.name, "Qwen3-30B-A3B");
-        assert_eq!(bare.revision, "main");
-        assert_eq!(bare.subfolder, None);
-
-        let pinned = HubAssetSpec::parse(
-            "FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA@bcf40ca6f457ed66f8badf13514943e390205fca/vsa-datafree",
-        )
-        .unwrap();
-        assert_eq!(
-            pinned.folder_name(),
-            "models--FastVideo--FastVideo-FastH3-4-step-Preview-v1-LoRA"
-        );
-        assert_eq!(
-            pinned.revision,
-            "bcf40ca6f457ed66f8badf13514943e390205fca"
-        );
-        assert_eq!(pinned.subfolder.as_deref(), Some("vsa-datafree"));
-
-        for invalid in ["m", "/abs/path", "org/repo@", "org/repo/../escape"] {
-            assert!(HubAssetSpec::parse(invalid).is_none(), "{invalid}");
+    fn checkpoint_locator_classification_skips_bare_names_and_absolute_paths() {
+        for remote in [
+            "Qwen/Qwen3-30B-A3B",
+            "FastVideo/FastH3@bcf40ca6f457ed66f8badf13514943e390205fca/vsa-datafree",
+            "hf://Qwen/Qwen3-8B@main",
+            "s3://bucket/prefix",
+            "oss://bucket/prefix",
+            "file:///srv/model",
+        ] {
+            assert!(is_checkpoint_locator(remote), "{remote}");
         }
+        for local_or_bare in ["sim-model", "/abs/path", "./rel/path", "../parent/path"] {
+            assert!(!is_checkpoint_locator(local_or_bare), "{local_or_bare}");
+        }
+    }
+
+    #[test]
+    fn download_messages_round_trip_over_service_connection() {
+        let (left, right) = UnixStream::pair().unwrap();
+        let mut client = Connection::new(left).unwrap();
+        let mut server = Connection::new(right).unwrap();
+
+        let request = DownloadRequest::ResolveCheckpoint {
+            locator: "Qwen/Qwen3-8B".to_owned(),
+            files: None,
+            cache_only: true,
+        };
+        client.deliver(&request).unwrap();
+        assert_eq!(server.recv_next::<DownloadRequest>().unwrap(), request);
+
+        let reply = DownloadResponse::Checkpoint {
+            directory: PathBuf::from("/tmp/snapshot"),
+            files: vec!["config.json".to_owned()],
+        };
+        server.deliver(&reply).unwrap();
+        assert_eq!(client.recv_next::<DownloadResponse>().unwrap(), reply);
     }
 
     #[test]

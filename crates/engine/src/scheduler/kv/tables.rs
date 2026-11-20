@@ -784,7 +784,7 @@ pub(super) fn first_chunk(request: &Request, from: u32, budget: &Budget) -> u32 
 /// last token its limit allows: it may make no further call (`Request::reaches_limit`).
 pub(crate) fn next_call(request: &Request, step: &Step) -> Option<(&'static str, u32, u32)> {
     let start = request.num_computed_tokens;
-    if start < request.num_prompt_tokens {
+    if start < request.num_prompt_tokens && !request.resumes_in_decode(step.groups) {
         let end = start.saturating_add(first_chunk(request, start, step.budget));
         return Some(("prefill", start, end));
     }

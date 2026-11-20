@@ -10,7 +10,44 @@ use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, base, compute, register};
 
-use crate::triton::{dtype_of, numel, ptr};
+use crate::triton::{
+    dtype_of, launch_fill, native_dtype_code, numel, ptr, ptr_name, row_stride,
+};
+
+/// MMA tile rows per expert group in `moe_sort` (`ops::moe::TILE.0`).
+const MOE_TILE: usize = 128;
+
+/// Worst-case tile count over `local_experts` (`ops::moe::max_tiles`).
+pub(crate) fn moe_max_tiles(tokens: usize, top: usize, local_experts: usize, tile: usize) -> usize {
+    let expanded = tokens * top;
+    if expanded <= local_experts || tile == 0 {
+        expanded
+    } else {
+        (expanded + (tile - 1) * local_experts) / tile
+    }
+}
+
+/// Worst-case permuted row count (`ops::moe::max_permuted_rows`).
+pub(crate) fn moe_max_permuted_rows(
+    tokens: usize,
+    top: usize,
+    local_experts: usize,
+    tile: usize,
+) -> usize {
+    moe_max_tiles(tokens, top, local_experts, tile) * tile
+}
+
+fn topk_storage_kind(dtype: DType) -> Result<usize> {
+    match dtype {
+        DType::F32 => Ok(0),
+        DType::Bf16 => Ok(1),
+        DType::F16 => Ok(2),
+        other => Err(Error::new(format!(
+            "topk_softmax expects f32, bf16, or f16 scores, not {}",
+            other.name()
+        ))),
+    }
+}
 
 const SIGMOID_GATED_ADD_SOURCE: Source = Source::Triton {
     files: &[File {
@@ -70,6 +107,8 @@ const MOE_COMBINE_SOURCE: Source = Source::Cuda {
 struct BuiltinTopkSoftmax;
 impl Kernel<TopkSoftmax> for BuiltinTopkSoftmax {
     fn launch(&self, a: TopkSoftmaxArgs<'_>) -> Result<()> {
+        const WARPS: usize = 4;
+
         let handled = base::device_step_tensors(
             &format!("topk_softmax:{}", a.block),
             &[
@@ -88,20 +127,39 @@ impl Kernel<TopkSoftmax> for BuiltinTopkSoftmax {
         if tokens == 0 || experts == 0 {
             return Ok(());
         }
-        let constants: [Constant; 3] = [
-            ("EXPERTS", Value::from(experts)),
-            ("TOP_K", Value::from(a.top)),
-            ("RENORMALIZE", Value::Bool(a.renormalize)),
+        let score_kind = topk_storage_kind(a.scores.dtype())?;
+        // Without a per-expert scale vector, supply a unit FP32 scale (`weight * 1.0 == weight`
+        // bit-for-bit) so `scale_kind = 0` avoids needing a signed `-1` sentinel over WASM's
+        // unsigned integer argument channel.
+        let mut unit_scale = Tensor::temporary(&[experts], DType::F32);
+        launch_fill(&mut unit_scale, 1.0)?;
+
+        let constants: [Constant; 5] = [
+            ("experts", Value::from(experts)),
+            ("top", Value::from(a.top)),
+            ("warps", Value::from(WARPS)),
+            ("scores", Value::Text(ptr_name(a.scores.dtype()))),
+            ("scale", Value::Text("*fp32")),
         ];
         let program = compute::module(TOPK_SOFTMAX_SOURCE, &constants)?;
         compute::launch(
             &program,
-            Grid::linear(tokens),
+            Grid::linear(tokens.div_ceil(WARPS)),
             &mut [
                 Arg::Read(a.scores),
+                Arg::Integer(score_kind),
+                Arg::Integer(row_stride(a.scores)),
+                Arg::Integer(tokens),
+                Arg::Integer(experts),
+                Arg::Integer(a.top),
+                Arg::Integer(usize::from(a.renormalize)),
+                Arg::Read(&unit_scale),
+                Arg::Integer(0),
                 Arg::Write(a.ids),
                 Arg::Write(a.weights),
-                Arg::Integer(tokens),
+                Arg::Integer(0),
+                Arg::Integer(0),
+                Arg::Integer(0),
             ],
         )
     }
@@ -124,22 +182,46 @@ impl Kernel<MoeSort> for BuiltinMoeSort {
             *a.maps = Tensor::from_handle_raw(handle);
             return Ok(());
         }
-        let routes = numel(&a.ids.shape()).max(1);
-        let mut maps = Tensor::temporary(&[routes], DType::I32);
-        let program = compute::module(MOE_SORT_SOURCE, &[])?;
-        compute::launch(
-            &program,
-            Grid::linear(1),
-            &mut [
-                Arg::Read(a.ids),
-                Arg::Read(a.weights),
-                Arg::Write(&mut maps),
-                Arg::Integer(a.experts),
-                Arg::Integer(a.first),
-                Arg::Integer(a.held),
-            ],
-        )?;
-        *a.maps = maps;
+        let tokens = a.ids.len();
+        let top = a.ids.width();
+        let tiles = moe_max_tiles(tokens, top, a.held, MOE_TILE).max(1);
+        let permuted = moe_max_permuted_rows(tokens, top, a.held, MOE_TILE).max(1);
+
+        let mut tile_to_expert = Tensor::temporary(&[tiles], DType::U32);
+        let mut tile_to_limit = Tensor::temporary(&[tiles], DType::U32);
+        let mut expanded_to_permuted = Tensor::temporary(&[tokens, top], DType::U32);
+        let mut permuted_to_expanded = Tensor::temporary(&[permuted], DType::U32);
+        let mut total_padded_tokens = Tensor::temporary(&[1], DType::U32);
+        let mut num_non_exiting_tiles = Tensor::temporary(&[1], DType::U32);
+        let mut permuted_to_token = Tensor::temporary(&[permuted], DType::U32);
+
+        if tokens > 0 && top > 0 {
+            let program = compute::module(MOE_SORT_SOURCE, &[])?;
+            compute::launch(
+                &program,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.ids),
+                    Arg::Read(a.weights),
+                    Arg::Write(&mut tile_to_expert),
+                    Arg::Write(&mut tile_to_limit),
+                    Arg::Write(&mut expanded_to_permuted),
+                    Arg::Write(&mut permuted_to_expanded),
+                    Arg::Write(&mut total_padded_tokens),
+                    Arg::Write(&mut num_non_exiting_tiles),
+                    Arg::Integer(tokens),
+                    Arg::Integer(top),
+                    Arg::Integer(a.experts),
+                    Arg::Integer(a.held),
+                    Arg::Integer(a.first),
+                    Arg::Integer(MOE_TILE),
+                    Arg::Integer(native_dtype_code(a.weights.dtype())),
+                    Arg::Integer(0),
+                    Arg::Write(&mut permuted_to_token),
+                ],
+            )?;
+        }
+        *a.maps = expanded_to_permuted;
         Ok(())
     }
 }
@@ -209,18 +291,32 @@ impl Kernel<MoeUnpermute> for BuiltinMoeUnpermute {
             return Ok(());
         }
         let tokens = a.out.len();
-        if tokens == 0 {
+        let hidden = a.out.width();
+        let routes_rows = a.products.len();
+        let top = a.weights.width();
+        if tokens == 0 || hidden == 0 {
             return Ok(());
         }
+        let in_dtype = native_dtype_code(a.products.dtype());
+        let scale_dtype = native_dtype_code(a.weights.dtype());
+        let out_dtype = native_dtype_code(a.out.dtype());
         let program = compute::module(MOE_COMBINE_SOURCE, &[])?;
         compute::launch(
             &program,
-            Grid::linear(tokens),
+            Grid::linear(1),
             &mut [
                 Arg::Read(a.products),
+                Arg::Write(a.out),
                 Arg::Read(a.maps),
                 Arg::Read(a.weights),
-                Arg::Write(a.out),
+                Arg::Integer(tokens),
+                Arg::Integer(top),
+                Arg::Integer(hidden),
+                Arg::Integer(routes_rows),
+                Arg::Integer(in_dtype),
+                Arg::Integer(scale_dtype),
+                Arg::Integer(out_dtype),
+                Arg::Integer(0),
             ],
         )
     }
