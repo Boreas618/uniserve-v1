@@ -56,13 +56,16 @@ pub enum Mode {
 /// The arguments of one `rows`.
 #[derive(Clone, crate::Args)]
 pub struct Args {
-    /// `[count, columns]` the rows to place.
+    /// `[count, columns]` the rows to place (or `[src_rows, columns]` when `source_indices` is set).
     pub source: Operand,
     /// `[rows, columns]` the sequence the rows land in, row-major, of the source's element type.
     #[written]
     pub destination: Operand,
     /// `[count]` i32: the destination row of each source row.
     pub indices: Operand,
+    /// Optional `[count]` i32: source row index for each copy (`destination[indices[j]] =
+    /// source[source_indices[j]]`), avoiding an intermediate gather allocation.
+    pub source_indices: Option<Operand>,
     /// What the call does with the picked-out rows.
     pub mode: Mode,
 }

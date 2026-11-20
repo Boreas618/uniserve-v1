@@ -18,7 +18,16 @@ import triton.language as tl
 from uniserve_kernels import dependent_launch
 
 
-@triton.jit(do_not_specialize=["tokens", "page", "heads", "head_dim"])
+@triton.jit(
+    do_not_specialize=[
+        "tokens",
+        "key_row_stride",
+        "value_row_stride",
+        "page",
+        "heads",
+        "head_dim",
+    ]
+)
 def _kv_write_kernel(
     key_ptr,
     value_ptr,
@@ -28,6 +37,8 @@ def _kv_write_kernel(
     key_initialized_ptr,
     value_initialized_ptr,
     tokens,
+    key_row_stride,
+    value_row_stride,
     page,
     heads,
     head_dim,
@@ -36,10 +47,11 @@ def _kv_write_kernel(
 ):
     """Scatter one tile of one token's keys and values into its page.
 
-    ``key`` and ``value`` are ``[tokens, heads, head_dim]``, the caches
-    ``[pages, page, heads, head_dim]``, ``slots`` the flat
-    ``page · page_size + offset`` of each token (``-1`` skips it) and the flags
-    ``[pages, 1, 1, 1]`` u8, one byte per page. Grid:
+    ``key`` and ``value`` are ``[tokens, heads, head_dim]`` with token strides
+    ``key_row_stride`` and ``value_row_stride`` (contiguous within each token's
+    ``heads · head_dim`` slice), the caches ``[pages, page, heads, head_dim]``,
+    ``slots`` the flat ``page · page_size + offset`` of each token (``-1`` skips
+    it) and the flags ``[pages, 1, 1, 1]`` u8, one byte per page. Grid:
     ``[tokens, ceil(heads · head_dim / TILE), 1]``.
     """
     dependent_launch.prologue(PDL)
@@ -57,7 +69,8 @@ def _kv_write_kernel(
     columns = tile * TILE + tl.arange(0, TILE)
     mask = columns < row
 
-    source = token * row + columns
+    key_source = token * key_row_stride + columns
+    value_source = token * value_row_stride + columns
     # The page is a [page, heads, head_dim] block of the cache; the token's
     # offset inside it picks the row.
     target = (page_of * page + offset_of) * row + columns
@@ -67,12 +80,14 @@ def _kv_write_kernel(
     # value itself. A cache of the keys' own type is a copy.
     tl.store(
         key_cache_ptr + target,
-        tl.load(key_ptr + source, mask=mask).to(key_cache_ptr.dtype.element_ty),
+        tl.load(key_ptr + key_source, mask=mask).to(
+            key_cache_ptr.dtype.element_ty
+        ),
         mask=mask,
     )
     tl.store(
         value_cache_ptr + target,
-        tl.load(value_ptr + source, mask=mask).to(
+        tl.load(value_ptr + value_source, mask=mask).to(
             value_cache_ptr.dtype.element_ty
         ),
         mask=mask,

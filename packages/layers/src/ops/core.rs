@@ -572,6 +572,28 @@ impl Op for PagedAttention {
     }
 }
 
+operator! {
+    /// Computes each TP rank's local `(max_val_f32_bits, min_global_idx)` over `[rows, shard]`
+    /// logits in BF16/FP16/FP32 and writes `[rows, 2]` I32 for distributed greedy argmax.
+    LocalArgmax, LocalArgmaxArgs = "local_argmax" {
+        local_logits: read,
+        out_best: write,
+        valid_cols: integer,
+        rank_base: integer,
+    }
+}
+
+operator! {
+    /// Reduces rank-major `[ranks, rows, 2]` I32 local `(max_val, global_idx)` pairs into
+    /// `[rows]` U32 global argmax token IDs.
+    ReduceArgmax, ReduceArgmaxArgs = "reduce_argmax" {
+        all_best: read,
+        out_tok: write,
+        ranks: integer,
+        vocab: integer,
+    }
+}
+
 /// Unpads vocabulary shards into FP32 `[rows, vocabulary]` logits.
 pub struct VocabUnpad;
 

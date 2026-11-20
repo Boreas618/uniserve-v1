@@ -148,6 +148,19 @@ impl Kernel<KvWrite> for KvWriteTriton {
         }
         flags(NAME, &args.key_initialized)?;
         flags(NAME, &args.value_initialized)?;
+        let key_row_stride = args.key.stride(0);
+        let value_row_stride = args.value.stride(0);
+        for (which, view) in [("key", &args.key), ("value", &args.value)] {
+            if view.stride(2) != 1 || (heads > 1 && view.stride(1) != head_dim) {
+                return Err(Error::argument(
+                    NAME,
+                    format!(
+                        "{which} must be packed across heads and head_dim, found strides {:?}",
+                        view.strides()
+                    ),
+                ));
+            }
+        }
         let page_word = word(NAME, "a page", page)?;
         let heads_word = word(NAME, "a head count", heads)?;
         let width_word = word(NAME, "a head", head_dim)?;
@@ -164,6 +177,8 @@ impl Kernel<KvWrite> for KvWriteTriton {
                 ("key_initialized_ptr", Value::of("*u8")),
                 ("value_initialized_ptr", Value::of("*u8")),
                 ("tokens", Value::of("i64")),
+                ("key_row_stride", Value::of("i64")),
+                ("value_row_stride", Value::of("i64")),
                 ("page", Value::of("i32")),
                 ("heads", Value::of("i32")),
                 ("head_dim", Value::of("i32")),
@@ -185,6 +200,8 @@ impl Kernel<KvWrite> for KvWriteTriton {
                 Arg::Write(&args.key_initialized),
                 Arg::Write(&args.value_initialized),
                 Arg::U64(tokens),
+                Arg::U64(key_row_stride),
+                Arg::U64(value_row_stride),
                 Arg::U32(page_word),
                 Arg::U32(heads_word),
                 Arg::U32(width_word),
@@ -223,12 +240,42 @@ impl Kernel<KvWriteScaled> for KvWriteScaledTriton {
             args.cache.dim(2),
             args.cache.dim(3),
         );
-        // A page whose scale would be derived from rows it does not own is the wrong cache, so the
-        // source's row width is the cache's.
-        let tokens = args.source.rows();
-        args.source
-            .require_shape(NAME, &[tokens, heads * head_dim])?;
-        args.source.require_row(NAME, dtype, heads * head_dim)?;
+        // Accept either 2D `[tokens, heads * head_dim]` (stride `[row_stride, 1]`) or 3D
+        // `[tokens, heads, head_dim]` (stride `[row_stride, head_dim, 1]`, e.g., a slice of a
+        // fused QKV projection).
+        let (tokens, source_row_stride) = match args.source.rank() {
+            2 => {
+                let tokens = args.source.dim(0);
+                args.source
+                    .require_shape(NAME, &[tokens, heads * head_dim])?;
+                args.source.require_row(NAME, dtype, heads * head_dim)?;
+                (tokens, args.source.stride(0))
+            }
+            3 => {
+                let tokens = args.source.dim(0);
+                args.source
+                    .require_shape(NAME, &[tokens, heads, head_dim])?;
+                if args.source.stride(2) != 1 || (heads > 1 && args.source.stride(1) != head_dim) {
+                    return Err(Error::argument(
+                        NAME,
+                        format!(
+                            "source must be packed across heads and head_dim, found strides {:?}",
+                            args.source.strides()
+                        ),
+                    ));
+                }
+                (tokens, args.source.stride(0))
+            }
+            other => {
+                return Err(Error::argument(
+                    NAME,
+                    format!(
+                        "expected 2D [tokens, heads * head_dim] or 3D [tokens, heads, head_dim] \
+                         source, found rank {other}"
+                    ),
+                ));
+            }
+        };
         slots(NAME, &args.slots, tokens)?;
         // The scale and the flag are the page's, so both are exactly one entry per page: a shorter
         // tensor would derive a scale for a page it cannot then record.
@@ -254,6 +301,7 @@ impl Kernel<KvWriteScaled> for KvWriteScaledTriton {
                 ("cache_ptr", Value::of("*fp8e4nv")),
                 ("initialized_ptr", Value::of("*u8")),
                 ("tokens", Value::of("i64")),
+                ("source_row_stride", Value::of("i64")),
                 ("page", Value::of("i32")),
                 ("heads", Value::of("i32")),
                 ("head_dim", Value::of("i32")),
@@ -278,6 +326,7 @@ impl Kernel<KvWriteScaled> for KvWriteScaledTriton {
                 Arg::Write(&args.cache),
                 Arg::Write(&args.initialized),
                 Arg::U64(tokens),
+                Arg::U64(source_row_stride),
                 Arg::U32(page_word),
                 Arg::U32(heads_word),
                 Arg::U32(width_word),

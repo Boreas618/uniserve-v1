@@ -1,6 +1,6 @@
 //! The drafter and the composition.
 
-use layers::nn::{Linear, RmsNorm, sample};
+use layers::nn::{Linear, RmsNorm};
 use layers::ops::{Cat, CatArgs};
 use layers::prelude::*;
 use qwen36::{Config, DecoderLayer, LayerType, Qwen36, Qwen36State};
@@ -129,8 +129,9 @@ impl Mtp {
             residual.ok_or_else(|| Error::new("the drafter's layer opens its residual stream"))?;
         let normalized = self.norm.add(&output, &mut residual)?;
 
-        let logits = target.project_logits(&normalized, batch.logits)?;
-        let drafts = sample(&logits, batch.sampling)?;
+        // The drafter always proposes deterministic argmax tokens, so use distributed greedy
+        // argmax directly instead of full-vocabulary all-gather + unpad + FP32 sample.
+        let drafts = target.greedy_tokens(&normalized, batch.logits)?;
         Ok(Outputs::tokens(drafts).hidden(normalized))
     }
 }

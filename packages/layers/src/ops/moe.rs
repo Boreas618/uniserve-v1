@@ -358,3 +358,50 @@ impl Op for Experts {
         })
     }
 }
+
+/// Fused small-batch BF16 MoE (FC1 + SiLU + FC2 + weighted top-k reduction) bypassing sort/padding.
+pub struct SmallMoe;
+
+pub struct SmallMoeArgs<'a> {
+    pub hidden: &'a Tensor,
+    pub up_gate: &'a Tensor,
+    pub down: &'a Tensor,
+    pub ids: &'a Tensor,
+    pub weights: &'a Tensor,
+    pub first: usize,
+    pub held: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for SmallMoe {
+    const NAME: &'static str = "small_moe";
+    type Args<'a> = SmallMoeArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut SmallMoeArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.hidden),
+            Arg::Read(arguments.up_gate),
+            Arg::Read(arguments.down),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.weights),
+            Arg::Integer(arguments.first),
+            Arg::Integer(arguments.held),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<SmallMoeArgs<'a>> {
+        let [hidden, up_gate, down, ids, weights, first, held, out] =
+            listed(Self::NAME, arguments)?;
+        Ok(SmallMoeArgs {
+            hidden: hidden.read()?,
+            up_gate: up_gate.read()?,
+            down: down.read()?,
+            ids: ids.read()?,
+            weights: weights.read()?,
+            first: first.integer()?,
+            held: held.integer()?,
+            out: out.write()?,
+        })
+    }
+}

@@ -16,7 +16,7 @@ use tensor::DType;
 
 use crate::triton::pointer;
 
-/// `causal_conv1d`'s Triton program.
+/// `causal_conv1d`'s Triton program (fallback for non-CUDA targets or unusual widths).
 const CAUSAL_CONV1D: Source = Source::Triton {
     files: &[File {
         path: "causal_conv1d.py",
@@ -26,7 +26,22 @@ const CAUSAL_CONV1D: Source = Source::Triton {
     kernel: "_causal_conv1d_kernel",
 };
 
-/// `gated_delta_rule`'s Triton program: both forms, the chunk compiled in.
+/// Native sm_100a CUDA `causal_conv1d` kernels (single-pass register ring buffer + token-parallel prefill).
+const CAUSAL_CONV1D_CUDA: Source = Source::Cuda {
+    files: &[
+        File {
+            path: "build.py",
+            text: include_str!("causal_conv1d_build.py"),
+        },
+        File {
+            path: "causal_conv1d_cuda.cu",
+            text: include_str!("causal_conv1d_cuda.cu"),
+        },
+    ],
+    module: "build",
+};
+
+/// `gated_delta_rule`'s Triton programs: 2-stage parallel chunked prefill + single-kernel fallback.
 const GATED_DELTA_RULE: Source = Source::Triton {
     files: &[File {
         path: "gated_delta_rule.py",
@@ -34,6 +49,57 @@ const GATED_DELTA_RULE: Source = Source::Triton {
     }],
     module: "gated_delta_rule",
     kernel: "_gated_delta_rule_kernel",
+};
+
+const GDN_CHUNK_PREPARE: Source = Source::Triton {
+    files: &[File {
+        path: "gated_delta_rule.py",
+        text: include_str!("gated_delta_rule.py"),
+    }],
+    module: "gated_delta_rule",
+    kernel: "_gdn_chunk_prepare_kernel",
+};
+
+const GDN_CHUNK_RECURRENCE: Source = Source::Triton {
+    files: &[File {
+        path: "gated_delta_rule.py",
+        text: include_str!("gated_delta_rule.py"),
+    }],
+    module: "gated_delta_rule",
+    kernel: "_gdn_chunk_recurrence_kernel",
+};
+
+const GDN_CHUNK_STATE: Source = Source::Triton {
+    files: &[File {
+        path: "gated_delta_rule.py",
+        text: include_str!("gated_delta_rule.py"),
+    }],
+    module: "gated_delta_rule",
+    kernel: "_gdn_chunk_state_kernel",
+};
+
+const GDN_CHUNK_OUTPUT: Source = Source::Triton {
+    files: &[File {
+        path: "gated_delta_rule.py",
+        text: include_str!("gated_delta_rule.py"),
+    }],
+    module: "gated_delta_rule",
+    kernel: "_gdn_chunk_output_kernel",
+};
+
+/// Native sm_100a CUDA recurrent `gated_delta_rule` kernels (zero-spill, both KeyValue and ValueKey).
+const GATED_DELTA_RULE_CUDA: Source = Source::Cuda {
+    files: &[
+        File {
+            path: "build.py",
+            text: include_str!("gdn_cuda_build.py"),
+        },
+        File {
+            path: "gdn_cuda.cu",
+            text: include_str!("gdn_cuda.cu"),
+        },
+    ],
+    module: "build",
 };
 
 /// The most channels one `causal_conv1d` program covers.
@@ -189,6 +255,108 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
             ));
         }
 
+        let (token_blocks, per_token) =
+            token_blocks_operand(args.token_blocks.as_ref(), &args.rows);
+
+        // Prefer native sm_100a CUDA kernels when the target is a CUDA device and history fits in
+        // registers (covers Qwen3.6 WIDTH=4 DILATION=1 and PLE WIDTH=4 DILATION=3).
+        if history <= 16
+            && let Some(dtype_name) = match dtype {
+                DType::F32 => Some("fp32"),
+                DType::BF16 => Some("bf16"),
+                DType::F16 => Some("fp16"),
+                _ => None,
+            }
+        {
+            if per_token == 0 && tokens > rows.saturating_mul(64) {
+                let out_mod = compute::module(
+                    &CAUSAL_CONV1D_CUDA,
+                    &[
+                        ("dtype", Value::of(dtype_name)),
+                        ("WIDTH", width.into()),
+                        ("DILATION", u64::from(args.dilation).into()),
+                        ("ACTIVATION", args.activation.into()),
+                        ("KERNEL", "causal_conv1d_prefill_out".into()),
+                    ],
+                )?;
+                compute::launch(
+                    &out_mod,
+                    LaunchGrid::new([channels.div_ceil(128), tokens.div_ceil(64), 1])?,
+                    &mut [
+                        Arg::Read(&args.x),
+                        Arg::Read(&args.weight),
+                        Arg::Write(&args.out),
+                        Arg::Read(&args.rows.query_offsets),
+                        Arg::Read(&args.rows.seq_lens),
+                        Arg::Read(&args.rows.blocks),
+                        Arg::Read(&args.state),
+                        Arg::I32(channels as i32),
+                        Arg::I32(row_stride as i32),
+                        Arg::I64(block_stride as i64),
+                        Arg::I32(rows as i32),
+                        Arg::I32(tokens as i32),
+                    ],
+                )?;
+                let state_mod = compute::module(
+                    &CAUSAL_CONV1D_CUDA,
+                    &[
+                        ("dtype", Value::of(dtype_name)),
+                        ("WIDTH", width.into()),
+                        ("DILATION", u64::from(args.dilation).into()),
+                        ("ACTIVATION", args.activation.into()),
+                        ("KERNEL", "causal_conv1d_prefill_state".into()),
+                    ],
+                )?;
+                return compute::launch(
+                    &state_mod,
+                    LaunchGrid::new([channels.div_ceil(256), rows, 1])?,
+                    &mut [
+                        Arg::Read(&args.x),
+                        Arg::Read(&args.rows.query_offsets),
+                        Arg::Read(&args.rows.seq_lens),
+                        Arg::Read(&args.rows.blocks),
+                        Arg::Read(&args.rows.checkpoints),
+                        Arg::Read(&args.rows.checkpoint_blocks),
+                        Arg::Write(&args.state),
+                        Arg::I32(channels as i32),
+                        Arg::I32(row_stride as i32),
+                        Arg::I64(block_stride as i64),
+                    ],
+                );
+            }
+
+            let short_mod = compute::module(
+                &CAUSAL_CONV1D_CUDA,
+                &[
+                    ("dtype", Value::of(dtype_name)),
+                    ("WIDTH", width.into()),
+                    ("DILATION", u64::from(args.dilation).into()),
+                    ("ACTIVATION", args.activation.into()),
+                    ("KERNEL", "causal_conv1d_short".into()),
+                ],
+            )?;
+            return compute::launch(
+                &short_mod,
+                LaunchGrid::new([channels.div_ceil(256), rows, 1])?,
+                &mut [
+                    Arg::Read(&args.x),
+                    Arg::Read(&args.weight),
+                    Arg::Write(&args.out),
+                    Arg::Read(&args.rows.query_offsets),
+                    Arg::Read(&args.rows.seq_lens),
+                    Arg::Read(&args.rows.blocks),
+                    Arg::Read(&args.rows.checkpoints),
+                    Arg::Read(&args.rows.checkpoint_blocks),
+                    Arg::Read(token_blocks),
+                    Arg::Write(&args.state),
+                    Arg::I32(channels as i32),
+                    Arg::I32(row_stride as i32),
+                    Arg::I64(block_stride as i64),
+                    Arg::I32(per_token),
+                ],
+            );
+        }
+
         // The tensors read and written in whole channel rows are aligned; the taps, read at a
         // stride of `width`, are not. `KEPT` is the history rounded up to a power of two, the
         // lanes of one state tile; the program derives the history from the width and the
@@ -221,8 +389,6 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
             ],
         )?;
 
-        let (token_blocks, per_token) =
-            token_blocks_operand(args.token_blocks.as_ref(), &args.rows);
         compute::launch(
             &module,
             LaunchGrid::new([channels.div_ceil(block), rows, 1])?,
@@ -359,6 +525,298 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
         };
         // The query is scaled by the inverse square root of its width before it reads the state.
         let scale = (key_dim as f64).sqrt().recip() as f32;
+        let (token_blocks, per_token) =
+            token_blocks_operand(args.token_blocks.as_ref(), &args.rows);
+
+        // Native sm_100a CUDA kernel for recurrent decode/verify (KEY_DIM == 128, VALUE_DIM % 32 == 0).
+        // Selects TILE_V dynamically so small batches saturate all 148 SMs without spilling registers.
+        if args.form == Form::Recurrent
+            && key_dim == 128
+            && value_dim.is_multiple_of(32)
+            && let Some(dtype_name) = match dtype {
+                DType::F32 => Some("fp32"),
+                DType::BF16 => Some("bf16"),
+                DType::F16 => Some("fp16"),
+                _ => None,
+            }
+        {
+            let pairs = rows.saturating_mul(value_heads);
+            let tile_v: u64 = if pairs <= 16 {
+                8
+            } else if pairs <= 64 {
+                16
+            } else {
+                32
+            };
+            let module = compute::module(
+                &GATED_DELTA_RULE_CUDA,
+                &[
+                    ("dtype", Value::of(dtype_name)),
+                    ("KEY_HEADS", key_heads.into()),
+                    ("VALUE_HEADS", value_heads.into()),
+                    ("KEY_DIM", key_dim.into()),
+                    ("VALUE_DIM", value_dim.into()),
+                    ("TILE_V", tile_v.into()),
+                    ("VALUE_ROWS", (args.axes == StateAxes::ValueKey).into()),
+                ],
+            )?;
+            return compute::launch(
+                &module,
+                LaunchGrid::new([value_dim / tile_v, value_heads, rows])?,
+                &mut [
+                    Arg::Read(&args.query),
+                    Arg::Read(&args.key),
+                    Arg::Read(&args.value),
+                    Arg::Read(&args.a),
+                    Arg::Read(&args.b),
+                    Arg::Read(&args.a_log),
+                    Arg::Read(&args.dt_bias),
+                    Arg::Read(&args.rows.query_offsets),
+                    Arg::Read(&args.rows.seq_lens),
+                    Arg::Read(&args.rows.blocks),
+                    Arg::Read(&args.rows.checkpoints),
+                    Arg::Read(&args.rows.checkpoint_blocks),
+                    Arg::Read(token_blocks),
+                    Arg::Write(&args.state),
+                    Arg::Write(&args.out),
+                    Arg::I32(row_stride as i32),
+                    Arg::I32(gate_stride as i32),
+                    Arg::I64(block_stride as i64),
+                    Arg::F32(scale),
+                    Arg::I32(per_token),
+                ],
+            );
+        }
+
+        // 2-stage parallel chunked prefill: Stage 1 solves all chunks' triangular inversions and
+        // WY factors in parallel across all SMs; Stage 2 runs a 5-matmul state scan per chunk.
+        if args.form == Form::Chunked
+            && let (Some(chunk_w), Some(chunk_u), Some(chunk_gamma)) = (
+                args.chunk_w.as_ref(),
+                args.chunk_u.as_ref(),
+                args.chunk_gamma.as_ref(),
+            )
+        {
+            let fast_tf32 = dtype != DType::F32;
+            let dot_mode: u64 = match dtype {
+                DType::BF16 => 1,
+                DType::F16 => 2,
+                _ => 0,
+            };
+            let max_chunks = tokens.div_ceil(chunk) + 1;
+            let prep_mod = compute::module(
+                &GDN_CHUNK_PREPARE,
+                &[
+                    ("key_ptr", pointer(dtype, true)),
+                    ("value_ptr", pointer(dtype, true)),
+                    ("a_ptr", pointer(dtype, false)),
+                    ("b_ptr", pointer(dtype, false)),
+                    ("a_log_ptr", pointer(dtype, false)),
+                    ("dt_bias_ptr", pointer(dtype, false)),
+                    ("offsets_ptr", Value::of("*i32")),
+                    ("seq_lens_ptr", Value::of("*i32")),
+                    ("blocks_ptr", Value::of("*i32")),
+                    ("w_ptr", pointer(chunk_w.dtype, true)),
+                    ("u_ptr", pointer(chunk_u.dtype, true)),
+                    ("gamma_ptr", pointer(DType::F32, false)),
+                    ("row_stride", Value::of("i32")),
+                    ("gate_stride", Value::of("i32")),
+                    ("KEY_HEADS", key_heads.into()),
+                    ("VALUE_HEADS", value_heads.into()),
+                    ("KEY_DIM", key_dim.into()),
+                    ("VALUE_DIM", value_dim.into()),
+                    ("CHUNK", chunk.into()),
+                    ("LEVELS", u64::from(chunk.trailing_zeros()).into()),
+                    ("FAST_TF32", fast_tf32.into()),
+                    ("DOT_MODE", dot_mode.into()),
+                    ("num_warps", 8_i64.into()),
+                ],
+            )?;
+            compute::launch(
+                &prep_mod,
+                LaunchGrid::new([max_chunks, value_heads, rows])?,
+                &mut [
+                    Arg::Read(&args.key),
+                    Arg::Read(&args.value),
+                    Arg::Read(&args.a),
+                    Arg::Read(&args.b),
+                    Arg::Read(&args.a_log),
+                    Arg::Read(&args.dt_bias),
+                    Arg::Read(&args.rows.query_offsets),
+                    Arg::Read(&args.rows.seq_lens),
+                    Arg::Read(&args.rows.blocks),
+                    Arg::Write(chunk_w),
+                    Arg::Write(chunk_u),
+                    Arg::Write(chunk_gamma),
+                    Arg::I32(row_stride as i32),
+                    Arg::I32(gate_stride as i32),
+                ],
+            )?;
+
+            if let Some(chunk_states) = args.chunk_states.as_ref() {
+                // Size Stage-2's V-block to saturate Blackwell SMs across TP1 (32 heads) and TP4
+                // (8 heads) during long chunked prefill: CUDA-graph prefill buckets pad `rows`
+                // (inactive rows exit on `block_id < 0`), so for `tokens >= 4096` choose by
+                // `value_heads` directly to keep 64–128 active CTAs on single-sequence 128K prefill.
+                let active_heads = if tokens >= 4096 {
+                    value_heads
+                } else {
+                    value_heads.saturating_mul(rows)
+                };
+                let state_block = if active_heads <= 8 && value_dim.is_multiple_of(16) {
+                    value_dim.min(16)
+                } else if active_heads <= 32 && value_dim.is_multiple_of(32) {
+                    value_dim.min(32)
+                } else {
+                    value_dim.min(64)
+                };
+                let out_block = value_dim.min(64);
+                let state_mod = compute::module(
+                    &GDN_CHUNK_STATE,
+                    &[
+                        ("key_ptr", pointer(dtype, true)),
+                        ("w_ptr", pointer(chunk_w.dtype, true)),
+                        ("u_ptr", pointer(chunk_u.dtype, true)),
+                        ("gamma_ptr", pointer(DType::F32, false)),
+                        ("offsets_ptr", Value::of("*i32")),
+                        ("seq_lens_ptr", Value::of("*i32")),
+                        ("blocks_ptr", Value::of("*i32")),
+                        ("checkpoints_ptr", Value::of("*i32")),
+                        ("checkpoint_blocks_ptr", Value::of("*i32")),
+                        ("state_ptr", pointer(DType::F32, true)),
+                        ("chunk_states_ptr", pointer(chunk_states.dtype, true)),
+                        ("row_stride", Value::of("i32")),
+                        ("block_stride", Value::of("i64")),
+                        ("KEY_HEADS", key_heads.into()),
+                        ("VALUE_HEADS", value_heads.into()),
+                        ("KEY_DIM", key_dim.into()),
+                        ("VALUE_DIM", value_dim.into()),
+                        ("BLOCK", state_block.into()),
+                        ("CHUNK", chunk.into()),
+                        ("VALUE_ROWS", (args.axes == StateAxes::ValueKey).into()),
+                        ("DOT_MODE", dot_mode.into()),
+                        (
+                            "num_warps",
+                            if state_block >= 64 { 8_i64 } else { 4_i64 }.into(),
+                        ),
+                        ("num_stages", 3_i64.into()),
+                    ],
+                )?;
+                compute::launch(
+                    &state_mod,
+                    LaunchGrid::new([value_dim / state_block, value_heads, rows])?,
+                    &mut [
+                        Arg::Read(&args.key),
+                        Arg::Read(chunk_w),
+                        Arg::Write(chunk_u),
+                        Arg::Read(chunk_gamma),
+                        Arg::Read(&args.rows.query_offsets),
+                        Arg::Read(&args.rows.seq_lens),
+                        Arg::Read(&args.rows.blocks),
+                        Arg::Read(&args.rows.checkpoints),
+                        Arg::Read(&args.rows.checkpoint_blocks),
+                        Arg::Write(&args.state),
+                        Arg::Write(chunk_states),
+                        Arg::I32(row_stride as i32),
+                        Arg::I64(block_stride as i64),
+                    ],
+                )?;
+
+                let out_mod = compute::module(
+                    &GDN_CHUNK_OUTPUT,
+                    &[
+                        ("query_ptr", pointer(dtype, true)),
+                        ("key_ptr", pointer(dtype, true)),
+                        ("v_new_ptr", pointer(chunk_u.dtype, true)),
+                        ("gamma_ptr", pointer(DType::F32, false)),
+                        ("chunk_states_ptr", pointer(chunk_states.dtype, true)),
+                        ("offsets_ptr", Value::of("*i32")),
+                        ("seq_lens_ptr", Value::of("*i32")),
+                        ("blocks_ptr", Value::of("*i32")),
+                        ("out_ptr", pointer(dtype, true)),
+                        ("row_stride", Value::of("i32")),
+                        ("scale", Value::of("fp32")),
+                        ("KEY_HEADS", key_heads.into()),
+                        ("VALUE_HEADS", value_heads.into()),
+                        ("KEY_DIM", key_dim.into()),
+                        ("VALUE_DIM", value_dim.into()),
+                        ("BLOCK", out_block.into()),
+                        ("CHUNK", chunk.into()),
+                        ("DOT_MODE", dot_mode.into()),
+                        ("num_warps", 8_i64.into()),
+                    ],
+                )?;
+                return compute::launch(
+                    &out_mod,
+                    LaunchGrid::new([max_chunks * (value_dim / out_block), value_heads, rows])?,
+                    &mut [
+                        Arg::Read(&args.query),
+                        Arg::Read(&args.key),
+                        Arg::Read(chunk_u),
+                        Arg::Read(chunk_gamma),
+                        Arg::Read(chunk_states),
+                        Arg::Read(&args.rows.query_offsets),
+                        Arg::Read(&args.rows.seq_lens),
+                        Arg::Read(&args.rows.blocks),
+                        Arg::Write(&args.out),
+                        Arg::I32(row_stride as i32),
+                        Arg::F32(scale),
+                    ],
+                );
+            }
+
+            let scan_mod = compute::module(
+                &GDN_CHUNK_RECURRENCE,
+                &[
+                    ("query_ptr", pointer(dtype, true)),
+                    ("key_ptr", pointer(dtype, true)),
+                    ("w_ptr", pointer(chunk_w.dtype, true)),
+                    ("u_ptr", pointer(chunk_u.dtype, true)),
+                    ("gamma_ptr", pointer(DType::F32, false)),
+                    ("offsets_ptr", Value::of("*i32")),
+                    ("seq_lens_ptr", Value::of("*i32")),
+                    ("blocks_ptr", Value::of("*i32")),
+                    ("checkpoints_ptr", Value::of("*i32")),
+                    ("checkpoint_blocks_ptr", Value::of("*i32")),
+                    ("state_ptr", pointer(DType::F32, true)),
+                    ("out_ptr", pointer(dtype, true)),
+                    ("row_stride", Value::of("i32")),
+                    ("block_stride", Value::of("i64")),
+                    ("scale", Value::of("fp32")),
+                    ("KEY_HEADS", key_heads.into()),
+                    ("VALUE_HEADS", value_heads.into()),
+                    ("KEY_DIM", key_dim.into()),
+                    ("VALUE_DIM", value_dim.into()),
+                    ("BLOCK", block.into()),
+                    ("CHUNK", chunk.into()),
+                    ("VALUE_ROWS", (args.axes == StateAxes::ValueKey).into()),
+                    ("DOT_MODE", dot_mode.into()),
+                    ("num_warps", 8_i64.into()),
+                ],
+            )?;
+            return compute::launch(
+                &scan_mod,
+                LaunchGrid::new([value_dim / block, value_heads, rows])?,
+                &mut [
+                    Arg::Read(&args.query),
+                    Arg::Read(&args.key),
+                    Arg::Read(chunk_w),
+                    Arg::Read(chunk_u),
+                    Arg::Read(chunk_gamma),
+                    Arg::Read(&args.rows.query_offsets),
+                    Arg::Read(&args.rows.seq_lens),
+                    Arg::Read(&args.rows.blocks),
+                    Arg::Read(&args.rows.checkpoints),
+                    Arg::Read(&args.rows.checkpoint_blocks),
+                    Arg::Write(&args.state),
+                    Arg::Write(&args.out),
+                    Arg::I32(row_stride as i32),
+                    Arg::I64(block_stride as i64),
+                    Arg::F32(scale),
+                ],
+            );
+        }
+
         let module = compute::module(
             &GATED_DELTA_RULE,
             &[
@@ -394,8 +852,6 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
             ],
         )?;
 
-        let (token_blocks, per_token) =
-            token_blocks_operand(args.token_blocks.as_ref(), &args.rows);
         compute::launch(
             &module,
             LaunchGrid::new([value_dim / block, value_heads, rows])?,

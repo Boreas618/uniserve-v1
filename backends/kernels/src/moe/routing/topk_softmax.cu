@@ -131,8 +131,9 @@ extern "C" __global__ void uniserve_topk_softmax(const void* scores, int score_k
   for (int offset = kWarp / 2; offset > 0; offset /= 2) {
     sum = sum + __shfl_xor_sync(0xffffffffu, sum, offset);
   }
+  const float inv_sum = 1.0f / sum;
 #pragma unroll
-  for (int it = 0; it < kIterations; ++it) values[it] = values[it] / sum;
+  for (int it = 0; it < kIterations; ++it) values[it] = values[it] * inv_sum;
 
   // Top-k by repeated warp arg-max; every lane ends with all k picks, in
   // descending order with equal values in ascending expert order.

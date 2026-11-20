@@ -238,7 +238,7 @@ impl Kernel<GatedRmsNorm> for GatedRmsNormTriton {
         if columns == 0 {
             return Err(Error::argument(NAME, "a row of no elements has no RMS"));
         }
-        for (name, view) in [("x", &args.x), ("gate", &args.gate), ("out", &args.out)] {
+        for (name, view) in [("x", &args.x), ("out", &args.out)] {
             view.require_row(NAME, dtype, columns)
                 .map_err(|error| Error::argument(NAME, format!("{name}: {error}")))?;
             if !view.is_row_major() {
@@ -249,19 +249,47 @@ impl Kernel<GatedRmsNorm> for GatedRmsNormTriton {
             }
             same_rows(NAME, name, view, &args.x)?;
         }
+        // `gate` may match `x` directly (contiguous `[rows, columns]`) or be a strided
+        // `[tokens, heads * columns]` slice from a fused projection paired with 3D
+        // `[tokens, heads, columns]` `x`/`out`.
+        let (heads, gate_token_stride, gate_aligned) = if args.x.rank() == 3
+            && args.gate.rank() == 2
+            && args.gate.dim(0) == args.x.dim(0)
+            && args.gate.dim(1) == args.x.dim(1) * columns
+        {
+            args.gate
+                .require_row(NAME, dtype, args.gate.dim(1))
+                .map_err(|error| Error::argument(NAME, format!("gate: {error}")))?;
+            (args.x.dim(1), args.gate.stride(0), false)
+        } else {
+            args.gate
+                .require_row(NAME, dtype, columns)
+                .map_err(|error| Error::argument(NAME, format!("gate: {error}")))?;
+            if !args.gate.is_row_major() {
+                return Err(Error::argument(
+                    NAME,
+                    "the gate rows are not contiguous".to_owned(),
+                ));
+            }
+            same_rows(NAME, "gate", &args.gate, &args.x)?;
+            (1, columns, true)
+        };
         args.weight.require_shape(NAME, &[columns])?;
         args.weight.require_row(NAME, dtype, columns)?;
         let width = row_width(NAME, columns)?;
+        let heads_word = row_width(NAME, heads)?;
 
         let tile = row_tile(columns);
         let module = compute::module(
             &GATED_RMS_NORM,
             &[
                 ("x_ptr", pointer(dtype, true)),
-                ("gate_ptr", pointer(dtype, true)),
+                ("gate_ptr", pointer(dtype, gate_aligned)),
                 ("w_ptr", pointer(dtype, true)),
                 ("y_ptr", pointer(dtype, true)),
                 ("columns", extent(columns)),
+                ("heads", Value::of("u32")),
+                ("gate_token_stride", Value::of("i64")),
                 ("eps", Value::of("fp32")),
                 ("BLOCK", tile.into()),
                 ("SIGMOID", args.sigmoid.into()),
@@ -278,6 +306,8 @@ impl Kernel<GatedRmsNorm> for GatedRmsNormTriton {
                 Arg::Read(&args.weight),
                 Arg::Write(&args.out),
                 Arg::U32(width),
+                Arg::U32(heads_word),
+                Arg::I64(gate_token_stride as i64),
                 Arg::F32(args.eps),
             ],
         )

@@ -77,15 +77,25 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
         "mHeadDimV": fields["head_dim"],
         "mQkvLayout": "QkvLayout::PagedKv",
         "mNumTokensPerPage": fields["page"],
+        # Decode modules also publish Context + Dense cubins so `entry.cu` can run native
+        # Blackwell tcgen05 Split-KV Cascade Attention for batches sharing a KV prefix.
         "mMaskType": (
-            "TrtllmGenAttentionMaskType::Causal"
-            if causal
-            else "TrtllmGenAttentionMaskType::Dense"
+            [
+                "TrtllmGenAttentionMaskType::Causal",
+                "TrtllmGenAttentionMaskType::Dense",
+            ]
+            if decode
+            else (
+                "TrtllmGenAttentionMaskType::Causal"
+                if causal
+                else "TrtllmGenAttentionMaskType::Dense"
+            )
         ),
         "mKernelType": (
             [
                 "FmhaKernelType::SwapsMmaAbForGeneration",
                 "FmhaKernelType::KeepsMmaAbForGeneration",
+                "FmhaKernelType::Context",
             ]
             if decode
             else "FmhaKernelType::Context"

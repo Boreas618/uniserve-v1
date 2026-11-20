@@ -14,7 +14,8 @@ use super::layers::{Linear, Mlp};
 use crate::ops::{
     ExpertExchange, ExpertExchangeArgs, Experts, ExpertsArgs, GatherGemm, GatherGemmArgs, MoeSort,
     MoeSortArgs, MoeUnpermute, MoeUnpermuteArgs, RouteGemm, RouteGemmArgs, SigmoidGatedAdd,
-    SigmoidGatedAddArgs, TopkSoftmax, TopkSoftmaxArgs, activation,
+    SigmoidGatedAddArgs, SiluAndMul, SiluAndMulArgs, SmallMoe, SmallMoeArgs, TopkSoftmax,
+    TopkSoftmaxArgs, activation,
 };
 
 /// Extension trait on [`Weights`] for loading per-expert stacked MoE weights with declared shapes.
@@ -44,14 +45,12 @@ impl WeightsExt for Weights<'_> {
         hidden: usize,
     ) -> Result<(Tensor, Tensor)> {
         if self.format() == "dummy" {
-            let up_gate = self.at("up_gate").tensor(
-                &[slots.len(), 2 * columns.len(), hidden],
-                Parallel::None,
-            )?;
-            let down = self.at("down").tensor(
-                &[slots.len(), hidden, columns.len()],
-                Parallel::None,
-            )?;
+            let up_gate = self
+                .at("up_gate")
+                .tensor(&[slots.len(), 2 * columns.len(), hidden], Parallel::None)?;
+            let down = self
+                .at("down")
+                .tensor(&[slots.len(), hidden, columns.len()], Parallel::None)?;
             return Ok((up_gate, down));
         }
 
@@ -139,22 +138,45 @@ impl Moe {
         }
     }
 
+    /// Whether [`Self::forward`] sums local routed partials via a tensor-parallel `all_reduce`
+    /// (as opposed to full expert exchange or single-rank execution).
+    pub fn reduces_locally(&self) -> bool {
+        self.reduces && !self.exchanges
+    }
+
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let mut routed = self.forward_partial(x)?;
+        if self.reduces_locally() {
+            collective::all_reduce(Axis::Tensor, &mut routed)?;
+        }
+        Ok(routed)
+    }
+
+    /// Computes this rank's routed expert output without performing the trailing tensor-parallel
+    /// `all_reduce` (when `!self.exchanges`), so [`SparseMoe`] can fold its local shared-expert
+    /// partial into `routed` and issue a single `all_reduce` per layer.
+    pub fn forward_partial(&self, x: &Tensor) -> Result<Tensor> {
+        let scores = self.router.forward(x)?;
+        self.forward_partial_with_scores(x, &scores)
+    }
+
+    /// Computes this rank's routed expert output from precomputed router `scores` (`[tokens,
+    /// experts]`, possibly strided from a fused router+gate projection), without performing the
+    /// trailing tensor-parallel `all_reduce` when `!self.exchanges`.
+    pub fn forward_partial_with_scores(&self, x: &Tensor, scores: &Tensor) -> Result<Tensor> {
         let tokens = x.len();
         let top = self.routing.top;
-        let scores = self.router.forward(x)?;
 
         let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
         let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
         call::<TopkSoftmax>(TopkSoftmaxArgs {
-            scores: &scores,
+            scores,
             top,
             renormalize: self.routing.renormalize,
             block: &self.routing.block,
             ids: &mut ids,
             weights: &mut weights,
         })?;
-        drop(scores);
 
         if self.exchanges {
             let mut routed = x.like();
@@ -168,6 +190,41 @@ impl Moe {
                 activation: activation::SILU,
                 out: &mut routed,
             })?;
+            return Ok(routed);
+        }
+
+        let down_shape = self.down.shape();
+        let hidden = x.width();
+        let intermediate = down_shape.get(2).copied().unwrap_or(0);
+        // For tiny batches (`tokens <= 8`, e.g. BS=1 verify and BS=1..8 draft steps where each
+        // active expert sees ~1 token) on BF16 dense experts, bypass MoE sort + 128-row padded
+        // grouped GEMM. Above 8 tokens, multiple tokens share experts and CuTe DSL tcgen05 Tensor
+        // Cores dominate.
+        let fc2_smem = top * (intermediate * 2 + 8);
+        if tokens > 0
+            && tokens <= 8
+            && x.dtype() == DType::Bf16
+            && self.up_gate.dtype() == DType::Bf16
+            && self.down.dtype() == DType::Bf16
+            && hidden > 0
+            && hidden <= 8192
+            && hidden.is_multiple_of(8)
+            && intermediate > 0
+            && intermediate.is_multiple_of(8)
+            && fc2_smem <= 48 * 1024
+        {
+            let mut routed = x.like();
+            call::<SmallMoe>(SmallMoeArgs {
+                hidden: x,
+                up_gate: &self.up_gate,
+                down: &self.down,
+                ids: &ids,
+                weights: &weights,
+                first: self.held.start,
+                held: self.held.len(),
+                out: &mut routed,
+            })?;
+            drop((ids, weights));
             return Ok(routed);
         }
 
@@ -209,40 +266,196 @@ impl Moe {
         })?;
         drop((products, maps, ids, weights));
 
-        if self.reduces {
-            collective::all_reduce(Axis::Tensor, &mut routed)?;
-        }
         Ok(routed)
+    }
+
+    /// Number of routed experts.
+    pub fn experts(&self) -> usize {
+        self.routing.experts
     }
 }
 
 /// Routed experts with a sigmoid-gated shared expert.
 pub struct SparseMoe {
     experts: Moe,
-    shared_expert: Mlp,
-    shared_expert_gate: Linear,
+    gate: SparseGate,
+}
+
+enum SparseGate {
+    Separate {
+        shared_expert: Mlp,
+        shared_gate: Linear,
+    },
+    Fused {
+        shared_expert: Mlp,
+        fused_gate: Linear,
+    },
+    /// Single `[experts + gate_stride + 2 * local_intermediate, hidden]` projection producing
+    /// `[router_scores | shared_expert_gate (padded to 8-row alignment) | shared_gate_proj |
+    /// shared_up_proj]` in one 16-byte-aligned GEMM.
+    FusedWithShared {
+        projection: Linear,
+        gate_stride: usize,
+        local_intermediate: usize,
+        down: Linear,
+    },
 }
 
 impl SparseMoe {
     pub fn new(experts: Moe, shared_expert: Mlp, shared_expert_gate: Linear) -> Self {
         Self {
             experts,
-            shared_expert,
-            shared_expert_gate,
+            gate: SparseGate::Separate {
+                shared_expert,
+                shared_gate: shared_expert_gate,
+            },
+        }
+    }
+
+    /// Constructs a [`SparseMoe`] whose router and shared-expert gate weights are concatenated
+    /// into one `[experts + 1, hidden]` linear projection (`-1` GEMM per MoE layer).
+    pub fn fused(experts: Moe, shared_expert: Mlp, fused_gate: Linear) -> Self {
+        Self {
+            experts,
+            gate: SparseGate::Fused {
+                shared_expert,
+                fused_gate,
+            },
+        }
+    }
+
+    /// Constructs a [`SparseMoe`] whose router, shared-expert gate (padded to `gate_stride` rows
+    /// for 16-byte Blackwell GEMM and strided-load alignment), and shared-expert `gate_proj` +
+    /// `up_proj` weights are concatenated into one projection (`-2` GEMMs per MoE layer).
+    pub fn fused_with_shared(
+        experts: Moe,
+        projection: Linear,
+        gate_stride: usize,
+        local_intermediate: usize,
+        down: Linear,
+    ) -> Self {
+        Self {
+            experts,
+            gate: SparseGate::FusedWithShared {
+                projection,
+                gate_stride,
+                local_intermediate,
+                down,
+            },
         }
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut routed = self.experts.forward(x)?;
+        match &self.gate {
+            SparseGate::FusedWithShared {
+                projection,
+                gate_stride,
+                local_intermediate,
+                down,
+            } => {
+                let fuse_all_reduce = self.experts.reduces_locally() && down.reduces();
+                let num_experts = self.experts.experts();
+                let combined = projection.forward(x)?;
+                let scores = combined.narrow(1, 0, num_experts)?;
+                let gate = combined.narrow(1, num_experts, 1)?;
+                let sh_base = num_experts + *gate_stride;
+                let sh_gate = combined.narrow(1, sh_base, *local_intermediate)?;
+                let sh_up =
+                    combined.narrow(1, sh_base + *local_intermediate, *local_intermediate)?;
 
-        let update = self.shared_expert.forward(x)?;
-        let gate = self.shared_expert_gate.forward(x)?;
-        call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
-            update: &update,
-            gate: &gate,
-            target: &mut routed,
-        })?;
+                let mut routed = self.experts.forward_partial_with_scores(x, &scores)?;
+                if !fuse_all_reduce && self.experts.reduces_locally() {
+                    collective::all_reduce(Axis::Tensor, &mut routed)?;
+                }
 
-        Ok(routed)
+                let mut sh_hidden =
+                    Tensor::temporary(&[x.len(), *local_intermediate], combined.dtype());
+                call::<SiluAndMul>(SiluAndMulArgs {
+                    gate: &sh_gate,
+                    up: &sh_up,
+                    out: &mut sh_hidden,
+                })?;
+                drop((scores, sh_gate, sh_up));
+
+                // When both routed and shared experts sum over the same tensor-parallel axis, fold
+                // `sigmoid(gate) · shared_partial` into `routed_partial` locally before a single
+                // `all_reduce`, eliminating 1 redundant collective per MoE layer.
+                let update = if fuse_all_reduce {
+                    down.forward_partial(&sh_hidden)?
+                } else {
+                    down.forward(&sh_hidden)?
+                };
+                drop(sh_hidden);
+
+                call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
+                    update: &update,
+                    gate: &gate,
+                    target: &mut routed,
+                })?;
+                drop((update, gate, combined));
+                if fuse_all_reduce {
+                    collective::all_reduce(Axis::Tensor, &mut routed)?;
+                }
+                Ok(routed)
+            }
+            SparseGate::Fused {
+                shared_expert,
+                fused_gate,
+            } => {
+                let fuse_all_reduce = self.experts.reduces_locally() && shared_expert.reduces();
+                let num_experts = self.experts.experts();
+                let combined = fused_gate.forward(x)?;
+                let scores = combined.narrow(1, 0, num_experts)?;
+                let gate = combined.narrow(1, num_experts, 1)?;
+                let mut routed = self.experts.forward_partial_with_scores(x, &scores)?;
+                if !fuse_all_reduce && self.experts.reduces_locally() {
+                    collective::all_reduce(Axis::Tensor, &mut routed)?;
+                }
+
+                let update = if fuse_all_reduce {
+                    shared_expert.forward_partial(x)?
+                } else {
+                    shared_expert.forward(x)?
+                };
+                call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
+                    update: &update,
+                    gate: &gate,
+                    target: &mut routed,
+                })?;
+                drop((update, gate, combined));
+                if fuse_all_reduce {
+                    collective::all_reduce(Axis::Tensor, &mut routed)?;
+                }
+                Ok(routed)
+            }
+            SparseGate::Separate {
+                shared_expert,
+                shared_gate,
+            } => {
+                let fuse_all_reduce = self.experts.reduces_locally() && shared_expert.reduces();
+                let mut routed = if fuse_all_reduce {
+                    self.experts.forward_partial(x)?
+                } else {
+                    self.experts.forward(x)?
+                };
+                let gate = shared_gate.forward(x)?;
+
+                let update = if fuse_all_reduce {
+                    shared_expert.forward_partial(x)?
+                } else {
+                    shared_expert.forward(x)?
+                };
+                call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
+                    update: &update,
+                    gate: &gate,
+                    target: &mut routed,
+                })?;
+                drop((update, gate));
+                if fuse_all_reduce {
+                    collective::all_reduce(Axis::Tensor, &mut routed)?;
+                }
+                Ok(routed)
+            }
+        }
     }
 }

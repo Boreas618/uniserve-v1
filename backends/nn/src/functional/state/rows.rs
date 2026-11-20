@@ -104,6 +104,102 @@ impl Fused for PlaceRowsCall<'_> {
             source: ops::operand(source)?,
             destination: ops::operand(destination)?,
             indices: ops::operand(indices)?,
+            source_indices: None,
+            mode: Mode::Place,
+        })?;
+        Ok(())
+    }
+}
+
+/// Copies rows directly from `source` into `destination` in place:
+/// `destination[dst_indices[j]] = source[src_indices[j]]` for `dst_indices[j] >= 0` and
+/// `src_indices[j] >= 0`, skipping negative indices and no-op self-copies without allocating an
+/// intermediate gathered buffer.
+pub fn copy_rows_(
+    destination: &Tensor,
+    dst_indices: &Tensor,
+    source: &Tensor,
+    src_indices: &Tensor,
+) -> Result<()> {
+    const OWNER: &str = CopyRowsCall::OWNER;
+
+    let (&[_, dst_cols], &[_, src_cols]) = (destination.dims(), source.dims()) else {
+        return Err(Error::shape(
+            OWNER,
+            format!(
+                "a destination of {:?} and source of {:?}: 2D [rows, columns] expected",
+                destination.dims(),
+                source.dims()
+            ),
+        ));
+    };
+    let count = dst_indices.dims().first().copied().unwrap_or(0);
+    if src_cols != dst_cols
+        || source.dtype() != destination.dtype()
+        || dst_indices.dims() != [count]
+        || dst_indices.dtype() != DType::I32
+        || src_indices.dims() != [count]
+        || src_indices.dtype() != DType::I32
+    {
+        return Err(Error::shape(
+            OWNER,
+            format!(
+                "copy_rows mismatch: src {} {:?} ({:?}) -> dst {} {:?} ({:?})",
+                ops::abi::name(source.dtype()),
+                source.dims(),
+                src_indices.dims(),
+                ops::abi::name(destination.dtype()),
+                destination.dims(),
+                dst_indices.dims(),
+            ),
+        ));
+    }
+
+    compute(CopyRowsCall {
+        destination,
+        dst_indices,
+        source,
+        src_indices,
+    })
+}
+
+struct CopyRowsCall<'t> {
+    destination: &'t Tensor,
+    dst_indices: &'t Tensor,
+    source: &'t Tensor,
+    src_indices: &'t Tensor,
+}
+
+impl CopyRowsCall<'_> {
+    const OWNER: &'static str = "copy_rows";
+}
+
+impl Fused for CopyRowsCall<'_> {
+    type Output = ();
+
+    fn device(&self) -> &Device {
+        self.destination.device()
+    }
+
+    fn cpu(self) -> Result<()> {
+        let dst_idx = self.dst_indices.to_vec1::<i32>()?;
+        let src_idx = self.src_indices.to_vec1::<i32>()?;
+        let gathered = self.source.copy()?;
+        for (d, s) in dst_idx.into_iter().zip(src_idx) {
+            if d >= 0 && s >= 0 {
+                self.destination
+                    .slice_set(&gathered.narrow(0, s as usize, 1)?, 0, d as usize)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn launch(self) -> Result<()> {
+        ops::call::<Rows>(Args {
+            source: ops::operand(self.source)?,
+            destination: ops::operand(self.destination)?,
+            indices: ops::operand(self.dst_indices)?,
+            source_indices: Some(ops::operand(self.src_indices)?),
             mode: Mode::Place,
         })?;
         Ok(())

@@ -175,10 +175,35 @@ __device__ __forceinline__ void write_tiles(const uniserve_moe_sort_call& call,
           end_of_tile < end_of_rows ? end_of_tile : end_of_rows;
     }
     // The rows of the last tile past the live ones are padding: unread by the GEMMs, and -1 so a
-    // reader that traverses the tile sees no route.
-    for (int32_t row = count + lane; row < tiles * tile_tokens; row += 32) {
+    // reader that traverses the tile sees no route. Use 16-byte `int4` stores for the aligned
+    // bulk to cut store transactions 4x when many experts hold sparse tiles.
+    const int32_t total_rows = tiles * tile_tokens;
+    const int32_t pad_start = (count + 3) & ~3;
+    for (int32_t row = count + lane; row < pad_start && row < total_rows; row += 32) {
       call.permuted_to_expanded[first_row + row] = -1;
       call.permuted_to_token[first_row + row] = -1;
+    }
+    const int32_t vec_start = pad_start >> 2;
+    const int32_t vec_end = total_rows >> 2;
+    if ((((reinterpret_cast<std::uintptr_t>(call.permuted_to_expanded + first_row) |
+           reinterpret_cast<std::uintptr_t>(call.permuted_to_token + first_row)) &
+          15u) == 0)) {
+      int4* dst_exp = reinterpret_cast<int4*>(call.permuted_to_expanded + first_row);
+      int4* dst_tok = reinterpret_cast<int4*>(call.permuted_to_token + first_row);
+      const int4 neg1 = make_int4(-1, -1, -1, -1);
+      for (int32_t v = vec_start + lane; v < vec_end; v += 32) {
+        dst_exp[v] = neg1;
+        dst_tok[v] = neg1;
+      }
+      for (int32_t row = (vec_end << 2) + lane; row < total_rows; row += 32) {
+        call.permuted_to_expanded[first_row + row] = -1;
+        call.permuted_to_token[first_row + row] = -1;
+      }
+    } else {
+      for (int32_t row = pad_start + lane; row < total_rows; row += 32) {
+        call.permuted_to_expanded[first_row + row] = -1;
+        call.permuted_to_token[first_row + row] = -1;
+      }
     }
   }
 }

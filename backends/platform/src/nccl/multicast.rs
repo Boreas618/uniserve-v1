@@ -518,24 +518,20 @@ impl MulticastRank {
             return Ok(false);
         }
 
-        let (is_bf16, bytes) = match dtype {
-            DataType::Float32 if count.is_multiple_of(4) => (false, count * 4),
-            DataType::Bfloat16 if count.is_multiple_of(8) => (true, count * 2),
+        let (is_bf16, elem_bytes, bytes) = match dtype {
+            DataType::Float32 if count.is_multiple_of(4) => (false, 4usize, count * 4),
+            DataType::Bfloat16 if count.is_multiple_of(8) => (true, 2usize, count * 2),
             _ => return Ok(false),
         };
-        if bytes > TWOSHOT_MAX_BYTES {
-            return Ok(false);
-        }
 
-        let mut src_arg = src;
-        let mut dst_arg = dst;
         let mut nranks_arg = self.nranks as i64;
-        let mut n_elems_arg = count as i64;
-
         let mut config = LaunchConfig::new([self.ctas, 1, 1], [BLOCK_THREADS, 1, 1]);
         config.pdl = true;
 
         if bytes <= ONESHOT_MAX_BYTES {
+            let mut src_arg = src;
+            let mut dst_arg = dst;
+            let mut n_elems_arg = count as i64;
             let mut uc0 = self.group.buf1a.slices[self.rank].uc_addr;
             let mut uc1 = self.group.buf1b.slices[self.rank].uc_addr;
             let mut mc0 = self.group.buf1a.slices[self.rank].mc_addr;
@@ -567,34 +563,52 @@ impl MulticastRank {
             // `send`/`recv` plus this rank's multicast windows outlive execution.
             unsafe { kernel.launch_ex(stream, &config, &mut params)? };
         } else {
-            let mut uc = self.group.buf2.slices[self.rank].uc_addr;
-            let mut mc = self.group.buf2.slices[self.rank].mc_addr;
-            let mut mc_flag = self.group.flag.slices[self.rank].mc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
-            let mut uc_flag = self.group.flag.slices[self.rank].uc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
-            let mut state = self.state2.address();
-            let mut rank_arg = self.rank as i64;
-
-            let mut params: [*mut c_void; 10] = [
-                (&raw mut src_arg).cast(),
-                (&raw mut dst_arg).cast(),
-                (&raw mut uc).cast(),
-                (&raw mut mc).cast(),
-                (&raw mut mc_flag).cast(),
-                (&raw mut uc_flag).cast(),
-                (&raw mut state).cast(),
-                (&raw mut rank_arg).cast(),
-                (&raw mut nranks_arg).cast(),
-                (&raw mut n_elems_arg).cast(),
-            ];
+            // Payloads above `TWOSHOT_MAX_BYTES` (e.g. 32-64 MiB prefill hidden states) are
+            // chunked across the existing 24 MiB multicast window. Each 2-shot launch advances its
+            // own pair of GPU-aggregated NVSwitch barriers (`seq*2-1` and `seq*2`) and finishes
+            // copying out of its private unicast buffer before returning, so consecutive chunk
+            // launches on `stream` are race-free under both eager execution and CUDA graphs.
+            let chunk_elems = TWOSHOT_MAX_BYTES / elem_bytes;
             let kernel = if is_bf16 {
                 &self.twoshot_bf16
             } else {
                 &self.twoshot_f32
             };
-            // SAFETY: `params` matches `uniserve_ar_twoshot_{f32,bf16}`'s 10-parameter
-            // signature in `multicast_sm100.cu`, every local outlives this call, and
-            // `send`/`recv` plus this rank's multicast windows outlive execution.
-            unsafe { kernel.launch_ex(stream, &config, &mut params)? };
+            let mut offset_elems = 0usize;
+            while offset_elems < count {
+                let this_elems = (count - offset_elems).min(chunk_elems);
+                let byte_offset = (offset_elems * elem_bytes) as u64;
+                let mut src_arg = src + byte_offset;
+                let mut dst_arg = dst + byte_offset;
+                let mut uc = self.group.buf2.slices[self.rank].uc_addr;
+                let mut mc = self.group.buf2.slices[self.rank].mc_addr;
+                let mut mc_flag =
+                    self.group.flag.slices[self.rank].mc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
+                let mut uc_flag =
+                    self.group.flag.slices[self.rank].uc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
+                let mut state = self.state2.address();
+                let mut rank_arg = self.rank as i64;
+                let mut n_elems_arg = this_elems as i64;
+
+                let mut params: [*mut c_void; 10] = [
+                    (&raw mut src_arg).cast(),
+                    (&raw mut dst_arg).cast(),
+                    (&raw mut uc).cast(),
+                    (&raw mut mc).cast(),
+                    (&raw mut mc_flag).cast(),
+                    (&raw mut uc_flag).cast(),
+                    (&raw mut state).cast(),
+                    (&raw mut rank_arg).cast(),
+                    (&raw mut nranks_arg).cast(),
+                    (&raw mut n_elems_arg).cast(),
+                ];
+                // SAFETY: `params` matches `uniserve_ar_twoshot_{f32,bf16}`'s 10-parameter
+                // signature in `multicast_sm100.cu`, `TWOSHOT_MAX_BYTES` is 16-byte aligned and
+                // divisible by 8 elements, every local outlives this call, and `send`/`recv`
+                // plus this rank's multicast windows outlive execution.
+                unsafe { kernel.launch_ex(stream, &config, &mut params)? };
+                offset_elems += this_elems;
+            }
         }
 
         Ok(true)

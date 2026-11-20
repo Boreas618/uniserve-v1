@@ -1,0 +1,60 @@
+"""Build module for distributed local-top-1 argmax sm_100a CUDA kernels."""
+
+from uniserve_compile import cuda
+
+KERNELS = {
+    "uniserve_local_argmax_bf16": (
+        8,
+        {
+            "local_logits": "*bf16",
+            "out_best": "*i32",
+            "shard_stride": "i64",
+            "valid_cols": "i64",
+            "rank_base": "i64",
+        },
+    ),
+    "uniserve_local_argmax_fp16": (
+        8,
+        {
+            "local_logits": "*fp16",
+            "out_best": "*i32",
+            "shard_stride": "i64",
+            "valid_cols": "i64",
+            "rank_base": "i64",
+        },
+    ),
+    "uniserve_local_argmax_fp32": (
+        8,
+        {
+            "local_logits": "*fp32",
+            "out_best": "*i32",
+            "shard_stride": "i64",
+            "valid_cols": "i64",
+            "rank_base": "i64",
+        },
+    ),
+    "uniserve_reduce_argmax": (
+        1,
+        {
+            "all_best": "*i32",
+            "out_tok": "*u32",
+            "rows": "i64",
+            "ranks": "i64",
+            "vocab": "i64",
+        },
+    ),
+}
+
+
+def compile(request):
+    name = str(request.field("KERNEL"))
+    warps, signature = KERNELS[name]
+    unit = cuda.Unit(
+        source=request.package / "local_argmax_cuda.cu",
+        standard="c++20",
+    )
+    cuda.cubin(
+        request,
+        unit,
+        cuda.Kernel(name=name, warps=warps, signature=signature, shared=0),
+    )

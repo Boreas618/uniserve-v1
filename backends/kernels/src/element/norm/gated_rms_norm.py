@@ -16,29 +16,37 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["columns"])
+@triton.jit(do_not_specialize=["columns", "heads", "gate_token_stride"])
 def _gated_rms_norm_kernel(
     x_ptr,
     gate_ptr,
     w_ptr,
     y_ptr,
     columns,
+    heads,
+    gate_token_stride,
     eps,
     BLOCK: tl.constexpr,  # noqa: N803
     SIGMOID: tl.constexpr,  # noqa: N803
 ):
     """Normalize and gate one row per program.
 
-    ``x``, ``gate`` and ``y`` are contiguous ``[rows, columns]`` views and ``w``
-    the ``[columns]`` weight. Every operand of the row is loaded before the
-    store, so the output may alias either input.
+    ``x`` and ``y`` are contiguous ``[rows, columns]`` (or ``[tokens, heads, columns]``)
+    views, ``gate`` is either contiguous ``[rows, columns]`` (``heads == 1``,
+    ``gate_token_stride == columns``) or strided ``[tokens, heads * columns]`` with row
+    stride ``gate_token_stride``, and ``w`` is the ``[columns]`` weight. Every operand of
+    the row is loaded before the store, so the output may alias either input.
     """
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < columns
     row_base = row * columns
+    heads_i64 = heads.to(tl.int64)
+    token = row // heads_i64
+    head = row - token * heads_i64
+    gate_base = token * gate_token_stride + head * columns
     x = tl.load(x_ptr + row_base + offsets, mask=mask, other=0.0).to(tl.float32)
-    gate = tl.load(gate_ptr + row_base + offsets, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptr + gate_base + offsets, mask=mask, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
     variance = tl.sum(x * x, axis=0) / columns

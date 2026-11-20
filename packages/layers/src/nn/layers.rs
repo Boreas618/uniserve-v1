@@ -11,10 +11,10 @@ use uniserve::tensor::{DType, Tensor};
 use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, Embedding as EmbeddingOp, EmbeddingArgs, Gemm, GemmArgs,
     IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, Linear as LinearOp, LinearArgs,
-    PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs, RmsNorm as RmsNormOp,
-    RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs,
-    RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt,
-    VocabUnpad, VocabUnpadArgs, concat, made,
+    LocalArgmax, LocalArgmaxArgs, PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs,
+    ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies,
+    RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample,
+    SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt, VocabUnpad, VocabUnpadArgs, concat, made,
 };
 
 /// A token embedding table, whole or split by vocabulary rows over the tensor axis.
@@ -182,6 +182,19 @@ impl Linear {
 
     /// `x · weightᵀ + bias`, `[rows, out_features]`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let mut out = self.forward_partial(x)?;
+        if self.bias.is_none()
+            && let Parallel::Row(_) = self.parallel
+        {
+            collective::all_reduce(Axis::Tensor, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Computes this rank's local `x · weightᵀ` without reducing across tensor-parallel ranks,
+    /// allowing callers (such as [`super::SparseMoe`]) to combine local partials before a single
+    /// `all_reduce`.
+    pub fn forward_partial(&self, x: &Tensor) -> Result<Tensor> {
         if let Some(bias) = &self.bias {
             return made(|out| {
                 call::<LinearOp>(LinearArgs {
@@ -200,11 +213,12 @@ impl Linear {
             out: &mut out,
         })?;
 
-        if let Parallel::Row(_) = self.parallel {
-            collective::all_reduce(Axis::Tensor, &mut out)?;
-        }
-
         Ok(out)
+    }
+
+    /// Whether [`Self::forward`] performs a tensor-parallel `all_reduce` over its output.
+    pub fn reduces(&self) -> bool {
+        self.bias.is_none() && matches!(self.parallel, Parallel::Row(_))
     }
 
     /// Output features on this rank.
@@ -669,8 +683,9 @@ impl Attention {
 
 /// Gated feed-forward network: `down(silu(gate(x)) · up(x))`.
 pub struct Mlp {
-    gate: Linear,
-    up: Linear,
+    /// Fused `[gate_proj | up_proj]` projection (`[2 * local_intermediate, hidden]`).
+    gate_up: Linear,
+    local_intermediate: usize,
     down: Linear,
 }
 
@@ -682,33 +697,60 @@ impl Mlp {
         intermediate: usize,
         parallel: Parallel,
     ) -> Result<Self> {
-        let (split, reduce) = match parallel {
+        let (rows, reduce) = match parallel {
             Parallel::Column(split) | Parallel::Row(split) => {
-                (Parallel::Column(split), Parallel::Row(split))
+                (split.range(intermediate), Parallel::Row(split))
             }
-            Parallel::None => (Parallel::None, Parallel::None),
+            Parallel::None => (0..intermediate, Parallel::None),
         };
+        let local_intermediate = rows.len();
+        let sel = [(0, std::slice::from_ref(&rows))];
+        let gate_up = Linear::from_weight(
+            Weights::concat(
+                &[2 * local_intermediate, hidden],
+                &[
+                    (weights.at("gate_proj").at("weight"), sel.as_slice()),
+                    (weights.at("up_proj").at("weight"), sel.as_slice()),
+                ],
+            )?,
+            Parallel::None,
+        );
 
         Ok(Self {
-            gate: Linear::new(weights.at("gate_proj"), hidden, intermediate, split)?,
-            up: Linear::new(weights.at("up_proj"), hidden, intermediate, split)?,
+            gate_up,
+            local_intermediate,
             down: Linear::new(weights.at("down_proj"), intermediate, hidden, reduce)?,
         })
     }
 
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.gate.forward(x)?;
-        let up = self.up.forward(x)?;
-        let mut hidden = gate.like();
+    /// Whether [`Self::forward`] reduces its output over the tensor-parallel group.
+    pub fn reduces(&self) -> bool {
+        self.down.reduces()
+    }
+
+    /// Local rank partial of `down(silu(gate(x)) · up(x))` before any tensor-parallel all-reduce.
+    pub fn forward_partial(&self, x: &Tensor) -> Result<Tensor> {
+        let both = self.gate_up.forward(x)?;
+        let gate = both.narrow(1, 0, self.local_intermediate)?;
+        let up = both.narrow(1, self.local_intermediate, self.local_intermediate)?;
+        let mut hidden = Tensor::temporary(&[x.len(), self.local_intermediate], both.dtype());
 
         call::<SiluAndMul>(SiluAndMulArgs {
             gate: &gate,
             up: &up,
             out: &mut hidden,
         })?;
-        drop((gate, up));
+        drop((gate, up, both));
 
-        self.down.forward(&hidden)
+        self.down.forward_partial(&hidden)
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let mut out = self.forward_partial(x)?;
+        if self.down.reduces() {
+            collective::all_reduce(Axis::Tensor, &mut out)?;
+        }
+        Ok(out)
     }
 }
 
@@ -716,6 +758,7 @@ impl Mlp {
 pub struct Head {
     projection: Linear,
     vocabulary: usize,
+    rank: usize,
     ranks: usize,
 }
 
@@ -734,6 +777,7 @@ impl Head {
     ) -> Result<Self> {
         let rows = split.range(vocabulary);
         let ranks = split.parts as usize;
+        let rank = split.index as usize;
         if ranks > 1 && rows.len() != vocabulary.div_ceil(ranks) {
             return Err(uniserve::Error::new(format!(
                 "a head of {vocabulary} rows over {ranks} ranks leaves rank {} a shorter shard",
@@ -753,8 +797,58 @@ impl Head {
         Ok(Self {
             projection,
             vocabulary,
+            rank,
             ranks,
         })
+    }
+
+    /// Pure-greedy distributed argmax over TP-sharded logits: each rank computes `(max_val,
+    /// min_global_idx)` over its local shard and gathers only 8 bytes/row instead of
+    /// `[rows, vocabulary]` logits (eliminating full-vocab `all_gather`, `VocabUnpad`, and FP32
+    /// `Sample`). Bit-exact with full-vocabulary greedy argmax.
+    pub fn greedy_argmax(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        let count = rows.len();
+        let mut gathered = Tensor::temporary(&[count, hidden.width()], hidden.dtype());
+        call::<IndexSelect>(IndexSelectArgs {
+            x: hidden,
+            indices: rows,
+            out: &mut gathered,
+        })?;
+        let local_logits = self.projection.forward(&gathered)?;
+        drop(gathered);
+
+        let shard_step = self.vocabulary.div_ceil(self.ranks);
+        let rank_base = self.rank * shard_step;
+        let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
+
+        let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
+        call::<LocalArgmax>(LocalArgmaxArgs {
+            local_logits: &local_logits,
+            out_best: &mut local_best,
+            valid_cols,
+            rank_base,
+        })?;
+        drop(local_logits);
+
+        let mut tokens = Tensor::temporary(&[count], DType::U32);
+        if self.ranks == 1 {
+            call::<ReduceArgmax>(ReduceArgmaxArgs {
+                all_best: &local_best,
+                out_tok: &mut tokens,
+                ranks: 1,
+                vocab: self.vocabulary,
+            })?;
+        } else {
+            let mut all_best = Tensor::temporary(&[count, 2 * self.ranks], DType::I32);
+            collective::all_gather(Axis::Tensor, &local_best, &mut all_best)?;
+            call::<ReduceArgmax>(ReduceArgmaxArgs {
+                all_best: &all_best,
+                out_tok: &mut tokens,
+                ranks: self.ranks,
+                vocab: self.vocabulary,
+            })?;
+        }
+        Ok(tokens)
     }
 
     pub fn forward(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {

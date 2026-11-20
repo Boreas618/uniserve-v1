@@ -59,7 +59,15 @@ def _page_hits(slots_ptr, start, end, page, page_of, SCAN: tl.constexpr):
     return (slot >= 0) & (slot // page == page_of), index
 
 
-@triton.jit(do_not_specialize=["tokens", "page", "heads", "head_dim"])
+@triton.jit(
+    do_not_specialize=[
+        "tokens",
+        "source_row_stride",
+        "page",
+        "heads",
+        "head_dim",
+    ]
+)
 def _kv_write_scaled_kernel(
     source_ptr,
     slots_ptr,
@@ -67,6 +75,7 @@ def _kv_write_scaled_kernel(
     cache_ptr,
     initialized_ptr,
     tokens,
+    source_row_stride,
     page,
     heads,
     head_dim,
@@ -131,7 +140,9 @@ def _kv_write_scaled_kernel(
                 columns = start + tl.arange(0, BLOCK)
                 mask = columns < row
                 value = tl.load(
-                    source_ptr + position * row + columns, mask=mask, other=0.0
+                    source_ptr + position * source_row_stride + columns,
+                    mask=mask,
+                    other=0.0,
                 ).to(tl.float32)
                 proposal = tl.maximum(proposal, tl.max(tl.abs(value), axis=0))
 
@@ -171,7 +182,9 @@ def _kv_write_scaled_kernel(
                 columns = start + tl.arange(0, BLOCK)
                 mask = columns < row
                 value = tl.load(
-                    source_ptr + position * row + columns, mask=mask, other=0.0
+                    source_ptr + position * source_row_stride + columns,
+                    mask=mask,
+                    other=0.0,
                 ).to(tl.float32)
                 tl.store(
                     cache_ptr + base + offset * row + columns,

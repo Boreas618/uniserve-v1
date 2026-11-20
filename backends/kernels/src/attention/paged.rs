@@ -223,14 +223,14 @@ fn check(args: &Args) -> Result<Extents> {
             }
         }
         attention::Phase::Decode => {
-            // A decode has one query per row, and a program indexes the page table and the
-            // lengths by that row: a shorter query is a row read and written past.
-            if tokens != batch {
+            // A decode (or speculative verification) has a uniform query count `q_len = tokens /
+            // batch` per page-table row, laid out contiguously as `[batch, q_len, q_heads, dim]`.
+            if batch == 0 || !tokens.is_multiple_of(batch) {
                 return Err(Error::argument(
                     NAME,
                     format!(
-                        "a decode has one query row per page-table row: {batch} rows of pages, \
-                         {tokens} rows of queries"
+                        "a decode has a uniform query count per page-table row: {batch} rows of \
+                         pages, {tokens} rows of queries"
                     ),
                 ));
             }
@@ -444,19 +444,17 @@ impl Kernel<PagedAttention> for PagedTrtllm {
             ],
         )?;
 
-        // A decode's offsets are the row ends, which the entry derives nothing from; an empty
-        // view is passed as null.
-        let cum_seq_lens_q =
-            if args.phase == attention::Phase::Decode && args.cum_seq_lens_q.numel() == 0 {
-                std::ptr::null()
-            } else {
-                pointer(&args.cum_seq_lens_q)
-            };
+        // A decode uses uniform `max_q_len = tokens / batch` with no `cum_seq_lens_q` offsets.
+        let cum_seq_lens_q = if args.phase == attention::Phase::Decode {
+            std::ptr::null()
+        } else {
+            pointer(&args.cum_seq_lens_q)
+        };
         let max_q_len = match args.phase {
             // The longest row is known only from the offsets on the device; the packed token
             // count bounds every row.
             attention::Phase::Prefill => extents.tokens,
-            attention::Phase::Decode => 1,
+            attention::Phase::Decode => extents.tokens / extents.batch,
         };
 
         let mut call = Call {
@@ -624,7 +622,9 @@ impl Kernel<PagedAttention> for PagedTriton {
         }
 
         let group = extents.q_heads / extents.kv_heads;
-        let decode = args.phase == attention::Phase::Decode;
+        // Multi-query decode (`tokens > batch`, e.g. speculative verification) routes through the
+        // prefill Triton program when running on non-trtllm caches, reading `cum_seq_lens_q`.
+        let decode = args.phase == attention::Phase::Decode && extents.tokens == extents.batch;
         // A prefill's tile loads move whole vectors of the views `check` holds to a sixteen-byte
         // base; a decode states no alignment.
         let aligned = !decode;
@@ -745,9 +745,14 @@ impl Kernel<PagedAttention> for PagedTriton {
             Arg::F32(args.scale),
         ]);
         if !decode {
+            let max_q_len = match args.phase {
+                attention::Phase::Prefill => extents.tokens,
+                attention::Phase::Decode => extents.tokens / extents.batch,
+            };
+            let packed = args.phase == attention::Phase::Prefill && args.cum_seq_lens_q.numel() > 0;
             arguments.extend([
-                Arg::U64(extents.tokens),
-                Arg::U32(u32::from(args.cum_seq_lens_q.numel() > 0)),
+                Arg::U64(max_q_len),
+                Arg::U32(u32::from(packed)),
                 Arg::U64(extents.tokens),
                 Arg::U64(extents.batch),
             ]);

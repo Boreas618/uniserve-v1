@@ -72,7 +72,11 @@ def _turned_head(
     else:
         row = row * inverse[:, None]
     if ROTATED != DIM:
-        tl.store(out + head_base[:, None] + columns[None, :], row, mask=live[:, None])
+        tl.store(
+            out + head_base[:, None] + columns[None, :],
+            row,
+            mask=live[:, None] & (columns >= ROTATED)[None, :],
+        )
 
     # The turned pairs, in tiles of a power of two: a rotation narrower than the
     # head (96 of 128) has a pair count that no lane count equals.
@@ -127,6 +131,7 @@ def _turned_rows(
     out,
     first,
     rows,
+    token_stride,
     HEADS: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,
     ROTATED: tl.constexpr,  # noqa: N803
@@ -139,12 +144,14 @@ def _turned_rows(
 ):
     """Normalize and rotate the ``ROWS`` head rows from ``first`` of ``rows``.
 
-    A tensor of ``[tokens, HEADS, DIM]`` is ``tokens * HEADS`` head rows, so a row's offset is its
-    index and its token is that index over the heads.
+    A tensor of ``[tokens, HEADS, DIM]`` with token stride ``token_stride`` has
+    ``tokens * HEADS`` head rows, with head ``h`` of token ``t`` at
+    ``t * token_stride + h * DIM``.
     """
     row = first + tl.arange(0, ROWS)
     live = row < rows
     token = row // HEADS
+    head = row - token * HEADS
 
     # One factor pair per turned feature, shared by every head of the token.
     pair = tl.arange(0, PAIRS)
@@ -159,7 +166,7 @@ def _turned_rows(
         cosine,
         sine,
         out,
-        row * DIM,
+        token * token_stride + head * DIM,
         live,
         DIM,
         ROTATED,
@@ -182,6 +189,8 @@ def _norm_rope(
     q_out_ptr,
     k_out_ptr,
     tokens,
+    q_token_stride,
+    k_token_stride,
     epsilon,
     Q_HEADS: tl.constexpr,  # noqa: N803
     K_HEADS: tl.constexpr,  # noqa: N803
@@ -210,6 +219,7 @@ def _norm_rope(
             q_out_ptr,
             program * ROWS,
             query_rows,
+            q_token_stride,
             Q_HEADS,
             DIM,
             ROTATED,
@@ -229,6 +239,7 @@ def _norm_rope(
             k_out_ptr,
             (program - query_programs) * ROWS,
             tokens * K_HEADS,
+            k_token_stride,
             K_HEADS,
             DIM,
             ROTATED,
@@ -349,6 +360,8 @@ def _qk_norm_rope_kernel(
         q_out_ptr,
         k_out_ptr,
         tokens,
+        Q_HEADS * DIM,
+        K_HEADS * DIM,
         epsilon,
         Q_HEADS,
         K_HEADS,
@@ -398,6 +411,109 @@ def _qk_norm_rope_narrowed_kernel(
         q_out_ptr,
         k_out_ptr,
         tokens,
+        Q_HEADS * DIM,
+        K_HEADS * DIM,
+        epsilon,
+        Q_HEADS,
+        K_HEADS,
+        DIM,
+        ROTATED,
+        PAIRS,
+        ROWS,
+        INTERLEAVED,
+        AFFINE,
+        CENTRED,
+    )
+
+
+@triton.jit
+def _qk_norm_rope_inplace_kernel(
+    query_ptr,
+    key_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    cosine_ptr,
+    sine_ptr,
+    tokens,
+    q_token_stride,
+    k_token_stride,
+    epsilon,
+    Q_HEADS: tl.constexpr,
+    K_HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    ROTATED: tl.constexpr,
+    PAIRS: tl.constexpr,
+    ROWS: tl.constexpr,
+    INTERLEAVED: tl.constexpr,
+    AFFINE: tl.constexpr,
+    CENTRED: tl.constexpr,
+    PDL: tl.constexpr,
+):
+    """In-place weighted normalization and full-width rotation (zero D2D copy)."""
+    dependent_launch.prologue(PDL)
+    _norm_rope(
+        query_ptr,
+        key_ptr,
+        q_weight_ptr,
+        k_weight_ptr,
+        cosine_ptr,
+        sine_ptr,
+        query_ptr,
+        key_ptr,
+        tokens,
+        q_token_stride,
+        k_token_stride,
+        epsilon,
+        Q_HEADS,
+        K_HEADS,
+        DIM,
+        ROTATED,
+        PAIRS,
+        ROWS,
+        INTERLEAVED,
+        AFFINE,
+        CENTRED,
+    )
+
+
+@triton.jit
+def _qk_norm_rope_narrowed_inplace_kernel(
+    query_ptr,
+    key_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    cosine_ptr,
+    sine_ptr,
+    tokens,
+    q_token_stride,
+    k_token_stride,
+    epsilon,
+    rotated,
+    Q_HEADS: tl.constexpr,
+    K_HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    ROTATED: tl.constexpr,
+    PAIRS: tl.constexpr,
+    ROWS: tl.constexpr,
+    INTERLEAVED: tl.constexpr,
+    AFFINE: tl.constexpr,
+    CENTRED: tl.constexpr,
+    PDL: tl.constexpr,
+):
+    """In-place weighted normalization and partial-head rotation (zero D2D copy)."""
+    dependent_launch.prologue(PDL)
+    _norm_rope(
+        query_ptr,
+        key_ptr,
+        q_weight_ptr,
+        k_weight_ptr,
+        cosine_ptr,
+        sine_ptr,
+        query_ptr,
+        key_ptr,
+        tokens,
+        q_token_stride,
+        k_token_stride,
         epsilon,
         Q_HEADS,
         K_HEADS,
@@ -442,6 +558,8 @@ def _qk_norm_rope_unweighted_kernel(
         q_out_ptr,
         k_out_ptr,
         tokens,
+        Q_HEADS * DIM,
+        K_HEADS * DIM,
         epsilon,
         Q_HEADS,
         K_HEADS,
@@ -487,6 +605,8 @@ def _qk_norm_rope_unweighted_narrowed_kernel(
         q_out_ptr,
         k_out_ptr,
         tokens,
+        Q_HEADS * DIM,
+        K_HEADS * DIM,
         epsilon,
         Q_HEADS,
         K_HEADS,
