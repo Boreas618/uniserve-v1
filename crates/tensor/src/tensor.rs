@@ -1,12 +1,17 @@
 //! Tensors are N-dimensional matrixes of elements using a single data type.
 #![allow(clippy::redundant_closure_call)]
-use crate::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
-use crate::scalar::TensorOrScalar;
-use crate::shape::{Dim, Dims, ShapeWithOneHole};
-use crate::storage::{StorageMutRef, StorageRef};
-use crate::{DType, Device, Error, Layout, Result, Shape, bail, storage::Storage};
-use parking_lot::RwLock;
+
+use std::ops::{
+    Bound, Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive,
+};
 use std::sync::Arc;
+
+use parking_lot::RwLock;
+
+use crate::op::{BinaryOp, CmpOp, UnaryOp};
+use crate::shape::{Dim, Dims, ShapeWithOneHole};
+use crate::storage::{Storage, StorageMutRef, StorageRef};
+use crate::{DType, Device, Error, Layout, Result, Shape, WithDType, bail};
 
 /// Unique identifier for tensors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,7 +84,7 @@ macro_rules! unary_op {
                 return Ok(self.clone());
             }
             let storage = self.storage().unary(UnaryOp::$op_name, self.layout())?;
-            Ok(from_storage(storage, shape.clone()))
+            Ok(Tensor::of_storage(storage, shape.clone()))
         }
     };
 }
@@ -97,7 +102,7 @@ macro_rules! binary_op {
                 self.layout(),
                 rhs.layout(),
             )?;
-            Ok(from_storage(storage, shape.clone()))
+            Ok(Tensor::of_storage(storage, shape.clone()))
         }
     };
 }
@@ -122,7 +127,7 @@ macro_rules! binary_op_scalar {
                 self.layout(),
                 rhs.layout(),
             )?;
-            Ok(from_storage(storage, shape.clone()))
+            Ok(Tensor::of_storage(storage, shape.clone()))
         }
     };
 }
@@ -148,63 +153,305 @@ macro_rules! broadcast_binary_op {
     };
 }
 
-/// Creates a fresh tensor structure based on a storage and a shape, this uses contiguous strides.
-pub(crate) fn from_storage<S: Into<Shape>>(storage: Storage, shape: S) -> Tensor {
-    let dtype = storage.dtype();
-    let device = storage.device();
-    let tensor_ = Tensor_ {
-        id: TensorId::new(),
-        storage: Arc::new(RwLock::new(storage)),
-        layout: Layout::contiguous(shape),
-        dtype,
-        device,
-    };
-    Tensor(Arc::new(tensor_))
+impl std::fmt::Debug for Tensor {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.dtype() == DType::F4 {
+            return crate::display::format_debug(
+                None,
+                self.layout(),
+                self.dtype(),
+                self.device().location(),
+                f,
+            );
+        }
+        let host = self.to_device(&Device::Cpu).ok();
+        match &host {
+            Some(host) => {
+                let (storage, layout) = host.storage_and_layout();
+                let cpu = match &*storage {
+                    Storage::Cpu(cpu) => Some(cpu),
+                    Storage::Backend(_) => None,
+                };
+                crate::display::format_debug(cpu, layout, self.dtype(), self.device().location(), f)
+            }
+            None => crate::display::format_debug(
+                None,
+                self.layout(),
+                self.dtype(),
+                self.device().location(),
+                f,
+            ),
+        }
+    }
 }
 
+impl std::fmt::Display for Tensor {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.dtype() == DType::F4 {
+            return crate::display::format_display(
+                None,
+                self.layout(),
+                self.dtype(),
+                self.device().location(),
+                f,
+            );
+        }
+        let host = self.to_device(&Device::Cpu).ok();
+        match &host {
+            Some(host) => {
+                let (storage, layout) = host.storage_and_layout();
+                let cpu = match &*storage {
+                    Storage::Cpu(cpu) => Some(cpu),
+                    Storage::Backend(_) => None,
+                };
+                crate::display::format_display(
+                    cpu,
+                    layout,
+                    self.dtype(),
+                    self.device().location(),
+                    f,
+                )
+            }
+            None => crate::display::format_display(
+                None,
+                self.layout(),
+                self.dtype(),
+                self.device().location(),
+                f,
+            ),
+        }
+    }
+}
+
+pub enum TensorScalar {
+    Tensor(Tensor),
+    Scalar(Tensor),
+}
+
+pub trait TensorOrScalar {
+    fn to_tensor_scalar(self) -> Result<TensorScalar>;
+}
+
+impl TensorOrScalar for &Tensor {
+    fn to_tensor_scalar(self) -> Result<TensorScalar> {
+        Ok(TensorScalar::Tensor(self.clone()))
+    }
+}
+
+impl<T: WithDType> TensorOrScalar for T {
+    fn to_tensor_scalar(self) -> Result<TensorScalar> {
+        let scalar = Tensor::new(self, &crate::Device::Cpu)?;
+        Ok(TensorScalar::Scalar(scalar))
+    }
+}
+
+#[derive(Debug)]
+/// Generic structure used to index a slice of the tensor
+pub enum TensorIndexer {
+    /// This selects the elements for which an index has some specific value.
+    Select(usize),
+    /// This is a regular slice, purely indexing a chunk of the tensor
+    Narrow(Bound<usize>, Bound<usize>),
+    /// Indexing via a 1d tensor
+    IndexSelect(Tensor),
+    Err(Error),
+}
+
+impl From<usize> for TensorIndexer {
+    fn from(index: usize) -> Self {
+        TensorIndexer::Select(index)
+    }
+}
+
+impl From<&[u32]> for TensorIndexer {
+    fn from(index: &[u32]) -> Self {
+        match Tensor::new(index, &crate::Device::Cpu) {
+            Ok(tensor) => TensorIndexer::IndexSelect(tensor),
+            Err(e) => TensorIndexer::Err(e),
+        }
+    }
+}
+
+impl From<Vec<u32>> for TensorIndexer {
+    fn from(index: Vec<u32>) -> Self {
+        let len = index.len();
+        match Tensor::from_vec(index, len, &crate::Device::Cpu) {
+            Ok(tensor) => TensorIndexer::IndexSelect(tensor),
+            Err(e) => TensorIndexer::Err(e),
+        }
+    }
+}
+
+impl From<&Tensor> for TensorIndexer {
+    fn from(tensor: &Tensor) -> Self {
+        TensorIndexer::IndexSelect(tensor.clone())
+    }
+}
+
+trait RB: RangeBounds<usize> {}
+impl RB for Range<usize> {}
+impl RB for RangeFrom<usize> {}
+impl RB for RangeFull {}
+impl RB for RangeInclusive<usize> {}
+impl RB for RangeTo<usize> {}
+impl RB for RangeToInclusive<usize> {}
+
+impl<T: RB> From<T> for TensorIndexer {
+    fn from(range: T) -> Self {
+        use std::ops::Bound::*;
+        let start = match range.start_bound() {
+            Included(idx) => Included(*idx),
+            Excluded(idx) => Excluded(*idx),
+            Unbounded => Unbounded,
+        };
+        let end = match range.end_bound() {
+            Included(idx) => Included(*idx),
+            Excluded(idx) => Excluded(*idx),
+            Unbounded => Unbounded,
+        };
+        TensorIndexer::Narrow(start, end)
+    }
+}
+
+/// Trait used to implement multiple signatures for ease of use of the slicing
+/// of a tensor
+pub trait IndexOp<T> {
+    /// Returns a slicing iterator which are the chunks of data necessary to
+    /// reconstruct the desired tensor.
+    fn i(&self, index: T) -> Result<Tensor>;
+}
+
+impl<T> IndexOp<T> for Tensor
+where
+    T: Into<TensorIndexer>,
+{
+    ///```rust
+    /// use tensor::{Tensor, DType, Device, IndexOp};
+    /// let a = Tensor::new(&[
+    ///     [0., 1.],
+    ///     [2., 3.],
+    ///     [4., 5.]
+    /// ], &Device::Cpu)?;
+    ///
+    /// let b = a.i(0)?;
+    /// assert_eq!(b.shape().dims(), &[2]);
+    /// assert_eq!(b.to_vec1::<f64>()?, &[0., 1.]);
+    ///
+    /// let c = a.i(..2)?;
+    /// assert_eq!(c.shape().dims(), &[2, 2]);
+    /// assert_eq!(c.to_vec2::<f64>()?, &[
+    ///     [0., 1.],
+    ///     [2., 3.]
+    /// ]);
+    ///
+    /// let d = a.i(1..)?;
+    /// assert_eq!(d.shape().dims(), &[2, 2]);
+    /// assert_eq!(d.to_vec2::<f64>()?, &[
+    ///     [2., 3.],
+    ///     [4., 5.]
+    /// ]);
+    /// # Ok::<(), tensor::Error>(())
+    /// ```
+    fn i(&self, index: T) -> Result<Tensor> {
+        self.index(&[index.into()])
+    }
+}
+
+impl<A> IndexOp<(A,)> for Tensor
+where
+    A: Into<TensorIndexer>,
+{
+    ///```rust
+    /// use tensor::{Tensor, DType, Device, IndexOp};
+    /// let a = Tensor::new(&[
+    ///     [0f32, 1.],
+    ///     [2.  , 3.],
+    ///     [4.  , 5.]
+    /// ], &Device::Cpu)?;
+    ///
+    /// let b = a.i((0,))?;
+    /// assert_eq!(b.shape().dims(), &[2]);
+    /// assert_eq!(b.to_vec1::<f32>()?, &[0., 1.]);
+    ///
+    /// let c = a.i((..2,))?;
+    /// assert_eq!(c.shape().dims(), &[2, 2]);
+    /// assert_eq!(c.to_vec2::<f32>()?, &[
+    ///     [0., 1.],
+    ///     [2., 3.]
+    /// ]);
+    ///
+    /// let d = a.i((1..,))?;
+    /// assert_eq!(d.shape().dims(), &[2, 2]);
+    /// assert_eq!(d.to_vec2::<f32>()?, &[
+    ///     [2., 3.],
+    ///     [4., 5.]
+    /// ]);
+    /// # Ok::<(), tensor::Error>(())
+    /// ```
+    fn i(&self, (a,): (A,)) -> Result<Tensor> {
+        self.index(&[a.into()])
+    }
+}
+#[allow(non_snake_case)]
+impl<A, B> IndexOp<(A, B)> for Tensor
+where
+    A: Into<TensorIndexer>,
+    B: Into<TensorIndexer>,
+{
+    ///```rust
+    /// use tensor::{Tensor, DType, Device, IndexOp};
+    /// let a = Tensor::new(&[[0f32, 1., 2.], [3., 4., 5.], [6., 7., 8.]], &Device::Cpu)?;
+    ///
+    /// let b = a.i((1, 0))?;
+    /// assert_eq!(b.to_vec0::<f32>()?, 3.);
+    ///
+    /// let c = a.i((..2, 1))?;
+    /// assert_eq!(c.shape().dims(), &[2]);
+    /// assert_eq!(c.to_vec1::<f32>()?, &[1., 4.]);
+    ///
+    /// let d = a.i((2.., ..))?;
+    /// assert_eq!(d.shape().dims(), &[1, 3]);
+    /// assert_eq!(d.to_vec2::<f32>()?, &[[6., 7., 8.]]);
+    /// # Ok::<(), tensor::Error>(())
+    /// ```
+    fn i(&self, (a, b): (A, B)) -> Result<Tensor> {
+        self.index(&[a.into(), b.into()])
+    }
+}
+
+macro_rules! index_op_tuple {
+    ($doc:tt, $($t:ident),+) => {
+        #[allow(non_snake_case)]
+        impl<$($t),*> IndexOp<($($t,)*)> for Tensor
+        where
+            $($t: Into<TensorIndexer>,)*
+        {
+            #[doc=$doc]
+            fn i(&self, ($($t,)*): ($($t,)*)) -> Result<Tensor> {
+                self.index(&[$($t.into(),)*])
+            }
+        }
+    };
+}
+
+index_op_tuple!("see [TensorIndex#method.i]", A, B, C);
+index_op_tuple!("see [TensorIndex#method.i]", A, B, C, D);
+index_op_tuple!("see [TensorIndex#method.i]", A, B, C, D, E);
+index_op_tuple!("see [TensorIndex#method.i]", A, B, C, D, E, F);
+index_op_tuple!("see [TensorIndex#method.i]", A, B, C, D, E, F, G);
+
 impl Tensor {
-    /// Creates a new tensor filled with ones.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, DType, Device};
-    /// let a = Tensor::ones((2, 3), DType::F32, &Device::Cpu)?;
-    /// let b = Tensor::from_slice(&[1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0], (2, 3), &Device::Cpu)?;
-    /// // a == b
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn ones<S: Into<Shape>>(shape: S, dtype: DType, device: &Device) -> Result<Self> {
-        let shape = shape.into();
-        let one = crate::scalar::Scalar::one(dtype)?;
-        // SAFETY: `const_set` below writes every element before the storage is read.
-        let mut storage = unsafe { device.alloc_uninit(&shape, dtype)? };
-        let layout = Layout::contiguous(shape.clone());
-        storage.const_set(one, &layout)?;
-        Ok(from_storage(storage, shape))
-    }
-
-    pub fn const_set(&self, value: crate::scalar::Scalar) -> Result<()> {
-        self.storage_mut().const_set(value, self.layout())
-    }
-
-    pub fn zero_set(&self) -> Result<()> {
-        self.const_set(crate::scalar::Scalar::zero(self.dtype())?)
-    }
-
-    pub fn one_set(&self) -> Result<()> {
-        self.const_set(crate::scalar::Scalar::one(self.dtype())?)
-    }
-
-    /// Creates a new tensor filled with ones with same shape, dtype, and device as the other tensor.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, DType, Device};
-    /// let a = Tensor::zeros((2, 3), DType::F32, &Device::Cpu)?;
-    /// let b = a.ones_like()?;
-    /// // b == a + 1
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn ones_like(&self) -> Result<Self> {
-        Tensor::ones(self.shape(), self.dtype(), self.device())
+    pub(crate) fn of_storage<S: Into<Shape>>(storage: Storage, shape: S) -> Self {
+        let dtype = storage.dtype();
+        let device = storage.device();
+        let tensor_ = Tensor_ {
+            id: TensorId::new(),
+            storage: Arc::new(RwLock::new(storage)),
+            layout: Layout::contiguous(shape),
+            dtype,
+            device,
+        };
+        Tensor(Arc::new(tensor_))
     }
 
     /// Creates a new tensor filled with zeros.
@@ -219,105 +466,14 @@ impl Tensor {
     pub fn zeros<S: Into<Shape>>(shape: S, dtype: DType, device: &Device) -> Result<Self> {
         let shape = shape.into();
         let storage = device.zeros(&shape, dtype)?;
-        Ok(from_storage(storage, shape))
-    }
-
-    /// Creates a new tensor filled with zeros with same shape, dtype, and device as the other
-    /// tensor.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, DType, Device};
-    /// let a = Tensor::zeros((2, 3), DType::F32, &Device::Cpu)?;
-    /// let b = a.zeros_like()?;
-    /// // b is on CPU f32.
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn zeros_like(&self) -> Result<Self> {
-        Tensor::zeros(self.shape(), self.dtype(), self.device())
-    }
-
-    /// Creates a new tensor filled with uninitialized memory.
-    ///
-    /// # Safety
-    /// This returns uninitialized memory.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, DType, Device};
-    /// let a = unsafe { Tensor::empty((2, 3), DType::F32, &Device::Cpu)? };
-    /// // a == b
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub unsafe fn empty<S: Into<Shape>>(shape: S, dtype: DType, device: &Device) -> Result<Self> {
-        // SAFETY: the caller writes every element before it reads one, as this function requires.
-        unsafe {
-            let shape = shape.into();
-            let storage = device.alloc_uninit(&shape, dtype)?;
-            Ok(from_storage(storage, shape))
-        }
-    }
-
-    /// Creates a new tensor filled with uninitialized memory of the same shape, dtype, and device as the other
-    /// tensor.
-    ///
-    /// # Safety
-    /// This returns uninitialized memory.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, DType, Device};
-    /// let a = Tensor::zeros((2, 3), DType::F32, &Device::Cpu)?;
-    /// let b = unsafe { a.empty_like()? };
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub unsafe fn empty_like(&self) -> Result<Self> {
-        // SAFETY: the caller writes every element before it reads one, as this function requires.
-        unsafe { Tensor::empty(self.shape(), self.dtype(), self.device()) }
+        Ok(Tensor::of_storage(storage, shape))
     }
 
     /// Creates a new tensor on the specified device using the content and shape of the input.
-    pub fn new<A: crate::device::NdArray>(array: A, device: &Device) -> Result<Self> {
+    pub fn new<A: crate::NdArray>(array: A, device: &Device) -> Result<Self> {
         let shape = array.shape()?;
         let storage = device.storage(array)?;
-        Ok(from_storage(storage, shape))
-    }
-
-    /// Returns a new tensor with all the elements having the same specified value.
-    ///```rust
-    /// use tensor::{Tensor, Device};
-    /// let a = Tensor::full(3.5, (2, 4), &Device::Cpu)?;
-    ///
-    /// assert_eq!(a.to_vec2::<f64>()?, &[
-    ///     [3.5, 3.5, 3.5, 3.5],
-    ///     [3.5, 3.5, 3.5, 3.5],
-    /// ]);
-    /// # Ok::<(), tensor::Error>(())
-    pub fn full<D: crate::WithDType, S: Into<Shape>>(
-        value: D,
-        shape: S,
-        device: &Device,
-    ) -> Result<Self> {
-        let shape = shape.into();
-        // SAFETY: `const_set` below writes every element before the storage is read.
-        let mut storage = unsafe { device.alloc_uninit(&shape, D::DTYPE)? };
-        let layout = Layout::contiguous(shape.clone());
-        storage.const_set(value.to_scalar(), &layout)?;
-        Ok(from_storage(storage, shape))
-    }
-
-    /// Creates a new 1D tensor from an iterator.
-    ///```rust
-    /// use tensor::{Tensor, Device};
-    /// let a = Tensor::from_iter( [1.0, 2.0, 3.0, 4.0].into_iter(), &Device::Cpu)?;
-    ///
-    /// assert_eq!(a.to_vec1::<f64>()?, &[1.0, 2.0, 3.0, 4.0]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn from_iter<D: crate::WithDType>(
-        iter: impl IntoIterator<Item = D>,
-        device: &Device,
-    ) -> Result<Self> {
-        let data = iter.into_iter().collect::<Vec<_>>();
-        let len = data.len();
-        Self::from_vec(data, len, device)
+        Ok(Tensor::of_storage(storage, shape))
     }
 
     /// Creates a new 1D tensor with values from the interval `[start, end)` taken with a common
@@ -388,7 +544,7 @@ impl Tensor {
     ) -> Result<Self> {
         let shape = shape.into_shape(data.len())?;
         let storage = device.storage_owned(data)?;
-        Ok(from_storage(storage, shape))
+        Ok(Tensor::of_storage(storage, shape))
     }
 
     /// Creates a new tensor initialized with values from the input slice. The number of elements
@@ -411,43 +567,7 @@ impl Tensor {
     ) -> Result<Self> {
         let shape = shape.into_shape(array.len())?;
         let storage = device.storage_from_slice(array)?;
-        Ok(from_storage(storage, shape))
-    }
-
-    /// The scalar `value` as the right operand of `op` on `self`, which holds integers: a tensor
-    /// of the element type, the device and the shape of `self` whose every element is `value`.
-    ///
-    /// Arithmetic between an integer tensor and a scalar is the integer arithmetic of two
-    /// tensors, so the scalar has to be a value of the element type. A scalar with a fractional
-    /// part, one that is not finite and one outside the element type's range are errors: the
-    /// result of such an expression is no integer tensor, and a caller that means it converts
-    /// the tensor with [`Tensor::to_dtype`] first.
-    fn integer_scalar(&self, value: f64, op: &'static str) -> Result<Tensor> {
-        let dtype = self.dtype();
-        let (low, high) = match dtype {
-            DType::U8 => (0., u8::MAX as f64),
-            DType::U32 => (0., u32::MAX as f64),
-            DType::I16 => (i16::MIN as f64, i16::MAX as f64),
-            DType::I32 => (i32::MIN as f64, i32::MAX as f64),
-            DType::I64 => (i64::MIN as f64, i64::MAX as f64),
-            _ => bail!("{op}: {dtype:?} is no integer element type"),
-        };
-        // `i64::MAX as f64` rounds up to 2^63, the first value past I64.
-        let within = value >= low && value <= high && value < i64::MAX as f64;
-
-        if value.fract() != 0. || !within {
-            bail!(
-                "{op}: the scalar {value} is no {dtype:?} value; arithmetic between an integer \
-                 tensor and a scalar takes an integer of the element type, and a tensor \
-                 converted with to_dtype takes any scalar"
-            )
-        }
-
-        // Every bound above is within I64, so the integral value converts exactly both times.
-        Tensor::new(value as i64, &Device::Cpu)?
-            .to_dtype(dtype)?
-            .to_device(self.device())?
-            .broadcast_as(self.shape())
+        Ok(Tensor::of_storage(storage, shape))
     }
 
     pub(crate) fn same_shape_binary_op(&self, rhs: &Self, op: &'static str) -> Result<&Shape> {
@@ -465,80 +585,108 @@ impl Tensor {
         }
     }
 
-    /// Creates a tensor over a storage, viewed contiguously in row-major order from its first
-    /// element.
-    ///
-    /// The caller ensures that the storage holds at least `shape.elem_count()` elements. This is
-    /// how a device backend and custom operators build tensors over storage they own.
-    pub fn from_storage<S: Into<Shape>>(storage: Storage, shape: S) -> Tensor {
-        from_storage(storage, shape)
-    }
-
     binary_op!(add, Add);
+
     binary_op!(mul, Mul);
+
     binary_op!(sub, Sub);
+
     binary_op!(div, Div);
+
     binary_op_scalar!(maximum, Maximum);
+
     binary_op_scalar!(minimum, Minimum);
 
     // The operations of the integer element types, named as PyTorch names them
     // ([`BinaryOp`] states each one). The right operand is a tensor of the same shape or a
     // scalar, which is converted to the element type of `self`.
     binary_op_scalar!(remainder, Remainder);
+
     binary_op_scalar!(bitwise_and, BitwiseAnd);
+
     binary_op_scalar!(bitwise_or, BitwiseOr);
+
     binary_op_scalar!(bitwise_xor, BitwiseXor);
+
     binary_op_scalar!(bitwise_left_shift, BitwiseLeftShift);
+
     binary_op_scalar!(bitwise_right_shift, BitwiseRightShift);
 
     broadcast_binary_op!(broadcast_add, add);
+
     broadcast_binary_op!(broadcast_mul, mul);
+
     broadcast_binary_op!(broadcast_sub, sub);
+
     broadcast_binary_op!(broadcast_div, div);
+
     broadcast_binary_op!(broadcast_maximum, maximum);
+
     broadcast_binary_op!(broadcast_minimum, minimum);
+
     broadcast_binary_op!(broadcast_remainder, remainder);
+
     broadcast_binary_op!(broadcast_bitwise_and, bitwise_and);
+
     broadcast_binary_op!(broadcast_bitwise_or, bitwise_or);
+
     broadcast_binary_op!(broadcast_bitwise_xor, bitwise_xor);
+
     broadcast_binary_op!(broadcast_bitwise_left_shift, bitwise_left_shift);
+
     broadcast_binary_op!(broadcast_bitwise_right_shift, bitwise_right_shift);
+
     broadcast_binary_op!(broadcast_eq, eq);
+
     broadcast_binary_op!(broadcast_ne, ne);
+
     broadcast_binary_op!(broadcast_lt, lt);
+
     broadcast_binary_op!(broadcast_le, le);
+
     broadcast_binary_op!(broadcast_gt, gt);
+
     broadcast_binary_op!(broadcast_ge, ge);
 
     unary_op!(recip, Recip);
-    unary_op!(neg, Neg);
-    unary_op!(exp, Exp);
-    unary_op!(log, Log);
-    unary_op!(sin, Sin);
-    unary_op!(cos, Cos);
-    unary_op!(tanh, Tanh);
-    unary_op!(abs, Abs);
-    unary_op!(sqr, Sqr);
-    unary_op!(sqrt, Sqrt);
-    unary_op!(gelu, Gelu);
-    unary_op!(gelu_erf, GeluErf);
-    unary_op!(erf, Erf);
-    unary_op!(relu, Relu);
-    unary_op!(silu, Silu);
-    unary_op!(sigmoid, Sigmoid);
-    unary_op!(ceil, Ceil);
-    unary_op!(floor, Floor);
-    unary_op!(round, Round);
-    unary_op!(sign, Sign);
 
-    /// Round element of the input tensor to the nearest integer.
-    ///
-    /// If the number of decimals is negative, it specifies the number of positions to the left of
-    /// the decimal point.
-    pub fn round_to(&self, decimals: i32) -> Result<Self> {
-        let mult = 10f64.powi(decimals);
-        (self * mult)?.round()? * (1f64 / mult)
-    }
+    unary_op!(neg, Neg);
+
+    unary_op!(exp, Exp);
+
+    unary_op!(log, Log);
+
+    unary_op!(sin, Sin);
+
+    unary_op!(cos, Cos);
+
+    unary_op!(tanh, Tanh);
+
+    unary_op!(abs, Abs);
+
+    unary_op!(sqr, Sqr);
+
+    unary_op!(sqrt, Sqrt);
+
+    unary_op!(gelu, Gelu);
+
+    unary_op!(gelu_erf, GeluErf);
+
+    unary_op!(erf, Erf);
+
+    unary_op!(relu, Relu);
+
+    unary_op!(silu, Silu);
+
+    unary_op!(sigmoid, Sigmoid);
+
+    unary_op!(ceil, Ceil);
+
+    unary_op!(floor, Floor);
+
+    unary_op!(round, Round);
+
+    unary_op!(sign, Sign);
 
     /// Retrieves the single scalar value hold in the tensor. If the tensor contains multiple
     /// dimensions, an error is returned instead.
@@ -552,7 +700,7 @@ impl Tensor {
             .bt())?
         }
         let from_cpu_storage = |cpu_storage: &crate::CpuStorage| {
-            let data = S::cpu_storage_as_slice(cpu_storage)?;
+            let data = cpu_storage.as_slice::<S>()?;
             Ok::<_, Error>(data[self.layout().start_offset()])
         };
         match &*self.storage() {
@@ -564,170 +712,6 @@ impl Tensor {
     /// An alias for `to_scalar`.
     pub fn to_vec0<S: crate::WithDType>(&self) -> Result<S> {
         self.to_scalar::<S>()
-    }
-
-    /// Repeat this tensor along the specified dimensions.
-    pub fn repeat<S: Into<Shape>>(&self, shape: S) -> Result<Tensor> {
-        // Similar to PyTorch, we extend the number of dimensions of self if needed.
-        let repeats = shape.into();
-        let repeats = repeats.dims();
-        let mut inp = if self.rank() < repeats.len() {
-            let shape = [vec![1; repeats.len() - self.rank()], self.dims().to_vec()].concat();
-            self.reshape(shape)?
-        } else {
-            self.clone()
-        };
-        for (idx, &repeat) in repeats.iter().enumerate() {
-            inp = match repeat {
-                0 => inp.narrow(idx, 0, 0)?,
-                1 => inp,
-                repeat => Tensor::cat(&vec![&inp; repeat], idx)?,
-            };
-        }
-        Ok(inp)
-    }
-
-    /// Creates grids of coordinates specified by the 1D inputs.
-    ///
-    /// # Arguments
-    ///
-    /// * `args` - A slice of 1D tensors.
-    /// * `xy_indexing` - Whether to use xy indexing or ij indexing. If xy is selected, the
-    ///   first dimension corresponds to the cardinality of the second input and the second
-    ///   dimension corresponds to the cardinality of the first input. If ij is selected, the
-    ///   dimensions are in the same order as the cardinality of the inputs.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device, Shape};
-    /// let x = Tensor::new(&[1f32, 2., 3.], &Device::Cpu)?;
-    /// let y = Tensor::new(&[4f32, 5., 6.], &Device::Cpu)?;
-    ///
-    /// let grids_xy = Tensor::meshgrid(&[&x, &y], true)?;
-    ///
-    /// assert_eq!(grids_xy.len(), 2);
-    /// assert_eq!(grids_xy[0].dims(), &[3, 3]);
-    ///
-    /// assert_eq!(grids_xy[0].to_vec2::<f32>()?, &[[1., 2., 3.], [1., 2., 3.], [1., 2., 3.]]);
-    /// assert_eq!(grids_xy[1].to_vec2::<f32>()?, &[[4., 4., 4.], [5., 5., 5.], [6., 6., 6.]]);
-    ///
-    /// let grids_ij = Tensor::meshgrid(&[&x, &y], false)?;
-    ///
-    /// assert_eq!(grids_ij[0].to_vec2::<f32>()?, &[[1., 1., 1.], [2., 2., 2.], [3., 3., 3.]]);
-    /// assert_eq!(grids_ij[1].to_vec2::<f32>()?, &[[4., 5., 6.], [4., 5., 6.], [4., 5., 6.]]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// * Will return `Err` if `args` contains less than 2 tensors.
-    ///
-    pub fn meshgrid<A: AsRef<Tensor>>(args: &[A], xy_indexing: bool) -> Result<Vec<Self>> {
-        if args.len() <= 1 {
-            Err(Error::OpRequiresAtLeastTwoTensors { op: "meshgrid" }.bt())?
-        }
-        let args: Vec<_> = if xy_indexing {
-            args.iter().rev().collect()
-        } else {
-            args.iter().collect()
-        };
-
-        let mut shape = Vec::with_capacity(args.len());
-        for arg in args.iter() {
-            shape.push(arg.as_ref().dims1()?)
-        }
-
-        let mut grids = Vec::with_capacity(args.len());
-        for idx in 0..args.len() {
-            let mut ones = vec![1usize; args.len()];
-            ones[idx] = shape[idx];
-            let arg = args[idx].as_ref().reshape(ones)?;
-            let mut repeats = shape.clone();
-            repeats[idx] = 1;
-            let repeated_tensor = arg.repeat(repeats)?;
-            grids.push(repeated_tensor);
-        }
-        if xy_indexing {
-            grids.reverse();
-        }
-        Ok(grids)
-    }
-
-    /// This operation multiplies the input tensor by `mul` then adds `add` and return the result.
-    /// The input values `mul` and `add` are casted to the appropriate type so some rounding might
-    /// be performed.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let a = Tensor::new(&[[0f32, 1.], [2., 3.]], &Device::Cpu)?;
-    /// let a = a.affine(4., -2.)?;
-    /// assert_eq!(a.to_vec2::<f32>()?, &[[-2.0, 2.0], [6.0, 10.0]]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn affine(&self, mul: f64, add: f64) -> Result<Self> {
-        if self.elem_count() == 0 {
-            return Ok(self.clone());
-        }
-        let storage = self.storage().affine(self.layout(), mul, add)?;
-        Ok(from_storage(storage, self.shape()))
-    }
-
-    /// Applies the Exponential Linear Unit (ELU) function on each element of the input tensor.
-    pub fn elu(&self, alpha: f64) -> Result<Self> {
-        if self.elem_count() == 0 {
-            return Ok(self.clone());
-        }
-        let storage = self.storage().elu(self.layout(), alpha)?;
-        Ok(from_storage(storage, self.shape()))
-    }
-
-    /// Raise the tensor to some float exponent `e`.
-    pub fn powf(&self, e: f64) -> Result<Self> {
-        if self.elem_count() == 0 {
-            return Ok(self.clone());
-        }
-        let storage = self.storage().powf(self.layout(), e)?;
-        Ok(from_storage(storage, self.shape()))
-    }
-
-    pub(crate) fn check_dim(&self, dim: usize, op: &'static str) -> Result<()> {
-        if dim >= self.dims().len() {
-            Err(Error::DimOutOfRange {
-                shape: self.shape().clone(),
-                dim: dim as i32,
-                op,
-            }
-            .bt())?
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Split a tensor into the specified number of chunks, this may return less chunks than
-    /// specified.
-    pub fn chunk<D: Dim>(&self, chunks: usize, dim: D) -> Result<Vec<Self>> {
-        let dim = dim.to_index(self.shape(), "chunk")?;
-        let size = self.dim(dim)?;
-        if size < chunks {
-            (0..size).map(|i| self.narrow(dim, i, 1)).collect()
-        } else {
-            let chunk_size = size / chunks;
-            let cnt_additional = size % chunks;
-            let mut tensors = vec![];
-            let mut sum_chunk_size = 0;
-            for i in 0..chunks {
-                let chunk_size = if i < cnt_additional {
-                    chunk_size + 1
-                } else {
-                    chunk_size
-                };
-                let tensor = self.narrow(dim, sum_chunk_size, chunk_size)?;
-                tensors.push(tensor);
-                sum_chunk_size += chunk_size
-            }
-            Ok(tensors)
-        }
     }
 
     /// Returns a new tensor that is a narrowed version of the input, the dimension `dim`
@@ -792,203 +776,6 @@ impl Tensor {
         }
     }
 
-    fn squeeze_dims(self, dims: &[usize]) -> Result<Self> {
-        match dims {
-            [] => Ok(self),
-            [i] => self.squeeze(*i),
-            dims => {
-                let dims = self
-                    .dims()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(dim_idx, &v)| {
-                        if dims.contains(&dim_idx) {
-                            None
-                        } else {
-                            Some(v)
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                self.reshape(dims)
-            }
-        }
-    }
-
-    fn reduce_impl<D: Dim>(&self, dim: D, keepdim: bool, op: ReduceOp) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), op.name())?;
-        let storage = self.storage().reduce(op, self.layout(), &[dim])?;
-        let mut dims = self.dims().to_vec();
-        dims[dim] = 1;
-        let res = from_storage(storage, dims);
-        if keepdim {
-            Ok(res)
-        } else {
-            res.squeeze_dims(&[dim])
-        }
-    }
-
-    fn sum_impl<D: Dims>(&self, sum_dims: D, keepdim: bool) -> Result<Self> {
-        let sum_dims = sum_dims.to_indexes(self.shape(), "sum")?;
-        let storage = self
-            .storage()
-            .reduce(ReduceOp::Sum, self.layout(), &sum_dims)?;
-        let mut dims = self.dims().to_vec();
-        for &sum_dim in sum_dims.iter() {
-            dims[sum_dim] = 1
-        }
-        let sum = from_storage(storage, dims);
-        if keepdim {
-            Ok(sum)
-        } else {
-            sum.squeeze_dims(&sum_dims)
-        }
-    }
-
-    /// Roll the tensor input along the given dimension.
-    /// Elements that are shifted beyond the last position are re-introduced at the first position.
-    ///
-    /// ```rust
-    /// # use tensor::{Tensor, Device};
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let tensor = tensor.roll(1, 0)?;
-    /// assert_eq!(tensor.to_vec2::<f32>()?, &[[4., 5.], [0., 1.], [2., 3.]]);
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let tensor = tensor.roll(-1, 0)?;
-    /// assert_eq!(tensor.to_vec2::<f32>()?, &[[2., 3.], [4., 5.], [0., 1.]]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn roll<D>(&self, shift: i32, dim: D) -> Result<Self>
-    where
-        D: Dim + Clone,
-    {
-        let dim = dim.to_index(self.shape(), "roll")?;
-        let dim_size = self.dim(dim)?;
-        let shift = shift.rem_euclid(dim_size as i32) as usize;
-        if shift == 0 {
-            Ok(self.clone())
-        } else {
-            let a = self.narrow(dim, 0, dim_size - shift)?;
-            let b = self.narrow(dim, dim_size - shift, shift)?;
-            Tensor::cat(&[&b, &a], dim)
-        }
-    }
-
-    /// Returns the sum of all elements in the input tensor. The sum is performed over all the
-    /// input dimensions.
-    ///
-    /// The resulting tensor has a shape that is similar to the shape of the input tensor, except
-    /// that the number of elements for each dimension index in `sum_dims` is 1.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let a = Tensor::new(&[[0f32, 1.], [2., 3.]], &Device::Cpu)?;
-    /// let s = a.sum_keepdim(0)?;
-    /// assert_eq!(s.to_vec2::<f32>()?, &[[2., 4.]]);
-    /// let s = a.sum_keepdim(1)?;
-    /// assert_eq!(s.to_vec2::<f32>()?, &[[1.], [5.]]);
-    /// let s = a.sum_keepdim((0, 1))?;
-    /// assert_eq!(s.to_vec2::<f32>()?, &[[6.]]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn sum_keepdim<D: Dims>(&self, sum_dims: D) -> Result<Self> {
-        self.sum_impl(sum_dims, true)
-    }
-
-    /// Returns the sum of all elements in the input tensor. The sum is performed over all the
-    /// input dimensions and compared to `sum_keepdim` these dimensions are squeezed rather than
-    /// kept.
-    pub fn sum<D: Dims>(&self, sum_dims: D) -> Result<Self> {
-        self.sum_impl(sum_dims, false)
-    }
-
-    /// Returns the mean of all elements in the input tensor. The mean is performed over all the
-    /// input dimensions.
-    ///
-    /// The resulting tensor has a shape that is similar to the shape of the input tensor, except
-    /// that the number of elements for each dimension index in `mean_dims` is 1.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let a = Tensor::new(&[[0f32, 1.], [2., 3.]], &Device::Cpu)?;
-    /// let s = a.mean_keepdim(0)?;
-    /// assert_eq!(s.to_vec2::<f32>()?, &[[1., 2.]]);
-    /// let s = a.mean_keepdim(1)?;
-    /// assert_eq!(s.to_vec2::<f32>()?, &[[0.5], [2.5]]);
-    /// let s = a.mean_keepdim((0, 1))?;
-    /// assert_eq!(s.to_vec2::<f32>()?, &[[1.5]]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn mean_keepdim<D: Dims>(&self, mean_dims: D) -> Result<Self> {
-        let mean_dims = mean_dims.to_indexes(self.shape(), "mean-keepdim")?;
-        let reduced_dim: usize = mean_dims.iter().map(|i| self.dims()[*i]).product();
-        let scale = 1f64 / (reduced_dim as f64);
-        self.sum_impl(mean_dims, true)? * scale
-    }
-
-    /// Returns the mean of all elements in the input tensor. The mean is performed over all the
-    /// input dimensions and compared to `mean_keepdim` these dimensions are squeezed rather than
-    /// kept.
-    pub fn mean<D: Dims>(&self, mean_dims: D) -> Result<Self> {
-        let mean_dims = mean_dims.to_indexes(self.shape(), "mean")?;
-        let reduced_dim: usize = mean_dims.iter().map(|i| self.dims()[*i]).product();
-        let scale = 1f64 / (reduced_dim as f64);
-        self.sum_impl(mean_dims, false)? * scale
-    }
-
-    /// Returns the unbiased variance over the selected dimension.
-    pub fn var_keepdim<D: Dim>(&self, dim: D) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), "var")?;
-        let mean = self.mean_keepdim(dim)?;
-        let squares = self.broadcast_sub(&mean)?.sqr()?;
-        squares.sum_impl(dim, true)? / (self.dim(dim)? - 1) as f64
-    }
-
-    /// Returns the unbiased variance over the selected dimension.
-    pub fn var<D: Dim>(&self, dim: D) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), "var")?;
-        self.var_keepdim(dim)?.squeeze(dim)
-    }
-
-    /// Gathers the maximum value across the selected dimension. The resulting shape has the same
-    /// number of dimensions as the original tensor and the select dimension has a single element.
-    pub fn max_keepdim<D: Dim>(&self, dim: D) -> Result<Self> {
-        self.reduce_impl(dim, true, ReduceOp::Max)
-    }
-
-    /// Similar to `max_keepdim` but the target dimension is squeezed.
-    pub fn max<D: Dim>(&self, dim: D) -> Result<Self> {
-        self.reduce_impl(dim, false, ReduceOp::Max)
-    }
-
-    /// Gathers the minimum value across the selected dimension. The resulting shape has the same
-    /// number of dimensions as the original tensor and the select dimension has a single element.
-    pub fn min_keepdim<D: Dim>(&self, dim: D) -> Result<Self> {
-        self.reduce_impl(dim, true, ReduceOp::Min)
-    }
-
-    /// Similar to `min_keepdim` but the target dimension is squeezed.
-    pub fn min<D: Dim>(&self, dim: D) -> Result<Self> {
-        self.reduce_impl(dim, false, ReduceOp::Min)
-    }
-
-    pub fn argmax_keepdim<D: Dim>(&self, dim: D) -> Result<Self> {
-        self.reduce_impl(dim, true, ReduceOp::ArgMax)
-    }
-
-    /// Similar to `argmax_keepdim` but the target dimension is squeezed.
-    pub fn argmax<D: Dim>(&self, dim: D) -> Result<Self> {
-        self.reduce_impl(dim, false, ReduceOp::ArgMax)
-    }
-
-    pub fn argmin_keepdim<D: Dim>(&self, dim: D) -> Result<Self> {
-        self.reduce_impl(dim, true, ReduceOp::ArgMin)
-    }
-
-    /// Similar to `argmin_keepdim` but the target dimension is squeezed.
-    pub fn argmin<D: Dim>(&self, dim: D) -> Result<Self> {
-        self.reduce_impl(dim, false, ReduceOp::ArgMin)
-    }
-
     /// Element-wise comparison between two tensors, e.g. equality, greater than, ... The actual
     /// comparison operation is specified by the `op` argument.
     ///
@@ -1005,7 +792,7 @@ impl Tensor {
         let storage = self
             .storage()
             .cmp(op, &rhs.storage(), self.layout(), rhs.layout())?;
-        Ok(from_storage(storage, shape.dims()))
+        Ok(Tensor::of_storage(storage, shape.dims()))
     }
 
     /// Element-wise equality.
@@ -1045,279 +832,6 @@ impl Tensor {
     /// Clamp the tensor values to be between `min` and `max`.
     pub fn clamp<T1: TensorOrScalar, T2: TensorOrScalar>(&self, min: T1, max: T2) -> Result<Self> {
         self.maximum(min)?.minimum(max)
-    }
-
-    /// Interpolate the input tensor to the `target_size` size, taking the value of the nearest element.
-    ///
-    /// The input tensor should have three dimensions, `(batch, channels, l)`, the returned
-    /// tensor also has three dimensions, `(batch, channels, target_size)`.
-    pub fn interpolate1d(&self, target_size: usize) -> Result<Self> {
-        let (n, c, _l) = self.dims3()?;
-        let storage = self
-            .storage()
-            .upsample_nearest1d(self.layout(), target_size)?;
-        Ok(from_storage(storage, (n, c, target_size)))
-    }
-
-    /// Alias for `interpolate1d`.
-    pub fn upsample_nearest1d(&self, target_size: usize) -> Result<Self> {
-        self.interpolate1d(target_size)
-    }
-
-    /// Interpolate the input tensor to the `(target_h, target_w)` size, taking the value of the
-    /// nearest element.
-    ///
-    /// The input tensor should have four dimensions, `(batch, channels, h, w)`, the returned
-    /// tensor also has four dimensions, `(batch, channels, target_h, target_w)`.
-    pub fn interpolate2d(&self, target_h: usize, target_w: usize) -> Result<Self> {
-        let (n, c, _h, _w) = self.dims4()?;
-        let storage = self
-            .storage()
-            .upsample_nearest2d(self.layout(), target_h, target_w)?;
-        Ok(from_storage(storage, (n, c, target_h, target_w)))
-    }
-
-    /// Alias for `interpolate2d`.
-    pub fn upsample_nearest2d(&self, target_h: usize, target_w: usize) -> Result<Self> {
-        self.interpolate2d(target_h, target_w)
-    }
-
-    /// Bilinear interpolation to resize the input tensor to the specified size.
-    ///
-    /// The input tensor should have four dimensions: `(batch, channels, h, w)`.
-    /// The returned tensor also has four dimensions: `(batch, channels, target_h, target_w)`.
-    ///
-    /// # Arguments
-    ///
-    /// * `target_h` - Target height
-    /// * `target_w` - Target width
-    /// * `align_corners` - If true, corner pixels are aligned. If false (default),
-    ///   pixels are treated as areas (matches PyTorch default behavior).
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// # fn main() -> tensor::Result<()> {
-    /// let t = Tensor::arange(0f32, 16f32, &Device::Cpu)?.reshape((1, 1, 4, 4))?;
-    /// let upsampled = t.upsample_bilinear2d(8, 8, false)?;
-    /// assert_eq!(upsampled.dims(), &[1, 1, 8, 8]);
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn upsample_bilinear2d(
-        &self,
-        target_h: usize,
-        target_w: usize,
-        align_corners: bool,
-    ) -> Result<Self> {
-        let (n, c, _h, _w) = self.dims4()?;
-        // Pass None for scale factors (size mode)
-        let storage = self.storage().upsample_bilinear2d(
-            self.layout(),
-            target_h,
-            target_w,
-            align_corners,
-            None,
-            None,
-        )?;
-        Ok(from_storage(storage, (n, c, target_h, target_w)))
-    }
-
-    /// Bilinear interpolation using scale factors.
-    ///
-    /// Similar to `upsample_bilinear2d` but uses scale factors instead of absolute sizes.
-    /// This matches PyTorch's `interpolate(scale_factor=...)` behavior.
-    ///
-    /// # Arguments
-    ///
-    /// * `scale_h` - Height scaling factor
-    /// * `scale_w` - Width scaling factor
-    /// * `align_corners` - If true, corner pixels are aligned
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// # fn main() -> tensor::Result<()> {
-    /// let t = Tensor::arange(0f32, 16f32, &Device::Cpu)?.reshape((1, 1, 4, 4))?;
-    /// // Scale by 2x in both dimensions
-    /// let upsampled = t.upsample_bilinear2d_with_scale(2.0, 2.0, false)?;
-    /// assert_eq!(upsampled.dims(), &[1, 1, 8, 8]);
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn upsample_bilinear2d_with_scale(
-        &self,
-        scale_h: f64,
-        scale_w: f64,
-        align_corners: bool,
-    ) -> Result<Self> {
-        let (n, c, height_in, width_in) = self.dims4()?;
-
-        // Calculate output size (floor, matching PyTorch)
-        let height_out = (height_in as f64 * scale_h).floor() as usize;
-        let width_out = (width_in as f64 * scale_w).floor() as usize;
-
-        // Early return if size unchanged
-        if height_in == height_out && width_in == width_out {
-            return Ok(self.clone());
-        }
-
-        // Pass original scale factors (scale_factor mode)
-        // This ensures PyTorch-compatible scale calculation
-        let storage = self.storage().upsample_bilinear2d(
-            self.layout(),
-            height_out,
-            width_out,
-            align_corners,
-            Some(scale_h),
-            Some(scale_w),
-        )?;
-        Ok(from_storage(storage, (n, c, height_out, width_out)))
-    }
-
-    /// 2D average pooling over an input tensor with multiple channels.
-    ///
-    /// The input tensor should have four dimensions, `(batch, channels, h, w)`, the returned
-    /// tensor also has four dimensions, `(batch, channels, h', w')`. The pooling is performed on
-    /// the two last dimensions using a kernel of size `sz`. The returned element is the average
-    /// value over the kernel window.
-    pub fn avg_pool2d<T: crate::ToUsize2>(&self, sz: T) -> Result<Self> {
-        let sz = sz.to_usize2();
-        self.avg_pool2d_with_stride(sz, sz)
-    }
-
-    /// Same as `avg_pool2d` but with a `stride` that can be set to a value different from the
-    /// kernel size.
-    pub fn avg_pool2d_with_stride<T: crate::ToUsize2>(
-        &self,
-        kernel_size: T,
-        stride: T,
-    ) -> Result<Self> {
-        let kernel_size = kernel_size.to_usize2();
-        let stride = stride.to_usize2();
-        let (n, c, h, w) = self.dims4()?;
-        if h < kernel_size.0 || w < kernel_size.1 {
-            bail!("kernel-size {kernel_size:?} is larger than the input size {h},{w}")
-        }
-        // https://pytorch.org/docs/stable/generated/torch.nn.AvgPool2d.html#torch.nn.AvgPool2d
-        let h_out = (h - kernel_size.0) / stride.0 + 1;
-        let w_out = (w - kernel_size.1) / stride.1 + 1;
-        let storage = self
-            .storage()
-            .avg_pool2d(self.layout(), kernel_size, stride)?;
-        Ok(from_storage(storage, (n, c, h_out, w_out)))
-    }
-
-    /// 2D max pooling over an input tensor with multiple channels.
-    ///
-    /// The input tensor should have four dimensions, `(batch, channels, h, w)`, the returned
-    /// tensor also has four dimensions, `(batch, channels, h', w')`. The pooling is performed on
-    /// the two last dimensions using a kernel of size `sz`, the returned element is the maximum
-    /// value over the kernel window.
-    pub fn max_pool2d<T: crate::ToUsize2>(&self, sz: T) -> Result<Self> {
-        let sz = sz.to_usize2();
-        self.max_pool2d_with_stride(sz, sz)
-    }
-
-    /// Same as `max_pool2d` but with a `stride` that can be set to a value different from the
-    /// kernel size.
-    pub fn max_pool2d_with_stride<T: crate::ToUsize2>(
-        &self,
-        kernel_size: T,
-        stride: T,
-    ) -> Result<Self> {
-        let kernel_size = kernel_size.to_usize2();
-        let stride = stride.to_usize2();
-        let (n, c, h, w) = self.dims4()?;
-        if h < kernel_size.0 || w < kernel_size.1 {
-            bail!("kernel-size {kernel_size:?} is larger than the input size {h},{w}")
-        }
-        // https://pytorch.org/docs/stable/generated/torch.nn.MaxPool2d.html#torch.nn.MaxPool2d
-        let h_out = (h - kernel_size.0) / stride.0 + 1;
-        let w_out = (w - kernel_size.1) / stride.1 + 1;
-        let storage = self
-            .storage()
-            .max_pool2d(self.layout(), kernel_size, stride)?;
-        Ok(from_storage(storage, (n, c, h_out, w_out)))
-    }
-
-    /// Computes the dot product of two 1D tensors.
-    ///
-    /// - If inputs are 1D vectors (`[n]`), returns their scalar dot product.
-    /// - Panics if shapes are not compatible
-    /// - Not supported for integer dtypes
-    ///
-    /// # Example (vectors)
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let t1 = Tensor::new(&[1.0, 2.0, 3.0], &Device::Cpu)?;
-    /// let t2 = Tensor::new(&[4.0, 5.0, 6.0], &Device::Cpu)?;
-    /// let res = t1.dot(&t2)?;
-    /// assert_eq!(res.to_scalar::<f64>()?, 32.);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn dot(&self, rhs: &Self) -> Result<Self> {
-        if self.dims().len() != 1 || rhs.dims().len() != 1 {
-            return Err(Error::ShapeMismatchBinaryOp {
-                lhs: self.shape().clone(),
-                rhs: rhs.shape().clone(),
-                op: "dot",
-            });
-        }
-
-        (self * rhs).and_then(|ret| ret.sum_all())
-    }
-
-    /// Computes the **Frobenius norm** (L2 norm of all elements) of the tensor.
-    /// - Output is `sqrt(sum(x^2))`.
-    /// - Always returns a scalar (`[]` shape).
-    ///
-    /// # Example
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let t = Tensor::new(&[[3., 4.], [0., 0.]], &Device::Cpu)?;
-    /// let norm = t.norm()?;
-    /// assert_eq!(norm.to_scalar::<f64>()?, 5.);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn norm(&self) -> Result<Self> {
-        if self.dtype().is_int() {
-            bail!("norm not supported for integer dtypes");
-        }
-
-        self.sqr().and_then(|x| x.sum_all()).and_then(|x| x.sqrt())
-    }
-
-    /// Performs strict matrix-vector multiplication (`[m, n] * [n] = [m]`).
-    ///
-    /// - If `self` is a matrix (`[m, n]`) and `rhs` is a vector (`[n]`), returns a vector (`[m]`).
-    /// - **No broadcasting**: Panics if `self` is not 2D or if `rhs` is not 1D with matching size.
-    ///
-    /// # Example
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let mat = Tensor::new(&[[1., 2., 3.], [4., 5., 6.]], &Device::Cpu)?;
-    /// let vec = Tensor::new(&[1., 1., 1.], &Device::Cpu)?;
-    /// let res = mat.mv(&vec)?;
-    /// assert_eq!(res.to_vec1::<f64>()?, [6., 15.]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn mv(&self, rhs: &Self) -> Result<Self> {
-        // Strict shape checks
-        let lhs_dims = self.dims();
-        let rhs_dims = rhs.dims();
-        if lhs_dims.len() != 2 || rhs_dims.len() != 1 || lhs_dims[1] != rhs_dims[0] {
-            return Err(Error::ShapeMismatchBinaryOp {
-                lhs: self.shape().clone(),
-                rhs: rhs.shape().clone(),
-                op: "mv",
-            });
-        }
-
-        // Direct matmul after ensuring rhs is column vector
-        self.matmul(&rhs.unsqueeze(1)?)?.squeeze(1)
     }
 
     /// Returns the matrix-multiplication of the input tensor with the other provided tensor.
@@ -1368,7 +882,7 @@ impl Tensor {
             }
 
             let storage = self.device().zeros(&c_shape, self.dtype())?;
-            return Ok(from_storage(storage, c_shape));
+            return Ok(Tensor::of_storage(storage, c_shape));
         }
 
         let storage = self.storage().matmul(
@@ -1377,367 +891,63 @@ impl Tensor {
             self.layout(),
             rhs.layout(),
         )?;
-        Ok(from_storage(storage, c_shape))
+        Ok(Tensor::of_storage(storage, c_shape))
     }
 
-    /// Matrix-multiplication with broadcasting support.
+    /// Intended to be use by the trait `.i()`
     ///
-    /// Compared to `matmul` the two matrixes are allowed to have different dimensions as long as
-    /// they are compatible for broadcast. E.g. if `self` has shape `(j, 1, n, k)` and `rhs` has
-    /// shape `(l, k, m)`, the output will have shape `(j, l, n, m)`.
-    pub fn broadcast_matmul(&self, rhs: &Self) -> Result<Self> {
-        let lhs = self;
-        let (l_shape, r_shape) = lhs.shape().broadcast_shape_matmul(rhs.shape())?;
-        let l_broadcast = l_shape != *lhs.shape();
-        let r_broadcast = r_shape != *rhs.shape();
-        // TODO: Avoid concretising the broadcasted matrixes via contiguous.
-        match (l_broadcast, r_broadcast) {
-            (true, true) => lhs
-                .broadcast_as(&l_shape)?
-                .contiguous()?
-                .matmul(&rhs.broadcast_as(&r_shape)?.contiguous()?),
-            // A rank-2 rhs is only broadcast over the batch dimensions, so the whole product is
-            // a single 2D matmul once the leading dims of lhs are folded into its row dimension.
-            // Broadcasting the rhs instead would copy it `batch` times -- for an lm_head that is
-            // the entire vocabulary matrix, per call. The fold is a view only when lhs is
-            // contiguous.
-            (false, true) if rhs.rank() == 2 && lhs.is_contiguous() => {
-                let (lhs_dims, rhs_dims) = (lhs.dims(), rhs.dims());
-                let (m, k) = (lhs_dims[lhs.rank() - 2], lhs_dims[lhs.rank() - 1]);
-                let n = rhs_dims[1];
-                let batch: usize = lhs_dims[..lhs.rank() - 2].iter().product();
-                let mut out_dims = lhs_dims.to_vec();
-                out_dims.pop();
-                out_dims.push(n);
-                lhs.reshape((batch * m, k))?.matmul(rhs)?.reshape(out_dims)
-            }
-            (false, true) => lhs.matmul(&rhs.broadcast_as(&r_shape)?.contiguous()?),
-            (true, false) => lhs.broadcast_as(&l_shape)?.contiguous()?.matmul(rhs),
-            (false, false) => lhs.matmul(rhs),
-        }
-    }
-
-    /// Returns a tensor with the same shape as the input tensor, the values are taken from
-    /// `on_true` if the input tensor value is not zero, and `on_false` at the positions where the
-    /// input tensor is equal to zero.
-    pub fn where_cond(&self, on_true: &Self, on_false: &Self) -> Result<Self> {
-        let _shap = self.same_shape_binary_op(on_true, "where_cond")?;
-        let shape = self.same_shape_binary_op(on_false, "where_cond")?;
-        let storage = self.storage().where_cond(
-            self.layout(),
-            &on_true.storage(),
-            on_true.layout(),
-            &on_false.storage(),
-            on_false.layout(),
-        )?;
-        Ok(from_storage(storage, shape))
-    }
-
-    /// Returns a tensor with the values from the `self` tensor at the index corresponding to the
-    /// values hold in the `ids` tensor.
+    /// ```
+    /// # use tensor::{Tensor, DType, Device, IndexOp};
+    /// let a = Tensor::zeros((2, 3), DType::F32, &Device::Cpu)?;
     ///
-    /// # Arguments
+    /// let c = a.i(0..1)?;
+    /// assert_eq!(c.shape().dims(), &[1, 3]);
     ///
-    /// * `self` - A tensor with dimensions `v, h`.
-    /// * `ids` - A tensor with dimensions `s` and with integer values between 0 and v (exclusive).
+    /// let c = a.i(0)?;
+    /// assert_eq!(c.shape().dims(), &[3]);
     ///
-    /// The resulting tensor has dimensions `s, h`. `s` is called the sequence length, `v` the
-    /// vocabulary size, and `h` the hidden size.
+    /// let c = a.i((.., ..2) )?;
+    /// assert_eq!(c.shape().dims(), &[2, 2]);
     ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let values = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let ids = Tensor::new(&[2u32, 1u32, 2u32], &Device::Cpu)?;
-    /// let emb = values.embedding(&ids)?;
-    /// assert_eq!(emb.to_vec2::<f32>()?, &[[4., 5.], [2., 3.], [4., 5.]]);
+    /// let c = a.i((.., ..=2))?;
+    /// assert_eq!(c.shape().dims(), &[2, 3]);
+    ///
     /// # Ok::<(), tensor::Error>(())
     /// ```
-    pub fn embedding(&self, ids: &Self) -> Result<Self> {
-        if self.rank() != 2 || ids.rank() != 1 {
-            Err(Error::ShapeMismatchBinaryOp {
-                lhs: self.shape().clone(),
-                rhs: ids.shape().clone(),
-                op: "embedding",
-            }
-            .bt())?
-        }
-        self.index_select(ids, 0)
-    }
-
-    fn scatter_checks(&self, indexes: &Self, source: &Self, dim: usize) -> Result<()> {
-        let source_dims = source.dims();
-        let self_dims = self.dims();
-        let mismatch = if source_dims.len() != self_dims.len() {
-            true
-        } else {
-            let mut mismatch = false;
-            for (i, (&d1, &d2)) in self_dims.iter().zip(source_dims.iter()).enumerate() {
-                if i != dim && d1 != d2 {
-                    mismatch = true;
-                    break;
+    pub(crate) fn index(&self, indexers: &[TensorIndexer]) -> Result<Self> {
+        let mut x = self.clone();
+        let dims = self.shape().dims();
+        let mut current_dim = 0;
+        for (i, indexer) in indexers.iter().enumerate() {
+            x = match indexer {
+                TensorIndexer::Select(n) => x.narrow(current_dim, *n, 1)?.squeeze(current_dim)?,
+                TensorIndexer::Narrow(left_bound, right_bound) => {
+                    let start = match left_bound {
+                        Bound::Included(n) => *n,
+                        Bound::Excluded(n) => *n + 1,
+                        Bound::Unbounded => 0,
+                    };
+                    let stop = match right_bound {
+                        Bound::Included(n) => *n + 1,
+                        Bound::Excluded(n) => *n,
+                        Bound::Unbounded => dims[i],
+                    };
+                    let out = x.narrow(current_dim, start, stop.saturating_sub(start))?;
+                    current_dim += 1;
+                    out
                 }
-            }
-            mismatch
-        };
-        if mismatch {
-            Err(Error::ShapeMismatchBinaryOp {
-                op: "scatter (self, src)",
-                lhs: self.shape().clone(),
-                rhs: source.shape().clone(),
-            }
-            .bt())?
-        }
-        if indexes.dims() != source.dims() {
-            Err(Error::ShapeMismatchBinaryOp {
-                op: "scatter (indexes, src)",
-                lhs: indexes.shape().clone(),
-                rhs: source.shape().clone(),
-            }
-            .bt())?
-        }
-        Ok(())
-    }
-
-    pub fn scatter<D: Dim>(&self, indexes: &Self, source: &Self, dim: D) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), "scatter")?;
-        self.scatter_checks(indexes, source, dim)?;
-        let shape = self.shape();
-        // SAFETY: `copy_strided_src` below writes every element of the storage, which has the
-        // element count of the tensor it copies, before the storage is read.
-        let mut storage = unsafe { self.device().alloc_uninit(shape, self.dtype())? };
-        self.storage()
-            .copy_strided_src(&mut storage, 0, self.layout())?;
-        let layout = Layout::contiguous(shape);
-        storage.scatter_set(
-            &layout,
-            &indexes.storage(),
-            indexes.layout(),
-            &source.storage(),
-            source.layout(),
-            dim,
-        )?;
-        Ok(from_storage(storage, self.shape()))
-    }
-
-    pub fn scatter_set<D: Dim>(&self, indexes: &Self, source: &Self, dim: D) -> Result<()> {
-        if self.same_storage(source) {
-            crate::bail!("cannot use scatter_set when self and src share their storage")
-        }
-        if self.same_storage(indexes) {
-            crate::bail!("cannot use scatter_set when self and indexes share their storage")
-        }
-        let dim = dim.to_index(self.shape(), "scatter-set")?;
-        self.scatter_checks(indexes, source, dim)?;
-        self.storage_mut().scatter_set(
-            self.layout(),
-            &indexes.storage(),
-            indexes.layout(),
-            &source.storage(),
-            source.layout(),
-            dim,
-        )?;
-        Ok(())
-    }
-
-    pub fn scatter_add<D: Dim>(&self, indexes: &Self, source: &Self, dim: D) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), "scatter-add")?;
-        self.scatter_checks(indexes, source, dim)?;
-        let shape = self.shape();
-        // SAFETY: `copy_strided_src` below writes every element of the storage, which has the
-        // element count of the tensor it copies, before the storage is read.
-        let mut storage = unsafe { self.device().alloc_uninit(shape, self.dtype())? };
-        self.storage()
-            .copy_strided_src(&mut storage, 0, self.layout())?;
-        let layout = Layout::contiguous(shape);
-        storage.scatter_add_set(
-            &layout,
-            &indexes.storage(),
-            indexes.layout(),
-            &source.storage(),
-            source.layout(),
-            dim,
-        )?;
-        Ok(from_storage(storage, self.shape()))
-    }
-
-    pub fn scatter_add_set<D: Dim>(&self, indexes: &Self, source: &Self, dim: D) -> Result<()> {
-        if self.same_storage(source) {
-            crate::bail!("cannot use scatter_add_set when self and src share their storage")
-        }
-        if self.same_storage(indexes) {
-            crate::bail!("cannot use scatter_add_set when self and indexes share their storage")
-        }
-        let dim = dim.to_index(self.shape(), "scatter-add-set")?;
-        self.scatter_checks(indexes, source, dim)?;
-        self.storage_mut().scatter_add_set(
-            self.layout(),
-            &indexes.storage(),
-            indexes.layout(),
-            &source.storage(),
-            source.layout(),
-            dim,
-        )?;
-        Ok(())
-    }
-
-    /// Embeds the values of the `src` tensor into the `self` tensor on the specified dimension.
-    pub fn slice_scatter<D: Dim>(&self, src: &Self, dim: D, start: usize) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), "slice-scatter")?;
-        if dim == 0 {
-            self.slice_scatter0(src, start)
-        } else {
-            // TODO: Maybe we want to add a more efficient implementation at some point.
-            self.transpose(0, dim)?
-                .slice_scatter0(&src.transpose(0, dim)?, start)?
-                .transpose(0, dim)
-        }
-    }
-
-    /// Embeds the values of the `src` tensor into the `self` tensor on the first dimension.
-    pub fn slice_scatter0(&self, src: &Self, start: usize) -> Result<Self> {
-        if self.dtype() != src.dtype() {
-            Err(Error::DTypeMismatchBinaryOp {
-                lhs: self.dtype(),
-                rhs: src.dtype(),
-                op: "slice-scatter",
-            }
-            .bt())?
-        }
-        if !self.device().same_device(src.device()) {
-            Err(Error::DeviceMismatchBinaryOp {
-                lhs: self.device().location(),
-                rhs: src.device().location(),
-                op: "slice-scatter",
-            }
-            .bt())?
-        }
-        if self.rank() != src.rank() {
-            Err(Error::UnexpectedNumberOfDims {
-                expected: self.rank(),
-                got: src.rank(),
-                shape: src.shape().clone(),
-            }
-            .bt())?
-        }
-        let shape_ok =
-            self.dims()
-                .iter()
-                .zip(src.dims().iter())
-                .enumerate()
-                .all(|(dim_idx, (&d1, &d2))| {
-                    if 0 == dim_idx {
-                        d2 + start <= d1
-                    } else {
-                        d1 == d2
+                TensorIndexer::IndexSelect(indexes) => {
+                    if indexes.rank() != 1 {
+                        crate::bail!("multi-dimensional tensor indexing is not supported")
                     }
-                });
-        if !shape_ok {
-            Err(Error::ShapeMismatchBinaryOp {
-                op: "slice-scatter (self, src)",
-                lhs: self.shape().clone(),
-                rhs: src.shape().clone(),
-            }
-            .bt())?
-        }
-        // SAFETY: `copy_strided_src` below writes every element of the storage, which has the
-        // element count of the tensor it copies, before the storage is read.
-        let mut storage = unsafe { self.device().alloc_uninit(self.shape(), self.dtype())? };
-        self.storage()
-            .copy_strided_src(&mut storage, 0, self.layout())?;
-        let offset = start * src.dims()[1..].iter().product::<usize>();
-        src.storage()
-            .copy_strided_src(&mut storage, offset, src.layout())?;
-        Ok(from_storage(storage, self.shape()))
-    }
-
-    /// Accumulate element from `source` at indexes `indexes` and add them to `self`.
-    pub fn index_add<D: Dim>(&self, indexes: &Self, source: &Self, dim: D) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), "index-add")?;
-        let source_dims = source.dims();
-        let self_dims = self.dims();
-        let mismatch = if source_dims.len() != self_dims.len() {
-            true
-        } else {
-            let mut mismatch = false;
-            for (i, (&d1, &d2)) in self_dims.iter().zip(source_dims.iter()).enumerate() {
-                if i != dim && d1 != d2 {
-                    mismatch = true;
-                    break;
+                    let out = x.index_select(&indexes.to_device(x.device())?, current_dim)?;
+                    current_dim += 1;
+                    out
                 }
-            }
-            mismatch
-        };
-        if mismatch {
-            Err(Error::ShapeMismatchBinaryOp {
-                op: "index-add (self, source)",
-                lhs: self.shape().clone(),
-                rhs: source.shape().clone(),
-            }
-            .bt())?
+                TensorIndexer::Err(e) => crate::bail!("indexing error {e:?}"),
+            };
         }
-        // The number of element in indexes must match the dimension on which the add is
-        // performed on the source tensor (and the index values from `indexes` are taken from
-        // the target tensor self)
-        let indexes_len = indexes.dims1()?;
-        if source_dims[dim] != indexes_len {
-            Err(Error::ShapeMismatchBinaryOp {
-                op: "index-add (ids, source))",
-                lhs: indexes.shape().clone(),
-                rhs: source.shape().clone(),
-            }
-            .bt())?
-        }
-        let storage = self.storage().index_add(
-            self.layout(),
-            &indexes.storage(),
-            indexes.layout(),
-            &source.storage(),
-            source.layout(),
-            dim,
-        )?;
-        Ok(from_storage(storage, self.shape()))
-    }
-
-    /// Gather values across the target dimension.
-    ///
-    /// # Arguments
-    ///
-    /// * `self` - The input tensor.
-    /// * `indexes` - The indices of elements to gather, this should have same number of dimensions as `self`
-    ///   and indexes.dims()[d] <= self.dims()[d] for all dimensions d != dim
-    /// * `dim` - the target dimension.
-    ///
-    /// The resulting tensor has the same shape as `indexes` and use values from `self` indexed on
-    /// dimension `dim` by the values in `indexes`.
-    pub fn gather<D: Dim>(&self, indexes: &Self, dim: D) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), "gather")?;
-
-        let self_dims = self.dims();
-        let indexes_dims = indexes.dims();
-        let mismatch = if indexes_dims.len() != self_dims.len() {
-            true
-        } else {
-            let mut mismatch = false;
-            for (i, (&d1, &d2)) in self_dims.iter().zip(indexes_dims.iter()).enumerate() {
-                if i != dim && d1 < d2 {
-                    mismatch = true;
-                    break;
-                }
-            }
-            mismatch
-        };
-        if mismatch {
-            Err(Error::ShapeMismatchBinaryOp {
-                op: "gather",
-                lhs: self.shape().clone(),
-                rhs: indexes.shape().clone(),
-            }
-            .bt())?
-        }
-        let storage =
-            self.storage()
-                .gather(self.layout(), &indexes.storage(), indexes.layout(), dim)?;
-        Ok(from_storage(storage, indexes.shape()))
+        Ok(x)
     }
 
     /// Select values for the input tensor at the target indexes across the specified dimension.
@@ -1766,21 +976,13 @@ impl Tensor {
         )?;
         let mut dims = self.dims().to_vec();
         dims[dim] = indexes_len;
-        Ok(from_storage(storage, dims))
+        Ok(Tensor::of_storage(storage, dims))
     }
 
     /// Returns an iterator over position of the elements in the storage when ranging over the
     /// index tuples in lexicographic order.
     pub fn strided_index(&self) -> crate::StridedIndex<'_> {
         self.layout.strided_index()
-    }
-
-    /// Similar to `strided_index` but returns the position of the start of each contiguous block
-    /// as well as the length of the contiguous blocks. For a contiguous tensor, the index iterator
-    /// will only return the start offset and the size would be the number of elements in the
-    /// tensor.
-    pub fn strided_blocks(&self) -> crate::StridedBlocks<'_> {
-        self.layout.strided_blocks()
     }
 
     /// Returns the data contained in a 1D tensor as a vector of scalar values.
@@ -1794,7 +996,7 @@ impl Tensor {
             .bt())?
         }
         let from_cpu_storage = |cpu_storage: &crate::CpuStorage| {
-            let data = S::cpu_storage_as_slice(cpu_storage)?;
+            let data = cpu_storage.as_slice::<S>()?;
             let data = match self.layout.contiguous_offsets() {
                 Some((o1, o2)) => data[o1..o2].to_vec(),
                 None => self.strided_index().map(|i| data[i]).collect(),
@@ -1811,7 +1013,7 @@ impl Tensor {
     pub fn to_vec2<S: crate::WithDType>(&self) -> Result<Vec<Vec<S>>> {
         let (dim1, dim2) = self.dims2()?;
         let from_cpu_storage = |cpu_storage: &crate::CpuStorage| {
-            let data = S::cpu_storage_as_slice(cpu_storage)?;
+            let data = cpu_storage.as_slice::<S>()?;
             let mut rows = vec![];
             match self.layout.contiguous_offsets() {
                 Some((o1, o2)) => {
@@ -1841,51 +1043,6 @@ impl Tensor {
         }
     }
 
-    /// Returns the data contained in a 3D tensor.
-    pub fn to_vec3<S: crate::WithDType>(&self) -> Result<Vec<Vec<Vec<S>>>> {
-        let (dim1, dim2, dim3) = self.dims3()?;
-        let from_cpu_storage = |cpu_storage: &crate::CpuStorage| {
-            let data = S::cpu_storage_as_slice(cpu_storage)?;
-            let mut top_rows = vec![];
-            match self.layout.contiguous_offsets() {
-                Some((o1, o2)) => {
-                    let data = &data[o1..o2];
-                    let dim23 = dim2 * dim3;
-                    for idx1 in 0..dim1 {
-                        let data = &data[idx1 * dim23..(idx1 + 1) * dim23];
-                        let mut rows = vec![];
-                        for idx2 in 0..dim2 {
-                            rows.push(data[idx2 * dim3..(idx2 + 1) * dim3].to_vec())
-                        }
-                        top_rows.push(rows);
-                    }
-                }
-                None => {
-                    let mut src_index = self.strided_index();
-                    for _idx in 0..dim1 {
-                        let mut rows = vec![];
-                        for _jdx in 0..dim2 {
-                            #[expect(
-                                clippy::unwrap_used,
-                                reason = "the strided index yields one offset per element, \
-                                          `dim1 * dim2 * dim3` of them"
-                            )]
-                            let row = (0..dim3).map(|_| data[src_index.next().unwrap()]).collect();
-                            rows.push(row)
-                        }
-                        top_rows.push(rows);
-                    }
-                    assert!(src_index.next().is_none());
-                }
-            }
-            Ok(top_rows)
-        };
-        match &*self.storage() {
-            Storage::Cpu(storage) => from_cpu_storage(storage),
-            Storage::Backend(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
-        }
-    }
-
     /// The dtype for the elements stored in the input tensor.
     pub fn dtype(&self) -> DType {
         self.dtype
@@ -1904,12 +1061,6 @@ impl Tensor {
     /// The dimension size for this tensor on each axis.
     pub fn dims(&self) -> &[usize] {
         self.shape().dims()
-    }
-
-    /// The dimension size for a specified dimension index.
-    pub fn dim<D: Dim>(&self, dim: D) -> Result<usize> {
-        let dim = dim.to_index(self.shape(), "dim")?;
-        Ok(self.dims()[dim])
     }
 
     /// The layout of the input tensor, this stores both the shape of the tensor as well as the
@@ -1935,182 +1086,6 @@ impl Tensor {
     /// The unique identifier for this tensor.
     pub fn id(&self) -> TensorId {
         self.id
-    }
-
-    /// Computes the max of all the elements in this tensor and returns a tensor holding this
-    /// scalar with zero dimensions.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let tensor = tensor.max_all()?;
-    /// assert_eq!(tensor.to_scalar::<f32>()?, 5.);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn max_all(&self) -> Result<Tensor> {
-        if self.rank() == 0 {
-            Ok(self.clone())
-        } else {
-            self.flatten_all()?.max(0)
-        }
-    }
-
-    /// Computes the min of all the elements in this tensor and returns a tensor holding this
-    /// scalar with zero dimensions.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let tensor = tensor.min_all()?;
-    /// assert_eq!(tensor.to_scalar::<f32>()?, 0.);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn min_all(&self) -> Result<Tensor> {
-        if self.rank() == 0 {
-            Ok(self.clone())
-        } else {
-            self.flatten_all()?.min(0)
-        }
-    }
-
-    /// Computes the sum of all the elements in this tensor and returns a tensor holding this
-    /// scalar with zero dimensions.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let tensor = tensor.sum_all()?;
-    /// assert_eq!(tensor.to_scalar::<f32>()?, 15.);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn sum_all(&self) -> Result<Tensor> {
-        let dims: Vec<_> = (0..self.rank()).collect();
-        self.sum(dims)
-    }
-
-    pub fn mean_all(&self) -> Result<Tensor> {
-        self.sum_all()? / self.elem_count() as f64
-    }
-
-    fn flatten_<D1: Dim, D2: Dim>(
-        &self,
-        start_dim: Option<D1>,
-        end_dim: Option<D2>,
-    ) -> Result<Tensor> {
-        if self.rank() == 0 {
-            self.reshape(1)
-        } else {
-            let start_dim = match start_dim {
-                None => 0,
-                Some(dim) => dim.to_index(self.shape(), "flatten")?,
-            };
-            let end_dim = match end_dim {
-                None => self.rank() - 1,
-                Some(dim) => dim.to_index(self.shape(), "flatten")?,
-            };
-            if start_dim < end_dim {
-                let dims = self.dims();
-                let mut dst_dims = dims[..start_dim].to_vec();
-                dst_dims.push(dims[start_dim..end_dim + 1].iter().product::<usize>());
-                if end_dim + 1 < dims.len() {
-                    dst_dims.extend(&dims[end_dim + 1..]);
-                }
-                self.reshape(dst_dims)
-            } else {
-                Ok(self.clone())
-            }
-        }
-    }
-
-    /// Flattens the input tensor on the dimension indexes from `start_dim` to `end_dim` (both
-    /// inclusive).
-    pub fn flatten<D1: Dim, D2: Dim>(&self, start_dim: D1, end_dim: D2) -> Result<Tensor> {
-        self.flatten_(Some(start_dim), Some(end_dim))
-    }
-
-    /// Flattens the input tensor on the dimension indexes from `0` to `end_dim` (inclusive).
-    pub fn flatten_to<D: Dim>(&self, end_dim: D) -> Result<Tensor> {
-        self.flatten_(None::<usize>, Some(end_dim))
-    }
-
-    /// Flattens the input tensor on the dimension indexes from `start_dim` (inclusive) to the last
-    /// dimension.
-    pub fn flatten_from<D: Dim>(&self, start_dim: D) -> Result<Tensor> {
-        self.flatten_(Some(start_dim), None::<usize>)
-    }
-
-    /// Flattens the input tensor by reshaping it into a one dimension tensor.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let tensor = tensor.flatten_all()?;
-    /// assert_eq!(tensor.to_vec1::<f32>()?, &[0., 1., 2., 3., 4., 5.]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn flatten_all(&self) -> Result<Tensor> {
-        self.flatten_(None::<usize>, None::<usize>)
-    }
-
-    /// Returns the sub-tensor fixing the index at `i` on the first dimension.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let t = tensor.get(0)?;
-    /// assert_eq!(t.to_vec1::<f32>()?, &[0., 1.]);
-    /// let t = tensor.get(1)?;
-    /// assert_eq!(t.to_vec1::<f32>()?, &[2., 3.]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn get(&self, i: usize) -> Result<Tensor> {
-        let dims = self.dims();
-        if dims.is_empty() {
-            Ok(self.clone())
-        } else {
-            self.narrow(0, i, 1)?.reshape(&dims[1..])
-        }
-    }
-
-    /// Returns the sub-tensor fixing the index at `index` on the dimension `dim`.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let t = tensor.get_on_dim(1, 0)?;
-    /// assert_eq!(t.to_vec1::<f32>()?, &[0., 2., 4.]);
-    /// let t = tensor.get_on_dim(1, 1)?;
-    /// assert_eq!(t.to_vec1::<f32>()?, &[1., 3., 5.]);
-    /// let t = tensor.get_on_dim(0, 1)?;
-    /// assert_eq!(t.to_vec1::<f32>()?, &[2., 3.]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn get_on_dim<D: Dim>(&self, dim: D, index: usize) -> Result<Tensor> {
-        let dim = dim.to_index(self.shape(), "get_on_dim")?;
-        self.narrow(dim, index, 1)?.squeeze(dim)
-    }
-
-    /// Returns a tensor that is a transposed version of the input, the two last dimensions of the
-    /// input are swapped.
-    ///
-    /// ```rust
-    /// use tensor::{Tensor, Device};
-    /// let tensor = Tensor::new(&[[0f32, 1.], [2., 3.], [4., 5.]], &Device::Cpu)?;
-    /// let tensor = tensor.t()?;
-    /// assert_eq!(tensor.to_vec2::<f32>()?, &[[0.0, 2.0, 4.0], [1.0, 3.0, 5.0]]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn t(&self) -> Result<Tensor> {
-        let rank = self.rank();
-        if rank < 2 {
-            Err(Error::UnexpectedNumberOfDims {
-                expected: 2,
-                got: rank,
-                shape: self.shape().clone(),
-            }
-            .bt())?
-        }
-        self.transpose(rank - 2, rank - 1)
     }
 
     /// Returns a tensor that is a transposed version of the input, the given dimensions are
@@ -2169,11 +1144,6 @@ impl Tensor {
         self.layout.is_contiguous()
     }
 
-    /// Returns true if the data is stored in a Fortran contiguous (aka column major) way.
-    pub fn is_fortran_contiguous(&self) -> bool {
-        self.layout.is_fortran_contiguous()
-    }
-
     /// Compared to clone, this copies the actual storage but may fail because of running out of
     /// memory.
     pub fn copy(&self) -> Result<Tensor> {
@@ -2224,15 +1194,6 @@ impl Tensor {
         Ok(Tensor(Arc::new(tensor_)))
     }
 
-    /// Returns a new tensor duplicating data from the original tensor. New dimensions are inserted
-    /// on the left.
-    pub fn broadcast_left<S: Into<Shape>>(&self, left_shape: S) -> Result<Self> {
-        let left_shape = left_shape.into();
-        let mut dims = left_shape.into_dims();
-        dims.extend(self.dims());
-        self.broadcast_as(dims)
-    }
-
     /// Broadcast the input tensor to the target shape. This returns an error if the input shape is
     /// not compatible with the target shape.
     ///
@@ -2251,11 +1212,6 @@ impl Tensor {
         Ok(Tensor(Arc::new(tensor_)))
     }
 
-    /// An alias for broadcast_as.
-    pub fn expand<S: Into<Shape>>(&self, shape: S) -> Result<Self> {
-        self.broadcast_as(shape)
-    }
-
     /// Casts the input tensor to the target `dtype`.
     ///
     /// ```rust
@@ -2272,7 +1228,7 @@ impl Tensor {
         } else {
             let shape = self.shape();
             let storage = self.storage().to_dtype(self.layout(), dtype)?;
-            Ok(from_storage(storage, shape.clone()))
+            Ok(Tensor::of_storage(storage, shape.clone()))
         }
     }
 
@@ -2311,33 +1267,6 @@ impl Tensor {
             dtype,
         };
         Ok(Tensor(Arc::new(tensor_)))
-    }
-
-    /// Returns a tensor that is in row major order. This is the same as the original tensor if it
-    /// was already contiguous, otherwise a copy is triggered.
-    pub fn contiguous(&self) -> Result<Tensor> {
-        if self.is_contiguous() {
-            Ok(self.clone())
-        } else {
-            let shape = self.shape();
-            // SAFETY: `copy_strided_src` below writes every element of the storage, which has the
-            // element count of the tensor it copies, before the storage is read.
-            let mut storage = unsafe { self.device().alloc_uninit(shape, self.dtype())? };
-            self.storage()
-                .copy_strided_src(&mut storage, 0, self.layout())?;
-            Ok(from_storage(storage, shape.clone()))
-        }
-    }
-
-    /// Returns a tensor that is in row major order. This always makes a copy.
-    pub fn force_contiguous(&self) -> Result<Tensor> {
-        let shape = self.shape();
-        // SAFETY: `copy_strided_src` below writes every element of the storage, which has the
-        // element count of the tensor it copies, before the storage is read.
-        let mut storage = unsafe { self.device().alloc_uninit(shape, self.dtype())? };
-        self.storage()
-            .copy_strided_src(&mut storage, 0, self.layout())?;
-        Ok(from_storage(storage, shape.clone()))
     }
 
     /// Reshape returns a tensor with the target shape provided that the number of elements of the
@@ -2389,7 +1318,7 @@ impl Tensor {
             let mut storage = unsafe { self.device().alloc_uninit(&shape, self.dtype())? };
             self.storage()
                 .copy_strided_src(&mut storage, 0, self.layout())?;
-            Ok(from_storage(storage, shape))
+            Ok(Tensor::of_storage(storage, shape))
         }
     }
 
@@ -2462,315 +1391,16 @@ impl Tensor {
         Ok(Tensor(Arc::new(tensor_)))
     }
 
-    /// Stacks two or more tensors along a particular dimension.
-    ///
-    /// All tensors must have the same rank, and the output has one additional rank
-    ///
-    /// ```rust
-    /// # use tensor::{Tensor, DType, Device};
-    /// let a = Tensor::zeros((2, 3), DType::F32, &Device::Cpu)?;
-    /// let b = Tensor::zeros((2, 3), DType::F32, &Device::Cpu)?;
-    ///
-    /// let c = Tensor::stack(&[&a, &b], 0)?;
-    /// assert_eq!(c.shape().dims(), &[2, 2, 3]);
-    ///
-    /// let c = Tensor::stack(&[&a, &b], 2)?;
-    /// assert_eq!(c.shape().dims(), &[2, 3, 2]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn stack<A: AsRef<Tensor>, D: Dim>(args: &[A], dim: D) -> Result<Self> {
-        if args.is_empty() {
-            Err(Error::OpRequiresAtLeastOneTensor { op: "stack" }.bt())?
-        }
-        let dim = dim.to_index_plus_one(args[0].as_ref().shape(), "stack")?;
-        let args = args
-            .iter()
-            .map(|t| t.as_ref().unsqueeze(dim))
-            .collect::<Result<Vec<_>>>()?;
-        Self::cat(&args, dim)
-    }
-
-    /// Pad the input tensor using 0s along dimension `dim`. This adds `left` elements before the
-    /// input tensor values and `right` elements after.
-    pub fn pad_with_zeros<D: Dim>(&self, dim: D, left: usize, right: usize) -> Result<Self> {
-        if left == 0 && right == 0 {
-            Ok(self.clone())
-        } else if left == 0 {
-            let dim = dim.to_index(self.shape(), "pad_with_zeros")?;
-            let mut dims = self.dims().to_vec();
-            dims[dim] = right;
-            let right = Tensor::zeros(dims.as_slice(), self.dtype, self.device())?;
-            Tensor::cat(&[self, &right], dim)
-        } else if right == 0 {
-            let dim = dim.to_index(self.shape(), "pad_with_zeros")?;
-            let mut dims = self.dims().to_vec();
-            dims[dim] = left;
-            let left = Tensor::zeros(dims.as_slice(), self.dtype, self.device())?;
-            Tensor::cat(&[&left, self], dim)
-        } else {
-            let dim = dim.to_index(self.shape(), "pad_with_zeros")?;
-            let mut dims = self.dims().to_vec();
-            dims[dim] = left;
-            let left = Tensor::zeros(dims.as_slice(), self.dtype, self.device())?;
-            dims[dim] = right;
-            let right = Tensor::zeros(dims.as_slice(), self.dtype, self.device())?;
-            Tensor::cat(&[&left, self, &right], dim)
-        }
-    }
-
-    /// Pad the input tensor using same values along dimension `dim`. This adds `left` elements before the
-    /// input tensor values and `right` elements after.
-    pub fn pad_with_same<D: Dim>(&self, dim: D, left: usize, right: usize) -> Result<Self> {
-        if left == 0 && right == 0 {
-            Ok(self.clone())
-        } else if self.elem_count() == 0 {
-            bail!("cannot use pad_with_same on an empty tensor")
-        } else if left == 0 {
-            let dim = dim.to_index(self.shape(), "pad_with_same")?;
-            let r = self.narrow(dim, self.dim(dim)? - 1, 1)?;
-            let mut v = vec![self];
-            for _ in 0..right {
-                v.push(&r)
-            }
-            Tensor::cat(&v, dim)
-        } else if right == 0 {
-            let dim = dim.to_index(self.shape(), "pad_with_same")?;
-            let l = self.narrow(dim, 0, 1)?;
-            let mut v = vec![];
-            for _ in 0..left {
-                v.push(&l)
-            }
-            v.push(self);
-            Tensor::cat(&v, dim)
-        } else {
-            let dim = dim.to_index(self.shape(), "pad_with_same")?;
-            let l = self.narrow(dim, 0, 1)?;
-            let r = self.narrow(dim, self.dim(dim)? - 1, 1)?;
-            let mut v = vec![];
-            for _ in 0..left {
-                v.push(&l)
-            }
-            v.push(self);
-            for _ in 0..right {
-                v.push(&r)
-            }
-            Tensor::cat(&v, dim)
-        }
-    }
-
-    /// Run the `forward` method of `m` on `self`.
-    pub fn apply<M: crate::Module>(&self, m: &M) -> Result<Self> {
-        m.forward(self)
-    }
-
     /// Acquire read lock on storage and returns guard.
     /// `read_recursive` allows for shared read access.
     pub(crate) fn storage(&self) -> StorageRef<'_> {
         self.storage.read_recursive()
     }
 
-    /// Acquire write lock on storage and returns guard.
-    pub(crate) fn storage_mut(&self) -> StorageMutRef<'_> {
-        self.storage.write()
-    }
-
-    /// The storage used by this tensor locked for writing, together with the layout to use to
-    /// access it.
-    ///
-    /// Every tensor that shares the storage observes what is written through the guard. Any
-    /// operation that reads one of them blocks until the guard is dropped, including on the
-    /// thread that holds it.
-    pub fn storage_mut_and_layout(&self) -> (StorageMutRef<'_>, &Layout) {
-        let storage = self.storage.write();
-        (storage, &self.layout)
-    }
-
     /// The storage used by this tensor, together with the layout to use to access it safely.
     pub fn storage_and_layout(&self) -> (StorageRef<'_>, &Layout) {
         let storage = self.storage.read();
         (storage, &self.layout)
-    }
-
-    /// Unique key for this tensor's storage. Equal keys mean the tensors share the same allocation.
-    #[inline]
-    pub(crate) fn storage_key(&self) -> usize {
-        let lock: &RwLock<Storage> = self.storage.as_ref();
-        std::ptr::from_ref(lock).addr()
-    }
-
-    /// Check if two tensors share the same underlying allocation.
-    #[inline]
-    pub(crate) fn same_storage(&self, rhs: &Self) -> bool {
-        self.storage_key() == rhs.storage_key()
-    }
-
-    /// Normalize a 'relative' axis value: positive values are kept, negative
-    /// values means counting the dimensions from the back.
-    pub fn normalize_axis(&self, axis: i64) -> Result<usize> {
-        let rank = self.rank() as i64;
-        if rank <= axis {
-            bail!("axis {axis} is too large, tensor rank {rank}")
-        } else if 0 <= axis {
-            Ok(axis as usize)
-        } else {
-            let naxis = rank + axis;
-            if naxis < 0 {
-                bail!("axis {axis} is too small, tensor rank {rank}")
-            }
-            Ok(naxis as usize)
-        }
-    }
-
-    /// Returns a lower triangular matrix of ones of size n by n.
-    pub fn tril2(n: usize, dtype: DType, device: &Device) -> Result<Self> {
-        let t = Tensor::arange(0u32, n as u32, device)?;
-        let t1 = t.reshape((1, n))?.broadcast_as((n, n))?;
-        let t2 = t.reshape((n, 1))?.broadcast_as((n, n))?;
-        t1.le(&t2)?.to_dtype(dtype)
-    }
-
-    /// Returns an upper triangular matrix of ones of size n by n.
-    pub fn triu2(n: usize, dtype: DType, device: &Device) -> Result<Self> {
-        let t = Tensor::arange(0u32, n as u32, device)?;
-        let t1 = t.reshape((1, n))?.broadcast_as((n, n))?;
-        let t2 = t.reshape((n, 1))?.broadcast_as((n, n))?;
-        t1.ge(&t2)?.to_dtype(dtype)
-    }
-
-    /// Returns a matrix with a diagonal of ones of size n by n.
-    pub fn eye(n: usize, dtype: DType, device: &Device) -> Result<Self> {
-        let t = Tensor::arange(0u32, n as u32, device)?;
-        let t1 = t.reshape((1, n))?.broadcast_as((n, n))?;
-        let t2 = t.reshape((n, 1))?.broadcast_as((n, n))?;
-        t1.eq(&t2)?.to_dtype(dtype)
-    }
-
-    /// Returns the cumulative sum of elements of the input tensor summed over the specified
-    /// dimension.
-    ///
-    /// This operation is most efficient when dim is the last dimension of the tensor.
-    pub fn cumsum<D: Dim>(&self, dim: D) -> Result<Self> {
-        let dim = dim.to_index(self.shape(), "cumsum")?;
-        let rank = self.rank();
-        if rank == 0 {
-            return Ok(self.clone());
-        }
-        let n_axis = self.dim(dim)?;
-        let triu = Tensor::triu2(n_axis, self.dtype(), self.device())?;
-        if rank == 1 {
-            self.unsqueeze(0)?.matmul(&triu)?.squeeze(0)
-        } else {
-            let last = rank - 1;
-            let t = self.transpose(dim, last)?;
-            let t = t.broadcast_matmul(&triu)?;
-            t.transpose(dim, last)
-        }
-    }
-
-    /// Returns a copy of `self` where the values within `ranges` have been replaced with the
-    /// content of `src`.
-    pub fn slice_assign<D: std::ops::RangeBounds<usize>>(
-        &self,
-        ranges: &[D],
-        src: &Tensor,
-    ) -> Result<Self> {
-        let src_dims = src.dims();
-        let self_dims = self.dims();
-        if self_dims.len() != src_dims.len() {
-            bail!(
-                "slice-assign requires input with the same rank {} <> {}",
-                self_dims.len(),
-                src_dims.len()
-            )
-        }
-        if self_dims.len() != ranges.len() {
-            bail!(
-                "slice-assign requires input with the same rank as there are ranges {} <> {}",
-                self_dims.len(),
-                ranges.len()
-            )
-        }
-        let mut src = src.clone();
-        let mut mask = Self::ones(src.shape(), DType::U8, src.device())?;
-        for (i, range) in ranges.iter().enumerate() {
-            let start_included = match range.start_bound() {
-                std::ops::Bound::Unbounded => 0,
-                std::ops::Bound::Included(v) => *v,
-                std::ops::Bound::Excluded(v) => *v + 1,
-            };
-            let end_excluded = match range.end_bound() {
-                std::ops::Bound::Unbounded => self_dims[i],
-                std::ops::Bound::Included(v) => *v + 1,
-                std::ops::Bound::Excluded(v) => *v,
-            };
-            if end_excluded <= start_included {
-                bail!("slice-assign: empty range for dim {i}, {start_included} {end_excluded}")
-            }
-            if self_dims[i] < end_excluded {
-                bail!(
-                    "slice-assign: upper bound is out of range for dim {i}, {end_excluded} {}",
-                    self_dims[i]
-                )
-            }
-            if end_excluded - start_included != src_dims[i] {
-                bail!(
-                    "slice-assign: the range for dim {i} ({start_included}..{end_excluded}) does not match the size of src {}",
-                    src_dims[i]
-                )
-            }
-            src = src.pad_with_zeros(i, start_included, self_dims[i] - end_excluded)?;
-            mask = mask.pad_with_zeros(i, start_included, self_dims[i] - end_excluded)?
-        }
-        mask.where_cond(/* on_true= */ &src, /* on_false= */ self)
-    }
-
-    /// Returns log(sum(exp(tensor), dim)).
-    pub fn log_sum_exp<D: Dims>(&self, sum_dims: D) -> Result<Self> {
-        let sum_dims = sum_dims.to_indexes(self.shape(), "log-sum-exp")?;
-        if sum_dims.is_empty() {
-            return Ok(self.clone());
-        }
-        let max = sum_dims[1..]
-            .iter()
-            .try_fold(self.max_keepdim(sum_dims[0])?, |max, &dim| {
-                max.max_keepdim(dim)
-            })?;
-        let exp = self.broadcast_sub(&max)?.exp()?;
-        let sum = exp.sum(sum_dims.clone())?;
-
-        sum.log()? + max.squeeze_dims(&sum_dims)
-    }
-
-    /// Pointwise pow operation.
-    pub fn pow(&self, rhs: &Tensor) -> Result<Self> {
-        rhs.mul(&self.log()?)?.exp()
-    }
-
-    /// Broadcasting version of `pow`.
-    pub fn broadcast_pow(&self, rhs: &Tensor) -> Result<Self> {
-        rhs.broadcast_mul(&self.log()?)?.exp()
-    }
-
-    /// Returns a new tensor with the order of elements reversed along the specified dimensions.
-    /// This function makes a copy of the tensor’s data.
-    ///
-    /// ```rust
-    /// # use tensor::{Tensor, Device};
-    /// let t = Tensor::arange(0., 6., &Device::Cpu)?.reshape((2, 3))?;
-    /// assert_eq!(t.to_vec2::<f64>()?, &[[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]);
-    /// let t_flipped = t.flip(&[0])?;
-    /// assert_eq!(t_flipped.to_vec2::<f64>()?, &[[3.0, 4.0, 5.0], [0.0, 1.0, 2.0]]);
-    /// # Ok::<(), tensor::Error>(())
-    /// ```
-    pub fn flip(&self, dims: &[usize]) -> Result<Tensor> {
-        let mut result = self.clone();
-        for &dim in dims.iter() {
-            let size = result.dim(dim)?;
-            let indices: Vec<i64> = (0..size).rev().map(|x| x as i64).collect();
-            let indices_tensor = Tensor::from_vec(indices, (size,), result.device())?;
-            result = result.index_select(&indices_tensor, dim)?;
-        }
-        Ok(result)
     }
 
     /// Returns a view of which contains all slices of size `size` from self tensor in the dimension
@@ -2812,6 +1442,94 @@ impl Tensor {
             device: self.device.clone(),
         };
         Ok(Tensor(Arc::new(tensor_)))
+    }
+
+    pub fn dims2(&self) -> Result<(usize, usize)> {
+        self.shape().dims2()
+    }
+
+    /// Acquire write lock on storage and returns guard.
+    pub(crate) fn storage_mut(&self) -> StorageMutRef<'_> {
+        self.storage.write()
+    }
+
+    /// The storage used by this tensor locked for writing, together with the layout to use to
+    /// access it.
+    ///
+    /// Every tensor that shares the storage observes what is written through the guard. Any
+    /// operation that reads one of them blocks until the guard is dropped, including on the
+    /// thread that holds it.
+    pub fn storage_mut_and_layout(&self) -> (StorageMutRef<'_>, &Layout) {
+        let storage = self.storage.write();
+        (storage, &self.layout)
+    }
+
+    /// Unique key for this tensor's storage. Equal keys mean the tensors share the same allocation.
+    #[inline]
+    pub(crate) fn storage_key(&self) -> usize {
+        let lock: &RwLock<Storage> = self.storage.as_ref();
+        std::ptr::from_ref(lock).addr()
+    }
+
+    /// Check if two tensors share the same underlying allocation.
+    #[inline]
+    pub(crate) fn same_storage(&self, rhs: &Self) -> bool {
+        self.storage_key() == rhs.storage_key()
+    }
+
+    /// The scalar `value` as the right operand of `op` on `self`, which holds integers: a tensor
+    /// of the element type, the device and the shape of `self` whose every element is `value`.
+    ///
+    /// Arithmetic between an integer tensor and a scalar is the integer arithmetic of two
+    /// tensors, so the scalar has to be a value of the element type. A scalar with a fractional
+    /// part, one that is not finite and one outside the element type's range are errors: the
+    /// result of such an expression is no integer tensor, and a caller that means it converts
+    /// the tensor with [`Tensor::to_dtype`] first.
+    pub(crate) fn integer_scalar(&self, value: f64, op: &'static str) -> Result<Tensor> {
+        let dtype = self.dtype();
+        let (low, high) = match dtype {
+            DType::U8 => (0., u8::MAX as f64),
+            DType::U32 => (0., u32::MAX as f64),
+            DType::I16 => (i16::MIN as f64, i16::MAX as f64),
+            DType::I32 => (i32::MIN as f64, i32::MAX as f64),
+            DType::I64 => (i64::MIN as f64, i64::MAX as f64),
+            _ => bail!("{op}: {dtype:?} is no integer element type"),
+        };
+        // `i64::MAX as f64` rounds up to 2^63, the first value past I64.
+        let within = value >= low && value <= high && value < i64::MAX as f64;
+
+        if value.fract() != 0. || !within {
+            bail!(
+                "{op}: the scalar {value} is no {dtype:?} value; arithmetic between an integer \
+                 tensor and a scalar takes an integer of the element type, and a tensor \
+                 converted with to_dtype takes any scalar"
+            )
+        }
+
+        // Every bound above is within I64, so the integral value converts exactly both times.
+        Tensor::new(value as i64, &Device::Cpu)?
+            .to_dtype(dtype)?
+            .to_device(self.device())?
+            .broadcast_as(self.shape())
+    }
+
+    /// This operation multiplies the input tensor by `mul` then adds `add` and return the result.
+    /// The input values `mul` and `add` are casted to the appropriate type so some rounding might
+    /// be performed.
+    ///
+    /// ```rust
+    /// use tensor::{Tensor, Device};
+    /// let a = Tensor::new(&[[0f32, 1.], [2., 3.]], &Device::Cpu)?;
+    /// let a = a.affine(4., -2.)?;
+    /// assert_eq!(a.to_vec2::<f32>()?, &[[-2.0, 2.0], [6.0, 10.0]]);
+    /// # Ok::<(), tensor::Error>(())
+    /// ```
+    pub fn affine(&self, mul: f64, add: f64) -> Result<Self> {
+        if self.elem_count() == 0 {
+            return Ok(self.clone());
+        }
+        let storage = self.storage().affine(self.layout(), mul, add)?;
+        Ok(Tensor::of_storage(storage, self.shape()))
     }
 }
 
@@ -2971,11 +1689,5 @@ impl std::ops::Div<&Tensor> for f64 {
             return Tensor::div(&rhs.integer_scalar(self, "div")?, rhs);
         }
         rhs.recip()? * self
-    }
-}
-
-impl<S: Into<Shape>> From<(Storage, S)> for Tensor {
-    fn from((storage, shape): (Storage, S)) -> Self {
-        from_storage(storage, shape)
     }
 }

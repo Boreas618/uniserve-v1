@@ -54,3 +54,8 @@ pub(crate) fn language(dtype: DType) -> Value {
         other => element(other),
     })
 }
+
+/// The row tile one program loads: the whole row, rounded up to a power of two.
+pub(crate) fn row_tile(columns: u64) -> u64 {
+    columns.max(1).next_power_of_two()
+}

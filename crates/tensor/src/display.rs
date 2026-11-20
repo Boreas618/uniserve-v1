@@ -1,82 +1,19 @@
-//! Pretty printing of tensors
+//! Pretty printing of tensors on host storage.
 //!
-//! This implementation should be in line with the [PyTorch version](https://github.com/pytorch/pytorch/blob/7b419e8513a024e172eae767e24ec1b849976b13/torch/_tensor_str.py).
-//!
-use crate::{DType, Result, Tensor, WithDType};
-use half::{bf16, f16};
+//! This implementation follows the PyTorch tensor printer (`torch/_tensor_str.py`).
+
+use crate::{CpuStorage, DType, DeviceLocation, Layout, WithDType};
 
 /// What a tensor's description says about its device: nothing on the CPU, `, kind:ordinal` on a
 /// backend device.
-fn device_suffix(location: crate::DeviceLocation) -> String {
+fn device_suffix(location: DeviceLocation) -> String {
     match location {
-        crate::DeviceLocation::Cpu => String::new(),
-        crate::DeviceLocation::Backend { kind, ordinal } => format!(", {kind}:{ordinal}"),
+        DeviceLocation::Cpu => String::new(),
+        DeviceLocation::Backend { kind, ordinal } => format!(", {kind}:{ordinal}"),
     }
 }
 
-impl Tensor {
-    fn fmt_dt<T: WithDType + std::fmt::Display>(
-        &self,
-        f: &mut std::fmt::Formatter,
-    ) -> std::fmt::Result {
-        let device_str = device_suffix(self.device().location());
-
-        write!(f, "Tensor[")?;
-        match self.dims() {
-            [] => {
-                if let Ok(v) = self.to_scalar::<T>() {
-                    write!(f, "{v}")?
-                }
-            }
-            [s] if *s < 10 => {
-                if let Ok(vs) = self.to_vec1::<T>() {
-                    for (i, v) in vs.iter().enumerate() {
-                        if i > 0 {
-                            write!(f, ", ")?;
-                        }
-                        write!(f, "{v}")?;
-                    }
-                }
-            }
-            dims => {
-                write!(f, "dims ")?;
-                for (i, d) in dims.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{d}")?;
-                }
-            }
-        }
-        write!(f, "; {}{}]", self.dtype().as_str(), device_str)
-    }
-}
-
-impl std::fmt::Debug for Tensor {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self.dtype() {
-            DType::U8 => self.fmt_dt::<u8>(f),
-            DType::U32 => self.fmt_dt::<u32>(f),
-            DType::I16 => self.fmt_dt::<i16>(f),
-            DType::I32 => self.fmt_dt::<i32>(f),
-            DType::I64 => self.fmt_dt::<i64>(f),
-            DType::BF16 => self.fmt_dt::<bf16>(f),
-            DType::F16 => self.fmt_dt::<f16>(f),
-            DType::F32 => self.fmt_dt::<f32>(f),
-            DType::F64 => self.fmt_dt::<f64>(f),
-            DType::F8E4M3 => self.fmt_dt::<float8::F8E4M3>(f),
-            // No host element type holds an F4 element: the tensor states its shape only.
-            DType::F4 => write!(
-                f,
-                "Tensor[{:?}; dtype={}]",
-                self.shape(),
-                self.dtype().as_str()
-            ),
-        }
-    }
-}
-
-/// Options for Tensor pretty printing
+/// Options for Tensor pretty printing.
 #[derive(Debug, Clone)]
 pub struct PrinterOptions {
     pub precision: usize,
@@ -90,7 +27,6 @@ static PRINT_OPTS: std::sync::Mutex<PrinterOptions> =
     std::sync::Mutex::new(PrinterOptions::const_default());
 
 impl PrinterOptions {
-    // We cannot use the default trait as it's not const.
     const fn const_default() -> Self {
         Self {
             precision: 4,
@@ -109,8 +45,7 @@ pub fn print_options() -> &'static std::sync::Mutex<PrinterOptions> {
 /// The print options, locked for reading or writing.
 #[expect(
     clippy::unwrap_used,
-    reason = "the options are poisoned only by a panic while they were held, which is not \
-              recovered from"
+    reason = "the options are poisoned only by a panic while they were held, which is not               recovered from"
 )]
 fn locked_options() -> std::sync::MutexGuard<'static, PrinterOptions> {
     PRINT_OPTS.lock().unwrap()
@@ -185,19 +120,65 @@ impl std::fmt::Write for FmtSize {
     }
 }
 
+fn layout_slice_at(layout: &Layout, index: usize) -> Layout {
+    let dims = &layout.dims()[1..];
+    let stride = &layout.stride()[1..];
+    let start_offset = layout.start_offset() + index * layout.stride()[0];
+    Layout::new(dims.into(), stride.to_vec(), start_offset)
+}
+
+fn collect_summarized<T: Copy>(slice: &[T], layout: &Layout, edge_items: usize, out: &mut Vec<T>) {
+    let dims = layout.dims();
+    match dims {
+        [] => out.push(slice[layout.start_offset()]),
+        [n] => {
+            let stride = layout.stride()[0];
+            let base = layout.start_offset();
+            if *n > 2 * edge_items {
+                for i in 0..edge_items {
+                    out.push(slice[base + i * stride]);
+                }
+                for i in (*n - edge_items)..*n {
+                    out.push(slice[base + i * stride]);
+                }
+            } else {
+                for i in 0..*n {
+                    out.push(slice[base + i * stride]);
+                }
+            }
+        }
+        _ => {
+            if dims[0] > 2 * edge_items {
+                for i in 0..edge_items {
+                    collect_summarized(slice, &layout_slice_at(layout, i), edge_items, out);
+                }
+                for i in (dims[0] - edge_items)..dims[0] {
+                    collect_summarized(slice, &layout_slice_at(layout, i), edge_items, out);
+                }
+            } else {
+                for i in 0..dims[0] {
+                    collect_summarized(slice, &layout_slice_at(layout, i), edge_items, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_all<T: Copy>(slice: &[T], layout: &Layout) -> Vec<T> {
+    layout.strided_index().map(|i| slice[i]).collect()
+}
+
 trait TensorFormatter {
     type Elem: WithDType;
 
-    fn fmt<T: std::fmt::Write>(&self, v: Self::Elem, max_w: usize, f: &mut T) -> std::fmt::Result;
+    fn fmt<W: std::fmt::Write>(&self, v: Self::Elem, max_w: usize, f: &mut W) -> std::fmt::Result;
 
-    fn max_width(&self, to_display: &Tensor) -> usize {
+    fn max_width(&self, values: &[Self::Elem]) -> usize {
         let mut max_width = 1;
-        if let Ok(vs) = to_display.flatten_all().and_then(|t| t.to_vec1()) {
-            for &v in vs.iter() {
-                let mut fmt_size = FmtSize::new();
-                let _res = self.fmt(v, 1, &mut fmt_size);
-                max_width = usize::max(max_width, fmt_size.final_size())
-            }
+        for &v in values {
+            let mut fmt_size = FmtSize::new();
+            let _ = self.fmt(v, 1, &mut fmt_size);
+            max_width = usize::max(max_width, fmt_size.final_size());
         }
         max_width
     }
@@ -210,92 +191,94 @@ trait TensorFormatter {
         Ok(())
     }
 
-    fn fmt_tensor(
+    fn fmt_view(
         &self,
-        t: &Tensor,
+        (slice, layout): (&[Self::Elem], &Layout),
         indent: usize,
         max_w: usize,
         summarize: bool,
         po: &PrinterOptions,
         f: &mut std::fmt::Formatter,
     ) -> std::fmt::Result {
-        let dims = t.dims();
+        let dims = layout.dims();
         let edge_items = po.edge_items;
         write!(f, "[")?;
         match dims {
             [] => {
-                if let Ok(v) = t.to_scalar::<Self::Elem>() {
-                    self.fmt(v, max_w, f)?
-                }
+                self.fmt(slice[layout.start_offset()], max_w, f)?;
             }
             [v] if summarize && *v > 2 * edge_items => {
-                if let Ok(vs) = t
-                    .narrow(0, 0, edge_items)
-                    .and_then(|t| t.to_vec1::<Self::Elem>())
-                {
-                    for v in vs.into_iter() {
-                        self.fmt(v, max_w, f)?;
-                        write!(f, ", ")?;
-                    }
+                let stride = layout.stride()[0];
+                let base = layout.start_offset();
+                for i in 0..edge_items {
+                    self.fmt(slice[base + i * stride], max_w, f)?;
+                    write!(f, ", ")?;
                 }
                 write!(f, "...")?;
-                if let Ok(vs) = t
-                    .narrow(0, v - edge_items, edge_items)
-                    .and_then(|t| t.to_vec1::<Self::Elem>())
-                {
-                    for v in vs.into_iter() {
-                        write!(f, ", ")?;
-                        self.fmt(v, max_w, f)?;
-                    }
+                for i in (*v - edge_items)..*v {
+                    write!(f, ", ")?;
+                    self.fmt(slice[base + i * stride], max_w, f)?;
                 }
             }
-            [_] => {
+            [v] => {
                 let elements_per_line = usize::max(1, po.line_width / (max_w + 2));
-                if let Ok(vs) = t.to_vec1::<Self::Elem>() {
-                    for (i, v) in vs.into_iter().enumerate() {
-                        if i > 0 {
-                            if i % elements_per_line == 0 {
-                                write!(f, ",")?;
-                                Self::write_newline_indent(indent, f)?
-                            } else {
-                                write!(f, ", ")?;
-                            }
+                let stride = layout.stride()[0];
+                let base = layout.start_offset();
+                for i in 0..*v {
+                    if i > 0 {
+                        if i % elements_per_line == 0 {
+                            write!(f, ",")?;
+                            Self::write_newline_indent(indent, f)?;
+                        } else {
+                            write!(f, ", ")?;
                         }
-                        self.fmt(v, max_w, f)?
                     }
+                    self.fmt(slice[base + i * stride], max_w, f)?;
                 }
             }
             _ => {
                 if summarize && dims[0] > 2 * edge_items {
                     for i in 0..edge_items {
-                        match t.get(i) {
-                            Ok(t) => self.fmt_tensor(&t, indent + 1, max_w, summarize, po, f)?,
-                            Err(e) => write!(f, "{e:?}")?,
-                        }
+                        self.fmt_view(
+                            (slice, &layout_slice_at(layout, i)),
+                            indent + 1,
+                            max_w,
+                            summarize,
+                            po,
+                            f,
+                        )?;
                         write!(f, ",")?;
-                        Self::write_newline_indent(indent, f)?
+                        Self::write_newline_indent(indent, f)?;
                     }
                     write!(f, "...")?;
                     Self::write_newline_indent(indent, f)?;
-                    for i in dims[0] - edge_items..dims[0] {
-                        match t.get(i) {
-                            Ok(t) => self.fmt_tensor(&t, indent + 1, max_w, summarize, po, f)?,
-                            Err(e) => write!(f, "{e:?}")?,
-                        }
+                    for i in (dims[0] - edge_items)..dims[0] {
+                        self.fmt_view(
+                            (slice, &layout_slice_at(layout, i)),
+                            indent + 1,
+                            max_w,
+                            summarize,
+                            po,
+                            f,
+                        )?;
                         if i + 1 != dims[0] {
                             write!(f, ",")?;
-                            Self::write_newline_indent(indent, f)?
+                            Self::write_newline_indent(indent, f)?;
                         }
                     }
                 } else {
                     for i in 0..dims[0] {
-                        match t.get(i) {
-                            Ok(t) => self.fmt_tensor(&t, indent + 1, max_w, summarize, po, f)?,
-                            Err(e) => write!(f, "{e:?}")?,
-                        }
+                        self.fmt_view(
+                            (slice, &layout_slice_at(layout, i)),
+                            indent + 1,
+                            max_w,
+                            summarize,
+                            po,
+                            f,
+                        )?;
                         if i + 1 != dims[0] {
                             write!(f, ",")?;
-                            Self::write_newline_indent(indent, f)?
+                            Self::write_newline_indent(indent, f)?;
                         }
                     }
                 }
@@ -317,32 +300,28 @@ impl<S> FloatFormatter<S>
 where
     S: WithDType + num_traits::Float + std::fmt::Display,
 {
-    fn new(t: &Tensor, po: &PrinterOptions) -> Result<Self> {
+    fn new(values: &[S], po: &PrinterOptions) -> Self {
         let mut int_mode = true;
         let mut sci_mode = false;
 
-        // Rather than containing all values, this should only include
-        // values that end up being displayed according to [threshold].
-        let values = t
-            .flatten_all()?
-            .to_vec1()?
-            .into_iter()
-            .filter(|v: &S| v.is_finite() && !v.is_zero())
-            .collect::<Vec<_>>();
-        if !values.is_empty() {
+        let finite: Vec<S> = values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && !v.is_zero())
+            .collect();
+        if !finite.is_empty() {
             let mut nonzero_finite_min = S::max_value();
             let mut nonzero_finite_max = S::min_value();
-            for &v in values.iter() {
+            for &v in &finite {
                 let v = v.abs();
                 if v < nonzero_finite_min {
-                    nonzero_finite_min = v
+                    nonzero_finite_min = v;
                 }
                 if v > nonzero_finite_max {
-                    nonzero_finite_max = v
+                    nonzero_finite_max = v;
                 }
             }
-
-            for &value in values.iter() {
+            for &value in &finite {
                 if value.ceil() != value {
                     int_mode = false;
                     break;
@@ -354,20 +333,18 @@ where
             {
                 sci_mode = nonzero_finite_max / nonzero_finite_min > v1
                     || nonzero_finite_max > v2
-                    || nonzero_finite_min < v3
+                    || nonzero_finite_min < v3;
             }
         }
-
-        match po.sci_mode {
-            None => {}
-            Some(v) => sci_mode = v,
+        if let Some(v) = po.sci_mode {
+            sci_mode = v;
         }
-        Ok(Self {
+        Self {
             int_mode,
             sci_mode,
             precision: po.precision,
             _phantom: std::marker::PhantomData,
-        })
+        }
     }
 }
 
@@ -377,29 +354,17 @@ where
 {
     type Elem = S;
 
-    fn fmt<T: std::fmt::Write>(&self, v: Self::Elem, max_w: usize, f: &mut T) -> std::fmt::Result {
+    fn fmt<W: std::fmt::Write>(&self, v: Self::Elem, max_w: usize, f: &mut W) -> std::fmt::Result {
         if self.sci_mode {
-            write!(
-                f,
-                "{v:width$.prec$e}",
-                v = v,
-                width = max_w,
-                prec = self.precision
-            )
+            write!(f, "{v:width$.prec$e}", width = max_w, prec = self.precision)
         } else if self.int_mode {
             if v.is_finite() {
-                write!(f, "{v:width$.0}.", v = v, width = max_w - 1)
+                write!(f, "{v:width$.0}.", width = max_w - 1)
             } else {
                 write!(f, "{v:max_w$.0}")
             }
         } else {
-            write!(
-                f,
-                "{v:width$.prec$}",
-                v = v,
-                width = max_w,
-                prec = self.precision
-            )
+            write!(f, "{v:width$.prec$}", width = max_w, prec = self.precision)
         }
     }
 }
@@ -422,134 +387,153 @@ where
 {
     type Elem = S;
 
-    fn fmt<T: std::fmt::Write>(&self, v: Self::Elem, max_w: usize, f: &mut T) -> std::fmt::Result {
+    fn fmt<W: std::fmt::Write>(&self, v: Self::Elem, max_w: usize, f: &mut W) -> std::fmt::Result {
         write!(f, "{v:max_w$}")
     }
 }
 
-fn get_summarized_data(t: &Tensor, edge_items: usize) -> Result<Tensor> {
-    let dims = t.dims();
-    if dims.is_empty() {
-        Ok(t.clone())
-    } else if dims.len() == 1 {
-        if dims[0] > 2 * edge_items {
-            Tensor::cat(
-                &[
-                    t.narrow(0, 0, edge_items)?,
-                    t.narrow(0, dims[0] - edge_items, edge_items)?,
-                ],
-                0,
-            )
-        } else {
-            Ok(t.clone())
+fn fmt_debug_typed<T: WithDType>(
+    slice: &[T],
+    layout: &Layout,
+    dtype: DType,
+    location: DeviceLocation,
+    f: &mut std::fmt::Formatter,
+) -> std::fmt::Result {
+    let device_str = device_suffix(location);
+    write!(f, "Tensor[")?;
+    match layout.dims() {
+        [] => write!(f, "{}", slice[layout.start_offset()])?,
+        [s] if *s < 10 => {
+            let stride = layout.stride()[0];
+            let base = layout.start_offset();
+            for i in 0..*s {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", slice[base + i * stride])?;
+            }
         }
-    } else if dims[0] > 2 * edge_items {
-        let mut vs: Vec<_> = (0..edge_items)
-            .map(|i| get_summarized_data(&t.get(i)?, edge_items))
-            .collect::<Result<Vec<_>>>()?;
-        for i in (dims[0] - edge_items)..dims[0] {
-            vs.push(get_summarized_data(&t.get(i)?, edge_items)?)
+        dims => {
+            write!(f, "dims ")?;
+            for (i, d) in dims.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{d}")?;
+            }
         }
-        Tensor::cat(&vs, 0)
-    } else {
-        let vs: Vec<_> = (0..dims[0])
-            .map(|i| get_summarized_data(&t.get(i)?, edge_items))
-            .collect::<Result<Vec<_>>>()?;
-        Tensor::cat(&vs, 0)
+    }
+    write!(f, "; {}{}]", dtype.as_str(), device_str)
+}
+
+pub(crate) fn format_debug(
+    storage: Option<&CpuStorage>,
+    layout: &Layout,
+    dtype: DType,
+    location: DeviceLocation,
+    f: &mut std::fmt::Formatter,
+) -> std::fmt::Result {
+    if dtype == DType::F4 {
+        return write!(f, "Tensor[{:?}; dtype={}]", layout.shape(), dtype.as_str());
+    }
+    let Some(storage) = storage else {
+        let device_str = device_suffix(location);
+        write!(f, "Tensor[dims ")?;
+        for (i, d) in layout.dims().iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{d}")?;
+        }
+        return write!(f, "; {}{}]", dtype.as_str(), device_str);
+    };
+    match storage {
+        CpuStorage::U8(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::U32(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::I16(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::I32(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::I64(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::BF16(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::F16(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::F32(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::F64(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::F8E4M3(s) => fmt_debug_typed(s, layout, dtype, location, f),
+        CpuStorage::F4(_) => write!(f, "Tensor[{:?}; dtype={}]", layout.shape(), dtype.as_str()),
     }
 }
 
-impl std::fmt::Display for Tensor {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let po = locked_options();
-        // The values of an F4 tensor are not printed, so there is nothing to summarize.
-        let summarize = self.dtype() != DType::F4 && self.elem_count() > po.threshold;
-        let to_display = if summarize {
-            match get_summarized_data(self, po.edge_items) {
-                Ok(v) => v,
-                Err(err) => return write!(f, "{err:?}"),
-            }
-        } else {
-            self.clone()
-        };
-        match self.dtype() {
-            DType::U8 => {
-                let tf: IntFormatter<u8> = IntFormatter::new();
-                let max_w = tf.max_width(&to_display);
-                tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                writeln!(f)?;
-            }
-            DType::U32 => {
-                let tf: IntFormatter<u32> = IntFormatter::new();
-                let max_w = tf.max_width(&to_display);
-                tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                writeln!(f)?;
-            }
-            DType::I16 => {
-                let tf: IntFormatter<i16> = IntFormatter::new();
-                let max_w = tf.max_width(&to_display);
-                tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                writeln!(f)?;
-            }
-            DType::I32 => {
-                let tf: IntFormatter<i32> = IntFormatter::new();
-                let max_w = tf.max_width(&to_display);
-                tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                writeln!(f)?;
-            }
-            DType::I64 => {
-                let tf: IntFormatter<i64> = IntFormatter::new();
-                let max_w = tf.max_width(&to_display);
-                tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                writeln!(f)?;
-            }
-            DType::BF16 => {
-                if let Ok(tf) = FloatFormatter::<bf16>::new(&to_display, &po) {
-                    let max_w = tf.max_width(&to_display);
-                    tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                    writeln!(f)?;
-                }
-            }
-            DType::F16 => {
-                if let Ok(tf) = FloatFormatter::<f16>::new(&to_display, &po) {
-                    let max_w = tf.max_width(&to_display);
-                    tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                    writeln!(f)?;
-                }
-            }
-            DType::F64 => {
-                if let Ok(tf) = FloatFormatter::<f64>::new(&to_display, &po) {
-                    let max_w = tf.max_width(&to_display);
-                    tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                    writeln!(f)?;
-                }
-            }
-            DType::F32 => {
-                if let Ok(tf) = FloatFormatter::<f32>::new(&to_display, &po) {
-                    let max_w = tf.max_width(&to_display);
-                    tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                    writeln!(f)?;
-                }
-            }
-            DType::F8E4M3 => {
-                if let Ok(tf) = FloatFormatter::<float8::F8E4M3>::new(&to_display, &po) {
-                    let max_w = tf.max_width(&to_display);
-                    tf.fmt_tensor(self, 1, max_w, summarize, &po, f)?;
-                    writeln!(f)?;
-                }
-            }
-            // No host element type holds an F4 element: the values are not printed.
-            DType::F4 => writeln!(f, "[packed {} elements]", self.dtype().as_str())?,
-        };
+fn fmt_display_int<S: WithDType>(
+    slice: &[S],
+    layout: &Layout,
+    summarize: bool,
+    po: &PrinterOptions,
+    f: &mut std::fmt::Formatter,
+) -> std::fmt::Result {
+    let tf: IntFormatter<S> = IntFormatter::new();
+    let sample = if summarize {
+        let mut out = Vec::new();
+        collect_summarized(slice, layout, po.edge_items, &mut out);
+        out
+    } else {
+        collect_all(slice, layout)
+    };
+    let max_w = tf.max_width(&sample);
+    tf.fmt_view((slice, layout), 1, max_w, summarize, po, f)?;
+    writeln!(f)
+}
 
-        let device_str = device_suffix(self.device().location());
+fn fmt_display_float<S: WithDType + num_traits::Float + std::fmt::Display + std::fmt::LowerExp>(
+    slice: &[S],
+    layout: &Layout,
+    summarize: bool,
+    po: &PrinterOptions,
+    f: &mut std::fmt::Formatter,
+) -> std::fmt::Result {
+    let sample = if summarize {
+        let mut out = Vec::new();
+        collect_summarized(slice, layout, po.edge_items, &mut out);
+        out
+    } else {
+        collect_all(slice, layout)
+    };
+    let tf = FloatFormatter::<S>::new(&sample, po);
+    let max_w = tf.max_width(&sample);
+    tf.fmt_view((slice, layout), 1, max_w, summarize, po, f)?;
+    writeln!(f)
+}
 
-        write!(
-            f,
-            "Tensor[{:?}, {}{}]",
-            self.dims(),
-            self.dtype().as_str(),
-            device_str
-        )
+pub(crate) fn format_display(
+    storage: Option<&CpuStorage>,
+    layout: &Layout,
+    dtype: DType,
+    location: DeviceLocation,
+    f: &mut std::fmt::Formatter,
+) -> std::fmt::Result {
+    let po = locked_options();
+    let summarize = dtype != DType::F4 && layout.shape().elem_count() > po.threshold;
+    if dtype == DType::F4 {
+        writeln!(f, "[packed {} elements]", dtype.as_str())?;
+    } else if let Some(storage) = storage {
+        match storage {
+            CpuStorage::U8(s) => fmt_display_int(s, layout, summarize, &po, f)?,
+            CpuStorage::U32(s) => fmt_display_int(s, layout, summarize, &po, f)?,
+            CpuStorage::I16(s) => fmt_display_int(s, layout, summarize, &po, f)?,
+            CpuStorage::I32(s) => fmt_display_int(s, layout, summarize, &po, f)?,
+            CpuStorage::I64(s) => fmt_display_int(s, layout, summarize, &po, f)?,
+            CpuStorage::BF16(s) => fmt_display_float(s, layout, summarize, &po, f)?,
+            CpuStorage::F16(s) => fmt_display_float(s, layout, summarize, &po, f)?,
+            CpuStorage::F32(s) => fmt_display_float(s, layout, summarize, &po, f)?,
+            CpuStorage::F64(s) => fmt_display_float(s, layout, summarize, &po, f)?,
+            CpuStorage::F8E4M3(s) => fmt_display_float(s, layout, summarize, &po, f)?,
+            CpuStorage::F4(_) => writeln!(f, "[packed {} elements]", dtype.as_str())?,
+        }
     }
+    let device_str = device_suffix(location);
+    write!(
+        f,
+        "Tensor[{:?}, {}{}]",
+        layout.dims(),
+        dtype.as_str(),
+        device_str
+    )
 }

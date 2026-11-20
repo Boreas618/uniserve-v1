@@ -37,36 +37,38 @@
 
 pub mod backend;
 pub mod conv;
-mod convert;
 pub mod cpu;
 pub mod cpu_backend;
-mod device;
 pub mod display;
 mod dtype;
-pub mod error;
-mod indexer;
 pub mod layout;
 pub mod nditer;
 pub mod op;
 pub mod scalar;
-pub mod shape;
-mod sort;
 mod storage;
-mod strided_index;
 mod tensor;
-mod tensor_cat;
+mod tensor_extra;
+mod tensor_ops;
 
-pub use cpu_backend::{CpuStorage, CpuStorageRef};
-pub use device::{Device, DeviceLocation, NdArray};
-pub use dtype::{DType, DTypeParseError, FloatDType, IntDType, WithDType};
-pub use error::{Context, Error, Result};
-pub use indexer::{IndexOp, TensorIndexer};
-pub use layout::{Layout, LayoutRelation};
+pub mod error {
+    pub use crate::layout::{Context, Error, MatMulUnexpectedStriding, Result};
+}
+
+pub mod shape {
+    pub use crate::layout::{
+        D, Dim, Dims, SCALAR, Shape, ShapeWithOneHole, dims0, dims1, dims2, dims3, dims4, dims5,
+    };
+}
+
+pub use cpu_backend::{CpuStorage, CpuStorageRef, NdArray};
+pub use dtype::{DType, DTypeParseError, DeviceLocation};
+pub use layout::{
+    Context, D, Error, Layout, LayoutRelation, Result, Shape, StridedBlocks, StridedIndex,
+};
 pub use nditer::NdIter;
-pub use shape::{D, Shape};
-pub use storage::{Storage, StorageMutRef, StorageRef};
-pub use strided_index::{StridedBlocks, StridedIndex};
-pub use tensor::{Tensor, TensorId};
+pub use scalar::{FloatDType, IntDType, WithDType};
+pub use storage::{Device, Storage, StorageMutRef, StorageRef};
+pub use tensor::{IndexOp, Tensor, TensorId, TensorIndexer};
 
 pub trait ToUsize2 {
     fn to_usize2(self) -> (usize, usize);

@@ -2,7 +2,11 @@ use crate::backend::BackendStorage;
 use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use crate::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use crate::scalar::Scalar;
-use crate::{CpuStorage, DType, Device, Error, Layout, Result};
+use std::sync::Arc;
+
+use crate::backend::BackendDevice;
+use crate::cpu_backend::{CpuDevice, NdArray};
+use crate::{CpuStorage, DType, DeviceLocation, Error, Layout, Result, Shape, WithDType};
 use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
 
 /// The elements of a tensor: host memory of the built-in CPU backend, or the storage of a
@@ -531,6 +535,92 @@ impl Storage {
                 src.copy2d(dst.as_mut(), d1, d2, src_s, dst_s, src_o, dst_o)
             }
             (lhs, rhs) => Err(lhs.device_mismatch(rhs, "copy2d")),
+        }
+    }
+}
+
+/// Where the storage of a tensor is: the built-in CPU backend, or a device backend implemented
+/// outside this crate.
+#[derive(Debug, Clone)]
+pub enum Device {
+    Cpu,
+    Backend(Arc<dyn BackendDevice>),
+}
+
+impl Device {
+    /// Whether tensors of the two devices may meet in one operation.
+    ///
+    /// The CPU is the same device as itself only. Two backend devices are the same device when
+    /// the backend of `self` says so.
+    pub fn same_device(&self, rhs: &Self) -> bool {
+        match (self, rhs) {
+            (Self::Cpu, Self::Cpu) => true,
+            (Self::Backend(lhs), Self::Backend(rhs)) => lhs.same_device(rhs.as_ref()),
+            _ => false,
+        }
+    }
+
+    pub fn location(&self) -> DeviceLocation {
+        match self {
+            Self::Cpu => DeviceLocation::Cpu,
+            Self::Backend(device) => device.location(),
+        }
+    }
+
+    pub fn is_cpu(&self) -> bool {
+        matches!(self, Self::Cpu)
+    }
+
+    pub(crate) fn zeros(&self, shape: &Shape, dtype: DType) -> Result<Storage> {
+        match self {
+            Self::Cpu => Ok(Storage::Cpu(CpuDevice.zeros(shape, dtype)?)),
+            Self::Backend(device) => Ok(Storage::Backend(device.zeros(shape, dtype)?)),
+        }
+    }
+
+    /// A storage of `shape.elem_count()` elements of `dtype` whose content is unspecified.
+    ///
+    /// # Safety
+    ///
+    /// The caller writes every element before it reads one.
+    pub(crate) unsafe fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Storage> {
+        // SAFETY: the caller writes every element before it reads one, as this function requires.
+        unsafe {
+            match self {
+                Self::Cpu => Ok(Storage::Cpu(CpuDevice.alloc_uninit(shape, dtype)?)),
+                Self::Backend(device) => Ok(Storage::Backend(device.alloc_uninit(shape, dtype)?)),
+            }
+        }
+    }
+
+    /// The storage of host values on this device. A backend device receives them through its
+    /// host-to-device copy.
+    pub(crate) fn storage_from_cpu_storage(&self, storage: CpuStorage) -> Result<Storage> {
+        match self {
+            Self::Cpu => Ok(Storage::Cpu(storage)),
+            Self::Backend(device) => {
+                Ok(Storage::Backend(device.storage_from_cpu_storage(&storage)?))
+            }
+        }
+    }
+
+    pub(crate) fn storage_from_slice<D: WithDType>(&self, data: &[D]) -> Result<Storage> {
+        self.storage_from_cpu_storage(CpuStorage::from_slice(data))
+    }
+
+    pub(crate) fn storage<A: NdArray>(&self, array: A) -> Result<Storage> {
+        self.storage_from_cpu_storage(array.to_cpu_storage())
+    }
+
+    pub(crate) fn storage_owned<S: WithDType>(&self, data: Vec<S>) -> Result<Storage> {
+        self.storage_from_cpu_storage(CpuStorage::from_vec(data))
+    }
+
+    /// Blocks until every operation issued on the device has completed.
+    pub fn synchronize(&self) -> Result<()> {
+        match self {
+            Self::Cpu => Ok(()),
+            Self::Backend(device) => device.synchronize(),
         }
     }
 }

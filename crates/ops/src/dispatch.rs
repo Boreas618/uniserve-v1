@@ -1,0 +1,980 @@
+//! Kernel module loading, operator dispatch, profiler ranges, and graph breaks.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use compile::Key;
+pub use compile::{Constant, File, Source, Value};
+use platform::{CaptureStatus, DevicePtr, Stream};
+
+use crate::base::{BREAK, HostWork, Profiler};
+use crate::context::{self, Context};
+use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall, Operand, join};
+use crate::{Args, Error, Op, Result};
+
+// ---------------------------------------------------------------------------
+// Module loading and launch
+// ---------------------------------------------------------------------------
+
+/// A kernel's source compiled for the context's device with one set of constants: its key and,
+/// under a launching context, the loaded module.
+#[derive(Clone, Debug)]
+pub struct Module {
+    key: Key,
+    image: Option<Arc<Image>>,
+}
+
+impl Module {
+    /// The key the module is stored under.
+    pub fn key(&self) -> &Key {
+        &self.key
+    }
+
+    /// The compile-time definition `name` of the loaded module, as a non-negative integer: what
+    /// a launch reads of the module it launches (the tile a grid is counted in). A meta context's
+    /// module has none, so a launch that reads one is computed from the constants instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Metadata`] for a module that states no such definition, or one that is not loaded.
+    pub fn definition(&self, name: &str) -> Result<u64> {
+        let image = self
+            .image
+            .as_ref()
+            .ok_or_else(|| Error::Metadata(format!("module {} is not loaded", self.key)))?;
+        image.cubin("definition")?.integer(name)
+    }
+}
+
+/// The C entry every native module exports: `int32_t uniserve_launch(const <call>* call, void*
+/// stream)`, its call structure being the kernel's own.
+pub const LAUNCH_ENTRY: &str = "uniserve_launch";
+
+/// The C entry a native module that reads files published beside its library exports:
+/// `int32_t uniserve_load(LoadCall* call, void* stream)`, called once when the module is loaded
+/// with the directory of its files.
+pub const LOAD_ENTRY: &str = "uniserve_load";
+
+/// A compiled module read from disk on the host, ready to load into a CUDA context with
+/// [`load_staged`].
+///
+/// Splitting disk I/O and metadata parsing ([`stage`]) from the CUDA driver load
+/// ([`load_staged`]) lets a live generation update stage new modules alongside serving traffic and
+/// run only the brief driver load (`cuLibraryLoadData` / `cuKernelGetFunction`) at a batch
+/// boundary when no collective is in flight.
+pub enum StagedModule {
+    /// A cubin image and its parsed launch metadata (`module.cubin`, `metadata.json`).
+    Cubin {
+        bytes: Vec<u8>,
+        metadata: crate::kernel::CubinMetadata,
+    },
+    /// A native shared library (`module.so`) and its directory (passed to [`LOAD_ENTRY`] if
+    /// exported).
+    Native {
+        directory: std::path::PathBuf,
+        library: std::path::PathBuf,
+    },
+}
+
+/// Reads the module published in `directory` into host memory without touching CUDA.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] for an unreadable file or invalid `metadata.json`.
+pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
+    let library = directory.join("module.so");
+    if library.is_file() {
+        return Ok(StagedModule::Native {
+            directory: directory.to_path_buf(),
+            library,
+        });
+    }
+    let read = |name: &str| {
+        std::fs::read(directory.join(name)).map_err(|error| {
+            Error::Metadata(format!("{}: {error}", directory.join(name).display()))
+        })
+    };
+    let metadata = crate::kernel::CubinMetadata::parse(&read("metadata.json")?)?;
+    let bytes = read("module.cubin")?;
+    Ok(StagedModule::Cubin { bytes, metadata })
+}
+
+/// Loads a [`StagedModule`] onto `device`: a cubin via `cuLibraryLoadData` / `cuKernelGetFunction`,
+/// or a native library via `dlopen` and its optional [`LOAD_ENTRY`].
+///
+/// # Errors
+///
+/// A driver or native-library refusal.
+pub fn load_staged(device: &platform::Device, staged: &StagedModule) -> Result<Image> {
+    match staged {
+        StagedModule::Native { directory, library } => {
+            let opened = platform::NativeLibrary::open(library)?;
+            let image = Image::load_native(opened, LAUNCH_ENTRY)?;
+            // SAFETY: a native module's load entry has the signature every load entry has; probing
+            // for it reads the library's symbol table and calls nothing.
+            if unsafe { image.native_symbol::<crate::kernel::Entry>(LOAD_ENTRY) }.is_ok() {
+                image.load_directory(LOAD_ENTRY, directory)?;
+            }
+            Ok(image)
+        }
+        StagedModule::Cubin { bytes, metadata } => {
+            Image::load_cubin(device, bytes, metadata.clone())
+        }
+    }
+}
+
+/// Loads the module a compile job published in `directory` on `device`: a cubin with the launch
+/// metadata written beside it (`module.cubin`, `metadata.json`), or a native library
+/// (`module.so`) with its [`LAUNCH_ENTRY`], passed its directory through its [`LOAD_ENTRY`] when it
+/// exports one.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] for a directory that holds neither form or an unreadable file; a driver's
+/// or the library's refusal.
+pub fn load(device: &platform::Device, directory: &std::path::Path) -> Result<Image> {
+    let staged = stage(directory)?;
+    load_staged(device, &staged)
+}
+
+/// One argument of a launch, in the kernel's parameter order.
+pub enum Arg<'a> {
+    /// A tensor the kernel reads: its address.
+    Read(&'a Operand),
+    /// A tensor the kernel writes: its address.
+    Write(&'a Operand),
+    /// A device address that is no tensor of the call, such as the scratch a kernel is lent.
+    Pointer(DevicePtr),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    /// The call structure of a native module's entry: its one argument.
+    Native(&'a mut dyn NativeCall),
+}
+
+/// Compiles `source` with `constants` for the installed context's device, or finds it in the
+/// cache: under a meta context it records the module, under a launching context it is the module
+/// the context's generation loaded.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; [`Error::Compile`] when the context knows
+/// no device to compile for or two constants share a name; [`Error::MissingModule`] when a
+/// launching context's generation did not load the module.
+pub fn module(source: &Source, constants: &[Constant]) -> Result<Module> {
+    let context = context::current("a module")?;
+    let mut state = context.state();
+
+    let generation = state.kernels.clone();
+    let key = match generation.as_ref() {
+        Some(generation) => generation.module_key(source, constants)?,
+        None => {
+            return Err(Error::Compile(format!(
+                "{}: the context's generation states no device a module is compiled for",
+                source.name()
+            )));
+        }
+    };
+    if let Some(reached) = state.reached.as_mut() {
+        reached.push(key.clone());
+    }
+    drop(state);
+    remember(&key, source, constants);
+
+    if context.is_meta() {
+        return Ok(Module { key, image: None });
+    }
+    let image = generation
+        .and_then(|generation| generation.module(&key))
+        .ok_or_else(|| Error::MissingModule {
+            name: source.name(),
+            key: key.to_string(),
+        })?;
+    Ok(Module {
+        key,
+        image: Some(image),
+    })
+}
+
+/// The device the installed context launches on, whose properties a launch passes a module as
+/// values (the multiprocessors a persistent grid is bounded by); `None` under a meta context,
+/// which launches nothing.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed.
+pub fn device() -> Result<Option<platform::DeviceId>> {
+    let context = context::current("a launch's device")?;
+    Ok(context.stream().map(platform::Stream::device))
+}
+
+/// The GPU target the installed context's generation compiles its modules for, such as
+/// `sm_100a`, whose facts say which instructions a kernel's source may use; `None` when the
+/// generation's build names no GPU target, as a build that only keys a meta forward's modules.
+///
+/// A kernel whose sources are written for different architectures launches the one the target
+/// runs.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; [`Error::Compile`] when the context's
+/// generation states no build.
+pub fn target() -> Result<Option<compile::Target>> {
+    let context = context::current("a module's target")?;
+    let generation = context.state().kernels.clone().ok_or_else(|| {
+        Error::Compile(
+            "the context's generation states no device a module is compiled for".to_owned(),
+        )
+    })?;
+    generation.target()
+}
+
+/// What every module key this process computed stands for: its source and constants. A key is a
+/// digest of them, so the map is a function and never goes stale; it is how the base turns the
+/// keys a profile run's launch tables name into what compile jobs compile.
+static REQUESTS: LazyLock<Mutex<HashMap<Key, compile::Request>>> = LazyLock::new(Mutex::default);
+
+/// Records what `key` stands for, once.
+fn remember(key: &Key, source: &Source, constants: &[Constant]) {
+    let mut requests = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !requests.contains_key(key) {
+        requests.insert(
+            key.clone(),
+            compile::Request {
+                key: key.clone(),
+                source: *source,
+                constants: constants.to_vec(),
+            },
+        );
+    }
+}
+
+/// What `key` stands for: the source and constants a `module` call of this process computed it
+/// from, or `None` for a key no call of this process computed.
+pub fn request(key: &Key) -> Option<compile::Request> {
+    REQUESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .cloned()
+}
+
+/// Launches `module` over `grid` with `arguments`, on the installed context's stream; a meta
+/// context launches nothing.
+///
+/// A cubin takes its arguments in its parameter order, held to the signature its metadata states
+/// before anything reaches the driver; a native module takes its entry's call structure.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; [`Error::Signature`] when the arguments
+/// disagree with the module's signature; [`Error::KernelForm`] for a native module launched with
+/// other arguments than one call structure; the driver's or the entry's failure.
+pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Result<()> {
+    let context = context::current("a launch")?;
+    let Some(stream) = context.stream() else {
+        return Ok(());
+    };
+    let image = module.image.as_ref().ok_or_else(|| Error::MissingModule {
+        name: String::new(),
+        key: module.key.to_string(),
+    })?;
+
+    match image.as_ref() {
+        Image::Cubin { metadata, .. } => {
+            let mut packed = Arguments::new("launch");
+            for (position, argument) in arguments.iter().enumerate() {
+                // The module's own signature names each position; the packed words are then held
+                // to it, type by type.
+                let name = metadata.parameter_name(position);
+                match argument {
+                    Arg::Read(operand) | Arg::Write(operand) => packed.view(name, operand),
+                    Arg::Pointer(pointer) => packed.pointer(name, *pointer),
+                    Arg::I32(value) => packed.i32(name, *value),
+                    Arg::U32(value) => packed.u32(name, *value),
+                    Arg::I64(value) => packed.i64(name, *value),
+                    Arg::U64(value) => packed.u64(name, *value),
+                    Arg::F32(value) => packed.f32(name, *value),
+                    Arg::F64(value) => packed.f64(name, *value),
+                    Arg::Native(_) => {
+                        return Err(Error::KernelForm {
+                            operator: "launch",
+                            kernel: image.name().to_owned(),
+                            expected: "native",
+                            actual: "cubin",
+                        });
+                    }
+                };
+            }
+            image.launch(grid, &mut packed, stream)
+        }
+        Image::Native { .. } => match arguments {
+            [Arg::Native(call)] => {
+                let pointer = std::ptr::from_mut::<dyn NativeCall>(&mut **call).cast::<c_void>();
+                // SAFETY: the kernel package passes the call structure its module's entry
+                // declares, laid out as the module's header states it.
+                unsafe { image.native_raw(pointer, &**call, stream) }
+            }
+            _ => Err(Error::KernelForm {
+                operator: "launch",
+                kernel: image.name().to_owned(),
+                expected: "cubin",
+                actual: "native",
+            }),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operator dispatch
+// ---------------------------------------------------------------------------
+
+/// Calls the operator `O`: the kernel registered at the most specific path that covers the call's
+/// key, in the registry of the installed context's generation, computes it.
+///
+/// While the context records a launch table, the call adds one entry: the operator's name and the
+/// call's kernel, as the path it resolved to, its kernel's identity and the key of every module
+/// its launch reached, under the innermost profiler range, with the bytes the shadow outputs of
+/// the tensors it writes take when an update compares it ([`Args::written`]). Two generations whose
+/// tables hold the same entries for a bucket launch the same kernels for it. A profiler set on a
+/// context that captures places its probe around the call's launches ([`profiler::Profiler`]).
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; [`Error::Launch`], naming the operator and
+/// the key, when no kernel covers the key, the kernel fails or a probe cannot be launched.
+pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
+    let key = join(O::NAME, &O::key(&arguments));
+    let refused = |source| Error::Launch {
+        operator: O::NAME,
+        key: key.clone(),
+        source: Box::new(source),
+    };
+
+    let context = context::current("a call")?;
+    let (generation, recording, profiler) = {
+        let state = context.state();
+        (
+            state.kernels.clone(),
+            state.launches.is_some(),
+            state.profiler.clone(),
+        )
+    };
+    let generation = generation.ok_or_else(|| {
+        refused(Error::Unsupported {
+            operation: "a call",
+            reason: "the context holds no generation, whose registry resolves a kernel".to_owned(),
+        })
+    })?;
+    let (path, identity, kernel) = generation.resolve::<O>(&key).ok_or_else(|| {
+        refused(Error::Unsupported {
+            operation: "a call",
+            reason: "no kernel is registered at its key or any path above it".to_owned(),
+        })
+    })?;
+
+    // What a compared call's shadow outputs take, the tensors it writes each from an alignment
+    // boundary, is counted only when the table will hold it.
+    let shadow = recording.then(|| {
+        let mut arguments = arguments.clone();
+        crate::comparison::bytes(arguments.written().into_iter().map(|written| &*written))
+    });
+
+    // A profiler is set only on a context that captures, which records the launch table: the
+    // call's key and the innermost range's path name the probe around its launches.
+    let probe = match (&profiler, context.stream(), recording) {
+        (Some(profiler), Some(stream), true) => {
+            let range = crate::base::path(&context.state().paths);
+            profiler
+                .launch(O::NAME, &key, &range, stream)
+                .map_err(|source| refused(Error::Probe(source)))?
+                .map(|site| (profiler, stream.clone(), site))
+        }
+        _ => None,
+    };
+
+    if recording {
+        context.state().reached = Some(Vec::new());
+    }
+    let launched = kernel.launch(arguments).map_err(refused);
+    if recording {
+        // A refused call computes nothing, so the table states no entry for it.
+        if launched.is_ok() {
+            record(&context, O::NAME, (path, identity), shadow.unwrap_or(0));
+        } else {
+            context.state().reached = None;
+        }
+    }
+    launched?;
+
+    if let Some((profiler, stream, site)) = probe {
+        profiler
+            .launched(site, &stream)
+            .map_err(|source| refused(Error::Probe(source)))?;
+    }
+    Ok(())
+}
+
+/// Begins a call at `key` whose kernel runs elsewhere than [`call`] (a kernel of a deployment's
+/// module, which reaches this backend through `module` and `launch` alone): the modules it
+/// reaches from now on are its, until [`end_call`], and a profiler set on a context that captures
+/// places its probe before the call's launches, as [`call`] does for its own calls, under the
+/// operator the key names ([`profiler::Profiler::launch`]). Calls nest: each [`end_call`] ends the
+/// innermost call begun.
+///
+/// # Errors
+///
+/// [`Error::Launch`] when the probe cannot be launched; the call then carries no probe, and its
+/// [`end_call`] places none.
+pub fn begin_call(key: &str) -> Result<()> {
+    let Some(context) = context::installed() else {
+        return Ok(());
+    };
+    let (profiler, recording) = {
+        let mut state = context.state();
+        let recording = state.launches.is_some();
+        if recording {
+            state.reached = Some(Vec::new());
+        }
+        (state.profiler.clone(), recording)
+    };
+
+    // The probe's site is kept for the call's end whether or not one was placed, so the ends
+    // pair with their beginnings.
+    let operator = interned(key.split('/').next().unwrap_or(key));
+    let probe = match (profiler, context.stream(), recording) {
+        (Some(profiler), Some(stream), true) => {
+            let range = crate::base::path(&context.state().paths);
+            profiler
+                .launch(operator, key, &range, stream)
+                .map(|site| site.map(|site| (profiler, stream.clone(), site)))
+        }
+        _ => Ok(None),
+    };
+    let (site, failed) = match probe {
+        Ok(site) => (site, None),
+        Err(source) => (None, Some(source)),
+    };
+    context.state().sites.push(site);
+
+    match failed {
+        None => Ok(()),
+        Some(source) => Err(Error::Launch {
+            operator,
+            key: key.to_owned(),
+            source: Box::new(Error::Probe(source)),
+        }),
+    }
+}
+
+/// Ends the call [`begin_call`] began, which resolved to the kernel `identity` registered at
+/// `path`: while the context records a launch table, the call adds the entry [`call`] adds for
+/// its own calls, under the operator its path names, and the probe its beginning placed gets its
+/// stamp behind the call's launches.
+///
+/// # Errors
+///
+/// [`Error::Launch`] when the probe's stamp cannot be launched.
+pub fn end_call(path: &str, identity: &str) -> Result<()> {
+    let Some(context) = context::installed() else {
+        return Ok(());
+    };
+    let operator = interned(path.split('/').next().unwrap_or(path));
+    if context.state().launches.is_some() {
+        record(&context, operator, (path, identity), 0);
+    }
+
+    let site = context.state().sites.pop().flatten();
+    if let Some((profiler, stream, site)) = site {
+        profiler
+            .launched(site, &stream)
+            .map_err(|source| Error::Launch {
+                operator,
+                key: path.to_owned(),
+                source: Box::new(Error::Probe(source)),
+            })?;
+    }
+    Ok(())
+}
+
+/// The process's one copy of an operator's name a module's kernel is called by.
+fn interned(name: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(held) = names.get(name) {
+        return held;
+    }
+    let held: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(held);
+    held
+}
+
+/// Adds the call of `operator`'s kernel registered at `path` as `identity` to the launch table
+/// `context` is recording, with the modules its launch reached and the bytes `shadow` its
+/// comparison's shadow outputs take.
+fn record(context: &Context, operator: &'static str, (path, identity): (&str, &str), shadow: u64) {
+    let mut state = context.state();
+    let reached = state.reached.take().unwrap_or_default();
+    let range = crate::base::path(&state.paths);
+
+    let mut entry = format!("{path} {identity}");
+    for key in &reached {
+        entry.push(' ');
+        entry.push_str(key.as_str());
+    }
+    if let Some(launches) = state.launches.as_mut() {
+        launches.push((operator, entry, range, shadow));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod dispatch_tests {
+    use crate::{Kernel, Registry};
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::Generation;
+
+    struct Scale;
+
+    #[derive(Clone, crate::Args)]
+    struct ScaleArgs {
+        phase: &'static str,
+        seen: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Op for Scale {
+        const NAME: &'static str = "scale";
+        type Args<'a> = ScaleArgs;
+
+        fn key(arguments: &ScaleArgs) -> String {
+            arguments.phase.to_owned()
+        }
+    }
+
+    struct Named(&'static str);
+
+    /// A meta context whose generation's registry holds one kernel of `scale`, for the tests that
+    /// observe a context through its launch table.
+    pub(crate) fn scale_context() -> Context {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("built-in", "", Named("general"));
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
+        context
+    }
+
+    /// One call of `scale` under the installed context.
+    pub(crate) fn launch_scale() -> Result<()> {
+        call::<Scale>(ScaleArgs {
+            phase: "decode",
+            seen: Arc::default(),
+        })
+    }
+
+    impl Kernel<Scale> for Named {
+        fn launch(&self, arguments: ScaleArgs) -> Result<()> {
+            arguments.seen.lock().unwrap().push(self.0);
+            Ok(())
+        }
+    }
+
+    fn calls(registry: Registry, phases: &[&'static str]) -> Vec<&'static str> {
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
+        let _guard = context.enter();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for phase in phases {
+            call::<Scale>(ScaleArgs {
+                phase,
+                seen: Arc::clone(&seen),
+            })
+            .unwrap();
+        }
+        let calls = seen.lock().unwrap().clone();
+        drop(_guard);
+        calls
+    }
+
+    #[test]
+    fn a_call_takes_the_kernel_at_the_most_specific_path() {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("built-in", "", Named("general"));
+        registry.kernel::<Scale, _>("chunked", "prefill", Named("prefill"));
+
+        assert_eq!(
+            calls(registry, &["decode", "prefill", "prefill/long"]),
+            ["general", "prefill", "prefill"]
+        );
+    }
+
+    #[test]
+    fn a_later_registration_at_one_path_replaces_the_earlier() {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("built-in", "", Named("first"));
+        registry.kernel::<Scale, _>("package", "", Named("second"));
+
+        assert_eq!(calls(registry, &["decode"]), ["second"]);
+    }
+
+    #[test]
+    fn a_key_no_path_covers_is_refused_with_the_key() {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("chunked", "prefill", Named("prefill"));
+
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
+        let _guard = context.enter();
+
+        let refused = call::<Scale>(ScaleArgs {
+            phase: "decode",
+            seen: Arc::default(),
+        })
+        .unwrap_err();
+        assert!(
+            matches!(refused, Error::Launch { operator: "scale", ref key, .. } if key == "scale/decode")
+        );
+    }
+
+    struct Fill;
+
+    #[derive(Clone, crate::Args)]
+    struct FillArgs {
+        #[written]
+        out: crate::Operand,
+    }
+
+    impl Op for Fill {
+        const NAME: &'static str = "fill";
+        type Args<'a> = FillArgs;
+    }
+
+    struct Filling;
+
+    impl Kernel<Fill> for Filling {
+        fn launch(&self, _: FillArgs) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A recorded call states the bytes the shadow outputs of the tensors it writes take, each
+    /// from an alignment boundary: what an update's comparison of it carves.
+    #[test]
+    fn a_recorded_call_states_what_its_shadow_outputs_take() {
+        let mut registry = Registry::new();
+        registry.kernel::<Fill, _>("built-in", "", Filling);
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
+        context.record_launches();
+        let _guard = context.enter();
+
+        let out = crate::Operand::new(
+            platform::DevicePtr::from_address(0x1000),
+            tensor::DType::BF16,
+            &[3, 50],
+        );
+        call::<Fill>(FillArgs { out }).unwrap();
+
+        let table = context.take_launches();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].3, 3 * 50 * 2);
+    }
+
+    #[test]
+    fn a_recorded_call_names_its_kernel_and_its_registration() {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("built-in", "", Named("general"));
+        assert!(registry.covers("scale"));
+        assert!(!registry.covers("sca"));
+
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
+        context.record_launches();
+        let _guard = context.enter();
+        call::<Scale>(ScaleArgs {
+            phase: "decode",
+            seen: Arc::default(),
+        })
+        .unwrap();
+
+        let table = context.take_launches();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].0, "scale");
+        assert!(table[0].1.starts_with("scale built-in:"), "{}", table[0].1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profiler ranges
+// ---------------------------------------------------------------------------
+
+/// Runs `body`, the forward of the module instance at `path` of `class`, as a profiler range.
+///
+/// With no context installed, as when a module computes on CPU tensors alone, this is `body()`.
+/// A body that fails leaves its range without an exit marker; its error is the forward's.
+///
+/// # Errors
+///
+/// What `body` returns, or [`Error::Range`] when the profiler could not launch a marker.
+pub fn range<T, E: From<Error>>(
+    class: &str,
+    path: &str,
+    body: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let Some(context) = context::installed() else {
+        return body();
+    };
+
+    let failed = |source| Error::Range {
+        class: class.to_owned(),
+        path: path.to_owned(),
+        source,
+    };
+    let (profiler, recording) = {
+        let state = context.state();
+        (state.profiler.clone(), state.launches.is_some())
+    };
+
+    // Only a context that launches has a stream to put markers on.
+    let marker = match (&profiler, context.stream()) {
+        (Some(profiler), Some(stream)) => profiler
+            .enter(class, path, stream)
+            .map_err(failed)?
+            .map(|instance| (profiler, stream, instance)),
+        _ => None,
+    };
+
+    // The path is kept only for the launch table, and comes off whether or not the body failed.
+    if recording {
+        context.state().paths.push(path.to_owned());
+    }
+    let output = body();
+    if recording {
+        context.state().paths.pop();
+    }
+    let output = output?;
+
+    if let Some((profiler, stream, instance)) = marker {
+        profiler.exit(instance, stream).map_err(failed)?;
+    }
+    Ok(output)
+}
+
+/// A range entered with [`enter`], whose exit is a call of its own.
+pub struct Range {
+    profiler: std::sync::Arc<dyn Profiler>,
+    stream: Stream,
+    instance: u32,
+}
+
+/// Enters the range of the function `function` on the installed context: what a call that
+/// reports its entry and its exit apart (a probed function of a deployment's module) does at
+/// its entry. `None` when no context that launches has a profiler, or the profiler places no
+/// point at the function.
+///
+/// # Errors
+///
+/// [`Error::Range`] when the profiler could not launch its point.
+pub fn enter(function: &str) -> crate::Result<Option<Range>> {
+    let Some(context) = context::installed() else {
+        return Ok(None);
+    };
+    let profiler = context.state().profiler.clone();
+    let (Some(profiler), Some(stream)) = (profiler, context.stream().cloned()) else {
+        return Ok(None);
+    };
+    let entered = profiler
+        .enter(function, "", &stream)
+        .map_err(|source| Error::Range {
+            class: function.to_owned(),
+            path: String::new(),
+            source,
+        })?;
+    Ok(entered.map(|instance| Range {
+        profiler,
+        stream,
+        instance,
+    }))
+}
+
+impl Range {
+    /// Exits the range: the profiler's point at its exit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Range`] when the profiler could not launch its point.
+    pub fn exit(self) -> crate::Result<()> {
+        self.profiler
+            .exit(self.instance, &self.stream)
+            .map_err(|source| Error::Range {
+                class: String::new(),
+                path: String::new(),
+                source,
+            })
+    }
+}
+
+#[cfg(test)]
+mod profiler_tests {
+    use super::dispatch_tests::{launch_scale, scale_context};
+    use super::range;
+    use crate::{Context, Error, Result};
+
+    /// The module paths of the launch table `context` recorded.
+    fn paths(context: &Context) -> Vec<String> {
+        context
+            .take_launches()
+            .into_iter()
+            .map(|(_, _, path, _)| path)
+            .collect()
+    }
+
+    #[test]
+    fn a_launch_is_recorded_under_the_innermost_range() {
+        let context = scale_context();
+        context.record_launches();
+        let _guard = context.enter();
+
+        launch_scale().unwrap();
+        range("Block", "layers.0", || {
+            launch_scale()?;
+            range("Mlp", "layers.0.mlp", launch_scale)?;
+            // The inner range ended: the outer one is the innermost again.
+            launch_scale()
+        })
+        .unwrap();
+        launch_scale().unwrap();
+
+        assert_eq!(
+            paths(&context),
+            ["", "layers.0", "layers.0.mlp", "layers.0", ""]
+        );
+    }
+
+    #[test]
+    fn a_range_whose_body_fails_still_ends() {
+        let context = scale_context();
+        context.record_launches();
+        let _guard = context.enter();
+
+        let failed: Result<()> = range("Block", "layers.0", || {
+            Err(Error::NoContext {
+                operation: "a failing body",
+            })
+        });
+        assert!(failed.is_err());
+        launch_scale().unwrap();
+
+        assert_eq!(paths(&context), [""]);
+    }
+
+    #[test]
+    fn a_range_with_no_context_installed_runs_its_body() {
+        let output: Result<u32> = range("Block", "layers.0", || Ok(7));
+        assert_eq!(output.unwrap(), 7);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph breaks
+// ---------------------------------------------------------------------------
+
+/// States `work` as the host work between the launches issued so far and those that follow, by
+/// the context installed on this thread.
+///
+/// # Errors
+///
+/// [`Error::NoContext`]; [`Error::Break`] when the work fails, when the break taker refuses it,
+/// or when the stream is being captured and the context holds no break taker;
+/// [`Error::Platform`] when the stream cannot be queried.
+pub fn graph_break(work: HostWork) -> Result<()> {
+    let context = context::current("a graph break")?;
+
+    let taker = {
+        let mut state = context.state();
+        let path = crate::base::path(&state.paths);
+        if let Some(launches) = state.launches.as_mut() {
+            launches.push((BREAK, String::new(), path, 0));
+        }
+        state.breaks.clone()
+    };
+
+    // A meta forward computes nothing, on the device or on the host.
+    let Some(stream) = context.stream() else {
+        return Ok(());
+    };
+
+    match taker {
+        Some(taker) => taker(work),
+        None if stream.capture_status()? != CaptureStatus::None => Err(Error::Break(
+            "the stream is being captured and nothing takes the forward's graph breaks".into(),
+        )),
+        None => work().map_err(Error::Break),
+    }
+}
+
+#[cfg(test)]
+mod breaks_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{BREAK, HostWork, graph_break};
+    use crate::{Context, Error};
+
+    /// Host work that counts its calls.
+    fn counted(calls: &Arc<AtomicUsize>) -> HostWork {
+        let calls = Arc::clone(calls);
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_meta_context_records_the_break_and_runs_nothing() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let context = Context::meta(None);
+        context.record_launches();
+        let _guard = context.enter();
+
+        graph_break(counted(&calls)).unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            context.take_launches(),
+            [(BREAK, String::new(), String::new(), 0)]
+        );
+    }
+
+    #[test]
+    fn a_break_with_no_context_installed_names_what_is_missing() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let refused = graph_break(counted(&calls)).unwrap_err();
+
+        assert!(matches!(
+            refused,
+            Error::NoContext {
+                operation: "a graph break"
+            }
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}

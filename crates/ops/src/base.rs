@@ -1,0 +1,1034 @@
+//! Foundational types of `ops`: errors, tolerances, deterministic region allocator, and execution hooks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error as StdError;
+use std::ffi::c_void;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use platform::Stream;
+use tensor::{DType, DeviceLocation, Tensor};
+
+/// A failure of an operator, a launch, or a tensor operation on the device.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A call into the CUDA boundary failed: a stream, an event, a library, the communicator.
+    #[error("platform: {0}")]
+    Platform(#[from] platform::Error),
+
+    /// The generation holds no kernel for this launch: no registered kernel covers the operator,
+    /// or a module the launch entry names is not loaded (`Generation::contains`).
+    #[error("generation {generation} holds no kernel of `{operator}` for the launch `{key}`")]
+    MissingKernel {
+        operator: &'static str,
+        key: String,
+        generation: u64,
+    },
+
+    /// A module's key cannot be computed: the context states no device to compile for, or the
+    /// constants name one value twice.
+    #[error("compile: {0}")]
+    Compile(String),
+
+    /// A launching context's generation did not load the module a kernel asks for: a module is
+    /// compiled and loaded while the base prepares, and a miss while serving is an error.
+    #[error("the generation loaded no module {key} of {name}")]
+    MissingModule { name: String, key: String },
+
+    /// The kernel is of the other form than the operator launches it as.
+    #[error("operator `{operator}` launches `{kernel}` as a {expected}, but it is a {actual}")]
+    KernelForm {
+        operator: &'static str,
+        kernel: String,
+        expected: &'static str,
+        actual: &'static str,
+    },
+
+    /// A native entry returned a nonzero status.
+    #[error("native entry `{entry}` failed with status {status}{}", match message { Some(message) => format!(": {message}"), None => String::new() })]
+    Native {
+        entry: String,
+        status: i32,
+        message: Option<String>,
+    },
+
+    /// The module's metadata cannot be read, or lacks a field a launch needs.
+    #[error("kernel metadata: {0}")]
+    Metadata(String),
+
+    /// An operator's launch words disagree with the kernel's own signature: their number, the
+    /// parameter a word names at a position, a value its parameter's type does not hold, or the
+    /// global scratch.
+    #[error("operator `{operator}` launching `{kernel}`: {problem}")]
+    Signature {
+        /// The operator whose launch packed the words ([`crate::Op::NAME`]).
+        operator: &'static str,
+        /// The kernel's symbol, as its metadata names it.
+        kernel: String,
+        /// The disagreement, by position and by both names.
+        problem: String,
+    },
+
+    /// A launch grid does not fit the driver's limits.
+    #[error("grid: {0}")]
+    Grid(String),
+
+    /// An argument's shape, dtype, stride or rank does not match the operator.
+    #[error("operator `{operator}`: {problem}")]
+    Argument {
+        operator: &'static str,
+        problem: String,
+    },
+
+    /// A call no operator expresses: an operator's call it cannot compute (a collective with a
+    /// non-uniform count), or a tensor operation this backend has no kernel for, or whose
+    /// arguments no kernel it has covers.
+    #[error("{operation} is unsupported: {reason}")]
+    Unsupported {
+        /// The operator's name or the tensor operation: `"topk_softmax"`, `"max_pool2d"`.
+        operation: &'static str,
+        /// What the kernels lack for it.
+        reason: String,
+    },
+
+    /// A shape has more axes than the ABI holds, or a dtype has no whole-byte size.
+    #[error("shape: {0}")]
+    Shape(String),
+
+    /// A comparison's region cannot hold the shadow outputs of a compared call
+    /// ([`crate::comparison`]).
+    #[error("the shadow region has {available} bytes left, {needed} needed for a compared call")]
+    Shadow { needed: u64, available: u64 },
+
+    /// The context's region cannot hold an allocation.
+    #[error(
+        "an allocation of {needed} bytes does not fit the region: {used} of {capacity} bytes are in use"
+    )]
+    OutOfMemory {
+        /// The rounded size asked for.
+        needed: u64,
+        /// The furthest byte in use when the allocation was refused.
+        used: u64,
+        /// The region's size.
+        capacity: u64,
+    },
+
+    /// An operation on the device ran on a thread where execution installed no context.
+    #[error("{operation} needs an execution context, and none is installed on this thread")]
+    NoContext {
+        /// What was asked for, as the sentence's subject: `"a launch"`, `"a collective"`.
+        operation: &'static str,
+    },
+
+    /// A launch was refused: its arguments broke the operator's rules, the generation holds no
+    /// kernel for its key, or the kernel could not be launched.
+    #[error("operator `{operator}` with key `{key}`: {source}")]
+    Launch {
+        /// The operator's name ([`crate::Op::NAME`]).
+        operator: &'static str,
+        /// The call's key: the path its kernel is resolved at.
+        key: String,
+        /// Why the call was refused.
+        source: Box<Error>,
+    },
+
+    /// A host-to-device copy does not fit what is left of the input buffer.
+    #[error(
+        "a host-to-device copy of {needed} bytes at offset {at} does not fit the input buffer of {capacity} bytes"
+    )]
+    InputBufferExhausted {
+        /// The bytes the copy carries.
+        needed: u64,
+        /// The aligned offset the copy would start at.
+        at: u64,
+        /// The input buffer's size.
+        capacity: u64,
+    },
+
+    /// A context that launches was asked for a host-to-device copy with no input buffer set: the
+    /// copy reads page-locked memory, and there is none to read.
+    #[error(
+        "a host-to-device copy under a launching context needs an input buffer, and none is set"
+    )]
+    NoInputBuffer,
+
+    /// A collective was called without a group, with operands the group cannot move, or with a
+    /// place in the group that does not exist.
+    #[error("{collective}: {problem}")]
+    Collective {
+        /// The collective's name: `"all_gather"`, `"set_group"`.
+        collective: &'static str,
+        /// What is wrong with the call.
+        problem: String,
+    },
+
+    /// The profiler could not launch a range marker.
+    #[error("profiler range `{path}` of `{class}`: {source}")]
+    Range {
+        /// The module class the range belongs to.
+        class: String,
+        /// The module instance's path in the model.
+        path: String,
+        /// The profiler's own failure.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// The profiler could not launch a kernel's probe ([`Profiler::launch`](crate::Profiler::launch)).
+    #[error("probe point: {0}")]
+    Probe(Box<dyn std::error::Error + Send + Sync>),
+
+    /// A tensor or a device of another backend, or of the CPU, where one of this backend's is
+    /// needed.
+    #[error("{operation} needs a tensor of the CUDA backend, and was given one on {location:?}")]
+    ForeignTensor {
+        /// What was asked for, as the sentence's subject: `"a kernel operand"`.
+        operation: &'static str,
+        /// Where the tensor or the device is.
+        location: DeviceLocation,
+    },
+
+    /// A tensor with more axes than a kernel argument carries.
+    #[error("a tensor of {rank} axes is no kernel argument: an operand carries at most {limit}")]
+    Rank {
+        /// The tensor's number of axes.
+        rank: usize,
+        /// `tensor::nditer::MAX_DIMS`.
+        limit: usize,
+    },
+
+    /// An element type whose elements this backend cannot place in memory: a packed element
+    /// with no byte layout, or a view into a packed tensor that does not start at a whole byte.
+    #[error("{operation} cannot address {dtype:?} elements: {reason}")]
+    ElementType {
+        /// What was asked for: `"an allocation"`, `"a kernel operand"`.
+        operation: &'static str,
+        /// The element type.
+        dtype: DType,
+        /// What its layout lacks.
+        reason: &'static str,
+    },
+
+    /// A byte count beyond what the device addresses.
+    #[error("{elements} elements of {dtype:?} exceed the bytes a device addresses")]
+    TooLarge {
+        /// The element count asked for.
+        elements: u64,
+        /// The element type.
+        dtype: DType,
+    },
+
+    /// A tensor was asked for on a GPU other than the one the installed context computes on.
+    #[error("a tensor was asked for on GPU {asked} under a context of GPU {context}")]
+    WrongDevice {
+        /// The ordinal of the device the caller named.
+        asked: usize,
+        /// The ordinal of the context installed on the thread.
+        context: usize,
+    },
+
+    /// A meta tensor, which has no data, was given to a context that launches.
+    #[error("a meta tensor has no data for a launching context to compute on")]
+    MetaOperand,
+
+    /// A device-to-host read of a meta tensor, or under a meta context, which has no stream to
+    /// copy on.
+    #[error("a meta tensor has no data to read, and a meta context has no stream to read on")]
+    MetaRead,
+
+    /// A device-to-host read while the context's stream is being captured: the read would wait
+    /// for kernels that have not run.
+    #[error("a device-to-host read is refused while the stream is being captured")]
+    CapturedRead,
+
+    /// A graph break's host work failed, or the break was stated where nothing takes it.
+    #[error("a graph break: {0}")]
+    Break(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl Error {
+    /// An argument mismatch of `operator`.
+    pub fn argument(operator: &'static str, problem: impl Into<String>) -> Self {
+        Self::Argument {
+            operator,
+            problem: problem.into(),
+        }
+    }
+}
+
+impl From<Error> for tensor::Error {
+    /// The failure as the tensor library carries it across its backend traits.
+    fn from(error: Error) -> Self {
+        Self::Backend(Box::new(error))
+    }
+}
+
+/// The result of an operator call or a device operation.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+// ---------------------------------------------------------------------------
+// Tolerances
+// ---------------------------------------------------------------------------
+
+/// The largest magnitude an activation element is declared to have, for the absolute part of a
+/// data-free bound.
+///
+/// The operators read the hidden states of a normalized residual stream (an RMS normalization's
+/// output, whose weight is near one), the products a gated layer forms of them, and the value
+/// projections attention reads of them; their elements stay below 8. The envelope is a declaration
+/// about that data, which no key states, and an element beyond it is outside what a
+/// data-free tolerance covers.
+pub const VALUE_ENVELOPE: f32 = 8.0;
+
+/// How far one implementation of an operator may be from another.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tolerance {
+    /// The bound that does not scale with the reference value.
+    pub atol: f32,
+    /// The bound relative to the reference value.
+    pub rtol: f32,
+    /// Whether an element may cancel below its own terms, so that `rtol` is relative to the largest
+    /// magnitude of the output and not to the element.
+    pub cancels: bool,
+}
+
+impl Tolerance {
+    /// Two implementations that move values agree bit for bit.
+    pub const fn exact() -> Self {
+        Self {
+            atol: 0.0,
+            rtol: 0.0,
+            cancels: false,
+        }
+    }
+
+    /// A bound stated directly.
+    pub const fn new(atol: f32, rtol: f32) -> Self {
+        Self {
+            atol,
+            rtol,
+            cancels: false,
+        }
+    }
+
+    /// `2γₙ(u) + u_out`: two implementations of a reduction whose result is the scale of its
+    /// inputs, with the reduction accumulated in `accumulate` and rounded once to `output`; the
+    /// output's [`underflow`] unit is the absolute part.
+    pub fn rounding(reduction: u64, accumulate: DType, output: DType) -> Self {
+        Self {
+            atol: underflow(output) as f32,
+            rtol: relative(2.0 * gamma(reduction, accumulate) + unit_roundoff(output)),
+            cancels: false,
+        }
+    }
+
+    /// `2γₙ(u)√n + u_out`: two implementations of a sum of mixed-sign products, with the reduction
+    /// accumulated in `accumulate` and rounded once to `output`.
+    pub fn dot(reduction: u64, accumulate: DType, output: DType) -> Self {
+        Self::split_dot(reduction, 0, accumulate, output)
+    }
+
+    /// `2γₙ₊ₑ(u)√n + u_out`: [`Tolerance::dot`] for products that each cost `extra` roundings of
+    /// `accumulate` beyond what an `n`-term FP32 dot product's bound counts.
+    ///
+    /// A product within `k·u` of exact is `(1 + θₖ)` times it, and such factors compose with the
+    /// reduction's own into `γ` of the summed counts (Higham, *Accuracy and Stability of Numerical
+    /// Algorithms*, 2nd ed., Lemma 3.3), so a product's excess error lengthens the reduction `γ`
+    /// is taken over. The `√n` that relates `Σ|aᵢbᵢ|` to the result stays the count of products.
+    /// The output's [`underflow`] unit is the absolute part.
+    pub fn split_dot(reduction: u64, extra: u64, accumulate: DType, output: DType) -> Self {
+        let products = reduction as f64;
+        Self {
+            atol: underflow(output) as f32,
+            rtol: relative(
+                2.0 * gamma(reduction + extra, accumulate) * products.sqrt()
+                    + unit_roundoff(output),
+            ),
+            cancels: true,
+        }
+    }
+
+    /// The same bound with an envelope for rows that cancel harder than [`Tolerance::dot`] covers.
+    ///
+    /// The envelope is a declaration about the data an operator sees, not something derivable from
+    /// the key; the operator's documentation says which data it is for.
+    pub const fn with_atol(self, atol: f32) -> Self {
+        Self { atol, ..self }
+    }
+
+    /// Whether `candidate` is within this bound of `reference`.
+    pub fn allows(&self, reference: f32, candidate: f32) -> bool {
+        self.allows_within(reference.abs(), reference, candidate)
+    }
+
+    /// Whether `candidate` is within this bound of `reference`, an element of an output whose
+    /// largest magnitude is `peak`.
+    pub fn allows_within(&self, peak: f32, reference: f32, candidate: f32) -> bool {
+        let difference = (f64::from(candidate) - f64::from(reference)).abs();
+        let magnitude = if self.cancels { peak } else { reference.abs() };
+        let bound = f64::from(self.atol) + f64::from(self.rtol) * f64::from(magnitude);
+        difference <= bound
+    }
+}
+
+/// The unit round-off `u` of an element type: half the gap between one and the next value above
+/// it, which is the factor every rounding bound is written with (Higham, *Accuracy and Stability
+/// of Numerical Algorithms*, 2nd ed., §2.2). An integer rounds nothing.
+pub fn unit_roundoff(dtype: DType) -> f64 {
+    match dtype {
+        DType::F64 => 1.110_223_024_625_156_5e-16, // 2^-53
+        DType::F32 => 5.960_464_477_539_063e-8,    // 2^-24
+        DType::BF16 => 3.906_25e-3,                // 2^-8
+        DType::F16 => 4.882_812_5e-4,              // 2^-11
+        DType::F8E4M3 => 6.25e-2,                  // 2^-4
+        DType::F4 => 2.5e-1,                       // 2^-2
+        DType::U8 | DType::U32 | DType::I16 | DType::I32 | DType::I64 => 0.0,
+        // An element type the tensor library adds has no bound until it is stated here: a NaN
+        // bound holds for no pair of values, so a comparison under it fails instead of passing.
+        _ => f64::NAN,
+    }
+}
+
+/// The spacing of an element type's subnormal grid: its smallest positive subnormal, `2^(1 − bias
+/// − p + 1)` for a `p`-bit significand. An integer rounds nothing.
+///
+/// Below the smallest normal value the representable numbers are evenly spaced by this unit, so a
+/// rounding there errs by up to half of it whatever the value's size, and two implementations
+/// that round near-equal values store them at most one unit apart: the absolute part of a bound
+/// on a result rounded into `dtype`. Every unit but FP64's is exact in FP32, so the `atol` a
+/// tolerance stores is the unit itself.
+pub fn underflow(dtype: DType) -> f64 {
+    match dtype {
+        DType::F64 => f64::from_bits(1),          // 2^-1074
+        DType::F32 => 1.401_298_464_324_817e-45,  // 2^-149
+        DType::BF16 => 9.183_549_615_799_121e-41, // 2^-133
+        DType::F16 => 5.960_464_477_539_063e-8,   // 2^-24
+        DType::F8E4M3 => 1.953_125e-3,            // 2^-9
+        DType::F4 => 0.5,                         // 2^-1
+        DType::U8 | DType::U32 | DType::I16 | DType::I32 | DType::I64 => 0.0,
+        // As for `unit_roundoff`: a type without a stated grid bounds nothing.
+        _ => f64::NAN,
+    }
+}
+
+/// The element type a reduction over `dtype` accumulates in.
+///
+/// Every operator here accumulates a floating reduction in FP32, so the bounds are written with
+/// `u = 2^-24` whatever the input dtype is; FP64 alone accumulates in itself, because FP32 would
+/// lose what its elements hold.
+pub const fn accumulate(dtype: DType) -> DType {
+    match dtype {
+        DType::F64 => DType::F64,
+        _ => DType::F32,
+    }
+}
+
+/// `γₙ = n·u/(1 − n·u)` for a length-`n` reduction accumulated in `accumulate`.
+///
+/// Saturates at 1 for a reduction so long that `n·u ≥ 1`, where the expression stops being a bound;
+/// no operator here reduces over enough terms for that to happen in FP32 (`n` would be 2²⁴).
+pub fn gamma(reduction: u64, accumulate: DType) -> f64 {
+    let terms = reduction as f64 * unit_roundoff(accumulate);
+    if terms >= 1.0 {
+        1.0
+    } else {
+        terms / (1.0 - terms)
+    }
+}
+
+/// The roundings beyond an `n`-term FP32 dot product's that Triton's `tf32x3` product costs:
+/// `21 + ⌈3n/1024⌉`, the `extra` of [`Tolerance::split_dot`].
+///
+/// `tl.dot(…, input_precision="tf32x3")` splits each FP32 operand `a` into its head, `a` rounded
+/// to the nearest TF32 (`cvt.rna.tf32.f32`, eleven significant bits, so `|a − head| ≤ 2⁻¹¹|a|`),
+/// and the rest `a − head`, exact in FP32, which the tensor cores read truncated to TF32 (within
+/// `2⁻¹⁰` of the rest, `2⁻²¹` of `a`). The head·head, rest·head and head·rest products are exact
+/// in FP32 and the rest·rest one, at most `2⁻²²|ab|`, is dropped, so a product is within
+/// `(20 + 2⁻⁷)·u·|ab|` of exact, `u = 2⁻²⁴`. The two passes of rests are summed first, into
+/// partial sums below `2⁻¹⁰(1 + 2⁻¹¹)·Σ|aᵢbᵢ|`, so the `3n` additions cost
+/// `n·(1 + 3·2⁻¹⁰(1 + 2⁻¹¹))·u·Σ|aᵢbᵢ|` where an FP32 dot product's bound counts `n·u·Σ|aᵢbᵢ|`.
+/// Both excesses together lie below `(21 + ⌈3n/1024⌉)·u·Σ|aᵢbᵢ|`.
+pub fn tf32x3(reduction: u64) -> u64 {
+    21 + (3 * reduction).div_ceil(1024)
+}
+
+/// An `f64` bound as the `f32` a tolerance is stored in.
+fn relative(value: f64) -> f32 {
+    value as f32
+}
+
+// ---------------------------------------------------------------------------
+// Allocator
+// ---------------------------------------------------------------------------
+
+/// The size every block is rounded up to, and the alignment of every address.
+///
+/// Kernels read their operands through vector loads; 256 bytes covers every element type and
+/// vector width, and matches the alignment of the shadow outputs in `ops`.
+pub const ALIGNMENT: u64 = 256;
+
+/// The allocator of one region, or of none.
+///
+/// An allocator over a device range hands out addresses inside it. An allocator without a range
+/// only counts: its addresses start at zero and mean nothing, and [`Allocator::peak`] is the size
+/// of the region a forward of the same shapes needs.
+#[derive(Debug)]
+pub struct Allocator {
+    /// The region's first address; zero when the allocator only counts.
+    base: u64,
+    /// The region's size in bytes; unbounded when the allocator only counts.
+    capacity: u64,
+    blocks: Mutex<Blocks>,
+}
+
+/// The free blocks below `top`, indexed twice: by size for placement and by offset for merging.
+#[derive(Debug, Default)]
+struct Blocks {
+    /// How many resets the region has seen; a block names the reset it was allocated under.
+    resets: u64,
+    /// The offset below which blocks are in use or free; everything from here on is unused or
+    /// was given back.
+    top: u64,
+    /// The furthest end of any block given out since the reset: no address from here on has
+    /// been written by this forward.
+    reached: u64,
+    /// The furthest `top` reached under any reset.
+    peak: u64,
+    /// `(bytes, offset)` of every free block, so the first entry at or above a size is the
+    /// smallest block that holds it at the lowest address.
+    by_size: BTreeSet<(u64, u64)>,
+    /// `offset -> bytes` of the same blocks, so a freed block finds its neighbours.
+    by_offset: BTreeMap<u64, u64>,
+}
+
+impl Allocator {
+    /// The allocator of the `capacity` bytes at device address `base`.
+    pub fn new(base: u64, capacity: u64) -> Self {
+        Self {
+            base,
+            capacity,
+            blocks: Mutex::new(Blocks::default()),
+        }
+    }
+
+    /// An allocator with no memory behind it, which measures what a forward needs.
+    pub fn counting() -> Self {
+        Self::new(0, u64::MAX)
+    }
+
+    /// An empty allocator over this one's region: it hands out the addresses this one does for
+    /// the same sequence of allocations, and shares no block with it.
+    pub fn alike(&self) -> Self {
+        Self::new(self.base, self.capacity)
+    }
+
+    /// A block of at least `bytes` bytes: its address, and the reset it belongs to.
+    ///
+    /// The caller hands both back to [`Allocator::free`] with the same `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfMemory`] when neither a free block nor the unused end of the region holds
+    /// the block.
+    pub fn allocate(&self, bytes: u64) -> Result<(u64, u64)> {
+        let needed = rounded(bytes);
+        let mut blocks = self.lock();
+
+        // The smallest free block that holds the request, lowest address first.
+        if let Some(&(size, offset)) = blocks.by_size.range((needed, 0)..).next() {
+            blocks.remove(offset, size);
+            if size > needed {
+                // The rest of the block has no free neighbour: the block was free as a whole,
+                // so what surrounded it is in use.
+                blocks.insert(offset + needed, size - needed);
+            }
+            return Ok((self.base + offset, blocks.resets));
+        }
+
+        let offset = blocks.top;
+        let end = offset
+            .checked_add(needed)
+            .filter(|end| *end <= self.capacity)
+            .ok_or(Error::OutOfMemory {
+                needed,
+                used: blocks.top,
+                capacity: self.capacity,
+            })?;
+        blocks.top = end;
+        blocks.reached = blocks.reached.max(end);
+        blocks.peak = blocks.peak.max(end);
+        Ok((self.base + offset, blocks.resets))
+    }
+
+    /// A block of at least `bytes` bytes at addresses no block has had since the reset.
+    ///
+    /// The destination of a host-to-device copy takes its memory here. A captured graph's input
+    /// copies are issued before the graph replays, so their destinations must hold their values
+    /// from before the first node until their consumers read them: an address an earlier tensor
+    /// of the forward had would be overwritten by that tensor's kernels during the replay.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfMemory`] when the unused end of the region does not hold the block.
+    pub fn allocate_unused(&self, bytes: u64) -> Result<(u64, u64)> {
+        let needed = rounded(bytes);
+        let mut blocks = self.lock();
+
+        let offset = blocks.reached;
+        let end = offset
+            .checked_add(needed)
+            .filter(|end| *end <= self.capacity)
+            .ok_or(Error::OutOfMemory {
+                needed,
+                used: blocks.reached,
+                capacity: self.capacity,
+            })?;
+
+        // What was given back between `top` and the block stays available to later tensors.
+        // No free block ends at `top`, so this one has no free neighbour to merge with.
+        let top = blocks.top;
+        if offset > top {
+            blocks.insert(top, offset - top);
+        }
+
+        blocks.top = end;
+        blocks.reached = end;
+        blocks.peak = blocks.peak.max(end);
+        Ok((self.base + offset, blocks.resets))
+    }
+
+    /// Returns the block [`Allocator::allocate`] gave for `bytes` at `address` under `reset`.
+    ///
+    /// A block of an earlier reset is no longer part of the region's state: the forward that
+    /// follows a reset starts from an empty region whatever its predecessor's tensors do.
+    pub fn free(&self, address: u64, bytes: u64, reset: u64) {
+        let mut blocks = self.lock();
+        if reset != blocks.resets {
+            return;
+        }
+
+        let mut offset = address - self.base;
+        let mut size = rounded(bytes);
+
+        // Merge with the free block that ends where this one starts.
+        if let Some((&left, &left_size)) = blocks.by_offset.range(..offset).next_back()
+            && left + left_size == offset
+        {
+            blocks.remove(left, left_size);
+            offset = left;
+            size += left_size;
+        }
+
+        // Merge with the free block that starts where this one ends.
+        if let Some(&right_size) = blocks.by_offset.get(&(offset + size)) {
+            blocks.remove(offset + size, right_size);
+            size += right_size;
+        }
+
+        if offset + size == blocks.top {
+            blocks.top = offset;
+        } else {
+            blocks.insert(offset, size);
+        }
+    }
+
+    /// Empties the region: the start of a forward.
+    pub fn reset(&self) {
+        let mut blocks = self.lock();
+        blocks.resets += 1;
+        blocks.top = 0;
+        blocks.reached = 0;
+        blocks.by_size.clear();
+        blocks.by_offset.clear();
+    }
+
+    /// The furthest byte of the region any forward reached.
+    pub fn peak(&self) -> u64 {
+        self.lock().peak
+    }
+
+    /// The bytes of the region below which blocks are in use or free: zero when every tensor
+    /// allocated since the reset has been dropped.
+    pub fn used(&self) -> u64 {
+        self.lock().top
+    }
+
+    /// The block state. One worker thread issues a device's work, so the lock is uncontended;
+    /// it exists because a tensor may be dropped on another thread. A panic while it was held
+    /// cannot leave the indexes inconsistent in a way a later forward observes, since every
+    /// forward starts with a reset.
+    fn lock(&self) -> MutexGuard<'_, Blocks> {
+        self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Blocks {
+    fn insert(&mut self, offset: u64, bytes: u64) {
+        self.by_size.insert((bytes, offset));
+        self.by_offset.insert(offset, bytes);
+    }
+
+    fn remove(&mut self, offset: u64, bytes: u64) {
+        self.by_size.remove(&(bytes, offset));
+        self.by_offset.remove(&offset);
+    }
+}
+
+/// `bytes` rounded up to whole blocks of [`ALIGNMENT`]; an empty tensor still takes one, so two
+/// live tensors never share an address.
+fn rounded(bytes: u64) -> u64 {
+    bytes.max(1).next_multiple_of(ALIGNMENT)
+}
+
+/// A block taken from an [`Allocator`], returned to it when dropped.
+#[derive(Debug)]
+pub(crate) struct Allocation {
+    allocator: Arc<Allocator>,
+    /// The device address of the block's first byte.
+    address: u64,
+    /// The length asked of the allocator, in bytes.
+    bytes: u64,
+    /// The allocator's reset the block was allocated under.
+    reset: u64,
+}
+
+impl Allocation {
+    /// Allocates a block of `bytes` bytes from `allocator`.
+    pub(crate) fn take(allocator: Arc<Allocator>, bytes: u64) -> Result<Self> {
+        let (address, reset) = allocator.allocate(bytes)?;
+        Ok(Self {
+            allocator,
+            address,
+            bytes,
+            reset,
+        })
+    }
+
+    /// Allocates a block of `bytes` bytes at addresses unused since the last reset.
+    pub(crate) fn take_unused(allocator: Arc<Allocator>, bytes: u64) -> Result<Self> {
+        let (address, reset) = allocator.allocate_unused(bytes)?;
+        Ok(Self {
+            allocator,
+            address,
+            bytes,
+            reset,
+        })
+    }
+
+    /// The device address of the block's first byte.
+    pub(crate) const fn address(&self) -> u64 {
+        self.address
+    }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.allocator.free(self.address, self.bytes, self.reset);
+    }
+}
+
+#[cfg(test)]
+mod allocator_tests {
+    use super::{ALIGNMENT, Allocator};
+    use crate::Error;
+
+    const BASE: u64 = 0x1000_0000;
+
+    /// Runs a fixed forward-like sequence and returns every address it received.
+    fn forward(allocator: &Allocator) -> Vec<u64> {
+        let (a, reset) = allocator.allocate(1000).unwrap();
+        let (b, _) = allocator.allocate(300).unwrap();
+        allocator.free(a, 1000, reset);
+        let (c, _) = allocator.allocate(512).unwrap();
+        let (d, _) = allocator.allocate(4096).unwrap();
+        allocator.free(b, 300, reset);
+        let (e, _) = allocator.allocate(100).unwrap();
+        vec![a, b, c, d, e]
+    }
+
+    #[test]
+    fn addresses_are_aligned_and_inside_the_region() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        for address in forward(&allocator) {
+            assert_eq!(address % ALIGNMENT, 0);
+            assert!((BASE..BASE + (1 << 20)).contains(&address));
+        }
+    }
+
+    #[test]
+    fn the_same_sequence_after_a_reset_receives_the_same_addresses() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        let first = forward(&allocator);
+        allocator.reset();
+        let second = forward(&allocator);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_counting_allocator_places_blocks_as_a_region_does() {
+        let region = Allocator::new(BASE, 1 << 20);
+        let counting = Allocator::counting();
+        let placed: Vec<u64> = forward(&region).iter().map(|a| a - BASE).collect();
+        assert_eq!(placed, forward(&counting));
+        assert_eq!(region.peak(), counting.peak());
+    }
+
+    #[test]
+    fn a_freed_block_is_reused_by_the_smallest_fit_at_the_lowest_address() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        let (small, reset) = allocator.allocate(256).unwrap();
+        let (_keep_a, _) = allocator.allocate(256).unwrap();
+        let (large, _) = allocator.allocate(1024).unwrap();
+        let (_keep_b, _) = allocator.allocate(256).unwrap();
+        allocator.free(large, 1024, reset);
+        allocator.free(small, 256, reset);
+
+        // 256 bytes fit both holes; the smaller one is taken.
+        assert_eq!(allocator.allocate(200).unwrap().0, small);
+        // 512 bytes fit only the larger one, whose rest stays free for the next request.
+        assert_eq!(allocator.allocate(512).unwrap().0, large);
+        assert_eq!(allocator.allocate(512).unwrap().0, large + 512);
+    }
+
+    #[test]
+    fn neighbouring_free_blocks_merge_and_the_end_of_the_region_is_given_back() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        let (a, reset) = allocator.allocate(256).unwrap();
+        let (b, _) = allocator.allocate(256).unwrap();
+        let (c, _) = allocator.allocate(256).unwrap();
+        allocator.free(a, 256, reset);
+        allocator.free(c, 256, reset);
+        assert_eq!(allocator.used(), 512);
+        allocator.free(b, 256, reset);
+        assert_eq!(allocator.used(), 0);
+
+        // The merged region serves one block as large as the three together.
+        assert_eq!(allocator.allocate(768).unwrap().0, a);
+        assert_eq!(allocator.peak(), 768);
+    }
+
+    #[test]
+    fn a_block_of_an_earlier_reset_does_not_return_to_the_region() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        let (stale, reset) = allocator.allocate(256).unwrap();
+        allocator.reset();
+        let (first, _) = allocator.allocate(256).unwrap();
+        let (second, _) = allocator.allocate(256).unwrap();
+        allocator.free(stale, 256, reset);
+
+        // Had the stale block been freed into the region, this would receive `first`'s address.
+        let (third, _) = allocator.allocate(256).unwrap();
+        assert_eq!((first, second, third), (BASE, BASE + 256, BASE + 512));
+    }
+
+    #[test]
+    fn an_unused_block_takes_no_address_an_earlier_block_had() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        let (a, reset) = allocator.allocate(512).unwrap();
+        let (b, _) = allocator.allocate(256).unwrap();
+        allocator.free(b, 256, reset);
+        allocator.free(a, 512, reset);
+        assert_eq!(allocator.used(), 0);
+
+        // An ordinary block reuses the start of the region; an unused one lies past both.
+        let (unused, _) = allocator.allocate_unused(256).unwrap();
+        assert_eq!(unused, BASE + 768);
+
+        // The addresses given back before it still serve later tensors.
+        assert_eq!(allocator.allocate(768).unwrap().0, BASE);
+        assert_eq!(allocator.peak(), 1024);
+    }
+
+    #[test]
+    fn unused_blocks_follow_one_another_and_repeat_after_a_reset() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        let sequence = |allocator: &Allocator| {
+            let (a, reset) = allocator.allocate(300).unwrap();
+            let (first, _) = allocator.allocate_unused(100).unwrap();
+            allocator.free(a, 300, reset);
+            let (second, _) = allocator.allocate_unused(100).unwrap();
+            let (b, _) = allocator.allocate(300).unwrap();
+            [a, first, second, b]
+        };
+
+        let before = sequence(&allocator);
+        assert_eq!(before, [BASE, BASE + 512, BASE + 768, BASE]);
+        allocator.reset();
+        assert_eq!(sequence(&allocator), before);
+    }
+
+    #[test]
+    fn an_allocation_beyond_the_region_is_refused_with_what_is_in_use() {
+        let allocator = Allocator::new(BASE, 1024);
+        allocator.allocate(768).unwrap();
+        let refused = allocator.allocate(512).unwrap_err();
+        assert!(matches!(
+            refused,
+            Error::OutOfMemory {
+                needed: 512,
+                used: 768,
+                capacity: 1024
+            }
+        ));
+    }
+
+    #[test]
+    fn empty_tensors_receive_distinct_addresses() {
+        let allocator = Allocator::counting();
+        let (a, _) = allocator.allocate(0).unwrap();
+        let (b, _) = allocator.allocate(0).unwrap();
+        assert_ne!(a, b);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Execution hooks and handles
+// ---------------------------------------------------------------------------
+
+/// A host rendezvous of the members of a group on one host: it returns once each of them called
+/// it.
+pub type Meet = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
+/// The operator name a graph break has in a launch table.
+pub const BREAK: &str = "graph_break";
+
+/// The host work of one graph break. It is called on the thread that issues the forward, once
+/// per eager forward and once per replay of a graph captured from it.
+pub type HostWork =
+    Arc<dyn Fn() -> std::result::Result<(), Box<dyn StdError + Send + Sync>> + Send + Sync>;
+
+/// What execution implements to time a model's modules on the device.
+///
+/// Which classes carry markers is the deployment's choice, so [`Profiler::enter`] returns `None`
+/// for a class it does not time and the module then runs as if no profiler were set.
+pub trait Profiler: Send + Sync {
+    /// The module instance at `path` of `class` is entered on `stream`: launches its entry
+    /// marker and returns the instance [`Profiler::exit`] is given, or `None` when the class
+    /// carries no marker.
+    ///
+    /// # Errors
+    ///
+    /// When the marker could not be launched.
+    fn enter(
+        &self,
+        class: &str,
+        path: &str,
+        stream: &Stream,
+    ) -> std::result::Result<Option<u32>, Box<dyn StdError + Send + Sync>>;
+
+    /// The instance [`Profiler::enter`] returned ends on `stream`: launches its exit marker.
+    ///
+    /// # Errors
+    ///
+    /// When the marker could not be launched.
+    fn exit(
+        &self,
+        instance: u32,
+        stream: &Stream,
+    ) -> std::result::Result<(), Box<dyn StdError + Send + Sync>>;
+
+    /// A call of `operator` at `key` (the operator's name and the path its arguments specialize
+    /// on, [`crate::call`]) is about to launch on `stream` inside the innermost range at `path`
+    /// (empty outside every range): launches a probe before it and returns the site
+    /// [`Profiler::launched`] is given, or `None` when the call carries no probe. The default
+    /// places none.
+    ///
+    /// # Errors
+    ///
+    /// When the probe could not be launched.
+    fn launch(
+        &self,
+        operator: &'static str,
+        key: &str,
+        path: &str,
+        stream: &Stream,
+    ) -> std::result::Result<Option<u32>, Box<dyn StdError + Send + Sync>> {
+        let _ = (operator, key, path, stream);
+        Ok(None)
+    }
+
+    /// The call [`Profiler::launch`] returned `site` for was issued on `stream`: launches the
+    /// probe behind it.
+    ///
+    /// # Errors
+    ///
+    /// When the probe could not be launched.
+    fn launched(
+        &self,
+        site: u32,
+        stream: &Stream,
+    ) -> std::result::Result<(), Box<dyn StdError + Send + Sync>> {
+        let _ = (site, stream);
+        Ok(())
+    }
+}
+
+/// The path of the innermost range the thread's forward is inside, or the empty path outside
+/// every range: the module path of a launch.
+pub(crate) fn path(paths: &[String]) -> String {
+    paths.last().cloned().unwrap_or_default()
+}
+
+/// The transport an exchange runs over: a borrowed, non-owning handle.
+///
+/// The module's lifecycle entries create it on the device and keep it for the life of the expert
+/// group; the worker owns that lifetime and passes the handle here. A handle is only valid on the
+/// device and with the group it was created for, and only between its creation and its release.
+#[derive(Clone, Copy)]
+pub struct ExchangeTransport {
+    handle: *mut c_void,
+}
+
+// SAFETY: the handle is an opaque address the module reads on the thread that launches, and nothing
+// here dereferences it; a forward that carries it may be built on one thread and used on another.
+unsafe impl Send for ExchangeTransport {}
+// SAFETY: as above: sharing the address reads nothing through it.
+unsafe impl Sync for ExchangeTransport {}
+
+impl ExchangeTransport {
+    /// Borrow the module's transport from its opaque handle.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be the value the module's creation entry returned for this device and group,
+    /// and must stay valid for every launch this transport is passed to.
+    pub const unsafe fn from_handle(handle: *mut c_void) -> Self {
+        Self { handle }
+    }
+
+    /// The opaque handle the module reads.
+    pub fn handle(self) -> *mut c_void {
+        self.handle
+    }
+}
+
+impl fmt::Debug for ExchangeTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("ExchangeTransport")
+            .field(&format_args!("0x{:x}", self.handle as usize))
+            .finish()
+    }
+}
+
+/// The counters a context lends its forwards' routed layers, by the layer's module path.
+#[derive(Clone, Default)]
+pub struct ExpertLoad {
+    /// Per layer, its `[experts]` I64 counters, indexed by the model's own expert id.
+    layers: Arc<BTreeMap<String, Tensor>>,
+}
+
+impl ExpertLoad {
+    /// The load over `layers`: each routed layer's module path with its `[experts]` I64 counters,
+    /// external tensors over memory the caller keeps valid, at their addresses, for as long as a
+    /// context lends them or a graph captured under it replays.
+    pub fn new(layers: BTreeMap<String, Tensor>) -> Self {
+        Self {
+            layers: Arc::new(layers),
+        }
+    }
+
+    /// The counters of the routed layer at module path `module`, when the load holds them.
+    pub fn layer(&self, module: &str) -> Option<&Tensor> {
+        self.layers.get(module)
+    }
+}

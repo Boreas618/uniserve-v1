@@ -34,185 +34,22 @@
 //! token's sums back. The transport is the context's, beside the group
 //! ([`Context::set_exchange`]), so a module states the exchange's tensors and never the handle.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
-use platform::nccl::{Communicator, DataType, ReduceOp, group as nccl_group};
-use platform::{CaptureStatus, DeviceRange, Event, EventFlags, Stream};
+use platform::nccl::{DataType, ReduceOp, group as nccl_group};
+use platform::{CaptureStatus, DeviceRange, Stream};
 use tensor::{DType, Tensor};
 
 use crate::Operand;
+use crate::backend as storage;
 use crate::context::{self, Context};
 use crate::moe::{ExchangeArgs, ExpertExchange};
-use crate::{Error, Result, storage};
+use crate::{Error, Result};
 
-/// The priority of a group's side stream: the driver clamps it to the device's highest.
-///
-/// A started collective's kernels are small and everything on the forward's stream waits for
-/// them sooner or later, so they take an SM as soon as one frees instead of queueing behind a
-/// whole projection.
-const SIDE_PRIORITY: i32 = -5;
-
-/// How many started collectives a group keeps an end event for.
-///
-/// The events are taken in turn. A collective started after sixteen others that are not yet
-/// finished takes the first one's event again, and finishing the first then waits for the later
-/// one, which is later on the same side stream: the order still holds.
-const ENDS: usize = 16;
-
-/// A rank's NCCL communicator, with the side stream its started collectives run on.
-///
-/// Execution creates one group per communicator and sets it on the contexts of the runners that
-/// share it ([`Context::set_group`]); a context beside one of them for a capture on another
-/// thread takes a group beside it ([`Group::beside`]), over the same communicator with a side
-/// stream of its own. The communicator may be called from one thread at a time,
-/// which the one worker thread of a device already keeps; the lock states it in the type, so
-/// that contexts sharing a group move to their device's thread with their runners.
-///
-/// Dropping the last group over a communicator leaks the communicator, as dropping a
-/// [`Communicator`] does: its owner destroys it in an orderly end with [`Group::destroy`].
-pub struct Group {
-    communicator: Arc<Mutex<Communicator>>,
-    /// The stream a started collective runs on, beside the forward's own, so a module's compute
-    /// overlaps the transfer. Inside a capture the events below make it a branch of the graph.
-    side: Stream,
-    /// Orders the side stream after what the forward's stream issued so far.
-    fork: Event,
-    /// The end of each started collective, which a forward's stream waits for.
-    ends: Vec<Event>,
-    /// The end event the next started collective takes, modulo [`ENDS`].
-    next: AtomicUsize,
-    /// How the group's members on this host meet before each collective launch outside a
-    /// capture ([`Group::with_meet`]); `None` for a group whose members need not.
-    meet: Option<Meet>,
-}
-
-/// A host rendezvous of the members of a group on one host: it returns once each of them called
-/// it.
-pub type Meet = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+pub use crate::base::Meet;
+pub use crate::context::Group;
 
 impl Group {
-    /// The group of `communicator`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
-    pub fn new(communicator: Communicator) -> Result<Self> {
-        let side = Stream::with_priority(communicator.device(), SIDE_PRIORITY)?;
-
-        Ok(Self {
-            communicator: Arc::new(Mutex::new(communicator)),
-            side,
-            fork: Event::new(EventFlags::default()),
-            ends: (0..ENDS)
-                .map(|_| Event::new(EventFlags::default()))
-                .collect(),
-            next: AtomicUsize::new(0),
-            meet: None,
-        })
-    }
-
-    /// The group whose members on this host call `meet` together before each collective launch
-    /// issued outside a capture that waits on its device for the other members (module
-    /// documentation): every launch of a group but a finish. Every member issues the group's
-    /// collectives in the same order and captures the same ones, so the `n`-th meeting of every
-    /// member is the same launch's.
-    #[must_use]
-    pub fn with_meet(self, meet: Meet) -> Self {
-        Self {
-            meet: Some(meet),
-            ..self
-        }
-    }
-
-    /// A group over the same communicator with a side stream and events of its own, and no
-    /// meeting: what a context beside one of this group's issues through
-    /// ([`Context::beside`]). Its started collectives join no stream of this group's, so a
-    /// capture on another thread records none of the work this group's forwards issue meanwhile,
-    /// and a captured launch holds no device, so it needs no meeting. The communicator's lock
-    /// keeps the two groups' calls apart.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
-    pub fn beside(&self) -> Result<Self> {
-        let device = self.communicator().device();
-        let side = Stream::with_priority(device, SIDE_PRIORITY)?;
-
-        Ok(Self {
-            communicator: Arc::clone(&self.communicator),
-            side,
-            fork: Event::new(EventFlags::default()),
-            ends: (0..ENDS)
-                .map(|_| Event::new(EventFlags::default()))
-                .collect(),
-            next: AtomicUsize::new(0),
-            meet: None,
-        })
-    }
-
-    /// This rank's index in the communicator and the communicator's member count.
-    pub(crate) fn place(&self) -> (u64, u64) {
-        let communicator = self.communicator();
-
-        // NCCL reports both as non-negative `int`s.
-        (
-            u64::try_from(communicator.rank()).unwrap_or(0),
-            u64::try_from(communicator.size()).unwrap_or(0),
-        )
-    }
-
-    /// The communicator, for one call: the collectives of this module, and the point-to-point
-    /// operations a runner issues on its own stream. A panic while it was held leaves nothing
-    /// half-issued that this type could repair, so a poisoned lock gives the communicator as it
-    /// stands.
-    pub fn communicator(&self) -> MutexGuard<'_, Communicator> {
-        self.communicator
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Destroys the group's communicator once its side stream completed
-    /// ([`Communicator::destroy`]), which releases what NCCL holds for it: its device buffers,
-    /// its proxy threads and the host shared memory its ranks on this host exchange through.
-    ///
-    /// The caller is the communicator's owner in an orderly end: every member destroys its own
-    /// after all work of the group retired, and every graph that captured one of its
-    /// collectives was destroyed before, since NCCL's destroy waits for those graphs. Each
-    /// member destroys without waiting for the others, which it need not meet.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
-    /// which leaves the communicator to it; the side stream's or NCCL's failure, after which the
-    /// communicator's remaining resources are leaked.
-    pub fn destroy(self) -> Result<()> {
-        self.side.synchronize()?;
-
-        let communicator =
-            Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {
-                operation: "destroying a group's communicator",
-                reason: "a group beside it still holds the communicator".to_owned(),
-            })?;
-        let communicator = communicator
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        Ok(communicator.destroy()?)
-    }
-
-    /// Runs `issue` on the side stream, ordered after everything `stream` issued so far, and
-    /// returns the index of the event that marks its end.
-    fn start(&self, stream: &Stream, issue: impl FnOnce(&Stream) -> Result<()>) -> Result<usize> {
-        self.fork.record(stream)?;
-        self.side.wait_event(&self.fork)?;
-
-        issue(&self.side)?;
-
-        let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
-        self.ends[end].record(&self.side)?;
-        Ok(end)
-    }
-
     /// Issues the exchange of `block` elements with every rank on `stream`; `send` and `recv`
     /// hold `bytes` bytes each.
     fn all_to_all(
@@ -528,12 +365,7 @@ pub fn finish(started: usize) -> Result<()> {
         return Ok(());
     };
     let group = group(&context, "finish")?;
-    let end = group
-        .ends
-        .get(started)
-        .ok_or_else(|| misuse("finish", format!("{started} names no started collective")))?;
-
-    Ok(stream.wait_event(end)?)
+    group.wait_started(stream, started)
 }
 
 /// Waits for what the context's stream issued so far, when it is not being captured.
@@ -603,13 +435,9 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
     settle()
 }
 
-/// Meets the other members of `group` on the host before a collective launch on `stream`, when
-/// the group states a meeting ([`Group::with_meet`]) and `stream` is not being captured.
+/// Meets the other members of `group` on the host before a collective launch on `stream`.
 fn meet(group: &Group, stream: &Stream) -> Result<()> {
-    match &group.meet {
-        Some(meet) if stream.capture_status()? == CaptureStatus::None => meet(),
-        _ => Ok(()),
-    }
+    group.meet_host(stream)
 }
 
 /// The thread's context and its group's member count, for the collective `name`.

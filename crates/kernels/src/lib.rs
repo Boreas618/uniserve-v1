@@ -10,59 +10,24 @@
 //! [`register`] registers every kernel at its operator's name, so a package registered after it
 //! covers a built-in kernel at any path it registers.
 
-#[cfg(test)]
-mod headers;
+mod attention;
+mod conv;
+mod element;
+mod fp4;
+mod frame;
+mod gemm;
+mod linear;
+mod media;
+mod moe;
+mod sequence;
+
 mod raster;
 mod strided;
 #[cfg(test)]
 mod testing;
 mod triton;
 
-mod activation;
-mod activation1d;
-mod adaptive_pool;
-mod attention;
-mod block_copy;
-mod cast;
-mod channel_affine;
-mod commit;
-mod conv;
-mod copy_block;
-mod copy_strided;
-mod cross_fade;
-mod dequant;
-mod dynamic_scale;
-mod elementwise;
-mod embedding;
-mod fill;
-mod fp4;
-mod fp8;
-mod frame;
-mod gemm;
-mod index;
-mod kv;
-mod logits;
-mod modulation;
-mod moe;
-mod noise;
-mod norm;
-mod patch;
-mod pcm;
-mod position;
-mod posterior;
-pub mod range_marker;
-mod recurrent;
-mod reduce;
-mod residual;
-mod rgb;
-mod rope;
-mod rows;
-mod sampler;
-mod snake;
-mod tile_stitch;
-mod transpose;
-mod unpatchify;
-mod vsa;
+pub use sequence::range_marker;
 
 use std::sync::Arc;
 
@@ -73,50 +38,16 @@ pub const PACKAGE: &str = "kernels";
 
 /// Registers every built-in kernel in `registry`.
 pub fn register(registry: &mut Registry) {
-    activation::register(registry);
-    activation1d::register(registry);
-    adaptive_pool::register(registry);
     attention::register(registry);
-    block_copy::register(registry);
-    cast::register(registry);
-    channel_affine::register(registry);
-    commit::register(registry);
     conv::register(registry);
-    copy_block::register(registry);
-    copy_strided::register(registry);
-    cross_fade::register(registry);
-    dequant::register(registry);
-    dynamic_scale::register(registry);
-    elementwise::register(registry);
-    embedding::register(registry);
-    fill::register(registry);
+    element::register(registry);
     fp4::register(registry);
-    fp8::register(registry);
     frame::register(registry);
     gemm::register(registry);
-    index::register(registry);
-    kv::register(registry);
-    logits::register(registry);
-    modulation::register(registry);
+    linear::register(registry);
+    media::register(registry);
     moe::register(registry);
-    noise::register(registry);
-    norm::register(registry);
-    patch::register(registry);
-    pcm::register(registry);
-    position::register(registry);
-    posterior::register(registry);
-    recurrent::register(registry);
-    reduce::register(registry);
-    residual::register(registry);
-    rgb::register(registry);
-    rope::register(registry);
-    rows::register(registry);
-    sampler::register(registry);
-    snake::register(registry);
-    tile_stitch::register(registry);
-    transpose::register(registry);
-    unpatchify::register(registry);
-    vsa::register(registry);
+    sequence::register(registry);
 }
 
 /// Makes the built-in kernels the process's base registry, every module keyed for `build`: what

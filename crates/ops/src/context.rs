@@ -1,44 +1,445 @@
-//! The execution context: which stream, kernels, allocator, input buffer, group, expert exchange,
-//! expert load and profiler a device operation uses.
-//!
-//! Execution builds one context per runner and installs it on its thread around a model call
-//! ([`Context::enter`]), as PyTorch's current stream and graph memory pool are the thread's. A
-//! model computes on tensors and never sees the context; every device operation of this crate
-//! takes the one installed on its thread, and refuses when there is none.
-//!
-//! A context is one of two kinds, and what it holds says which. With a stream and a generation it
-//! launches: its operations issue kernels and copies on the stream, and while the stream is being
-//! captured they become the graph's nodes and input copies. With neither it is a **meta
-//! context**: its allocator hands out addresses nothing backs or only counts, its launches state
-//! their keys, and its host-to-device copies write the input buffer and issue nothing. The
-//! profile run and the forward of `prepare_inputs` run under meta contexts.
-//!
-//! A launching context has two companions for work done beside it on another thread. A context
-//! **beside** it ([`Context::beside`]) launches the same kernels through the same groups on a
-//! stream of its own, with an allocator of its own over the same region: a forward captured under
-//! it receives the addresses one captured under the launching context would, and records what
-//! that one would, while the launching context goes on serving. A **rehearsal**
-//! ([`Context::rehearsal`]) launches the same kernels on a stream of its own over a region of its
-//! own and issues no collective and no expert exchange: a forward run under it makes the first
-//! use of each kernel, which a capture cannot record, without meeting the other ranks.
-//!
-//! One worker thread issues a device's serving work, so nothing here is contended. The state is
-//! behind a lock all the same, because a runner is built on one thread and moved to the thread of
-//! its device with its context.
+//! Execution context, kernel generations, collective groups, input buffer, and CUDA graph capture.
 
+use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use platform::{DeviceRange, Stream};
+use compile::{Build, Key};
+use platform::nccl::Communicator;
+use platform::{
+    Capture, CaptureMode, CaptureStatus, DeviceRange, Event, EventFlags, Graph, GraphExec,
+    GraphNodeKind, Stream,
+};
+use tensor::Tensor;
+use tensor::backend::Recording;
 
-use crate::Generation;
-use crate::allocator::{ALIGNMENT, Allocator};
-use crate::breaks::HostWork;
-use crate::collective::{Group, Meet};
-use crate::moe::{ExchangeTransport, ExpertLoad};
-use crate::profiler::Profiler;
+use crate::base::{
+    ALIGNMENT, Allocation, Allocator, ExchangeTransport, ExpertLoad, HostWork, Meet, Profiler,
+};
+use crate::kernel::{Image, Registry};
 use crate::{Error, Result};
+
+// ---------------------------------------------------------------------------
+// Kernel generation
+// ---------------------------------------------------------------------------
+
+/// The registry every generation starts from, the built-in kernels and the packages the process
+/// registered, and what its modules' keys are computed against, the toolchain and the model of
+/// the process's devices.
+type Base = (Arc<Registry>, Option<Arc<Build>>);
+
+/// The process's base, once set.
+static BASE: Mutex<Option<Base>> = Mutex::new(None);
+
+/// Sets the registry and the build every generation made from now on starts from
+/// ([`Generation::new`]); a generation already made keeps its own.
+pub fn set_base(registry: Arc<Registry>, build: Option<Arc<Build>>) {
+    *BASE.lock().unwrap_or_else(PoisonError::into_inner) = Some((registry, build));
+}
+
+/// Whether a base was set ([`set_base`]).
+pub fn has_base() -> bool {
+    BASE.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
+/// The kernels one runner may launch: a registry and the modules its calls reach.
+///
+/// Built once and then read-only; an update builds the successor with [`Self::next`] and hands
+/// it to the runner at a step boundary.
+pub struct Generation {
+    number: u64,
+    /// The kernels a call resolves among ([`crate::call`]).
+    registry: Arc<Registry>,
+    /// The modules this generation loaded, by key ([`crate::compute::module`]).
+    modules: HashMap<Key, Arc<Image>>,
+    /// What a module's key is computed against: the toolchain and the device this generation's
+    /// modules are compiled for.
+    build: Option<Arc<Build>>,
+}
+
+impl Generation {
+    /// The generation numbered `number`, resolving its calls in the process's base registry
+    /// ([`set_base`]) and holding no module yet.
+    pub fn new(number: u64) -> Self {
+        let base = BASE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| (Arc::new(Registry::new()), None));
+        Self {
+            number,
+            registry: base.0,
+            modules: HashMap::new(),
+            build: base.1,
+        }
+    }
+
+    /// This generation with its modules' keys computed against `build`.
+    #[must_use]
+    pub fn with_build(mut self, build: Arc<Build>) -> Self {
+        self.build = Some(build);
+        self
+    }
+
+    /// This generation with `registry` as the kernels its calls resolve among.
+    #[must_use]
+    pub fn with_registry(mut self, registry: Arc<Registry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// This generation with `modules` loaded beside the ones it holds, by key.
+    #[must_use]
+    pub fn with_modules(mut self, modules: impl IntoIterator<Item = (Key, Arc<Image>)>) -> Self {
+        self.modules.extend(modules);
+        self
+    }
+
+    /// Resolves operator `O` at `key` in this generation's registry.
+    pub(crate) fn resolve<O: crate::Op>(
+        &self,
+        key: &str,
+    ) -> Option<(&str, &str, Arc<dyn crate::Kernel<O>>)> {
+        self.registry.resolve::<O>(key)
+    }
+
+    /// Every registered path with the identity of its kernel, in path order.
+    pub fn paths(&self) -> Vec<(&str, &str)> {
+        self.registry.paths()
+    }
+
+    /// A generation with this one's number, registry and build, and no loaded modules.
+    pub(crate) fn unloaded(&self) -> Self {
+        Self {
+            number: self.number,
+            registry: Arc::clone(&self.registry),
+            modules: HashMap::new(),
+            build: self.build.clone(),
+        }
+    }
+
+    /// Computes the compile-cache key of `source` with `constants` for this generation's build.
+    pub(crate) fn module_key(
+        &self,
+        source: &compile::Source,
+        constants: &[compile::Constant],
+    ) -> Result<Key> {
+        let build = self.build.as_ref().ok_or_else(|| {
+            Error::Compile(format!(
+                "{}: the context's generation states no device a module is compiled for",
+                source.name()
+            ))
+        })?;
+        Key::new(source, constants, build).map_err(|error| Error::Compile(error.to_string()))
+    }
+
+    /// The GPU target this generation compiles its modules for, if its build names one.
+    pub(crate) fn target(&self) -> Result<Option<compile::Target>> {
+        let build = self.build.as_ref().ok_or_else(|| {
+            Error::Compile(
+                "the context's generation states no device a module is compiled for".to_owned(),
+            )
+        })?;
+        Ok(compile::Target::named(&build.target).ok())
+    }
+
+    /// The module of `key` this generation loaded.
+    pub fn module(&self, key: &Key) -> Option<Arc<Image>> {
+        self.modules.get(key).cloned()
+    }
+
+    /// The keys of every module this generation loaded.
+    pub fn module_keys(&self) -> impl Iterator<Item = &Key> {
+        self.modules.keys()
+    }
+
+    /// The generation's number, which graph capture and release carry.
+    pub const fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// Whether every module the launch entry `key` of `operator` names is loaded in this
+    /// generation: the entry of a call ([`crate::call`]) is the path it resolved to, its kernel's
+    /// identity and the key of every module its launch reached. A kernel of the deployment's
+    /// module (identity [`crate::PACKAGE`]) is the module's, registered at any path of any
+    /// operator, the operators the module itself declares among them, so its entry is held once
+    /// its modules are; a kernel of any other identity is held only where this generation's
+    /// registry covers the operator.
+    pub fn contains(&self, operator: &'static str, key: &str) -> bool {
+        self.resolves(operator, key)
+            && key
+                .split(' ')
+                .skip(2)
+                .all(|word| Key::parse(word).is_ok_and(|key| self.modules.contains_key(&key)))
+    }
+
+    /// The loaded images a launch of `operator` with the launch entry `key` runs: the modules
+    /// the entry names that this generation loaded, in the entry's order.
+    pub fn images(&self, operator: &'static str, key: &str) -> Vec<Arc<Image>> {
+        if !self.resolves(operator, key) {
+            return Vec::new();
+        }
+        key.split(' ')
+            .skip(2)
+            .filter_map(|word| Key::parse(word).ok())
+            .filter_map(|key| self.modules.get(&key).cloned())
+            .collect()
+    }
+
+    /// Whether a call of `operator` with the launch entry `key` resolves to a kernel here: a
+    /// kernel of the deployment's module, which its own instance resolves, or one this
+    /// generation's registry covers.
+    fn resolves(&self, operator: &str, key: &str) -> bool {
+        key.split(' ').nth(1) == Some(crate::PACKAGE) || self.registry.covers(operator)
+    }
+
+    /// The generation numbered `number` with this one's registry, build and modules: what an
+    /// update adds its modules to ([`Self::with_modules`]).
+    pub fn next(&self, number: u64) -> Generation {
+        Generation {
+            number,
+            registry: Arc::clone(&self.registry),
+            modules: self.modules.clone(),
+            build: self.build.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Generation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Generation")
+            .field("number", &self.number)
+            .field("modules", &self.modules.len())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use std::sync::Arc;
+
+    use super::Generation;
+    use crate::registry::Registry;
+
+    /// A kernel the deployment's module registers is held by a generation whose registry covers
+    /// none of its operator, an operator the module declares itself, once the modules its launch
+    /// reached are loaded; an entry of another identity is not.
+    #[test]
+    fn a_generation_holds_the_kernels_of_the_deployment_module() {
+        let generation = Generation::new(1).with_registry(Arc::new(Registry::new()));
+        let unloaded = "a".repeat(64);
+
+        assert!(generation.contains("hc_expand", "hc_expand package"));
+        assert!(generation.contains("range_marker", "range_marker/attention package"));
+        assert!(!generation.contains("hc_expand", &format!("hc_expand package {unloaded}")));
+        assert!(!generation.contains("hc_expand", "hc_expand built-in"));
+        assert!(
+            generation
+                .images("hc_expand", "hc_expand package")
+                .is_empty()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collective group
+// ---------------------------------------------------------------------------
+
+/// The priority of a group's side stream: the driver clamps it to the device's highest.
+///
+/// A started collective's kernels are small and everything on the forward's stream waits for
+/// them sooner or later, so they take an SM as soon as one frees instead of queueing behind a
+/// whole projection.
+const SIDE_PRIORITY: i32 = -5;
+
+/// How many started collectives a group keeps an end event for.
+///
+/// The events are taken in turn. A collective started after sixteen others that are not yet
+/// finished takes the first one's event again, and finishing the first then waits for the later
+/// one, which is later on the same side stream: the order still holds.
+const ENDS: usize = 16;
+
+/// A rank's NCCL communicator, with the side stream its started collectives run on.
+///
+/// Execution creates one group per communicator and sets it on the contexts of the runners that
+/// share it ([`Context::set_group`]); a context beside one of them for a capture on another
+/// thread takes a group beside it ([`Group::beside`]), over the same communicator with a side
+/// stream of its own. The communicator may be called from one thread at a time,
+/// which the one worker thread of a device already keeps; the lock states it in the type, so
+/// that contexts sharing a group move to their device's thread with their runners.
+///
+/// Dropping the last group over a communicator leaks the communicator, as dropping a
+/// [`Communicator`] does: its owner destroys it in an orderly end with [`Group::destroy`].
+pub struct Group {
+    communicator: Arc<Mutex<Communicator>>,
+    /// The stream a started collective runs on, beside the forward's own, so a module's compute
+    /// overlaps the transfer. Inside a capture the events below make it a branch of the graph.
+    side: Stream,
+    /// Orders the side stream after what the forward's stream issued so far.
+    fork: Event,
+    /// The end of each started collective, which a forward's stream waits for.
+    ends: Vec<Event>,
+    /// The end event the next started collective takes, modulo [`ENDS`].
+    next: AtomicUsize,
+    /// How the group's members on this host meet before each collective launch outside a
+    /// capture ([`Group::with_meet`]); `None` for a group whose members need not.
+    meet: Option<Meet>,
+}
+
+impl Group {
+    /// The group of `communicator`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
+    pub fn new(communicator: Communicator) -> Result<Self> {
+        let side = Stream::with_priority(communicator.device(), SIDE_PRIORITY)?;
+
+        Ok(Self {
+            communicator: Arc::new(Mutex::new(communicator)),
+            side,
+            fork: Event::new(EventFlags::default()),
+            ends: (0..ENDS)
+                .map(|_| Event::new(EventFlags::default()))
+                .collect(),
+            next: AtomicUsize::new(0),
+            meet: None,
+        })
+    }
+
+    /// The group whose members on this host call `meet` together before each collective launch
+    /// issued outside a capture that waits on its device for the other members (module
+    /// documentation): every launch of a group but a finish. Every member issues the group's
+    /// collectives in the same order and captures the same ones, so the `n`-th meeting of every
+    /// member is the same launch's.
+    #[must_use]
+    pub fn with_meet(self, meet: Meet) -> Self {
+        Self {
+            meet: Some(meet),
+            ..self
+        }
+    }
+
+    /// A group over the same communicator with a side stream and events of its own, and no
+    /// meeting: what a context beside one of this group's issues through
+    /// ([`Context::beside`]). Its started collectives join no stream of this group's, so a
+    /// capture on another thread records none of the work this group's forwards issue meanwhile,
+    /// and a captured launch holds no device, so it needs no meeting. The communicator's lock
+    /// keeps the two groups' calls apart.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
+    pub fn beside(&self) -> Result<Self> {
+        let device = self.communicator().device();
+        let side = Stream::with_priority(device, SIDE_PRIORITY)?;
+
+        Ok(Self {
+            communicator: Arc::clone(&self.communicator),
+            side,
+            fork: Event::new(EventFlags::default()),
+            ends: (0..ENDS)
+                .map(|_| Event::new(EventFlags::default()))
+                .collect(),
+            next: AtomicUsize::new(0),
+            meet: None,
+        })
+    }
+
+    /// This rank's index in the communicator and the communicator's member count.
+    pub(crate) fn place(&self) -> (u64, u64) {
+        let communicator = self.communicator();
+
+        // NCCL reports both as non-negative `int`s.
+        (
+            u64::try_from(communicator.rank()).unwrap_or(0),
+            u64::try_from(communicator.size()).unwrap_or(0),
+        )
+    }
+
+    /// The communicator, for one call: the collectives of this module, and the point-to-point
+    /// operations a runner issues on its own stream. A panic while it was held leaves nothing
+    /// half-issued that this type could repair, so a poisoned lock gives the communicator as it
+    /// stands.
+    pub fn communicator(&self) -> MutexGuard<'_, Communicator> {
+        self.communicator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Destroys the group's communicator once its side stream completed
+    /// ([`Communicator::destroy`]), which releases what NCCL holds for it: its device buffers,
+    /// its proxy threads and the host shared memory its ranks on this host exchange through.
+    ///
+    /// The caller is the communicator's owner in an orderly end: every member destroys its own
+    /// after all work of the group retired, and every graph that captured one of its
+    /// collectives was destroyed before, since NCCL's destroy waits for those graphs. Each
+    /// member destroys without waiting for the others, which it need not meet.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
+    /// which leaves the communicator to it; the side stream's or NCCL's failure, after which the
+    /// communicator's remaining resources are leaked.
+    pub fn destroy(self) -> Result<()> {
+        self.side.synchronize()?;
+
+        let communicator =
+            Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {
+                operation: "destroying a group's communicator",
+                reason: "a group beside it still holds the communicator".to_owned(),
+            })?;
+        let communicator = communicator
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(communicator.destroy()?)
+    }
+
+    /// Runs `issue` on the side stream, ordered after everything `stream` issued so far, and
+    /// returns the index of the event that marks its end.
+    pub(crate) fn start(
+        &self,
+        stream: &Stream,
+        issue: impl FnOnce(&Stream) -> Result<()>,
+    ) -> Result<usize> {
+        self.fork.record(stream)?;
+        self.side.wait_event(&self.fork)?;
+
+        issue(&self.side)?;
+
+        let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
+        self.ends[end].record(&self.side)?;
+        Ok(end)
+    }
+
+    /// Orders `stream` after the started collective `started`.
+    pub(crate) fn wait_started(&self, stream: &Stream, started: usize) -> Result<()> {
+        let end = self.ends.get(started).ok_or_else(|| Error::Collective {
+            collective: "finish",
+            problem: format!("{started} names no started collective"),
+        })?;
+        Ok(stream.wait_event(end)?)
+    }
+
+    /// Meets the other members of this group on the host before a collective launch on `stream`,
+    /// when the group states a meeting and `stream` is not being captured.
+    pub(crate) fn meet_host(&self, stream: &Stream) -> Result<()> {
+        match &self.meet {
+            Some(meet) if stream.capture_status()? == CaptureStatus::None => meet(),
+            _ => Ok(()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Execution context
+// ---------------------------------------------------------------------------
 
 thread_local! {
     /// The context installed on this thread, or none.
@@ -72,7 +473,7 @@ pub(crate) struct State {
     pub(crate) reached: Option<Vec<compile::Key>>,
     /// The comparison of an update's two sides a paired forward computes under
     /// ([`crate::comparison`]).
-    pub(crate) comparison: Option<Arc<Mutex<crate::Comparison>>>,
+    pub(crate) comparison: Option<Arc<dyn Any + Send + Sync>>,
     /// The communicator collectives are issued through: the group of the axis the forward
     /// addresses ([`crate::collective::along`]), the first axis outside any.
     pub(crate) group: Option<Arc<Group>>,
@@ -401,12 +802,6 @@ impl Context {
         self.state().kernels = Some(kernels);
     }
 
-    /// The comparison of an update's two sides the forwards under this context compute, or
-    /// `None` outside a paired forward ([`crate::comparison`]).
-    pub fn set_comparison(&self, comparison: Option<Arc<Mutex<crate::Comparison>>>) {
-        self.state().comparison = comparison;
-    }
-
     /// The group of a partitioned forward: this rank is member `rank` of `ranks`, and its
     /// collectives are issued through `group`. `ranks == 0` states an unpartitioned forward.
     ///
@@ -570,9 +965,14 @@ impl Context {
         self.device.as_ref().map(|(ordinal, _)| *ordinal)
     }
 
-    /// The allocator a new storage takes its block from and keeps, to return the block on drop.
-    pub(crate) fn allocator(&self) -> &Arc<Allocator> {
-        &self.allocator
+    /// Allocates a block of `bytes` bytes from this context's allocator.
+    pub(crate) fn allocate(&self, bytes: u64) -> Result<Allocation> {
+        Allocation::take(Arc::clone(&self.allocator), bytes)
+    }
+
+    /// Allocates a block of `bytes` bytes at addresses unused since the last reset.
+    pub(crate) fn allocate_unused(&self, bytes: u64) -> Result<Allocation> {
+        Allocation::take_unused(Arc::clone(&self.allocator), bytes)
     }
 
     /// The changing part of the context, for one short section.
@@ -651,7 +1051,7 @@ fn allocator(region: DeviceRange) -> Allocator {
 }
 
 #[cfg(test)]
-mod tests {
+mod context_tests {
     use platform::{DevicePtr, DeviceRange};
 
     use super::Context;
@@ -733,13 +1133,14 @@ mod tests {
         let region = DeviceRange::new(DevicePtr::from_address(0x1_0008), 4096);
         let context = Context::meta(Some(region));
 
-        let (address, _) = context.allocator().allocate(8).unwrap();
-        assert_eq!(address, 0x1_0100);
+        let first = context.allocate(8).unwrap();
+        assert_eq!(first.address(), 0x1_0100);
 
         // The bytes below the aligned base are not the allocator's: 4096 - 0xF8 are left, which
         // hold fourteen whole blocks after the first and not one more.
-        context.allocator().allocate(14 * ALIGNMENT).unwrap();
-        assert!(context.allocator().allocate(1).is_err());
+        let rest = context.allocate(14 * ALIGNMENT).unwrap();
+        assert!(context.allocate(1).is_err());
+        drop((first, rest));
     }
 
     #[test]
@@ -759,5 +1160,494 @@ mod tests {
         context.set_group(None, 0, 0).unwrap();
         let _guard = context.enter();
         assert_eq!(split(), None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expert load attachment
+// ---------------------------------------------------------------------------
+
+impl Context {
+    /// The expert load this context lends its forwards' routed layers, or `None` to count
+    /// nothing. A context beside this one, made afterwards, lends the same counters
+    /// ([`Context::beside`]): a forward captured there replays here.
+    pub fn set_expert_load(&self, load: Option<ExpertLoad>) {
+        self.state().load = load;
+    }
+
+    /// The expert load this context lends, as [`Context::set_expert_load`] set it.
+    pub fn expert_load(&self) -> Option<ExpertLoad> {
+        self.state().load.clone()
+    }
+}
+
+/// The counters of the routed layer at module path `module` that the context installed on this
+/// thread lends; `None` with no context installed, or one that lends no load for the layer.
+pub fn layer_load(module: &str) -> Option<Tensor> {
+    let context = installed()?;
+    let state = context.state();
+
+    state.load.as_ref()?.layer(module).cloned()
+}
+
+#[cfg(test)]
+mod expert_load_tests {
+    use std::collections::BTreeMap;
+
+    use tensor::DType;
+
+    use super::{ExpertLoad, layer_load};
+    use crate::Context;
+
+    #[test]
+    fn a_layer_reads_the_counters_the_installed_context_lends_it() {
+        let counters = crate::meta_tensor(8, DType::I64).unwrap();
+        let context = Context::meta(None);
+        context.set_expert_load(Some(ExpertLoad::new(BTreeMap::from([(
+            "layers.1.mlp.experts".to_owned(),
+            counters,
+        )]))));
+
+        assert!(layer_load("layers.1.mlp.experts").is_none());
+        let _guard = context.enter();
+        let lent = layer_load("layers.1.mlp.experts").unwrap();
+        assert_eq!((lent.dims(), lent.dtype()), (&[8][..], DType::I64));
+        assert!(layer_load("layers.0.mlp.experts").is_none());
+
+        context.set_expert_load(None);
+        assert!(layer_load("layers.1.mlp.experts").is_none());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input buffer
+// ---------------------------------------------------------------------------
+
+/// Copies `bytes` to the device address `address` by the context installed on this thread.
+///
+/// The caller allocated the destination; this reserves the bytes' place in the input buffer,
+/// writes them there, and issues or records the copy as the module documentation states. An
+/// empty slice reserves nothing.
+///
+/// # Errors
+///
+/// [`Error::NoContext`]; [`Error::NoInputBuffer`] under a context that launches and has no
+/// input buffer; [`Error::InputBufferExhausted`] when the lent memory cannot hold the bytes;
+/// [`Error::Platform`] when the stream cannot be queried or the copy issued.
+///
+/// # Safety
+///
+/// `address` is the first of `bytes.len()` bytes on the context's device that stay valid until
+/// the copy has completed, including the copies execution issues from a recorded input copy.
+/// Under a meta context the address is never written.
+pub(crate) unsafe fn copy_to_device(address: u64, bytes: &[u8]) -> Result<()> {
+    let context = current("a host-to-device copy")?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let length = bytes.len() as u64;
+
+    // Read before the cursor moves, so a copy that cannot be made leaves the buffer as it was.
+    let captured = match context.stream() {
+        Some(stream) => Some(stream.capture_status()? != CaptureStatus::None),
+        None => None,
+    };
+
+    let host = {
+        let mut state = context.state();
+        if captured.is_some() && state.input_memory.is_none() {
+            return Err(Error::NoInputBuffer);
+        }
+
+        let offset = reserve(&mut state, length)?;
+
+        // An eager launching forward issues its copies at once and leaves none for a replay.
+        if captured != Some(false) {
+            state.input_copies.push((offset, address, length));
+        }
+        state.input_memory.map(|(base, _)| base + offset)
+    };
+
+    let Some(host) = host else {
+        return Ok(());
+    };
+
+    // SAFETY: `host` is `length` bytes inside the memory lent by `set_input_buffer`, whose caller
+    // keeps it valid and writes it through this context alone; `reserve` gave these bytes to no
+    // other copy since the reset, and `bytes` holds exactly `length` bytes of its own.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), host as *mut u8, bytes.len());
+    }
+
+    if let (Some(stream), Some(false)) = (context.stream(), captured) {
+        // SAFETY: the source is the page-locked bytes just written, which nothing overwrites
+        // before the next reset, and the caller keeps the destination valid until the copy
+        // completed.
+        unsafe { platform::memcpy_async(address, host, length as usize, stream) }?;
+    }
+    Ok(())
+}
+
+/// Takes `bytes` bytes of the input buffer at its next aligned offset and returns the offset.
+///
+/// The offsets share the allocator's alignment, so a copy's source is aligned as its
+/// destination block is. Lent memory bounds the cursor; with none the cursor only counts.
+fn reserve(state: &mut State, bytes: u64) -> Result<u64> {
+    let at = state.input_cursor.next_multiple_of(ALIGNMENT);
+    let capacity = state.input_memory.map_or(u64::MAX, |(_, bytes)| bytes);
+
+    let end = at.checked_add(bytes).filter(|end| *end <= capacity).ok_or(
+        Error::InputBufferExhausted {
+            needed: bytes,
+            at,
+            capacity,
+        },
+    )?;
+
+    state.input_cursor = end;
+    state.input_peak = state.input_peak.max(end);
+    Ok(at)
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::copy_to_device;
+    use crate::{Context, Error};
+
+    /// A device address no meta context writes.
+    const UNREAD: u64 = 0x8000;
+
+    /// Makes the three host-to-device copies of one forward: 3, 300 and 1 bytes.
+    fn forward(context: &Context, value: u8) {
+        context.reset();
+        let _guard = context.enter();
+
+        // SAFETY: the context is meta, so the destination is never written.
+        unsafe {
+            copy_to_device(UNREAD, &[value; 3]).unwrap();
+            copy_to_device(UNREAD, &[value + 1; 300]).unwrap();
+            copy_to_device(UNREAD, &[value + 2; 1]).unwrap();
+        }
+    }
+
+    #[test]
+    fn copies_write_their_bytes_at_aligned_offsets_of_the_lent_memory() {
+        // An ordinary heap buffer stands in for page-locked memory: a meta context only writes it.
+        let mut memory = vec![0_u8; 1024];
+        let context = Context::meta(None);
+        // SAFETY: `memory` outlives the context's forwards and nothing else writes it meanwhile.
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+
+        forward(&context, 10);
+
+        // 3 bytes at 0; 300 bytes at 256, ending at 556; 1 byte at the next multiple of 256.
+        assert_eq!(memory[..3], [10; 3]);
+        assert_eq!(memory[3], 0);
+        assert_eq!(memory[256..556], [11; 300]);
+        assert_eq!(memory[556], 0);
+        assert_eq!(memory[768], 12);
+        assert_eq!(context.input_peak(), 769);
+
+        // A meta context issues nothing and states the input copies a capture would record.
+        assert_eq!(
+            context.take_input_copies(),
+            [(0, UNREAD, 3), (256, UNREAD, 300), (768, UNREAD, 1)]
+        );
+    }
+
+    #[test]
+    fn the_same_copies_after_a_reset_take_the_same_offsets() {
+        let mut memory = vec![0_u8; 1024];
+        let context = Context::meta(None);
+        // SAFETY: as above.
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+
+        forward(&context, 10);
+        forward(&context, 20);
+
+        // The second forward's values lie where the first forward's did.
+        assert_eq!(memory[..3], [20; 3]);
+        assert_eq!(memory[256..556], [21; 300]);
+        assert_eq!(memory[768], 22);
+        assert_eq!(context.input_peak(), 769);
+    }
+
+    #[test]
+    fn a_meta_context_without_memory_counts_what_its_copies_need() {
+        let context = Context::meta(None);
+
+        forward(&context, 0);
+
+        assert_eq!(context.input_peak(), 769);
+    }
+
+    #[test]
+    fn a_copy_past_the_lent_memory_is_refused_and_takes_nothing() {
+        let mut memory = vec![0_u8; 512];
+        let context = Context::meta(None);
+        // SAFETY: as above.
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+        let _guard = context.enter();
+
+        // SAFETY: the context is meta, so the destination is never written.
+        let refused = unsafe {
+            copy_to_device(UNREAD, &[1; 300]).unwrap();
+            copy_to_device(UNREAD, &[2; 300]).unwrap_err()
+        };
+
+        assert!(matches!(
+            refused,
+            Error::InputBufferExhausted {
+                needed: 300,
+                at: 512,
+                capacity: 512
+            }
+        ));
+        assert_eq!(context.input_peak(), 300);
+    }
+
+    #[test]
+    fn a_copy_with_no_context_installed_names_what_is_missing() {
+        // SAFETY: no context is installed, so nothing is written.
+        let refused = unsafe { copy_to_device(UNREAD, &[1]) }.unwrap_err();
+        assert!(matches!(
+            refused,
+            Error::NoContext {
+                operation: "a host-to-device copy"
+            }
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph capture and replay
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The capture in progress on this thread, or none.
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
+
+/// One capture in progress: the segment being captured and the segments already ended.
+struct Session {
+    stream: Stream,
+    /// The driver's capture of the current segment; `None` once a failure ended it.
+    capture: Option<Capture>,
+    /// The segments a graph break ended, each with the break's host work.
+    ended: Vec<(Graph, HostWork)>,
+}
+
+impl Session {
+    /// Ends the current segment at a graph break stating `work`, and begins the next.
+    fn broken(&mut self, work: HostWork) -> platform::Result<()> {
+        let Some(capture) = self.capture.take() else {
+            return Ok(());
+        };
+
+        self.ended.push((capture.end()?, work));
+        self.capture = Some(Capture::begin(&self.stream, CaptureMode::Relaxed)?);
+        Ok(())
+    }
+}
+
+/// The break taker of a capture: ends the segment being captured on this thread and begins the
+/// next, keeping the break's host work.
+fn take_break(work: HostWork) -> Result<()> {
+    SESSION.with(|session| match session.borrow_mut().as_mut() {
+        Some(session) => session.broken(work).map_err(Error::Platform),
+        None => Err(Error::Break(
+            "a graph break was stated on a thread that captures nothing".into(),
+        )),
+    })
+}
+
+/// One captured segment: the kernels and copies between two graph breaks.
+///
+/// The fields are declared in the order they are released: the executable first, then the
+/// template it was instantiated from.
+struct Segment {
+    /// The executable a replay launches; `None` until the recording is instantiated.
+    exec: Option<GraphExec>,
+    /// The graph the executable is instantiated from.
+    template: Graph,
+    /// The host work of the graph break that ends the segment; `None` for the last segment.
+    then: Option<HostWork>,
+}
+
+/// A forward captured on the CUDA device: one graph per stretch between graph breaks, each with
+/// the host work of the break that ends it.
+pub(crate) struct CudaRecording {
+    segments: Vec<Segment>,
+    /// The kernel nodes of the templates, over every segment: what one replay launches.
+    kernel_nodes: u64,
+}
+
+impl std::fmt::Debug for CudaRecording {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CudaRecording")
+            .field("segments", &self.segments.len())
+            .field("kernel_nodes", &self.kernel_nodes)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the driver's graphs and executables may be used from any thread; host work is `Send`
+// and `Sync` by its type.
+unsafe impl Send for CudaRecording {}
+// SAFETY: as above; a recording is only read once made, but by `instantiate`.
+unsafe impl Sync for CudaRecording {}
+
+impl CudaRecording {
+    /// Captures `forward` on the stream of the context installed on this thread.
+    ///
+    /// # Errors
+    ///
+    /// When the thread has no context, its context launches nothing (a meta context), another
+    /// capture is in progress on the thread, `forward` fails, or the driver refuses the capture.
+    pub(crate) fn capture(forward: &mut dyn FnMut() -> tensor::Result<()>) -> Result<Self> {
+        let context = current("a capture")?;
+        let stream = context.stream().cloned().ok_or(Error::Break(
+            "a meta context records no device work to replay".into(),
+        ))?;
+
+        let capture = Capture::begin(&stream, CaptureMode::Relaxed)?;
+        let began = SESSION.with(|session| {
+            let mut session = session.borrow_mut();
+            if session.is_some() {
+                return false;
+            }
+
+            *session = Some(Session {
+                stream: stream.clone(),
+                capture: Some(capture),
+                ended: Vec::new(),
+            });
+            true
+        });
+        if !began {
+            return Err(Error::Break(
+                "a capture is already in progress on this thread".into(),
+            ));
+        }
+
+        // The forward's graph breaks end the segment being captured, for as long as it runs.
+        let breaks: Arc<dyn Fn(HostWork) -> Result<()> + Send + Sync> = Arc::new(take_break);
+        context.set_breaks(Some(breaks));
+        let output = forward();
+        context.set_breaks(None);
+
+        // The session is taken back whatever the forward returned: dropping it ends the
+        // driver's capture, so a failed forward leaves the stream usable.
+        let Some(mut session) = SESSION.with(|session| session.borrow_mut().take()) else {
+            return Err(Error::Break(
+                "the capture's session was taken during its forward".into(),
+            ));
+        };
+        output.map_err(|error| Error::Break(Box::new(error)))?;
+
+        let last = session
+            .capture
+            .take()
+            .ok_or_else(|| Error::Break("the capture ended before its forward did".into()))?
+            .end()?;
+
+        let mut segments: Vec<Segment> = session
+            .ended
+            .into_iter()
+            .map(|(template, work)| Segment {
+                exec: None,
+                template,
+                then: Some(work),
+            })
+            .collect();
+        segments.push(Segment {
+            exec: None,
+            template: last,
+            then: None,
+        });
+
+        let mut kernel_nodes = 0;
+        for segment in &segments {
+            for node in segment.template.nodes()? {
+                if node.kind()? == GraphNodeKind::Kernel {
+                    kernel_nodes += 1;
+                }
+            }
+        }
+        Ok(Self {
+            segments,
+            kernel_nodes,
+        })
+    }
+
+    /// Launches every segment on `stream`, after the work already queued on it, and between two
+    /// segments runs the host work of the break that separates them.
+    ///
+    /// # Errors
+    ///
+    /// A recording not instantiated, a launch the driver refuses, or host work that fails.
+    pub(crate) fn launch(&self, stream: &Stream) -> Result<()> {
+        for segment in &self.segments {
+            let exec = segment.exec.as_ref().ok_or(Error::Break(
+                "the recording is replayed before it is instantiated".into(),
+            ))?;
+            exec.launch(stream)?;
+
+            if let Some(work) = &segment.then {
+                work().map_err(Error::Break)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Recording for CudaRecording {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn instantiate(&mut self) -> tensor::Result<()> {
+        // Every executable is made before any replaces the one it renews, so a refusal leaves
+        // the recording as it was. An executable still in flight is released by the driver when
+        // it completes.
+        let mut made = Vec::with_capacity(self.segments.len());
+        for segment in &self.segments {
+            made.push(segment.template.instantiate().map_err(Error::Platform)?);
+        }
+        for (segment, exec) in self.segments.iter_mut().zip(made) {
+            segment.exec = Some(exec);
+        }
+        Ok(())
+    }
+
+    fn launches(&self) -> u64 {
+        self.kernel_nodes
+    }
+
+    fn segments(&self) -> usize {
+        self.segments.len()
+    }
+}
+
+/// What a meta forward records: nothing, since it launches nothing. Its replay performs nothing.
+#[derive(Debug)]
+pub(crate) struct MetaRecording;
+
+impl Recording for MetaRecording {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn instantiate(&mut self) -> tensor::Result<()> {
+        Ok(())
+    }
+
+    fn launches(&self) -> u64 {
+        0
+    }
+
+    fn segments(&self) -> usize {
+        1
     }
 }
