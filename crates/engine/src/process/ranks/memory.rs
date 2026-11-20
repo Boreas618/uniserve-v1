@@ -364,7 +364,7 @@ impl ModelRunner {
         let (share, _) = self.fractions()?;
         let (now, alone) = unreserved(client, device, share)?;
         let fewest = self.fewest_bytes(alone, granularity, model, layout, regions)?;
-        if now >= fewest {
+        if now >= fewest || now >= alone {
             return Ok(());
         }
 
@@ -398,6 +398,11 @@ impl ModelRunner {
     /// ([`room::fewest`]), for a quota that would leave `alone` to the rank's epoch alone, on a
     /// device of `granularity`-byte multiples of the allocation granularity.
     ///
+    /// Request slots are bounded by what `alone` holds beside `regions` and the cache's fewest
+    /// units (`division::request_slots`), matching [`Self::divide_unreserved`]: a deployment whose
+    /// `max_running_requests` exceeds its own quota alone asks only for the slots its quota can
+    /// hold, and a slot's state blocks lie inside the cache pool rather than outside it.
+    ///
     /// # Errors
     ///
     /// The slots' storages that cannot be sized.
@@ -409,23 +414,49 @@ impl ModelRunner {
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<u64> {
-        // A slot's request holds its state blocks in the pool beside its storages.
-        let slots = self.slots();
-        let state_bytes = u64::from(self.slot_state_units(layout)) * layout.unit_bytes;
-        let slot_bytes = self
-            .slot_storage(model, layout, slots)?
-            .saturating_add(u64::from(slots).saturating_mul(state_bytes));
+        // Bound the request slots to what `alone` holds beside the fixed regions and the cache's
+        // fewest units, counting each slot's state blocks in the pool, just as `divide_unreserved`
+        // does; fall back to 1 slot when `alone` cannot hold even one.
+        let least = fewest_units(layout);
+        let slot_units = self.slot_state_units(layout);
+        let state_bytes = u64::from(slot_units).saturating_mul(layout.unit_bytes);
+        let slots = division::remainder(
+            alone,
+            regions,
+            u64::from(least),
+            &[("cache's fewest units", layout.unit_bytes)],
+        )
+        .ok()
+        .and_then(|left| {
+            division::request_slots(self.slots(), left, |slots| {
+                let blocks = u64::from(slots).saturating_mul(state_bytes);
+                Ok::<u64, anyhow::Error>(
+                    self.slot_storage(model, layout, slots)?
+                        .saturating_add(blocks),
+                )
+            })
+            .ok()
+        })
+        .unwrap_or(1);
+
+        let storage = self.slot_storage(model, layout, slots)?;
+        let blocks = slots.saturating_mul(slot_units);
 
         // The units the rank numbers from what the quota leaves its epoch alone, before its host
         // group agrees on its ranks' fewest: at least the agreed units, so the planes made for
         // every unit are bounded from above.
         let fixed = regions
             .iter()
-            .fold(slot_bytes, |sum, (_, bytes)| sum.saturating_add(*bytes));
+            .fold(storage, |sum, (_, bytes)| sum.saturating_add(*bytes));
         let mut units = u32::try_from(alone.saturating_sub(fixed) / layout.unit_bytes.max(1))
             .unwrap_or(u32::MAX);
         if let Some(tokens) = self.engine_config().kv_cache.max_tokens {
-            let capacity = u32::try_from(layout.token_units(tokens.get())).unwrap_or(u32::MAX);
+            let capacity = u32::try_from(
+                layout
+                    .token_units(tokens.get())
+                    .saturating_add(u64::from(blocks)),
+            )
+            .unwrap_or(u32::MAX);
             units = units.min(capacity);
         }
         let units = segments::segmented_units(units, layout.plane_bytes, granularity);
@@ -436,8 +467,8 @@ impl ModelRunner {
             });
         Ok(room::fewest(
             regions,
-            slot_bytes,
-            (fewest_units(layout), layout.unit_bytes),
+            storage,
+            (least.saturating_add(blocks), layout.unit_bytes),
             (units, layout.unit_bytes.saturating_sub(split), segment),
         ))
     }
