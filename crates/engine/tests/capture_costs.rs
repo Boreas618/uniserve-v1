@@ -262,7 +262,9 @@ fn capture_bucket(
 
     let began = Instant::now();
     if captured && rehearse {
-        rehearsal.graphs().rehearse(rehearsal, bucket, kernels, false)?;
+        rehearsal
+            .graphs()
+            .rehearse(rehearsal, bucket, kernels, false)?;
     }
     let rehearsed = began.elapsed();
 
