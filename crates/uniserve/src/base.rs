@@ -7,7 +7,7 @@
 
 use crate::checkpoint::Checkpoint;
 use crate::compute::{Arg, Constant, Graph, Grid, Module, Source};
-use crate::mesh::Split;
+use crate::mesh::{Axis, DeviceMesh, Split};
 use crate::model::Call;
 use crate::options::Options;
 use crate::probe::{Function, Span};
@@ -44,6 +44,7 @@ mod imports {
         pub(super) fn checkpoint_select(checkpoint: u32, parts: *const u8, parts_len: usize)
         -> i64;
         pub(super) fn expert_order(block: *const u8, len: usize) -> u64;
+        pub(super) fn checkpoint_mesh(checkpoint: u32, component: *const u8, len: usize) -> i64;
 
         pub(super) fn tensor_shape(tensor: u32) -> u64;
         pub(super) fn tensor_dtype(tensor: u32) -> u32;
@@ -75,10 +76,19 @@ mod imports {
             count: usize,
         ) -> i32;
         pub(super) fn copy(to: u32, from: u32) -> i32;
-        pub(super) fn all_reduce(tensor: u32) -> i32;
-        pub(super) fn all_gather(send: u32, receive: u32) -> i32;
-        pub(super) fn all_to_all(send: u32, receive: u32) -> i32;
-        pub(super) fn broadcast(tensor: u32, root: u32) -> i64;
+        pub(super) fn all_reduce(axis: u32, tensor: u32) -> i32;
+        pub(super) fn all_gather(axis: u32, send: u32, receive: u32) -> i32;
+        pub(super) fn all_to_all(axis: u32, send: u32, receive: u32) -> i32;
+        pub(super) fn broadcast(axis: u32, tensor: u32, root: u32) -> i64;
+        pub(super) fn start_all_to_all(axis: u32, send: u32, receive: u32) -> i64;
+        pub(super) fn start_gather_rows(
+            axis: u32,
+            gathered: u32,
+            own: u64,
+            first: u64,
+            count: u64,
+        ) -> i64;
+        pub(super) fn wait(axis: u32, work: u32) -> i32;
 
         pub(super) fn execute(call: *const u8, len: usize, batch: u32) -> i32;
         pub(super) fn capture(bucket: *const u8, len: usize) -> i64;
@@ -342,6 +352,95 @@ pub fn expert_order(block: &str) -> Result<Vec<u32>> {
         Ok(native::expect("expert_order", |host| {
             Ok(host.expert_order(block))
         }))
+    }
+}
+
+/// Starts [`all_to_all`] beside the forward, which goes on computing: the handle of the work in
+/// flight, which [`wait`] takes.
+pub fn start_all_to_all(axis: Axis, send: &Tensor, receive: &mut Tensor) -> Result<u32> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        handle(unsafe { imports::start_all_to_all(axis.code(), send.id, receive.id) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::with("start_all_to_all", |host| {
+            host.start_all_to_all(axis, send.id, receive.id)
+        })?
+        .map_err(Error::new)
+    }
+}
+
+/// Starts delivering rows `first..first + count` of this rank's `own` rows to every rank of
+/// `axis`, and theirs here, in place in `gathered`: the handle of the work in flight.
+pub fn start_gather_rows(
+    axis: Axis,
+    gathered: &mut Tensor,
+    own: usize,
+    (first, count): (usize, usize),
+) -> Result<u32> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        handle(unsafe {
+            imports::start_gather_rows(
+                axis.code(),
+                gathered.id,
+                own as u64,
+                first as u64,
+                count as u64,
+            )
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::with("start_gather_rows", |host| {
+            host.start_gather_rows(axis, gathered.id, own as u64, (first as u64, count as u64))
+        })?
+        .map_err(Error::new)
+    }
+}
+
+/// Orders the forward after the work `work` started along `axis`: what it received is readable
+/// from here on.
+pub fn wait(axis: Axis, work: u32) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        status(unsafe { imports::wait(axis.code(), work) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::with("wait", |host| host.wait(axis, work))?.map_err(Error::new)
+    }
+}
+
+/// This rank's place in the group of the block that computes the pipeline component
+/// `component` of `checkpoint` (its directory, such as `text_encoder`): a pipeline's components
+/// are computed by blocks of their own, each split over its own ranks.
+pub fn checkpoint_mesh(checkpoint: &Checkpoint, component: &str) -> Result<DeviceMesh> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `component` outlives the call; a non-negative result is the encoded mesh
+        // handed over.
+        let packed =
+            unsafe { imports::checkpoint_mesh(checkpoint.id, component.as_ptr(), component.len()) };
+        match u64::try_from(packed) {
+            Ok(packed) => crate::abi::decode(&crate::abi::guest::take(packed)),
+            Err(_) => Err(failure()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::with("checkpoint_mesh", |host| {
+            host.checkpoint_mesh(checkpoint.id, component)
+        })?
+        .map_err(Error::new)
     }
 }
 
@@ -633,63 +732,69 @@ pub fn copy(to: &mut Tensor, from: &Tensor) -> Result<()> {
     }
 }
 
-/// Sums `tensor` over the group's ranks, in place.
-pub fn all_reduce(tensor: &mut Tensor) -> Result<()> {
+/// Sums `tensor` over the ranks of `axis`, in place.
+pub fn all_reduce(axis: Axis, tensor: &mut Tensor) -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     {
         // SAFETY: an import of plain values.
-        status(unsafe { imports::all_reduce(tensor.id) })
+        status(unsafe { imports::all_reduce(axis.code(), tensor.id) })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        native::with("all_reduce", |host| host.all_reduce(tensor.id))?.map_err(Error::new)
+        native::with("all_reduce", |host| host.all_reduce(axis, tensor.id))?.map_err(Error::new)
     }
 }
 
-/// Gathers every rank's `send` into `receive`.
-pub fn all_gather(send: &Tensor, receive: &mut Tensor) -> Result<()> {
+/// Gathers the `send` of every rank of `axis` into `receive`, in rank order.
+pub fn all_gather(axis: Axis, send: &Tensor, receive: &mut Tensor) -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     {
         // SAFETY: an import of plain values.
-        status(unsafe { imports::all_gather(send.id, receive.id) })
+        status(unsafe { imports::all_gather(axis.code(), send.id, receive.id) })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        native::with("all_gather", |host| host.all_gather(send.id, receive.id))?.map_err(Error::new)
+        native::with("all_gather", |host| {
+            host.all_gather(axis, send.id, receive.id)
+        })?
+        .map_err(Error::new)
     }
 }
 
-/// Exchanges each rank's `send` into `receive`.
-pub fn all_to_all(send: &Tensor, receive: &mut Tensor) -> Result<()> {
+/// Exchanges the equal blocks of `send` with every rank of `axis` into `receive`.
+pub fn all_to_all(axis: Axis, send: &Tensor, receive: &mut Tensor) -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     {
         // SAFETY: an import of plain values.
-        status(unsafe { imports::all_to_all(send.id, receive.id) })
+        status(unsafe { imports::all_to_all(axis.code(), send.id, receive.id) })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        native::with("all_to_all", |host| host.all_to_all(send.id, receive.id))?.map_err(Error::new)
+        native::with("all_to_all", |host| {
+            host.all_to_all(axis, send.id, receive.id)
+        })?
+        .map_err(Error::new)
     }
 }
 
-/// Rank `root`'s `tensor` on every rank of the forward's group, a tensor of its own on every
-/// other rank.
-pub fn broadcast(tensor: &Tensor, root: usize) -> Result<Tensor> {
+/// Rank `root`'s `tensor` on every rank of `axis`: `tensor` itself on `root`, a tensor of its own
+/// on every other rank.
+pub fn broadcast(axis: Axis, tensor: &Tensor, root: usize) -> Result<Tensor> {
     let root = u32::try_from(root).map_err(|_| Error::new(format!("no rank {root}")))?;
 
     #[cfg(target_arch = "wasm32")]
     {
         // SAFETY: an import of plain values.
-        let id = handle(unsafe { imports::broadcast(tensor.id, root) })?;
+        let id = handle(unsafe { imports::broadcast(axis.code(), tensor.id, root) })?;
         Ok(Tensor::from_handle(id))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let id = native::with("broadcast", |host| host.broadcast(tensor.id, root))?
+        let id = native::with("broadcast", |host| host.broadcast(axis, tensor.id, root))?
             .map_err(Error::new)?;
         Ok(Tensor::from_handle(id))
     }

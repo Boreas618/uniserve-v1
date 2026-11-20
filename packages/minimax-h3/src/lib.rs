@@ -592,7 +592,7 @@ impl Model for MinimaxH3 {
     /// The pipeline as `mesh` places this rank: a sequence split (Ulysses) of the network's rows
     /// and heads, every other axis whole.
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        if [mesh.tensor, mesh.pipeline, mesh.experts]
+        if [mesh.tensor, mesh.pipeline, mesh.gather, mesh.experts]
             .iter()
             .any(|axis| axis.parts > 1)
         {

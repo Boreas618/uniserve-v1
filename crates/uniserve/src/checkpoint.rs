@@ -34,6 +34,18 @@ impl Checkpoint {
         base::checkpoint_file(self, name)
     }
 
+    /// This rank's place in the group of the block that computes the pipeline component
+    /// `component` (its directory, such as `text_encoder`): the mesh its weights are read and
+    /// its collectives run under. The mesh `open` is handed is the place of the model's own
+    /// network; a pipeline's other components are computed by blocks of their own.
+    ///
+    /// # Errors
+    ///
+    /// No block of the deployment computes the component.
+    pub fn mesh(&self, component: &str) -> Result<crate::mesh::DeviceMesh> {
+        base::checkpoint_mesh(self, component)
+    }
+
     /// The checkpoint's weights, read lazily by name.
     pub fn weights(&self) -> Weights<'_> {
         Weights {

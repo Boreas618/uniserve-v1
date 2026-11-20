@@ -42,7 +42,7 @@ use registry::{Budget, Builtin, Host, Instance, Module, Registry};
 use service::lock;
 use tensor::{DType, Tensor};
 use uniserve::context::Context;
-use uniserve::mesh::{DeviceMesh, Projection, Split};
+use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
 
@@ -566,15 +566,21 @@ pub(crate) fn mesh(placement: &TextPlacement, union: bool) -> DeviceMesh {
         tensor,
         pipeline: split(placement.pipeline),
         sequence: split(placement.sequence.split),
-        projection: match placement.sequence.projection {
-            nn::family::Projection::Gather => Projection::Gather,
-            nn::family::Projection::Exchange => Projection::Exchange,
-        },
+        gather: Split::WHOLE,
+        projection: projection(placement.sequence.projection),
         experts: match placement.tensor_experts && tensor.parts > 1 {
             true => tensor,
             false => split(placement.experts),
         },
         exchange: union,
+    }
+}
+
+/// The interface's statement of how a sequence split's members reach their heads.
+pub(crate) fn projection(projection: nn::family::Projection) -> uniserve::mesh::Projection {
+    match projection {
+        nn::family::Projection::Gather => uniserve::mesh::Projection::Gather,
+        nn::family::Projection::Exchange => uniserve::mesh::Projection::Exchange,
     }
 }
 

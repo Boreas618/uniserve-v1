@@ -195,7 +195,7 @@ impl Experts {
         })?;
         drop((products, routes));
         if self.reduces {
-            collective::all_reduce(&mut routed)?;
+            collective::all_reduce(Axis::Tensor, &mut routed)?;
         }
 
         let shared = self.shared(x)?;

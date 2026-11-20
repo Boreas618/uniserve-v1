@@ -8,7 +8,7 @@ use crate::Result;
 use crate::checkpoint::Weights;
 use crate::compute::collective;
 use crate::context::Context;
-use crate::mesh::{DeviceMesh, Parallel, Projection, Split};
+use crate::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
 use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, Embedding as EmbeddingOp, EmbeddingArgs, Gemm, GemmArgs,
     IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, Linear as LinearOp, LinearArgs,
@@ -85,7 +85,7 @@ impl Embedding {
         })?;
 
         if self.split {
-            collective::all_reduce(&mut out)?;
+            collective::all_reduce(Axis::Tensor, &mut out)?;
         }
         Ok(out)
     }
@@ -188,7 +188,7 @@ impl Linear {
 
         // A row-parallel layer computed a partial sum over its share of the input features.
         if let Parallel::Row(_) = self.parallel {
-            collective::all_reduce(&mut out)?;
+            collective::all_reduce(Axis::Tensor, &mut out)?;
         }
 
         Ok(out)
@@ -351,13 +351,13 @@ impl Pipeline {
 
             // The rows every stage ends with are the last stage's; this stage's only state their
             // shape and element type.
-            return collective::broadcast(&hidden, last);
+            return collective::broadcast(Axis::Pipeline, &hidden, last);
         }
 
         let normalized = norm.add(&hidden, &mut residual)?;
         match last {
             0 => Ok(normalized),
-            _ => collective::broadcast(&normalized, last),
+            _ => collective::broadcast(Axis::Pipeline, &normalized, last),
         }
     }
 
@@ -365,8 +365,8 @@ impl Pipeline {
     /// which every stage takes from it; on every other stage `rows` state their shape alone.
     fn handoff(root: usize, (output, stream): (&Tensor, &Tensor)) -> Result<(Tensor, Tensor)> {
         Ok((
-            collective::broadcast(output, root)?,
-            collective::broadcast(stream, root)?,
+            collective::broadcast(Axis::Pipeline, output, root)?,
+            collective::broadcast(Axis::Pipeline, stream, root)?,
         ))
     }
 }
@@ -661,7 +661,7 @@ impl Attention {
             // Every member's rows, gathered once, projected onto this member's heads.
             Projection::Gather => {
                 let mut gathered = Tensor::temporary(&[members * x.len(), x.width()], x.dtype());
-                collective::all_gather(x, &mut gathered)?;
+                collective::all_gather(Axis::Sequence, x, &mut gathered)?;
                 let sequence = gathered.narrow(0, 0, rows)?;
                 let [query, key, value] =
                     projections.map(|projection| projection.forward(&sequence));
@@ -681,7 +681,7 @@ impl Attention {
                         .transpose(0, 1)?
                         .contiguous()?;
                     let mut received = blocks.like();
-                    collective::all_to_all(&blocks, &mut received)?;
+                    collective::all_to_all(Axis::Sequence, &blocks, &mut received)?;
 
                     received
                         .reshape(&[members * own, block])?
@@ -723,7 +723,7 @@ impl Attention {
         // Block `m` of the received rows is member `m`'s heads of this member's rows: set side
         // by side, they are every head in order.
         let mut received = send.like();
-        collective::all_to_all(send, &mut received)?;
+        collective::all_to_all(Axis::Sequence, send, &mut received)?;
         let merged = received
             .reshape(&[members, own, width])?
             .transpose(0, 1)?
@@ -739,7 +739,7 @@ impl Attention {
 pub mod ulysses {
     use crate::Result;
     use crate::compute::collective;
-    use crate::mesh::Split;
+    use crate::mesh::{Axis, Split};
     use crate::tensor::Tensor;
 
     /// Rows of one member's share of a sequence of `tokens` rows over `members` members.
@@ -787,7 +787,7 @@ pub mod ulysses {
             &[split.parts as usize * share.len(), share.width()],
             share.dtype(),
         );
-        collective::all_gather(share, &mut gathered)?;
+        collective::all_gather(Axis::Sequence, share, &mut gathered)?;
         gathered.narrow(0, 0, tokens)
     }
 }
@@ -901,7 +901,7 @@ impl Head {
             ranks => {
                 let width = self.projection.features();
                 let mut shards = Tensor::temporary(&[rows, width * ranks], projected.dtype());
-                collective::all_gather(&projected, &mut shards)?;
+                collective::all_gather(Axis::Tensor, &projected, &mut shards)?;
                 shards
             }
         };

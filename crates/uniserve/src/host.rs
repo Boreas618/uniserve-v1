@@ -6,7 +6,7 @@
 //! made into the package ([`native::enter`]), and a registration reaches the registrar the base
 //! installed while it runs the package's `register` ([`native::registering`]).
 
-use crate::mesh::Split;
+use crate::mesh::{Axis, DeviceMesh, Split};
 
 /// One argument of an operator call to a kernel of the base, decoded from its
 /// [`crate::abi::ArgEntry`]; a list of them is also what the base hands a module's kernel a call
@@ -54,6 +54,13 @@ pub trait Host: Send + 'static {
     ) -> Result<u32, String> {
         let _ = (checkpoint, name, axis, split);
         Err(self.absent("checkpoint_tensor"))
+    }
+
+    /// This rank's place in the group of the block that computes the pipeline component
+    /// `component` of the checkpoint `checkpoint`.
+    fn checkpoint_mesh(&mut self, checkpoint: u32, component: &str) -> Result<DeviceMesh, String> {
+        let _ = (checkpoint, component);
+        Err(self.absent("checkpoint_mesh"))
     }
 
     /// The experts the slots of the routed block `block` hold, in slot order; empty for the
@@ -223,29 +230,55 @@ pub trait Host: Send + 'static {
         Err(self.absent("copy"))
     }
 
-    /// Sums `tensor` over the group's ranks, in place.
-    fn all_reduce(&mut self, tensor: u32) -> Result<(), String> {
-        let _ = tensor;
+    /// Sums `tensor` over the ranks of `axis`, in place.
+    fn all_reduce(&mut self, axis: Axis, tensor: u32) -> Result<(), String> {
+        let _ = (axis, tensor);
         Err(self.absent("all_reduce"))
     }
 
-    /// Gathers every rank's `send` into `receive`.
-    fn all_gather(&mut self, send: u32, receive: u32) -> Result<(), String> {
-        let _ = (send, receive);
+    /// Gathers the `send` of every rank of `axis` into `receive`.
+    fn all_gather(&mut self, axis: Axis, send: u32, receive: u32) -> Result<(), String> {
+        let _ = (axis, send, receive);
         Err(self.absent("all_gather"))
     }
 
-    /// Exchanges each rank's `send` into `receive`.
-    fn all_to_all(&mut self, send: u32, receive: u32) -> Result<(), String> {
-        let _ = (send, receive);
+    /// Exchanges each rank's `send` with every rank of `axis` into `receive`.
+    fn all_to_all(&mut self, axis: Axis, send: u32, receive: u32) -> Result<(), String> {
+        let _ = (axis, send, receive);
         Err(self.absent("all_to_all"))
     }
 
-    /// Rank `root`'s `tensor` on every rank: the handle of `tensor` on `root`, of a new tensor
-    /// holding `root`'s elements on every other rank.
-    fn broadcast(&mut self, tensor: u32, root: u32) -> Result<u32, String> {
-        let _ = (tensor, root);
+    /// Rank `root`'s `tensor` on every rank of `axis`: the handle of `tensor` on `root`, of a new
+    /// tensor holding `root`'s elements on every other rank.
+    fn broadcast(&mut self, axis: Axis, tensor: u32, root: u32) -> Result<u32, String> {
+        let _ = (axis, tensor, root);
         Err(self.absent("broadcast"))
+    }
+
+    /// Starts exchanging `send` with every rank of `axis` into `receive` beside the forward: the
+    /// handle of the work in flight.
+    fn start_all_to_all(&mut self, axis: Axis, send: u32, receive: u32) -> Result<u32, String> {
+        let _ = (axis, send, receive);
+        Err(self.absent("start_all_to_all"))
+    }
+
+    /// Starts delivering rows `first..first + count` of this rank's `own` rows of `gathered` to
+    /// every rank of `axis`, and theirs here: the handle of the work in flight.
+    fn start_gather_rows(
+        &mut self,
+        axis: Axis,
+        gathered: u32,
+        own: u64,
+        (first, count): (u64, u64),
+    ) -> Result<u32, String> {
+        let _ = (axis, gathered, own, first, count);
+        Err(self.absent("start_gather_rows"))
+    }
+
+    /// Orders the forward after the work `work` started along `axis`.
+    fn wait(&mut self, axis: Axis, work: u32) -> Result<(), String> {
+        let _ = (axis, work);
+        Err(self.absent("wait"))
     }
 
     /// Captures, on every rank of the runner's group, the model's function at the shape of the
