@@ -428,6 +428,7 @@ fn operate(
             encoded(&peer_modules.await_staged(generation, bound)?)
         }
         Operation::LoadModules { generation } => encoded(&peer_modules.run_load(generation)?),
+        Operation::Reclaim => encoded(&super::generation::reclaim_local(workers)?),
         Operation::Prepared { generation } => {
             // Within the comparison bound of the step values this peer holds now.
             let bound = tuning.load().compare_timeout;

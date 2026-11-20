@@ -3,8 +3,7 @@
 use anyhow::{Context as _, Result, bail};
 use nn::Split;
 use nn::family::{
-    DenoiserSplit, GATHER_AXIS, LAYER_AXIS, Model, Projection, SequenceSplit, TENSOR_AXIS,
-    ULYSSES_AXIS,
+    DenoiserSplit, GATHER_AXIS, LAYER_AXIS, Projection, SequenceSplit, TENSOR_AXIS, ULYSSES_AXIS,
 };
 use proto::config::{BlockConfig, HeadProjection, SequenceParallel, WorkerGroupConfig};
 
@@ -477,7 +476,7 @@ impl ModelRunner {
     ///
     /// As [`Self::placed`] fails for this rank.
     pub(crate) fn parallel_groups(&self) -> Result<Option<Collective>> {
-        if !matches!(self.family.model, Model::Text) || self.union.is_some() {
+        if self.is_video() || self.union.is_some() {
             return Ok(None);
         }
         let groups = &self.engine_config().parallel.worker_groups;

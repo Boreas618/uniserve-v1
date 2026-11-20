@@ -153,18 +153,18 @@ impl Executable {
 /// When the generation holds no kernel for a launch of the table.
 pub(crate) fn kernels_of(
     generation: &Generation,
-    table: &[(&'static str, String, String)],
+    table: &[(std::borrow::Cow<'static, str>, String, String)],
 ) -> Result<Vec<Arc<Image>>> {
     let mut held: Vec<Arc<Image>> = Vec::new();
 
     for (operator, key, _) in table {
-        if *operator == ops::breaks::BREAK {
+        if operator.as_ref() == ops::breaks::BREAK {
             continue;
         }
 
         if !generation.contains(operator, key) {
             return Err(ops::Error::MissingKernel {
-                operator,
+                operator: operator.clone(),
                 key: key.clone(),
                 generation: generation.number(),
             }

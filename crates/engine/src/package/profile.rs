@@ -410,7 +410,7 @@ fn assert_splits_profile(
         for rank in 0..*ranks {
             let placement = placed(*ranks, rank);
             let model = match (
-                loaded(release, family, Some(root), &placement),
+                loaded(release, family.clone(), Some(root), &placement),
                 refused.contains(shape),
             ) {
                 (Ok(model), false) => model,

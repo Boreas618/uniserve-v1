@@ -666,7 +666,13 @@ fn the_recurrent_functions_call_their_operators() {
     };
     let (mixed, Recording { launches, .. }) = record(&[], convolution);
     assert_eq!(mixed.unwrap().dims(), [tokens, channels]);
-    assert_eq!(launches, [("causal_conv1d", "causal_conv1d".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("causal_conv1d"),
+            "causal_conv1d".to_owned()
+        )]
+    );
     let (_, calls) = stated(convolution);
     assert_eq!(
         calls,
@@ -701,7 +707,10 @@ fn the_recurrent_functions_call_their_operators() {
     assert_eq!(out.unwrap().dims(), [tokens, 4, 4]);
     assert_eq!(
         launches,
-        [("gated_delta_rule", "gated_delta_rule".to_owned())]
+        [(
+            std::borrow::Cow::Borrowed("gated_delta_rule"),
+            "gated_delta_rule".to_owned()
+        )]
     );
     let (_, calls) = stated(|| rule(Phase::Decode, &verifying));
     assert_eq!(
@@ -713,7 +722,10 @@ fn the_recurrent_functions_call_their_operators() {
     out.unwrap();
     assert_eq!(
         launches,
-        [("gated_delta_rule", "gated_delta_rule".to_owned())]
+        [(
+            std::borrow::Cow::Borrowed("gated_delta_rule"),
+            "gated_delta_rule".to_owned()
+        )]
     );
     let (_, calls) = stated(|| rule(Phase::Prefill, &state));
     assert_eq!(

@@ -251,7 +251,7 @@ fn summary(times: &mut [Duration]) -> (f64, f64, f64) {
 fn capture_bucket(
     (capture, rehearsal): (&dyn Forward, &dyn Forward),
     bucket: &Bucket,
-    held: Option<&[(&'static str, String, String)]>,
+    held: Option<&[(std::borrow::Cow<'static, str>, String, String)]>,
     serving: Option<&Generation>,
     kernels: &Arc<Generation>,
 ) -> Result<(Examination, Duration, Duration, Option<Graph>)> {

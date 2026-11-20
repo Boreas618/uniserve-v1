@@ -56,7 +56,7 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
 fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     let lifeline = args.lifeline.map(take_lifeline);
     let launch = read_launch(args.launch)?;
-    let registry = nn::family::Registry::new(models::FAMILIES.iter().copied())?;
+    let registry = nn::family::Registry::new(models::FAMILIES.iter().cloned())?;
 
     follow_lifeline(lifeline);
     // A rank receives and creates a descriptor per part of its KV region's segments.

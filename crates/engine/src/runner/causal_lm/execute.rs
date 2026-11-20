@@ -715,6 +715,33 @@ impl Runner for CausalLmRunner {
         self.union.take().map(crate::runner::UnionMember::new)
     }
 
+    fn has_retired(&self) -> bool {
+        self.readback.as_ref().is_some_and(Readback::has_retired)
+            || self.slots.has_retired()
+            || self.graphs.has_retired()
+            || self
+                .prepared
+                .as_ref()
+                .is_some_and(|(_, shape)| shape.slots.has_retired() || shape.graphs.has_retired())
+            || self
+                .kept
+                .as_ref()
+                .is_some_and(|(_, shape)| shape.slots.has_retired() || shape.graphs.has_retired())
+    }
+
+    fn drain_retired(&mut self) -> usize {
+        let mut drained = self.readback.as_mut().map_or(0, Readback::drain_retired)
+            + self.slots.drain_retired()
+            + self.graphs.drain_retired();
+        if let Some((_, shape)) = self.prepared.as_mut() {
+            drained += shape.slots.drain_retired() + shape.graphs.drain_retired();
+        }
+        if let Some((_, shape)) = self.kept.as_mut() {
+            drained += shape.slots.drain_retired() + shape.graphs.drain_retired();
+        }
+        drained
+    }
+
     /// The runner's forward over `graphs`: the model, the slot state, the cache and the state
     /// buffers, the scratch page set, the feature buffer and the union's regions are the
     /// runner's own, which idle inputs address only at their padding rows and pages. A

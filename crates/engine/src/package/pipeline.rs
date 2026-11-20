@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use nn::family::{Family, Model, VideoCheckpoint, VideoFamily, VideoModel, VideoPlacement};
 use nn::quantization::{Declaration, ModeloptManifest, Scheme};
@@ -36,13 +36,37 @@ use super::rules::{
 };
 use super::{refused, video};
 
+/// Weak-referenced cache of opened video package families keyed by `(package, architecture)`.
+type FamilyCache = Mutex<HashMap<(proto::config::Package, String), Weak<PackageFamily>>>;
+
+/// Looks up a live `Arc<T>` in a weak-referenced cache, pruning dropped entries before inserting
+/// a newly constructed value on miss.
+fn get_or_insert_weak<K, T>(
+    cache: &mut HashMap<K, Weak<T>>,
+    key: K,
+    build: impl FnOnce() -> T,
+) -> Arc<T>
+where
+    K: Eq + std::hash::Hash,
+{
+    if let Some(live) = cache.get(&key).and_then(Weak::upgrade) {
+        return live;
+    }
+    // Reclaim entries whose generations have already dropped so repeated reloads never grow the
+    // table unboundedly.
+    cache.retain(|_, weak| weak.strong_count() > 0);
+    let value = Arc::new(build());
+    cache.insert(key, Arc::downgrade(&value));
+    value
+}
+
 /// The family of the checkpoint at `checkpoint` when the deployment's module `package` registers
 /// a video model for its architecture (`uniserve::register::video`); `None` otherwise, which
 /// leaves the checkpoint to the families the engine holds.
 ///
 /// The family's request side is the one request processing serves the architecture with
-/// (`processing::FAMILIES`). One family value is made per module and architecture and lives as
-/// long as the process.
+/// (`processing::FAMILIES`). One reference-counted family is shared while any generation or rank
+/// holds it, and reclaimed automatically once all references drop.
 ///
 /// # Errors
 ///
@@ -52,8 +76,7 @@ pub(crate) fn family(
     package: &proto::config::Package,
     checkpoint: &Path,
 ) -> nn::Result<Option<Family>> {
-    static FAMILIES: OnceLock<Mutex<HashMap<(proto::config::Package, String), Family>>> =
-        OnceLock::new();
+    static FAMILIES: OnceLock<FamilyCache> = OnceLock::new();
 
     let module = super::module(package)?;
     let architecture = super::architecture(checkpoint)?;
@@ -62,29 +85,25 @@ pub(crate) fn family(
         return Ok(None);
     }
 
-    let mut families = lock(FAMILIES.get_or_init(Mutex::default));
-    let key = (package.clone(), architecture.clone());
-    if let Some(family) = families.get(&key) {
-        return Ok(Some(*family));
-    }
     let claims = processing::Registry::new(processing::FAMILIES).map_err(refused)?;
     let request = claims.by_class(&architecture).ok_or_else(|| {
         refused(format!(
             "request processing serves no family of {architecture}, which the module registers"
         ))
     })?;
-    let model: &'static PackageFamily = Box::leak(Box::new(PackageFamily {
+
+    let mut families = lock(FAMILIES.get_or_init(Mutex::default));
+    let key = (package.clone(), architecture.clone());
+    let model = get_or_insert_weak(&mut families, key, || PackageFamily {
         package: package.clone(),
         module,
         architecture,
         root: request.root,
-    }));
-    let family = Family {
+    });
+    Ok(Some(Family {
         request,
         model: Model::Video(model),
-    };
-    families.insert(key, family);
-    Ok(Some(family))
+    }))
 }
 
 /// A video architecture of a deployment's module, as a family execution opens its checkpoints
@@ -468,5 +487,24 @@ mod tests {
             panic!("a component of a base the deployment does not state composed");
         };
         assert!(none.to_string().contains("states none"), "{none}");
+    }
+
+    #[test]
+    fn weak_family_cache_shares_live_entries_and_prunes_dropped_ones() {
+        let mut cache: HashMap<&str, Weak<u64>> = HashMap::new();
+        let first = get_or_insert_weak(&mut cache, "gen1", || 1);
+        let reused = get_or_insert_weak(&mut cache, "gen1", || 99);
+        assert!(Arc::ptr_eq(&first, &reused));
+        assert_eq!(*reused, 1);
+
+        drop(first);
+        drop(reused);
+
+        // Inserting a subsequent generation prunes the dead `gen1` entry.
+        let second = get_or_insert_weak(&mut cache, "gen2", || 2);
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.contains_key("gen1"));
+        assert!(cache.contains_key("gen2"));
+        drop(second);
     }
 }

@@ -27,6 +27,7 @@
 //! queue. Its device work is a rehearsal's, on streams no serving forward uses. A capture records
 //! and runs nothing.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,7 +60,7 @@ pub(crate) type Pair = (Box<dyn Forward>, Box<dyn Forward>);
 pub(crate) type Instances = BTreeMap<usize, Pair>;
 
 /// A launch table, as a graph's serving table is passed to the capture thread.
-pub(crate) type Table = Vec<(&'static str, String, String)>;
+pub(crate) type Table = Vec<(Cow<'static, str>, String, String)>;
 
 /// A generation's buckets passed to the capture thread.
 pub(crate) struct Work {

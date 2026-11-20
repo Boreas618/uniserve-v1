@@ -56,11 +56,7 @@ fn a_triton_source_compiles_once_into_the_cache() {
         ("num_warps", 4_i64.into()),
     ];
     let key = jobs.key(&SOURCE, &constants).unwrap();
-    let request = Request {
-        key: key.clone(),
-        source: SOURCE,
-        constants,
-    };
+    let request = Request::new(key.clone(), &SOURCE, &constants);
 
     let directory = jobs
         .ensure(std::slice::from_ref(&request))
@@ -108,11 +104,7 @@ fn a_failing_source_names_its_log() {
     ];
     let key = jobs.key(&SOURCE, &constants).unwrap();
     let refused = jobs
-        .ensure(&[Request {
-            key: key.clone(),
-            source: SOURCE,
-            constants,
-        }])
+        .ensure(&[Request::new(key.clone(), &SOURCE, &constants)])
         .unwrap_err();
     let text = refused.to_string();
     assert!(text.contains("BLOCK"), "{text}");
@@ -149,11 +141,8 @@ fn a_shipped_root_serves_a_host_without_a_compile_environment() {
         ("BLOCK", 128_i64.into()),
         ("num_warps", 4_i64.into()),
     ];
-    let request = |jobs: &Jobs| Request {
-        key: jobs.key(&SOURCE, &constants).unwrap(),
-        source: SOURCE,
-        constants: constants.clone(),
-    };
+    let request =
+        |jobs: &Jobs| Request::new(jobs.key(&SOURCE, &constants).unwrap(), &SOURCE, &constants);
     let built = build.ensure(&[request(&build)]).unwrap().remove(0);
 
     // The serving host: no source tree, the shipped root read-only before a writable root of
@@ -185,7 +174,7 @@ fn a_shipped_root_serves_a_host_without_a_compile_environment() {
     // A module the shipped root lacks is refused, never compiled.
     let mut missing = request(&serving);
     missing.constants[4].1 = 256_i64.into();
-    missing.key = serving.key(&SOURCE, &missing.constants).unwrap();
+    missing.key = serving.key(&missing.source, &missing.constants).unwrap();
     let refused = serving.ensure(&[missing]).unwrap_err().to_string();
     assert!(refused.contains("compiles nothing"), "{refused}");
 }

@@ -279,10 +279,8 @@ fn a_converted_projection_states_its_measurement_and_its_product() {
         assert_eq!(operators(&launches), expected, "{scheme:?}");
         assert_eq!(
             launches[..2],
-            [
-                ("reduce", "reduce".to_owned()),
-                ("dynamic_scale", "dynamic_scale".to_owned()),
-            ],
+            [("reduce", "reduce"), ("dynamic_scale", "dynamic_scale"),]
+                .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned())),
             "{scheme:?}"
         );
     }

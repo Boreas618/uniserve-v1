@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, bail};
 use nn::WeightKey;
-use nn::family::{Family, Model};
+use nn::family::Family;
 use ops::Generation;
 use ops::collective::Meet;
 use platform::{DeviceId, Stream};
@@ -114,13 +114,14 @@ impl crate::process::binding::ModelLoad for RankModel {
         weights: &dyn nn::RetainedWeights,
     ) -> std::result::Result<crate::runner::model::Model, String> {
         let model_runner = self.aimed(target).map_err(|error| format!("{error:#}"))?;
-        let loaded = match model_runner.family.model {
-            Model::Text => model_runner
-                .load_text(weights, &target.experts)
-                .map(crate::runner::model::Model::Text),
-            Model::Video(_) => model_runner
+        let loaded = if model_runner.is_video() {
+            model_runner
                 .load_video(weights)
-                .map(crate::runner::model::Model::Video),
+                .map(crate::runner::model::Model::Video)
+        } else {
+            model_runner
+                .load_text(weights, &target.experts)
+                .map(crate::runner::model::Model::Text)
         };
         loaded.map_err(|error| format!("{error:#}"))
     }
@@ -202,7 +203,7 @@ impl ModelRunner {
     /// outside a union shards each group's experts over its tensor-parallel ranks
     /// ([`Self::text_placement`]).
     pub(crate) fn ranks(&self) -> Result<Vec<Self>> {
-        let text = matches!(self.family.model, Model::Text);
+        let text = !self.is_video();
         let attention = self.attention_ranks()?;
         // Dedicated expert ranks hold the experts between them, whatever the schedulers number.
         let expert_ranks = match attention {

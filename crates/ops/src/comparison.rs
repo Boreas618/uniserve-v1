@@ -159,8 +159,9 @@ pub struct Comparison {
     /// The page-locked copies of a call's reference tensors and of its shadow outputs, back to
     /// back per pair; grown to the largest call compared so far.
     host: Option<(PinnedBuffer, PinnedBuffer)>,
-    /// Superseded page-locked buffers retained until the comparison drops so paired forwards
-    /// never invoke `cuMemFreeHost` while TP ranks execute NCCL collectives.
+    /// Superseded page-locked buffers retained until the next quiescent generation boundary
+    /// ([`Self::drain_retired`] + `platform::reclaim::flush()`) or comparison drop so paired
+    /// forwards never invoke `cuMemFreeHost` while TP ranks execute NCCL collectives.
     retired: Vec<PinnedBuffer>,
     /// Per-forward comparison state and deferred refusal.
     tally: Tally,
@@ -196,6 +197,24 @@ impl Comparison {
     /// them.
     pub fn compared(&self) -> (usize, f32) {
         self.tally.compared()
+    }
+
+    /// Whether any superseded page-locked host buffers are retained awaiting quiescent boundary
+    /// reclamation.
+    pub fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
+    /// Drops every superseded page-locked host buffer retained from earlier growths, returning the
+    /// number of buffers released.
+    ///
+    /// Call only inside a quiescent batch boundary (with zero NCCL collectives in flight),
+    /// followed by `platform::reclaim::flush()`, so `cuMemFreeHost` never contends with live
+    /// collectives.
+    pub fn drain_retired(&mut self) -> usize {
+        let count = self.retired.len();
+        self.retired.clear();
+        count
     }
 
     /// Completes the paired forward and returns its count and largest difference, or the first

@@ -88,6 +88,7 @@ use self::update::{
     needs_generation_capture, needs_generation_rehearsal, same_launches, shadowed, split_region,
 };
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -107,11 +108,11 @@ use crate::error::{Error, Result};
 use crate::runner::buckets::Bucket;
 
 /// A launch table: `(operator, key, module path)` per launch, in launch order.
-type Table = Vec<(&'static str, String, String)>;
+type Table = Vec<(Cow<'static, str>, String, String)>;
 
 /// A launch table as a context records it (`ops::Context::record_launches`): each launch with
 /// the bytes the shadow outputs of a compared call of it take from a shadow region (`ops::call`).
-type Recorded = Vec<(&'static str, String, String, u64)>;
+type Recorded = Vec<(Cow<'static, str>, String, String, u64)>;
 
 /// Input copies: `(offset in a slot's values, device address, bytes)` per copy, in the order the
 /// forward makes them.
@@ -576,16 +577,34 @@ impl Graphs {
 
     /// The kernels the profiled buckets launch, as `(operator, key)`: what the engine resolves
     /// for a generation these graphs serve.
-    pub fn keys(&self) -> BTreeSet<(&'static str, String)> {
+    pub fn keys(&self) -> BTreeSet<(Cow<'static, str>, String)> {
         let state = self.state.borrow();
 
         state
             .profiles
             .values()
             .flatten()
-            .filter(|(operator, _, _)| *operator != BREAK)
-            .map(|(operator, key, _)| (*operator, key.clone()))
+            .filter(|(operator, _, _)| operator.as_ref() != BREAK)
+            .map(|(operator, key, _)| (operator.clone(), key.clone()))
             .collect()
+    }
+
+    /// Whether the shadow comparison attached to these graphs holds superseded page-locked buffers
+    /// awaiting quiescent boundary reclamation.
+    pub(crate) fn has_retired(&self) -> bool {
+        self.state
+            .borrow()
+            .shadow
+            .as_ref()
+            .is_some_and(|comparison| ops::comparison::lock(comparison).has_retired())
+    }
+
+    /// Drops superseded page-locked buffers retained by this runner's shadow comparison, returning
+    /// the number of buffers released.
+    pub(crate) fn drain_retired(&self) -> usize {
+        self.state.borrow().shadow.as_ref().map_or(0, |comparison| {
+            ops::comparison::lock(comparison).drain_retired()
+        })
     }
 
     /// The bytes of device memory a runner of the profiled buckets needs for its region: its
@@ -634,7 +653,10 @@ impl Graphs {
 
     /// The launch table of `bucket`: its serving graph's when it is captured, otherwise its
     /// profile run's; `None` for a bucket neither captured nor profiled.
-    pub fn launch_table(&self, bucket: &Bucket) -> Option<Vec<(&'static str, String, String)>> {
+    pub fn launch_table(
+        &self,
+        bucket: &Bucket,
+    ) -> Option<Vec<(Cow<'static, str>, String, String)>> {
         let state = self.state.borrow();
 
         match state.served(bucket) {
@@ -987,7 +1009,7 @@ impl Graphs {
         &self,
         runner: &dyn Forward,
         bucket: &Bucket,
-        held: Option<&[(&'static str, String, String)]>,
+        held: Option<&[(Cow<'static, str>, String, String)]>,
         serving: Option<&Generation>,
         next: &Generation,
     ) -> Result<(bool, bool)> {
@@ -1020,7 +1042,7 @@ impl Graphs {
         for (operator, key, _) in profiled {
             let launched = self.device.is_some()
                 || serving.is_some_and(|serving| serving.contains(operator, key));
-            if *operator != BREAK && launched && !next.contains(operator, key) {
+            if operator.as_ref() != BREAK && launched && !next.contains(operator, key) {
                 return Err(Error::Interface(format!(
                     "generation {} holds no kernel of `{operator}` for `{key}`, which bucket \
                      {bucket} launches",

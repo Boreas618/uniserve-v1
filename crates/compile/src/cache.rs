@@ -140,9 +140,11 @@ impl Cache {
     ///
     /// [`Error::Io`] when it cannot be created.
     pub fn stage(&self, key: &Key) -> Result<PathBuf> {
-        let staged =
-            self.writable
-                .join(format!("{TEMPORARY}{}-{}", key.as_str(), std::process::id()));
+        let staged = self.writable.join(format!(
+            "{TEMPORARY}{}-{}",
+            key.as_str(),
+            std::process::id()
+        ));
         if staged.exists() {
             std::fs::remove_dir_all(&staged).map_err(|error| Error::io(&staged, error))?;
         }

@@ -234,7 +234,13 @@ fn dense_attention_states_its_kernel_by_the_queries_element_type() {
         )
     });
     assert_eq!(single.unwrap().dims(), [16, 8, 64]);
-    assert_eq!(one, [("dense_attention", "dense_attention/f32".to_owned())]);
+    assert_eq!(
+        one,
+        [(
+            std::borrow::Cow::Borrowed("dense_attention"),
+            "dense_attention/f32".to_owned()
+        )]
+    );
 
     // BF16 sequences named by their tables are FlashAttention-4's.
     let (packed, Recording { launches: two, .. }) = record(&[], || {
@@ -254,7 +260,10 @@ fn dense_attention_states_its_kernel_by_the_queries_element_type() {
     packed.unwrap();
     assert_eq!(
         two,
-        [("dense_attention", "dense_attention/bf16".to_owned())]
+        [(
+            std::borrow::Cow::Borrowed("dense_attention"),
+            "dense_attention/bf16".to_owned()
+        )]
     );
 
     // FlashAttention-4's pass reads the tables: a BF16 call without them is refused.
@@ -822,7 +831,7 @@ fn meta_cache(dtype: DType, kv_heads: usize, head_dim: usize) -> Layer {
 
 /// The kernels a write and the attention after it state for `tokens` tokens of 32 query heads
 /// over four key heads of 128, over a cache of `dtype`.
-fn paged_launches(phase: Phase, tokens: usize, dtype: DType) -> Vec<(&'static str, String)> {
+fn paged_launches(phase: Phase, tokens: usize, dtype: DType) -> Vec<nn_testing::Launch> {
     let (batch, cache) = (meta_batch(phase, tokens), meta_cache(dtype, 4, 128));
     let query = meta((tokens, 32, 128), DType::BF16);
     let key = meta((tokens, 4, 128), DType::BF16);
@@ -842,22 +851,32 @@ fn the_cache_writes_key_the_plane_type_and_the_reads_key_the_phase() {
     assert_eq!(
         plain,
         [
-            ("kv_write", "kv_write".to_owned()),
+            ("kv_write", "kv_write"),
             (
                 "paged_attention",
-                "paged_attention/prefill/bf16/bf16/128/64".to_owned()
+                "paged_attention/prefill/bf16/bf16/128/64"
             ),
         ]
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 
     // A dense cache of another type is the same one scatter, compiled for the pair of types:
     // the rounding into the cache is the kernel's store, not a launch of its own.
     let converted = paged_launches(Phase::Prefill, 8, DType::F16);
-    assert_eq!(converted[0], ("kv_write", "kv_write".to_owned()));
+    assert_eq!(
+        converted[0],
+        (
+            std::borrow::Cow::Borrowed("kv_write"),
+            "kv_write".to_owned()
+        )
+    );
     assert_eq!(converted.len(), 2);
     assert_eq!(
         converted[1],
-        ("paged_attention", "paged_attention".to_owned())
+        (
+            std::borrow::Cow::Borrowed("paged_attention"),
+            "paged_attention".to_owned()
+        )
     );
 
     // An E4M3 cache is the quantizing write, one launch per plane, and another attention
@@ -867,10 +886,11 @@ fn the_cache_writes_key_the_plane_type_and_the_reads_key_the_phase() {
     assert_eq!(
         quantized,
         [
-            ("kv_write_scaled", scaled.to_owned()),
-            ("kv_write_scaled", scaled.to_owned()),
-            ("paged_attention", "paged_attention".to_owned()),
+            ("kv_write_scaled", scaled),
+            ("kv_write_scaled", scaled),
+            ("paged_attention", "paged_attention"),
         ]
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 
     // A prefill reads a whole sequence and a decode one token: one attention kernel each.

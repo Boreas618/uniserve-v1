@@ -57,7 +57,7 @@ pub use uniserve::video::{
 
 /// One model family a build serves: what execution loads of its checkpoints, beside how they
 /// declare it and what request processing serves ([`processing::Family`]).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Family {
     /// How the family's checkpoints declare it and what request processing serves of it.
     pub request: processing::Family,
@@ -73,13 +73,13 @@ impl Family {
 }
 
 /// The model a family's checkpoints load to.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Model {
     /// A causal language model, which the model package registered for the checkpoint's
     /// architecture computes.
     Text,
     /// A video generation pipeline.
-    Video(&'static dyn VideoFamily),
+    Video(Arc<dyn VideoFamily>),
 }
 
 impl std::fmt::Debug for Family {
@@ -127,8 +127,8 @@ impl Registry {
         let claimed = self.claims.by_class(class)?;
         self.families
             .iter()
-            .copied()
             .find(|family| family.request == claimed)
+            .cloned()
     }
 
     /// Every family, in registration order.
@@ -724,5 +724,37 @@ mod tests {
         };
         let error = Registry::new([CHAT, second]).unwrap_err();
         assert!(error.to_string().contains("ChatForCausalLM"), "{error}");
+    }
+
+    #[test]
+    fn video_family_drops_when_last_handle_is_released() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Tracked(Arc<AtomicBool>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        impl VideoFamily for Tracked {
+            fn open(
+                &self,
+                _: &Sources,
+                _: &proto::config::Quantization,
+            ) -> Result<(Checkpoint, Box<dyn VideoCheckpoint>)> {
+                Err(crate::Error::Unsupported("tracked".to_owned()))
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let family = Family {
+            request: CHAT.request,
+            model: Model::Video(Arc::new(Tracked(Arc::clone(&dropped)))),
+        };
+        let cloned = family.clone();
+        drop(family);
+        assert!(!dropped.load(Ordering::Acquire));
+        drop(cloned);
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

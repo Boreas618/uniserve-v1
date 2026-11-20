@@ -15,40 +15,48 @@ use serde::Serialize;
 
 /// One file of a source, written into the compile job's workspace at `path`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct File {
+pub struct File<S = &'static str> {
     /// The file's path relative to the workspace, as the source's modules name it.
-    pub path: &'static str,
+    pub path: S,
     /// The file's text.
-    pub text: &'static str,
+    pub text: S,
+}
+
+impl<S: Clone + Into<Cow<'static, str>>> File<S> {
+    /// Clones this file into an owned representation backed by `Cow<'static, str>`.
+    pub fn to_owned_file(&self) -> File<Cow<'static, str>> {
+        File {
+            path: self.path.clone().into(),
+            text: self.text.clone().into(),
+        }
+    }
 }
 
 /// The source of a kernel, in the language of its toolchain.
+///
+/// Built-in kernel packages use the default borrowed `'static` representation so their sources
+/// remain `const` and `Copy`. Dynamic package sources instantiate `Source` with owned strings and
+/// vectors without leaking memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Source {
+pub enum Source<S = &'static str, F = &'static [File<S>]> {
     /// A Triton program: the `@triton.jit` function `kernel` of the Python module `module`
     /// among `files`. Its constants state each argument's launch type ([`Value::Type`]), each
     /// compile-time parameter's value and `triton.compile`'s options by their own names.
-    Triton {
-        files: &'static [File],
-        module: &'static str,
-        kernel: &'static str,
-    },
+    Triton { files: F, module: S, kernel: S },
     /// A CuTe DSL program: the build module `module` among `files`, whose `spec(request)` states
     /// the compilation of the constants it is passed.
-    CuteDsl {
-        files: &'static [File],
-        module: &'static str,
-    },
+    CuteDsl { files: F, module: S },
     /// CUDA C++ compiled by nvcc: the build module `module` among `files`, whose
     /// `compile(request)` compiles the units it chooses for the constants it is passed into a
     /// cubin or a native library.
-    Cuda {
-        files: &'static [File],
-        module: &'static str,
-    },
+    Cuda { files: F, module: S },
 }
 
-impl Source {
+/// An owned kernel source suitable for storage in [`crate::Request`] without leaking `'static`
+/// memory.
+pub type OwnedSource = Source<Cow<'static, str>, Vec<File<Cow<'static, str>>>>;
+
+impl<S, F> Source<S, F> {
     /// The toolchain that compiles this source.
     pub const fn kind(&self) -> Kind {
         match self {
@@ -57,29 +65,31 @@ impl Source {
             Self::Cuda { .. } => Kind::Nvcc,
         }
     }
+}
 
+impl<S: AsRef<str>, F: AsRef<[File<S>]>> Source<S, F> {
     /// The source's files.
-    pub const fn files(&self) -> &'static [File] {
+    pub fn files(&self) -> &[File<S>] {
         match self {
             Self::Triton { files, .. } | Self::CuteDsl { files, .. } | Self::Cuda { files, .. } => {
-                files
+                files.as_ref()
             }
         }
     }
 
     /// The module the compilation imports from the workspace.
-    pub const fn module(&self) -> &'static str {
+    pub fn module(&self) -> &str {
         match self {
             Self::Triton { module, .. }
             | Self::CuteDsl { module, .. }
-            | Self::Cuda { module, .. } => module,
+            | Self::Cuda { module, .. } => module.as_ref(),
         }
     }
 
     /// The Triton function a Triton program compiles; `None` for another kind.
-    pub const fn kernel(&self) -> Option<&'static str> {
+    pub fn kernel(&self) -> Option<&str> {
         match self {
-            Self::Triton { kernel, .. } => Some(kernel),
+            Self::Triton { kernel, .. } => Some(kernel.as_ref()),
             Self::CuteDsl { .. } | Self::Cuda { .. } => None,
         }
     }
@@ -89,6 +99,32 @@ impl Source {
         match self.kernel() {
             Some(kernel) => format!("{}.{kernel}", self.module()),
             None => self.module().to_owned(),
+        }
+    }
+}
+
+impl<S: Clone + Into<Cow<'static, str>>, F: AsRef<[File<S>]>> Source<S, F> {
+    /// Converts this source into an [`OwnedSource`]: borrowed `'static` strings stay zero-copy
+    /// `Cow::Borrowed`, while dynamic strings stay reference-owned without `Box::leak`.
+    pub fn to_owned_source(&self) -> OwnedSource {
+        match self {
+            Self::Triton {
+                files,
+                module,
+                kernel,
+            } => Source::Triton {
+                files: files.as_ref().iter().map(File::to_owned_file).collect(),
+                module: module.clone().into(),
+                kernel: kernel.clone().into(),
+            },
+            Self::CuteDsl { files, module } => Source::CuteDsl {
+                files: files.as_ref().iter().map(File::to_owned_file).collect(),
+                module: module.clone().into(),
+            },
+            Self::Cuda { files, module } => Source::Cuda {
+                files: files.as_ref().iter().map(File::to_owned_file).collect(),
+                module: module.clone().into(),
+            },
         }
     }
 }
@@ -242,3 +278,6 @@ impl Serialize for Value {
 
 /// A named value a kernel is compiled with.
 pub type Constant = (&'static str, Value);
+
+/// An owned named value stored in [`crate::Request`] without leaking `'static` memory.
+pub type OwnedConstant = (Cow<'static, str>, Value);

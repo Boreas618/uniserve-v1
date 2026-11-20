@@ -1,6 +1,7 @@
 //! Execution context, kernel generations, collective groups, input buffer, and CUDA graph capture.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -124,10 +125,10 @@ impl Generation {
     }
 
     /// Computes the compile-cache key of `source` with `constants` for this generation's build.
-    pub(crate) fn module_key(
+    pub(crate) fn module_key<S: AsRef<str>, F: AsRef<[compile::File<S>]>>(
         &self,
-        source: &compile::Source,
-        constants: &[compile::Constant],
+        source: &compile::Source<S, F>,
+        constants: &[(S, compile::Value)],
     ) -> Result<Key> {
         let build = self.build.as_ref().ok_or_else(|| {
             Error::Compile(format!(
@@ -170,7 +171,7 @@ impl Generation {
     /// operator, the operators the module itself declares among them, so its entry is held once
     /// its modules are; a kernel of any other identity is held only where this generation's
     /// registry covers the operator.
-    pub fn contains(&self, operator: &'static str, key: &str) -> bool {
+    pub fn contains(&self, operator: &str, key: &str) -> bool {
         self.resolves(operator, key)
             && key
                 .split(' ')
@@ -180,7 +181,7 @@ impl Generation {
 
     /// The loaded images a launch of `operator` with the launch entry `key` runs: the modules
     /// the entry names that this generation loaded, in the entry's order.
-    pub fn images(&self, operator: &'static str, key: &str) -> Vec<Arc<Image>> {
+    pub fn images(&self, operator: &str, key: &str) -> Vec<Arc<Image>> {
         if !self.resolves(operator, key) {
             return Vec::new();
         }
@@ -500,7 +501,7 @@ pub(crate) struct State {
 
     /// The launch table being recorded, as `(operator, key, module path, bytes)` in launch
     /// order, or `None` while none is ([`Context::record_launches`]).
-    pub(crate) launches: Option<Vec<(&'static str, String, String, u64)>>,
+    pub(crate) launches: Option<Vec<LaunchRecord>>,
     /// The paths of the profiler ranges the forward is inside, outermost first. A range adds its
     /// path only while a launch table is being recorded, the table being its one reader.
     pub(crate) paths: Vec<String>,
@@ -519,6 +520,9 @@ pub(crate) struct State {
     /// host-to-device copies made while the stream was being captured, or under a meta context.
     pub(crate) input_copies: Vec<(u64, u64, u64)>,
 }
+
+/// One entry in a recorded launch table: `(operator, key, module path, shadow bytes)`.
+type LaunchRecord = (Cow<'static, str>, String, String, u64);
 
 /// A probe placed before a call's launches: the profiler that placed it, the stream it is on and
 /// the site its stamp behind the launches takes (`Profiler::launch`, `launched`).
@@ -786,7 +790,7 @@ impl Context {
     }
 
     /// Ends the recording and returns the launch table; empty when none was being recorded.
-    pub fn take_launches(&self) -> Vec<(&'static str, String, String, u64)> {
+    pub fn take_launches(&self) -> Vec<(Cow<'static, str>, String, String, u64)> {
         self.state().launches.take().unwrap_or_default()
     }
 

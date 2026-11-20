@@ -33,8 +33,8 @@ pub(crate) fn resolve(registry: &Registry, checkpoint: &Path) -> Result<Family> 
     registry
         .families()
         .iter()
-        .copied()
         .find(|family| family.request == declared)
+        .cloned()
         .with_context(|| format!("no family of this build is {}", declared.id))
 }
 
@@ -50,6 +50,8 @@ fn root_file(checkpoint: &Path, name: &str) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+
+    use std::sync::Arc;
 
     use nn::family::{Model, VideoCheckpoint, VideoFamily};
     use processing::{ChatProfile, Serving};
@@ -99,7 +101,7 @@ mod tests {
                     classes: &["VideoModularPipeline"],
                     serving: chat,
                 },
-                model: Model::Video(&NoModel),
+                model: Model::Video(Arc::new(NoModel)),
             },
         ])
         .unwrap()

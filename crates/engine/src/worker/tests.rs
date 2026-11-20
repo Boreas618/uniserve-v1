@@ -308,7 +308,7 @@ fn completed(token: u64) -> CallOutput {
 }
 
 /// The launch entries a profile run of the test runner states.
-fn profiled_keys() -> std::collections::BTreeSet<(&'static str, String)> {
+fn profiled_keys() -> std::collections::BTreeSet<(std::borrow::Cow<'static, str>, String)> {
     let profiled = LoggingRunner::new(
         "profiled",
         Phase::Decode,

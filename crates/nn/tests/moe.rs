@@ -171,7 +171,13 @@ fn topk_softmax_routes_ten_of_five_hundred_and_twelve_experts() {
         )
     });
     routed.unwrap();
-    assert_eq!(launches, [("topk_softmax", "topk_softmax".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("topk_softmax"),
+            "topk_softmax".to_owned()
+        )]
+    );
 }
 
 #[test]
@@ -1271,7 +1277,7 @@ fn a_block_split_over_a_tensor_group_holds_its_share_and_reduces_its_sum() {
             ("route_gemm", "route_gemm"),
             ("moe_unpermute", "moe_unpermute"),
         ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 }
 
@@ -1339,7 +1345,7 @@ fn a_tensor_group_holding_whole_experts_runs_its_window_over_every_token_and_red
             ("route_gemm", "route_gemm"),
             ("moe_unpermute", "moe_unpermute"),
         ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 
     // Its ranks hold the same tokens, so an exchange would carry their routes twice.
@@ -1454,7 +1460,7 @@ fn the_packed_products_each_read_rows_encoded_before_them() {
             ("route_gemm_nvfp4", "route_gemm_nvfp4"),
             ("moe_unpermute", "moe_unpermute"),
         ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 }
 
@@ -1545,11 +1551,15 @@ fn a_tensor_group_holding_whole_packed_experts_runs_the_packed_products_over_its
     assert_eq!(output.unwrap().dims(), [3, 32]);
     for operator in ["moe_sort", "gather_gemm_nvfp4", "route_gemm_nvfp4"] {
         assert!(
-            operators(&launches).contains(&operator),
+            operators(&launches).iter().any(|op| op == operator),
             "no {operator} launch: {launches:?}"
         );
     }
-    assert!(!operators(&launches).contains(&"expert_exchange"));
+    assert!(
+        !operators(&launches)
+            .iter()
+            .any(|op| op == "expert_exchange")
+    );
 }
 
 // ---- The exchange -----------------------------------------------------------------------------
@@ -1612,14 +1622,15 @@ fn a_block_over_an_expert_group_exchanges_its_routes_around_its_own_experts() {
     assert_eq!(
         launches[1..],
         [
-            ("topk_softmax", "topk_softmax".to_owned()),
-            ("expert_exchange", "expert_exchange".to_owned()),
-            ("moe_sort", "moe_sort".to_owned()),
-            ("gather_gemm", "gather_gemm".to_owned()),
-            ("route_gemm", "route_gemm".to_owned()),
-            ("moe_unpermute", "moe_unpermute".to_owned()),
-            ("expert_exchange", "expert_exchange".to_owned()),
+            ("topk_softmax", "topk_softmax"),
+            ("expert_exchange", "expert_exchange"),
+            ("moe_sort", "moe_sort"),
+            ("gather_gemm", "gather_gemm"),
+            ("route_gemm", "route_gemm"),
+            ("moe_unpermute", "moe_unpermute"),
+            ("expert_exchange", "expert_exchange"),
         ]
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 
     // A rank with no tokens of its own joins the step: it sends nothing and serves its peers.
@@ -1711,7 +1722,7 @@ fn a_calibrated_block_over_an_expert_group_runs_in_the_exchange_s_one_launch() {
             ("nvfp4_quantize", "nvfp4_quantize"),
             ("expert_exchange", "expert_exchange/fused"),
         ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 
     // A join encodes nothing: it has no rows of its own.
@@ -1812,7 +1823,10 @@ fn sigmoid_gated_add_updates_its_target_s_storage() {
     assert_eq!(output.unwrap().dims(), [rows, 2048]);
     assert_eq!(
         launches,
-        [("sigmoid_gated_add", "sigmoid_gated_add".to_owned())]
+        [(
+            std::borrow::Cow::Borrowed("sigmoid_gated_add"),
+            "sigmoid_gated_add".to_owned()
+        )]
     );
 }
 

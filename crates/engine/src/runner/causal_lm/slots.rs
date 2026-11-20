@@ -160,8 +160,9 @@ struct Device {
     /// The page-locked blocks the step's copies read. A step that needs more than the blocks
     /// hold adds one; the blocks are folded into one when the next step begins.
     blocks: Vec<PinnedBuffer>,
-    /// Folded page-locked blocks retained until shutdown so serving never calls `cuMemFreeHost`
-    /// on `cuda-reclaim` while TP ranks are in an NCCL collective.
+    /// Folded page-locked blocks retained until the next quiescent generation boundary
+    /// ([`Slots::drain_retired`] + `platform::reclaim::flush()`) or shutdown so serving never
+    /// calls `cuMemFreeHost` on `cuda-reclaim` while TP ranks are in an NCCL collective.
     retired: Vec<PinnedBuffer>,
     /// The bytes of the last block the step has written.
     used: usize,
@@ -488,7 +489,8 @@ impl Slots {
 
         if device.blocks.len() > 1 {
             let bytes: usize = device.blocks.iter().map(PinnedBuffer::len).sum();
-            // Grow geometrically and retain old blocks until shutdown so `cuMemFreeHost` never
+            // Grow geometrically and retain old blocks until the next quiescent generation
+            // boundary (`drain_retired` + `platform::reclaim::flush()`) so `cuMemFreeHost` never
             // runs on `cuda-reclaim` concurrently with TP NCCL collectives and `cuMemHostAlloc`.
             let grown = PinnedBuffer::new(device.stream.device(), bytes.next_power_of_two())?;
             let old = std::mem::replace(&mut device.blocks, vec![grown]);
@@ -496,6 +498,28 @@ impl Slots {
         }
         device.used = 0;
         Ok(())
+    }
+
+    /// Whether any folded page-locked staging blocks are retained awaiting quiescent boundary
+    /// reclamation.
+    pub(crate) fn has_retired(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| !device.retired.is_empty())
+    }
+
+    /// Drops folded page-locked staging blocks retained from earlier growths, returning the number
+    /// of buffers released.
+    ///
+    /// Call only inside a quiescent batch boundary (zero NCCL collectives in flight), followed by
+    /// `platform::reclaim::flush()`.
+    pub(crate) fn drain_retired(&mut self) -> usize {
+        let Some(device) = self.device.as_mut() else {
+            return 0;
+        };
+        let count = device.retired.len();
+        device.retired.clear();
+        count
     }
 
     /// States that the stream has passed every copy issued since [`Slots::begin`].

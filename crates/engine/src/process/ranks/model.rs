@@ -666,7 +666,7 @@ impl ModelRunner {
     pub(super) fn open_video_checkpoint(
         &self,
     ) -> Result<(nn::Checkpoint, Box<dyn VideoCheckpoint>)> {
-        let Model::Video(family) = self.family.model else {
+        let Model::Video(family) = &self.family.model else {
             bail!("a causal language model holds no video pipeline");
         };
         let model = &self.engine_config().model;

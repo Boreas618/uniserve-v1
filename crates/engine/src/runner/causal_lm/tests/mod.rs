@@ -754,19 +754,22 @@ fn mapping(batch: &Batch, tables: &BlockTables) -> Vec<u32> {
 }
 
 /// The operators of `bucket`'s launch table, in launch order.
-fn operators(runner: &CausalLmRunner, bucket: &Bucket) -> Vec<&'static str> {
+fn operators(runner: &CausalLmRunner, bucket: &Bucket) -> Vec<String> {
     runner
         .graphs()
         .launch_table(bucket)
         .unwrap()
         .into_iter()
-        .map(|(operator, _, _)| operator)
+        .map(|(operator, _, _)| operator.into_owned())
         .collect()
 }
 
 /// How often `operator` is launched in `launches`.
-fn count(launches: &[&'static str], operator: &str) -> usize {
-    launches.iter().filter(|name| **name == operator).count()
+fn count(launches: &[String], operator: &str) -> usize {
+    launches
+        .iter()
+        .filter(|name| name.as_str() == operator)
+        .count()
 }
 
 // ---- Buckets, the profile run and the capture ---------------------------------------------------

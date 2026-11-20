@@ -381,10 +381,10 @@ fn a_paired_forward_is_prepared_over_a_scratch_set_the_cache_lends() {
         let _guard = context.enter();
         runner.forward(&bucket).unwrap();
     }
-    let paired: Vec<&str> = context
+    let paired: Vec<String> = context
         .take_launches()
         .into_iter()
-        .map(|(operator, ..)| operator)
+        .map(|(operator, ..)| operator.into_owned())
         .collect();
     assert_eq!(paired, serving);
 }
@@ -394,7 +394,7 @@ fn a_paired_forward_is_prepared_over_a_scratch_set_the_cache_lends() {
 pub(super) fn holding(
     serving: Option<&Generation>,
     number: u64,
-    keys: &std::collections::BTreeSet<(&'static str, String)>,
+    keys: &std::collections::BTreeSet<(std::borrow::Cow<'static, str>, String)>,
     kernel: &Arc<ops::Image>,
 ) -> Arc<Generation> {
     let modules = crate::runner::graphs::tests::modules(keys, None, kernel);
@@ -542,10 +542,10 @@ fn a_prompt_of_a_model_that_keeps_a_recurrent_state_advances_a_block_of_the_scra
         let _guard = context.enter();
         runner.forward(&bucket).unwrap();
     }
-    let paired: Vec<&str> = context
+    let paired: Vec<String> = context
         .take_launches()
         .into_iter()
-        .map(|(operator, ..)| operator)
+        .map(|(operator, ..)| operator.into_owned())
         .collect();
     assert!(paired.ends_with(&serving), "{paired:?}");
     assert!(paired.len() > serving.len(), "{paired:?}");

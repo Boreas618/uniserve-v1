@@ -11,7 +11,7 @@ use std::fmt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::source::{Constant, Source, Value};
+use crate::source::{File, Source, Value};
 use crate::{Error, Result};
 
 /// The digest a compiled module is stored under, in lowercase hexadecimal.
@@ -36,12 +36,12 @@ pub struct Build {
 #[derive(Serialize)]
 struct Inputs<'a> {
     kind: &'static str,
-    module: &'static str,
-    kernel: Option<&'static str>,
+    module: &'a str,
+    kernel: Option<&'a str>,
     /// Each file's path and the digest of its text, by path.
-    files: Vec<(&'static str, String)>,
+    files: Vec<(&'a str, String)>,
     /// The constants by name.
-    constants: Vec<(&'static str, &'a Value)>,
+    constants: Vec<(&'a str, &'a Value)>,
     toolchain: &'a str,
     target: &'a str,
     device: &'a str,
@@ -53,17 +53,26 @@ impl Key {
     /// # Errors
     ///
     /// [`Error::Constants`] when two constants share a name: a compilation binds a name once.
-    pub fn new(source: &Source, constants: &[Constant], build: &Build) -> Result<Self> {
-        let mut files: Vec<(&'static str, String)> = source
+    pub fn new<S: AsRef<str>, F: AsRef<[File<S>]>>(
+        source: &Source<S, F>,
+        constants: &[(S, Value)],
+        build: &Build,
+    ) -> Result<Self> {
+        let mut files: Vec<(&str, String)> = source
             .files()
             .iter()
-            .map(|file| (file.path, hex(&Sha256::digest(file.text.as_bytes()))))
+            .map(|file| {
+                (
+                    file.path.as_ref(),
+                    hex(&Sha256::digest(file.text.as_ref().as_bytes())),
+                )
+            })
             .collect();
         files.sort_unstable();
 
-        let mut named: Vec<(&'static str, &Value)> = constants
+        let mut named: Vec<(&str, &Value)> = constants
             .iter()
-            .map(|(name, value)| (*name, value))
+            .map(|(name, value)| (name.as_ref(), value))
             .collect();
         named.sort_by(|left, right| left.0.cmp(right.0));
         if let Some(window) = named.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -222,6 +231,27 @@ mod tests {
             assert_ne!(base, other);
         }
         assert_eq!(Key::parse(base.as_str()).unwrap(), base);
+    }
+
+    #[test]
+    fn owned_and_static_sources_produce_identical_keys() {
+        let static_constants = [("x_ptr", Value::of("*bf16")), ("BLOCK", 128_i64.into())];
+        let static_key = Key::new(&SOURCE, &static_constants, &build()).unwrap();
+
+        let owned_source: Source<String, Vec<File<String>>> = Source::Triton {
+            files: vec![File {
+                path: FILES[0].path.to_owned(),
+                text: FILES[0].text.to_owned(),
+            }],
+            module: "norm".to_owned(),
+            kernel: "kernel".to_owned(),
+        };
+        let owned_constants = vec![
+            ("BLOCK".to_owned(), 128_i64.into()),
+            ("x_ptr".to_owned(), Value::of("*bf16")),
+        ];
+        let owned_key = Key::new(&owned_source, &owned_constants, &build()).unwrap();
+        assert_eq!(static_key, owned_key);
     }
 
     #[test]

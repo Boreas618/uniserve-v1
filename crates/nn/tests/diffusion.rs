@@ -262,7 +262,8 @@ fn a_draw_of_any_raster_resolves_the_noise_kernel() {
     drawn.unwrap();
     assert_eq!(
         launches,
-        [("philox_noise", "philox_noise"); 3].map(|(operator, key)| (operator, key.to_owned()))
+        [("philox_noise", "philox_noise"); 3]
+            .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 
     let (refused, _) = record(&[], || {
@@ -310,5 +311,11 @@ fn an_adaptive_pool_averages_every_row_over_each_column_window() {
         functional::adaptive_avg_pool2d(&meta((5, 8, 256), DType::F32), [1, 32])
     });
     assert_eq!(pooled.unwrap().dims(), [5, 1, 32]);
-    assert_eq!(launches, [("adaptive_pool", "adaptive_pool".to_owned())]);
+    assert_eq!(
+        launches,
+        [(
+            std::borrow::Cow::Borrowed("adaptive_pool"),
+            "adaptive_pool".to_owned()
+        )]
+    );
 }

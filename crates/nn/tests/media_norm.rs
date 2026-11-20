@@ -326,7 +326,7 @@ fn the_fused_normalizations_state_their_kernels() {
             ("scaled_residual_rms_norm", "scaled_residual_rms_norm"),
             ("scaled_residual_layer_norm", "scaled_residual_layer_norm"),
         ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 
     // The vectors of a modulation are column windows of one table, so the kernel is told the
@@ -368,9 +368,10 @@ fn the_fused_normalizations_state_their_kernels() {
     assert_eq!(
         launches,
         [
-            ("modulated_rms_norm", "modulated_rms_norm".to_owned()),
-            ("modulated_rms_norm", "modulated_rms_norm".to_owned()),
+            ("modulated_rms_norm", "modulated_rms_norm"),
+            ("modulated_rms_norm", "modulated_rms_norm"),
         ]
+        .map(|(operator, key)| (std::borrow::Cow::Borrowed(operator), key.to_owned()))
     );
 }
 
