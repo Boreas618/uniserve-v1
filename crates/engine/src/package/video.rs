@@ -73,7 +73,8 @@ const DECODER_AXES: &[Axis] = &[];
 
 /// The model a deployment's module registers for `architecture`, opened on this rank over
 /// `loader`'s weights of `checkpoint`, with the directory of the `adapter` fused into it, as the
-/// rank's video pipeline.
+/// rank's video pipeline. Each component reads its weights by its declaration of
+/// `declarations`: a projection its representation encodes is the base's.
 ///
 /// `rules` is the family's pipeline loaded over extents alone: what it states of requests and
 /// of their media is the pipeline's; `capacity` is the deployment's, which a request's record
@@ -87,6 +88,7 @@ const DECODER_AXES: &[Axis] = &[];
 pub(crate) fn load(
     module: &Module,
     (architecture, checkpoint, adapter): (&str, &nn::Checkpoint, Option<PathBuf>),
+    declarations: BTreeMap<String, nn::quantization::Declaration>,
     loader: &WeightLoader<'_>,
     rules: Arc<dyn VideoModel>,
     (capacity, split, text): (LayoutCapacity, DenoiserSplit, nn::Split),
@@ -124,7 +126,9 @@ pub(crate) fn load(
     let files = Files::of(checkpoint)
         .with_adapter(adapter)
         .without(NETWORKS.into_iter().filter(|network| *network != denoised));
-    let host = TensorHost::new(files).components(components);
+    let host = TensorHost::new(files)
+        .components(components)
+        .declaring(declarations);
     let mut instance = Instance::new(module, host, Budget::MODEL).map_err(refused)?;
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
