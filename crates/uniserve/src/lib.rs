@@ -132,7 +132,7 @@ pub mod time {
 }
 
 pub use runtime::{
-    checkpoint, compute, context, controller, handler, model, probe, runner, speculative, video,
+    checkpoint, compute, context, controller, handler, kv, model, probe, runner, speculative, video,
 };
 pub use wire::{interface, options, phase};
 

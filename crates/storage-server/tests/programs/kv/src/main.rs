@@ -1,32 +1,45 @@
-//! A KV program: at a handoff it pulls the full pages from the nearest tier that holds them all
+//! A KV policy: at a handoff it pulls the full pages from the nearest tier that holds them all
 //! and otherwise pushes them; every period it demotes each node's least recently used device
 //! pages above its watermark to the node's host memory.
 
-use scheduling::prelude::*;
+use serde::{Deserialize, Serialize};
+use uniserve::kv::{Found, Handoff, KvPolicy, Location, Move, Path, Tier, Tiering, Transport};
+use uniserve::register;
 
-#[derive(Deserialize, Serialize)]
-pub struct Args {
+#[derive(Deserialize)]
+struct Args {
     /// The share of a node's device pages above which the tiering hook demotes.
     watermark: f64,
 }
 
-/// The handoff hook.
-#[derive(Deserialize, Serialize)]
-pub struct Nearest {
+#[derive(Default, Deserialize, Serialize)]
+struct Nearest {
     /// Handoffs served by a pull.
     pulled: u64,
 }
 
-impl Program for Nearest {
-    type Args = Args;
-    type Input = Handoff;
-    type Output = Path;
+#[derive(Default, Deserialize, Serialize)]
+struct Demote {
+    watermark: f64,
+}
 
-    fn new(_: Args) -> Self {
-        Nearest { pulled: 0 }
+#[derive(Default, Deserialize, Serialize)]
+struct Policy {
+    handoff: Nearest,
+    tiering: Demote,
+}
+
+impl KvPolicy for Policy {
+    fn configure(&mut self, args: &[u8]) -> Result<(), String> {
+        let args: Args = serde_json::from_slice(args).map_err(|error| error.to_string())?;
+        self.handoff = Nearest { pulled: 0 };
+        self.tiering = Demote {
+            watermark: args.watermark,
+        };
+        Ok(())
     }
 
-    fn step(&mut self, handoff: &Handoff) -> Path {
+    fn handoff(&mut self, handoff: &Handoff) -> Path {
         let mut found: Vec<&Found> = handoff
             .found
             .iter()
@@ -37,7 +50,7 @@ impl Program for Nearest {
         // The tail and any recurrent state are pushed by the Storage Server either way; the
         // full pages are pulled where a tier holds them all.
         if let Some(found) = found.first() {
-            self.pulled += 1;
+            self.handoff.pulled += 1;
             return Path::Pull(found.tier);
         }
         Path::Push(
@@ -48,26 +61,8 @@ impl Program for Nearest {
                 .unwrap_or(Transport::Nixl),
         )
     }
-}
 
-/// The tiering hook.
-#[derive(Deserialize, Serialize)]
-pub struct Demote {
-    watermark: f64,
-}
-
-impl Program for Demote {
-    type Args = Args;
-    type Input = Tiering;
-    type Output = Vec<Move>;
-
-    fn new(args: Args) -> Self {
-        Demote {
-            watermark: args.watermark,
-        }
-    }
-
-    fn step(&mut self, tiering: &Tiering) -> Vec<Move> {
+    fn tiering(&mut self, tiering: &Tiering) -> Vec<Move> {
         let mut moves = Vec::new();
         for (node, held) in tiering.directory.nodes.iter().enumerate() {
             for holding in held
@@ -75,7 +70,7 @@ impl Program for Demote {
                 .iter()
                 .filter(|holding| holding.tier == Tier::Device)
             {
-                let keep = (holding.capacity as f64 * self.watermark) as usize;
+                let keep = (holding.capacity as f64 * self.tiering.watermark) as usize;
                 let excess = holding.keys.len().saturating_sub(keep);
 
                 // Least recently used first.
@@ -95,6 +90,17 @@ impl Program for Demote {
         }
         moves
     }
+
+    fn save(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|error| error.to_string())
+    }
+
+    fn restore(&mut self, state: &[u8]) -> Result<(), String> {
+        *self = serde_json::from_slice(state).map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
-export!(Kv<Nearest, Demote>);
+fn main() {
+    register::kv(Policy::default());
+}

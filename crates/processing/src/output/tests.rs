@@ -1,7 +1,7 @@
 //! Reasoning and tool-call parsing of a response's text across stream boundaries, in each
 //! tool-call format, and across a handoff of the parser's state.
 
-use scheduling::processing::Event;
+use crate::protocol::Event;
 
 use super::{Delimiters, Error, Options, Parser};
 use crate::serving::{ReasoningFormat, ToolCallFormat};
@@ -27,7 +27,7 @@ const PROMPT_END: u32 = 2;
 fn parser(
     format: ToolCallFormat,
     reasoning: bool,
-    tools: Option<Vec<scheduling::processing::Tool>>,
+    tools: Option<Vec<crate::protocol::Tool>>,
     prompt: &[u32],
 ) -> Parser {
     Parser::new(
@@ -92,7 +92,7 @@ fn lookup(q: &str) -> Ordered {
 }
 
 /// The `lookup` tool, whose `q` is a string and `limit` an integer.
-fn lookup_tool() -> scheduling::processing::Tool {
+fn lookup_tool() -> crate::protocol::Tool {
     chat::function(
         "lookup",
         serde_json::json!({

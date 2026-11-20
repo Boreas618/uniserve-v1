@@ -14,13 +14,13 @@
 //! The daemon's tests bind them through the built-in processor ([`FAMILIES`]), as a deployment
 //! binds the release's.
 
+use processing::protocol::video::{ConditionMedia, ConditionRole, ImageFit, Resolution};
 use processing::{
     BasePin, ChatCheckpoint, ChatProfile, ChatTemplate, ConditionInput, Family, ImageBlock,
     ImageFamily, ImagePatches, ImageProcessor, InputError, Length, MediaMetadata, ReasoningFormat,
     RootFile, Serving, ToolCallFormat, VideoBinding, VideoFamily, VideoInput, VideoProcessor,
     VideoSpec, Vocabulary,
 };
-use scheduling::processing::video::{ConditionMedia, ConditionRole, ImageFit, Resolution};
 
 /// A chat family whose outputs are parsed as `<think>` reasoning and JSON tool calls.
 pub const CHAT: Family = Family {

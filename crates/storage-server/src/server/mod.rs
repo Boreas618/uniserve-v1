@@ -227,7 +227,7 @@ enum Handling {
         allocations: Vec<Allocation>,
         regions: Vec<(usize, u64)>,
         fabric: Vec<Option<(::storage::protocol::FabricHandle, u64)>>,
-        transport: scheduling::kv::Transport,
+        transport: uniserve::kv::Transport,
     },
     /// A response whose descriptors travel with it and are not the
     /// server's to keep: the queue pairs of a session.
@@ -1182,7 +1182,7 @@ impl Server {
                     ..
                 },
             ) => {
-                let handoff = scheduling::kv::Handoff {
+                let handoff = uniserve::kv::Handoff {
                     transports: self.settings.server.handoff_transports.clone(),
                     ..handoff.clone()
                 };

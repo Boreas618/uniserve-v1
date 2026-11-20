@@ -40,7 +40,7 @@ pub enum Error {
     },
     #[error(transparent)]
     /// The checkpoint declares no family the epoch's processing program serves.
-    Family(#[from] scheduling::processing::ResolveError),
+    Family(#[from] processing::protocol::ResolveError),
     #[error("unsupported diffusers pipeline {class_name}")]
     /// A family that has no pipeline form is resolved as a pipeline.
     UnsupportedPipeline {

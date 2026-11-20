@@ -4,7 +4,7 @@
 //! A family states the rule's values once ([`ResolutionRule`]); the request processing resolves a
 //! requested or a keyframe's aspect with it, and the family names the resolutions it serves by it.
 
-use scheduling::processing::video::Resolution;
+use crate::protocol::video::Resolution;
 use serde::{Deserialize, Serialize};
 
 /// How a display aspect resolves to a resolution.

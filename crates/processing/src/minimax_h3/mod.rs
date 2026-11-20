@@ -22,7 +22,7 @@ pub mod wire;
 
 use std::num::NonZeroU32;
 
-use scheduling::processing::video::Resolution;
+use crate::protocol::video::Resolution;
 use serde::{Deserialize, Serialize};
 
 use crate::qwen_vl::ProcessorConfig;

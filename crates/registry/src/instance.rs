@@ -1191,6 +1191,18 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
 
     linker.func_wrap(
         M,
+        "log",
+        |mut caller: Caller<'_, State<H>>, level: u32, message: u32, len: u32| {
+            let message = text(&mut caller, message, len)?;
+            if let Some(level) = uniserve::host::Level::from_wire(level) {
+                caller.data_mut().host.log(level, &message);
+            }
+            Ok(())
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
         PROBE,
         |mut caller: Caller<'_, State<H>>, function: u32, exit: u32| {
             caller.data_mut().host.probe(function, exit != 0);

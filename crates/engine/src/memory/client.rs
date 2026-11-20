@@ -911,8 +911,8 @@ impl StorageClient {
     /// The server's refusal: the two sides have no transport in common.
     pub(crate) fn handoff(
         &mut self,
-        handoff: scheduling::kv::Handoff,
-    ) -> anyhow::Result<scheduling::kv::Path> {
+        handoff: uniserve::kv::Handoff,
+    ) -> anyhow::Result<uniserve::kv::Path> {
         lock(&self.state)
             .client
             .handoff_path(handoff)

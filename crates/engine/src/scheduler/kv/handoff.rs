@@ -22,8 +22,8 @@
 //! or a read.
 
 use proto::request::Lend;
-use scheduling::kv::{Found, Handoff, Path, Tier, Transport};
 use storage::runtime::{self, Completion, Lender, OwnerId};
+use uniserve::kv::{Found, Handoff, Path, Tier, Transport};
 
 use super::super::{Blocks, Request, WorkerGroup};
 use super::tables::{commit, kv_group, kv_owner, shapes, state_position, state_shape, whole_lend};

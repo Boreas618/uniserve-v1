@@ -396,7 +396,7 @@ impl Server {
         &mut self,
         deployment: &str,
         regions: &[Region],
-        transport: scheduling::kv::Transport,
+        transport: uniserve::kv::Transport,
     ) -> Result<Handling, (ErrorKind, String)> {
         let Some(transfer_server) = self.transfers.client else {
             return Err(unavailable());
@@ -466,7 +466,7 @@ impl Server {
         allocations: Vec<Allocation>,
         regions: Vec<(usize, u64)>,
         fabric: Vec<Option<(FabricHandle, u64)>>,
-        transport: scheduling::kv::Transport,
+        transport: uniserve::kv::Transport,
     ) {
         let Some(transfer_server) = self.transfers.client else {
             self.respond(client, request, error_reply(unavailable()), &[]);
@@ -1289,7 +1289,7 @@ fn remote(
     deployment: &str,
     endpoint: &str,
     region: &Region,
-    transport: scheduling::kv::Transport,
+    transport: uniserve::kv::Transport,
 ) -> Result<Allocation, (ErrorKind, String)> {
     if !matches!(region, Region::Tensor { .. } | Region::Part { .. }) {
         return Err(invalid(

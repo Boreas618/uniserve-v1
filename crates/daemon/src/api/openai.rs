@@ -15,7 +15,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use scheduling::processing::video::InputError;
+use processing::protocol::video::InputError;
 use thiserror_ext::{Construct, Macro};
 
 use crate::api::body::Document;
@@ -254,7 +254,7 @@ impl From<ServeError> for ApiError {
             } => Self::invalid_request(message, param.map(str::to_owned)),
             ServeError::Tokenize {
                 source:
-                    TokenizeError::Render(scheduling::processing::Refusal {
+                    TokenizeError::Render(processing::protocol::Refusal {
                         param: Some(param),
                         message,
                     }),

@@ -19,19 +19,17 @@ members = [
     "crates/ops/derive",
     "crates/processing",
     "crates/processing/testing",
-    "crates/program",
     "crates/registry",
     "crates/registry/tests/deployment",
     "crates/testkit/tests/deployment",
-    "crates/program/tests/programs/kv",
     "crates/compile",
     "crates/kernels",
     "crates/proto",
     "crates/proto/derive",
-    "crates/scheduling",
     "crates/service",
     "crates/storage",
     "crates/storage-server",
+    "crates/storage-server/tests/programs/kv",
     "crates/storage-server/tests/programs/read",
     "crates/tensor",
     "crates/testkit",
@@ -166,7 +164,6 @@ ops-derive = { path = "crates/ops/derive" }
 models = { path = "crates/models" }
 processing = { path = "crates/processing" }
 processing-testing = { path = "crates/processing/testing" }
-program = { path = "crates/program" }
 registry = { path = "crates/registry" }
 # The built-in probes: the request probes the daemon runs, the step probes the engine runs.
 request-probes = { path = "packages/request-probes" }
@@ -182,7 +179,6 @@ compile = { path = "crates/compile" }
 kernels = { path = "crates/kernels" }
 proto = { path = "crates/proto" }
 proto-derive = { path = "crates/proto/derive" }
-scheduling = { path = "crates/scheduling" }
 testkit = { path = "crates/testkit" }
 service = { path = "crates/service" }
 storage = { path = "crates/storage" }
@@ -258,8 +254,6 @@ itertools = "0.14.0"
 jsonschema = { version = "0.61.2", default-features = false }
 libc = "0.2.177"
 libloading = "0.8.9"
-# The logging facade a program writes with; its records reach the host through `uniserve.log`.
-log = "0.4.32"
 nvtx = { version = "2.0.0", default-features = false, features = ["std"] }
 llm-multimodal = { git = "https://github.com/vllm-project/llm-multimodal", rev = "5b558989844d1c7af3e43d0f604069ffd9c06320" }
 # Keep scheduler heap mappings out of transparent-huge-page collapse.
@@ -342,12 +336,11 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.22.0", features = ["v4"] }
 validator = { version = "0.20.0", features = ["derive"] }
-# The runtime of the program modules: the program host (`crates/program`) configures it,
+# The runtime of deployment modules: `crates/registry` configures one engine per process,
 # compiles the wasm32 modules a deployment's package builds, instantiates them and calls them. Only the
 # JIT, the runtime, `std`, parallel compilation and the call hook that counts the module
 # boundary's crossings (`registry::take_crossings`): no WASI, no async. A module's functions
-# compile in parallel, since a hot restart's successor and an epoch's target compile the
-# processing program, several megabytes of code, before they serve.
+# compile in parallel before they serve.
 wasmtime = { version = "50.0.1", default-features = false, features = [
     "call-hook",
     "cranelift",

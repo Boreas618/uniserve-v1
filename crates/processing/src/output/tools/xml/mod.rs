@@ -44,7 +44,7 @@ mod tests;
 use std::collections::HashMap;
 use std::mem::take;
 
-use scheduling::processing::Tool;
+use crate::protocol::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

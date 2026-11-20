@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use ::storage::protocol::{ErrorKind, KvProgram, ProgramEvent, ProgramRecord, ProgramStart};
 use ::storage::{Client, Error};
-use scheduling::kv::{Found, Handoff, Path, Tier, Transport};
-use scheduling::program::Level;
+use uniserve::host::Level;
+use uniserve::kv::{Found, Handoff, Path, Tier, Transport};
 
 use crate::PATIENCE;
 use crate::server::{Running, head};
 use crate::sessions::host_copy;
 
-/// The wasm32 module of the program crate `package`, built once per test process into a target
+/// The wasm32 module of the policy crate `package`, built once per test process into a target
 /// directory of the test's own, read from the artifact cargo's JSON messages name.
 fn wasm(package: &str) -> Vec<u8> {
     static MODULES: OnceLock<BTreeMap<String, Vec<u8>>> = OnceLock::new();
@@ -29,7 +29,7 @@ fn wasm(package: &str) -> Vec<u8> {
     let modules = MODULES.get_or_init(|| {
         let mut build = Command::new(env!("CARGO"));
         build
-            .args(["build", "--release", "--locked", "--offline", "--lib"])
+            .args(["build", "--release", "--locked", "--offline", "--bins"])
             .args(["--message-format=json-render-diagnostics"])
             .args(["--target", "wasm32-unknown-unknown"])
             .arg("--target-dir")
@@ -59,7 +59,7 @@ fn wasm(package: &str) -> Vec<u8> {
             })
             .collect()
     });
-    modules[&package.replace('-', "_")].clone()
+    modules[package].clone()
 }
 
 /// The KV program `package` named `kv`, saving its state in `state`, stepping its tiering hook
@@ -296,4 +296,105 @@ fn the_leader_s_kv_program_steps_its_tiering_hook_over_the_node_s_pool_every_per
         "{records:?}"
     );
     assert!(state.path().join("kv.state").is_file());
+}
+
+/// The unified registry hosts `program-kv` directly: handoff pulls from the nearest tier holding
+/// all full pages and otherwise pushes, tiering demotes device pages above the watermark, state
+/// survives save/restore across instances, and non-module / non-`KvPolicy` bytes are refused.
+#[test]
+fn a_kv_policy_module_runs_both_hooks_and_persists_state_through_registry() {
+    use registry::{Budget, Error as RegistryError, Instance, Module};
+    use uniserve::kv::{Directory, Holding, Key, Location, Move, Node, Tiering};
+    use uniserve::time::Instant;
+
+    const BUDGET: Budget = Budget {
+        fuel: 50_000_000,
+        memory: 64 << 20,
+    };
+
+    assert!(matches!(
+        Module::new(b"\0asm but not really"),
+        Err(RegistryError::Load(_))
+    ));
+    let empty = Module::new(b"\0asm\x01\0\0\0").unwrap();
+    assert!(matches!(
+        Instance::new(&empty, (), BUDGET),
+        Err(RegistryError::Load(_))
+    ));
+
+    let module = Module::new(&wasm("program-kv")).unwrap();
+    let mut kv = Instance::new(&module, (), BUDGET).unwrap();
+    assert!(kv.table().resolve("KvPolicy", "kv").is_some());
+
+    let args = serde_json::to_vec(&serde_json::json!({ "watermark": 0.5 })).unwrap();
+    let configured: Result<(), String> = kv.call("KvPolicy", "kv", 0, &(&args[..],)).unwrap();
+    assert_eq!(configured, Ok(()));
+
+    let mut handoff = Handoff {
+        pages: 4,
+        tail: 10,
+        found: vec![
+            Found {
+                tier: Tier::Store,
+                pages: 4,
+            },
+            Found {
+                tier: Tier::Host,
+                pages: 4,
+            },
+        ],
+        local: false,
+        transports: vec![Transport::Mooncake],
+    };
+    let path: Path = kv.call("KvPolicy", "kv", 1, &(&handoff,)).unwrap();
+    assert_eq!(path, Path::Pull(Tier::Host));
+
+    handoff.found.clear();
+    let path: Path = kv.call("KvPolicy", "kv", 1, &(&handoff,)).unwrap();
+    assert_eq!(path, Path::Push(Transport::Mooncake));
+
+    let keys: Vec<Key> = (0..5).map(|byte| Key([byte; 32])).collect();
+    let tiering = Tiering {
+        time: Instant::from_nanos(0),
+        directory: Directory {
+            nodes: vec![Node {
+                name: "gb200-a".into(),
+                tiers: vec![Holding {
+                    tier: Tier::Device,
+                    keys: keys.clone(),
+                    capacity: 6,
+                }],
+            }],
+            store: Vec::new(),
+        },
+    };
+    let moves: Vec<Move> = kv.call("KvPolicy", "kv", 2, &(&tiering,)).unwrap();
+    let device = Location {
+        node: 0,
+        tier: Tier::Device,
+    };
+    let host = Location {
+        node: 0,
+        tier: Tier::Host,
+    };
+    assert_eq!(
+        moves,
+        keys[..2]
+            .iter()
+            .map(|&key| Move {
+                key,
+                from: device,
+                to: host,
+                copy: false,
+            })
+            .collect::<Vec<_>>()
+    );
+
+    let saved: Result<Vec<u8>, String> = kv.call("KvPolicy", "kv", 3, &()).unwrap();
+    let saved = saved.unwrap();
+    let mut restored = Instance::new(&module, (), BUDGET).unwrap();
+    let ok: Result<(), String> = restored.call("KvPolicy", "kv", 4, &(&saved[..],)).unwrap();
+    assert_eq!(ok, Ok(()));
+    let resaved: Result<Vec<u8>, String> = restored.call("KvPolicy", "kv", 3, &()).unwrap();
+    assert_eq!(resaved.unwrap(), saved);
 }

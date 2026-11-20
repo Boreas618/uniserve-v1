@@ -1162,7 +1162,7 @@ impl Video for MinimaxH3Pipeline {
     ) -> Result<u32> {
         let denoiser = self.placed("no condition is laid out")?;
         let packing = self.packing(denoiser, capacity)?;
-        let resolution = scheduling::processing::video::Resolution { width, height };
+        let resolution = uniserve::video::Resolution { width, height };
 
         let mut rows: u32 = 0;
         for (order, condition) in conditions.iter().enumerate() {

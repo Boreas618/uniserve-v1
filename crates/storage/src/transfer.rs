@@ -56,7 +56,7 @@ pub enum Region {
     Remote {
         endpoint: String,
         region: Box<Region>,
-        transport: scheduling::kv::Transport,
+        transport: uniserve::kv::Transport,
     },
 }
 
@@ -255,7 +255,7 @@ pub enum Allocation {
         endpoint: String,
         deployment: String,
         region: Box<Region>,
-        transport: scheduling::kv::Transport,
+        transport: uniserve::kv::Transport,
     },
 }
 

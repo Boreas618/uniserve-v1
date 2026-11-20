@@ -22,7 +22,7 @@ mod device {
     };
     use crate::transfer::device::{device_bytes, device_storage, gpus, record};
     use crate::transfer::{Paths, calibration, read, transfer_pid};
-    use scheduling::kv::Transport;
+    use uniserve::kv::Transport;
 
     /// A server whose Transfer Server copies on every GPU the driver shows and crosses to other
     /// servers' storage over each of `crossing`, at the rates the calibration step timed for it;

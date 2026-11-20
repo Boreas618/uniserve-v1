@@ -40,6 +40,7 @@ mod image;
 pub mod minimax_h3;
 pub mod output;
 pub mod processor;
+pub mod protocol;
 pub mod qwen;
 pub mod qwen_vl;
 mod serving;

@@ -611,7 +611,7 @@ impl Client {
         &mut self,
         deployment: String,
         regions: Vec<Region>,
-        transport: scheduling::kv::Transport,
+        transport: uniserve::kv::Transport,
     ) -> Result<(u64, Vec<u8>, Vec<Registration>)> {
         let request = Request::Expose {
             deployment,
@@ -891,10 +891,7 @@ impl Client {
 
     /// See [`Request::Handoff`]: how the full pages of `handoff` reach the decode replica, as
     /// the deployment's KV program, or the default rule, decides.
-    pub fn handoff_path(
-        &mut self,
-        handoff: scheduling::kv::Handoff,
-    ) -> Result<scheduling::kv::Path> {
+    pub fn handoff_path(&mut self, handoff: uniserve::kv::Handoff) -> Result<uniserve::kv::Path> {
         match self.request(&Request::Handoff { handoff }, &[])?.0 {
             Response::Handoff { path } => Ok(path),
             other => Err(unexpected("handoff", &other)),

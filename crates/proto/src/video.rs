@@ -15,15 +15,14 @@
 //! it, the worker captures a graph for it and the scheduler names it in the batch it submits.
 //!
 //! The media a condition is decoded into ([`ConditionMedia`] and the rasters, clips and grids it
-//! holds) is the processing program's vocabulary too: a family's request processing states it
-//! through the processing interface, which owns it ([`scheduling::processing::video`]), and every
-//! stage after it reads the same types here.
+//! holds) is owned by `uniserve::video` and re-exported here for every stage after request
+//! processing.
 
 use serde::{Deserialize, Serialize};
 
 use crate::request::wire;
 
-pub use scheduling::processing::video::{
+pub use uniserve::video::media::{
     AudioClip, ConditionMedia, ConditionRole, ConditionVision, ImageFit, Resolution, VideoClip,
     VisionGrid,
 };

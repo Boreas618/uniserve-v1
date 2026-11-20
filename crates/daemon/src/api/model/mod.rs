@@ -14,8 +14,8 @@ pub mod assets;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use scheduling::processing::video::Pipeline;
-use scheduling::processing::{ChatFacts, Family, Serving};
+use processing::protocol::video::Pipeline;
+use processing::protocol::{ChatFacts, Family, Serving};
 
 /// Model-provided sampling defaults. `None` remains distinct from an explicit zero.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -165,7 +165,7 @@ impl ModelConfig {
 mod tests {
     use std::fs;
 
-    use scheduling::processing::ResolveError;
+    use processing::protocol::ResolveError;
     use tempfile::tempdir;
     use tokenizers::models::bpe::{BPE, Vocab};
     use tokenizers::{AddedToken, Tokenizer as TokenizerBuilder};

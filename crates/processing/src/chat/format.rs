@@ -20,7 +20,7 @@ use minijinja::machinery::ast::{Expr, ForLoop, Set, Stmt};
 use minijinja::machinery::{WhitespaceConfig, parse};
 use minijinja::syntax::SyntaxConfig;
 
-pub(super) use scheduling::processing::ContentFormat as ChatTemplateContentFormat;
+pub(super) use crate::protocol::ContentFormat as ChatTemplateContentFormat;
 
 /// Returns whether an expression references the named variable.
 fn is_var_access(expr: &Expr, varname: &str) -> bool {

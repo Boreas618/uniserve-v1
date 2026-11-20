@@ -18,7 +18,7 @@ use daemon::api::model::assets::{Hub, HubAsset, Source};
 use daemon::api::processing::Processors;
 use daemon::api::protocol::ChatCompletionRequest;
 use daemon::api::tokenizer::DynTokenizer;
-use scheduling::processing::Segment;
+use processing::protocol::Segment;
 
 /// The bench's protocol.
 #[derive(Debug, Parser)]

@@ -3,12 +3,12 @@
 //! [`ChatParser`] parses one request's decoded text through the request's processor, which
 //! holds the parsers of the formats its family writes: the processor splits reasoning from
 //! visible text and extracts tool calls from the visible text, and states each update as events
-//! (`scheduling::processing::Event`). The parser frames them as the
+//! (`processing::protocol::Event`). The parser frames them as the
 //! [`AssistantEvent`]s the request's `OutputProcessor` assembles into content blocks and tool
 //! calls (`structured`), naming each call as it opens.
 
+use processing::protocol::Event;
 use proto::handoff;
-use scheduling::processing::Event;
 use uuid::Uuid;
 
 use crate::api::error::{Error, Result};

@@ -542,7 +542,7 @@ async fn a_pipeline_differs_by_a_part_file_either_side_holds_alone() {
         std::fs::write(
             directory
                 .path()
-                .join(scheduling::processing::RootFile::ModularIndex.name()),
+                .join(processing::protocol::RootFile::ModularIndex.name()),
             r#"{"_class_name": "TestVideoPipeline"}"#,
         )
         .unwrap();

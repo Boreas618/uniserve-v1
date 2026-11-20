@@ -15,7 +15,7 @@
 //! lands on the same side. The patch rows are the processor's `pixel_values`: each patch
 //! channel-major, the patches of a merge block together ([`ImagePatches`]).
 
-use scheduling::processing::video::VisionGrid;
+use crate::protocol::video::VisionGrid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex};
 
 use processing::VocabularyError;
 use processing::processor::Processor as Builtin;
-use registry::{Budget, Registry};
-use scheduling::processing::video::{InputError, Process, VideoInput, VideoSpec};
-use scheduling::processing::{
+use processing::protocol::video::{InputError, Process, VideoInput, VideoSpec};
+use processing::protocol::{
     Bind, Bound, Event, Family, Open, Prompt, Refusal, Render, ResolveError, RootFile, Segment,
 };
+use registry::{Budget, Registry};
 use serde::{Deserialize, Serialize};
 use uniserve::handler::{Completion, Messages};
 
@@ -182,7 +182,7 @@ impl Processors {
 
     /// The root files the families declare their classes in, each once.
     pub fn root_files(&self) -> Vec<RootFile> {
-        scheduling::processing::root_files(&self.declared)
+        processing::protocol::root_files(&self.declared)
     }
 
     /// The family a checkpoint declares in its root files: `files` holds the text of each of
@@ -190,13 +190,13 @@ impl Processors {
     ///
     /// # Errors
     ///
-    /// As `scheduling::processing::resolve`: a checkpoint no family claims is refused, naming
+    /// As `processing::protocol::resolve`: a checkpoint no family claims is refused, naming
     /// what the families serve.
     pub fn resolve<'t>(
         &self,
         files: impl IntoIterator<Item = (RootFile, &'t str)>,
     ) -> Result<&Family, ResolveError> {
-        scheduling::processing::resolve(&self.declared, files)
+        processing::protocol::resolve(&self.declared, files)
     }
 
     /// Whether the module registers a processor covering `architecture`.
@@ -386,7 +386,7 @@ impl Binding {
     }
 
     /// The bound chat family's facts; `None` for a video binding.
-    pub fn chat_facts(&self) -> Option<&scheduling::processing::ChatFacts> {
+    pub fn chat_facts(&self) -> Option<&processing::protocol::ChatFacts> {
         match &self.facts {
             Bound::Chat(facts) => Some(facts),
             Bound::Video(_) => None,
@@ -394,7 +394,7 @@ impl Binding {
     }
 
     /// The bound video family's facts; `None` for a chat binding.
-    pub fn video_facts(&self) -> Option<scheduling::processing::video::Facts> {
+    pub fn video_facts(&self) -> Option<processing::protocol::video::Facts> {
         match &self.facts {
             Bound::Video(facts) => Some(facts.clone()),
             Bound::Chat(_) => None,

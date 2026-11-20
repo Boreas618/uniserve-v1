@@ -17,7 +17,7 @@
 mod json;
 mod xml;
 
-use scheduling::processing::Tool;
+use crate::protocol::Tool;
 use serde::{Deserialize, Serialize};
 
 pub use json::JsonToolParser;

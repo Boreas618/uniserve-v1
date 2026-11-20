@@ -188,7 +188,7 @@ pub(crate) fn processor_of(
                 !capabilities.video_denoiser.is_empty(),
                 "the video worker reported no video denoiser"
             );
-            let video = scheduling::processing::video::Binding {
+            let video = processing::protocol::video::Binding {
                 description: capabilities.video_denoiser.clone(),
                 max_seconds: served
                     .engine_config
@@ -196,7 +196,7 @@ pub(crate) fn processor_of(
                     .max_seconds
                     .context("the leader states a video deployment's longest output")?,
             };
-            let bind = scheduling::processing::Bind {
+            let bind = processing::protocol::Bind {
                 video: Some(video),
                 ..*bind
             };
@@ -338,20 +338,20 @@ pub(crate) async fn same_processing(
         ));
     }
     match &family.serving {
-        scheduling::processing::Serving::Video(video) => same_pipeline(
+        processing::protocol::Serving::Video(video) => same_pipeline(
             family.root,
             &video.processing_parts,
             std::path::Path::new(served),
             std::path::Path::new(path),
         ),
-        scheduling::processing::Serving::Chat { files } => same_model_files(files, served, path),
+        processing::protocol::Serving::Chat { files } => same_model_files(files, served, path),
     }
 }
 
 /// [`same_processing`] for a chat checkpoint: the files of it request processing reads, as its
 /// family declares them (`declared`), and its tokenizer.
 fn same_model_files(
-    declared: &[scheduling::processing::CheckpointFile],
+    declared: &[processing::protocol::CheckpointFile],
     served: &str,
     path: &str,
 ) -> Result<(), String> {
@@ -407,7 +407,7 @@ fn part_files(
 /// [`same_processing`] for a diffusers checkpoint: the same pipeline index, and in every part of
 /// `parts` the same files, compared both ways.
 fn same_pipeline(
-    index: scheduling::processing::RootFile,
+    index: processing::protocol::RootFile,
     parts: &[String],
     served: &std::path::Path,
     path: &std::path::Path,

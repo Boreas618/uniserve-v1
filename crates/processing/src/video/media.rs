@@ -1,8 +1,8 @@
 //! The probed facts of a request's media, which a model prepares its conditions from: the
-//! processing interface's types (`scheduling::processing::video`), and the length of a resampled
+//! processing interface's types (`crate::protocol::video`), and the length of a resampled
 //! track.
 
-pub use scheduling::processing::video::{
+pub use crate::protocol::video::{
     AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata,
 };
 

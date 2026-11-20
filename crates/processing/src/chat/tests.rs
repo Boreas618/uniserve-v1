@@ -1,7 +1,7 @@
 //! The renderer's behavior over the messages of the processing interface.
 
+use crate::protocol::{Function, Message, Refusal, Render, Tool};
 use expect_test::expect;
-use scheduling::processing::{Function, Message, Refusal, Render, Tool};
 use serde_json::{Map, Value};
 
 use super::metadata::{NamedSpecialToken, SpecialTokens};

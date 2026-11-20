@@ -6,7 +6,7 @@ use crate::vocabulary::{Vocabulary, VocabularyError};
 
 /// Messages and requests of the processing interface, each as a client sends it.
 pub(crate) mod chat {
-    use scheduling::processing::{
+    use crate::protocol::{
         Content, ContentPart, Function, FunctionCall, Message, Render, Tool, ToolCall,
     };
 

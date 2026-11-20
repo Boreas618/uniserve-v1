@@ -9,8 +9,6 @@ description = "The test families the daemon's tests serve through the built-in p
 [dependencies]
 # The request-processing machinery the test families are served with.
 processing.workspace = true
-# The video vocabulary the test video family states.
-scheduling.workspace = true
 serde_json.workspace = true
 
 [lints]

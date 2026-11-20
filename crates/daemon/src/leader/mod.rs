@@ -675,8 +675,8 @@ impl Leader {
     /// The tasks this engine serves: what the served family declares it serves.
     pub fn supported_tasks(&self) -> Vec<Task> {
         match self.processor().config().family.serving {
-            scheduling::processing::Serving::Chat { .. } => vec![Task::Generate],
-            scheduling::processing::Serving::Video(_) => vec![Task::VideoGeneration],
+            processing::protocol::Serving::Chat { .. } => vec![Task::Generate],
+            processing::protocol::Serving::Video(_) => vec![Task::VideoGeneration],
         }
     }
 

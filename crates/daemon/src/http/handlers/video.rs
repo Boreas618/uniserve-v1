@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(left.seed, Some(7));
         assert_eq!(
             crate::api::input::video::video_spec(&left).unwrap().length,
-            Some(scheduling::processing::video::Length::Seconds(5.5))
+            Some(processing::protocol::video::Length::Seconds(5.5))
         );
     }
 

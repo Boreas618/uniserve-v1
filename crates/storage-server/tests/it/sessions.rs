@@ -796,7 +796,7 @@ pub(crate) fn import_through_the_transfer_server(server: &Running) {
         tables: vec![(KV, 0, 2)],
         lender: lender.clone(),
         push: false,
-        transport: scheduling::kv::Transport::Nixl,
+        transport: uniserve::kv::Transport::Nixl,
         trace: 0,
     };
     let units = imported_units(schedulers[1].ask(import));
@@ -808,7 +808,7 @@ pub(crate) fn import_through_the_transfer_server(server: &Running) {
         tables: vec![(KV, 2, 2)],
         lender,
         push: true,
-        transport: scheduling::kv::Transport::Nixl,
+        transport: uniserve::kv::Transport::Nixl,
         trace: 0,
     };
     assert_eq!(schedulers[1].ask(again), Completion::Failed);
@@ -950,7 +950,7 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
         tables: vec![(KV, 0, 2), (STATE, 1, 1)],
         lender,
         push: false,
-        transport: scheduling::kv::Transport::Nixl,
+        transport: uniserve::kv::Transport::Nixl,
         trace: 0,
     };
     let Completion::Imported { runs, .. } = schedulers[1].ask(import) else {

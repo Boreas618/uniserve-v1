@@ -7,10 +7,10 @@
 //! ([`RootFile`]) and the classes it claims there; a checkpoint resolves by what those files
 //! declare ([`Registry::resolve`]). The engine reads the root files the registry names
 //! ([`Registry::root_files`]) where the checkpoint is and resolves them by the processing
-//! interface's one rule (`scheduling::processing::resolve`), by which the daemon resolves a
+//! interface's one rule (`crate::protocol::resolve`), by which the daemon resolves a
 //! checkpoint among the families the processing program declares.
 
-pub use scheduling::processing::{ResolveError, RootFile};
+pub use crate::protocol::{ResolveError, RootFile};
 
 use crate::serving::Serving;
 
@@ -97,12 +97,12 @@ impl Registry {
     /// The root files the families declare their classes in, each once, in registration order:
     /// the files a checkpoint is resolved from.
     pub fn root_files(&self) -> Vec<RootFile> {
-        scheduling::processing::root_files(&self.families)
+        crate::protocol::root_files(&self.families)
     }
 
     /// The family a checkpoint declares in its root files: `files` holds the text of each of
     /// [`Self::root_files`] the checkpoint publishes, resolved by the processing interface's
-    /// one rule ([`scheduling::processing::resolve`]).
+    /// one rule ([`crate::protocol::resolve`]).
     ///
     /// # Errors
     ///
@@ -114,11 +114,11 @@ impl Registry {
         &self,
         files: impl IntoIterator<Item = (RootFile, &'a str)>,
     ) -> Result<Family, ResolveError> {
-        scheduling::processing::resolve(&self.families, files).copied()
+        crate::protocol::resolve(&self.families, files).copied()
     }
 }
 
-impl scheduling::processing::Claim for Family {
+impl crate::protocol::Claim for Family {
     fn id(&self) -> &str {
         self.id
     }

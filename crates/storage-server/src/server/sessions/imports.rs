@@ -20,10 +20,10 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::mpsc;
 
-use scheduling::kv::Transport;
 use storage::protocol::{Lent, LentRank, Region, Span};
 use storage::runtime::OwnerId;
 use storage::{Client, Result};
+use uniserve::kv::Transport;
 
 use super::handoff::{self, Page, Rank};
 use super::hosts::Here;

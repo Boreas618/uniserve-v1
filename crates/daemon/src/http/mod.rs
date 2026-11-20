@@ -456,13 +456,13 @@ mod tests {
             .expect("the replica serves")
             .capabilities()
             .limits;
-        let doubled = scheduling::processing::Bind {
+        let doubled = processing::protocol::Bind {
             family: crate::test_support::CHAT.to_owned(),
             files: crate::api::test_support::chat_files(
                 "ChatForCausalLM",
                 "{{ messages[0].content }}{{ messages[0].content }}",
             ),
-            ..scheduling::processing::Bind::default()
+            ..processing::protocol::Bind::default()
         };
         let processors = crate::api::test_support::processors();
         let binding = processors

@@ -32,7 +32,7 @@ use media::probe::readable;
 use proto::config::{MediaDefaults, MediaSources};
 use tokio::sync::Semaphore;
 
-use scheduling::processing::video::{
+use processing::protocol::video::{
     AudioMetadata, FrameRate, ImageMetadata, InputError, MediaMetadata, ReferenceKind,
     VideoMetadata,
 };

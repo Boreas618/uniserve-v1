@@ -25,8 +25,6 @@ serde_json.workspace = true
 strum.workspace = true
 # The workspace's one connection, whose codec the interfaces' envelopes implement.
 service.workspace = true
-# The one phase vocabulary of operator calls (`module::Phase`).
-scheduling.workspace = true
 sha2.workspace = true
 # The settings of the servers a deployment states: the Mooncake connector of its Storage
 # Servers (`kv_cache_config.mooncake`).

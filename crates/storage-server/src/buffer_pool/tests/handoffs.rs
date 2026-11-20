@@ -251,7 +251,7 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
                 owner: OwnerId(1),
             },
             push: false,
-            transport: scheduling::kv::Transport::Nixl,
+            transport: uniserve::kv::Transport::Nixl,
             trace: 0,
         },
     );
@@ -289,7 +289,7 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
                 owner: OwnerId(1),
             },
             push: false,
-            transport: scheduling::kv::Transport::Nixl,
+            transport: uniserve::kv::Transport::Nixl,
             trace: 0,
         },
     );
@@ -318,7 +318,7 @@ fn an_import_spans_its_handoff_with_the_bytes_it_writes() {
         tables: vec![(KV, 0, 2)],
         lender: lender(SERVING, 1),
         push: false,
-        transport: scheduling::kv::Transport::Nixl,
+        transport: uniserve::kv::Transport::Nixl,
         trace: TRACE,
     };
     let id = fixture.submit(QUEUE, traced);
@@ -380,7 +380,7 @@ fn an_import_without_a_standing_lend_or_of_taken_positions_changes_nothing() {
                 owner: OwnerId(1),
             },
             push: true,
-            transport: scheduling::kv::Transport::Nixl,
+            transport: uniserve::kv::Transport::Nixl,
             trace: 0,
         },
     );
@@ -448,7 +448,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
             tables: vec![(KV, 0, 1)],
             lender: lender(from, 1),
             push: true,
-            transport: scheduling::kv::Transport::Nixl,
+            transport: uniserve::kv::Transport::Nixl,
             trace: 0,
         }
     }

@@ -4,6 +4,7 @@ pub use crate::checkpoint::{Checkpoint, Weights};
 pub use crate::compute::{self, Grid, Source, collective, launch, module};
 pub use crate::context::Context;
 pub use crate::controller::Controller;
+pub use crate::kv::KvPolicy;
 pub use crate::mesh::{Axis, DeviceMesh, Parallel, Split};
 pub use crate::model::{Batch, Call, Model, Outputs, State};
 pub use crate::ops::{Kernel, Op, call};

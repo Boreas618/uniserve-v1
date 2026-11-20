@@ -60,10 +60,8 @@ media.workspace = true
 opentelemetry-proto.workspace = true
 prost.workspace = true
 # The built-in processor: the request side of the families the base serves, linked natively
-# (`api::processing`).
+# (`api::processing`), and the request-processing message types (`processing::protocol`).
 processing.workspace = true
-# The messages of request processing between the daemon and a family (`scheduling::processing`).
-scheduling.workspace = true
 proto.workspace = true
 service.workspace = true
 # The base's side of the one mechanism: the deployment's module, whose controllers, processors and

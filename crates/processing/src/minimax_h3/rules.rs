@@ -26,7 +26,7 @@
 
 use std::num::NonZeroU32;
 
-use scheduling::processing::video::{
+use crate::protocol::video::{
     ConditionMedia, ConditionRole, ConditionVision, ImageFit, Resolution, VisionGrid,
 };
 use serde::{Deserialize, Serialize};
@@ -174,7 +174,7 @@ impl ReferenceSizing {
 }
 
 /// The samples of a soundtrack the request conditions on: what the media reader decodes
-/// ([`scheduling::processing::video::AudioClip`]) and the latents it encodes to.
+/// ([`crate::protocol::video::AudioClip`]) and the latents it encodes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AudioClip {
     /// The native sample rate.
@@ -196,8 +196,8 @@ impl AudioClip {
     }
 
     /// What the media reader decodes.
-    const fn media(&self) -> scheduling::processing::video::AudioClip {
-        scheduling::processing::video::AudioClip {
+    const fn media(&self) -> crate::protocol::video::AudioClip {
+        crate::protocol::video::AudioClip {
             sample_rate: self.sample_rate,
             start_sample: self.start_sample,
             source_samples: self.source_samples,
@@ -358,7 +358,7 @@ impl PreparedCondition {
             Preparation::Video(clip) => (
                 ConditionRole::Reference,
                 ConditionMedia::Video {
-                    clip: scheduling::processing::video::VideoClip {
+                    clip: crate::protocol::video::VideoClip {
                         resolution: clip.resolution,
                         start_frame: clip.start_frame,
                         frames: clip.frames,

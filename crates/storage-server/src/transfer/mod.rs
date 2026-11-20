@@ -130,7 +130,7 @@ impl Options {
             transports: settings.nixl_transports,
             mooncake: settings
                 .handoff_transports
-                .contains(&scheduling::kv::Transport::Mooncake),
+                .contains(&uniserve::kv::Transport::Mooncake),
             calibration,
         }
     }
@@ -725,7 +725,7 @@ impl TransferServer {
         &mut self,
         request: u64,
         allocations: &[Allocation],
-        transport: scheduling::kv::Transport,
+        transport: uniserve::kv::Transport,
     ) {
         let mut holds = TaskHolds::new();
         let exposed = allocations

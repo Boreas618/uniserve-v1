@@ -7,16 +7,14 @@
 //! request into the text the daemon tokenizes; a family that takes images then cuts the text
 //! at each image's placeholder token, where the image's block stands (`crate::program`).
 //!
-//! Rendering converts each message of the processing interface (`scheduling::processing::Message`)
+//! Rendering converts each message of the processing interface (`crate::protocol::Message`)
 //! into a `TemplateMessage`, the JSON shape that Hugging Face templates inspect: assistant
 //! messages split into visible `content`, `reasoning_content`, and `tool_calls`, and message
 //! content takes the shape selected by `ChatTemplateContentFormat` (configured, or detected in
 //! `format` when unset). The template is given the tools the model may call. The template
 //! environment's compatibility with Python Jinja lives in `python`.
 
-use scheduling::processing::{
-    Content, ContentPart, Function, Message, Refusal, Render, Tool, ToolCall,
-};
+use crate::protocol::{Content, ContentPart, Function, Message, Refusal, Render, Tool, ToolCall};
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue};
 

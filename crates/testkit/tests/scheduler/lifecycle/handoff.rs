@@ -9,8 +9,8 @@
 
 use engine::batch::cache::CacheGroupKind;
 use proto::request::{Event, GenerationRequest, Lend, MigrationCause, RequestId};
-use scheduling::kv::{Path, Tier, Transport};
 use storage::runtime::{Completion, Request};
+use uniserve::kv::{Path, Tier, Transport};
 
 use crate::harness::{BLOCK, Deployment, Harness, token};
 

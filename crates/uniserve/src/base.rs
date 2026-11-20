@@ -107,6 +107,7 @@ mod imports {
         pub(super) fn series_rate(series: u32, window_ns: u64) -> f64;
 
         pub(super) fn metric(kind: u32, message: *const u8, len: usize, value: f64);
+        pub(super) fn log(level: u32, message: *const u8, len: usize);
 
         pub(super) fn span_field(span: u64, field: u32) -> u64;
     }
@@ -1066,5 +1067,19 @@ pub(crate) fn span_field(span: u64, field: SpanField) -> Vec<u8> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         native::expect("span_field", |host| Ok(host.span_field(span, field as u32)))
+    }
+}
+
+/// Emits a log record to the host at `level`.
+pub fn log(level: crate::host::Level, message: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `message` outlives the host call.
+        unsafe { imports::log(level as u32, message.as_ptr(), message.len()) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = native::with("log", |host| host.log(level, message));
     }
 }

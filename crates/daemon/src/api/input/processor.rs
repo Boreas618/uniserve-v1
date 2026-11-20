@@ -22,11 +22,11 @@ use crate::api::model::ModelConfig;
 use crate::api::model::assets::{self, ChatFiles, Checkpoint, Hub, PipelineCheckpoint, Source};
 use crate::api::processing::{Binding, Processors, Session};
 use crate::api::tokenizer::{DynTokenizer, HuggingFaceTokenizer, TokenizerError};
+use processing::protocol::{Bind, ChatOptions, ContentFormat, Open, Segment, Serving};
 use proto::handoff;
 use proto::request::{
     CachePolicy, GenerationFeatures, GenerationLimits, GenerationRequest, RequestId,
 };
-use scheduling::processing::{Bind, ChatOptions, ContentFormat, Open, Segment, Serving};
 use service::span::{self, Stage};
 use thiserror::Error;
 
@@ -611,7 +611,7 @@ impl Processor {
 
 /// The prompt's ids from its last special token on, the whole prompt when it holds none: what
 /// decides the region a response's generation starts in, as the built-in processor reads it
-/// (`scheduling::processing::Open::prompt`).
+/// (`processing::protocol::Open::prompt`).
 pub fn prompt_tail<'p>(tokenizer: &HuggingFaceTokenizer, prompt: &'p [u32]) -> &'p [u32] {
     let start = prompt
         .iter()

@@ -152,7 +152,7 @@ pub enum Message {
     Failed(Error),
     /// How the full pages of a request that imports a lend arrive, which the KV program chose
     /// for its [`Output::Handoff`].
-    Path(RequestId, scheduling::kv::Path),
+    Path(RequestId, uniserve::kv::Path),
     /// Form no batch; the reply is sent once nothing is in flight.
     Pause(Sender<()>),
     Resume,
@@ -218,7 +218,7 @@ pub enum Output {
     /// A request imports what a prefill replica lent: how its full pages arrive is the KV
     /// program's to choose, through the engine's Storage Server, and the engine responds with
     /// [`Message::Path`].
-    Handoff(RequestId, scheduling::kv::Handoff),
+    Handoff(RequestId, uniserve::kv::Handoff),
     /// The scheduler stopped.
     Failed(Error),
 }

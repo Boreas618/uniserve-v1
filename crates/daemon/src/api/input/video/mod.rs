@@ -41,13 +41,13 @@ pub mod probe;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use proto::MappedMedia;
-use proto::request::{DiffusionRequest, DiffusionSamplingParams, RequestId, Trajectory};
-use proto::video::{Condition, Conditions, Resolution};
-use scheduling::processing::video::{
+use processing::protocol::video::{
     ConditionInput, Facts, InputError, Length, Process, Reference, ReferenceKind, VideoInput,
     VideoSpec,
 };
+use proto::MappedMedia;
+use proto::request::{DiffusionRequest, DiffusionSamplingParams, RequestId, Trajectory};
+use proto::video::{Condition, Conditions, Resolution};
 use serde_json::{Value, json};
 
 use crate::api::input::media::{FetchedMedia, MediaConnector};
@@ -418,12 +418,12 @@ mod tests {
         );
         assert_eq!(
             spec.length,
-            Some(scheduling::processing::video::Length::Seconds(5.0))
+            Some(processing::protocol::video::Length::Seconds(5.0))
         );
         assert_eq!(spec.references[0].frame_index, Some(-1));
 
         let refused = |body: Value| match video_spec(&request(body)) {
-            Err(scheduling::processing::video::InputError::Invalid { param, .. }) => param,
+            Err(processing::protocol::video::InputError::Invalid { param, .. }) => param,
             other => panic!("not refused: {other:?}"),
         };
         assert_eq!(
@@ -491,9 +491,8 @@ mod tests {
             "seconds": 0.5,
             "input_references": [{"type": "image", "url": "data:,"}],
         }));
-        let Err(ServeError::Video(scheduling::processing::video::InputError::Invalid {
-            param,
-            ..
+        let Err(ServeError::Video(processing::protocol::video::InputError::Invalid {
+            param, ..
         })) = test_video_service()
             .process("rules", &body, 1 << 16, 0)
             .await
