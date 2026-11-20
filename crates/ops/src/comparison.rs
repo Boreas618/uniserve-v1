@@ -46,6 +46,9 @@ pub struct Comparison {
     /// The page-locked copies of a call's reference tensors and of its shadow outputs, back to
     /// back per pair; grown to the largest call compared so far.
     host: Option<(PinnedBuffer, PinnedBuffer)>,
+    /// Superseded page-locked buffers retained until the comparison drops so paired forwards
+    /// never invoke `cuMemFreeHost` while TP ranks execute NCCL collectives.
+    retired: Vec<PinnedBuffer>,
     /// The paths of the functions the update changed: a call at a path or below one is compared.
     changed: Vec<String>,
     /// The largest difference a call may show (`worker_config.compare_tolerance`).
@@ -68,6 +71,7 @@ impl Comparison {
             cursor: 0,
             outputs: Vec::new(),
             host: None,
+            retired: Vec::new(),
             changed: Vec::new(),
             tolerance: 0.0,
             comparing: false,
@@ -277,10 +281,15 @@ impl Comparison {
 
         let held = self.host.as_ref().map_or(0, |(real, _)| real.len());
         if held < total {
-            self.host = Some((
-                PinnedBuffer::new(stream.device(), total)?,
-                PinnedBuffer::new(stream.device(), total)?,
-            ));
+            let bytes = total.next_power_of_two();
+            let grown = (
+                PinnedBuffer::new(stream.device(), bytes)?,
+                PinnedBuffer::new(stream.device(), bytes)?,
+            );
+            if let Some((old_real, old_output)) = self.host.replace(grown) {
+                self.retired.push(old_real);
+                self.retired.push(old_output);
+            }
         }
         let Some((reals, outputs)) = &self.host else {
             return Ok(0.0);

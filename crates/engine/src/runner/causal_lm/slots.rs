@@ -160,6 +160,9 @@ struct Device {
     /// The page-locked blocks the step's copies read. A step that needs more than the blocks
     /// hold adds one; the blocks are folded into one when the next step begins.
     blocks: Vec<PinnedBuffer>,
+    /// Folded page-locked blocks retained until shutdown so serving never calls `cuMemFreeHost`
+    /// on `cuda-reclaim` while TP ranks are in an NCCL collective.
+    retired: Vec<PinnedBuffer>,
     /// The bytes of the last block the step has written.
     used: usize,
     /// Whether copies were issued that the runner has not yet seen complete.
@@ -263,6 +266,7 @@ impl Slots {
                     bans,
                     offsets: device.offsets,
                     blocks: Vec::new(),
+                    retired: Vec::new(),
                     used: 0,
                     unsettled: false,
                 })
@@ -354,6 +358,7 @@ impl Slots {
                     bans: None,
                     offsets,
                     blocks: Vec::new(),
+                    retired: Vec::new(),
                     used: 0,
                     unsettled: false,
                 })
@@ -482,8 +487,12 @@ impl Slots {
         }
 
         if device.blocks.len() > 1 {
-            let bytes = device.blocks.iter().map(PinnedBuffer::len).sum();
-            device.blocks = vec![PinnedBuffer::new(device.stream.device(), bytes)?];
+            let bytes: usize = device.blocks.iter().map(PinnedBuffer::len).sum();
+            // Grow geometrically and retain old blocks until shutdown so `cuMemFreeHost` never
+            // runs on `cuda-reclaim` concurrently with TP NCCL collectives and `cuMemHostAlloc`.
+            let grown = PinnedBuffer::new(device.stream.device(), bytes.next_power_of_two())?;
+            let old = std::mem::replace(&mut device.blocks, vec![grown]);
+            device.retired.extend(old);
         }
         device.used = 0;
         Ok(())

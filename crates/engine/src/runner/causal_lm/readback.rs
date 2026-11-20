@@ -25,6 +25,10 @@ use crate::worker::{Error, Result};
 pub(crate) struct Readback {
     device: DeviceId,
     turns: Vec<Turn>,
+    /// Superseded page-locked buffers retained until the runner shuts down so serving steps never
+    /// invoke `cuMemFreeHost` on `cuda-reclaim` while another TP rank is inside an NCCL collective
+    /// (which would AB-BA deadlock with `cuMemHostAlloc` on the CUDA driver memory lock).
+    retired: Vec<PinnedBuffer>,
 }
 
 /// One turn: its memory, sized for the largest outputs it has held, and the event recorded behind
@@ -49,6 +53,7 @@ impl Readback {
         Self {
             device,
             turns: Vec::new(),
+            retired: Vec::new(),
         }
     }
 
@@ -175,10 +180,14 @@ impl Readback {
             .as_ref()
             .map_or(0, PinnedBuffer::len);
         if bytes > held {
-            // A free turn's last copy completed before its outputs were read, so its memory is
-            // released with nothing in flight to it.
-            self.turns[turn].memory =
-                Some(PinnedBuffer::new(self.device, bytes.next_power_of_two())?);
+            // Retain the old page-locked buffer instead of dropping it mid-serving: `cuMemFreeHost`
+            // synchronizes the device under the CUDA driver lock and AB-BA deadlocks with TP ranks
+            // executing NCCL collectives and another rank calling `cuMemHostAlloc`. Geometric
+            // power-of-two sizing bounds total retained memory below the final buffer's size.
+            let grown = PinnedBuffer::new(self.device, bytes.next_power_of_two())?;
+            if let Some(old) = self.turns[turn].memory.replace(grown) {
+                self.retired.push(old);
+            }
         }
         Ok(turn)
     }
