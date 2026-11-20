@@ -4,20 +4,15 @@
 //! computes a request's prompt and which generates its tokens is the deployment's schedule's
 //! decision on the leader's request path, which names both in the request's route.
 //!
-//! - **The prefill side.** A request that transfers ([`proto::request::GenerationRequest::transfer`]) runs as any
-//!   other until its prompt is computed and its first token sampled. Once no call of it is in
-//!   flight it lends its owner's
-//!   blocks (`Lend`), which the workers stamp as they stamp a `Detach`, and once the lend took
-//!   effect it ends as migratable with the lend ([`MigrationCause::Handoff`]): the leader submits
-//!   its continuation to the replica its route names for its tokens. The lend releases the owner
-//!   when that replica's import returns it or its lease passes. A request that holds no blocks
-//!   ends with no lend, and its continuation computes its prompt again.
-//! - **The decode side.** A request that imports ([`proto::request::GenerationRequest::lend`]) asks the
-//!   deployment's KV program, through the
-//!   engine's Storage Server, how its full pages arrive ([`Path`]), stating what this replica's
-//!   tiers hold of them by its view of the cache ([`Output::Handoff`]), and its admission imports
-//!   the pages as the path calls for. Which pages those are, and what the import asks of the
-//!   buffer pool, are the KV decisions' (`kv/handoff.rs`).
+//! - **The prefill side.** A request that transfers ([`proto::request::GenerationRequest::transfer`])
+//!   runs as any other until its prompt is computed and its first token sampled. Once no call of it
+//!   is in flight it lends its owner's blocks (`Lend`), which the workers stamp as they stamp a
+//!   `Detach`, and once the lend took effect it ends as migratable with the lend
+//!   ([`MigrationCause::Handoff`]).
+//! - **The decode side.** A request that imports ([`proto::request::GenerationRequest::lend`]) asks
+//!   the deployment's KV program how its full pages arrive ([`Path`]), stating what this replica's
+//!   tiers hold of them ([`Output::Handoff`]), and its admission imports the pages as the path
+//!   calls for (`kv/handoff.rs`).
 
 use proto::request::{Event, Lend, MigrationCause, RequestId};
 use scheduling::kv::{Path, Tier};
@@ -34,11 +29,11 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
-        request.status == RequestStatus::Running
-            && request.terminal.is_none()
+        request.status() == RequestStatus::Running
+            && !request.has_terminal()
             && request.generation().is_some_and(|input| input.transfer)
-            && request.num_computed_tokens >= request.num_prompt_tokens
-            && request.token_ids.len() as u32 > request.num_prompt_tokens
+            && request.num_computed_tokens() >= request.num_prompt_tokens()
+            && request.token_count() as u32 > request.num_prompt_tokens()
             && request.idle()
     }
 
@@ -67,8 +62,7 @@ impl Scheduler {
         };
         let lease = u64::try_from(self.config.lease.as_nanos()).unwrap_or(u64::MAX);
         if let Some(request) = self.requests.get_mut(&id) {
-            request.status = RequestStatus::WaitingForRemoteKvs;
-            request.pending = 1;
+            request.begin_transfer();
         }
         self.submit(runtime::Request::Lend {
             owner,
@@ -77,21 +71,14 @@ impl Scheduler {
         });
     }
 
-    /// The response to request `id`'s `Lend` of `owner`, which took effect (a refusal names the
-    /// scheduler's own defect and stops it before this): the request ends as migratable with the
-    /// lend, which the owner leaves the request for.
+    /// The response to request `id`'s `Lend` of `owner`, which took effect: the request ends as
+    /// migratable with the lend, which the owner leaves the request for.
     pub(super) fn lend_responded(&mut self, id: RequestId, owner: OwnerId) {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
         };
-        request.status = RequestStatus::Running;
-        request.pending = 0;
-
         // The owner is the lend's: it is detached when the lend ends, not with the request.
-        request
-            .attachments
-            .retain(|attachment| attachment.1 != owner);
-        let tokens = request.num_prompt_tokens;
+        let tokens = request.finish_transfer(owner);
         let stored = self.stored_pages(id);
         self.owners.remove(&owner);
         self.drop_unmapped(owner);
@@ -115,8 +102,7 @@ impl Scheduler {
 
     /// Asks the KV program how request `id`'s lent pages arrive, from what this replica's tiers
     /// hold of them as `cache` sees it ([`kv::Kv::handoff`]); the engine responds with
-    /// [`Self::routed`]. A request that imports nothing (a model with no class every request
-    /// reads) takes a pull of what the tiers hold as its path.
+    /// [`Self::routed`]. A request that imports nothing takes a pull of what the tiers hold.
     pub(super) fn ask_path(&mut self, id: RequestId) {
         let Some(request) = self.requests.get(&id) else {
             return;
@@ -139,15 +125,10 @@ impl Scheduler {
     /// The KV program chose `path` for request `id`'s lent pages: its admission goes on with the
     /// round it calls for.
     pub(super) fn routed(&mut self, id: RequestId, path: Path) {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        if request.path.is_some() {
-            return;
-        }
-        request.path = Some(path);
-        // An admission already placed and attached waits for the path alone.
-        let waiting = request.status == RequestStatus::WaitingForRemoteKvs && request.queued;
+        let waiting = self
+            .requests
+            .get_mut(&id)
+            .is_some_and(|request| request.set_handoff_path(path));
         if waiting {
             for ask in self.handoff_requests(id) {
                 self.ask(id, ask);
@@ -157,8 +138,7 @@ impl Scheduler {
     }
 
     /// The first round of the admission of request `id`, which imports a lend once its path is
-    /// known ([`kv::Kv::handoff_requests`]), from the lender its lend names: this host's buffer
-    /// pool, or the Storage Server of another.
+    /// known ([`kv::Kv::handoff_requests`]), from the lender its lend names.
     pub(super) fn handoff_requests(&mut self, id: RequestId) -> Vec<runtime::Request> {
         let Some(request) = self.requests.get(&id) else {
             return Vec::new();
