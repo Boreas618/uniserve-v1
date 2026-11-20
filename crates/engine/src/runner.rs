@@ -80,7 +80,7 @@
 //! | --- | --- | --- |
 //! | [`CausalLmRunner`] | `crate::runner::model::TextModel` | prefill, decode, verification |
 //! | [`EncoderRunner`](encoder::EncoderRunner) | `nn::capability::Encoder` | a video request's text encoding |
-//! | [`VisionRunner`](vision::VisionRunner) | `nn::capability::Vision` of a `TextModel` | a token request's image encoding |
+//! | [`VisionRunner`](vision::VisionRunner) | the image rules and the image encode of a `TextModel` (`TextModel::images`, `TextModel::encode_image`) | a token request's image encoding |
 //! | [`MediaHost`](media::MediaHost) | none | a video request's host work: reading its condition media, encoding its video and audio, muxing its artifact |
 //! | [`DenoiserRunner`](denoiser::DenoiserRunner) | `nn::Denoiser` | a video request's latent preparation and its denoising steps, over its state in its slot's row |
 //! | [`DecoderRunner`](decoder::DecoderRunner) | `nn::Decoder`, with `nn::Splicer` for a video | a video request's decode of its clips and its audio track, from the latents in the rank's media products |

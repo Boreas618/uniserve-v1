@@ -74,7 +74,7 @@ pub struct TokenBatch {
     /// `[rows]` U32 drafted-token counts, when the batch verifies speculative drafts.
     pub draft_lens: Option<Tensor>,
     /// `[axes, tokens]` I32 multi-axis rotary coordinates, axis-major, when the batch holds the
-    /// rows of an image ([`Vision`]); `None` when every row is text, whose coordinate on every
+    /// rows of an image (the model's image encode); `None` when every row is text, whose coordinate on every
     /// axis is its entry of `positions`.
     pub rope_positions: Option<Tensor>,
     /// The image rows of a prefill, lent to the model's forward, which places them itself.
@@ -148,7 +148,7 @@ pub struct TokenBatch {
 #[derive(Clone, Debug)]
 pub struct ImageRows {
     /// `[tokens, hidden]` in the model's activation type: at an image row, the row of the encoder
-    /// output its block holds ([`Vision::encode_image`]); at any other row, nothing to read.
+    /// output its block holds (the model's image encode); at any other row, nothing to read.
     pub features: Tensor,
     /// `[tokens, 1]` U8: one at an image row, zero at a text row.
     pub marks: Tensor,
@@ -1206,68 +1206,6 @@ pub trait Splicer {
         clip: &Tensor,
         splice: Splice,
     ) -> Result<Vec<(Tensor, u32)>>;
-}
-
-/// The vision tower of a causal language model: images to rows of the model's hidden width,
-/// which a prefill writes into the request's context in place of the image's placeholder.
-///
-/// Execution reads an image's bytes, sizes it by [`Vision::image_grid`], resizes and lays its
-/// pixels out in [`Vision::patch_format`] on its host threads and calls
-/// [`Vision::encode_image`]; the features it keeps are the rows a later prefill places, at the
-/// rotary coordinates [`Vision::image_positions`] states. Every input is a tensor or a host
-/// value of the image's grid: no request identity crosses.
-pub trait Vision {
-    /// The patch grid `[time, rows, columns]` an image of `height` x `width` pixels is resized
-    /// to: the checkpoint's processor rule.
-    ///
-    /// # Errors
-    ///
-    /// An image the processor cannot size (an aspect it refuses).
-    fn image_grid(&self, height: u32, width: u32) -> Result<[u32; 3]>;
-
-    /// How the tower reads an image's pixels: one patch row per patch of the grid.
-    fn patch_format(&self) -> PatchFormat;
-
-    /// The rows one image of `grid` encodes to: the tokens of its block in the context.
-    ///
-    /// # Errors
-    ///
-    /// A grid that is not whole merge blocks.
-    fn image_rows(&self, grid: [u32; 3]) -> Result<u32>;
-
-    /// The most rows an image the processor sizes encodes to: the block of the largest image.
-    fn max_image_rows(&self) -> u32;
-
-    /// The patch grid execution captures an encode of `rows` rows over: of the grids whose
-    /// block takes `rows` rows ([`Vision::image_rows`]), the one the tower's own patch shape makes
-    /// of them.
-    ///
-    /// # Errors
-    ///
-    /// A row count no grid of the tower encodes to.
-    fn bucket_grid(&self, rows: u32) -> Result<[u32; 3]>;
-
-    /// The rotary axes of [`TokenBatch::rope_positions`] a batch with image rows states.
-    fn position_axes(&self) -> u32;
-
-    /// The rotary coordinates of an image block of `grid` whose first row takes logical
-    /// position `start`: an `[axes, rows]` I32 CPU tensor, axis-major, `rows` being
-    /// [`Vision::image_rows`]. A text row reads its own position on every axis.
-    ///
-    /// # Errors
-    ///
-    /// As [`Vision::image_rows`].
-    fn image_positions(&self, grid: [u32; 3], start: u32) -> Result<Tensor>;
-
-    /// Encodes one image: `pixels` (`[patches, width]` in [`Vision::patch_format`]) into `out`,
-    /// the buffer execution keeps the image's features in, `[rows, hidden]` in the model's
-    /// activation type, `rows` being [`Vision::image_rows`]. The grid's position tables are
-    /// computed here as CPU tensors and moved to the device.
-    ///
-    /// # Errors
-    ///
-    /// Tensors that do not describe `grid`, or what a module refuses.
-    fn encode_image(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> Result<()>;
 }
 
 #[cfg(test)]

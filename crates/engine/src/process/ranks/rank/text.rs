@@ -205,7 +205,7 @@ impl ModelRunner {
     /// whole, and its features within the feature bytes. Every text group captures this rank's
     /// buckets. Zero for a model without a vision tower or a launch that admits no image.
     pub(crate) fn image_rows(&self, model: &dyn TextModel) -> u32 {
-        let Some(vision) = model.vision() else {
+        let Some(vision) = model.images() else {
             return 0;
         };
         let limits = &self.engine_config().model.generation_limits;
@@ -249,7 +249,7 @@ pub(crate) fn encoder_class(layout: &CacheLayout) -> Result<u8> {
 /// states (`storage::runtime::Class::tensors`): rows of features of the model's width in its
 /// activation type, then their rotary coordinates (`crate::runner::vision`).
 pub(crate) fn feature_tensors(model: &dyn TextModel) -> [u8; 32] {
-    let axes = model.vision().map_or(0, |vision| vision.position_axes());
+    let axes = model.images().map_or(0, |vision| vision.position_axes());
 
     let mut tensors = storage::key::Digest::new(b"uniserve.vision-features");
     tensors.text(proto::request::ImageEncoder::Vision.output());

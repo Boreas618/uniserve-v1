@@ -39,8 +39,7 @@ use nn::modules::{
     Precision, QkNorm, QkvBias, QkvLinearConfig, QkvNames, Rotary, RotaryConfig, Spectrum,
 };
 use nn::{
-    Checkpoint, DType, PatchFormat, PixelNorm, Result, Split, Tensor, VarBuilder, Vision,
-    functional,
+    Checkpoint, DType, PatchFormat, PixelNorm, Result, Split, Tensor, VarBuilder, functional,
 };
 use processing::qwen_vl::ProcessorConfig;
 
@@ -459,8 +458,10 @@ impl VisionTower {
     }
 }
 
-impl Vision for VisionTower {
-    fn image_grid(&self, height: u32, width: u32) -> nn::Result<[u32; 3]> {
+/// The tower's image rules, by its processor's: how an image is sized, how many rows it encodes
+/// to and where they lie, and its encode into rows of the model's width.
+impl VisionTower {
+    pub fn image_grid(&self, height: u32, width: u32) -> nn::Result<[u32; 3]> {
         let grid = self
             .processor
             .image_grid(height, width)
@@ -469,11 +470,11 @@ impl Vision for VisionTower {
         Ok([grid.t, grid.h, grid.w])
     }
 
-    fn patch_format(&self) -> PatchFormat {
+    pub fn patch_format(&self) -> PatchFormat {
         patch_format(&self.config, self.pixels, self.patch_embed.weight().dtype())
     }
 
-    fn image_rows(&self, grid: [u32; 3]) -> nn::Result<u32> {
+    pub fn image_rows(&self, grid: [u32; 3]) -> nn::Result<u32> {
         if grid[0] != 1 {
             return Err(ID.config(format!("an image is one time step, not the grid {grid:?}")));
         }
@@ -484,7 +485,7 @@ impl Vision for VisionTower {
 
     /// One time step, its sides the most nearly equal whole merge blocks that make `rows`
     /// merged rows: the tower merges square blocks of `spatial_merge_size` patches a side.
-    fn bucket_grid(&self, rows: u32) -> nn::Result<[u32; 3]> {
+    pub fn bucket_grid(&self, rows: u32) -> nn::Result<[u32; 3]> {
         let merge = self.config.spatial_merge_size;
         let short = (1..=rows.isqrt())
             .rev()
@@ -495,7 +496,7 @@ impl Vision for VisionTower {
         }
     }
 
-    fn max_image_rows(&self) -> u32 {
+    pub fn max_image_rows(&self) -> u32 {
         // A resized image's area is at most the processor's pixel budget, in whole merged
         // tokens.
         let token = u64::from(self.processor.patch_size * self.processor.merge_size).pow(2);
@@ -503,17 +504,17 @@ impl Vision for VisionTower {
         u32::try_from(self.processor.image_max_pixels / token.max(1)).unwrap_or(u32::MAX)
     }
 
-    fn position_axes(&self) -> u32 {
+    pub fn position_axes(&self) -> u32 {
         POSITION_AXES
     }
 
-    fn image_positions(&self, grid: [u32; 3], start: u32) -> nn::Result<Tensor> {
+    pub fn image_positions(&self, grid: [u32; 3], start: u32) -> nn::Result<Tensor> {
         self.image_rows(grid)?;
 
         positions::vision_block(grid, self.config.spatial_merge_size, start)
     }
 
-    fn encode_image(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
+    pub fn encode_image(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
         let rows = self.image_rows(grid)? as usize;
         let width = self.config.out_hidden_size as usize;
         if out.dims() != [rows, width] {

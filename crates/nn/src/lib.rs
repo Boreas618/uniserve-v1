@@ -88,7 +88,7 @@ pub use adapter::{Adapter, Fusion};
 pub use capability::{
     AudioFormat, Clip, ConditionPiece, ConditionShape, Conditioning, Decoder, Denoiser, Encoder,
     EncoderLayout, ExpertExchange, ImageRows, MediaFormat, MediaInput, NO_SLOT, PatchFormat,
-    PixelNorm, Splice, Splicer, Step, TokenBatch, VideoRequest, Vision,
+    PixelNorm, Splice, Splicer, Step, TokenBatch, VideoRequest,
 };
 pub use checkpoint::{
     Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,

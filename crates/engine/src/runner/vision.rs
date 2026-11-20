@@ -3,7 +3,7 @@
 //!
 //! A chat image's encoding is one media row of a `VisionEncode` batch: the image's bytes and,
 //! as its one result, the position of the request's encoder output in its encoder-output table.
-//! The runner sizes the image by the model's processor rule ([`Vision::image_grid`]), decodes,
+//! The runner sizes the image by the model's processor rule ([`Images::image_grid`]), decodes,
 //! resizes and lays it out as the tower's patch rows on the host, directly into the input
 //! block, and encodes it on the device. The output is copied into the block the rank's tables
 //! hold at that position, of the encoder-output class:
@@ -24,12 +24,12 @@
 //!
 //! A forward's bucket is its grid's patch rows. The runner encodes images of at most `rows`
 //! merged rows, which its rank states when it builds it: the most the tower sizes
-//! ([`Vision::max_image_rows`]), within the bound an admitted image's block has
+//! ([`Images::max_image_rows`]), within the bound an admitted image's block has
 //! (`ModelRunner::image_rows` of the rank's start: the grid tokens and feature bytes the engine
 //! reports, which one prefill writes whole). The input block holds the patch rows of an image of
 //! `rows` rows; an image of more is refused, alone.
 //!
-//! The processor sizes an image to any grid of whole merge blocks, and [`Vision`] enumerates
+//! The processor sizes an image to any grid of whole merge blocks, and [`Images`] enumerates
 //! none of them, so the runner states its buckets by their extent: the grid of `rows` rows and
 //! one grid per doubling of the merged rows below it, each the most nearly square grid of its
 //! rows. Warm-up captures each of them ([`Forward::buckets`]); an image of one of those grids
@@ -47,8 +47,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, MediaRow, Phase, TimingCounters, Variant};
-use crate::runner::model::TextModel;
-use nn::capability::{PatchFormat, Vision};
+use crate::runner::model::{Images, TextModel};
+use nn::capability::PatchFormat;
 use platform::Stream;
 use tensor::{DType, Tensor};
 
@@ -115,7 +115,7 @@ impl VisionRunner {
     /// documentation): what the rank states as `Capacity::feature_bytes`, and zero for a model
     /// without a vision tower, which encodes nothing.
     pub(crate) fn feature_bytes(model: &dyn TextModel) -> u32 {
-        let Some(vision) = model.vision() else {
+        let Some(vision) = model.images() else {
             return 0;
         };
         let element = ops::abi::bytes(model.dtype()).unwrap_or(0);
@@ -232,8 +232,8 @@ impl VisionRunner {
         })
     }
 
-    /// The model's vision tower.
-    fn vision(&self) -> Result<&dyn Vision> {
+    /// The images the model encodes.
+    fn vision(&self) -> Result<&Images> {
         tower(&*self.model)
     }
 
@@ -476,7 +476,7 @@ impl Forward for VisionRunner {
                 &device,
             )
         }?;
-        vision.encode_image(grid, &pixels, &features)?;
+        self.model.encode_image(grid, &pixels, &features)?;
 
         let coordinates = vision
             .image_positions(grid, 0)?
@@ -578,20 +578,20 @@ impl Runner for VisionRunner {
     }
 }
 
-/// `model`'s vision tower.
-fn tower(model: &dyn TextModel) -> Result<&dyn Vision> {
-    model.vision().ok_or_else(|| {
+/// The images `model` encodes.
+fn tower(model: &dyn TextModel) -> Result<&Images> {
+    model.images().ok_or_else(|| {
         Error::Invalid("a vision runner was given a model without a vision tower".into())
     })
 }
 
 /// The most rows of an image a runner of `vision` encodes when its rank admits images of at
-/// most `rows` rows: the fewer of those and the tower's largest ([`Vision::max_image_rows`]).
+/// most `rows` rows: the fewer of those and the tower's largest ([`Images::max_image_rows`]).
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`] for no rows: a rank that admits no image builds no vision runner.
-fn bound(vision: &dyn Vision, rows: u32) -> Result<u32> {
+fn bound(vision: &Images, rows: u32) -> Result<u32> {
     match rows.min(vision.max_image_rows()) {
         0 => Err(Error::Invalid(
             "a vision runner encodes images of some rows, and this one of none".into(),
@@ -603,7 +603,7 @@ fn bound(vision: &dyn Vision, rows: u32) -> Result<u32> {
 /// The buckets a runner of `vision` that encodes images of at most `rows` rows captures, largest
 /// first, each with its grid: the grid of the bound's rows ([`bound`]), then one per doubling of
 /// the merged rows below it, from one row.
-fn ladder(vision: &dyn Vision, rows: u32) -> Result<Vec<(Bucket, [u32; 3])>> {
+fn ladder(vision: &Images, rows: u32) -> Result<Vec<(Bucket, [u32; 3])>> {
     let rows = bound(vision, rows)?;
     let below = std::iter::successors(Some(1_u32), |rows| rows.checked_mul(2))
         .take_while(|below| *below < rows);
@@ -627,8 +627,8 @@ fn bucket_of(grid: [u32; 3]) -> Result<Bucket> {
 }
 
 /// The grid the runner states an image of `rows` merged rows by: the one the tower captures an
-/// encode of that many rows over ([`Vision::bucket_grid`]), which must encode to `rows` rows.
-fn grid(vision: &dyn Vision, rows: u32) -> Result<[u32; 3]> {
+/// encode of that many rows over ([`Images::bucket_grid`]), which must encode to `rows` rows.
+fn grid(vision: &Images, rows: u32) -> Result<[u32; 3]> {
     let grid = vision.bucket_grid(rows)?;
     if rows == 0 || vision.image_rows(grid)? != rows {
         return Err(Error::Invalid(format!(
@@ -650,12 +650,11 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use crate::batch::{MediaRow, Variant};
-    use nn::capability::{PatchFormat, PixelNorm, Vision};
     use nn::family::{ExpertShape, TokenHistory};
     use nn::{ExpertExchange, TokenBatch};
     use proto::request::RequestId as CallRequest;
     use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Run};
-    use tensor::{DType, Device, Tensor};
+    use tensor::{DType, Tensor};
 
     use super::VisionRunner;
     use crate::memory::buffers::BufferMemory;
@@ -665,7 +664,8 @@ pub(crate) mod tests {
     use crate::runner::Forward;
     use crate::runner::buckets::Bucket;
     use crate::runner::graphs::Graphs;
-    use crate::runner::model::{Buffers, CausalLm, Drafter, TextModel};
+    use crate::runner::model::{Buffers, CausalLm, Drafter, Images, TextModel};
+    use processing::{ImageBlock, ImagePatches, ImageProcessor};
 
     /// The width of a hidden row, the rows of the largest image and the patch rows' side.
     pub(crate) const HIDDEN: usize = 8;
@@ -738,8 +738,16 @@ pub(crate) mod tests {
             None
         }
 
-        fn vision(&self) -> Option<&dyn Vision> {
-            Some(self)
+        fn images(&self) -> Option<&Images> {
+            static IMAGES: std::sync::OnceLock<Images> = std::sync::OnceLock::new();
+            Some(IMAGES.get_or_init(|| {
+                Images::new(Box::new(Merged), DType::BF16).expect("the test processor's images")
+            }))
+        }
+
+        /// The tower writes nothing.
+        fn encode_image(&self, _: [u32; 3], _: &Tensor, _: &Tensor) -> nn::Result<()> {
+            Ok(())
         }
 
         fn token_history(&self) -> Option<TokenHistory> {
@@ -747,9 +755,25 @@ pub(crate) mod tests {
         }
     }
 
-    impl Vision for Seeing {
-        /// Whole merge blocks over the image, rounded up.
-        fn image_grid(&self, height: u32, width: u32) -> nn::Result<[u32; 3]> {
+    /// The image processor of [`Seeing`]: whole merge blocks over the image, rounded up; at most
+    /// [`MAX_ROWS`] rows; row `k` of a block `columns` merged rows wide at `(0, k / columns, k %
+    /// columns)` from the block's start.
+    struct Merged;
+
+    impl ImageProcessor for Merged {
+        fn placeholder(&self) -> &str {
+            "<image>"
+        }
+
+        fn markup(&self) -> &str {
+            "<image>"
+        }
+
+        fn block(&self, _: u32, _: u32) -> Result<ImageBlock, String> {
+            Err("the test processor states no block".to_owned())
+        }
+
+        fn grid(&self, width: u32, height: u32) -> Result<[u32; 3], String> {
             let block = SIDE * MERGE;
             Ok([
                 1,
@@ -758,61 +782,33 @@ pub(crate) mod tests {
             ])
         }
 
-        fn patch_format(&self) -> PatchFormat {
-            PatchFormat {
+        fn patches(&self) -> ImagePatches {
+            ImagePatches {
                 side: SIDE,
                 temporal: 1,
                 merge: MERGE,
                 channels: 3,
-                norm: PixelNorm {
-                    mean: [0.5; 3],
-                    std: [0.5; 3],
-                },
-                dtype: DType::BF16,
+                mean: [0.5; 3],
+                std: [0.5; 3],
             }
         }
 
-        fn image_rows(&self, grid: [u32; 3]) -> nn::Result<u32> {
-            Ok(grid[0] * grid[1] * grid[2] / (MERGE * MERGE))
-        }
-
-        fn max_image_rows(&self) -> u32 {
+        fn max_tokens(&self) -> u32 {
             MAX_ROWS
         }
 
-        /// One time step, its sides the most nearly equal whole merge blocks.
-        fn bucket_grid(&self, rows: u32) -> nn::Result<[u32; 3]> {
-            let short = (1..=rows.isqrt())
-                .rev()
-                .find(|side| rows.is_multiple_of(*side))
-                .ok_or_else(|| nn::Error::Unsupported(format!("no grid of {rows} rows")))?;
-            Ok([1, short * MERGE, rows / short * MERGE])
-        }
-
-        fn position_axes(&self) -> u32 {
-            3
-        }
-
-        /// Row `k` of a block `columns` merged rows wide at `start + (0, k / columns, k %
-        /// columns)`.
-        fn image_positions(&self, grid: [u32; 3], start: u32) -> nn::Result<Tensor> {
-            let (rows, columns) = (self.image_rows(grid)?, grid[2] / MERGE);
-            let mut coordinates = Vec::new();
-            for axis in 0..3 {
-                coordinates.extend((0..rows).map(|row| {
-                    let along = [0, row / columns, row % columns][axis];
-                    (start + along) as i32
-                }));
-            }
-            Ok(Tensor::from_vec(
-                coordinates,
-                (3, rows as usize),
-                &Device::Cpu,
-            )?)
-        }
-
-        fn encode_image(&self, _: [u32; 3], _: &Tensor, _: &Tensor) -> nn::Result<()> {
-            Ok(())
+        fn coordinates(&self, grid: [u32; 3]) -> Result<Vec<Vec<i32>>, String> {
+            let (rows, columns) = (
+                grid[0] * grid[1] * grid[2] / (MERGE * MERGE),
+                grid[2] / MERGE,
+            );
+            Ok((0..3)
+                .map(|axis| {
+                    (0..rows)
+                        .map(|row| [0, row / columns, row % columns][axis] as i32)
+                        .collect()
+                })
+                .collect())
         }
     }
 
