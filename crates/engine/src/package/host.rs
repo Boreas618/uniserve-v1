@@ -3150,14 +3150,17 @@ impl Host for TensorHost {
         self.launch(key, arguments)
     }
 
-    fn begin_call(&mut self, _key: &str, _path: &str) {
-        ops::begin_call();
+    /// A module's kernel is observed as the base's are: a capture of an attached kernel places
+    /// a probe before its launches ([`ops::begin_call`]).
+    fn begin_call(&mut self, key: &str, _path: &str) -> Result<(), String> {
+        ops::begin_call(key).map_err(|error| error.to_string())
     }
 
     /// A launch table names a module's kernel by the path it is registered at and the identity
     /// [`ops::PACKAGE`]: the modules its launch reached are the ones a generation loads for it.
-    fn end_call(&mut self, _key: &str, path: &str) {
-        ops::end_call(path, ops::PACKAGE);
+    /// The probe its beginning placed gets its stamp behind its launches.
+    fn end_call(&mut self, _key: &str, path: &str) -> Result<(), String> {
+        ops::end_call(path, ops::PACKAGE).map_err(|error| error.to_string())
     }
 
     fn compares(&mut self, key: &str) -> bool {
