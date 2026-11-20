@@ -141,19 +141,12 @@ impl Bounds {
         );
         limits.features = self.limits.features;
 
-        let mut tiers: Vec<u32> = capacities
-            .iter()
-            .flat_map(|(_, capacity)| capacity.buckets.iter().map(|shape| shape.tokens))
-            .collect();
-        tiers.sort_unstable();
-        tiers.dedup();
         let mut speculating = config.clone();
         speculating.speculative.num_draft_tokens = options.drafts;
         let scheduling = SchedulerConfig::of(
             &speculating,
             self.scheduling.config.max_batch.get(),
             step_budget(config, &ceilings),
-            tiers,
         );
 
         Self {

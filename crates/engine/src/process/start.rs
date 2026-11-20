@@ -268,18 +268,11 @@ impl Engine {
         let tuning = Arc::new(ArcSwap::from_pointee(Tuning::of(config, launch.revision)));
 
         // The schedulers' limits as the deployment states them, which each scheduler lowers to
-        // what its groups' workers captured; the captured sizes in tokens are the graph tiers.
-        let mut tiers: Vec<u32> = capacities
-            .iter()
-            .flat_map(|(_, capacity)| capacity.buckets.iter().map(|shape| shape.tokens))
-            .collect();
-        tiers.sort_unstable();
-        tiers.dedup();
+        // what its groups' workers serve (`Capacity::buckets`).
         let scheduling = SchedulerConfig::of(
             config,
             config.scheduler.max_batch.get(),
             step_budget(config, &ceilings),
-            tiers,
         );
 
         let mut schedulers = Vec::with_capacity(open.schedulers.len());
@@ -977,7 +970,6 @@ fn start_peer(
             &launch.engine_config,
             launch.engine_config.scheduler.max_batch.get(),
             step_budget(&launch.engine_config, &ceilings),
-            Vec::new(),
         ),
     )
     .scheduling;
