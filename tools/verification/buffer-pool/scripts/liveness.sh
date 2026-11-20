@@ -16,7 +16,10 @@ logs=${TLC_LOGS:-$(mktemp -d)}; mkdir -p "$logs"; logs=$(cd "$logs" && pwd)
 # TLC's states and behaviour graph: the liveness check reads the graph at random, so it
 # belongs on a local disk ($TLC_STATES), not on a network file system.
 states=${TLC_STATES:-$logs}; mkdir -p "$states"
-configs=${*:-MC_Finality MC_Tiers MC_TrialTiers MC_Handoff MC_Cross MC_Copies MC_LossCopies MC_HostParts MC_HostSplit MC_Loss}
+# MC_Cross itself (48,448,667 distinct states, 581,384,004 graph nodes) is
+# beyond TLC's strong-fairness check; MC_FinalityCross checks its features
+# (crossings, imports and lends) with one device unit.
+configs=${*:-MC_Finality MC_FinalityCross MC_Tiers MC_TrialTiers MC_Handoff MC_Copies MC_LossCopies MC_HostParts MC_HostSplit MC_Loss}
 status=0
 for config in $configs; do
     name="${config}Live"

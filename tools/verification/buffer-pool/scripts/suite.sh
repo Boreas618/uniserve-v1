@@ -15,7 +15,7 @@ mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design.
-design="MC_Core MC_Copies MC_Handoff MC_Trial MC_TrialTiers MC_Resize MC_Tiers MC_Loss MC_LossCopies MC_Finality MC_Cross MC_HostParts MC_HostSplit"
+design="MC_Core MC_Copies MC_Handoff MC_Trial MC_TrialTiers MC_Resize MC_Tiers MC_Loss MC_LossCopies MC_Finality MC_FinalityCross MC_Cross MC_HostParts MC_HostSplit"
 
 # configuration, rule left out, the invariants one of which is reported.
 mutations="
