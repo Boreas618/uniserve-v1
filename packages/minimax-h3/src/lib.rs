@@ -77,11 +77,12 @@ pub struct H3State {
     pub audio: Context,
 }
 
-/// MiniMax-H3 on one rank: the whole pipeline, its network's rows and heads split as the
-/// sequence split places the rank.
+/// MiniMax-H3 on one rank: the whole pipeline, its network split as the rank's mesh places it
+/// and its text encoder as the text encoder's block places it.
 pub struct MinimaxH3 {
     config: DenoiserConfig,
-    sequence: Split,
+    /// The rank's place in the network's partition.
+    mesh: DeviceMesh,
     text_encoder: TextEncoder,
     transformer: Transformer,
     refiner: Refiner,
@@ -180,14 +181,23 @@ fn video_request(request: &Request) -> Result<(VideoRequest, Capacity)> {
     ))
 }
 
-/// The rows of a tiled layout over a sequence split of `parts` ranks: whole tiles, and whole
-/// kernel blocks of 16 rows on every rank.
-fn tiled_layout_rows(layout: &Layout, vsa: &VsaConfig, parts: usize) -> usize {
+/// The rows of a tiled layout over the sequence split `rows` of a mesh whose gather axis holds
+/// `intervals` intervals: whole tiles in every interval, and whole kernel blocks of 16 rows on
+/// every rank.
+///
+/// A tile is whole blocks, so the blocks add tiles only where an interval has more ranks than a
+/// tile has blocks. An empty tile holds no valid row, which no query keeps and no compression
+/// weighs, so the step computes the values of the unpadded layout.
+fn tiled_layout_rows(
+    layout: &Layout,
+    vsa: &VsaConfig,
+    (intervals, ranks): (usize, usize),
+) -> usize {
     const BLOCK_ROWS: usize = 16;
-    let step = vsa.tile_rows as usize;
+    let step = intervals * vsa.tile_rows as usize;
 
     let mut rows = packing::tiled_len(layout, vsa).next_multiple_of(step);
-    while !rows.is_multiple_of(BLOCK_ROWS * parts) {
+    while !rows.is_multiple_of(BLOCK_ROWS * ranks) {
         rows += step;
     }
     rows
@@ -217,22 +227,19 @@ fn latent_clip(request: &Request) -> Result<(usize, usize, usize)> {
     ))
 }
 
-/// The rows of `layout`'s packed sequence over a sequence split of `parts` ranks, an equal
-/// interval of them on each: the dense layout's padded to a multiple of the ranks, or the tiled
-/// layout's followed by the fewest empty tiles that make every interval whole kernel blocks.
-fn layout_rows(layout: &Layout, vsa: Option<&VsaConfig>, parts: usize) -> usize {
+/// The rows of `layout`'s packed sequence over the sequence split of `mesh`, an equal interval
+/// of them on each rank: the dense layout's padded to a multiple of the ranks, or the tiled
+/// layout's followed by the fewest empty tiles that make every interval whole tiles and every
+/// rank's rows whole kernel blocks.
+fn layout_rows(layout: &Layout, vsa: Option<&VsaConfig>, mesh: &DeviceMesh) -> usize {
+    let ranks = mesh.rows().parts as usize;
     match vsa {
-        Some(vsa) => tiled_layout_rows(layout, vsa, parts),
-        None => packing::dense_len(layout, parts),
+        Some(vsa) => tiled_layout_rows(layout, vsa, (mesh.gather.parts as usize, ranks)),
+        None => packing::dense_len(layout, ranks),
     }
 }
 
 impl MinimaxH3 {
-    /// The ranks of the sequence split.
-    fn parts(&self) -> usize {
-        self.sequence.parts as usize
-    }
-
     /// The rows of the largest layout of `capacity` at any resolution the network generates and any
     /// timeline of the frame rule up to the capacity's longest: the bound the attention's kernels
     /// are compiled for, one for every layout of a deployment.
@@ -256,7 +263,7 @@ impl MinimaxH3 {
                     capacity.text_rows,
                     capacity.condition_capacity,
                 );
-                bound = bound.max(layout_rows(&layout, self.config.vsa.as_ref(), self.parts()));
+                bound = bound.max(layout_rows(&layout, self.config.vsa.as_ref(), &self.mesh));
                 frames += FRAMES.clip_frames;
             }
         }
@@ -378,11 +385,12 @@ impl MinimaxH3 {
         }
 
         // The layout: the document row each packed row holds.
-        let parts = self.parts();
+        let split = self.mesh.rows();
+        let parts = split.parts as usize;
         let rows = match &self.config.vsa {
             Some(vsa) => {
                 let mut tiled = packing::tiled_rows(&request, &layout, vsa);
-                let padded = layout_rows(&layout, Some(vsa), parts);
+                let padded = layout_rows(&layout, Some(vsa), &self.mesh);
                 let document = packing::document_rows(&request, &layout) as u32;
                 tiled.resize(padded.max(tiled.len()), document);
                 tiled
@@ -430,7 +438,7 @@ impl MinimaxH3 {
         // This rank's interval of the packed rows: the tables a row's own computation reads.
         let own = rows.len() / parts;
         let interval = |table: Vec<u32>| -> Result<Tensor> {
-            let first = self.sequence.index as usize * own;
+            let first = split.index as usize * own;
             upload(&table[first..first + own])
         };
         let groups = interval(packing::packed(&groups, &rows, 0))?;
@@ -498,14 +506,23 @@ impl MinimaxH3 {
                 .velocities(&self.modulation, &entries, &hidden, &groups)?;
         drop(hidden);
 
-        // Every rank's velocity rows in sequence order, so every rank advances the same latents.
-        let (video_velocity, audio_velocity) = match parts {
-            1 => (video_velocity, audio_velocity),
-            _ => (
-                network::gathered(&video_velocity, self.sequence)?,
-                network::gathered(&audio_velocity, self.sequence)?,
-            ),
-        };
+        // Every rank's velocity rows in sequence order, so every rank advances the same latents:
+        // the Ulysses members' consecutive rows gathered first, and the gather axis's intervals
+        // after. The ranks of a tensor split and the stages of a layer split hold the same rows.
+        let mut velocities = (video_velocity, audio_velocity);
+        for (axis, split) in [
+            (Axis::Sequence, self.mesh.sequence),
+            (Axis::Gather, self.mesh.gather),
+        ] {
+            let ranks = split.parts as usize;
+            if ranks > 1 {
+                velocities = (
+                    network::gathered(&velocities.0, axis, ranks)?,
+                    network::gathered(&velocities.1, axis, ranks)?,
+                );
+            }
+        }
+        let (video_velocity, audio_velocity) = velocities;
 
         // Each modality's velocity rows in its own order, and the Euler step of its latents.
         let (sigma, sigma_next) = (schedule.video_sigmas[step], schedule.video_sigmas[step + 1]);
@@ -589,15 +606,13 @@ fn next_call(steps: u32, request: &Request) -> Option<Call> {
 impl Model for MinimaxH3 {
     type State = H3State;
 
-    /// The pipeline as `mesh` places this rank: a sequence split (Ulysses) of the network's rows
-    /// and heads, every other axis whole.
+    /// The pipeline as `mesh` places this rank's network (its sequence, gather, tensor and layer
+    /// splits) and the text encoder's block places its text encoder (a tensor split); the VAEs
+    /// are whole on every rank.
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        if [mesh.tensor, mesh.pipeline, mesh.gather, mesh.experts]
-            .iter()
-            .any(|axis| axis.parts > 1)
-        {
+        if mesh.experts.parts > 1 {
             return Err(Error::new(format!(
-                "MiniMax-H3 splits its network along the sequence alone, not as {mesh:?}"
+                "MiniMax-H3 routes no experts, and the mesh splits an expert axis: {mesh:?}"
             )));
         }
         let config = DenoiserConfig::read(checkpoint)?;
@@ -613,8 +628,9 @@ impl Model for MinimaxH3 {
                     VisionConfig::read(checkpoint, "text_encoder/config.json")?,
                 ),
                 &checkpoint.weights().at("text_encoder"),
+                checkpoint.mesh("text_encoder")?.tensor,
             )?,
-            transformer: Transformer::new(&config, weights.clone(), mesh.sequence)?,
+            transformer: Transformer::new(&config, weights.clone(), mesh)?,
             refiner: Refiner::new(&config.transformer, &weights)?,
             modulation: Modulation::new(&config.transformer, &weights, &levels)?,
             video_decoder: VideoDecoder::new(
@@ -630,7 +646,7 @@ impl Model for MinimaxH3 {
                 &checkpoint.weights().at("vae"),
             )?,
             config,
-            sequence: mesh.sequence,
+            mesh: *mesh,
         })
     }
 

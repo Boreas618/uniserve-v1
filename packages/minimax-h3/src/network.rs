@@ -14,19 +14,31 @@
 //! reaches is embedded and projected into each block's modulation once per model
 //! ([`Modulation`]).
 //!
-//! ## Ulysses sequence parallelism
+//! ## Parallelism
 //!
-//! On a sequence split of `n` ranks each rank holds a contiguous `1/n` of the packed rows and
-//! every weight but its share of the heads' input projections (`to_q`, `to_k`, `to_v` and a
-//! sparse student's `to_gate_compress`, their rows of this rank's `heads / n` heads). Around
-//! each attention a rank gathers every rank's normalized rows in rank order (one all-gather),
-//! projects its own heads of the whole sequence and attends them over the whole sequence's
-//! tables; one all-to-all then returns each rank its rows of every rank's heads, set side by
-//! side in head order before the output projection, which every rank holds whole. Everything
-//! between the attentions is a function of each row alone, so each rank computes it on its own
-//! rows. This is the gather projection of Ulysses (DeepSpeed-Ulysses, arXiv:2309.14509): it
-//! computes the values one rank computes, each head's attention reading the same rows.
+//! A rank holds its place in the deployment's partition of the network ([`DeviceMesh`]):
+//!
+//! - **Sequence.** A rank holds a contiguous interval of the packed rows ([`DeviceMesh::rows`]).
+//!   The gather axis cuts the sequence into one interval per group of the sequence axis: a
+//!   group's queries attend the whole sequence's keys and values, which the groups gather
+//!   around each attention. The sequence axis splits a group's interval over Ulysses members
+//!   (DeepSpeed-Ulysses, arXiv:2309.14509), who trade their rows for their heads of the group's
+//!   rows around each attention and back: under the gather projection a member gathers every
+//!   member's normalized rows and projects its own heads of them; under the exchange projection
+//!   it projects its own rows for every member's heads and one all-to-all per projection
+//!   delivers each member its heads. One all-to-all returns each member its rows of every
+//!   member's heads, set side by side in head order before the output projection. Everything
+//!   between the attentions is a function of each row alone, so each rank computes it on its
+//!   own rows.
+//! - **Tensor.** Every block's heads and feed-forward width are split; the output projection and
+//!   the feed-forward's down projection sum their partial products over the tensor axis.
+//! - **Layers.** A stage holds consecutive blocks of the stack, the earlier stages one block more
+//!   when the stages do not divide the blocks; each stage's output is broadcast from it to every
+//!   stage, the next stage's input and, from the last stage, every stage's rows, from which each
+//!   reads the velocities.
 
+use uniserve::compute::collective::Work;
+use uniserve::mesh::Projection;
 use uniserve::nn::{
     AdaLnBlock, AdaLnOut, DenseAttention, FeedForward, Linear, RmsNorm, Rotary, Tiles,
     VsaAttention, silu,
@@ -60,91 +72,118 @@ enum Mixer {
         query_gain: Tensor,
         key_gain: Tensor,
     },
-    Sparse {
-        vsa: VsaAttention,
-        gate: Linear,
-    },
+    Sparse(VsaAttention),
 }
+
+/// The input projections of a block's attention in the order it reads them: the query, the key,
+/// the value and a sparse student's compression gate.
+const INPUTS: [&str; 4] = ["to_q", "to_k", "to_v", "to_gate_compress"];
+
+/// The index of the compression gate among [`INPUTS`].
+const GATE: usize = 3;
 
 /// One block's attention: the projections of this rank's heads, the queries' and keys'
 /// normalization and rotation, the attention and the output projection.
 struct Attention {
-    query: Linear,
-    key: Linear,
-    value: Linear,
+    /// Each input projection as this rank reaches its heads: its heads' rows of the projection
+    /// (one projection), or under the exchange projection one projection per member of the
+    /// sequence axis, in member order, each of that member's heads' rows.
+    inputs: Vec<Vec<Linear>>,
     output: Linear,
     mixer: Mixer,
     /// The heads this rank attends, of `head_dim` channels each.
     heads: usize,
     head_dim: usize,
-    /// The sequence split: the ranks whose rows a forward gathers and returns.
+    /// The sequence axis (the members a forward trades rows for heads with), the gather axis
+    /// (the intervals whose keys and values the groups gather) and the sequence axis's
+    /// projection.
     sequence: Split,
+    gather: Split,
+    projection: Projection,
     eps: f32,
     scale: f32,
 }
 
 impl Attention {
-    /// The attention at `weights` (`attn`) as rank `sequence.index` of a sequence split holds
-    /// it: its share of the heads' input projections, the output projection whole.
-    fn new(config: &DenoiserConfig, weights: Weights<'_>, sequence: Split) -> Result<Self> {
+    /// The attention at `weights` (`attn`) as `mesh` places the rank: its share of the heads of
+    /// its tensor rank, the output projection's columns of its tensor rank's heads.
+    fn new(config: &DenoiserConfig, weights: Weights<'_>, mesh: &DeviceMesh) -> Result<Self> {
         let transformer = &config.transformer;
         let (all_heads, head_dim) = (
             transformer.num_attention_heads as usize,
             transformer.head_dim as usize,
         );
-        let parts = sequence.parts as usize;
-        if !all_heads.is_multiple_of(parts) {
+        let (sequence, tensor) = (mesh.sequence, mesh.tensor);
+        let members = sequence.parts;
+        let shares = (members * tensor.parts) as usize;
+        if !all_heads.is_multiple_of(shares) {
             return Err(Error::new(format!(
-                "{all_heads} heads do not divide among a sequence split of {parts}"
+                "{all_heads} heads do not divide among a sequence split of {members} in a \
+                 tensor split of {}",
+                tensor.parts
             )));
         }
-        let heads = all_heads / parts;
+        let heads = all_heads / shares;
 
-        // An input projection's rows of this rank's heads, `[heads · head_dim, hidden]`.
-        let own = |name: &str| -> Result<Linear> {
-            let weights = weights.at(name);
-            if parts == 1 {
-                return Linear::new(weights, Parallel::None);
-            }
-            let first = sequence.index as usize * heads * head_dim;
-            let rows = first..first + heads * head_dim;
-            let weight = weights
-                .at("weight")
-                .select(&[(0, std::slice::from_ref(&rows))])?;
-            Ok(Linear::from_weight(weight, Parallel::None))
+        // A member's heads' rows of an input projection: its share of its tensor rank's heads,
+        // which lie together.
+        let member = |name: &str, index: u32| -> Result<Linear> {
+            let parallel = match shares {
+                1 => Parallel::None,
+                _ => Parallel::Column(Split {
+                    parts: shares as u32,
+                    index: tensor.index * members + index,
+                }),
+            };
+            Linear::new(weights.at(name), parallel)
         };
+        let reads = match config.vsa {
+            Some(_) => &INPUTS[..],
+            None => &INPUTS[..GATE],
+        };
+        let inputs = reads
+            .iter()
+            .map(|name| match (members, mesh.projection) {
+                (1, _) => Ok(vec![member(name, 0)?]),
+                (_, Projection::Gather) => Ok(vec![member(name, sequence.index)?]),
+                (_, Projection::Exchange) => (0..members)
+                    .map(|index| member(name, index))
+                    .collect::<Result<Vec<_>>>(),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let dtype = inputs[0][0].dtype();
 
-        let query = own("to_q")?;
         let mixer = match config.vsa {
             None => Mixer::Dense {
                 query_gain: weights.at("norm_q").at("weight").tensor(Parallel::None)?,
                 key_gain: weights.at("norm_k").at("weight").tensor(Parallel::None)?,
             },
-            Some(vsa) => Mixer::Sparse {
-                gate: own("to_gate_compress")?,
-                vsa: VsaAttention::new(
-                    &weights,
-                    Tiles {
-                        rows: vsa.tile_rows as usize,
-                        heads,
-                        head_dim,
-                        rotated: transformer.rotated() as usize,
-                    },
-                    transformer.qk_norm_eps,
-                    query.dtype(),
-                )?,
-            },
+            Some(vsa) => Mixer::Sparse(VsaAttention::new(
+                &weights,
+                Tiles {
+                    rows: vsa.tile_rows as usize,
+                    heads,
+                    head_dim,
+                    rotated: transformer.rotated() as usize,
+                },
+                transformer.qk_norm_eps,
+                dtype,
+            )?),
+        };
+        let output = match tensor.parts {
+            1 => Parallel::None,
+            _ => Parallel::Row(tensor),
         };
 
         Ok(Self {
-            query,
-            key: own("to_k")?,
-            value: own("to_v")?,
-            output: Linear::new(weights.at("to_out.0"), Parallel::None)?,
+            inputs,
+            output: Linear::new(weights.at("to_out.0"), output)?,
             mixer,
             heads,
             head_dim,
             sequence,
+            gather: mesh.gather,
+            projection: mesh.projection,
             eps: transformer.qk_norm_eps,
             scale: 1.0 / (transformer.head_dim as f32).sqrt(),
         })
@@ -155,42 +194,111 @@ impl Attention {
         rows.reshape(&[rows.len(), self.heads, self.head_dim])
     }
 
+    /// The members of the sequence axis.
+    fn members(&self) -> usize {
+        self.sequence.parts as usize
+    }
+
+    /// Under the gather projection, every member's `normalized` rows gathered in member order,
+    /// which the projections read; `None` when they read this rank's own rows.
+    fn gathered_rows(&self, normalized: &Tensor) -> Result<Option<Tensor>> {
+        match (self.members(), self.projection) {
+            (2.., Projection::Gather) => {
+                Ok(Some(gathered(normalized, Axis::Sequence, self.members())?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Input projection `index` of `rows` for every member's heads under the exchange
+    /// projection: one member's `[rows, heads · head_dim]` block after another, the send
+    /// buffer of the projection's exchange.
+    fn member_blocks(&self, index: usize, rows: &Tensor) -> Result<Tensor> {
+        let blocks = self.inputs[index]
+            .iter()
+            .map(|projection| projection.forward(rows))
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::concat(&blocks.iter().collect::<Vec<_>>(), 0)
+    }
+
+    /// Input projection `index` of `rows` ([`Self::gathered_rows`]) as this rank's heads of its group's
+    /// rows, `[group rows, heads · head_dim]`: under the exchange projection each member's
+    /// block of this rank's own rows, exchanged.
+    fn project(&self, index: usize, rows: &Tensor) -> Result<Tensor> {
+        match self.inputs[index].as_slice() {
+            [only] => only.forward(rows),
+            _ => exchanged(&self.member_blocks(index, rows)?, self.members()),
+        }
+    }
+
+    /// `attended`, this rank's heads of its group's rows, returned to each member's rows and
+    /// projected: this rank's `[rows, hidden]` update.
+    fn return_rows(&self, attended: &Tensor) -> Result<Tensor> {
+        let members = self.members();
+        if members == 1 {
+            return self.output.forward(attended);
+        }
+
+        // Block `j` of the attended rows goes to member `j`, and member `j`'s block of this
+        // member's rows comes back: the blocks side by side in member order are head order.
+        let &[total, width] = attended.shape().as_slice() else {
+            return Err(Error::new("attended rows are [rows, heads · head_dim]"));
+        };
+        let received = exchanged(attended, members)?;
+        let merged = self.merged(&received, total / members, width)?;
+        drop(received);
+        self.output.forward(&merged)
+    }
+
+    /// The members' blocks of `received`, each `[rows, width]` of one member's heads, set side by
+    /// side in member order, which is head order: `[rows, members · width]`.
+    fn merged(&self, received: &Tensor, rows: usize, width: usize) -> Result<Tensor> {
+        let members = self.members();
+
+        received
+            .reshape(&[members, rows, width])?
+            .permute(&[1, 0, 2])?
+            .reshape(&[rows, members * width])
+    }
+
+    /// The interval of a sequence of `rows` rows the rank's group holds, `(first, rows)`: the
+    /// whole sequence without a gather split.
+    fn interval(&self, rows: usize) -> (usize, usize) {
+        let own = rows / self.gather.parts as usize;
+        (self.gather.index as usize * own, own)
+    }
+
     /// Attends `normalized`, this rank's `[rows, hidden]`, and returns its `[rows, hidden]`
     /// update.
     ///
-    /// `cos` and `sin` are the whole sequence's rotary factors and `tables` its attention tables
-    /// on the device: the query and key offsets of the one sequence for a dense attention, each
-    /// tile's valid rows, its segment and each segment's kept tiles for a sparse one. `max_rows`
-    /// is the deployment's bound on a layout's rows.
+    /// `factors` are the whole sequence's rotary factors and `tables` its attention tables on
+    /// the device: the query and key offsets of the one sequence for a dense attention, each
+    /// tile's valid rows, its segment and each segment's kept tiles for a sparse one.
+    /// `max_rows` is the deployment's bound on a layout's rows. Under a gather split the
+    /// projections hold the group's interval of the sequence: its queries attend the whole
+    /// sequence's keys and values, gathered along the gather axis.
     fn forward(
         &self,
         normalized: &Tensor,
         factors: (&Tensor, &Tensor),
-        tables: (&[Tensor], usize),
-    ) -> Result<Tensor> {
-        if self.sequence.parts == 1 {
-            let attended = self.attend(normalized, factors, tables)?;
-            return self.output.forward(&attended);
-        }
-
-        // Every rank's rows of this rank's heads, then this rank's rows of every head.
-        let sequence = gathered(normalized, self.sequence)?;
-        let attended = self.attend(&sequence, factors, tables)?;
-        drop(sequence);
-        let returned = returned(&attended, self.sequence)?;
-        drop(attended);
-        self.output.forward(&returned)
-    }
-
-    /// The attention of this rank's heads over the whole sequence `normalized`, `[rows,
-    /// hidden]`: `[rows, heads · head_dim]` before the output projection.
-    fn attend(
-        &self,
-        normalized: &Tensor,
-        (cos, sin): (&Tensor, &Tensor),
         (tables, max_rows): (&[Tensor], usize),
     ) -> Result<Tensor> {
-        match &self.mixer {
+        let gathered_rows = self.gathered_rows(normalized)?;
+        let rows = gathered_rows.as_ref().unwrap_or(normalized);
+        let gathers = self.gather.parts > 1;
+        let interval = self.interval(factors.0.len());
+
+        // The group's own rows of the rotary factors.
+        let narrowed = match gathers {
+            true => Some((
+                factors.0.narrow(0, interval.0, interval.1)?.contiguous()?,
+                factors.1.narrow(0, interval.0, interval.1)?.contiguous()?,
+            )),
+            false => None,
+        };
+        let (cos, sin) = narrowed.as_ref().map_or(factors, |(cos, sin)| (cos, sin));
+
+        let attended = match &self.mixer {
             Mixer::Dense {
                 query_gain,
                 key_gain,
@@ -200,9 +308,10 @@ impl Attention {
                         "a dense attention reads the query and the key offsets",
                     ));
                 };
-                let mut query = self.headed(self.query.forward(normalized)?)?;
-                let mut key = self.headed(self.key.forward(normalized)?)?;
-                let value = self.headed(self.value.forward(normalized)?)?;
+                let mut query = self.headed(self.project(0, rows)?)?;
+                let mut key = self.headed(self.project(1, rows)?)?;
+                let value = self.headed(self.project(2, rows)?)?;
+                drop(gathered_rows);
 
                 call::<QkNormRope>(QkNormRopeArgs {
                     query: &mut query,
@@ -214,6 +323,19 @@ impl Attention {
                     eps: self.eps,
                     centred: false,
                 })?;
+
+                // Every interval's keys and values in sequence order, and the interval's own
+                // rows as the one sequence of queries.
+                let groups = self.gather.parts as usize;
+                let (key, value, own_queries) = match gathers {
+                    true => (
+                        gathered(&key, Axis::Gather, groups)?,
+                        gathered(&value, Axis::Gather, groups)?,
+                        Some(Tensor::host(&[0, interval.1 as u32], &[2])?.to_device(&query)?),
+                    ),
+                    false => (key, value, None),
+                };
+                let queries = own_queries.as_ref().unwrap_or(queries);
                 let attended = made(|out| {
                     call::<DenseAttentionVarlen>(DenseAttentionVarlenArgs {
                         query: &query,
@@ -230,64 +352,105 @@ impl Attention {
                 })?;
                 drop((query, key, value));
 
-                attended.flatten_from(1)
+                attended.flatten_from(1)?
             }
 
-            Mixer::Sparse { vsa, gate } => {
+            Mixer::Sparse(vsa) => {
                 let [sizes, segments, keep] = tables else {
                     return Err(Error::new(
                         "a sparse attention reads the tiles' sizes, their segments and the kept \
                          tiles",
                     ));
                 };
-                let query = self.query.forward(normalized)?;
-                let key = self.key.forward(normalized)?;
-                let value = self.value.forward(normalized)?;
-                let gate = gate.forward(normalized)?;
+                let query = self.project(0, rows)?;
+                let key = self.project(1, rows)?;
+                let value = self.project(2, rows)?;
+                let gate = self.project(GATE, rows)?;
+                drop(gathered_rows);
 
-                let (fine, compressed) = vsa.attend(
-                    (query, key, value),
-                    (cos, sin),
-                    (sizes, segments, keep),
-                    max_rows,
-                )?;
-                vsa.add_gated(fine, &compressed, &gate)
+                let (fine, compressed) = match gathers {
+                    false => vsa.attend(
+                        (query, key, value),
+                        (cos, sin),
+                        (sizes, segments, keep),
+                        max_rows,
+                    )?,
+                    true => vsa.attend_gathered(
+                        (query, key, value),
+                        (cos, sin),
+                        (sizes, segments, keep),
+                        (interval.0 / vsa.tile_rows(), self.gather.parts as usize),
+                        max_rows,
+                    )?,
+                };
+                vsa.add_gated(fine, &compressed, &gate)?
             }
-        }
+        };
+
+        self.return_rows(&attended)
     }
 }
 
-/// Every rank's `rows`, `[rows, width]` on each, in rank order: `[ranks · rows, width]`.
-pub(crate) fn gathered(rows: &Tensor, sequence: Split) -> Result<Tensor> {
-    let shape = rows.shape();
-    let mut whole = shape.clone();
-    whole[0] *= sequence.parts as usize;
+/// Every rank's `rows` along `axis` of `ranks` ranks, `[rows, ...]` on each, in rank order:
+/// `[ranks · rows, ...]`.
+pub(crate) fn gathered(rows: &Tensor, axis: Axis, ranks: usize) -> Result<Tensor> {
+    let mut whole = rows.shape();
+    whole[0] *= ranks;
 
     let mut gathered = Tensor::temporary(&whole, rows.dtype());
-    collective::all_gather(Axis::Sequence, rows, &mut gathered)?;
+    collective::all_gather(axis, rows, &mut gathered)?;
     Ok(gathered)
 }
 
-/// This rank's rows of every rank's heads from `attended`, `[ranks · rows, heads · head_dim]`
-/// of this rank's heads over the whole sequence: block `j` of its rows goes to rank `j` and rank
-/// `j`'s block of this rank's rows comes back, the blocks set side by side in rank order, which
-/// is head order: `[rows, ranks · heads · head_dim]`.
-fn returned(attended: &Tensor, sequence: Split) -> Result<Tensor> {
-    let parts = sequence.parts as usize;
-    let &[total, width] = attended.shape().as_slice() else {
-        return Err(Error::new("attended rows are [rows, heads · head_dim]"));
-    };
-    let rows = total / parts;
+/// The equal blocks of `send` exchanged with the `members` ranks of the sequence axis: block `j`
+/// goes to member `j`, and block `j` of the result is what member `j` sent here.
+fn exchanged(send: &Tensor, members: usize) -> Result<Tensor> {
+    let shape = send.shape();
+    let mut blocks = vec![members, shape[0] / members];
+    blocks.extend_from_slice(&shape[1..]);
 
-    let mut received = Tensor::temporary(&[parts, rows, width], attended.dtype());
-    collective::all_to_all(
-        Axis::Sequence,
-        &attended.reshape(&[parts, rows, width])?,
-        &mut received,
-    )?;
-    received
-        .permute(&[1, 0, 2])?
-        .reshape(&[rows, parts * width])
+    let mut received = Tensor::temporary(&blocks, send.dtype());
+    collective::all_to_all(Axis::Sequence, &send.reshape(&blocks)?, &mut received)?;
+    received.reshape(&shape)
+}
+
+/// The equal blocks of `send` started on their exchange with the ranks of the
+/// sequence axis, beside the forward: the tensor that receives them and the work in flight,
+/// which owns `send` and the received tensor until it is waited for.
+fn start_exchange(send: &Tensor) -> Result<(Tensor, Work)> {
+    let mut received = send.like();
+    let work = collective::start_all_to_all(Axis::Sequence, send, &mut received)?;
+    Ok((received, work))
+}
+
+/// The rows a sparse block's attended rows return to their owners in, as shares of a rank's
+/// rows: the first interval's transfer is the part of the return nothing hides, and the last
+/// interval's the part of the next block's input nothing hides, so the two ends are the small
+/// ones.
+const RETURN_SHARES: [usize; 4] = [1, 2, 2, 1];
+
+/// The rows of a kernel block of the composition that returns a sparse block's rows: an
+/// interval of the return ends on a multiple of them.
+const BLOCK_ROWS: usize = 16;
+
+/// The intervals `own` rows return in: [`RETURN_SHARES`] of them, each ending on a multiple of
+/// [`BLOCK_ROWS`] (or at the end), empty intervals dropped.
+fn return_intervals(own: usize) -> Vec<std::ops::Range<usize>> {
+    let total: usize = RETURN_SHARES.iter().sum();
+    let mut intervals = Vec::new();
+    let (mut first, mut reached) = (0, 0);
+    for share in RETURN_SHARES {
+        reached += share;
+        let end = (own * reached / total)
+            .next_multiple_of(BLOCK_ROWS)
+            .min(own);
+        if end == first {
+            continue;
+        }
+        intervals.push(first..end);
+        first = end;
+    }
+    intervals
 }
 
 /// One block of the stack.
@@ -296,34 +459,212 @@ struct Block {
     attention: Attention,
 }
 
+/// The whole sequence's normalized rows of the next block, which a sparse stack across a
+/// sequence split alone gathers while the block before computes: the sequence `[members ·
+/// own, hidden]`, and the gathers of its rows still travelling.
+struct Ahead {
+    sequence: Tensor,
+    arriving: Vec<Work>,
+}
+
+impl Block {
+    /// A sparse block across a sequence split alone: the attended rows return to their owners
+    /// interval by interval, and everything after the attention reads a row alone, so an
+    /// interval's output projection and feed-forward run while the later intervals travel.
+    ///
+    /// `table` and `rows` are the block's modulation and each row's modulation row. Under the
+    /// gather projection `ahead` holds the whole sequence's normalized rows of this block (this
+    /// rank's own block written, every gather of them started), and `next` the next block with
+    /// its modulation table: as each interval of this block's output is complete, the next
+    /// block's normalized rows of it are set into this rank's block of the sequence and start
+    /// travelling beside the rest of this block. Under the exchange projection each input
+    /// projection's blocks travel while the next one multiplies.
+    fn forward_exchanged(
+        &self,
+        (table, rows): (&Tensor, &Tensor),
+        hidden: &Tensor,
+        factors: (&Tensor, &Tensor),
+        (tables, max_rows): (&[Tensor], usize),
+        (ahead, next): (Option<&mut Ahead>, Option<(&Block, &Tensor)>),
+    ) -> Result<Tensor> {
+        let attention = &self.attention;
+        let Mixer::Sparse(vsa) = &attention.mixer else {
+            return Err(Error::new("a dense block returns its rows in one exchange"));
+        };
+        let [sizes, segments, keep] = tables else {
+            return Err(Error::new(
+                "a sparse attention reads the tiles' sizes, their segments and the kept tiles",
+            ));
+        };
+        let own = hidden.len();
+        let members = attention.members();
+        let rank = attention.sequence.index as usize;
+
+        // The rows the projections read: the whole sequence's, once every gather of them has
+        // arrived, or this rank's own under the exchange projection.
+        let own_input = match &ahead {
+            Some(_) => None,
+            None => Some(self.adaln.attention_input(table, rows, hidden)?),
+        };
+        let mut ahead = ahead;
+        let input = match (&mut ahead, &own_input) {
+            (Some(ahead), _) => {
+                for work in ahead.arriving.drain(..) {
+                    work.wait()?;
+                }
+                &ahead.sequence
+            }
+            (None, Some(own)) => own,
+            (None, None) => return Err(Error::new("a block reads no rows")),
+        };
+
+        // Under the exchange projection a projection's send buffer belongs to its exchange
+        // until it is waited for, so each is kept until then; the gate is projected last and
+        // travels beside the attention.
+        let mut sent = Vec::new();
+        let mut travelling: Option<Work> = None;
+        let mut projections = Vec::with_capacity(INPUTS.len());
+        for index in 0..INPUTS.len() {
+            if attention.projection == Projection::Gather {
+                projections.push(attention.project(index, input)?);
+                continue;
+            }
+
+            let send = attention.member_blocks(index, input)?;
+            let (received, work) = start_exchange(&send)?;
+            if let Some(previous) = travelling.replace(work) {
+                previous.wait()?;
+            }
+            sent.push(send);
+            projections.push(received);
+        }
+        drop(own_input);
+        let [query, key, value, gate]: [Tensor; 4] = projections
+            .try_into()
+            .map_err(|_| Error::new("a sparse block projects four inputs"))?;
+
+        let (fine, compressed) = vsa.attend(
+            (query, key, value),
+            factors,
+            (sizes, segments, keep),
+            max_rows,
+        )?;
+        if let Some(work) = travelling {
+            work.wait()?;
+        }
+        drop(sent);
+
+        // Every member's rows of this rank's heads leave in intervals of each owner's rows, one
+        // exchange after another. The composition folds one tile's compression into each kernel
+        // block of an owner's rows, so the intervals are whole blocks of rows the layout made
+        // whole blocks on every rank.
+        let intervals = return_intervals(own);
+        let mut returning = Vec::with_capacity(intervals.len());
+        for interval in intervals {
+            let payload = vsa.compose(&fine, &compressed, &gate, interval.clone(), members)?;
+            let (received, work) = start_exchange(&payload)?;
+            returning.push((interval, payload, received, work));
+        }
+        drop((fine, compressed, gate));
+
+        let width = attention.heads * attention.head_dim;
+        let mut outputs = Vec::with_capacity(returning.len());
+        for (interval, payload, received, work) in returning {
+            let (first, count) = (interval.start, interval.len());
+            work.wait()?;
+            drop(payload);
+            let update = attention
+                .output
+                .forward(&attention.merged(&received, count, width)?)?;
+            drop(received);
+
+            let interval_rows = rows.narrow(0, first, count)?;
+            let output = self.adaln.feed_forward(
+                table,
+                &interval_rows,
+                &hidden.narrow(0, first, count)?,
+                update,
+            )?;
+
+            // These rows are the next block's input, and its attention reads the whole
+            // sequence, so they leave now.
+            if let (Some(ahead), Some((next, next_table))) = (&mut ahead, next) {
+                let normalized = next
+                    .adaln
+                    .attention_input(next_table, &interval_rows, &output)?;
+                ahead
+                    .sequence
+                    .slice_set(&normalized, 0, own * rank + first)?;
+                let work = collective::start_gather_rows(
+                    Axis::Sequence,
+                    &mut ahead.sequence,
+                    own,
+                    interval,
+                )?;
+                ahead.arriving.push(work);
+            }
+            outputs.push(output);
+        }
+
+        Tensor::concat(&outputs.iter().collect::<Vec<_>>(), 0)
+    }
+}
+
 /// The network's stack with its input and output projections.
 pub(crate) struct Transformer {
     proj_in: Linear,
     audio_proj_in: Linear,
     rotary: Rotary,
+    /// This stage's blocks of the stack, the first of them the stack's block `first_block`.
     blocks: Vec<Block>,
+    first_block: usize,
+    /// The layer split: this rank's stage among the stack's.
+    layers: Split,
+    /// Whether the stack runs its sparse blocks across a sequence split alone, returning a
+    /// block's rows interval by interval ([`Block::forward_exchanged`]).
+    overlapped: bool,
     norm_out: AdaLnOut,
     proj_out: Linear,
     audio_proj_out: Linear,
     hidden: usize,
 }
 
+/// The blocks of a stack of `blocks` that stage `layers.index` of `layers.parts` holds, the
+/// earlier stages one block more when the stages do not divide the blocks.
+fn stage_blocks(blocks: usize, layers: Split) -> std::ops::Range<usize> {
+    let (stages, stage) = (layers.parts as usize, layers.index as usize);
+    let (share, extra) = (blocks / stages, blocks % stages);
+    let first = stage * share + stage.min(extra);
+    let count = share + usize::from(stage < extra);
+
+    first..first + count
+}
+
 impl Transformer {
-    /// The network at `weights` (the network's directory), as rank `sequence.index` of a
-    /// sequence split holds it.
+    /// The network at `weights` (the network's directory), as `mesh` places the rank: this
+    /// stage's blocks, each at its sequence and tensor place.
     pub(crate) fn new(
         config: &DenoiserConfig,
         weights: Weights<'_>,
-        sequence: Split,
+        mesh: &DeviceMesh,
     ) -> Result<Self> {
         let transformer = &config.transformer;
         let hidden = transformer.hidden_size as usize;
+        let layers = transformer.num_hidden_layers as usize;
+        if mesh.pipeline.parts as usize > layers {
+            return Err(Error::new(format!(
+                "a layer split of {} stages over a stack of {layers} blocks",
+                mesh.pipeline.parts
+            )));
+        }
+        let stage = stage_blocks(layers, mesh.pipeline);
 
         // The end projections are FP32 parameters at every precision: they touch the trajectory.
         let projection = |name: &str| -> Result<Linear> {
             Linear::biased(weights.at(name), Parallel::None)?.to_dtype(DType::F32)
         };
-        let blocks = (0..transformer.num_hidden_layers)
+        let blocks = stage
+            .clone()
             .map(|index| {
                 let block = weights.at("transformer_blocks").at(index);
                 Ok(Block {
@@ -331,9 +672,9 @@ impl Transformer {
                         &block,
                         hidden,
                         transformer.norm_eps,
-                        FeedForward::new(block.at("ff"), true)?,
+                        FeedForward::split(block.at("ff"), true, mesh.tensor)?,
                     )?,
-                    attention: Attention::new(config, block.at("attn"), sequence)?,
+                    attention: Attention::new(config, block.at("attn"), mesh)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -343,6 +684,13 @@ impl Transformer {
             audio_proj_in: projection("audio_proj_in")?,
             rotary: Rotary::repeated(transformer.rope_theta, transformer.rotated() as usize, 3)?,
             blocks,
+            first_block: stage.start,
+            layers: mesh.pipeline,
+            overlapped: config.vsa.is_some()
+                && mesh.sequence.parts > 1
+                && [mesh.gather, mesh.tensor, mesh.pipeline]
+                    .iter()
+                    .all(|split| split.parts == 1),
             norm_out: AdaLnOut::new(
                 weights.at("norm_out").at("norm"),
                 hidden,
@@ -403,6 +751,10 @@ impl Transformer {
     /// step's `entries`, each row at its modulation row `rows`; `factors` are the whole
     /// sequence's rotary factors, `tables` its attention tables and `max_rows` the deployment's
     /// bound on a layout's rows.
+    ///
+    /// Under a layer split the stages pass the rows on as one broadcast per stage, in stage
+    /// order: each stage's output is broadcast from it, so a stage holds its input once the
+    /// stage before broadcast, and every stage the last stage's output at the end.
     pub(crate) fn forward(
         &self,
         modulation: &Modulation,
@@ -411,14 +763,111 @@ impl Transformer {
         factors: (&Tensor, &Tensor),
         tables: (&[Tensor], usize),
     ) -> Result<Tensor> {
-        let groups = entries.len();
+        if self.overlapped {
+            return self.forward_exchanged(modulation, entries, (hidden, rows), factors, tables);
+        }
+        let (stages, stage) = (self.layers.parts, self.layers.index);
+        if stages == 1 {
+            return self.blocks(modulation, entries, (hidden, rows), factors, tables);
+        }
+
+        let mut held = hidden;
+        for root in 0..stages {
+            if root == stage {
+                held = self.blocks(modulation, entries, (held, rows), factors, tables)?;
+            }
+            held = collective::broadcast(Axis::Pipeline, &held, root as usize)?;
+        }
+        Ok(held)
+    }
+
+    /// Block `index`'s modulation at the step's `entries`: `[3 · groups, 6 · hidden]`.
+    fn modulation(
+        &self,
+        modulation: &Modulation,
+        index: usize,
+        entries: &Tensor,
+    ) -> Result<Tensor> {
+        modulation
+            .block(self.first_block + index)?
+            .take(entries, 0)?
+            .reshape(&[entries.len() * TAGS, AdaLnBlock::VECTORS * self.hidden])
+    }
+
+    /// The stack of sparse blocks across a sequence split alone ([`Block::forward_exchanged`]).
+    ///
+    /// Under the gather projection the whole sequence's normalized rows live across the blocks:
+    /// each block's are gathered while the block before it computes, and the first block's
+    /// before the stack starts.
+    fn forward_exchanged(
+        &self,
+        modulation: &Modulation,
+        entries: &Tensor,
+        (hidden, rows): (Tensor, &Tensor),
+        factors: (&Tensor, &Tensor),
+        tables: (&[Tensor], usize),
+    ) -> Result<Tensor> {
+        let Some(first) = self.blocks.first() else {
+            return Ok(hidden);
+        };
+        let attention = &first.attention;
+        let own = hidden.len();
+
+        let mut ahead = match attention.projection {
+            Projection::Gather => {
+                let table = self.modulation(modulation, 0, entries)?;
+                let normalized = first.adaln.attention_input(&table, rows, &hidden)?;
+
+                let mut whole = normalized.shape();
+                whole[0] *= attention.members();
+                let mut sequence = Tensor::temporary(&whole, normalized.dtype());
+                sequence.slice_set(&normalized, 0, own * attention.sequence.index as usize)?;
+                let work =
+                    collective::start_gather_rows(Axis::Sequence, &mut sequence, own, 0..own)?;
+
+                Some(Ahead {
+                    sequence,
+                    arriving: vec![work],
+                })
+            }
+            Projection::Exchange => None,
+        };
+
+        let mut hidden = hidden;
+        for (index, block) in self.blocks.iter().enumerate() {
+            let table = self.modulation(modulation, index, entries)?;
+
+            // The next block's rows are gathered ahead only under the gather projection.
+            let next_table = match (&ahead, self.blocks.get(index + 1)) {
+                (Some(_), Some(_)) => Some(self.modulation(modulation, index + 1, entries)?),
+                _ => None,
+            };
+            let next = self.blocks.get(index + 1).zip(next_table.as_ref());
+
+            hidden = block.forward_exchanged(
+                (&table, rows),
+                &hidden,
+                factors,
+                tables,
+                (ahead.as_mut(), next),
+            )?;
+        }
+        Ok(hidden)
+    }
+
+    /// This stage's blocks over `hidden`, as [`Self::forward`] states.
+    fn blocks(
+        &self,
+        modulation: &Modulation,
+        entries: &Tensor,
+        (hidden, rows): (Tensor, &Tensor),
+        factors: (&Tensor, &Tensor),
+        tables: (&[Tensor], usize),
+    ) -> Result<Tensor> {
         let mut hidden = hidden;
 
         for (index, block) in self.blocks.iter().enumerate() {
-            let table = modulation
-                .block(index)?
-                .take(entries, 0)?
-                .reshape(&[groups * TAGS, AdaLnBlock::VECTORS * self.hidden])?;
+            let table = self.modulation(modulation, index, entries)?;
 
             let normalized = block.adaln.attention_input(&table, rows, &hidden)?;
             let update = block.attention.forward(&normalized, factors, tables)?;
