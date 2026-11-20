@@ -44,7 +44,7 @@ environment() {
 
 # Whether a daemon of the deployment serves on host $1.
 serving() {
-  ssh -n "$1" "pgrep -f '^$BIN serve .*/tools/cases/layers/packages' > /dev/null"
+  ssh -n "$1" "pgrep -f '^$BIN serve .*/tools/cases/layers/' > /dev/null"
 }
 
 # Whether the package lists host $1.
@@ -85,7 +85,7 @@ for argument in "$@"; do
 done
 if [ $start = 1 ]; then
   for h in "$host" "$PEER"; do
-    ssh -n "$h" "pkill -TERM -f '^$BIN serve .*/tools/cases/layers/packages'; sleep 5; \
+    ssh -n "$h" "pkill -TERM -f '^$BIN serve .*/tools/cases/layers/'; sleep 5; \
       for p in \$(pgrep -f 'uniserve|/proc/self/exe'); do grep -qaF $WORK/state /proc/\$p/environ 2>/dev/null && kill -9 \$p; done; true"
   done
 fi
