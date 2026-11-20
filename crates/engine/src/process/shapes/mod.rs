@@ -13,6 +13,7 @@
 //! generation of other options switches every scheduler to its bounds and a rollback back to
 //! the serving ones (`crate::process::generation`); the control thread's copy follows each.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -20,8 +21,7 @@ use proto::config::{EngineConfig, SchedulerConfig};
 use proto::request::GenerationLimits;
 use storage::runtime::GroupId;
 
-use super::ranks::rank::graph_buckets;
-use super::start::{lowered, step_budget};
+use super::ranks::graph_buckets;
 use crate::batch::capacity::variants;
 use crate::batch::{Capacity, Phase, Shape};
 use crate::runner::GraphOptions;
@@ -204,6 +204,79 @@ fn batched(bucket: &crate::runner::buckets::Bucket) -> bool {
     Phase::ALL
         .iter()
         .any(|phase| variants(*phase).contains(&bucket.variant))
+}
+
+/// The tokens one scheduling step holds (`SchedulerConfig::max_num_batched_tokens`, SD §7.1): the
+/// deployment's `max_num_batched_tokens`; when it states none, what the workers' captured buckets
+/// bounds a step to, the widest prefill bucket of `ceilings`; and the longest sequence only when
+/// no group captured a prefill bucket. A scheduler budgets each step by the step values it
+/// reads, and by this figure where they state no token budget (`scheduler::Budget`).
+pub(crate) fn step_budget(config: &EngineConfig, ceilings: &Ceilings) -> usize {
+    // A deployment that captured no prefill bucket (a media pipeline) admits its longest
+    // sequence in one step.
+    let captured = match ceilings.tokens {
+        u32::MAX => usize::try_from(config.model.max_model_len).unwrap_or(usize::MAX),
+        tokens => usize::try_from(tokens).unwrap_or(usize::MAX),
+    };
+    config
+        .max_num_batched_tokens
+        .map_or(captured, NonZeroUsize::get)
+        .max(1)
+}
+
+/// `configured`, the generation limits a launch states, lowered to what the worker groups of
+/// `capacities`, whose captured buckets bound `ceilings`, were sized for: the limits the engine
+/// checks requests against and reports to its daemon.
+///
+/// An image encoding of a kind no group computes (`VisionEncode`, `LatentEncode`) has no
+/// capacity: its grid tokens and feature bytes are zero, and so are the encoder cache's entries
+/// when no group encodes at all. An encoding a group computes is written whole by one prefill
+/// into the cache, so its grid takes at most the tokens a step's budget holds, and its features
+/// the bytes of that many tokens of the widest row a group of that kind writes
+/// (`Capacity::feature_bytes`).
+pub(crate) fn lowered(
+    configured: GenerationLimits,
+    capacities: &[(GroupId, Capacity)],
+    ceilings: &Ceilings,
+) -> GenerationLimits {
+    let mut limits = configured;
+    let tokens = ceilings.tokens;
+
+    // The grid tokens and the feature bytes a group of the kind that computes `phase` holds;
+    // nothing when no group does.
+    let held = |phase: Phase, grid: u32, bytes: u64| -> (u32, u64) {
+        let rows = capacities
+            .iter()
+            .map(|(_, capacity)| capacity)
+            .filter(|capacity| capacity.serves(phase))
+            .map(|capacity| u64::from(capacity.feature_bytes))
+            .max();
+        match rows {
+            Some(row) => {
+                let grid = grid.min(tokens);
+                (grid, bytes.min(u64::from(grid).saturating_mul(row)))
+            }
+            None => (0, 0),
+        }
+    };
+    (limits.max_vit_grid_tokens, limits.max_vision_feature_bytes) = held(
+        Phase::VisionEncode,
+        limits.max_vit_grid_tokens,
+        limits.max_vision_feature_bytes,
+    );
+    (limits.max_vae_grid_tokens, limits.max_latent_feature_bytes) = held(
+        Phase::LatentEncode,
+        limits.max_vae_grid_tokens,
+        limits.max_latent_feature_bytes,
+    );
+
+    let encodes = capacities.iter().any(|(_, capacity)| {
+        capacity.serves(Phase::VisionEncode) || capacity.serves(Phase::LatentEncode)
+    });
+    if !encodes {
+        limits.encoder_cache_entries = 0;
+    }
+    limits
 }
 
 #[cfg(test)]

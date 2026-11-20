@@ -142,7 +142,7 @@ pub trait CausalLm {
         windows: &Tensor,
         firsts: &Tensor,
     ) -> Result<(Tensor, Tensor)> {
-        crate::runner::causal_lm::speculation::accept(chosen, drafts, windows, firsts)
+        accept(chosen, drafts, windows, firsts)
     }
 
     /// Runs every expert layer of one step with no tokens of this rank's own.
@@ -431,4 +431,45 @@ impl Images {
             &tensor::Device::Cpu,
         )?)
     }
+}
+
+/// The agreed length of each verification and the token that ends its accepted prefix:
+/// `(agreed, last)`, both `[rows]` U32 (module documentation).
+///
+/// - `chosen`: `[tokens]` U32, the token sampled at each token of the batch;
+/// - `drafts`: `[tokens]` U32, the draft each sample is compared with, [`NO_SLOT`] for the
+///   last token of a row and for a token no row holds;
+/// - `windows`: `[rows, drafts + 1]` U32, the token of each row at each offset, the row's last
+///   token past its end, and [`NO_SLOT`] for a row the batch does not hold;
+/// - `firsts`: `[rows]` U32, each row's first token.
+///
+/// Every operation is one between tensors, so the same launches serve any batch of the
+/// bucket.
+///
+/// This is the base's kernel of the `accept` operator (`uniserve::speculative::Accept`), which a
+/// model package's deployment may replace ([`crate::runner::model::CausalLm::accept`]).
+///
+/// # Errors
+///
+/// Columns of another shape or element type.
+pub(crate) fn accept(
+    chosen: &Tensor,
+    drafts: &Tensor,
+    windows: &Tensor,
+    firsts: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let (rows, width) = windows.dims2()?;
+
+    // One where a token's sample is the draft after it. A row's last token names no draft,
+    // and a gather through `NO_SLOT` reads zero, so every row's run ends in a zero.
+    let agrees = chosen.eq(drafts)?;
+    let run = agrees
+        .index_select(&windows.flatten_all()?, 0)?
+        .reshape((rows, width))?;
+
+    // The first offset whose sample is not its draft: every draft before it agreed.
+    let agreed = run.argmin(1)?;
+    let last = firsts.add(&agreed)?;
+
+    Ok((agreed, last))
 }

@@ -11,8 +11,21 @@ use proto::report::SchedulerStats;
 use proto::request::RequestId;
 use proto::request::wire::{self, from_engine};
 
-use super::MainProcess;
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context as _, Result};
+use crossbeam_channel::Sender;
+use proto::config::Tuning;
+use service::Connection;
+
 use super::lifecycle::{self, Lifecycle};
+use super::{Completed, Job, MainProcess, daemon, epoch, generation, operations, shapes};
+use crate::executor::messages::{RankOperation, RankReports};
+use crate::memory::client::StorageClient;
+use crate::process::binding::WeightsUpdated;
+use crate::scheduler::Message;
 
 impl MainProcess {
     /// States the lifecycle state the engine is in on every live front, `described` with what it
@@ -318,6 +331,504 @@ impl MainProcess {
             self.send(front, kind.clone(), None);
         }
     }
+}
+
+impl MainProcess {
+    /// Runs `operation`, an operation the daemon commands on every rank, beside the batches, and
+    /// responds command `id` of front `front` with every rank's reports; an operation the command
+    /// could not state is refused, and so is one while the engine starts.
+    pub(super) fn on_ranks(
+        &mut self,
+        front: usize,
+        id: u64,
+        operation: std::result::Result<RankOperation, String>,
+    ) {
+        let operation = match operation {
+            Ok(operation) => operation,
+            Err(refusal) => return self.operated(front, id, Err(anyhow::anyhow!(refusal))),
+        };
+        let Some(binding) = self
+            .engine
+            .as_ref()
+            .map(|engine| Arc::clone(&engine.binding))
+        else {
+            return self.operated(front, id, Err(starting()));
+        };
+        self.work(Box::new(move || {
+            let reports = operations::on_ranks(&binding, &operation).map(rank_reports);
+            Completed::Operated {
+                front,
+                id,
+                result: reports,
+            }
+        }));
+    }
+
+    /// `ReadSpans`: one page of every process's spans, this one's and its peers', that ended at
+    /// or after `since` (`service::span::page`), with the epoch that qualifies their batch ids.
+    /// Each process names its own spans and leaves out those that ended before `since`; the page
+    /// holds the earliest ends of all of them within `proto::SPAN_PAGE_BYTES`, so no response
+    /// exceeds what a message of the request interface takes, and states where the next starts.
+    pub(super) fn read_spans(&mut self, front: usize, id: u64, since: u64) {
+        let Some(binding) = self
+            .engine
+            .as_ref()
+            .map(|engine| Arc::clone(&engine.binding))
+        else {
+            return self.operated(front, id, Err(starting()));
+        };
+        let epoch = self.launch.epoch;
+        self.work(Box::new(move || {
+            let read = operations::on_ranks(&binding, &RankOperation::ReadSpans { since })
+                .and_then(|reports| {
+                    let RankReports::Spans(processes) = reports else {
+                        anyhow::bail!(
+                            "the processes responded to a read of their spans with {reports:?}"
+                        );
+                    };
+                    let spans = processes.into_iter().flatten().collect();
+                    let (spans, next) = service::span::page(spans, since, proto::SPAN_PAGE_BYTES)?;
+                    Ok(Some(wire::operated::Reports::Spans(wire::Spans {
+                        spans,
+                        epoch,
+                        next,
+                    })))
+                });
+            Completed::Operated {
+                front,
+                id,
+                result: read,
+            }
+        }));
+    }
+
+    /// What a job that changes the KV planes' segments reads: each scheduler's inbox, the head of
+    /// the session, which states each change of them, and the weight binding.
+    ///
+    /// # Errors
+    ///
+    /// While the engine starts, or for an engine that holds no session head of its own.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the three parts a segment job takes, each its own owner's type"
+    )]
+    pub(super) fn segment_parts(
+        &self,
+    ) -> Result<(
+        Vec<Sender<Message>>,
+        Arc<Mutex<StorageClient>>,
+        Arc<crate::process::binding::WeightBinding>,
+    )> {
+        let engine = self.engine.as_ref().ok_or_else(starting)?;
+        let head = engine.head.clone().context(
+            "this engine holds no session with a Storage Server of its own, whose segments an \
+             operation would change",
+        )?;
+        Ok((engine.inboxes(), head, Arc::clone(&engine.binding)))
+    }
+
+    /// Responds to the engine command `id` of front `front` with `Hooked`: each rank's result, or why
+    /// the command failed.
+    pub(super) fn operated(
+        &mut self,
+        front: usize,
+        id: u64,
+        reports: Result<Option<wire::operated::Reports>>,
+    ) {
+        let operated = match reports {
+            Ok(reports) => wire::Operated {
+                id,
+                error: String::new(),
+                reports,
+            },
+            Err(error) => wire::Operated {
+                id,
+                error: format!("{error:#}"),
+                reports: None,
+            },
+        };
+        // A response too long for a message is refused at the sender and the connection carries
+        // the next frame, so the daemon is told why instead of waiting for it.
+        let Some(Some(connection)) = self.fronts.get_mut(front) else {
+            return;
+        };
+        let sent = daemon::send(connection, from_engine::Kind::Operated(operated), None);
+        let refused = match sent {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => error,
+            Err(error) => {
+                tracing::warn!(%error, front, "writing to a daemon front failed");
+                return;
+            }
+        };
+        let operated = wire::Operated {
+            id,
+            error: format!("the response cannot be sent: {refused}"),
+            reports: None,
+        };
+        self.send(front, from_engine::Kind::Operated(operated), None);
+    }
+
+    /// `Tune`: the step values of a configuration revision. Every peer holds them before any
+    /// scheduler of this process reads them, so a batch that names their revision reaches no
+    /// rank that lacks them: they are relayed to the peers first, on a thread of their own, and
+    /// then stored as the snapshot the schedulers share, which a step that runs does not see.
+    /// The control threads take what they read themselves at their next turn
+    /// ([`MainProcess::retune`]).
+    pub(super) fn tune(&mut self, front: usize, tune: &proto::request::wire::Tune) {
+        let ((binding, snapshot), tuning) = match (self.engine.as_ref(), Tuning::of_command(tune)) {
+            (None, _) => return self.operated(front, tune.id, Err(starting())),
+            (_, None) => {
+                return self.operated(front, tune.id, Err(anyhow::anyhow!("a step of no call")));
+            }
+            (Some(engine), Some(tuning)) => (
+                (Arc::clone(&engine.binding), Arc::clone(&engine.tuning)),
+                tuning,
+            ),
+        };
+        let id = tune.id;
+        self.work(Box::new(move || {
+            let relayed = binding
+                .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
+                .map(|_| {
+                    snapshot.store(Arc::new(tuning));
+                    None
+                })
+                .map_err(anyhow::Error::from);
+            Completed::Operated {
+                front,
+                id,
+                result: relayed,
+            }
+        }));
+    }
+
+    /// `MeasureRoom`: what a generation update that captures the graphs again (`recapture`) or
+    /// of the command's graph options would take on every rank's device beside the serving
+    /// graphs, measured on a thread of its own ([`generation::room`]); nothing is loaded.
+    pub(super) fn measure_room(
+        &mut self,
+        front: usize,
+        measure: proto::request::wire::MeasureRoom,
+    ) {
+        let Some(engine) = self.engine.as_ref() else {
+            return self.operated(front, measure.id, Err(starting()));
+        };
+        let workers = engine.workers.clone();
+        let binding = Arc::clone(&engine.binding);
+        let (id, recapture) = (measure.id, measure.recapture);
+        let stated = measure
+            .graphs
+            .map(proto::config::GraphOptions::try_from)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("the generation's graph options: {error}"));
+        let options = stated.and_then(|stated| match stated {
+            Some(stated) if stated != self.options => {
+                let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
+                // A generation whose package's probes attach to other device functions captures every
+                // graph again, with the stamps moved.
+                let recapture = crate::probes::device(stated.package.as_ref())
+                    != crate::probes::device(self.options.package.as_ref());
+                let compared = compared(&self.options, &stated, &self.launch.engine_config)
+                    .map_err(anyhow::Error::msg)?;
+                Ok(Some(generation::Options {
+                    stated,
+                    runners,
+                    recapture,
+                    compared,
+                }))
+            }
+            _ => Ok(None),
+        });
+        let options = match options {
+            Ok(options) => options,
+            Err(error) => return self.operated(front, id, Err(error)),
+        };
+        self.work(Box::new(move || {
+            let rooms =
+                generation::room(&workers, &binding, (recapture, options.as_ref())).map(|rooms| {
+                    let devices = rooms
+                        .into_iter()
+                        .map(|room| wire::DeviceRoom {
+                            gpu: room.gpu.to_vec(),
+                            extra: room.extra,
+                            room: room.room,
+                            kv_units: room.kv_units,
+                        })
+                        .collect();
+                    Some(wire::operated::Reports::Rooms(wire::Rooms { devices }))
+                });
+            Completed::Operated {
+                front,
+                id,
+                result: rooms,
+            }
+        }));
+    }
+
+    /// An attach ended: the daemon at `address` is a further front, told what this engine is.
+    pub(super) fn attached(&mut self, address: &str, attached: Result<(Connection, NonZeroU32)>) {
+        let (connection, window) = match attached {
+            Ok(attached) => attached,
+            Err(error) => {
+                // A failed hot restart, not this engine's end: the fronts it has serve on.
+                tracing::warn!(daemon = address, error = %format!("{error:#}"), "an attach failed");
+                return;
+            }
+        };
+        let front = self.fronts.len();
+        let started = connection
+            .writer()
+            .map_err(anyhow::Error::from)
+            .and_then(|writer| {
+                daemon::read_requests(front, connection, self.inbox.0.clone())?;
+                Ok(writer)
+            });
+        match started {
+            Ok(writer) => {
+                self.fronts.push(Some(writer));
+                self.windows.push(window);
+            }
+            Err(error) => {
+                tracing::warn!(daemon = address, error = %format!("{error:#}"), "an attach failed");
+                return;
+            }
+        }
+        let state = wire::State {
+            state: self.lifecycle.state() as i32,
+            info: self.announced.clone(),
+            error: String::new(),
+        };
+        self.send(front, from_engine::Kind::State(state), None);
+        tracing::info!(daemon = address, front, "a daemon attached to this engine");
+    }
+
+    /// `ResizeCache`: a sleep, a wake, a growth or room made in the devices' quotas, each on the
+    /// operations thread, responded with `Hooked`.
+    pub(super) fn resize_cache(&mut self, front: usize, resize: &wire::ResizeCache) {
+        let id = resize.id;
+        let change = wire::CacheChange::try_from(resize.change);
+        if matches!(
+            change,
+            Ok(wire::CacheChange::Sleep | wire::CacheChange::Wake)
+        ) && let Some(refusal) = self.lifecycle.boundary_refusal()
+        {
+            return self.operated(front, id, Err(anyhow::anyhow!(refusal)));
+        }
+        let (schedulers, head, binding) = match self.segment_parts() {
+            Ok(parts) => parts,
+            Err(error) => return self.operated(front, id, Err(error)),
+        };
+
+        // A change of the cache reports nothing beyond its success.
+        let job: Job = match change {
+            Ok(wire::CacheChange::Sleep) => Box::new(move || {
+                let slept = operations::sleep(&schedulers, &head, &binding);
+                Completed::Operated {
+                    front,
+                    id,
+                    result: slept.map(|()| None),
+                }
+            }),
+            Ok(wire::CacheChange::Wake) => Box::new(move || {
+                let woken = operations::wake(&schedulers, &head, &binding);
+                Completed::Operated {
+                    front,
+                    id,
+                    result: woken.map(|_| None),
+                }
+            }),
+            Ok(wire::CacheChange::Grow) => Box::new(move || {
+                let grown = epoch::grow(&schedulers, &head, &binding);
+                Completed::Operated {
+                    front,
+                    id,
+                    result: grown.map(|_| None),
+                }
+            }),
+            Ok(wire::CacheChange::MakeRoom) => {
+                let room = resize.room_bytes;
+                let devices = match device_bytes(&resize.device_bytes) {
+                    Ok(devices) => devices,
+                    Err(error) => return self.operated(front, id, Err(error)),
+                };
+                Box::new(move || {
+                    let made =
+                        operations::make_room(&schedulers, &head, &binding, room, &devices, false);
+                    Completed::Operated {
+                        front,
+                        id,
+                        result: made.map(|()| None),
+                    }
+                })
+            }
+            Ok(wire::CacheChange::Fraction) => {
+                let (config, fractions) = match lowered_shares(&self.launch.engine_config, resize) {
+                    Ok(lowered) => lowered,
+                    Err(error) => return self.operated(front, id, Err(error)),
+                };
+                Box::new(move || {
+                    let lowered =
+                        operations::lower_fractions(&schedulers, &head, &binding, &fractions);
+                    Completed::FractionsLowered {
+                        front,
+                        id,
+                        config: Box::new(config),
+                        result: lowered,
+                    }
+                })
+            }
+            Ok(wire::CacheChange::Unspecified) | Err(_) => {
+                let error = anyhow::anyhow!("a cache change that states no change");
+                return self.operated(front, id, Err(error));
+            }
+        };
+        self.serial(job);
+    }
+}
+
+/// The engine configuration `resize` lowers the shares of the GPUs of, and every deployment
+/// rank's share of its GPU under it, by the rank's number (`WorkerGroupConfig::device_fraction`):
+/// the deployment's `mem_fraction_static` and each group's own share the command states.
+///
+/// # Errors
+///
+/// A share that is no fraction of a GPU, or a rank the configuration's groups do not place.
+pub(super) fn lowered_shares(
+    config: &proto::config::EngineConfig,
+    resize: &wire::ResizeCache,
+) -> Result<(proto::config::EngineConfig, BTreeMap<u32, f64>)> {
+    let share = |fraction: f64| fraction.is_finite() && fraction > 0.0 && fraction <= 1.0;
+    anyhow::ensure!(
+        share(resize.deployment_fraction) && resize.group_fractions.values().copied().all(share),
+        "the shares of the GPUs must be fractions in (0, 1]"
+    );
+    let mut lowered = config.clone();
+    lowered.mem_fraction_static = resize.deployment_fraction;
+    for group in &mut lowered.parallel.worker_groups {
+        if let Some(&fraction) = resize.group_fractions.get(group.id.0.as_str()) {
+            group.mem_fraction_static = Some(fraction);
+        }
+    }
+    let groups = &lowered.parallel.worker_groups;
+    let ranks: usize = groups.iter().map(|group| group.ranks.len()).sum();
+    let mut fractions = BTreeMap::new();
+    for rank in 0..ranks {
+        let (group, position) = proto::config::WorkerGroupConfig::place_rank(groups, rank)
+            .with_context(|| format!("the deployment's worker groups place no rank {rank}"))?;
+        let placed = &groups[group].ranks[position];
+        let fraction = proto::config::WorkerGroupConfig::device_fraction(
+            groups,
+            placed,
+            lowered.mem_fraction_static,
+        );
+        fractions.insert(u32::try_from(rank)?, fraction);
+    }
+    Ok((lowered, fractions))
+}
+
+/// Why an operation is refused while the engine starts.
+pub(super) fn starting() -> anyhow::Error {
+    anyhow::anyhow!("the engine is starting and holds nothing to operate on yet")
+}
+
+/// Each rank's report of an expert commit, as an `Operated` response states them.
+pub(super) fn weight_reports(reports: Vec<WeightsUpdated>) -> wire::operated::Reports {
+    wire::operated::Reports::WeightReports(wire::WeightReports {
+        ranks: reports
+            .into_iter()
+            .map(|report| wire::WeightReport {
+                group: report.group,
+                rank: report.rank,
+                moved: report.moved as u64,
+            })
+            .collect(),
+    })
+}
+
+/// Every rank's reports of an operation the daemon commands on every rank, as an `Operated`
+/// response states them: none for an operation that reports nothing.
+fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
+    use wire::operated::Reports;
+
+    Some(match reports {
+        RankReports::None => return None,
+        RankReports::ExpertAllocations(ranks) => {
+            Reports::ExpertAllocations(wire::ExpertAllocations {
+                ranks: ranks
+                    .into_iter()
+                    .map(|allocation| wire::ExpertAllocation {
+                        order: allocation
+                            .orders
+                            .into_iter()
+                            .map(|(module, experts)| (module, wire::ExpertOrder { experts }))
+                            .collect(),
+                        gpu: allocation.gpu.to_vec(),
+                        bytes: allocation.bytes,
+                    })
+                    .collect(),
+            })
+        }
+        RankReports::Adapters(ranks) => Reports::AdapterReports(wire::AdapterReports {
+            ranks: ranks
+                .into_iter()
+                .map(|report| wire::AdapterReport {
+                    slot: report.slot,
+                    tensors: report.tensors,
+                })
+                .collect(),
+        }),
+        // A read of the spans responds with its own message ([`Main::read_spans`]).
+        RankReports::Spans(_) => return None,
+    })
+}
+
+/// The bytes a `MakeRoom` states for each GPU it names, by the GPU's identity.
+///
+/// # Errors
+///
+/// An identity that is not the sixteen bytes of a GPU's UUID.
+pub(super) fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8; 16], u64>> {
+    devices
+        .iter()
+        .map(|device| {
+            let gpu: [u8; 16] = device.gpu.as_slice().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "a GPU's identity is 16 bytes, and a room names one of {}",
+                    device.gpu.len()
+                )
+            })?;
+            Ok((gpu, device.bytes))
+        })
+        .collect()
+}
+
+/// The functions a generation of the graph options `stated` changes against the serving ones,
+/// `serving`: when the deployment module changed, every path either module registers a kernel at.
+/// A path the new module registers is computed by its kernel and compared with what the serving
+/// side computes the call with (the serving module's kernel covering the call, else the base's);
+/// a path only the serving module registers is computed by the base's kernel on the new side and
+/// compared with the serving module's. The second value is the deployment's tolerance of their
+/// difference (`worker_config.compare_tolerance`).
+///
+/// # Errors
+///
+/// A deployment module that does not build or whose `main` fails.
+pub(super) fn compared(
+    serving: &proto::config::GraphOptions,
+    stated: &proto::config::GraphOptions,
+    config: &proto::config::EngineConfig,
+) -> std::result::Result<(Vec<String>, f32), String> {
+    if serving.package == stated.package {
+        return Ok((Vec::new(), 0.0));
+    }
+    let paths = |package| crate::package::kernels(package).map_err(|error| error.to_string());
+    let mut changed = paths(stated.package.as_ref())?;
+    changed.extend(paths(serving.package.as_ref())?);
+    Ok((
+        changed.into_iter().collect(),
+        config.worker.compare_tolerance,
+    ))
 }
 
 #[cfg(test)]

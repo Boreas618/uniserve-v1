@@ -1,0 +1,1400 @@
+//! The weight binding of a serving epoch: the operations thread's changes to what its ranks hold
+//! on their devices inside the epoch. A redistribution of the routed experts is copied beside the
+//! serving batches and bound at a batch boundary in place of the stacks it replaces; the KV
+//! planes' segments, the graph pools, LoRA adapters and the process's reservation in its GPUs'
+//! quotas change through the same ranks.
+//!
+//! Every change reaches a device as a control operation of the rank's worker
+//! ([`Worker::control`]), which runs between the jobs submitted before and after it, once the
+//! device has passed everything the runners issued: nothing but the worker's thread issues on
+//! the device, and no job in flight shares a mapping change. An operation is passed to every
+//! rank before any is waited for, so the devices perform it at once, and it returns once every
+//! rank's has ended.
+//!
+//! The work comes in three kinds, which differ in who may run them when:
+//!
+//! - **At a batch boundary**: binding a redistribution's weights in place
+//!   ([`WeightBinding::commit_experts`]), suspending and restoring the graph pools, releasing and
+//!   creating the KV planes' segments. A control
+//!   operation is ordered against its own worker's jobs only, so the engine first pauses the
+//!   schedulers whose batches read what changes: every rank of a group then changes between the
+//!   same two batches.
+//! - **Beside the serving batches**: copying another arrangement of the routed experts
+//!   ([`WeightBinding::prepare_experts`], [`WeightBinding::start_experts`]), published at the
+//!   Storage Server while requests go on; LoRA adapters.
+//! - **The quota**: what the process holds on each device beside its pools and the Storage
+//!   Server's storages, reserved in the GPU's quota ([`WeightBinding::reserve_serving`]).
+//!
+//! A weight is never written after it is published, by anyone. A commit changes which published
+//! allocation an address maps: the graphs captured over that address stay valid, the mapping
+//! stays read-only, and the allocation is the one a relaunch on the new expert order finds under
+//! its own key.
+//!
+//! ## The KV planes' memory
+//!
+//! The buffer pool's tables say which units of a region's memory space a request holds; the
+//! memory behind the units is the ranks' segments of the KV planes, which each rank creates in
+//! its own context (`specs/buffer-pool.md` §14.1). Memory changes by whole segments, around the
+//! tables' changes, and the head of the epoch's session states each change to the Storage Server,
+//! since only the head knows when every rank that maps a region has made it. A region's ranks are
+//! those of the worker groups that state it, which the segment operations name. The weight
+//! binding is the ranks' side of each sequence:
+//!
+//! 1. **Release from segment `k` on**, for a region of another layout to grow into the memory:
+//!    the schedulers `Resize` their regions below the first unit of segment `k`; the head sends
+//!    `Withdraw` for each segment from `k` on, which takes its units out of the space's free
+//!    ranges; then [`WeightBinding::release_segments`]: every rank of the region unmaps them and
+//!    ends its retention, and the GPU's quota usage drops with the last rank. A start whose ranks
+//!    are warm releases so the tail segments its quotas no longer hold beside the warm processes,
+//!    as many as [`WeightBinding::warm_segments`] leaves, before its regions hold any unit.
+//! 2. **Create given-back segments**, for a region to grow past the space's free ranges, as many
+//!    as [`WeightBinding::fitting_segments`] finds room for: [`WeightBinding::create_segments`]:
+//!    every rank of the region creates them again at their addresses and resets their units; the
+//!    head sends `Grant` for each segment the ranks hold now beyond those the space held; then
+//!    the schedulers `Resize` their regions into them.
+//! 3. **Sleep**: the schedulers detach every owner and `Resize` every device region to nothing,
+//!    having stored what the write policy keeps; the head withdraws every segment;
+//!    [`WeightBinding::sleep`] releases them all and suspends the graph pools.
+//! 4. **Wake**: [`WeightBinding::restore_graphs`] restores the graph pools; then, as a grow, every
+//!    rank of a region creates the segments it gave back that its quota holds beside its warm
+//!    process, which its start reserved, and the head grants them; the schedulers grow their
+//!    regions.
+//!
+//! Each returns its ranks' segment tables ([`crate::memory::cache::info::CacheTable`]), whose
+//! segment `i` holds the units from the sum of the units of the segments before it. An epoch switch
+//! changes no plane: two epochs of one layout name the same regions and map the same segments, and
+//! nothing of the cache is passed on or adopted (`specs/updates.md` §3.4).
+//!
+//! ## Ranks on other hosts
+//!
+//! A worker group may have ranks in the epoch's other main processes (`crate::executor::peers`).
+//! The scheduler node's binding holds the links to them, each with the groups it holds ranks of,
+//! and every operation that acts on ranks acts on theirs too: it hands the operation to this
+//! process's ranks and sends it to each link that holds a rank it names
+//! ([`DataOperation`]), which the peer runs on its own binding, then awaits every part and joins
+//! the values. Segment tables are listed in rank order and must agree where the ranks create
+//! segments; rooms are listed, and the segments that fit are the smallest over every rank;
+//! reports and results are listed in rank order. A boundary operation is ordered against the
+//! group's batches as this process's is: the schedulers are paused, and no batch travels to a
+//! peer until it ended there. An expert redistribution's stages run on each process's own ranks
+//! as the daemon's operations reach it ([`WeightBinding::on_peers`]), each keeping its own
+//! replacement; its commit acts on every rank.
+
+mod experts;
+mod models;
+mod segments;
+
+pub(crate) use self::experts::WeightsUpdated;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+
+use crate::executor::messages::{
+    AdapterReport, DataOperation, ExpertAllocation, RankOperation, RankReports,
+};
+use crate::executor::peers::{PendingResponse, Remote, operated};
+use crate::memory::cache::KvCacheMemory;
+use crate::memory::cache::info::CacheTable;
+use crate::memory::client::{StorageClient, quota_limit};
+use crate::memory::division::{self, process_bytes};
+use crate::memory::graph_pool::{GraphPool, Usage};
+use crate::memory::reload::{MetaWeights, Reload, paired};
+use crate::memory::room::{self, DeviceRoom};
+use crate::memory::weights::WeightStore;
+use crate::worker::completion::Status;
+use nn::WeightKey;
+use platform::{DeviceId, Nvml, Stream};
+use proto::request::wire::{DeviceMemory, PoolMemory};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use service::lock;
+use storage::Item;
+use storage::runtime::GroupId;
+
+use crate::runner::Runner;
+use crate::worker::{Error, Result, Worker};
+
+/// The name [`WeightBinding::memory`] reports the planes of a device's KV regions under, beside the
+/// pools of its allocators (`graph`, `scratch`, `resident`): the segments the ranks map of the
+/// value and state planes, with the flags, scales and index keys beside them.
+pub(crate) const KV_POOL: &str = "kv";
+
+/// What a load of the served model reads: which checkpoint, which expert sits in which slot, and
+/// the drafts it serves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// The checkpoint's directory.
+    pub checkpoint: PathBuf,
+    /// Each routed expert layer's logical expert ids in physical slot order, by module path. A
+    /// layer this map does not name keeps the checkpoint's order.
+    pub experts: BTreeMap<String, Vec<u32>>,
+    /// The tokens a step drafts (`speculative_config.num_draft_tokens`): the model loads its
+    /// drafter for drafts above zero, and a model whose state holds a window per request sizes
+    /// it by them.
+    pub drafts: u32,
+    /// The deployment's root package whose module's model the rank loads; `None` for the
+    /// engine's own family.
+    pub package: Option<proto::config::Package>,
+}
+
+/// How a rank loads its model: the model crates are the executable's, so this crate reaches them
+/// through what the executable hands it.
+pub(crate) trait ModelLoad: Send + Sync {
+    /// Runs the model's load of `target` through `weights`, which every weight goes through: the
+    /// rank's store, a store on the meta device that reads no payload, or a second load beside
+    /// the weights that serve.
+    ///
+    /// # Errors
+    ///
+    /// Why the checkpoint cannot be this model's, as a sentence.
+    fn load(
+        &self,
+        target: &Target,
+        weights: &dyn nn::RetainedWeights,
+    ) -> std::result::Result<(), String>;
+
+    /// The model of `target`, loaded through `weights` as [`ModelLoad::load`] loads it: what a
+    /// kernel generation of other drafts or another deployment module serves its shapes with,
+    /// whether the rank serves a causal language model or a video pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Why the checkpoint or module cannot be this model's, as a sentence.
+    fn model(
+        &self,
+        target: &Target,
+        weights: &dyn nn::RetainedWeights,
+    ) -> std::result::Result<crate::runner::model::Model, String>;
+
+    /// The routed expert layers this rank's model holds, by module path, each with the experts its
+    /// router names. A model without routed experts states none.
+    fn expert_layers(&self) -> BTreeMap<String, u32>;
+}
+
+/// The devices a release of segments freed memory on ([`WeightBinding::release_segments`]), per
+/// process that holds ranks of its groups: this process's (`None`) and each peer's by its first
+/// rank, as the CUDA ordinals of the devices of the ranks that gave segments back.
+pub(crate) type Released = Vec<(Option<u32>, Vec<u32>)>;
+
+/// What the weight binding holds of one rank: the owners of its device's storage, which the rank's
+/// start opened, and the worker every change of them goes through.
+pub(crate) struct Rank {
+    /// The rank's number in its epoch.
+    pub rank: u32,
+    /// The rank's worker. Weak, because the epoch's close joins the worker's thread and owns
+    /// the last handle.
+    pub worker: Weak<Worker>,
+    /// The rank's device.
+    pub device: DeviceId,
+    /// The fraction of the device its epoch's quota of the GPU is limited to, which a
+    /// reservation states with it (`WorkerGroupConfig::device_fraction`).
+    pub fraction: f64,
+    /// The rank's Storage Server client.
+    pub client: Arc<StorageClient>,
+    /// The weights the rank serves from, which a second load publishes beside.
+    pub weights: Arc<WeightStore>,
+    /// The rank's KV cache, on a rank that keeps one.
+    pub cache: Option<Arc<Mutex<KvCacheMemory>>>,
+    /// The device's graph, scratch and resident pools.
+    pub graphs: Arc<Mutex<GraphPool>>,
+    /// A stream of the device that only the weight binding's control operations issue on: the
+    /// resets of the units of segments created again.
+    pub stream: Stream,
+    /// The device bytes of the rank's communicators that NVML attributes to no process, as their
+    /// owner states them: what a measurement of the process adds to NVML's figure.
+    pub unattributed: u64,
+    /// How the rank loads its model.
+    pub model: Arc<dyn ModelLoad>,
+    /// The weights the rank serves, in its load's order, each with whether the model writes it
+    /// after the load.
+    pub serving: Vec<(WeightKey, bool)>,
+    /// Whether the rank computes encoder outputs, which the identity of its group's encoding
+    /// ranks' weights keys ([`encoder_identities`]).
+    pub encodes: bool,
+}
+
+impl Rank {
+    /// The rank's worker, until the epoch closed it.
+    fn worker(&self) -> Result<Arc<Worker>> {
+        self.worker
+            .upgrade()
+            .ok_or(Error::State("the rank's worker has closed"))
+    }
+
+    /// Whether the rank is one of the worker groups `groups`, as its worker's block tables
+    /// number its group in the session. A rank whose worker closed is of none.
+    fn of(&self, groups: &[GroupId]) -> bool {
+        self.worker
+            .upgrade()
+            .is_some_and(|worker| groups.contains(&worker.group()))
+    }
+}
+
+/// What a control operation computes on one rank: called on the rank's worker thread with its
+/// runners, once the device has passed everything they issued.
+type Work<T> = Box<dyn FnOnce(&mut [Box<dyn Runner>]) -> Result<T> + Send>;
+
+/// What a segment decision reads of one rank whose KV planes are split: its GPU's identity, its
+/// device's room, its segment table, and the device bytes one unit of its planes takes, which a
+/// unit's release gives back.
+type SegmentFacts = ([u8; 16], Room, CacheTable, u64);
+
+/// One rank's share of a replacement: which weights it moves, and what that takes.
+struct Share {
+    /// Each weight that serves with the weight that takes its place.
+    pairs: Vec<(WeightKey, WeightKey)>,
+    /// The target's load, in order: the rank's serving order once the replacement is in place.
+    order: Vec<(WeightKey, bool)>,
+    /// Device bytes the replacements take beside the weights that serve.
+    bytes: u64,
+}
+
+/// A load of another expert order on every rank of this process, from its pairing to the
+/// boundary that puts it in place, or to its discard.
+pub(crate) struct Replacement {
+    target: Target,
+    ranks: Vec<Share>,
+    /// Whether the new weights are published yet, so a discard knows what there is to release.
+    loaded: bool,
+}
+
+/// The room one device has beside what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Room {
+    /// Bytes the deployment's quota of the GPU leaves, the Transfer Server's context counted
+    /// whether the server holds it now or not (`division::unheld_context`).
+    pub quota: u64,
+    /// Bytes the device has free.
+    pub free: u64,
+    /// Bytes of the quota that other epochs of the deployment hold and the rank's does not
+    /// (`division::held_elsewhere`), which return to the quota and the device as those epochs
+    /// drain: what the rank's epoch holds beside the rest as if it served the GPU alone.
+    pub elsewhere: u64,
+}
+
+/// What a generation update that replaces kernels asks of one rank's device until its commit
+/// (`crate::process::generation::update_room`): the bytes its graphs and rehearsal take beside
+/// the serving graphs, the room the device has, and the KV units the rank's cache gives up while
+/// the update holds both generations' graphs when the room does not hold them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UpdateRoom {
+    /// The identity of the rank's GPU.
+    pub gpu: [u8; 16],
+    /// The device bytes the update takes beside what serves: the instantiations of the graphs
+    /// it captures again, and a rehearsal's memory when it rehearses (`Graphs::update_bytes`).
+    pub extra: u64,
+    /// What the device holds of them now: the lesser of the quota's room and the device's free
+    /// bytes.
+    pub room: u64,
+    /// The KV units whose device memory covers what the room lacks, rounded up: what the rank's
+    /// cache demotes and gives back by its segments before the update captures, and creates
+    /// again once it committed. Zero when the room holds the update.
+    pub kv_units: u64,
+}
+
+impl Room {
+    /// The room of a device whose deployment's quota is `quota` and which has `free` bytes free,
+    /// for a rank of `epoch`: what the quota leaves, what the device has free, and what other
+    /// epochs of the deployment hold of the quota. A quota of no limit leaves what the device has.
+    pub(crate) fn of(quota: &storage::Quota, free: u64, epoch: u64) -> Self {
+        // The Transfer Server's context is counted whether it holds it now or not: a storage that
+        // took its room would have the quota refuse the context, and the task that needs it.
+        let reserved = quota
+            .usage()
+            .saturating_add(division::unheld_context(quota));
+
+        Self {
+            quota: quota
+                .limit
+                .map_or(free, |limit| limit.saturating_sub(reserved)),
+            free,
+            elsewhere: division::held_elsewhere(quota, epoch),
+        }
+    }
+
+    /// Whether a load of `bytes` fits here once `given_back` bytes of the device leave. The graph
+    /// pools a process gives back free the device and the quota alike, because a rank that serves
+    /// reserves them in the quota and a suspension takes them out of it.
+    pub(crate) fn holds(self, bytes: u64, given_back: u64) -> bool {
+        bytes <= self.quota.min(self.free).saturating_add(given_back)
+    }
+}
+
+/// What one rank's process holds in its GPU's quota beside its pools and the Storage Server's
+/// storages, as `Item::Process`.
+#[derive(Clone, Copy)]
+struct Reservation {
+    /// The process as measured when the rank started to serve.
+    process: u64,
+}
+
+/// An expert redistribution between its pairing and its commit.
+enum Experts {
+    /// The weights are paired, and the copies wait to start.
+    Paired(Replacement),
+    /// The copies run beside the serving batches, on the thread of the operation that started
+    /// them ([`WeightBinding::start_experts`]), which holds their storage; `aborted` once an
+    /// abort came while they ran, which the copier responds by discarding what it copied.
+    Copying { aborted: bool },
+    /// The copies completed, and the new weights wait for the common boundary.
+    Ready(Replacement),
+}
+
+/// The file of a PEFT adapter directory that holds its tensors, beside its `adapter_config.json`:
+/// the directory a `load_lora_adapter` request names is one, as vLLM's endpoint reads it.
+const PEFT_ADAPTER_FILE: &str = "adapter_model.safetensors";
+
+/// What a rank holds of a loaded LoRA adapter: its tensors, published and mapped read-only.
+struct Adapter {
+    /// The store that maps the adapter's tensors, which lives as long as they are lent.
+    store: WeightStore,
+    /// The adapter's weights, which an unload ends the retention of.
+    keys: Vec<WeightKey>,
+    /// Each tensor by its name in the adapter's file. Nothing reads them until a kernel package
+    /// of the epoch does; a slot's tensors are what such a package is passed.
+    tensors: BTreeMap<String, nn::Tensor>,
+}
+
+/// The weight binding of one process: every rank it holds.
+pub(crate) struct WeightBinding {
+    ranks: Vec<Mutex<Rank>>,
+    /// The links to the epoch's other main processes, each with the worker groups it holds ranks
+    /// of, in the order of their first ranks; none on a peer and on an epoch of one process.
+    remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
+    /// What the ranks serve now.
+    target: Mutex<Target>,
+    /// The models a kernel generation of other drafts loaded on the ranks, until its commit or
+    /// its release ([`models`]).
+    models: Mutex<Option<models::Drafting>>,
+    experts: Mutex<Option<Experts>>,
+    /// Signalled when copies that ran leave [`Experts::Copying`], which an abort waits on: the
+    /// copies own their storage until they end.
+    experts_copied: Condvar,
+    /// Each rank's adapters, by the slot the daemon assigned.
+    adapters: Mutex<BTreeMap<u32, Vec<Adapter>>>,
+    /// Whether the graph pools are suspended, which only a restore reverses.
+    suspended: AtomicBool,
+    /// The weights changed while the graph pools were suspended: what the runners derive from
+    /// them is computed in the pools, so the restore recomputes it.
+    derived_stale: AtomicBool,
+    /// A mapping change failed part of the way: the rank's weights are no one checkpoint's, and
+    /// the epoch ends rather than computing with them.
+    poisoned: Mutex<Option<String>>,
+    /// What each rank's process reserves, in rank order, once the ranks serve.
+    reserved: Mutex<Vec<Reservation>>,
+    /// What each rank's device maps, in rank order, as its owners publish it.
+    gauges: Vec<Gauge>,
+}
+
+/// What one rank's device maps, published by the owners of that memory at each change, so the
+/// process's metrics read it without taking the rank ([`WeightBinding::memory`]).
+struct Gauge {
+    /// The device's pools, which their reservation publishes at every reservation.
+    pools: Arc<Usage>,
+    /// The bytes the rank's KV cache maps on the device, on a rank that keeps one: published by
+    /// the binding when it opens over the cache and after every change of the cache's segments,
+    /// which only the binding makes ([`WeightBinding::release_segments`],
+    /// [`WeightBinding::create_segments`] and a sleep).
+    kv: Option<Arc<AtomicU64>>,
+}
+
+fn rejected(what: &str, error: impl std::fmt::Display) -> Error {
+    Error::Invalid(format!("{what}: {error}"))
+}
+
+/// The digest a set of weights is known by, from `names`, each weight's name (its key's text) in
+/// their load's order: what roots the prefix hash chains of the pages computed with them, so a
+/// page of another checkpoint never matches.
+pub(crate) fn identity_of(names: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut digest = ::storage::key::Digest::new(b"uniserve-weights-identity");
+    for name in names {
+        digest.text(name.as_ref());
+    }
+    ::storage::Key(digest.finish()).hex()
+}
+
+/// What one rank serves, as the identities of the deployment's weights are computed from it: its
+/// worker group, whether it computes encoder outputs, and the names of its weights in its load's
+/// order.
+pub(crate) type Served = (GroupId, bool, Vec<String>);
+
+/// What `rank`, of worker group `group`, serves: its weights' names in their load's order.
+pub(crate) fn served(group: GroupId, encodes: bool, weights: &[(WeightKey, bool)]) -> Served {
+    let names = weights.iter().map(|(key, _)| key.to_string()).collect();
+    (group, encodes, names)
+}
+
+/// The identity of the weights that compute each worker group's encoder outputs
+/// (`Capacity::encoder_identity`), from `ranks`, what every rank of the deployment serves in rank
+/// order: per group, in the order of its first encoding rank, the identity of its encoding ranks'
+/// weights in rank order ([`identity_of`]), as the rank start states it.
+pub(crate) fn encoder_identities(ranks: &[Served]) -> Vec<(GroupId, String)> {
+    let mut groups: Vec<(GroupId, Vec<&str>)> = Vec::new();
+    for (group, _, names) in ranks.iter().filter(|(_, encodes, _)| *encodes) {
+        let names = names.iter().map(String::as_str);
+        match groups.iter_mut().find(|(id, _)| id == group) {
+            Some((_, held)) => held.extend(names),
+            None => groups.push((*group, names.collect())),
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(group, names)| (group, identity_of(names)))
+        .collect()
+}
+
+/// The identity the pages of every rank of the deployment are keyed by: of the weights of
+/// `ranks`, every rank's in rank order ([`identity_of`]).
+pub(crate) fn page_identity(ranks: &[Served]) -> String {
+    identity_of(ranks.iter().flat_map(|(_, _, names)| names))
+}
+
+/// Refuses `tables`, every rank's segment table of the regions an operation created segments
+/// of, when two ranks hold different tables: the head grants a segment once every rank that
+/// maps its region holds it, which only tables that agree state.
+fn agreed(tables: &[Option<CacheTable>]) -> Result<()> {
+    let mut held = tables.iter().flatten();
+    let Some(first) = held.next() else {
+        return Ok(());
+    };
+    match held.find(|table| *table != first) {
+        Some(other) => Err(Error::Invariant(format!(
+            "the ranks of one region hold different segment tables: {first:?} and {other:?}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Each peer's value of an operation, decoded from the JSON it responded, in the order of
+/// `responds`, once every one responded.
+///
+/// # Errors
+///
+/// The first peer's failure, or a reply that is not the value's encoding.
+fn decode_responses<T: DeserializeOwned>(responses: Vec<(u32, PendingResponse)>) -> Result<Vec<T>> {
+    let mut values = Vec::with_capacity(responses.len());
+    let mut failure = None;
+    for (rank, response) in responses {
+        let value = operated(rank, &response).and_then(|reply| {
+            rmp_serde::from_slice(&reply).map_err(|error| {
+                Error::Invalid(format!(
+                    "rank {rank}'s engine process responded to an operation with a value of another \
+                     kind: {error}"
+                ))
+            })
+        });
+        match value {
+            Ok(value) => values.push(value),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(values),
+    }
+}
+
+/// `here`, this process's part of an operation, and `there`, the peers', once both ended: the
+/// first failure, or both values.
+fn both<T, U>(here: Result<T>, there: Result<U>) -> Result<(T, U)> {
+    Ok((here?, there?))
+}
+
+/// Every rank's segment table, this process's (`here`) then each peer's (`responses`), in rank
+/// order.
+fn joined_tables(
+    here: Result<Vec<Option<CacheTable>>>,
+    responses: Vec<(u32, PendingResponse)>,
+) -> Result<Vec<Option<CacheTable>>> {
+    let (mut tables, peers) = both(here, decode_responses::<Vec<Option<CacheTable>>>(responses))?;
+    tables.extend(peers.into_iter().flatten());
+    Ok(tables)
+}
+
+/// The room `rank`'s device has ([`Room::of`]).
+/// The share `fractions` states for rank `rank`.
+fn share(fractions: &BTreeMap<u32, f64>, rank: u32) -> Result<f64> {
+    fractions
+        .get(&rank)
+        .copied()
+        .ok_or_else(|| Error::Invalid(format!("the shares of the GPUs name no rank {rank}")))
+}
+
+fn room_of(rank: &Rank) -> Result<Room> {
+    let (quota, _) = rank.client.usage(rank.device)?;
+    let free = rank.device.memory_info()?.free;
+
+    Ok(Room::of(&quota, free, rank.client.epoch()))
+}
+
+/// The pools of a process's ranks on one device, and the bytes of those ranks' communicators that
+/// NVML attributes to no process.
+type DevicePools = (Vec<Arc<Mutex<GraphPool>>>, u64);
+
+/// The bytes this process holds on `device` beside `pools`, those of every rank of the process
+/// there, and the Storage Server's storages, with `unattributed` added
+/// ([`process_bytes`]). Each pool is locked only while its mapped bytes are read.
+pub(crate) fn measure(
+    nvml: &Nvml,
+    device: DeviceId,
+    pools: &[Arc<Mutex<GraphPool>>],
+    unattributed: u64,
+) -> Result<u64> {
+    let mapped = pools.iter().map(|pool| lock(pool).mapped()).sum();
+    process_bytes(nvml, device, mapped, unattributed)
+}
+
+/// The segments of `table` a warm rank keeps: those it holds from the first, less the fewest at
+/// the tail whose bytes (`unit_bytes` a unit) cover `excess`, the bytes by which its GPU's quota
+/// would pass its limit once the rank reserves its warm process (`division::excess`). Only the
+/// segments epoch `epoch` created are given back: a segment another epoch created and the rank
+/// maps stays that epoch's storage, and giving it back would free nothing of the quota.
+/// The bytes of the segments of `table` past its first that epoch `epoch` created, counted from
+/// its tail to the first segment another epoch created: what a warm rank of `epoch` can give back
+/// of its own ([`kept_beside`]) while its region keeps the first segment it serves from. A unit
+/// takes `unit_bytes`.
+fn own_tail_bytes(table: &CacheTable, unit_bytes: u64, epoch: u64) -> u64 {
+    let held = (table.held as usize).min(table.segments.len());
+    table.segments[..held]
+        .iter()
+        .skip(1)
+        .rev()
+        .take_while(|segment| segment.epoch == epoch)
+        .fold(0_u64, |bytes, segment| {
+            bytes.saturating_add(u64::from(segment.units).saturating_mul(unit_bytes))
+        })
+}
+
+fn kept_beside(table: &CacheTable, unit_bytes: u64, epoch: u64, excess: u64) -> u32 {
+    let mut kept = table.held;
+    let mut freed: u64 = 0;
+    while freed < excess && kept > 0 {
+        let Some(segment) = table.segments.get(kept as usize - 1) else {
+            break;
+        };
+        if segment.epoch != epoch {
+            break;
+        }
+        freed = freed.saturating_add(u64::from(segment.units).saturating_mul(unit_bytes));
+        kept -= 1;
+    }
+    kept
+}
+
+/// What `cache`'s memory of the device region `region` is made of and how many of its segments
+/// exist: its KV planes (`KvCacheMemory::segment_table`); none for memory that
+/// is not split or a region that is none of the cache's.
+fn segment_table(cache: &KvCacheMemory, region: u8) -> Option<CacheTable> {
+    cache.segment_table(region).map(|(table, _)| table)
+}
+
+/// Publishes the bytes `cache` maps on the device to the rank's KV gauge `gauge` ([`Gauge`]),
+/// after a change of the cache's segments.
+fn publish(gauge: Option<&AtomicU64>, cache: &KvCacheMemory) {
+    if let Some(gauge) = gauge {
+        // A gauge: the value is read alone, and orders no other memory.
+        gauge.store(cache.mapped_bytes(), Ordering::Relaxed);
+    }
+}
+
+/// One rank's second load of `target` through `weights`, beside the weights of `serving`: it
+/// publishes what changed and returns the load's order. A load that fails leaves the store with
+/// no load in progress; what it published is the discard's to release.
+fn reload(
+    model: &dyn ModelLoad,
+    weights: &WeightStore,
+    serving: &[(WeightKey, bool)],
+    target: &Target,
+) -> Result<Vec<(WeightKey, bool)>> {
+    let load = Reload::new(weights, serving)?;
+    let loaded = match model.load(target, &load) {
+        Ok(()) => load.finish(),
+        Err(refusal) => Err(Error::Invalid(refusal)),
+    };
+
+    if loaded.is_err() {
+        weights.abandon();
+    }
+    loaded
+}
+
+impl WeightBinding {
+    /// The weight binding over `ranks`, which serve `target`, and the ranks of the peers behind
+    /// `remotes`, the links to the epoch's other main processes with the worker groups each holds
+    /// ranks of, in the order of their first ranks.
+    pub(crate) fn new(
+        ranks: Vec<Rank>,
+        target: Target,
+        remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
+    ) -> Self {
+        let gauges = ranks
+            .iter()
+            .map(|rank| Gauge {
+                pools: lock(&rank.graphs).gauge(),
+                kv: rank
+                    .cache
+                    .as_ref()
+                    .map(|cache| Arc::new(AtomicU64::new(lock(cache).mapped_bytes()))),
+            })
+            .collect();
+
+        Self {
+            gauges,
+            ranks: ranks.into_iter().map(Mutex::new).collect(),
+            remotes,
+            target: Mutex::new(target),
+            models: Mutex::new(None),
+            experts: Mutex::new(None),
+            experts_copied: Condvar::new(),
+            adapters: Mutex::new(BTreeMap::new()),
+            suspended: AtomicBool::new(false),
+            derived_stale: AtomicBool::new(false),
+            poisoned: Mutex::new(None),
+            reserved: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The KV gauge of rank `index`, on a rank that keeps a cache ([`Gauge::kv`]).
+    fn kv_gauge(&self, index: usize) -> Option<Arc<AtomicU64>> {
+        self.gauges.get(index).and_then(|gauge| gauge.kv.clone())
+    }
+
+    /// Runs the operation `work` makes for each rank, given its index, as a control operation
+    /// named `label` on the rank's worker, and returns each rank's value in rank order.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::each_of`].
+    fn each<T: Send + 'static>(
+        &self,
+        label: &str,
+        work: impl Fn(usize, &Rank) -> Work<T>,
+    ) -> Result<Vec<T>> {
+        self.each_of(None, label, work)
+    }
+
+    /// Runs the operation `work` makes for each rank of the worker groups `groups` (every rank
+    /// for `None`), given its index among all ranks, as a control operation named `label` on the
+    /// rank's worker, and returns each such rank's value in rank order.
+    ///
+    /// # Errors
+    ///
+    /// The first rank's failure, once every rank's operation has ended: a rank whose worker
+    /// closed, an operation that failed, or a worker that closed before it ran the operation.
+    fn each_of<T: Send + 'static>(
+        &self,
+        groups: Option<&[GroupId]>,
+        label: &str,
+        work: impl Fn(usize, &Rank) -> Work<T>,
+    ) -> Result<Vec<T>> {
+        // Every rank's operation is passed on before any is waited for.
+        let mut submitted = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let rank = lock(rank);
+            if let Some(groups) = groups
+                && !rank.of(groups)
+            {
+                continue;
+            }
+            let work = work(index, &rank);
+            let (value, produced) = crossbeam_channel::bounded(1);
+
+            let submission = rank.worker().and_then(|worker| {
+                worker.control(
+                    format!("{label} on rank {}", rank.rank),
+                    Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                        // A weight binding that stopped waiting has nothing to be told.
+                        let _ = value.send(work(runners)?);
+                        Ok(())
+                    }),
+                )
+            });
+            submitted.push((submission, produced));
+        }
+
+        // A failure is reported once every operation has ended, so the caller acts on it with
+        // nothing of the change still running on any device.
+        let mut values = Vec::with_capacity(submitted.len());
+        let mut failure = None;
+        for (submission, produced) in submitted {
+            let ended = submission.and_then(|submission| match submission.wait() {
+                Status::Success(_) => produced
+                    .recv()
+                    .map_err(|_| Error::State("a control operation ended without its value")),
+                Status::Failed(fault) => Err(Error::Shared(fault)),
+                Status::Cancelled => Err(Error::State(
+                    "the rank's worker closed before it ran the operation",
+                )),
+            });
+
+            match ended {
+                Ok(value) => values.push(value),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(values),
+        }
+    }
+
+    /// Sends `operation` to every peer link that holds a rank of `groups`, or to every link for
+    /// `None`, before anything of this process's part is waited for, and returns where each
+    /// responds with the link's first rank, in link order.
+    ///
+    /// # Errors
+    ///
+    /// A link that is lost.
+    fn ask_peers(
+        &self,
+        groups: Option<&[GroupId]>,
+        operation: impl Fn() -> DataOperation,
+    ) -> Result<Vec<(u32, PendingResponse)>> {
+        self.remotes
+            .iter()
+            .filter(|(held, _)| {
+                groups.is_none_or(|groups| held.iter().any(|group| groups.contains(group)))
+            })
+            .map(|(_, remote)| Ok((remote.rank(), remote.operate(operation())?)))
+            .collect()
+    }
+
+    /// What a generation update that replaces `operators` asks of every rank's device, this
+    /// process's (`extra`, each rank's bytes beside what serves, by its device) then each
+    /// peer's, in rank order ([`UpdateRoom`]); a peer measures its own runners under `options`,
+    /// the generation's graph options where they differ from the serving ones.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's quota or device cannot be read, here or on a peer's host.
+    pub(crate) fn update_rooms(
+        &self,
+        operators: &BTreeSet<String>,
+        options: Option<&proto::config::GraphOptions>,
+        extra: impl Fn(DeviceId) -> u64,
+    ) -> Result<Vec<UpdateRoom>> {
+        let responses = self.ask_peers(None, || DataOperation::UpdateRoom {
+            operators: operators.iter().cloned().collect(),
+            options: options.cloned(),
+        })?;
+        let here = self.update_rooms_here(extra);
+        let (mut rooms, peers) = both(here, decode_responses::<Vec<UpdateRoom>>(responses))?;
+        rooms.extend(peers.into_iter().flatten());
+        Ok(rooms)
+    }
+
+    /// [`Self::update_rooms`] of this process's ranks.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's quota or device cannot be read.
+    pub(crate) fn update_rooms_here(
+        &self,
+        extra: impl Fn(DeviceId) -> u64,
+    ) -> Result<Vec<UpdateRoom>> {
+        let mut rooms = Vec::with_capacity(self.ranks.len());
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            let room = room_of(&rank)?;
+            let room = room.quota.min(room.free);
+            let extra = extra(rank.device);
+
+            // A rank without a cache has no unit to give up: its room stands as it is.
+            let unit_bytes = rank
+                .cache
+                .as_ref()
+                .map_or(0, |cache| lock(cache).unit_bytes());
+            let lacking = extra.saturating_sub(room);
+            let kv_units = if unit_bytes == 0 {
+                0
+            } else {
+                lacking.div_ceil(unit_bytes)
+            };
+
+            rooms.push(UpdateRoom {
+                gpu: rank.device.uuid()?.0,
+                extra,
+                room,
+                kv_units,
+            });
+        }
+        Ok(rooms)
+    }
+
+    /// The bytes each GPU's quota limit falls by when every rank's share of its GPU becomes
+    /// `fractions`'s, by the rank's number, of this process's ranks then every peer's: the room
+    /// the KV cache must leave on the GPU before the lower limit is reserved under
+    /// ([`Self::set_fractions`]). A GPU whose limit does not fall is not named.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's device cannot be read, here or on a peer's host, or `fractions` names no
+    /// share for a rank.
+    pub(crate) fn lowered_limits(
+        &self,
+        fractions: &BTreeMap<u32, f64>,
+    ) -> Result<BTreeMap<[u8; 16], u64>> {
+        let responses = self.ask_peers(None, || DataOperation::LoweredLimits {
+            fractions: fractions.clone(),
+        })?;
+        let here = self.lowered_here(fractions);
+        let (mut lowered, peers) =
+            both(here, decode_responses::<BTreeMap<[u8; 16], u64>>(responses))?;
+        for peer in peers {
+            for (gpu, bytes) in peer {
+                let held = lowered.entry(gpu).or_insert(0);
+                *held = (*held).max(bytes);
+            }
+        }
+        Ok(lowered)
+    }
+
+    /// [`Self::lowered_limits`] of this process's ranks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::lowered_limits`].
+    pub(super) fn lowered_here(
+        &self,
+        fractions: &BTreeMap<u32, f64>,
+    ) -> Result<BTreeMap<[u8; 16], u64>> {
+        let mut lowered = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            let fraction = share(fractions, rank.rank)?;
+            let total = rank.device.memory_info()?.total;
+            let fall =
+                quota_limit(total, rank.fraction).saturating_sub(quota_limit(total, fraction));
+            if fall > 0 {
+                lowered.insert(rank.device.uuid()?.0, fall);
+            }
+        }
+        Ok(lowered)
+    }
+
+    /// Every rank's share of its GPU from now on, `fractions`'s by the rank's number, this
+    /// process's ranks then every peer's: each rank's reservation and its graph pools' reservations
+    /// restate the limit of the new share, which the Storage Server holds the GPU's quota to.
+    /// The caller gave back first what the lower limit leaves no room for
+    /// ([`Self::lowered_limits`]).
+    ///
+    /// # Errors
+    ///
+    /// The quota's refusal of a rank's reservation under the new limit, or a rank whose device
+    /// cannot be read, here or on a peer's host.
+    pub(crate) fn set_fractions(&self, fractions: &BTreeMap<u32, f64>) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::SetFractions {
+            fractions: fractions.clone(),
+        })?;
+        let here = self.set_fractions_here(fractions);
+        both(here, decode_responses::<()>(responses))?;
+        Ok(())
+    }
+
+    /// [`Self::set_fractions`] of this process's ranks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_fractions`].
+    pub(super) fn set_fractions_here(&self, fractions: &BTreeMap<u32, f64>) -> Result<()> {
+        let reserved = lock(&self.reserved).clone();
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let mut rank = lock(rank);
+            rank.fraction = share(fractions, rank.rank)?;
+            let total = rank.device.memory_info()?.total;
+            lock(&rank.graphs).set_limit(quota_limit(total, rank.fraction));
+            if let Some(reservation) = reserved.get(index) {
+                self.reserve(&rank, reservation)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `operation`, which the daemon commands on every rank, on every peer's ranks
+    /// (`crate::process::operations::on_ranks` runs it on this process's), and returns each
+    /// peer's reports, in rank order.
+    ///
+    /// # Errors
+    ///
+    /// The first peer's failure.
+    pub(crate) fn on_peers(&self, operation: &RankOperation) -> Result<Vec<RankReports>> {
+        let responses = self.ask_peers(None, || DataOperation::Rank(operation.clone()))?;
+        decode_responses(responses)
+    }
+
+    /// Reserves what each rank's process holds beside its pools and the Storage Server's storages
+    /// in its device's quota, as the ranks start to serve, the peers' ranks in their processes;
+    /// [`Self::reserve_here`] is this process's part.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reserve_here`], or a peer's failure.
+    pub(crate) fn reserve_serving(&self) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::ReserveServing)?;
+        let here = self.reserve_here();
+        both(here, decode_responses::<()>(responses)).map(drop)
+    }
+
+    /// The pools of this process's ranks on each of their devices, with the bytes of those
+    /// ranks' communicators that NVML attributes to no process: what a measurement of the
+    /// process on the device takes out of NVML's figure and adds to it ([`measure`]).
+    fn device_pools(&self) -> BTreeMap<DeviceId, DevicePools> {
+        let mut devices: BTreeMap<DeviceId, DevicePools> = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            let (pools, unattributed) = devices.entry(rank.device).or_default();
+            pools.push(Arc::clone(&rank.graphs));
+            *unattributed += rank.unattributed;
+        }
+        devices
+    }
+
+    /// Reserves what the process holds on each of its ranks' devices beside their pools and the
+    /// Storage Server's storages in the device's quota, as the ranks start to serve: its CUDA
+    /// context, its kernels and its communicators, measured once the worker has passed every job
+    /// before it. The process's first rank on a device reserves the figure and its other ranks
+    /// there none, since NVML states the process whole. From here on the quota binds the whole
+    /// rank, so a storage that would take the deployment past it is refused at the Storage Server
+    /// and not found out by the device.
+    ///
+    /// Reserved once: a process that already reserved keeps its figures, and a standby reserves
+    /// when it is promoted, because until then the quota counts what it maps of its predecessor.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's process does not fit its quota, or NVML cannot state the process's storage.
+    fn reserve_here(&self) -> Result<()> {
+        let mut reserved = lock(&self.reserved);
+        // A weight binding of no rank has no process storage to measure.
+        if !reserved.is_empty() || self.ranks.is_empty() {
+            return Ok(());
+        }
+
+        let nvml = Arc::new(Nvml::init()?);
+        let devices = self.device_pools();
+        let measured = self.each("measuring the process's device storage", |_, rank| {
+            let nvml = Arc::clone(&nvml);
+            let device = rank.device;
+            let (pools, unattributed) = devices.get(&device).cloned().unwrap_or_default();
+
+            Box::new(move |_: &mut [Box<dyn Runner>]| measure(&nvml, device, &pools, unattributed))
+        })?;
+
+        // The figure is the process's whole on the device: the first of its ranks there reserves
+        // it, and the others none.
+        let mut counted = BTreeSet::new();
+        let reservations: Vec<Reservation> = self
+            .ranks
+            .iter()
+            .zip(measured)
+            .map(|(rank, process)| Reservation {
+                process: if counted.insert(lock(rank).device) {
+                    process
+                } else {
+                    0
+                },
+            })
+            .collect();
+        for (rank, reservation) in self.ranks.iter().zip(&reservations) {
+            let rank = lock(rank);
+            tracing::info!(
+                device = rank.device.0,
+                process = reservation.process,
+                "the serving rank reserves its process's device storage"
+            );
+            self.reserve(&rank, reservation)?;
+        }
+
+        *reserved = reservations;
+        Ok(())
+    }
+
+    /// What each of this process's ranks reserved as its warm process in its GPU's quota
+    /// ([`Self::reserve_serving`]), with the rank's device; none before the ranks reserved.
+    pub(crate) fn warm_processes(&self) -> Vec<(DeviceId, u64)> {
+        let reserved = lock(&self.reserved);
+        self.ranks
+            .iter()
+            .zip(reserved.iter())
+            .map(|(rank, reservation)| (lock(rank).device, reservation.process))
+            .collect()
+    }
+
+    /// States `reservation` as `rank`'s process in its GPU's quota.
+    fn reserve(&self, rank: &Rank, reservation: &Reservation) -> Result<()> {
+        let total = rank.device.memory_info()?.total;
+        let bytes = reservation.process;
+
+        rank.client.reserve(
+            rank.device,
+            total,
+            quota_limit(total, rank.fraction),
+            vec![(Item::Process, bytes)],
+        )?;
+        Ok(())
+    }
+
+    /// Why this epoch must end, once a change of its mappings failed part of the way.
+    pub(crate) fn poisoned(&self) -> Option<String> {
+        lock(&self.poisoned).clone()
+    }
+
+    /// The target the ranks serve now.
+    pub(super) fn target(&self) -> Target {
+        lock(&self.target).clone()
+    }
+
+    /// What every peer's rank serves, in rank order; none on an epoch of one process.
+    ///
+    /// # Errors
+    ///
+    /// A peer's failure.
+    pub(crate) fn served_by_peers(&self) -> Result<Vec<Served>> {
+        let responses = self.ask_peers(None, || DataOperation::ServingOrder)?;
+        Ok(decode_responses::<Vec<Served>>(responses)?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// Whether this epoch spans peer processes on other hosts.
+    pub(crate) fn has_peers(&self) -> bool {
+        !self.remotes.is_empty()
+    }
+
+    /// Waits for every peer to finish compiling and reading generation `generation`'s modules from
+    /// disk off-boundary, returning whether any peer needs a CUDA driver load inside the scheduler
+    /// node's batch boundary.
+    pub(crate) fn await_peer_modules(&self, generation: u64) -> Result<bool> {
+        if self.remotes.is_empty() {
+            return Ok(false);
+        }
+        let responses = self.ask_peers(None, || DataOperation::AwaitModules { generation })?;
+        Ok(decode_responses::<bool>(responses)?
+            .into_iter()
+            .any(|needs| needs))
+    }
+
+    /// Loads previously staged modules for generation `generation` on every peer while the
+    /// scheduler node holds a batch boundary.
+    pub(crate) fn load_peer_modules(&self, generation: u64) -> Result<()> {
+        if self.remotes.is_empty() {
+            return Ok(());
+        }
+        let responses = self.ask_peers(None, || DataOperation::LoadModules { generation })?;
+        decode_responses::<()>(responses).map(drop)
+    }
+
+    /// Waits until every peer's own preparation of generation `generation` ended, which its
+    /// daemon commands (`docs/architecture.md`, "Generations"): no shadow batch of the generation
+    /// reaches a peer's ranks before they hold it.
+    ///
+    /// # Errors
+    ///
+    /// A peer whose preparation failed, or did not end within its bound.
+    pub(crate) fn prepared(&self, generation: u64) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::Prepared { generation })?;
+        decode_responses::<()>(responses).map(drop)
+    }
+
+    /// The operators every peer's ranks have no comparison for in the generation update in
+    /// flight, in rank order: those their preparation added, and those the shadow batches that
+    /// reached them could not compare, so the caller asks once its shadow pass ended. None on an
+    /// epoch of one process.
+    ///
+    /// # Errors
+    ///
+    /// A peer's failure.
+    pub(crate) fn uncompared_by_peers(&self) -> Result<Vec<String>> {
+        let responses = self.ask_peers(None, || DataOperation::Uncompared)?;
+        Ok(decode_responses::<Vec<String>>(responses)?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// What this process's ranks serve, in rank order; a rank whose worker closed serves none.
+    pub(super) fn served_here(&self) -> Vec<Served> {
+        self.ranks
+            .iter()
+            .filter_map(|rank| {
+                let rank = lock(rank);
+                let group = rank.worker.upgrade()?.group();
+                Some(served(group, rank.encodes, &rank.serving))
+            })
+            .collect()
+    }
+
+    /// What the ranks' devices map now, one entry per device in the order of its first rank, as
+    /// the process's metrics report it: the limit of the GPU's quota the mappings are reserved
+    /// against, the bytes each pool of the device's allocators maps (`GraphPool::usage`), and
+    /// the bytes the planes of the ranks' KV regions map, as the pool [`KV_POOL`]. The ranks of
+    /// one device add up.
+    ///
+    /// Every figure is a gauge its owner published at its last change ([`Gauge`]), so the
+    /// control thread that takes the sample once a second takes no rank, pool or cache, which
+    /// their owners hold across long work, and states every rank.
+    pub(crate) fn memory(&self) -> Vec<DeviceMemory> {
+        let mut devices: Vec<DeviceMemory> = Vec::new();
+        for gauge in &self.gauges {
+            let mut stated = gauge.pools.report();
+            if let Some(kv) = &gauge.kv {
+                stated.pools.push(PoolMemory {
+                    pool: KV_POOL.to_owned(),
+                    mapped: kv.load(Ordering::Relaxed),
+                });
+            }
+
+            match devices
+                .iter_mut()
+                .find(|device| device.device == stated.device)
+            {
+                Some(device) => {
+                    for pool in stated.pools {
+                        match device.pools.iter_mut().find(|held| held.pool == pool.pool) {
+                            Some(held) => held.mapped += pool.mapped,
+                            None => device.pools.push(pool),
+                        }
+                    }
+                }
+                None => devices.push(stated),
+            }
+        }
+        devices
+    }
+
+    /// Suspends the graph pools of every rank between two of its worker's jobs: what a sleep
+    /// gives back beside the cache, and what a load the free storage does not hold takes. The
+    /// pools' reservation in the quota drops with them. The caller has paused the schedulers,
+    /// since nothing may replay a graph until the restore.
+    ///
+    /// # Errors
+    ///
+    /// When a device refuses; the pools suspended before stay so, and a restore brings them back.
+    pub(crate) fn suspend_graphs(&self) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::SuspendGraphs)?;
+        let here = self.suspend_here();
+        both(here, decode_responses::<()>(responses)).map(drop)
+    }
+
+    /// [`Self::suspend_graphs`] on this process's ranks.
+    fn suspend_here(&self) -> Result<()> {
+        if self.suspended.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+
+        self.each("suspending the graph pools", |_, rank| {
+            let graphs = Arc::clone(&rank.graphs);
+            Box::new(move |_: &mut [Box<dyn Runner>]| {
+                lock(&graphs).suspend()?;
+                crate::profiling::storage_remapped();
+                Ok(())
+            })
+        })?;
+
+        tracing::info!("the graph pools gave their storage back at unchanged addresses");
+        Ok(())
+    }
+
+    /// Restores what [`Self::suspend_graphs`] gave back, at the addresses the graphs hold, and
+    /// has the runners recompute what they derive from weights that changed meanwhile. Each
+    /// graph's executable is instantiated again before its next replay.
+    ///
+    /// # Errors
+    ///
+    /// When a device or the quota refuses, naming the pool; the restore may be tried again, and
+    /// the schedulers stay paused until it succeeded.
+    pub(crate) fn restore_graphs(&self) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::RestoreGraphs)?;
+        let here = self.restore_here();
+        both(here, decode_responses::<()>(responses)).map(drop)
+    }
+
+    /// [`Self::restore_graphs`] on this process's ranks.
+    fn restore_here(&self) -> Result<()> {
+        if !self.suspended.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let stale = self.derived_stale.load(Ordering::Acquire);
+        self.each("restoring the graph pools", |_, rank| {
+            let graphs = Arc::clone(&rank.graphs);
+            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                lock(&graphs).restore()?;
+                crate::profiling::storage_remapped();
+
+                if stale {
+                    for runner in runners.iter_mut() {
+                        runner.weights_changed()?;
+                    }
+                }
+                Ok(())
+            })
+        })?;
+
+        self.derived_stale.store(false, Ordering::Release);
+        self.suspended.store(false, Ordering::Release);
+        tracing::info!("the graph pools took their storage back at the addresses the graphs hold");
+        Ok(())
+    }
+
+    /// The runner id of `worker`'s rank whose graph pool region starts at `address`, when the
+    /// worker serves a rank of this process and its pool holds that region.
+    pub(crate) fn runner_of(
+        &self,
+        worker: &Arc<Worker>,
+        address: u64,
+    ) -> Option<crate::runner::RunnerId> {
+        let rank = self.ranks.iter().map(|rank| lock(rank)).find(|rank| {
+            rank.worker
+                .upgrade()
+                .is_some_and(|held| Arc::ptr_eq(&held, worker))
+        })?;
+        let graphs = Arc::clone(&rank.graphs);
+        drop(rank);
+
+        lock(&graphs).runner_of(address)
+    }
+
+    /// Maps on the device of `worker`'s rank a region of `bytes` for its runner `runner`'s shape
+    /// under kernel generation `generation` (`GraphPool::open_region`).
+    ///
+    /// # Errors
+    ///
+    /// A worker of no rank of this process, or the pool's refusal.
+    pub(crate) fn open_region(
+        &self,
+        worker: &Arc<Worker>,
+        runner: crate::runner::RunnerId,
+        generation: u64,
+        bytes: u64,
+    ) -> Result<platform::DeviceRange> {
+        let rank = self
+            .ranks
+            .iter()
+            .map(|rank| lock(rank))
+            .find(|rank| {
+                rank.worker
+                    .upgrade()
+                    .is_some_and(|held| Arc::ptr_eq(&held, worker))
+            })
+            .ok_or(Error::State("the worker serves no rank of this process"))?;
+        let graphs = Arc::clone(&rank.graphs);
+        drop(rank);
+
+        lock(&graphs).open_region(runner, generation, bytes)
+    }
+
+    /// Kernel generation `generation` committed: on every rank of this process, each region it
+    /// mapped becomes its runner's and the replaced one is given back
+    /// (`GraphPool::commit_regions`). A peer gives its own back as its process commits.
+    ///
+    /// # Errors
+    ///
+    /// The first pool's refusal; every rank's are given back all the same.
+    pub(crate) fn commit_regions(&self, generation: u64) -> Result<()> {
+        self.each_pool(|pool| pool.commit_regions(generation))
+    }
+
+    /// Gives back every region kernel generation `generation` mapped on this process's ranks
+    /// (`GraphPool::release_regions`).
+    ///
+    /// # Errors
+    ///
+    /// The first pool's refusal; every rank's are given back all the same.
+    pub(crate) fn release_regions(&self, generation: u64) -> Result<()> {
+        self.each_pool(|pool| pool.release_regions(generation))
+    }
+
+    /// Gives back every region a kernel generation before `generation` mapped on this process's
+    /// ranks (`GraphPool::release_regions_before`).
+    ///
+    /// # Errors
+    ///
+    /// The first pool's refusal; every rank's are given back all the same.
+    pub(crate) fn release_regions_before(&self, generation: u64) -> Result<()> {
+        self.each_pool(|pool| pool.release_regions_before(generation))
+    }
+
+    /// Calls `operation` on every rank's graph pool, whatever an earlier one returned, and
+    /// returns the first error.
+    fn each_pool(&self, operation: impl Fn(&mut GraphPool) -> Result<()>) -> Result<()> {
+        let mut first = Ok(());
+        for rank in &self.ranks {
+            let graphs = Arc::clone(&lock(rank).graphs);
+            let result = operation(&mut lock(&graphs));
+            if first.is_ok() {
+                first = result;
+            }
+        }
+        first
+    }
+
+    /// Executes a peer data-plane operation owned by this binding and returns its MessagePack
+    /// encoding, or returns `Err(operation)` when the operation belongs to another subsystem.
+    pub(crate) fn run_data_operation(
+        &self,
+        operation: DataOperation,
+    ) -> anyhow::Result<std::result::Result<Vec<u8>, DataOperation>> {
+        use DataOperation as Op;
+
+        let encoded = match operation {
+            Op::ReleaseSegments {
+                groups,
+                region,
+                from,
+            } => {
+                let released = self.release_segments(&groups, region, from)?;
+                let devices: Vec<u32> = released
+                    .into_iter()
+                    .flat_map(|(_, devices)| devices)
+                    .collect();
+                rmp_serde::to_vec(&devices)
+            }
+            Op::CreateSegments {
+                groups,
+                region,
+                count,
+            } => rmp_serde::to_vec(&self.create_segments(&groups, region, count)?),
+            Op::SegmentTables { groups, region } => {
+                rmp_serde::to_vec(&self.segment_tables(&groups, region)?)
+            }
+            Op::FittingSegments { groups, region } => {
+                rmp_serde::to_vec(&self.fitting_here(&groups, region)?)
+            }
+            Op::DeviceRooms { groups, region } => {
+                rmp_serde::to_vec(&self.device_rooms(&groups, region)?)
+            }
+            Op::WarmSegments { groups, region } => {
+                rmp_serde::to_vec(&self.warm_here(&groups, region)?)
+            }
+            Op::WarmRooms { regions } => rmp_serde::to_vec(&self.warm_rooms_here(&regions)?),
+            Op::LoweredLimits { fractions } => rmp_serde::to_vec(&self.lowered_here(&fractions)?),
+            Op::SetFractions { fractions } => {
+                rmp_serde::to_vec(&self.set_fractions_here(&fractions)?)
+            }
+            Op::Sleep => rmp_serde::to_vec(&self.sleep()?),
+            Op::SuspendGraphs => rmp_serde::to_vec(&self.suspend_graphs()?),
+            Op::RestoreGraphs => rmp_serde::to_vec(&self.restore_graphs()?),
+            Op::ReserveServing => rmp_serde::to_vec(&self.reserve_serving()?),
+            Op::CommitExperts { order } => rmp_serde::to_vec(&self.commit_experts(&order)?),
+            Op::ServingOrder => rmp_serde::to_vec(&self.served_here()),
+            other => return Ok(Err(other)),
+        };
+        encoded
+            .map(Ok)
+            .map_err(|error| anyhow::anyhow!("encoding the operation's value: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -58,7 +58,7 @@ impl WeightBinding {
     /// serving one: its drafts differ from the serving ones, which load or release the drafter
     /// and lay the model's recurrent state out, or it names another deployment module, whose
     /// model computes another forward (module documentation).
-    pub(crate) fn loads_model(&self, options: &GraphOptions) -> bool {
+    fn loads_model(&self, options: &GraphOptions) -> bool {
         let target = lock(&self.target);
         target.drafts != options.drafts || target.package != options.package
     }

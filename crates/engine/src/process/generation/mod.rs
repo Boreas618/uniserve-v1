@@ -56,7 +56,7 @@ use crate::runner::{GraphOptions, RunnerId};
 use crate::scheduler::GraphLimits;
 use crate::worker::{Measured, Reshape, Worker};
 
-use super::operations::{ask, at_boundary, every, stopped};
+use super::epoch::{PeerModules, ask, at_boundary, every, stopped};
 use crate::executor::{Route, Shadow};
 use crate::process::binding::{UpdateRoom, WeightBinding};
 use crate::scheduler::Message;
@@ -113,7 +113,7 @@ pub(crate) fn kernels(
     workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
     binding: &Arc<WeightBinding>,
-    peer_modules: Option<&Arc<super::operations::PeerModules>>,
+    peer_modules: Option<&Arc<PeerModules>>,
     boundary: &dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>,
     room: &dyn Fn(&BTreeSet<String>, &Shapes) -> Result<()>,
 ) -> Result<()> {

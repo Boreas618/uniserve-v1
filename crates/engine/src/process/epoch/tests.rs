@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use proto::config::{ParallelConfig, WorkerGroupConfig, WorkerGroupId, WorkerRank};
 
 use super::{by_host, drain, promote, release};
-use crate::process::operations::ask;
+use crate::process::epoch::ask;
 use crate::process::operations::tests::{KV_UNITS, Node, SEGMENT_UNITS, UNIT_BYTES, segment};
 use crate::scheduler::Message;
 use testkit::LONG;

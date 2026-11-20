@@ -1,122 +1,22 @@
-//! Each rank's model runner: how a main process loads, sizes and starts one rank of the epoch's
-//! engine configuration.
-//!
-//! `crate::process` is the main process itself: the control thread, the workers, the
-//! schedulers and the hot update. Everything it needs *before* it can start a thread comes from an
-//! epoch's configuration - which devices, which buckets are captured, which thread pools exist,
-//! which targets this rank speaks to - and none of that belongs in
-//! `proto::config::EngineConfig`: the config fixes the epoch and must not learn how the worker
-//! assembles its devices, its buckets or its graphs. It also does not hold every input, because
-//! half of what the main process needs is a property of the node it runs on (`EngineArgs`) or of
-//! the devices it measured.
-//!
-//! So the derivation lives here, on the consumer's side of the daemon/engine seam: a
-//! [`ModelRunner`] is one rank of the epoch's engine configuration resolved against the process's
-//! arguments, and the accessors below are the whole of what the main process asks of it. It
-//! dispatches by the model of the family the checkpoint resolved to ([`Family::model`]) and by the
-//! capabilities the loaded model implements; no concrete model is named here.
-//!
-//! A rank starts in the order `specs/engine-worker-port.md` §1.1 states, which
-//! `crate::process::ranks` drives: the model's meta load and the runner's profile run
-//! ([`text`]), the cache's layout and the division of the GPU's quota
-//! ([`memory`]), the device's owners and the serving runner
-//! ([`text`]), and what the rank states of its group once its workers are ready
-//! ([`report`]). A rank of a media deployment takes the same steps over the media
-//! runners of the blocks its group places on it and its media memory, and keeps no cache
-//! ([`video`]).
+//! Core per-rank model runner configuration, parallel mapping, and graph bucket resolution.
 
-pub(crate) mod buckets;
-pub(crate) mod memory;
-mod placement;
-pub(crate) mod report;
-pub(crate) mod text;
-pub(crate) mod video;
-
-use crate::runner::model::TextModel;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail};
+use nn::Split;
+use nn::family::{ExpertOrder, Family, Model, SequenceSplit, TextPlacement, VideoCheckpoint};
+use platform::DeviceId;
+use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
+use uniserve::video::Pipeline;
 
 use crate::parallel::HostGroup;
 use crate::runner::buckets::Buckets;
 use crate::runner::causal_lm::experts::{JoinHook, Member};
+use crate::runner::model::TextModel;
 use crate::runner::thread_pool::ThreadPool;
-use anyhow::{Context as _, Result, bail};
-use nn::Split;
-use nn::family::{ExpertOrder, Family, Model, Projection, SequenceSplit, TextPlacement};
-use platform::DeviceId;
-use proto::config::{
-    BlockConfig, EngineArgs, SequenceParallel, WorkerGroupConfig, WorkerGroupRole,
-};
-
-use buckets::tier_refusal;
-use placement::Mapping;
-
-/// How the weight binding loads this rank's model again: the rank's model runner, pointed at the
-/// target.
-pub(crate) struct RankModel {
-    model_runner: ModelRunner,
-}
-
-impl RankModel {
-    pub(crate) fn new(model_runner: ModelRunner) -> Self {
-        Self { model_runner }
-    }
-}
-
-impl RankModel {
-    /// The rank's model runner pointed at `target`'s checkpoint, drafts and deployment module.
-    ///
-    /// A video rank's family carries the deployment module that opened the checkpoint, so a change
-    /// of `target.package` resolves the checkpoint's family against the next module.
-    fn aimed(&self, target: &crate::process::binding::Target) -> Result<ModelRunner> {
-        let mut model_runner = self.model_runner.clone();
-        let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
-        config.model.model = target.checkpoint.to_string_lossy().into_owned();
-        config.speculative.num_draft_tokens = target.drafts;
-        config.package.clone_from(&target.package);
-        if model_runner.is_video()
-            && let Some(package) = &target.package
-            && let Some(family) =
-                crate::package::pipeline::family(package, model_runner.checkpoint())?
-        {
-            model_runner.family = family;
-        }
-        Ok(model_runner)
-    }
-}
-
-impl crate::process::binding::ModelLoad for RankModel {
-    fn load(
-        &self,
-        target: &crate::process::binding::Target,
-        weights: &dyn nn::RetainedWeights,
-    ) -> std::result::Result<(), String> {
-        self.model(target, weights).map(drop)
-    }
-
-    fn model(
-        &self,
-        target: &crate::process::binding::Target,
-        weights: &dyn nn::RetainedWeights,
-    ) -> std::result::Result<crate::runner::model::Model, String> {
-        let model_runner = self.aimed(target).map_err(|error| format!("{error:#}"))?;
-        let loaded = match model_runner.family.model {
-            Model::Text => model_runner
-                .load_text(weights, &target.experts)
-                .map(crate::runner::model::Model::Text),
-            Model::Video(_) => model_runner
-                .load_video(weights)
-                .map(crate::runner::model::Model::Video),
-        };
-        loaded.map_err(|error| format!("{error:#}"))
-    }
-
-    fn expert_layers(&self) -> BTreeMap<String, u32> {
-        self.model_runner.expert_layers()
-    }
-}
 
 /// One rank's model runner: it loads the rank's model on its device, divides what the device's
 /// quota leaves among the rank's storages and builds the rank's runner. The ranks of a process
@@ -124,40 +24,40 @@ impl crate::process::binding::ModelLoad for RankModel {
 #[derive(Clone)]
 pub(crate) struct ModelRunner {
     /// The family the checkpoint's declared class resolved to.
-    family: Family,
+    pub(super) family: Family,
     /// The process's arguments, which every rank of it shares: the epoch's engine configuration,
     /// the checkpoint, the epoch and the node's interfaces.
-    launch: Arc<EngineArgs>,
+    pub(super) launch: Arc<EngineArgs>,
     /// This rank's devices, as the worker's names for them.
-    devices: Vec<DeviceId>,
+    pub(super) devices: Vec<DeviceId>,
     /// The request slots this rank holds: the deployment's `max_running_requests`, or the fewer
     /// the division of its GPU's share decides ([`ModelRunner::with_slots`]).
-    slots: u32,
+    pub(super) slots: u32,
     /// The buckets every device of this rank captures: the build config's sizes within the
     /// batch bound, with a speculating deployment's verification and drafter buckets. The bound is
     /// the deployment's running requests whatever slots the division decides: the scheduling
     /// policy's limits are stated against those buckets, and a batch holds at most the group's
     /// slots whatever its buckets hold (`Capacity::holds`).
-    buckets: Buckets,
+    pub(super) buckets: Buckets,
     /// This rank's ordinal among the deployment's ranks (every worker group's, in the order the
     /// deployment states them), which the storage claims are keyed by.
-    rank: u32,
+    pub(super) rank: u32,
     /// The worker group this rank serves in: a text rank's group of the deployment (its prefill or
     /// decode group, or one data-parallel replica).
-    group: String,
+    pub(super) group: String,
     /// Ranks in this rank's worker group on every host.
-    world_size: usize,
+    pub(super) world_size: usize,
     /// This rank's part of the epoch's parallel shape, resolved with the model runner.
-    mapping: Mapping,
+    pub(super) mapping: Mapping,
     /// The members of the expert union of this node's ranks, on a deployment whose experts are
     /// split; `None` outside a union.
-    union: Option<u32>,
+    pub(super) union: Option<u32>,
     /// The media pipeline the checkpoint serves, as its family declares it (`uniserve::video`),
     /// checked once against the deployment's blocks; `None` for a text deployment.
-    pipeline: Option<Arc<uniserve::video::Pipeline>>,
+    pub(super) pipeline: Option<Arc<uniserve::video::Pipeline>>,
     /// The condition rows the denoiser's layouts hold, resolved once against the checkpoint
     /// (`ModelRunner::condition_capacity`); `None` for a text deployment.
-    condition_rows: Option<u32>,
+    pub(super) condition_rows: Option<u32>,
 }
 
 /// The buckets every rank of a deployment of `config` captures under the sizes of
@@ -225,67 +125,6 @@ pub(crate) struct Collective {
 }
 
 impl ModelRunner {
-    /// The epoch `launch` builds, with this node's arguments resolved against it.
-    ///
-    /// The devices are the node's, not the epoch's: the daemon
-    /// starts every rank of a node with the ordinals that rank serves, and a main process that
-    /// guessed its devices from the epoch's parallelism would capture graphs on another rank's
-    /// device.
-    pub(crate) fn of(launch: &EngineArgs, family: Family) -> Result<Self> {
-        let build = &launch.engine_config;
-        let mapping = Mapping::of(launch, build)?;
-        if launch.devices.is_empty() {
-            bail!(
-                "rank {} of group {} was started with no device to serve",
-                launch.rank,
-                launch.group
-            );
-        }
-        let mut devices = Vec::with_capacity(launch.devices.len());
-        for ordinal in &launch.devices {
-            let ordinal = i32::try_from(*ordinal).with_context(|| {
-                format!("device ordinal {ordinal} is outside the driver's range")
-            })?;
-            devices.push(DeviceId(ordinal));
-        }
-        // A speculating deployment's decode steps are verifications, each prefill and
-        // verification followed by its drafter's bucket.
-        let buckets = graph_buckets(build, &build.cuda_graph)?
-            .with_drafts(build.speculative.num_draft_tokens);
-        let rows_bound = u32::try_from(build.max_running_requests.get())
-            .context("more request slots than the protocol addresses")?;
-        let mut runner = Self {
-            family,
-            launch: Arc::new(launch.clone()),
-            devices,
-            slots: rows_bound,
-            buckets,
-            rank: launch.rank,
-            group: launch.group.clone(),
-            world_size: launch.world_size as usize,
-            mapping,
-            union: None,
-            pipeline: None,
-            condition_rows: None,
-        };
-
-        // A media checkpoint's pipeline, read once from its family: what every rank of it serves
-        // a part of, and what every block the deployment places must be a part of, of a form the
-        // block's owner admits.
-        if runner.is_video() {
-            let (_, opened) = runner.open_video_checkpoint()?;
-            let pipeline = opened.pipeline();
-            pipeline
-                .check()
-                .context("the model family declares a pipeline execution cannot run")?;
-            video::check_blocks(&pipeline, &build.parallel.worker_groups)
-                .context("the deployment places a block its pipeline does not admit")?;
-            runner.pipeline = Some(Arc::new(pipeline));
-            runner.condition_rows = Some(runner.condition_capacity(opened.as_ref())?);
-        }
-        Ok(runner)
-    }
-
     /// This rank holding `slots` request slots, as the division of its GPU's share decides
     /// (`crate::memory::division::request_slots`): the storages its slots take are sized by them,
     /// and its buckets are the deployment's.
@@ -301,281 +140,49 @@ impl ModelRunner {
         &self.launch.engine_config
     }
 
-    /// The process's arguments.
-    pub(crate) fn launch(&self) -> &EngineArgs {
-        &self.launch
+    /// The epoch number this rank starts for.
+    pub(super) fn epoch(&self) -> u64 {
+        self.launch.epoch
+    }
+
+    /// This process's engine launch id.
+    pub(super) fn engine_id(&self) -> u64 {
+        self.launch.engine
+    }
+
+    /// Whether this rank starts as a standby of its epoch's serving engine.
+    pub(super) fn is_standby(&self) -> bool {
+        standby(&self.launch)
+    }
+
+    /// The launch generation of the engine whose session this rank serves in.
+    pub(super) fn session_engine(&self) -> u64 {
+        self.launch
+            .world
+            .as_ref()
+            .map_or(self.launch.engine, |world| world.scheduler)
+    }
+
+    /// This rank's model runner pointed at `target`'s checkpoint, drafts, and deployment module.
+    pub(super) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {
+        let mut model_runner = self.clone();
+        let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
+        config.model.model = target.checkpoint.to_string_lossy().into_owned();
+        config.speculative.num_draft_tokens = target.drafts;
+        config.package.clone_from(&target.package);
+        if model_runner.is_video()
+            && let Some(package) = &target.package
+            && let Some(family) =
+                crate::package::pipeline::family(package, model_runner.checkpoint())?
+        {
+            model_runner.family = family;
+        }
+        Ok(model_runner)
     }
 
     /// The checkpoint this rank serves.
-    fn checkpoint(&self) -> &Path {
+    pub(super) fn checkpoint(&self) -> &Path {
         Path::new(&self.launch.engine_config.model.model)
-    }
-
-    /// One model runner per rank this process serves (one main process drives every device of its
-    /// node, one worker each), in rank order, each numbered and placed as the deployment places it
-    /// on this process's host ([`placed_ranks`]).
-    ///
-    /// Each rank is a rank of the deployment's worker group that places it, or a member of the
-    /// node's expert union when the deployment's schedulers or dedicated expert workers share
-    /// their experts in one ([`proto::config::EngineConfig::expert_union`]). Expert parallelism
-    /// outside a union shards each group's experts over its tensor-parallel ranks
-    /// ([`Self::text_placement`]).
-    pub(crate) fn ranks(&self) -> Result<Vec<Self>> {
-        let text = matches!(self.family.model, Model::Text);
-        let attention = self.attention_ranks()?;
-        // Dedicated expert ranks hold the experts between them, whatever the schedulers number.
-        let expert_ranks = match attention {
-            0 => self.mapping.expert_parallel,
-            _ => self.devices.len() as u32 - attention,
-        };
-        let union_ranks = expert_ranks + attention;
-        let tensor = self.mapping.tensor_parallel;
-        if text && tensor > 1 && union_ranks > 1 {
-            bail!(
-                "a deployment of {tensor} tensor ranks and {union_ranks} expert ranks in one \
-                 process: a tensor group and an expert union of one process's devices are not \
-                 served together"
-            );
-        }
-        if text {
-            self.check_text_groups(union_ranks)?;
-        }
-        // This process's ranks, each on the device that places it ([`placed_ranks`]).
-        let placed = placed_ranks(self.launch())?;
-        let count = placed.len();
-        // Each rank is a rank of the deployment's worker group that places it: its prefill or
-        // decode group, a data-parallel replica, or the one group of a parallel deployment. A
-        // group's ranks split one model over the group's devices along one axis: every layer's
-        // heads (tensor), the decoder stack's layers (pipeline) or every layer's rows (Ulysses
-        // sequence); each loads its part of the model on its own device and joins the group's
-        // collectives, and every batch of the group is passed to all of them
-        // (`crate::executor::Route`), those of another host's process through its peer link.
-        if text && union_ranks == 1 {
-            return placed
-                .into_iter()
-                .map(|(rank, _, _, device)| {
-                    let mut rank_runner = self.placed(rank)?;
-                    rank_runner.devices = vec![device];
-                    Ok(rank_runner)
-                })
-                .collect();
-        }
-        // A media deployment's ranks are every rank of its worker groups, each on the device
-        // that places it, which may hold ranks of several groups.
-        if !text {
-            return self.media_ranks();
-        }
-        // The schedulers of an expert-parallel deployment each hold one rank: its own cache and
-        // attention, its share of the experts, and a member of the union that runs their steps. A
-        // deployment of dedicated expert ranks puts its attention ranks first in the union.
-        if count != union_ranks as usize {
-            bail!(
-                "this node serves {count} devices and the deployment's experts are exchanged over \
-                 {union_ranks} ranks: an expert union lives on one node's devices, one rank each"
-            );
-        }
-        let groups = &self.engine_config().parallel.worker_groups;
-        placed
-            .into_iter()
-            .enumerate()
-            .map(|(index, (rank, group, _, device))| {
-                let mut rank_runner = self.clone();
-                rank_runner.devices = vec![device];
-                rank_runner.rank = rank;
-                rank_runner.world_size = 1;
-                // Each scheduler of the union drives its rank's own group.
-                rank_runner.group.clone_from(&groups[group].id.0);
-                // An attention rank holds the first rank's window and computes nothing with
-                // it; `DispatchViews::source_only` keeps it out of its forward.
-                rank_runner.mapping.union_rank = index as u32;
-                rank_runner.mapping.attention_ranks = attention;
-                rank_runner.mapping.expert_parallel = expert_ranks;
-                rank_runner.mapping.expert_rank = (index as u32).saturating_sub(attention);
-                rank_runner.union = Some(union_ranks);
-                Ok(rank_runner)
-            })
-            .collect()
-    }
-
-    /// Refuses a text deployment whose serving groups do not split the model alike, or that
-    /// splits it over pipeline stages or sequence members beside an expert union of
-    /// `union_ranks` members (`specs/engine-worker-port.md` §7.1): the session states one KV unit
-    /// layout for every group, from the first rank's cache, and a prefill group's rank hands its
-    /// units to the decode group's rank of the same position.
-    ///
-    /// # Errors
-    ///
-    /// Two serving groups whose `model` blocks state other degrees, or a pipeline or sequence
-    /// split in an expert union.
-    fn check_text_groups(&self, union_ranks: u32) -> Result<()> {
-        let groups = &self.engine_config().parallel.worker_groups;
-        let degrees = |group: &WorkerGroupConfig| {
-            group
-                .blocks
-                .get(proto::config::DEFAULT_BLOCK)
-                .map(|block| {
-                    (
-                        block.tensor_parallel_size,
-                        block.pipeline_parallel_size,
-                        block.sequence_parallel.clone(),
-                    )
-                })
-                .unwrap_or((1, 1, SequenceParallel::Local))
-        };
-        let mut serving = groups.iter().filter(|group| group.role.serves_requests());
-        let Some(first) = serving.next() else {
-            return Ok(());
-        };
-        let stated = degrees(first);
-        if let Some(other) = serving.find(|group| degrees(group) != stated) {
-            bail!(
-                "worker groups {} and {} split the model as {:?} and {:?}: every group of a text \
-                 deployment splits it alike, since its ranks lay their cache units out alike",
-                first.id,
-                other.id,
-                stated,
-                degrees(other)
-            );
-        }
-        let (_, pipeline, sequence) = &stated;
-        if union_ranks > 1 && (*pipeline > 1 || *sequence != SequenceParallel::Local) {
-            bail!(
-                "a deployment that splits its model over {pipeline} pipeline stages or the \
-                 sequence split {sequence:?} and exchanges its experts over {union_ranks} ranks: \
-                 pipeline and sequence groups are not served in an expert union"
-            );
-        }
-        Ok(())
-    }
-
-    /// This model runner as the deployment's rank `rank` in the text group that places it: its
-    /// group, its position in the group's parallel order (`parallel_order`) and its split along
-    /// the group's one axis (`specs/engine-worker-port.md` §7.1). The group's `model` block
-    /// states its degrees, of which one is the group's rank count and the others one.
-    ///
-    /// # Errors
-    ///
-    /// When no group places the rank, its `model` block does not hold it, its degrees are not
-    /// one axis of the group's ranks, or it states a sequence split other than Ulysses or an
-    /// overlapped projection step.
-    fn placed(&self, rank: u32) -> Result<Self> {
-        let groups = &self.engine_config().parallel.worker_groups;
-        let (index, member) =
-            WorkerGroupConfig::place_rank(groups, rank as usize).with_context(|| {
-                format!("the deployment's worker groups place no rank {rank} for this process")
-            })?;
-        let group = &groups[index];
-        let ranks = group.ranks.len();
-        let whole = BlockConfig::parallel((0..ranks).collect());
-        let block = group
-            .blocks
-            .get(proto::config::DEFAULT_BLOCK)
-            .unwrap_or(&whole);
-
-        let (sequence, projection) = match &block.sequence_parallel {
-            SequenceParallel::Local => (1, Projection::Gather),
-            SequenceParallel::Ulysses {
-                ulysses_degree,
-                projection,
-                projection_rows,
-            } => {
-                if let Some(rows) = projection_rows {
-                    bail!(
-                        "worker group {} states `projection_rows = {rows}`, an overlapped \
-                         exchange step of the video denoiser's: a text group exchanges every row \
-                         of a projection at once",
-                        group.id
-                    );
-                }
-                (*ulysses_degree, placement::head_projection(*projection))
-            }
-            other => bail!(
-                "worker group {} states the sequence split {other:?}: a text group splits its \
-                 sequence over Ulysses members alone",
-                group.id
-            ),
-        };
-        let degrees = [
-            block.tensor_parallel_size,
-            block.pipeline_parallel_size,
-            sequence,
-        ];
-        let axes = degrees.iter().filter(|degree| **degree > 1).count();
-        if axes > 1 || degrees.iter().product::<usize>() != ranks {
-            bail!(
-                "worker group {} places {ranks} ranks and its `{}` block states tensor, pipeline \
-                 and sequence degrees {degrees:?}: a text group's ranks are one parallel group \
-                 along one axis",
-                group.id,
-                proto::config::DEFAULT_BLOCK
-            );
-        }
-        // Expert parallelism outside an expert union shards a group's routed experts over its
-        // tensor-parallel ranks; a group split along its pipeline or its sequence has none.
-        if self.mapping.group_experts && block.tensor_parallel_size == 1 && ranks > 1 {
-            bail!(
-                "worker group {} splits its model over pipeline and sequence degrees ({}, {}) \
-                 with `moe_config.expert_parallel`: expert parallelism shards a group's routed \
-                 experts over its tensor-parallel ranks, or over an expert union of one-rank \
-                 schedulers or dedicated expert workers",
-                group.id,
-                block.pipeline_parallel_size,
-                sequence
-            );
-        }
-        // The stages of a pipeline meet on the host before each handoff an eager forward makes
-        // (`crate::process::ranks`, `pipeline_meetings`), at a barrier of one process.
-        if block.pipeline_parallel_size > 1
-            && group
-                .ranks
-                .iter()
-                .any(|placed| placed.host != group.ranks[0].host)
-        {
-            bail!(
-                "worker group {} places its pipeline stages on more than one host: a pipeline \
-                 group's stages are ranks of one process, which meet on the host before each \
-                 handoff of an eager forward",
-                group.id
-            );
-        }
-        let position = parallel_order(group)
-            .iter()
-            .position(|held| *held == member)
-            .with_context(|| {
-                format!(
-                    "the `{}` block of worker group {} holds ranks {:?}, not its rank {member}",
-                    proto::config::DEFAULT_BLOCK,
-                    group.id,
-                    block.ranks
-                )
-            })?;
-        let position =
-            u32::try_from(position).context("a group wider than the protocol addresses")?;
-        let along = |degree: usize| -> Result<Split> {
-            let size =
-                u32::try_from(degree).context("a degree wider than the protocol addresses")?;
-            Ok(Split::new(size, if size > 1 { position } else { 0 })?)
-        };
-        let (tensor, pipeline, sequence) = (
-            along(block.tensor_parallel_size)?,
-            along(block.pipeline_parallel_size)?,
-            along(sequence)?,
-        );
-
-        let mut placed = self.clone();
-        placed.rank = rank;
-        placed.group = group.id.0.clone();
-        placed.world_size = ranks;
-        placed.mapping.tensor_parallel = tensor.size();
-        placed.mapping.tensor_rank = tensor.rank();
-        placed.mapping.pipeline_parallel = pipeline.size();
-        placed.mapping.pipeline_rank = pipeline.rank();
-        placed.mapping.sequence = SequenceSplit {
-            split: sequence,
-            projection,
-        };
-        placed.mapping.position = position;
-        Ok(placed)
     }
 
     /// The stages of this rank's pipeline, one for a rank of no pipeline.
@@ -586,43 +193,6 @@ impl ModelRunner {
     /// The worker group this rank serves in.
     pub(crate) fn group(&self) -> &str {
         &self.group
-    }
-
-    /// The parallel groups of a text deployment whose ranks are each one group's
-    /// ([`Self::ranks`]), with this rank's place among them: every worker group of more than one
-    /// rank, its ranks as members of the host group, whose members are the deployment's ranks,
-    /// in the group's parallel order (`parallel_order`), so a rank's place in its communicator is
-    /// its position. `None` for a member of an expert union, whose tensor group is the parallel
-    /// shape's over the whole host group.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::placed`] fails for this rank.
-    pub(crate) fn parallel_groups(&self) -> Result<Option<Collective>> {
-        if !matches!(self.family.model, Model::Text) || self.union.is_some() {
-            return Ok(None);
-        }
-        let groups = &self.engine_config().parallel.worker_groups;
-        let firsts = WorkerGroupConfig::first_ranks(groups);
-        let members: Vec<Vec<usize>> = firsts
-            .iter()
-            .zip(groups)
-            .map(|(first, group)| {
-                parallel_order(group)
-                    .into_iter()
-                    .map(|member| first + member)
-                    .collect()
-            })
-            .collect();
-        let placed = self.placed(self.rank)?;
-        let (group, _) =
-            WorkerGroupConfig::place_rank(groups, self.rank as usize).with_context(|| {
-                format!("the deployment's worker groups place no rank {}", self.rank)
-            })?;
-        Ok(Some(Collective {
-            groups: members,
-            member: Some((group, placed.mapping.position as usize)),
-        }))
     }
 
     /// The rows one rank's exchange carries at most: the largest batch its buckets hold.
@@ -636,7 +206,7 @@ impl ModelRunner {
 
     /// Leading ranks of a deployment whose experts live on dedicated ranks, from its worker groups:
     /// the ranks of every group that is not an expert group, and zero without one.
-    fn attention_ranks(&self) -> Result<u32> {
+    pub(super) fn attention_ranks(&self) -> Result<u32> {
         let groups = &self.engine_config().parallel.worker_groups;
         let experts = |group: &&WorkerGroupConfig| group.role == WorkerGroupRole::Experts;
         if !groups.iter().any(|group| experts(&group)) {
@@ -729,14 +299,58 @@ impl ModelRunner {
         self.rank
     }
 
-    /// This rank's devices, in the order the daemon named them.
-    pub(crate) fn devices(&self) -> &[DeviceId] {
-        &self.devices
+    /// This rank's primary device, if any.
+    pub(super) fn device(&self) -> Option<DeviceId> {
+        self.devices.first().copied()
     }
 
-    /// The buckets this rank captures.
-    pub(crate) fn buckets(&self) -> &Buckets {
-        &self.buckets
+    /// Compiles range-marker kernels for every device this runner serves, returning `None` when
+    /// it holds no device.
+    pub(crate) fn compile_range_markers(
+        &self,
+        compiler: &crate::modules::kernels::Compiler,
+    ) -> Result<Option<Vec<(DeviceId, crate::profiling::markers::Kernels)>>> {
+        if self.devices.is_empty() {
+            return Ok(None);
+        }
+        let sources = [
+            (
+                kernels::range_marker::SOURCE,
+                kernels::range_marker::stamp(),
+            ),
+            (
+                kernels::range_marker::SOURCE,
+                kernels::range_marker::clock(),
+            ),
+        ];
+        let compiled = self
+            .devices
+            .iter()
+            .map(|&device| {
+                let images = compiler.images(device, &sources)?;
+                let kernels = crate::profiling::markers::Kernels {
+                    stamp: Arc::clone(&images[0]),
+                    clock: Arc::clone(&images[1]),
+                };
+                Ok((device, kernels))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(compiled))
+    }
+
+    /// The number of buckets this rank captures.
+    pub(super) fn bucket_count(&self) -> u64 {
+        self.buckets.iter().len() as u64
+    }
+
+    #[cfg(test)]
+    pub(super) fn bucket_bounds(&self) -> (u32, u32) {
+        self.buckets.bounds()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_single_device(&self, device: DeviceId) -> bool {
+        self.devices.as_slice() == [device]
     }
 
     /// Batches the rank's worker group keeps in flight: the group's `queue_depth`, which the
@@ -1025,4 +639,215 @@ pub(crate) fn split(rank: usize, ranks: usize) -> (u64, u64) {
     } else {
         (0, 0)
     }
+}
+
+impl ModelRunner {
+    /// The checkpoint the deployment's family reads, which the model the executors compute opens
+    /// over: a causal model's shards, or a video pipeline composed from the deployment's sources
+    /// ([`Self::open_video_checkpoint`]).
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint whose headers do not read, or sources that do not compose.
+    pub(crate) fn checkpoint_read(&self) -> Result<nn::Checkpoint> {
+        match self.family.model {
+            Model::Video(_) => Ok(self.open_video_checkpoint()?.0),
+            Model::Text => nn::Checkpoint::open(self.checkpoint())
+                .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display())),
+        }
+    }
+
+    /// This rank's video checkpoint as its family composes it from the deployment's sources (the
+    /// checkpoint the launch names, the base release it continues and the adapter fused into
+    /// it), with the family's reading of it under the epoch's precision policy.
+    ///
+    /// The launch carries the deployment's local paths, so each is a local source, whose files
+    /// are identified by their status.
+    pub(super) fn open_video_checkpoint(
+        &self,
+    ) -> Result<(nn::Checkpoint, Box<dyn VideoCheckpoint>)> {
+        let Model::Video(family) = self.family.model else {
+            bail!("a causal language model holds no video pipeline");
+        };
+        let model = &self.engine_config().model;
+        let local = |path: &String| nn::Source::Local(PathBuf::from(path));
+        let sources = nn::Sources {
+            checkpoint: nn::Source::Local(self.checkpoint().to_path_buf()),
+            base: model.base.as_ref().map(local),
+            adapter: model.lora_path.as_ref().map(local),
+        };
+
+        family
+            .open(&sources, &model.quantization)
+            .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
+    }
+
+    /// The media pipeline the rank's checkpoint serves, as its family declares it (`uniserve::video`),
+    /// which [`ModelRunner::of`](super::ModelRunner::of) read and checked once.
+    ///
+    /// # Errors
+    ///
+    /// A rank of a text deployment, which serves no pipeline.
+    pub(crate) fn pipeline(&self) -> Result<&Pipeline> {
+        self.pipeline
+            .as_deref()
+            .context("a rank of a text deployment serves no media pipeline")
+    }
+
+    /// The deployment's configuration of this rank's worker group.
+    pub(super) fn worker_group(&self) -> Option<&WorkerGroupConfig> {
+        self.engine_config()
+            .parallel
+            .worker_groups
+            .iter()
+            .find(|group| group.id.0 == self.group)
+    }
+
+    /// This rank's position in its worker group.
+    ///
+    /// # Errors
+    ///
+    /// A rank the deployment's groups do not place.
+    pub(crate) fn position(&self) -> Result<usize> {
+        let groups = &self.engine_config().parallel.worker_groups;
+        WorkerGroupConfig::place_rank(groups, self.rank as usize)
+            .map(|(_, position)| position)
+            .with_context(|| format!("the deployment's worker groups place no rank {}", self.rank))
+    }
+}
+
+/// How this rank takes part in the deployment's parallel shape, as the build config
+/// fixes it and the daemon's launch places it.
+#[derive(Clone)]
+pub(crate) struct Mapping {
+    pub(super) tensor_parallel: u32,
+    pub(super) tensor_rank: u32,
+    /// The stages of a text group's pipeline, and this rank's stage.
+    pub(super) pipeline_parallel: u32,
+    pub(super) pipeline_rank: u32,
+    /// A text group's Ulysses sequence split and this rank's member of it.
+    pub(super) sequence: SequenceSplit,
+    /// This rank's position in its worker group's parallel order (`parallel_order`): its place
+    /// along the group's one axis and its part of every unit of the session's regions.
+    pub(super) position: u32,
+    /// The ranks of the expert union that share the routed experts, and which share this rank
+    /// keeps; one rank outside a union.
+    pub(super) expert_parallel: u32,
+    pub(super) expert_rank: u32,
+    /// This rank's place in the expert union, attention ranks first.
+    pub(super) union_rank: u32,
+    /// Leading ranks of the union that hold no experts.
+    pub(super) attention_ranks: u32,
+    /// Whether expert parallelism shards the routed experts over this rank's own worker group
+    /// rather than an expert union: each of the group's tensor-parallel ranks holds whole
+    /// experts and runs them over every token of the group's batches
+    /// ([`proto::config::EngineConfig::expert_union`]).
+    pub(super) group_experts: bool,
+}
+
+impl Mapping {
+    /// This rank's part of the epoch's parallel shape.
+    ///
+    /// Tensor parallelism splits every layer of the group's ranks. Expert parallelism splits the
+    /// routed experts of the deployment's schedulers when they form an expert union, and
+    /// otherwise those of each scheduler's group over its tensor-parallel ranks. A rank's
+    /// ordinal places it in both: its tensor rank is its position inside its scheduler's group,
+    /// and its expert rank in a union is which scheduler's share of the experts it keeps.
+    pub(super) fn of(launch: &EngineArgs, build: &proto::config::EngineConfig) -> Result<Self> {
+        let tensor_parallel = u32::try_from(build.parallel.tensor_parallel_size.get())
+            .context("a tensor-parallel degree larger than u32::MAX")?;
+        if tensor_parallel == 0 {
+            bail!("a tensor-parallel degree of zero splits nothing");
+        }
+        let data_parallel = u32::try_from(build.parallel.data_parallel_size.get())
+            .context("a data-parallel degree larger than u32::MAX")?;
+        let union = build.expert_union();
+        let expert_parallel = if union { data_parallel } else { 1 };
+        let tensor_rank = launch.rank % tensor_parallel;
+        Ok(Self {
+            tensor_parallel,
+            tensor_rank,
+            pipeline_parallel: 1,
+            pipeline_rank: 0,
+            sequence: SequenceSplit::WHOLE,
+            position: tensor_rank,
+            expert_parallel,
+            expert_rank: (launch.rank / tensor_parallel) % expert_parallel,
+            union_rank: 0,
+            attention_ranks: 0,
+            group_experts: build.moe.expert_parallel && !union,
+        })
+    }
+
+    /// The placement this rank's causal language model loads at, for a deployment that drafts
+    /// `draft_tokens` tokens a step: its tensor, pipeline and sequence splits, its share of the
+    /// expert union's experts, and, when expert parallelism shards its own group's experts,
+    /// whole experts of its tensor-parallel group's slots (`docs/expert_parallelism.md`).
+    ///
+    /// # Errors
+    ///
+    /// A split whose rank lies outside its degree.
+    pub(super) fn text_placement(&self, draft_tokens: u32) -> Result<TextPlacement> {
+        Ok(TextPlacement {
+            tensor: Split::new(self.tensor_parallel, self.tensor_rank)?,
+            pipeline: Split::new(self.pipeline_parallel, self.pipeline_rank)?,
+            sequence: self.sequence,
+            experts: Split::new(self.expert_parallel, self.expert_rank)?,
+            tensor_experts: self.group_experts,
+            // The drafter's layers load when the deployment speculates with them, and a model
+            // whose state keeps a window per request sizes it by the drafts.
+            drafter: draft_tokens > 0,
+            // No deployment option selects the tower: every tower a checkpoint declares is
+            // served.
+            vision: true,
+            draft_tokens,
+        })
+    }
+}
+
+/// The refusal a stated graph tier earns, if any.
+///
+/// The two bounds are not the same kind of thing, and this is where that is decided:
+///
+/// - **The token bound is a limit a policy is checked against.** The scheduler holds its
+///   policy's `max_num_batched_tokens` to the largest token count its groups' buckets hold
+///   (`crate::scheduler::policy::ceilings`, from `Capacity::buckets`), and a policy that declares
+///   more is refused. A token tier capture drops therefore changes what a deployment's policy may
+///   declare, and the deployment would find that out while its update prepares - after weights, from a
+///   sentence about two numbers its own file does not contain. It is refused here instead.
+/// - **The row bound only sizes a batch.** A decode tier above the request bound changes no
+///   policy's declaration: the scheduler forms batches of at most the group's slots
+///   (`Capacity::holds`), whatever its buckets hold, which is what a deployment whose limits move
+///   in place relies on - its tiers outlive one setting of the bound. It refuses nothing.
+///
+/// A zero states no size at all and is dropped, as it always was.
+pub(super) fn tier_refusal(
+    decode: Option<&[u32]>,
+    rows: u32,
+    prefill: &[u32],
+    longest: u32,
+) -> Option<String> {
+    // Named for the reader, decided as below: rows within the bound or not, this is not a refusal.
+    let _ = (decode, rows);
+    let stated = prefill
+        .iter()
+        .copied()
+        .find(|size| *size != 0 && *size > longest)?;
+    Some(format!(
+        "cuda_graph_config.prefill_token_sizes states {stated}, above the {longest} that \
+         max_model_len admits: the bucket would be captured and never filled, and the buckets a \
+         policy's token budget is checked against are the ones capture keeps - so this rank would \
+         refuse a policy against a bound the deployment never named"
+    ))
+}
+
+/// Whether `launch` starts a standby of its epoch's serving engine: it succeeds an engine of its
+/// own epoch (a switch's target succeeds another epoch's), whose regions it maps and whose
+/// reservations in the GPUs' quotas the Storage Server keeps for the process that replaces it.
+/// It reserves its warm process and grows its regions once it is promoted.
+pub(crate) fn standby(launch: &EngineArgs) -> bool {
+    launch
+        .predecessor
+        .as_ref()
+        .is_some_and(|predecessor| predecessor.epoch == launch.epoch)
 }
