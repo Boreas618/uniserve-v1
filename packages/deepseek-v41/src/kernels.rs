@@ -678,6 +678,9 @@ fn expert_gemm(a: ExpertGemm<'_>) -> Result<()> {
 
 struct ExpertUpKernel;
 
+/// The channels of a slot one program of the experts' activation computes.
+const ACT_CHANNELS: usize = 256;
+
 impl Kernel<ExpertUp> for ExpertUpKernel {
     fn launch(&self, a: ExpertUpArgs<'_>) -> Result<()> {
         let (width, top) = (a.out.width(), a.routes.width() / 2);
@@ -715,13 +718,15 @@ impl Kernel<ExpertUp> for ExpertUpKernel {
                 Param::Int("held", grouping.held),
                 Param::Int("capacity", grouping.capacity),
             ],
+            // Runs of 256 channels: at a prefill's grouping on a GB200, 101.7 us in runs of
+            // 1024 and 50.0 us in runs of 256.
             &[
                 ("TOP", Value::from(top)),
                 ("BLOCK_M", Value::from(grouping.tile)),
-                ("BLOCK", Value::Integer(1024)),
+                ("BLOCK", Value::from(ACT_CHANNELS)),
                 warps(4),
             ],
-            [width.div_ceil(1024), grouping.tiles, 1],
+            [width.div_ceil(ACT_CHANNELS), grouping.tiles, 1],
         )
     }
 }
