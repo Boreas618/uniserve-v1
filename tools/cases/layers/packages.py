@@ -127,12 +127,10 @@ CHANGES = [
         "the weights in place: the re-saved checkpoint",
         lambda s: {**s, "model_dir": RESAVED},
     ),
-    (
-        "09-nvfp4",
-        "the weights to NVFP4, with the served checkpoint's request-processing "
-        "files",
-        lambda s: {**s, "model_dir": NVFP4},
-    ),
+    # Change 8, the weights to NVFP4 (`model_dir = NVFP4`, with the served
+    # checkpoint's request-processing files), enters the chain here once
+    # Qwen3.6's package reads an NVFP4 checkpoint; the packages after it would
+    # serve it.
     (
         "10-mesh",
         "the device mesh: TP2 x DP1 plus TP1 x DP1 on GPUs 0 to 2",
