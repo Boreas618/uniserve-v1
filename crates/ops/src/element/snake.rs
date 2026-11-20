@@ -40,7 +40,7 @@ pub struct Args {
 pub struct Snake;
 
 impl Op for Snake {
-    const NAME: &'static str = proto::module::operator::SNAKE;
+    const NAME: &'static str = "snake";
 
     type Args<'a> = Args;
 }

@@ -8,16 +8,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::batch::cache::CacheGroupKind;
-use crate::batch::{Phase, Shape, Variant};
+use crate::batch::cache::ContextPolicy;
+use crate::batch::{Shape, StepMode};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
-use proto::config::{
-    BlockConfig, BlockDistribution, HostBlock, SchedulerConfig, Tuning, WorkerGroupConfig,
-    WorkerRank,
-};
+use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::request::{GenerationLimits, GenerationRequest};
-use storage::runtime::{self, Class, Completion, GroupId, OwnerId, Region, Tier};
+use storage::runtime::{self, Class, Completion, GroupId, OwnerId, Region, Medium};
 use storage::{Key, QueuePair};
 
 use super::kv::{Cached, DEVICE};
@@ -122,7 +119,7 @@ fn configs() -> Vec<WorkerGroupConfig> {
 fn layouts(count: usize) -> (runtime::Open, runtime::Opened) {
     let region = |name: &str, units| Region {
         name: name.to_owned(),
-        tier: Tier::Device,
+        tier: Medium::Device,
         space: name.to_owned(),
         unit_bytes: 1 << 20,
         part_bytes: 1 << 20,
@@ -226,23 +223,18 @@ fn built(
 
 pub(crate) fn capacity() -> Capacity {
     Capacity {
-        phases: 0,
+        functions: BTreeMap::new(),
         slots: 16,
         kv_cache: None,
         cache_groups: Vec::new(),
         seeds: Vec::new(),
         buckets: Vec::new(),
-        rows: [0; crate::batch::Phase::COUNT],
         max_model_len: 4096,
-        denoise_steps: 0,
         bos_token_id: 0,
         eos_token_ids: Vec::new(),
         token_history: 0,
         feature_bytes: 0,
         encoder_identity: String::new(),
-        latent_seed: 0,
-        media_bytes: Vec::new(),
-        pipeline: None,
         call_window: 2,
     }
 }
@@ -274,14 +266,13 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         input: input.into(),
         arrival: now,
         status: RequestStatus::WaitingForRemoteKvs,
-        placement: [None; crate::batch::Phase::COUNT],
+        placement: BTreeMap::new(),
         attachments: attachments
             .iter()
             .map(|&(group, owner, slot)| (group, owner, slot, false))
             .collect(),
-        scheduled: [0; crate::batch::Phase::COUNT],
-        completed: [0; crate::batch::Phase::COUNT],
-        plan: None,
+        scheduled: BTreeMap::new(),
+        completed: BTreeMap::new(),
         early: Vec::new(),
         blocks: vec![Blocks::default(); 2],
         queued: true,
@@ -300,7 +291,6 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         num_encoded_inputs: 0,
         encodings: Vec::new(),
         unpinned: Vec::new(),
-        crossings: Vec::new(),
         num_acknowledged_tokens: 0,
         terminal: None,
         event_credit: 64,
@@ -939,8 +929,8 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
         Err(other) => panic!("refused for another cause: {other}"),
         Ok(_) => panic!("the deployment passed the startup checks"),
     };
-    let serving = |phase: Phase| Capacity {
-        phases: 1 << phase.index(),
+    let serving = |function: &str| Capacity {
+        functions: BTreeMap::from([(function.to_owned(), 16)]),
         ..capacity()
     };
     let [a, b] = <[WorkerGroupConfig; 2]>::try_from(configs()).unwrap();
@@ -949,14 +939,14 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
 
     let unbounded = Capacity {
         max_model_len: 0,
-        ..serving(Phase::Prefill)
+        ..serving("prefill")
     };
     assert!(refusal(vec![(a.clone(), unbounded)]).contains("longest sequence"));
 
     // Two groups of 16 slots for the 128 running requests of the default limits run 32.
     let cached = Capacity {
-        cache_groups: vec![(CacheGroupKind::Full, 16)],
-        ..serving(Phase::Prefill)
+        cache_groups: vec![(ContextPolicy::append(), 16)],
+        ..serving("prefill")
     };
     let groups = vec![(a.clone(), cached.clone()), (b.clone(), cached)];
     let Ok(bench) = built(1024, SchedulerConfig::default(), groups) else {
@@ -966,7 +956,7 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
 
     let encoding = |identity: &str| Capacity {
         encoder_identity: identity.to_owned(),
-        ..serving(Phase::VisionEncode)
+        ..serving("encode_image")
     };
     let differing = vec![
         (a.clone(), encoding("vision-weights-a")),
@@ -974,44 +964,10 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
     ];
     assert!(refusal(differing).contains("compute their encoder outputs"));
     let alike = vec![
-        (a.clone(), encoding("vision-weights-a")),
-        (b.clone(), encoding("vision-weights-a")),
+        (a, encoding("vision-weights-a")),
+        (b, encoding("vision-weights-a")),
     ];
     assert!(built(1024, SchedulerConfig::default(), alike).is_ok());
-
-    // Group A decodes one unit per round on its one rank, which lies on `localhost`; group B's
-    // codec encodes it on its one rank, on `elsewhere` and then on `localhost`.
-    let with = |mut config: WorkerGroupConfig, block: &str, host: &str| {
-        let units = BlockConfig {
-            distribution: Some(BlockDistribution::TemporalUnits),
-            ..BlockConfig::parallel(vec![0])
-        };
-        config.blocks.insert(block.to_owned(), units);
-        config.ranks = vec![WorkerRank {
-            host: host.to_owned(),
-            device: "cpu".parse().unwrap(),
-        }];
-        config
-    };
-    // Both groups serve parts of a video pipeline, whose video decoder block they place.
-    let media = |phase: Phase| Capacity {
-        pipeline: Some(testkit::layouts::pipeline()),
-        ..serving(phase)
-    };
-    let decoder = (
-        with(a, "video_decoder", "localhost"),
-        media(Phase::VideoDecode),
-    );
-    let encoder = |host| {
-        (
-            with(b.clone(), HostBlock::VideoCodec.name(), host),
-            media(Phase::VideoEncode),
-        )
-    };
-    let crossing = vec![decoder.clone(), encoder("elsewhere")];
-    assert!(refusal(crossing).contains("decodes video units"));
-    let beside = vec![decoder, encoder("localhost")];
-    assert!(built(1024, SchedulerConfig::default(), beside).is_ok());
 }
 
 /// A step's budget is the step values of the snapshot it began with, lowered to what the
@@ -1023,8 +979,8 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
 fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
     // Both groups prefill and captured one bucket of 8 rows and 512 tokens.
     let prefills = Capacity {
-        phases: 1 << Phase::Prefill.index(),
-        buckets: vec![Shape::prefill(8, 512, Variant::PrefillWrite)],
+        functions: BTreeMap::from([("prefill".to_owned(), 16)]),
+        buckets: vec![Shape::prefill(8, 512, StepMode::PREFILL_WRITE)],
         ..capacity()
     };
     let groups = configs()
@@ -1212,7 +1168,7 @@ fn a_store_in_flight_at_shutdown_ends_before_the_scheduler_stops() {
     let store = runtime::Request::Store {
         group: A,
         keys: vec![key(1)],
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     bench.scheduler.submit(store.clone());
     bench.scheduler.post().unwrap();
@@ -1338,13 +1294,13 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
     scheduler.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
     scheduler.limits.features = proto::request::GenerationFeatures::all();
     scheduler.groups[0].capacity.buckets = vec![
-        Shape::decode(8, Variant::DecodeGreedy),
-        Shape::prefill(8, 512, Variant::PrefillGreedy),
+        Shape::decode(8, true),
+        Shape::prefill(8, 512, StepMode::PREFILL_GREEDY),
     ];
     let serving = Arc::new(super::GraphLimits {
         config: SchedulerConfig::default(),
         buckets: vec![(A, scheduler.groups[0].capacity.buckets.clone())],
-        phases: Vec::new(),
+        functions: Vec::new(),
         max_logprobs: 0,
     });
     let asking = |logprobs: u32| {
@@ -1389,11 +1345,11 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
         buckets: vec![(
             A,
             vec![
-                Shape::decode(4, Variant::DecodeGreedy),
-                Shape::prefill(4, 128, Variant::PrefillGreedy),
+                Shape::decode(4, true),
+                Shape::prefill(4, 128, StepMode::PREFILL_GREEDY),
             ],
         )],
-        phases: Vec::new(),
+        functions: Vec::new(),
         max_logprobs: 3,
     });
     take(scheduler, &next);

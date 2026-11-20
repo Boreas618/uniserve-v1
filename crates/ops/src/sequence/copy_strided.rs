@@ -39,7 +39,7 @@ pub struct Args {
 pub struct CopyStrided;
 
 impl Op for CopyStrided {
-    const NAME: &'static str = proto::module::operator::COPY_STRIDED;
+    const NAME: &'static str = "copy_strided";
 
     type Args<'a> = Args;
 }

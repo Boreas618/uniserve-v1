@@ -33,7 +33,7 @@ use std::os::fd::{AsFd as _, BorrowedFd};
 use std::time::Duration;
 
 use ::storage::protocol::{Hits, Holding, Key, NodeHits};
-use ::storage::runtime::Tier;
+use ::storage::runtime::Medium;
 
 use crate::ClientId;
 use crate::timer::Timer;
@@ -84,9 +84,9 @@ impl Node {
         let mut index: HashMap<Key, u8> = HashMap::new();
         for holding in &tiers {
             let bit = match holding.tier {
-                Tier::Device => DEVICE,
-                Tier::Host => HOST,
-                Tier::Remote => continue,
+                Medium::Device => DEVICE,
+                Medium::Host => HOST,
+                Medium::Remote => continue,
             };
             for key in &holding.keys {
                 *index.entry(*key).or_default() |= bit;
@@ -111,10 +111,10 @@ impl Node {
 
     /// This node's holdings rendered for the KV program's tiering hook.
     fn to_kv(&self, name: &str) -> uniserve::kv::Node {
-        let tier = |tier: Tier| match tier {
-            Tier::Device => Some(uniserve::kv::Tier::Device),
-            Tier::Host => Some(uniserve::kv::Tier::Host),
-            Tier::Remote => None,
+        let tier = |tier: Medium| match tier {
+            Medium::Device => Some(uniserve::kv::Medium::Device),
+            Medium::Host => Some(uniserve::kv::Medium::Host),
+            Medium::Remote => None,
         };
         uniserve::kv::Node {
             name: name.to_owned(),
@@ -325,7 +325,7 @@ mod tests {
         Key([byte; 32])
     }
 
-    fn holding(tier: Tier, keys: &[u8]) -> Holding {
+    fn holding(tier: Medium, keys: &[u8]) -> Holding {
         Holding {
             tier,
             keys: keys.iter().copied().map(key).collect(),
@@ -347,8 +347,8 @@ mod tests {
             "a".into(),
             Some(7),
             vec![
-                holding(Tier::Device, &[1, 2]),
-                holding(Tier::Host, &[1, 2, 3, 5]),
+                holding(Medium::Device, &[1, 2]),
+                holding(Medium::Host, &[1, 2, 3, 5]),
             ],
         );
         let chain: Vec<Key> = [1, 2, 3, 4, 5].into_iter().map(key).collect();
@@ -371,9 +371,9 @@ mod tests {
     #[test]
     fn a_report_replaces_its_node_and_a_closed_connection_forgets_it() {
         let mut directory = directory();
-        directory.record("d", "a".into(), Some(7), vec![holding(Tier::Host, &[1, 2])]);
-        directory.record("d", "a".into(), Some(7), vec![holding(Tier::Host, &[9])]);
-        directory.report(vec![("d".into(), vec![holding(Tier::Device, &[1])])]);
+        directory.record("d", "a".into(), Some(7), vec![holding(Medium::Host, &[1, 2])]);
+        directory.record("d", "a".into(), Some(7), vec![holding(Medium::Host, &[9])]);
+        directory.report(vec![("d".into(), vec![holding(Medium::Device, &[1])])]);
         let chain = vec![key(1), key(2)];
         let hit = |directory: &Directory| {
             directory.hits("d", std::slice::from_ref(&chain))[0]

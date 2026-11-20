@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::handshake::{Child, ErrorKind, Scope};
 use crate::quota::Quota;
 use crate::records::{
-    Access, FabricHandle, HostStorage, Key, Location, StorageRecord, TensorRecord,
+    FabricHandle, HostStorage, Key, Location, Sharing, StorageRecord, TensorRecord,
 };
 
 /// Storage a transfer copies from or into, as its client names it.
@@ -21,7 +21,11 @@ pub enum Region {
     /// written: a read-only tensor is immutable. A key with copies at
     /// several locations names the copy at `at`; `None` names the key's
     /// only copy.
-    Tensor { key: Key, at: Option<Location> },
+    Tensor {
+        #[serde(with = "crate::serde_core::key")]
+        key: Key,
+        at: Option<Location>,
+    },
     /// Rank `rank`'s part of the host region `region` of the caller's
     /// deployment's buffer pool ([`Request::HostPart`]); offsets count from
     /// unit 0, at `unit × bytes` for the part's bytes of a unit.
@@ -321,7 +325,7 @@ pub struct FabricExport {
 /// field of a unit: for each unit `u` in `first..first + count`, `bytes`
 /// bytes at `offset + (u - first) * bytes` of the retained exclusive tensor
 /// `key` at `location`. This is the content of a rank's cache plane run
-/// (`engine::memory::cache::info::CachePlaneRun`), with the GPU stated as the location.
+/// (`engine::memory::pool::info::CachePlaneRun`), with the GPU stated as the location.
 ///
 /// A unit is not one byte range: its value planes, flags, scales and state
 /// planes are fields of their own. The runs of one field hold that field's
@@ -335,6 +339,7 @@ pub struct FabricExport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitRun {
     pub field: String,
+    #[serde(with = "crate::serde_core::key")]
     pub key: Key,
     pub location: Location,
     pub first: u32,
@@ -453,6 +458,7 @@ impl From<Location> for LinkEnd {
 pub struct Tensors {
     pub tensors: Vec<TensorRecord>,
     pub storages: Vec<StorageRecord>,
+    #[serde(with = "crate::serde_core::vec_key")]
     pub missing: Vec<Key>,
 }
 
@@ -486,6 +492,7 @@ pub struct Listing {
     /// Every deployment's quota of every GPU the server reserves.
     pub quotas: Vec<Quota>,
     /// The buffer pool of every deployment that opened a session.
+    #[serde(with = "crate::serde_core::vec_buffer_pool_listing")]
     pub buffer_pools: Vec<BufferPoolListing>,
 }
 
@@ -505,78 +512,9 @@ pub struct ChildListing {
     pub restart_in_ms: Option<u64>,
 }
 
-/// One deployment's buffer pool in a [`Listing`]: what it holds and what
-/// waits (`specs/buffer-pool.md` §8).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BufferPoolListing {
-    pub deployment: String,
-    /// Per region and class, the blocks observed in each state; free units
-    /// are in no block.
-    pub blocks: Vec<BlockCount>,
-    /// Every worker group of an open session, with what waits on it.
-    pub groups: Vec<GroupListing>,
-    /// Every request whose copies are in flight.
-    pub copies: Vec<CopyListing>,
-}
-
-/// The blocks of one region and class observed in one state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlockCount {
-    pub region: String,
-    /// The class, as the sessions number it; `None` for slot rows.
-    pub class: Option<u8>,
-    pub state: BlockState,
-    pub blocks: u32,
-}
-
-/// What a block is observed as, from who holds it: an entry of the cache
-/// (shared), an owner, a waiting commit or a copy writing it (private), or
-/// only deferred releases and ended copies (retired). The first that
-/// applies is the state, in the order declared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BlockState {
-    Shared,
-    Private,
-    Retired,
-}
-
-/// One worker group of a session: the `completed` word as the buffer pool
-/// last read it, and the stamps its deferred work waits for, in order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupListing {
-    pub epoch: u64,
-    pub group: u8,
-    pub completed: u64,
-    pub waiting: Vec<(u64, Waiting)>,
-}
-
-/// What deferred work does when its stamp is reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Waiting {
-    Release,
-    Commit,
-    Lend,
-    Finish,
-    /// A crossing (`storage::runtime::Request::Replicate`).
-    Replicate,
-}
-
-/// The copies one request started, while they are in flight: an
-/// worker's copies, whose `Finish` they wait for, or a task's, which ends
-/// by its deadline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CopyListing {
-    /// The epoch of the session, or `None` once its session closed.
-    pub epoch: Option<u64>,
-    pub scheduler: u16,
-    pub request: u64,
-    pub copies: u32,
-    /// The task's deadline in nanoseconds of the host's monotonic clock;
-    /// `None` for a worker's copies.
-    pub deadline: Option<u64>,
-}
+pub use uniserve_core::storage::{
+    BlockCount, BlockState, BufferPoolListing, CopyListing, GroupListing, Waiting,
+};
 
 /// The Transfer Server in a [`Listing`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,6 +564,7 @@ pub struct TaskTotal {
 /// One retained tensor in a [`Listing`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TensorListing {
+    #[serde(with = "crate::serde_core::key")]
     pub key: Key,
     pub name: String,
     pub scopes: Vec<Scope>,
@@ -636,7 +575,8 @@ pub struct TensorListing {
     pub storage_bytes: u64,
     pub dtype: String,
     pub shape: Vec<u64>,
-    pub access: Access,
+    #[serde(with = "crate::serde_core::sharing")]
+    pub access: Sharing,
     /// The process id of the tensor's writer, for an exclusive tensor that
     /// has one.
     pub writer: Option<i32>,

@@ -7,6 +7,7 @@ publish = false
 description = "A kernel package: `add_rms_norm` as a Triton program that traverses a row in fixed chunks, for rows wider than one program's registers hold."
 
 [dependencies]
+layers.workspace = true
 uniserve.workspace = true
 
 [lints]

@@ -19,10 +19,7 @@ use tracing::{debug, info, warn};
 
 use super::migration::{Migrator, Next, RequestEvents};
 use super::prepare::stats_sink;
-use super::schedule::{Routes, Slot};
 use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
-use crate::api::input::{AdapterSelection, ModelFiles, Processor};
-use crate::api::processing::Processors;
 use crate::config::Config;
 use crate::engine::client::{EngineClient, EngineOp, EngineState, StateSeeds, SubmitError};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
@@ -32,6 +29,19 @@ use crate::observation::record::Recorder;
 use crate::updates::UpdateError;
 use crate::updates::interference::Throttle;
 use crate::updates::observe::Observer;
+
+/// One scheduler's live load slot used when selecting a replica for a request.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Slot {
+    pub(super) running: usize,
+}
+
+/// Selected LoRA adapter identity passed on requests targeting a loaded adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterSelection {
+    pub slot: u32,
+    pub identity: String,
+}
 
 /// Adapts [`EngineControl`] to the transfer throttling trait used during epoch preparation.
 pub(super) struct ControlThrottle(pub(super) Arc<EngineControl>);
@@ -128,10 +138,6 @@ pub(crate) struct EpochTarget {
     /// Whether the requests in flight at the switch continue with the state they reached
     /// where the target computes otherwise (`in_flight = keep`).
     pub(crate) keep: bool,
-    /// The target's model files and processors when they process requests otherwise than
-    /// the served ones: the deployment's request processor is the target's from its switch
-    /// on, and the previous one's again on a rollback.
-    pub(crate) processing: Option<(Box<ModelFiles>, Arc<Processors>)>,
 }
 
 /// Keeps deployment updates and replica recovery out of a daemon handoff.
@@ -239,22 +245,12 @@ pub(crate) struct Replicas {
     epochs: Arc<Epochs>,
     /// The new requests that wait for a replica to accept them.
     held: AtomicUsize,
-    /// The request processor and active processor registry of the serving epoch.
-    processing: std::sync::Mutex<(Arc<Processor>, Arc<Processors>)>,
-    /// The deployment's schedule on the request path, and its record of the prompts it routed.
-    routes: Arc<Routes>,
 }
 
 impl Replicas {
     /// Builds the shared replica registry and monitors each initial replica.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the initial clients, active processor/processors, configuration, observer, recorder, updater and epoch table"
-    )]
     pub(super) fn new(
         clients: Vec<Arc<EngineClient>>,
-        processor: Processor,
-        processors: Arc<Processors>,
         options: &Config,
         observer: Arc<Observer>,
         recorder: Recorder,
@@ -289,8 +285,6 @@ impl Replicas {
             updates,
             epochs,
             held: AtomicUsize::new(0),
-            processing: std::sync::Mutex::new((Arc::new(processor), processors)),
-            routes: Arc::new(Routes::new(recorder)),
         })
     }
 
@@ -345,29 +339,6 @@ impl Replicas {
     /// The shared epoch records.
     pub(super) fn epochs(&self) -> &Arc<Epochs> {
         &self.epochs
-    }
-
-    /// The request processor new requests are processed with.
-    pub(crate) fn processor(&self) -> Arc<Processor> {
-        Arc::clone(&service::lock(&self.processing).0)
-    }
-
-    /// The processor registry covering the serving epoch's handlers and families.
-    pub(crate) fn processors(&self) -> Arc<Processors> {
-        Arc::clone(&service::lock(&self.processing).1)
-    }
-
-    /// Processes new requests with `processor` and `processors` from now on, returning the pair
-    /// it replaces: requests processed with the previous pair keep it to their ends.
-    pub(crate) fn process_with(
-        &self,
-        processor: Arc<Processor>,
-        processors: Arc<Processors>,
-    ) -> (Arc<Processor>, Arc<Processors>) {
-        std::mem::replace(
-            &mut *service::lock(&self.processing),
-            (processor, processors),
-        )
     }
 
     /// The replicas that serve requests now.
@@ -459,26 +430,6 @@ impl Replicas {
                 }
             }
         }
-    }
-
-    /// Routes `request` over `slots` through the deployment's schedule module, loading it
-    /// off the runtime's threads when needed.
-    pub(super) async fn route_scheduled(
-        &self,
-        config: &Config,
-        package: Option<&proto::config::Package>,
-        slots: &[Slot],
-        request: &proto::request::GenerationRequest,
-    ) -> Option<(usize, usize)> {
-        if !self.routes.loaded(package) {
-            let loading = Arc::clone(&self.routes);
-            let package = package.cloned();
-            let loaded = tokio::task::spawn_blocking(move || loading.load(package.as_ref())).await;
-            if let Ok(Err(error)) = loaded {
-                warn!("the deployment's schedule does not load on the request path: {error}");
-            }
-        }
-        self.routes.route(config, request, slots)
     }
 
     /// Looks up a loaded LoRA adapter by name.
@@ -801,11 +752,6 @@ impl Replica {
         self.hold.is_paused()
     }
 
-    /// Maximum KV cache segment unit count reported by the serving engine, if any.
-    pub(crate) fn max_segment_units(&self) -> Option<u32> {
-        self.hold.client()?.capabilities().max_segment_units
-    }
-
     /// Span window configured on this replica.
     pub(super) fn span_window(&self) -> Duration {
         service::lock(&self.config).profiling_config.span_window
@@ -843,55 +789,23 @@ impl Replica {
         self.migrator.submit(request, scheduler, handoff).await
     }
 
-    /// Takes over an in-flight engine stream adopted across an exec.
-    pub(super) fn take_over(
-        &self,
-        id: proto::request::RequestId,
-        consumed: u64,
-        acknowledgement: Option<&proto::handoff::Acknowledgement>,
-        record: Option<Request>,
-    ) -> anyhow::Result<RequestEvents> {
-        let client = self
-            .hold
-            .client()
-            .context("the replica of the response's handoff has no engine connection")?;
-        let stream = client.take_over(id, consumed, acknowledgement)?;
-        Ok(self.migrator.take_over(stream, consumed, record))
-    }
-
     /// Collects scheduler routing slots `(scheduler_index, slot)` from this replica.
     pub(super) fn scheduler_slots(&self) -> Vec<(u32, Slot)> {
         let Some(client) = self.hold.client() else {
             return Vec::new();
         };
-        let page = u64::from(service::lock(&self.config).kv_cache_config.block_tokens());
         let running = client.in_flight_by_scheduler();
         let mut out = Vec::with_capacity(running.len());
         for (scheduler, running) in running.into_iter().enumerate() {
             let scheduler = u32::try_from(scheduler).unwrap_or(u32::MAX);
-            let free = self
-                .observer
-                .free_pages(scheduler)
-                .map(|pages| pages.saturating_mul(page));
             out.push((
                 scheduler,
                 Slot {
-                    key: (self.ordinal, scheduler),
-                    running,
-                    free,
+                    running: running as usize,
                 },
             ));
         }
         out
-    }
-
-    /// The configuration its engine serves with: its arguments', or the one its options resolve
-    /// to for an engine the daemon started with none.
-    pub(crate) fn engine_config(&self) -> Option<proto::config::EngineConfig> {
-        let served = service::lock(&self.served)
-            .as_ref()
-            .map(|args| args.engine_config.clone());
-        served.or_else(|| crate::config::engine_config(&service::lock(&self.config)).ok())
     }
 
     /// Begins failure handling after the owner has its serving or trial

@@ -1,16 +1,16 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::batch::cache::CacheGroupKind;
+use crate::batch::cache::ContextPolicy;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
-    Batch, BatchId, Columns, DraftWork, Extent, MediaRow, NewSlot, Phase, Row, Shape, StateCopy,
-    Variant, VisionRows,
+    Batch, BatchId, Columns, DraftWork, Extent, NewSlot, Row, Shape, StateCopy, StepMode,
+    VisionRows,
 };
-use proto::config::{BlockConfig, BlockDistribution};
 use proto::module::commit::{self, COMMIT_FIELDS};
 use proto::request::{
-    ConditionExtent, DiffusionRequest, DiffusionSamplingParams, GenerationRequest, ImageEncoder,
-    ImageEncoderInput, ImageInput, RequestId, SamplingParams,
+    GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput, RequestId, SamplingParams,
 };
 use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
@@ -26,22 +26,21 @@ const EOS: u32 = 2;
 const BLOCK: u32 = 4;
 
 /// A scheduler whose groups serve a model with a full-attention cache group of blocks of four
-/// tokens, then `groups`, and four denoising steps.
-fn scheduler(groups: &[(CacheGroupKind, u32)]) -> Scheduler {
+/// tokens, then `groups`.
+fn scheduler(groups: &[(ContextPolicy, u32)]) -> Scheduler {
     let mut scheduler = bench(1024).scheduler;
     for group in &mut scheduler.groups {
         let capacity = &mut group.capacity;
         // A group that holds a cache states its deployment's cache configuration, the
         // default's here.
         capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
-        capacity.cache_groups = [(CacheGroupKind::Full, BLOCK)]
+        capacity.cache_groups = [(ContextPolicy::append(), BLOCK)]
             .into_iter()
             .chain(groups.iter().copied())
             .collect();
         capacity.bos_token_id = BOS;
         capacity.eos_token_ids = vec![EOS];
         capacity.token_history = 2;
-        capacity.denoise_steps = 4;
     }
     scheduler
 }
@@ -109,11 +108,17 @@ fn row(
         input,
         arrival: now,
         status: RequestStatus::Running,
-        placement: [Some(A); Phase::COUNT],
+        placement: BTreeMap::from([
+            ("prefill".to_owned(), A),
+            ("decode".to_owned(), A),
+            ("verify".to_owned(), A),
+            ("refill".to_owned(), A),
+            ("encode_image".to_owned(), A),
+            ("encode_latent".to_owned(), A),
+        ]),
         attachments: vec![(A, OwnerId(id), slot, true)],
-        scheduled: [0; Phase::COUNT],
-        completed: [0; Phase::COUNT],
-        plan: None,
+        scheduled: BTreeMap::new(),
+        completed: BTreeMap::new(),
         early: Vec::new(),
         blocks: Vec::new(),
         queued: false,
@@ -132,7 +137,6 @@ fn row(
         num_encoded_inputs: 0,
         encodings: Vec::new(),
         unpinned: Vec::new(),
-        crossings: Vec::new(),
         num_acknowledged_tokens: 0,
         terminal: None,
         event_credit: 64,
@@ -170,17 +174,17 @@ fn image(position: u32, encoder: ImageEncoder, rows: u32) -> ImageInput {
     }
 }
 
-/// An empty batch of `phase` on group A.
-fn batch(phase: Phase) -> Batch {
+/// An empty batch of `function` on group A.
+fn batch(function: &'static str) -> Batch {
     Batch {
         id: BatchId(1),
         group: A,
-        phase,
+        function: Cow::Borrowed(function),
         kernels: 0,
         schedule: 0,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: Shape::decode(0, Variant::DecodeGreedy),
+        shape: Shape::decode(0, true),
         requests: Vec::new(),
         columns: Columns::default(),
         media: Vec::new(),
@@ -193,12 +197,12 @@ fn cell(batch: &Batch, column: usize, call: usize) -> i64 {
     batch.columns.commit[column * batch.columns.calls() + call]
 }
 
-/// A batch of one row of `phase` and `tokens` tokens for `request`.
-fn one(scheduler: &mut Scheduler, request: Request, phase: Phase, tokens: u32) -> Batch {
+/// A batch of one row of `function` and `tokens` tokens for `request`.
+fn one(scheduler: &mut Scheduler, request: Request, function: &'static str, tokens: u32) -> Batch {
     let id = request.id;
     scheduler.requests.insert(id, request);
-    let mut batch = batch(phase);
-    assert!(scheduler.push_token_rows(&mut batch, id, phase, tokens));
+    let mut batch = batch(function);
+    assert!(scheduler.push_token_rows(&mut batch, id, function, tokens));
     batch
 }
 
@@ -212,14 +216,14 @@ fn two_prefill_chunks_are_two_rows_at_their_own_positions() {
     scheduler
         .requests
         .insert(RequestId(2), request(2, (21..=34).collect(), 2, 12));
-    let mut batch = batch(Phase::Prefill);
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), Phase::Prefill, 4));
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), Phase::Prefill, 2));
+    let mut batch = batch("prefill");
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), "prefill", 4));
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), "prefill", 2));
 
     let rows = &batch.columns.rows;
     let row = |slot, rows| Row {
         slot,
-        kind: Phase::Prefill,
+        function: Cow::Borrowed("prefill"),
         cache_group: 0,
         rows,
     };
@@ -244,7 +248,7 @@ fn two_prefill_chunks_are_two_rows_at_their_own_positions() {
     assert_eq!(tasks, vec![-1, 0]);
 
     scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape, Shape::prefill(2, 6, Variant::PrefillOutput));
+    assert_eq!(batch.shape, Shape::prefill(2, 6, StepMode::PREFILL_OUTPUT));
 }
 
 #[test]
@@ -253,7 +257,7 @@ fn a_prefill_that_samples_installs_its_token_at_the_host_coordinates() {
     let batch = one(
         &mut scheduler,
         request(1, (1..=12).collect(), 1, 8),
-        Phase::Prefill,
+        "prefill",
         4,
     );
 
@@ -283,7 +287,7 @@ fn a_prefill_that_samples_nothing_still_states_its_cache_extent() {
     let mut scheduler = scheduler(&[]);
     let mut chunk = request(1, (1..=16).collect(), 1, 8);
     input(&mut chunk).sampling = neutral();
-    let mut batch = one(&mut scheduler, chunk, Phase::Prefill, 2);
+    let mut batch = one(&mut scheduler, chunk, "prefill", 2);
 
     assert_eq!(cell(&batch, commit::column::MODE, 0), commit::mode::CACHE);
     assert_eq!(cell(&batch, commit::column::CACHE_LENGTH, 0), 10);
@@ -299,7 +303,7 @@ fn a_prefill_that_samples_nothing_still_states_its_cache_extent() {
     assert_eq!(batch.columns.rows.logits_rows, vec![-1]);
 
     scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape.variant, Variant::PrefillWrite);
+    assert_eq!(batch.shape.mode, StepMode::PREFILL_WRITE);
 }
 
 #[test]
@@ -307,7 +311,7 @@ fn a_decode_advances_its_own_slot_and_states_only_its_task() {
     let mut scheduler = scheduler(&[]);
     let mut decoding = request(1, (1..=12).collect(), 3, 12);
     decoding.token_ids.push(42);
-    let mut batch = one(&mut scheduler, decoding, Phase::Decode, 1);
+    let mut batch = one(&mut scheduler, decoding, "decode", 1);
 
     // The row embeds the token its prompt sampled, at the position after the prompt.
     let rows = &batch.columns.rows;
@@ -337,7 +341,7 @@ fn a_decode_advances_its_own_slot_and_states_only_its_task() {
     assert_eq!(batch.columns.draws[0].position, 13);
 
     scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape, Shape::decode(1, Variant::DecodeSampled));
+    assert_eq!(batch.shape, Shape::decode(1, false));
 }
 
 /// A decode behind one in flight reads the token its slot sampled last, and its floor of
@@ -348,14 +352,14 @@ fn a_pipelined_decode_reads_the_token_its_slot_sampled_last() {
     let mut decoding = request(1, (1..=12).collect(), 1, 12);
     decoding.token_ids.push(42);
     input(&mut decoding).sampling.min_tokens = 2;
-    let first = one(&mut scheduler, decoding, Phase::Decode, 1);
+    let first = one(&mut scheduler, decoding, "decode", 1);
     assert_eq!(first.columns.banned, vec![vec![EOS]]);
 
     let request = scheduler.requests.get_mut(&RequestId(1)).unwrap();
     request.num_computed_tokens = 13;
-    request.scheduled[Phase::Decode.index()] = 1;
-    let mut second = batch(Phase::Decode);
-    assert!(scheduler.push_token_rows(&mut second, RequestId(1), Phase::Decode, 1));
+    request.scheduled.insert("decode".to_owned(), 1);
+    let mut second = batch("decode");
+    assert!(scheduler.push_token_rows(&mut second, RequestId(1), "decode", 1));
     assert_eq!(second.columns.input_ids, vec![-1]);
     assert_eq!(second.columns.rows.positions, vec![13]);
     assert_eq!(second.columns.rows.cache_positions, vec![13]);
@@ -365,13 +369,13 @@ fn a_pipelined_decode_reads_the_token_its_slot_sampled_last() {
 
 #[test]
 fn a_verification_is_one_row_of_its_committed_token_and_its_drafts() {
-    let mut scheduler = scheduler(&[(CacheGroupKind::Draft, BLOCK)]);
+    let mut scheduler = scheduler(&[(ContextPolicy::optional_lookahead(), BLOCK)]);
     scheduler.config.draft_tokens = 2;
     let mut verifying = request(1, (1..=8).collect(), 1, 8);
     verifying.token_ids.push(50);
     verifying.spec_token_ids = vec![61, 62, 63];
     verifying.num_draft_tokens = 8;
-    let mut batch = one(&mut scheduler, verifying, Phase::Verify, 3);
+    let mut batch = one(&mut scheduler, verifying, "verify", 3);
 
     let rows = &batch.columns.rows;
     assert_eq!(
@@ -410,12 +414,12 @@ fn a_verification_is_one_row_of_its_committed_token_and_its_drafts() {
     assert_eq!(batch.columns.draws[0].position, 11);
 
     scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape, Shape::prefill(1, 3, Variant::VerifySampled));
+    assert_eq!(batch.shape, Shape::verify(1, 3, false));
 
     // A verification of more drafts than the request holds is not stated.
-    let mut more = self::batch(Phase::Verify);
-    assert!(!scheduler.push_token_rows(&mut more, RequestId(1), Phase::Verify, 5));
-    assert_eq!(more, self::batch(Phase::Verify));
+    let mut more = self::batch("verify");
+    assert!(!scheduler.push_token_rows(&mut more, RequestId(1), "verify", 5));
+    assert_eq!(more, self::batch("verify"));
 }
 
 #[test]
@@ -431,9 +435,9 @@ fn tasks_are_numbered_over_the_sampling_calls_only() {
     scheduler
         .requests
         .insert(RequestId(3), request(3, (1..=12).collect(), 3, 10));
-    let mut batch = batch(Phase::Prefill);
+    let mut batch = batch("prefill");
     for id in 1..=3 {
-        assert!(scheduler.push_token_rows(&mut batch, RequestId(id), Phase::Prefill, 2));
+        assert!(scheduler.push_token_rows(&mut batch, RequestId(id), "prefill", 2));
     }
 
     let column = |column| {
@@ -464,9 +468,9 @@ fn a_new_slot_counts_the_tokens_its_request_generated_before() {
     scheduler.requests.insert(RequestId(1), first);
     scheduler.requests.insert(RequestId(2), second);
 
-    let mut decode = batch(Phase::Decode);
-    assert!(scheduler.push_token_rows(&mut decode, RequestId(1), Phase::Decode, 1));
-    assert!(scheduler.push_token_rows(&mut decode, RequestId(2), Phase::Decode, 1));
+    let mut decode = batch("decode");
+    assert!(scheduler.push_token_rows(&mut decode, RequestId(1), "decode", 1));
+    assert!(scheduler.push_token_rows(&mut decode, RequestId(2), "decode", 1));
     scheduler.seal(&mut decode).unwrap();
     assert_eq!(
         decode.new_slots,
@@ -495,8 +499,8 @@ fn a_new_slot_counts_the_tokens_its_request_generated_before() {
         .get_mut(&RequestId(1))
         .unwrap()
         .num_computed_tokens = 10;
-    let mut next = batch(Phase::Decode);
-    assert!(scheduler.push_token_rows(&mut next, RequestId(1), Phase::Decode, 1));
+    let mut next = batch("decode");
+    assert!(scheduler.push_token_rows(&mut next, RequestId(1), "decode", 1));
     assert!(next.new_slots.is_empty());
 
     // A resumed request's generated tokens continue its prompt and count in its penalties;
@@ -506,7 +510,7 @@ fn a_new_slot_counts_the_tokens_its_request_generated_before() {
     resumed.token_ids.extend([5, 6]);
     resumed.num_prompt_tokens = 5;
     resumed.attachments[0].3 = false;
-    let batch = one(&mut scheduler, resumed, Phase::Prefill, 5);
+    let batch = one(&mut scheduler, resumed, "prefill", 5);
     assert_eq!(batch.columns.input_ids, vec![1, 2, 3, 5, 6]);
     assert_eq!(batch.new_slots[0].history, vec![5, 6]);
     assert!(batch.new_slots[0].context.is_empty());
@@ -537,9 +541,9 @@ fn a_batch_states_the_logit_adjustments_its_requests_ask_for() {
     scheduler.requests.insert(RequestId(1), restricted);
     scheduler.requests.insert(RequestId(2), plain);
 
-    let mut batch = batch(Phase::Decode);
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), Phase::Decode, 1));
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), Phase::Decode, 1));
+    let mut batch = batch("decode");
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), "decode", 1));
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), "decode", 1));
     scheduler.seal(&mut batch).unwrap();
     assert_eq!(batch.new_slots[0].bias, vec![(5, -2.0), (7, 1.5)]);
     assert_eq!(batch.new_slots[0].allowed, Some(vec![5, 7, 11]));
@@ -548,15 +552,15 @@ fn a_batch_states_the_logit_adjustments_its_requests_ask_for() {
     assert_eq!(batch.columns.banned, vec![vec![EOS, 9], Vec::new()]);
 
     // Once the slot holds the row, the request still reads it, and starts nothing.
-    let mut running = self::batch(Phase::Decode);
-    assert!(scheduler.push_token_rows(&mut running, RequestId(1), Phase::Decode, 1));
-    assert!(scheduler.push_token_rows(&mut running, RequestId(2), Phase::Decode, 1));
+    let mut running = self::batch("decode");
+    assert!(scheduler.push_token_rows(&mut running, RequestId(1), "decode", 1));
+    assert!(scheduler.push_token_rows(&mut running, RequestId(2), "decode", 1));
     assert!(running.new_slots.is_empty());
     assert_eq!(running.columns.biased, vec![true, false]);
 
     // Requests that ask for none of them state nothing.
-    let mut quiet = self::batch(Phase::Decode);
-    assert!(scheduler.push_token_rows(&mut quiet, RequestId(2), Phase::Decode, 1));
+    let mut quiet = self::batch("decode");
+    assert!(scheduler.push_token_rows(&mut quiet, RequestId(2), "decode", 1));
     assert!(quiet.columns.biased.is_empty() && quiet.columns.banned.is_empty());
 }
 
@@ -570,9 +574,7 @@ fn a_seeded_row_draws_at_its_seed_and_sampled_position() {
         let mut decoding = request(id, (1..=position).collect(), 3, position);
         decoding.token_ids.push(42);
         input(&mut decoding).sampling.seed = Some(7);
-        one(&mut scheduler, decoding, Phase::Decode, 1)
-            .columns
-            .draws[0]
+        one(&mut scheduler, decoding, "decode", 1).columns.draws[0]
     };
 
     let at_twelve = draw(1, 12);
@@ -600,7 +602,7 @@ fn an_image_block_takes_cache_rows_and_its_span_of_positions() {
     context.token_ids = vec![1, 2, 0, 0, 0, 0, 3, 4, 5, 0, 0, 0, 0, 6, 7, 8];
     context.num_prompt_tokens = 16;
     context.encodings = vec![(Key([1; 32]), Some(4)), (Key([2; 32]), Some(5))];
-    let batch = one(&mut scheduler, context, Phase::Prefill, 10);
+    let batch = one(&mut scheduler, context, "prefill", 10);
 
     assert_eq!(batch.columns.input_ids, vec![3, 4, 5, 0, 0, 0, 0, 6, 7, 8]);
     assert_eq!(
@@ -630,11 +632,11 @@ fn an_image_block_takes_cache_rows_and_its_span_of_positions() {
 
     // A chunk that ends inside the block, and a block whose encoder output has no position,
     // are no row.
-    let mut cut = self::batch(Phase::Prefill);
-    assert!(!scheduler.push_token_rows(&mut cut, RequestId(1), Phase::Prefill, 5));
+    let mut cut = self::batch("prefill");
+    assert!(!scheduler.push_token_rows(&mut cut, RequestId(1), "prefill", 5));
     scheduler.requests.get_mut(&RequestId(1)).unwrap().encodings[1].1 = None;
-    assert!(!scheduler.push_token_rows(&mut cut, RequestId(1), Phase::Prefill, 10));
-    assert_eq!(cut, self::batch(Phase::Prefill));
+    assert!(!scheduler.push_token_rows(&mut cut, RequestId(1), "prefill", 10));
+    assert_eq!(cut, self::batch("prefill"));
 }
 
 /// A context that ends with an image block samples nothing from its prompt, and its first
@@ -647,7 +649,7 @@ fn a_context_that_ends_with_an_image_decodes_from_its_first_token() {
     context.token_ids = vec![1, 2, 3, 0, 0];
     context.num_prompt_tokens = 5;
     context.encodings = vec![(Key([1; 32]), Some(0))];
-    let prefill = one(&mut scheduler, context, Phase::Prefill, 5);
+    let prefill = one(&mut scheduler, context, "prefill", 5);
     assert_eq!(prefill.columns.rows.logits_rows, vec![-1]);
     assert_eq!(cell(&prefill, commit::column::MODE, 0), commit::mode::CACHE);
 
@@ -656,8 +658,8 @@ fn a_context_that_ends_with_an_image_decodes_from_its_first_token() {
         .get_mut(&RequestId(1))
         .unwrap()
         .num_computed_tokens = 5;
-    let mut decode = batch(Phase::Decode);
-    assert!(scheduler.push_token_rows(&mut decode, RequestId(1), Phase::Decode, 1));
+    let mut decode = batch("decode");
+    assert!(scheduler.push_token_rows(&mut decode, RequestId(1), "decode", 1));
     assert_eq!(decode.columns.input_ids, vec![i32::try_from(BOS).unwrap()]);
     assert_eq!(decode.columns.rows.positions, vec![5]);
     assert_eq!(decode.columns.rows.cache_positions, vec![5]);
@@ -667,15 +669,15 @@ fn a_context_that_ends_with_an_image_decodes_from_its_first_token() {
     let request = scheduler.requests.get_mut(&RequestId(1)).unwrap();
     request.token_ids.push(70);
     request.num_computed_tokens = 6;
-    let mut next = batch(Phase::Decode);
-    assert!(scheduler.push_token_rows(&mut next, RequestId(1), Phase::Decode, 1));
+    let mut next = batch("decode");
+    assert!(scheduler.push_token_rows(&mut next, RequestId(1), "decode", 1));
     assert_eq!(next.columns.input_ids, vec![70]);
     assert_eq!(next.columns.rows.positions, vec![6]);
 }
 
 /// A prefill that scores its prompt names, for each of its tokens, the prompt token after it:
 /// the next input, then the next chunk's first, and nothing after the prompt's last; its
-/// batch is served by the scoring variant. A prefill beside it that scores nothing names none,
+/// batch is served by the scoring mode. A prefill beside it that scores nothing names none,
 /// and a batch of such prefills alone states no column.
 #[test]
 fn a_scored_prefill_names_the_prompt_token_after_each_of_its_tokens() {
@@ -695,19 +697,19 @@ fn a_scored_prefill_names_the_prompt_token_after_each_of_its_tokens() {
     scheduler
         .requests
         .insert(RequestId(3), request(3, vec![1, 1], 3, 0));
-    let mut batch = batch(Phase::Prefill);
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), Phase::Prefill, 3));
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), Phase::Prefill, 2));
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(3), Phase::Prefill, 2));
+    let mut batch = batch("prefill");
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), "prefill", 3));
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), "prefill", 2));
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(3), "prefill", 2));
     assert_eq!(batch.columns.targets, vec![12, 13, 14, 15, -1, -1, -1]);
     scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape.variant, Variant::PrefillScored);
+    assert_eq!(batch.shape.mode, StepMode::PREFILL_SCORED);
 
-    let mut unscored = self::batch(Phase::Prefill);
-    assert!(scheduler.push_token_rows(&mut unscored, RequestId(3), Phase::Prefill, 2));
+    let mut unscored = self::batch("prefill");
+    assert!(scheduler.push_token_rows(&mut unscored, RequestId(3), "prefill", 2));
     assert!(unscored.columns.targets.is_empty());
     scheduler.seal(&mut unscored).unwrap();
-    assert_eq!(unscored.shape.variant, Variant::PrefillOutput);
+    assert_eq!(unscored.shape.mode, StepMode::PREFILL_OUTPUT);
 }
 
 #[test]
@@ -716,7 +718,7 @@ fn a_row_states_its_sampling_parameters_in_the_samplers_order() {
     let mut batch = one(
         &mut scheduler,
         request(1, (1..=4).collect(), 1, 0),
-        Phase::Prefill,
+        "prefill",
         4,
     );
     assert_eq!(
@@ -732,44 +734,62 @@ fn a_row_states_its_sampling_parameters_in_the_samplers_order() {
     );
 }
 
-/// One batch is served by one variant: greedily only when every row that samples is greedy,
+/// One batch is served by one mode: greedily only when every row that samples is greedy,
 /// with a draw as soon as one draws.
 #[test]
 fn a_batch_is_served_greedily_only_when_no_row_draws() {
-    let variant = |phase: Phase, temperatures: &[f32]| {
-        let mut scheduler = scheduler(&[(CacheGroupKind::Draft, BLOCK)]);
+    let mode = |function: &'static str, temperatures: &[f32]| {
+        let mut scheduler = scheduler(&[(ContextPolicy::optional_lookahead(), BLOCK)]);
         scheduler.config.draft_tokens = 2;
-        let mut batch = batch(phase);
+        let mut batch = batch(function);
         for (id, temperature) in (1..).zip(temperatures) {
             let mut decoding = request(id, (1..=8).collect(), u32::try_from(id).unwrap(), 8);
             decoding.token_ids.push(9);
-            input(&mut decoding).sampling.temperature = *temperature;
+            input(&mut decoding).sampling = SamplingParams {
+                temperature: *temperature,
+                ..neutral()
+            };
             scheduler.requests.insert(RequestId(id), decoding);
-            assert!(scheduler.push_token_rows(&mut batch, RequestId(id), phase, 1));
+            assert!(scheduler.push_token_rows(&mut batch, RequestId(id), function, 1));
         }
         scheduler.seal(&mut batch).unwrap();
-        batch.shape.variant
+        batch.shape.mode
     };
 
-    assert_eq!(variant(Phase::Decode, &[0.0]), Variant::DecodeGreedy);
-    assert_eq!(variant(Phase::Decode, &[0.5]), Variant::DecodeSampled);
-    assert_eq!(variant(Phase::Decode, &[0.0, 0.5]), Variant::DecodeSampled);
-    assert_eq!(variant(Phase::Verify, &[0.0, 0.0]), Variant::VerifyGreedy);
-    assert_eq!(variant(Phase::Verify, &[0.0, 0.5]), Variant::VerifySampled);
+    assert_eq!(mode("decode", &[0.0]), StepMode::DECODE_GREEDY);
+    assert_eq!(mode("decode", &[0.5]), StepMode::DECODE_SAMPLED);
+    assert_eq!(mode("decode", &[0.0, 0.5]), StepMode::DECODE_SAMPLED);
+    assert_eq!(mode("verify", &[0.0, 0.0]), StepMode::VERIFY_GREEDY);
+    assert_eq!(mode("verify", &[0.0, 0.5]), StepMode::VERIFY_SAMPLED);
+
+    // A temperature-0 row that carries logit-shaping penalties routes to the sampled mode
+    // so full-vocab shaping still runs deterministically.
+    let mut penalized_sched = scheduler(&[]);
+    let mut penalized = request(1, (1..=8).collect(), 1, 8);
+    penalized.token_ids.push(9);
+    input(&mut penalized).sampling.temperature = 0.0;
+    penalized_sched.requests.insert(RequestId(1), penalized);
+    let mut penalized_batch = batch("decode");
+    assert!(penalized_sched.push_token_rows(&mut penalized_batch, RequestId(1), "decode", 1));
+    penalized_sched.seal(&mut penalized_batch).unwrap();
+    assert_eq!(penalized_batch.shape.mode, StepMode::DECODE_SAMPLED);
 
     // A prefill whose prompt ending is greedy takes no draw, whatever its other rows state.
     let mut scheduler = scheduler(&[]);
     let mut ending = request(1, (1..=4).collect(), 1, 0);
-    input(&mut ending).sampling.temperature = 0.0;
+    input(&mut ending).sampling = SamplingParams {
+        temperature: 0.0,
+        ..neutral()
+    };
     scheduler.requests.insert(RequestId(1), ending);
     scheduler
         .requests
         .insert(RequestId(2), request(2, (1..=8).collect(), 2, 0));
-    let mut batch = batch(Phase::Prefill);
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), Phase::Prefill, 4));
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), Phase::Prefill, 4));
+    let mut batch = batch("prefill");
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), "prefill", 4));
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), "prefill", 4));
     scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape.variant, Variant::PrefillGreedy);
+    assert_eq!(batch.shape.mode, StepMode::PREFILL_GREEDY);
 }
 
 /// A refill evaluates tokens the cache holds from the end of the draft cache: it writes no
@@ -777,14 +797,14 @@ fn a_batch_is_served_greedily_only_when_no_row_draws() {
 /// after its last.
 #[test]
 fn a_refill_writes_no_cache_and_samples_nothing() {
-    let mut scheduler = scheduler(&[(CacheGroupKind::Draft, BLOCK)]);
+    let mut scheduler = scheduler(&[(ContextPolicy::optional_lookahead(), BLOCK)]);
     scheduler.config.draft_tokens = 2;
     let mut refilling = request(1, (1..=8).collect(), 1, 10);
     refilling.token_ids.extend([50, 51, 52]);
     refilling.num_draft_tokens = 4;
-    let mut batch = one(&mut scheduler, refilling, Phase::Refill, 4);
+    let mut batch = one(&mut scheduler, refilling, "refill", 4);
 
-    assert_eq!(batch.columns.rows.calls[0].kind, Phase::Refill);
+    assert_eq!(batch.columns.rows.calls[0].function, "refill");
     assert_eq!(batch.columns.input_ids, vec![5, 6, 7, 8]);
     assert_eq!(batch.columns.rows.positions, vec![4, 5, 6, 7]);
     assert_eq!(batch.columns.rows.cache_positions, vec![-1; 4]);
@@ -806,7 +826,7 @@ fn a_refill_writes_no_cache_and_samples_nothing() {
         }]
     );
     scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape.variant, Variant::PrefillWrite);
+    assert_eq!(batch.shape.mode, StepMode::PREFILL_WRITE);
 }
 
 /// The first row on a slot that continues from a cached prefix restores the checkpoint its
@@ -815,16 +835,16 @@ fn a_refill_writes_no_cache_and_samples_nothing() {
 /// boundary, a decode only at a multiple of the state interval.
 #[test]
 fn a_state_group_restores_a_resumed_prefix_and_keeps_the_boundary_it_reaches() {
-    let mut scheduler = scheduler(&[(CacheGroupKind::State, BLOCK)]);
+    let mut scheduler = scheduler(&[(ContextPolicy::overwrite(), BLOCK)]);
     let mut resumed = request(1, (1..=18).collect(), 1, 8);
     resumed.attachments[0].3 = false;
     let mut short = request(2, (1..=18).collect(), 2, 4);
     short.attachments[0].3 = false;
     scheduler.requests.insert(RequestId(1), resumed);
     scheduler.requests.insert(RequestId(2), short);
-    let mut batch = batch(Phase::Prefill);
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), Phase::Prefill, 8));
-    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), Phase::Prefill, 2));
+    let mut batch = batch("prefill");
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), "prefill", 8));
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), "prefill", 2));
     let copy = |slot, position| StateCopy { slot, position };
     assert_eq!(batch.columns.checkpoints, vec![16, 0]);
     assert_eq!(batch.columns.state_copies, vec![copy(1, 1), copy(2, 0)]);
@@ -834,7 +854,7 @@ fn a_state_group_restores_a_resumed_prefix_and_keeps_the_boundary_it_reaches() {
     let held = one(
         &mut scheduler,
         request(3, (1..=18).collect(), 3, 8),
-        Phase::Prefill,
+        "prefill",
         8,
     );
     assert_eq!(held.columns.checkpoints, vec![16]);
@@ -844,7 +864,7 @@ fn a_state_group_restores_a_resumed_prefix_and_keeps_the_boundary_it_reaches() {
     let decode = |scheduler: &mut Scheduler, id, at: u32| {
         let mut decoding = request(id, (1..=at).collect(), 4, at);
         decoding.token_ids.push(42);
-        one(scheduler, decoding, Phase::Decode, 1)
+        one(scheduler, decoding, "decode", 1)
     };
     let kept = decode(&mut scheduler, 4, 255);
     assert_eq!(kept.columns.checkpoints, vec![256]);
@@ -856,13 +876,13 @@ fn a_state_group_restores_a_resumed_prefix_and_keeps_the_boundary_it_reaches() {
     let mut inside = request(6, (1..=18).collect(), 6, 6);
     inside.attachments[0].3 = false;
     scheduler.requests.insert(RequestId(6), inside);
-    let mut refused = self::batch(Phase::Prefill);
-    assert!(!scheduler.push_token_rows(&mut refused, RequestId(6), Phase::Prefill, 4));
+    let mut refused = self::batch("prefill");
+    assert!(!scheduler.push_token_rows(&mut refused, RequestId(6), "prefill", 4));
 }
 
-/// A call the request's state does not state appends nothing: a media phase as a token row,
-/// a prefill past its prompt, a decode of more than one token, a request with no slot on the
-/// group, and a video request.
+/// A call the request's state does not state appends nothing: a non-token function as a token
+/// row, a prefill past its prompt, a decode of more than one token, and a request with no slot
+/// on the group.
 #[test]
 fn a_row_the_request_cannot_state_appends_nothing() {
     let mut scheduler = scheduler(&[]);
@@ -872,192 +892,19 @@ fn a_row_the_request_cannot_state_appends_nothing() {
     scheduler
         .requests
         .insert(RequestId(2), request(2, (1..=8).collect(), 0, 4));
-    scheduler.requests.insert(RequestId(3), video(3));
 
-    let fresh = batch(Phase::Prefill);
+    let fresh = batch("prefill");
     let mut batch = fresh.clone();
-    for (id, phase, tokens) in [
-        (1, Phase::Denoise, 1),
-        (1, Phase::Prefill, 5),
-        (1, Phase::Decode, 2),
-        (2, Phase::Prefill, 2),
-        (3, Phase::Prefill, 2),
+    for (id, function, tokens) in [
+        (1, "denoise", 1),
+        (1, "prefill", 5),
+        (1, "decode", 2),
+        (2, "prefill", 2),
     ] {
-        assert!(!scheduler.push_token_rows(&mut batch, RequestId(id), phase, tokens));
+        assert!(!scheduler.push_token_rows(&mut batch, RequestId(id), function, tokens));
     }
-    assert!(!scheduler.push_media_row(&mut batch, RequestId(1), Phase::Denoise));
+    assert!(!scheduler.push_media_row(&mut batch, RequestId(1), "denoise"));
     assert_eq!(batch, fresh);
-}
-
-/// Video request `id` on slot 2 of group A: a video condition of two units with its audio
-/// and vision patches, three media units.
-fn video(id: u64) -> Request {
-    let input = DiffusionRequest {
-        trace: 0,
-        request_id: RequestId(id),
-        prompt_token_ids: vec![5, 6, 7],
-        conditioning: proto::video::Conditions {
-            prompt_tokens: 3,
-            ..proto::video::Conditions::default()
-        }
-        .encode(),
-        media: Vec::new(),
-        conditions: vec![ConditionExtent {
-            pixel_bytes: 300,
-            audio_samples: 10,
-            vision_patches: 4,
-            vision_tokens: 2,
-            latent_units: vec![6, 6],
-            audio_rows: 3,
-        }],
-        priority: 0,
-        sampling: DiffusionSamplingParams {
-            num_frames: 9,
-            video_units: 3,
-            seed: 42,
-            width: 64,
-            height: 32,
-            condition_rows: 15,
-        },
-        trajectory: Default::default(),
-        encoder_inputs: None,
-    };
-    row(
-        id,
-        proto::request::Request::Diffusion(Box::new(input)),
-        Vec::new(),
-        0,
-        2,
-        0,
-    )
-}
-
-/// A video request's media rows name the results their call reads, then those it writes, by
-/// their positions in its product table, in the order its admission declared them (SD §2.3,
-/// §3.3): the condition media, the vision pixels, the conditioning, both latents, the video
-/// units, one splice tail and one encoded unit per unit, and the audio samples. No row names a
-/// rank: a decode round covers a unit for each rank of the decoder group.
-#[test]
-fn a_video_requests_media_rows_name_what_they_read_then_write() {
-    let mut scheduler = scheduler(&[]);
-    let served = &scheduler.groups[0];
-    let mut config = served.config.clone();
-    let rank = config.ranks[0].clone();
-    config.ranks.push(rank);
-    let decoder = BlockConfig {
-        distribution: Some(BlockDistribution::TemporalUnits),
-        ..BlockConfig::parallel(vec![0, 1])
-    };
-    config.blocks.insert("video_decoder".to_owned(), decoder);
-    // The group serves a video pipeline, whose blocks it places.
-    let mut capacity = served.capacity.clone();
-    capacity.pipeline = Some(testkit::layouts::pipeline());
-    scheduler.groups[0] =
-        crate::scheduler::WorkerGroup::new(config, capacity, served.layout.clone()).unwrap();
-    scheduler.requests.insert(RequestId(1), video(1));
-
-    // The row of the call `scheduled` counts of `phase`, with the calls `completed` counts.
-    let media = |scheduler: &mut Scheduler, phase: Phase, scheduled: u32| -> MediaRow {
-        let request = scheduler.requests.get_mut(&RequestId(1)).unwrap();
-        request.scheduled[phase.index()] = scheduled;
-        let mut batch = batch(phase);
-        assert!(scheduler.push_media_row(&mut batch, RequestId(1), phase));
-        batch.media.remove(0)
-    };
-    let named = |row: &MediaRow| (row.results.clone(), row.reads);
-
-    assert_eq!(
-        named(&media(&mut scheduler, Phase::MediaRead, 0)),
-        (vec![0, 1, 2], 0)
-    );
-    // The text encoding computes the vision features from the patches it reads; the latent
-    // preparation encodes the condition latents from the media it reads beside the
-    // conditioning, each read named in the order of the products' classes.
-    assert_eq!(
-        named(&media(&mut scheduler, Phase::TextEncode, 0)),
-        (vec![2, 3], 1)
-    );
-    assert_eq!(
-        named(&media(&mut scheduler, Phase::LatentPrepare, 0)),
-        (vec![0, 1, 3], 3)
-    );
-
-    // The last of the four denoising steps writes the final latents.
-    let step = media(&mut scheduler, Phase::Denoise, 0);
-    assert_eq!(
-        (step.step, step.steps, named(&step)),
-        (0, 4, (Vec::new(), 0))
-    );
-    let last = media(&mut scheduler, Phase::Denoise, 3);
-    assert_eq!((last.step, named(&last)), (3, (vec![4, 5], 0)));
-
-    // The decoder's two ranks take one unit each of a round: the first round decodes units 0
-    // and 1 and writes both tails; the second decodes unit 2 after reading unit 1's tail.
-    let first = media(&mut scheduler, Phase::VideoDecode, 0);
-    assert_eq!(
-        (named(&first), first.unit, first.rank),
-        ((vec![4, 6, 7, 8], 1), 0, None)
-    );
-    let second = media(&mut scheduler, Phase::VideoDecode, 1);
-    assert_eq!(
-        (named(&second), second.unit, second.rank),
-        ((vec![4, 8, 6, 9], 2), 2, None)
-    );
-    // An encode round writes the encoded unit of each unit of its round.
-    let encode = media(&mut scheduler, Phase::VideoEncode, 0);
-    assert_eq!(
-        (named(&encode), encode.unit, encode.rank),
-        ((vec![6, 10, 11], 1), 0, None)
-    );
-    let encode = media(&mut scheduler, Phase::VideoEncode, 1);
-    assert_eq!(
-        (named(&encode), encode.unit, encode.rank),
-        ((vec![6, 12], 1), 2, None)
-    );
-    assert_eq!(
-        named(&media(&mut scheduler, Phase::AudioDecode, 0)),
-        (vec![5, 13], 1)
-    );
-    assert_eq!(
-        named(&media(&mut scheduler, Phase::AudioEncode, 0)),
-        (vec![13], 1)
-    );
-
-    // A muxing call hands over the encoded units of the encode round it follows; the last
-    // hands none and reads nothing.
-    scheduler.requests.get_mut(&RequestId(1)).unwrap().completed[Phase::VideoEncode.index()] = 2;
-    let handing = media(&mut scheduler, Phase::Mux, 1);
-    assert_eq!((handing.rounds, named(&handing)), (1, (vec![12], 1)));
-    let last = media(&mut scheduler, Phase::Mux, 2);
-    assert_eq!((last.rounds, named(&last)), (0, (Vec::new(), 0)));
-
-    // A text encoding reads its prompt as one row of token columns.
-    let mut text = batch(Phase::TextEncode);
-    assert!(scheduler.push_media_row(&mut text, RequestId(1), Phase::TextEncode));
-    assert_eq!(text.columns.input_ids, vec![5, 6, 7]);
-    assert_eq!(text.columns.rows.positions, vec![0, 1, 2]);
-    assert_eq!(text.columns.rows.seq_lens, vec![3]);
-    assert_eq!(text.columns.rows.logits_rows, vec![2]);
-
-    // A denoising batch states its request's extent, by which its bucket is found.
-    let mut denoise = batch(Phase::Denoise);
-    assert!(scheduler.push_media_row(&mut denoise, RequestId(1), Phase::Denoise));
-    scheduler.seal(&mut denoise).unwrap();
-    assert_eq!(
-        denoise.shape,
-        Shape {
-            rows: 1,
-            tokens: 0,
-            variant: Variant::Denoise,
-            extent: Extent::Request {
-                frames: 9,
-                width: 64,
-                height: 32,
-                text_rows: 3,
-                condition_rows: 15,
-            },
-        }
-    );
 }
 
 /// A token request's image encoding carries its image and writes the encoder output of its
@@ -1074,14 +921,15 @@ fn a_chat_images_encoding_writes_its_encoder_output() {
     chat.encodings = vec![(Key([1; 32]), None), (Key([2; 32]), None)];
     scheduler.requests.insert(RequestId(1), chat);
 
-    let mut batch = batch(Phase::VisionEncode);
-    assert!(!scheduler.push_media_row(&mut batch, RequestId(1), Phase::LatentEncode));
-    assert!(scheduler.push_media_row(&mut batch, RequestId(1), Phase::VisionEncode));
+    let mut batch = batch("encode_image");
+    assert!(!scheduler.push_media_row(&mut batch, RequestId(1), "encode_latent"));
+    assert!(scheduler.push_media_row(&mut batch, RequestId(1), "encode_image"));
     let row = &batch.media[0];
     assert_eq!(row.image.as_deref(), Some(&b"image"[..]));
     assert_eq!((row.slot, row.results.clone(), row.reads), (1, vec![0], 0));
     scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape.variant, Variant::ConditionEncode);
+    assert_eq!(batch.shape.function, "encode_image");
+    assert_eq!(batch.shape.mode, StepMode::HOST);
     assert_eq!(batch.shape.extent, Extent::None);
 
     scheduler
@@ -1089,8 +937,8 @@ fn a_chat_images_encoding_writes_its_encoder_output() {
         .get_mut(&RequestId(1))
         .unwrap()
         .num_encoded_inputs = 1;
-    let mut latent = self::batch(Phase::LatentEncode);
-    assert!(scheduler.push_media_row(&mut latent, RequestId(1), Phase::LatentEncode));
+    let mut latent = self::batch("encode_latent");
+    assert!(scheduler.push_media_row(&mut latent, RequestId(1), "encode_latent"));
     assert_eq!(latent.media[0].results, vec![1]);
 }
 

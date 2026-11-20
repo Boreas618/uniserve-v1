@@ -194,7 +194,7 @@ fn join_requests(requests: &mut [Request], other: Vec<Request>) -> Result<()> {
     }
 
     for (request, other) in requests.iter_mut().zip(other) {
-        if unstamped(request) != unstamped(&other) {
+        if !same_request_ignoring_stamps(request, &other) {
             return Err(Error::Invariant(format!(
                 "the ranks of a group returned {request:?} and {other:?} for one job"
             )));
@@ -212,17 +212,84 @@ fn join_requests(requests: &mut [Request], other: Vec<Request>) -> Result<()> {
     Ok(())
 }
 
-/// `request` without its stamps and, for a `Finish`, its result: what two ranks return alike for
-/// one request.
-fn unstamped(request: &Request) -> Request {
-    let mut request = request.clone();
-    if let Some(after) = stamps_mut(&mut request) {
-        after.clear();
+/// Whether `lhs` and `rhs` name the same buffer-pool request, ignoring their stamps and (for
+/// `Finish`) their `ok` flag — avoiding per-request cloning on the hot completion path.
+fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
+    match (lhs, rhs) {
+        (
+            Request::Detach { owner: a, .. },
+            Request::Detach { owner: b, .. },
+        ) => a == b,
+        (
+            Request::Release {
+                owner: a_o,
+                class: a_c,
+                at: a_at,
+                count: a_n,
+                ..
+            },
+            Request::Release {
+                owner: b_o,
+                class: b_c,
+                at: b_at,
+                count: b_n,
+                ..
+            },
+        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_n == b_n,
+        (
+            Request::Commit {
+                owner: a_o,
+                class: a_c,
+                at: a_at,
+                key: a_k,
+                tokens: a_t,
+                ..
+            },
+            Request::Commit {
+                owner: b_o,
+                class: b_c,
+                at: b_at,
+                key: b_k,
+                tokens: b_t,
+                ..
+            },
+        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_k == b_k && a_t == b_t,
+        (
+            Request::Lend {
+                owner: a_o,
+                lease: a_l,
+                ..
+            },
+            Request::Lend {
+                owner: b_o,
+                lease: b_l,
+                ..
+            },
+        ) => a_o == b_o && a_l == b_l,
+        (
+            Request::Replicate {
+                owner: a_o,
+                class: a_c,
+                at: a_at,
+                from: a_f,
+                group: a_g,
+                ..
+            },
+            Request::Replicate {
+                owner: b_o,
+                class: b_c,
+                at: b_at,
+                from: b_f,
+                group: b_g,
+                ..
+            },
+        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_f == b_f && a_g == b_g,
+        (
+            Request::Finish { copy: a, .. },
+            Request::Finish { copy: b, .. },
+        ) => a == b,
+        _ => lhs == rhs,
     }
-    if let Request::Finish { ok, .. } = &mut request {
-        *ok = true;
-    }
-    request
 }
 
 /// The stamps of a request the workers stamp.

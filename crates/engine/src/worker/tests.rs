@@ -3,20 +3,20 @@
 //! through the worker's queue, and worker groups of such workers driven through
 //! [`Route`] with the buffer pool's requests and completions.
 
+use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::batch::{
-    Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, MediaRow, Phase,
-    Shape as BatchShape, Variant,
+    Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, MediaRow, Shape as BatchShape,
 };
 use crossbeam_channel::{Receiver, Sender};
 use nn::functional::{embedding, rms_norm};
 use ops::Generation;
 use proto::request::RequestId;
 use storage::QueuePair;
-use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Run, Tier};
+use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Run, Medium};
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
@@ -61,9 +61,9 @@ const UNIT_BYTES: [(u8, u64); 4] = [
 ];
 const BUDGET: u64 = 3 * UNIT;
 
-/// The phase the `index`-th runner of a test worker serves, and one no runner serves.
-const PHASES: [Phase; 2] = [Phase::Decode, Phase::Prefill];
-const UNSERVED: Phase = Phase::Denoise;
+/// The function the `index`-th runner of a test worker serves, and one no runner serves.
+const FUNCTIONS: [&str; 2] = ["decode", "prefill"];
+const UNSERVED: &str = "denoise";
 
 /// What the runners of one test did, in the order they did it.
 type Log = Arc<Mutex<Vec<String>>>;
@@ -73,7 +73,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 /// holds, and returns one output per request of a batch.
 struct LoggingRunner {
     name: &'static str,
-    phases: Vec<Phase>,
+    functions: Vec<String>,
     buckets: Vec<Bucket>,
     graphs: Graphs,
     table: Tensor,
@@ -96,18 +96,18 @@ struct LoggingRunner {
 }
 
 impl LoggingRunner {
-    fn new(name: &'static str, phase: Phase, kernels: Arc<Generation>, log: &Log) -> Self {
+    fn new(name: &'static str, function: &str, kernels: Arc<Generation>, log: &Log) -> Self {
         let weight = |address: u64, dims: &[usize]| {
             ops::retained(address, dims, DType::BF16, &ops::meta()).unwrap()
         };
 
         Self {
             name,
-            phases: vec![phase],
+            functions: vec![function.to_owned()],
             buckets: vec![
-                Bucket::decode(8, Variant::DecodeGreedy),
-                Bucket::decode(4, Variant::DecodeGreedy),
-                Bucket::decode(2, Variant::DecodeGreedy),
+                Bucket::decode(8, true),
+                Bucket::decode(4, true),
+                Bucket::decode(2, true),
             ],
             graphs: Graphs::meta(kernels, INPUTS),
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
@@ -156,15 +156,15 @@ impl Forward for LoggingRunner {
 }
 
 impl Runner for LoggingRunner {
-    fn phases(&self) -> &[Phase] {
-        &self.phases
+    fn functions(&self) -> &[String] {
+        &self.functions
     }
 
     /// The same runner over `graphs`, logging as this one does.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         Ok(Box::new(Self {
             name: self.name,
-            phases: self.phases.clone(),
+            functions: self.functions.clone(),
             buckets: self.buckets.clone(),
             graphs,
             table: self.table.clone(),
@@ -311,7 +311,7 @@ fn completed(token: u64) -> CallOutput {
 fn profiled_keys() -> std::collections::BTreeSet<(std::borrow::Cow<'static, str>, String)> {
     let profiled = LoggingRunner::new(
         "profiled",
-        Phase::Decode,
+        "decode",
         Arc::new(crate::modules::kernels::generation(0)),
         &Log::default(),
     );
@@ -358,14 +358,14 @@ fn spawn(
 }
 
 /// A worker with no device, the one rank of group `GROUP`, over one runner per name, the
-/// `index`-th serving `PHASES[index]`, with the generation they serve.
+/// `index`-th serving `FUNCTIONS[index]`, with the generation they serve.
 fn worker(names: &[&'static str], log: &Log) -> (Worker, Arc<Generation>) {
     let kernels = serving();
     let runners = names
         .iter()
-        .zip(PHASES)
-        .map(|(name, phase)| {
-            Box::new(LoggingRunner::new(name, phase, Arc::clone(&kernels), log)) as Box<dyn Runner>
+        .zip(FUNCTIONS)
+        .map(|(name, function)| {
+            Box::new(LoggingRunner::new(name, function, Arc::clone(&kernels), log)) as Box<dyn Runner>
         })
         .collect();
 
@@ -374,17 +374,17 @@ fn worker(names: &[&'static str], log: &Log) -> (Worker, Arc<Generation>) {
     (worker, kernels)
 }
 
-/// A decode batch `id` of group `GROUP` and `phase`, of `rows` rows and one request.
-fn batch(id: u64, phase: Phase, rows: u32) -> Batch {
+/// A decode batch `id` of group `GROUP` and `function`, of `rows` rows and one request.
+fn batch(id: u64, function: &'static str, rows: u32) -> Batch {
     Batch {
         id: BatchId(id),
         group: GROUP,
-        phase,
+        function: Cow::Borrowed(function),
         kernels: 1,
         schedule: 1,
         revision: 0,
         copy_budget: BUDGET,
-        shape: BatchShape::decode(rows, Variant::DecodeGreedy),
+        shape: BatchShape::decode(rows, true),
         requests: vec![RequestId(id)],
         columns: Columns::default(),
         media: Vec::new(),
@@ -392,9 +392,9 @@ fn batch(id: u64, phase: Phase, rows: u32) -> Batch {
     }
 }
 
-/// As [`batch`], of phase `Decode`, with a row reading `slot`.
+/// As [`batch`], of function `"decode"`, with a row reading `slot`.
 fn reading(id: u64, slot: i32) -> Batch {
-    let mut batch = batch(id, Phase::Decode, 1);
+    let mut batch = batch(id, "decode", 1);
     batch.columns.slots = vec![slot];
     batch
 }
@@ -467,7 +467,7 @@ fn jobs_run_in_submission_order_and_a_control_operation_runs_between_two_batches
 
     let (release, held) = hold(&worker);
     let before = Instant::now();
-    let first = worker.submit(1, batch(1, Phase::Decode, 2)).unwrap();
+    let first = worker.submit(1, batch(1, "decode", 2)).unwrap();
     let submitted = Instant::now();
     let control = worker
         .control(
@@ -479,7 +479,7 @@ fn jobs_run_in_submission_order_and_a_control_operation_runs_between_two_batches
             }),
         )
         .unwrap();
-    let second = worker.submit(2, batch(2, Phase::Decode, 2)).unwrap();
+    let second = worker.submit(2, batch(2, "decode", 2)).unwrap();
 
     // Nothing behind the job in flight has run.
     assert!(first.status().is_none());
@@ -520,7 +520,7 @@ fn jobs_run_in_submission_order_and_a_control_operation_runs_between_two_batches
 fn in_flight(log: &Log) -> (Worker, Arc<Sequences>, Receiver<(u64, Waker)>) {
     let kernels = serving();
     let (launches, launched) = crossbeam_channel::unbounded();
-    let mut runner = LoggingRunner::new("a", Phase::Decode, Arc::clone(&kernels), log);
+    let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), log);
     runner.in_flight = Some(launches);
 
     let sequences = Sequences::new(GROUP, 1, Vec::new());
@@ -539,8 +539,8 @@ fn a_batch_submitted_while_the_one_before_is_in_flight_runs_and_both_end_in_orde
     let log = Log::default();
     let (worker, sequences, launched) = in_flight(&log);
 
-    let first = worker.submit(1, batch(1, Phase::Decode, 2)).unwrap();
-    let second = worker.submit(2, batch(2, Phase::Decode, 2)).unwrap();
+    let first = worker.submit(1, batch(1, "decode", 2)).unwrap();
+    let second = worker.submit(2, batch(2, "decode", 2)).unwrap();
 
     // The second batch is launched while the first is in flight, and neither has ended.
     let (one, land_first) = launched.recv_timeout(LONG).unwrap();
@@ -573,9 +573,9 @@ fn a_step_that_fails_as_it_lands_fails_its_batch_and_the_one_behind_it_ends() {
     let log = Log::default();
     let (worker, sequences, launched) = in_flight(&log);
 
-    let refused = worker.submit(1, batch(REFUSED, Phase::Decode, 2)).unwrap();
+    let refused = worker.submit(1, batch(REFUSED, "decode", 2)).unwrap();
     let behind = worker
-        .submit(2, batch(REFUSED + 1, Phase::Decode, 2))
+        .submit(2, batch(REFUSED + 1, "decode", 2))
         .unwrap();
     let (_, land_refused) = launched.recv_timeout(LONG).unwrap();
     let (_, land_behind) = launched.recv_timeout(LONG).unwrap();
@@ -597,7 +597,7 @@ fn a_waiter_on_a_submission_is_woken_by_its_completion() {
     let (worker, _) = worker(&["a"], &log);
 
     let (release, held) = hold(&worker);
-    let submission = worker.submit(1, batch(1, Phase::Decode, 2)).unwrap();
+    let submission = worker.submit(1, batch(1, "decode", 2)).unwrap();
 
     let (woken, woke) = crossbeam_channel::bounded(1);
     let waiter = std::thread::spawn(move || {
@@ -622,10 +622,10 @@ fn a_waiter_on_a_submission_is_woken_by_its_completion() {
 fn a_batch_goes_to_the_runner_of_its_phase_and_one_no_runner_serves_is_refused() {
     let log = Log::default();
     let (worker, _) = worker(&["a", "b"], &log);
-    assert_eq!(worker.phases(), PHASES);
+    assert_eq!(worker.functions(), FUNCTIONS);
 
-    output_of(&worker.submit(1, batch(1, Phase::Prefill, 2)).unwrap());
-    output_of(&worker.submit(2, batch(2, Phase::Decode, 2)).unwrap());
+    output_of(&worker.submit(1, batch(1, "prefill", 2)).unwrap());
+    output_of(&worker.submit(2, batch(2, "decode", 2)).unwrap());
     assert_eq!(
         entries(&log),
         [
@@ -639,16 +639,16 @@ fn a_batch_goes_to_the_runner_of_its_phase_and_one_no_runner_serves_is_refused()
     assert!(matches!(refused, Error::Invalid(_)), "{refused}");
     let refused = refused.to_string();
     assert!(
-        refused.contains("Denoise") && refused.contains("[Decode, Prefill]"),
+        refused.contains("denoise") && refused.contains("[\"decode\", \"prefill\"]"),
         "{refused}"
     );
 
-    // An expert join takes no number and is refused for a phase nothing here serves, and a
-    // batch of any other variant is never taken as one.
+    // An expert join takes no number and is refused for a function nothing here serves, and a
+    // batch of any other shape is never taken as one.
     let mut join = batch(4, UNSERVED, 1);
-    join.shape = BatchShape::decode(1, Variant::ExpertJoin);
+    join.shape = BatchShape::expert_join();
     assert!(worker.join(join).is_err());
-    assert!(worker.join(batch(5, Phase::Decode, 1)).is_err());
+    assert!(worker.join(batch(5, "decode", 1)).is_err());
 }
 
 /// The log's entries of captures, which the capture thread makes beside the worker's batches.
@@ -702,7 +702,7 @@ fn warm_up_captures_every_bucket_largest_first_on_the_capture_thread() {
     output_of(&worker.warm_up().unwrap());
     assert_eq!(captures(&log).len(), 6);
 
-    output_of(&worker.submit(1, batch(1, Phase::Decode, 2)).unwrap());
+    output_of(&worker.submit(1, batch(1, "decode", 2)).unwrap());
     assert_eq!(executions(&log), ["a: execute 1 at generation 1"]);
 }
 
@@ -724,9 +724,9 @@ fn a_generation_is_prepared_switched_to_and_committed_on_every_runner_between_ba
 
     // The switch takes effect between the batch submitted before it and the one after it.
     let (release, held) = hold(&worker);
-    let before = worker.submit(1, batch(1, Phase::Decode, 2)).unwrap();
+    let before = worker.submit(1, batch(1, "decode", 2)).unwrap();
     let switch = worker.switch(2).unwrap();
-    let after = worker.submit(2, batch(2, Phase::Prefill, 2)).unwrap();
+    let after = worker.submit(2, batch(2, "prefill", 2)).unwrap();
     drop(release);
     for submission in [&held, &before, &switch, &after] {
         output_of(submission);
@@ -765,7 +765,7 @@ fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
         .prepare(replacing(&kernels, 2, "rms_norm"), None)
         .unwrap();
     let early = worker
-        .switch_buckets(2, vec![(0, Bucket::decode(2, Variant::DecodeGreedy))])
+        .switch_buckets(2, vec![(0, Bucket::decode(2, true))])
         .unwrap();
     drop(release);
     output_of(&held);
@@ -782,16 +782,16 @@ fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
     assert_eq!(
         order,
         [
-            (0, Bucket::decode(8, Variant::DecodeGreedy)),
-            (0, Bucket::decode(4, Variant::DecodeGreedy)),
-            (0, Bucket::decode(2, Variant::DecodeGreedy)),
+            (0, Bucket::decode(8, true)),
+            (0, Bucket::decode(4, true)),
+            (0, Bucket::decode(2, true)),
         ]
     );
 
     // Once ready, a bucket switches ahead of the others; a key of a bucket the worker holds no
     // graph of is ready at once.
     output_of(&worker.ready(2, Some(order[..1].to_vec())));
-    output_of(&worker.ready(2, Some(vec![(5, Bucket::decode(2, Variant::DecodeGreedy))])));
+    output_of(&worker.ready(2, Some(vec![(5, Bucket::decode(2, true))])));
     output_of(&worker.switch_buckets(2, order[..1].to_vec()).unwrap());
     assert_eq!(generations(&worker), [1]);
 
@@ -886,7 +886,7 @@ fn a_preparation_that_keeps_every_graph_captures_nothing() {
     lock(&log).clear();
 
     output_of(&worker.prepare(Arc::new(kernels.next(2)), None).unwrap());
-    output_of(&worker.submit(1, batch(1, Phase::Decode, 2)).unwrap());
+    output_of(&worker.submit(1, batch(1, "decode", 2)).unwrap());
     output_of(&worker.ready(2, None));
     assert!(captures(&log).is_empty());
 
@@ -901,14 +901,14 @@ fn a_failed_job_states_the_work_in_flight_and_the_jobs_behind_it_run() {
     let (worker, _) = worker(&["a"], &log);
 
     let (release, held) = hold(&worker);
-    let refused = worker.submit(1, batch(REFUSED, Phase::Decode, 2)).unwrap();
+    let refused = worker.submit(1, batch(REFUSED, "decode", 2)).unwrap();
     let broken = worker
         .control(
             "giving the cache's segments back",
             Box::new(|_| Err(Error::Resource("the storage refused"))),
         )
         .unwrap();
-    let served = worker.submit(2, batch(2, Phase::Decode, 2)).unwrap();
+    let served = worker.submit(2, batch(2, "decode", 2)).unwrap();
     drop(release);
     output_of(&held);
 
@@ -917,7 +917,7 @@ fn a_failed_job_states_the_work_in_flight_and_the_jobs_behind_it_run() {
     assert!(error.contains("the runner refuses this batch"), "{error}");
     assert!(
         error.contains(
-            "in flight: executing batch 13 of phase Decode (decode_greedy/2 rows/2 tokens)"
+            "in flight: executing batch 13 of function \"decode\" (decode_greedy/2 rows/2 tokens)"
         ),
         "{error}"
     );
@@ -941,7 +941,7 @@ fn the_watchdog_reads_the_job_in_flight_longest_with_its_batch() {
     // control operation it took later.
     let (entered, in_flight) = crossbeam_channel::bounded(1);
     let (release_batch, released) = crossbeam_channel::bounded::<()>(1);
-    let mut runner = LoggingRunner::new("a", Phase::Decode, Arc::clone(&kernels), &log);
+    let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
     runner.held = Some((vec![5], entered, released));
     let sequences = Sequences::new(GROUP, 1, Vec::new());
     let first = spawn(
@@ -954,7 +954,7 @@ fn the_watchdog_reads_the_job_in_flight_longest_with_its_batch() {
     let (second, _) = worker(&["b"], &log);
 
     assert_eq!(first.in_flight(), None);
-    let stuck = first.submit(1, batch(5, Phase::Decode, 2)).unwrap();
+    let stuck = first.submit(1, batch(5, "decode", 2)).unwrap();
     assert_eq!(in_flight.recv_timeout(LONG), Ok(5));
     let (release, held) = hold(&second);
 
@@ -966,7 +966,7 @@ fn the_watchdog_reads_the_job_in_flight_longest_with_its_batch() {
     assert!(since <= later);
     assert_eq!(
         first.performing().as_deref(),
-        Some("executing batch 5 of phase Decode (decode_greedy/2 rows/2 tokens)")
+        Some("executing batch 5 of function \"decode\" (decode_greedy/2 rows/2 tokens)")
     );
     assert_eq!(
         second.performing().as_deref(),
@@ -1004,13 +1004,13 @@ fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
     let (worker, _) = worker(&["a"], &log);
 
     let (release, held) = hold(&worker);
-    let queued = worker.submit(1, batch(1, Phase::Decode, 2)).unwrap();
+    let queued = worker.submit(1, batch(1, "decode", 2)).unwrap();
     worker.close_queue();
 
     // The queued job's waiter is woken with the cancellation; the job in flight ends.
     assert!(matches!(queued.wait_timeout(LONG), Some(Status::Cancelled)));
     assert!(matches!(
-        worker.submit(2, batch(2, Phase::Decode, 2)),
+        worker.submit(2, batch(2, "decode", 2)),
         Err(Error::State(_))
     ));
 
@@ -1030,7 +1030,7 @@ fn a_shadow_batch_compares_only_what_its_generation_changes() {
 
     let mut sequence = 0;
     let mut shadow = |generation: u64| {
-        let mut batch = batch(20, Phase::Decode, 3);
+        let mut batch = batch(20, "decode", 3);
         batch.kernels = generation;
         sequence += 1;
         worker.shadow(sequence, batch).unwrap()
@@ -1067,7 +1067,7 @@ fn ranks(ranks: usize, log: &Log) -> (Vec<LoggingRunner>, Arc<Generation>) {
 
     let runners = NAMES[..ranks]
         .iter()
-        .map(|name| LoggingRunner::new(name, Phase::Decode, Arc::clone(&kernels), log))
+        .map(|name| LoggingRunner::new(name, "decode", Arc::clone(&kernels), log))
         .collect();
     (runners, kernels)
 }
@@ -1303,7 +1303,7 @@ fn a_copy_runs_once_with_the_next_batch_and_its_finish_carries_that_batch_s_stam
     let store = Request::Store {
         group: GROUP,
         keys: vec![storage::Key([4; 32])],
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     let copy = Completion::Copy {
         group: GROUP,
@@ -1402,7 +1402,7 @@ fn store(route: &Route, id: u64, from: u8, units: u32) {
     let store = Request::Store {
         group: GROUP,
         keys: vec![key],
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     let copy = Completion::Copy {
         group: GROUP,
@@ -1509,9 +1509,9 @@ fn every_rank_starts_the_same_copies_with_a_batch_whatever_runs_it_maps() {
 /// alone, in that order, with tables that map all three regions.
 fn text_rank(log: &Log) -> Route {
     let kernels = serving();
-    let mut causal = LoggingRunner::new("causal", Phase::Decode, Arc::clone(&kernels), log);
+    let mut causal = LoggingRunner::new("causal", "decode", Arc::clone(&kernels), log);
     causal.regions = vec![DEVICE, HOST];
-    let mut vision = LoggingRunner::new("vision", Phase::VisionEncode, Arc::clone(&kernels), log);
+    let mut vision = LoggingRunner::new("vision", "encode_image", Arc::clone(&kernels), log);
     vision.regions = vec![PRODUCTS[0]];
 
     let sequences = Sequences::new(GROUP, 1, Vec::new());
@@ -1541,7 +1541,7 @@ fn a_kv_copy_that_starts_with_a_vision_encode_is_run_by_the_causal_runner() {
 
     // A store of a KV block to the host, and the vision encode it starts with.
     store(&route, 10, DEVICE, 1);
-    let (_, requests) = returned_by(&route.submit(batch(1, Phase::VisionEncode, 1)).unwrap());
+    let (_, requests) = returned_by(&route.submit(batch(1, "encode_image", 1)).unwrap());
     assert_eq!(requests, [finish(10, true, 1)]);
 
     // The causal runner issued the copy, and the batch ended once its copies were waited for.
@@ -1564,7 +1564,7 @@ fn a_copy_no_runner_maps_fails_and_the_copies_beside_it_run() {
     // together, queued ahead of a store of a KV block.
     store(&route, 10, PRODUCTS[0], 1);
     store(&route, 11, DEVICE, 1);
-    let (_, requests) = returned_by(&route.submit(batch(1, Phase::Decode, 1)).unwrap());
+    let (_, requests) = returned_by(&route.submit(batch(1, "decode", 1)).unwrap());
     assert_eq!(requests, [finish(10, false, 1), finish(11, true, 1)]);
 
     // No runner was passed the first, and the batch's own runner ran the second.
@@ -1578,7 +1578,7 @@ fn a_copy_no_runner_maps_fails_and_the_copies_beside_it_run() {
     );
 
     // The failed copy ended with its batch: no later batch starts it.
-    let (_, requests) = returned_by(&route.submit(batch(2, Phase::VisionEncode, 1)).unwrap());
+    let (_, requests) = returned_by(&route.submit(batch(2, "encode_image", 1)).unwrap());
     assert!(requests.is_empty());
 }
 
@@ -1589,7 +1589,7 @@ fn a_batch_a_rank_runs_alone_is_passed_by_the_others_and_ends_on_every_rank() {
     let (route, _, sequences) = group(ranks(3, &log), vec![(engine, 0)]);
 
     // A video decode round named for rank 1 of three.
-    let mut alone = batch(1, Phase::Decode, 1);
+    let mut alone = batch(1, "decode", 1);
     alone.media = vec![MediaRow {
         request: RequestId(1),
         slot: 1,
@@ -1619,7 +1619,7 @@ fn a_batch_a_rank_runs_alone_is_passed_by_the_others_and_ends_on_every_rank() {
     // A rank that is not this node's is refused before any rank takes a number.
     alone.media[0].rank = Some(3);
     assert!(route.submit(alone).is_err());
-    output_of(&route.submit(batch(2, Phase::Decode, 1)).unwrap());
+    output_of(&route.submit(batch(2, "decode", 1)).unwrap());
     assert_eq!(sequences.completed(), 2);
 }
 
@@ -1629,17 +1629,17 @@ fn a_joined_submission_fails_with_the_rank_that_failed() {
     let (route, _, _) = group(ranks(2, &log), Vec::new());
 
     // Both ranks refuse the batch; the group's submission is the failure.
-    let submission = route.submit(batch(REFUSED, Phase::Decode, 2)).unwrap();
+    let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
     let refused = failure_of(&submission);
     assert!(
         refused.contains("the runner refuses this batch"),
         "{refused}"
     );
 
-    // A phase no rank of the group serves is refused by name, and takes no number.
+    // A function no rank of the group serves is refused by name, and takes no number.
     let refused = route.submit(batch(4, UNSERVED, 2)).unwrap_err().to_string();
     assert!(
-        refused.contains("Denoise") && refused.contains("[Decode, Decode]"),
+        refused.contains("denoise") && refused.contains("[\"decode\", \"decode\"]"),
         "{refused}"
     );
 }
@@ -1652,7 +1652,7 @@ fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
 
     // A store every rank starts with the batch the runners refuse, the group's number 1.
     store(&route, 10, DEVICE, 1);
-    let submission = route.submit(batch(REFUSED, Phase::Decode, 2)).unwrap();
+    let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
     let Some(Status::Failed(fault)) = submission.wait_timeout(LONG) else {
         panic!("the refused batch fails");
     };
@@ -1682,7 +1682,7 @@ fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
     );
 
     // A failed batch that started no copy carries none.
-    let submission = route.submit(batch(REFUSED, Phase::Decode, 2)).unwrap();
+    let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
     let Some(Status::Failed(fault)) = submission.wait_timeout(LONG) else {
         panic!("the refused batch fails");
     };
@@ -1697,7 +1697,7 @@ fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
 fn rowless(id: u64) -> Batch {
     Batch {
         requests: Vec::new(),
-        ..batch(id, Phase::Decode, 0)
+        ..batch(id, "decode", 0)
     }
 }
 
@@ -1809,7 +1809,7 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
     );
 
     // A batch the peer's ranks refuse fails the scheduler's submission with the peer's reason.
-    let refused = failure_of(&node.submit(batch(REFUSED, Phase::Decode, 2)).unwrap());
+    let refused = failure_of(&node.submit(batch(REFUSED, "decode", 2)).unwrap());
     assert!(
         refused.contains("the runner refuses this batch"),
         "{refused}"

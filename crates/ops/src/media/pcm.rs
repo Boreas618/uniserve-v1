@@ -42,7 +42,7 @@ pub struct Args {
 pub struct PcmInterleave;
 
 impl Op for PcmInterleave {
-    const NAME: &'static str = proto::module::operator::PCM_INTERLEAVE;
+    const NAME: &'static str = "pcm_interleave";
 
     type Args<'a> = Args;
 }

@@ -43,6 +43,7 @@ pub struct CacheSegment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachePlaneRun {
     pub field: String,
+    #[serde(with = "storage::serde_core::key")]
     pub key: Key,
     pub gpu: [u8; 16],
     pub first: u32,

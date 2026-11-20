@@ -34,13 +34,12 @@
 //! cache slot, a padding row's request slot), that row holds [`NO_SLOT`]. Rotary positions are
 //! coordinates, not indices, and are `I32`.
 
-use proto::module::Phase;
 use proto::video::Layout;
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
 
-pub use uniserve::video::{
+pub use proto::video::{
     AudioFormat, Clip, ConditionPiece, ConditionShape, EncoderLayout, PixelNorm, Splice, Step,
     VideoRequest,
 };
@@ -67,8 +66,8 @@ pub struct TokenBatch {
     pub query_offsets: Tensor,
     /// `[rows]` U32 hidden rows whose logits are produced.
     pub logits_rows: Tensor,
-    /// Which phase this batch is.
-    pub phase: Phase,
+    /// Whether this batch runs single-token decode (true) or multi-token prefill (false).
+    pub decode: bool,
     /// Tokens per cache page.
     pub page_size: u32,
     /// Query tokens packed into this batch, including the padding a bucket appends.
@@ -583,7 +582,7 @@ mod tests {
             seq_lens: column(DType::U32, rows),
             query_offsets: column(DType::U32, rows + 1),
             logits_rows: column(DType::U32, rows),
-            phase: Phase::Decode,
+            decode: true,
             page_size: 64,
             num_tokens: u32::try_from(rows).unwrap(),
             max_kv_len: 4_096,

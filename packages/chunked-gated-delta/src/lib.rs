@@ -8,9 +8,10 @@
 //! the package's parameter, which the deployment states in its `register` call; the context's
 //! checkpoints fall at chunk ends, so it divides the context's block of positions.
 
+use layers::ops::{GatedDeltaRule, GatedDeltaRuleArgs, TensorExt, axes};
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use uniserve::context;
-use uniserve::ops::{GatedDeltaRule, GatedDeltaRuleArgs, Kernel, axes};
+use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
 
@@ -137,17 +138,17 @@ impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
             aligned: false,
         };
         let constants: [Constant; 27] = [
-            ("query_ptr", element),
-            ("key_ptr", element),
-            ("value_ptr", element),
+            ("query_ptr", element.clone()),
+            ("key_ptr", element.clone()),
+            ("value_ptr", element.clone()),
             ("a_ptr", pointer(a.dtype())?),
             ("b_ptr", pointer(b.dtype())?),
             ("a_log_ptr", pointer(a_log.dtype())?),
             ("dt_bias_ptr", pointer(dt_bias.dtype())?),
-            ("offsets_ptr", column),
-            ("lengths_ptr", column),
-            ("blocks_ptr", column),
-            ("checkpoints_ptr", column),
+            ("offsets_ptr", column.clone()),
+            ("lengths_ptr", column.clone()),
+            ("blocks_ptr", column.clone()),
+            ("checkpoints_ptr", column.clone()),
             ("checkpoint_blocks_ptr", column),
             ("state_ptr", pointer(DType::F32)?),
             ("out_ptr", element),

@@ -15,13 +15,10 @@
 //!   ([`VideoFamily::bind`]); the processor validates a model-agnostic request ([`VideoSpec`])
 //!   and processes it into the engine's input ([`VideoInput`]).
 //!
-//! The crate is also the base's **built-in processor** ([`processor`]): a family of [`FAMILIES`]
-//! bound to the served checkpoint, which the leader daemon links natively and calls for every
-//! request, unless the deployment's module registers a `uniserve::handler::Processor` for the
-//! checkpoint's architecture. The request side of chat lives here with the families: the Jinja
-//! chat template a request renders with ([`chat`]) and the parsers of a response's reasoning and
-//! tool calls ([`output`]). The engine links the crate for the numerical facts its models read,
-//! and registers the numerical side of the same families.
+//! The crate supplies shared chat-template, reasoning/tool-call parser, and video/image
+//! preprocessing primitives used by model-specific `Processor` packages (`packages/processors`)
+//! registered by checkpoint architecture. It carries no hardcoded family list deciding which
+//! checkpoints are served.
 //!
 //! The family-neutral rules a video request is processed with are stated here once, each
 //! parameterized by values the family states: the frame rule ([`FrameClips`]), the resolution rule
@@ -48,16 +45,6 @@ mod serving;
 mod testing;
 mod video;
 mod vocabulary;
-
-/// The request-processing side of every model family this tree serves: the families the built-in
-/// processor binds (`crate::processor`) on the leader daemon. The engine executable registers the
-/// numerical side of the same families, each of which holds its value of this list.
-pub const FAMILIES: [Family; 4] = [
-    crate::qwen::QWEN3,
-    crate::qwen::QWEN3_5_MOE,
-    crate::qwen::QWEN4_EXP,
-    crate::minimax_h3::FAMILY,
-];
 
 pub use family::{Family, Registry, RegistryError, ResolveError, RootFile};
 pub use image::{ImageBlock, ImageFamily, ImagePatches, ImageProcessor};

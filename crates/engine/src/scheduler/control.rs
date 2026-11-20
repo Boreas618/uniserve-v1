@@ -6,9 +6,7 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use proto::request::{Event, FinishReason, Lend, MigrationCause, RequestId};
 use storage::runtime::{self, Lender, OwnerId};
-use uniserve::kv::{Path, Tier};
-
-use crate::batch::Phase;
+use uniserve::kv::{Medium, Path};
 use uniserve::schedule::{BlockId, Victim};
 
 use super::Scheduler;
@@ -56,23 +54,14 @@ impl Scheduler {
             return;
         };
 
-        // A queued video request leaves with no stored step, even one its admission restored
-        // (SD §7.3 "Preemption").
         let queued: Vec<_> = self.waiting.iter().copied().collect();
         for id in queued {
-            if let Some(request) = self.requests.get_mut(&id) {
-                request.scheduled[Phase::Denoise.index()] = 0;
-                request.completed[Phase::Denoise.index()] = 0;
-            }
             self.finish(id, migratable(cause));
         }
 
         if now >= deadline {
             for id in self.running.clone() {
-                let Some(request) = self.requests.get(&id) else {
-                    continue;
-                };
-                if !request.runs_to_end(&self.groups) {
+                if self.requests.contains_key(&id) {
                     self.finish(id, migratable(cause));
                 }
             }
@@ -400,7 +389,7 @@ impl Scheduler {
         let local = self.local(lend);
         match self.kv.handoff(request, lend, local, &self.groups) {
             Some(handoff) => self.emit(Output::Handoff(id, handoff)),
-            None => self.routed(id, Path::Pull(Tier::Host)),
+            None => self.routed(id, Path::Pull(Medium::Host)),
         }
     }
 
@@ -501,8 +490,7 @@ impl Scheduler {
         // positions its units hold, and the region's cached blocks no request holds.
         let group = request
             .placement
-            .iter()
-            .flatten()
+            .values()
             .next()
             .copied()
             .and_then(|group| self.group_index(group))
@@ -582,7 +570,7 @@ impl Scheduler {
         let group = self
             .requests
             .get(&id)
-            .and_then(|request| request.placement.iter().flatten().next().copied())
+            .and_then(|request| request.placement.values().next().copied())
             .and_then(|group| self.group_index(group))
             .unwrap_or(0);
         let units = self.kv.block_units(0, 0).unwrap_or(1).max(1);
@@ -613,9 +601,7 @@ impl Scheduler {
                 Victim::Request(victim) => {
                     let victim = RequestId(victim.0);
                     let held = self.requests.get(&victim).filter(|request| {
-                        !(alone && victim == id)
-                            && request.status == RequestStatus::Running
-                            && !request.runs_to_end(&self.groups)
+                        !(alone && victim == id) && request.status == RequestStatus::Running
                     });
                     if let Some(request) = held {
                         freed += self.units_held(request, region);
@@ -683,17 +669,10 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return 0;
         };
-        let crossings = request
-            .crossings
-            .iter()
-            .filter(|(.., state)| state.is_none())
-            .flat_map(|&(at, group, from, _)| self.receiving(request, (at, group, from)))
-            .filter(|&(taken, _)| taken == region)
-            .fold(0u32, |units, (_, taken)| units.saturating_add(taken));
         let Some(owner) = kv::kv_owner(request) else {
-            return crossings;
+            return 0;
         };
-        let mut short = crossings;
+        let mut short = 0u32;
         for (class, _, _, needed) in kv::ahead(request, &self.kv_step()) {
             let there = self
                 .class_regions(owner, class)
@@ -782,7 +761,6 @@ impl Scheduler {
             .running
             .iter()
             .filter_map(|id| self.requests.get(id))
-            .filter(|request| !request.is_video())
             .collect();
         let leaving = self
             .requests
@@ -1079,7 +1057,7 @@ mod tests {
         let store = runtime::Request::Store {
             group: A,
             keys: vec![storage::Key([7; 32])],
-            tier: runtime::Tier::Host,
+            tier: runtime::Medium::Host,
         };
         bench.scheduler.submit(store.clone());
         let taken = {

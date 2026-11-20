@@ -108,7 +108,7 @@ pub struct CausalConv1dArgs {
 pub struct CausalConv1d;
 
 impl Op for CausalConv1d {
-    const NAME: &'static str = proto::module::operator::CAUSAL_CONV1D;
+    const NAME: &'static str = "causal_conv1d";
 
     type Args<'a> = CausalConv1dArgs;
 }
@@ -183,7 +183,7 @@ pub struct GatedDeltaRuleArgs {
 pub struct GatedDeltaRule;
 
 impl Op for GatedDeltaRule {
-    const NAME: &'static str = proto::module::operator::GATED_DELTA_RULE;
+    const NAME: &'static str = "gated_delta_rule";
 
     type Args<'a> = GatedDeltaRuleArgs;
 

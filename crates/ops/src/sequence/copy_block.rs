@@ -58,7 +58,7 @@ pub struct Args<'a> {
 pub struct CopyBlock;
 
 impl Op for CopyBlock {
-    const NAME: &'static str = proto::module::operator::COPY_BLOCK;
+    const NAME: &'static str = "copy_block";
 
     type Args<'a> = Args<'a>;
 }

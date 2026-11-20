@@ -7,6 +7,7 @@ publish = false
 description = "Another representation of the weights: a model's BF16 weights loaded as FP16 (`load/bf16`) and multiplied as FP16 (`gemm/f16`)."
 
 [dependencies]
+layers.workspace = true
 uniserve.workspace = true
 
 [lints]

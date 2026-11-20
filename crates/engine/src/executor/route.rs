@@ -35,11 +35,11 @@
 //!   the round's units (`runners::decoder`). A rank whose runners do not serve the batch's phase
 //!   passes it too.
 //! - **Host work where its blocks lie.** A batch of a host phase (a media request's reading,
-//!   encoding and muxing, [`crate::batch::Variant::host`]) is work of the host, not of a rank's
+//!   encoding and muxing, [`crate::batch::StepMode::host`]) is work of the host, not of a rank's
 //!   device. A batch whose rows name no rank runs on one rank of each process that runs it, the
 //!   first of the process's workers of the group that serves its phase, as if its rows named
 //!   that rank, and every other rank passes its number. A video encode round runs in every
-//!   process that holds ranks of the group ([`crate::batch::Variant::dealt`]): each encodes the
+//!   process that holds ranks of the group ([`crate::batch::StepMode::dealt`]): each encodes the
 //!   units its own ranks decoded, which no other process reaches, into their encoded blocks
 //!   there; a process none of whose workers serves the phase passes it. Every other host batch
 //!   runs once: here when a worker of this node serves its phase, otherwise on the group's
@@ -49,7 +49,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::messages::MainProcessRequest;
-use crate::batch::{Batch, Phase};
+use crate::batch::Batch;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
 use super::peers::Remote;
@@ -182,6 +182,12 @@ impl Route {
     /// [`Error::Invalid`] when nothing here serves the batch's group and phase, or a rank it
     /// names; what a queue or a peer link refuses.
     pub fn submit(&self, batch: Batch) -> Result<Submission> {
+        self.numbered(Arc::new(batch), false)
+    }
+
+    /// Hands a shared `Arc<Batch>` to every rank of its group without cloning the batch on the
+    /// scheduler hot path (`WorkerExecutor::submit`).
+    pub(crate) fn submit_shared(&self, batch: Arc<Batch>) -> Result<Submission> {
         self.numbered(batch, false)
     }
 
@@ -192,12 +198,12 @@ impl Route {
     ///
     /// As [`Route::submit`].
     pub(crate) fn shadow(&self, batch: Batch) -> Result<Submission> {
-        self.numbered(batch, true)
+        self.numbered(Arc::new(batch), true)
     }
 
     /// Numbers `batch` for its group and hands it to the group's ranks, as a shadow batch when
     /// `shadow` is set.
-    fn numbered(&self, batch: Batch, shadow: bool) -> Result<Submission> {
+    fn numbered(&self, batch: Arc<Batch>, shadow: bool) -> Result<Submission> {
         let group = self.group(batch.group)?;
         let mut next = lock(&group.next);
 
@@ -230,13 +236,13 @@ impl Route {
         let serving = group
             .workers
             .iter()
-            .any(|worker| worker.serves(batch.phase));
+            .any(|worker| worker.serves(&batch.function));
         let pass = pass || (!serving && !once);
         let mut next = lock(&group.next);
 
         group.check(&batch, pass, shadow)?;
         *next = (*next).max(sequence);
-        group.hand(sequence, batch, pass, shadow)
+        group.hand(sequence, Arc::new(batch), pass, shadow)
     }
 
     /// Maps `completion`, the buffer pool's response to `request` numbered `id`, into the device
@@ -445,7 +451,7 @@ impl Route {
 impl Group {
     /// Whether `batch`, passed with `pass` and `shadow`, is host work its rows leave to no rank
     /// (module documentation): `None` for any other job; otherwise whether every process runs
-    /// it ([`crate::batch::Variant::dealt`]) and the rank of this node that runs it, the first
+    /// it ([`crate::batch::StepMode::dealt`]) and the rank of this node that runs it, the first
     /// of this node's workers of the group that serves its phase, `None` when none here does.
     fn host_work(
         &self,
@@ -453,48 +459,52 @@ impl Group {
         pass: bool,
         shadow: bool,
     ) -> Result<Option<(bool, Option<u32>)>> {
-        let variant = batch.shape.variant;
-        if pass || shadow || !variant.host() || batch.media.is_empty() || alone(batch)?.is_some() {
+        let mode = batch.shape.mode;
+        if pass || shadow || !mode.host || batch.media.is_empty() || alone(batch)?.is_some() {
             return Ok(None);
         }
 
         let place = self
             .workers
             .iter()
-            .position(|worker| worker.serves(batch.phase));
+            .position(|worker| worker.serves(&batch.function));
         let rank = place
             .map(|place| {
                 u32::try_from(place)
                     .map_err(|_| Error::Invalid(format!("rank {place} of a group overflows a u32")))
             })
             .transpose()?;
-        Ok(Some((variant.dealt(), rank)))
+        Ok(Some((mode.dealt, rank)))
     }
 
     /// Whether the group's ranks can take `batch`: a rank it names is one of this node's
-    /// workers and serves its phase, and a batch that is not passed has a rank to run it.
+    /// workers and serves its function, and a batch that is not passed has a rank to run it.
     fn check(&self, batch: &Batch, pass: bool, shadow: bool) -> Result<()> {
         if pass {
             return Ok(());
         }
-        let serving = || self.workers.iter().any(|worker| worker.serves(batch.phase));
+        let serving = || {
+            self.workers
+                .iter()
+                .any(|worker| worker.serves(&batch.function))
+        };
 
         match (alone(batch)?, shadow) {
             (Some(rank), false) => {
                 let named = self.workers.get(rank as usize);
-                if named.is_some_and(|worker| worker.serves(batch.phase)) {
+                if named.is_some_and(|worker| worker.serves(&batch.function)) {
                     return Ok(());
                 }
                 Err(Error::Invalid(format!(
                     "batch {} names rank {rank} of group {}, which no worker of this node that \
-                     serves phase {:?} is",
+                     serves function {:?} is",
                     batch.id.0,
                     self.sequences.group().0,
-                    batch.phase
+                    batch.function
                 )))
             }
             _ if serving() || !self.remotes.is_empty() => Ok(()),
-            _ => Err(route_refusal(self, batch.phase)),
+            _ => Err(route_refusal(self, &batch.function)),
         }
     }
 
@@ -502,7 +512,13 @@ impl Group {
     /// the ranks that run it run it, and the others pass its number. The peers take it first: it
     /// travels while this node's workers prepare their inputs, and the ranks' collectives meet
     /// in the batch's forward.
-    fn hand(&self, sequence: u64, batch: Batch, pass: bool, shadow: bool) -> Result<Submission> {
+    fn hand(
+        &self,
+        sequence: u64,
+        batch: Arc<Batch>,
+        pass: bool,
+        shadow: bool,
+    ) -> Result<Submission> {
         let named = if pass || shadow { None } else { alone(&batch)? };
         let host = self.host_work(&batch, pass, shadow)?;
 
@@ -517,16 +533,9 @@ impl Group {
         };
 
         // Host work this node runs is named in its rows as the rank that runs it; the links take
-        // the batch as the scheduler formed it and name their own.
+        // the batch as the scheduler formed it and name their own. Share one `Arc<Batch>` across
+        // all local workers so TP dispatch performs zero per-rank deep clones on the hot path.
         let here = host.and_then(|(_, rank)| rank);
-        let renamed = here.map(|rank| {
-            let mut own = batch.clone();
-            for row in &mut own.media {
-                row.rank = Some(rank);
-            }
-            own
-        });
-        let own = renamed.as_ref().unwrap_or(&batch);
         let named = named.or(here);
 
         // The parts whose output counts come first, this node's before the peers': the joined
@@ -538,9 +547,9 @@ impl Group {
         for (index, link) in self.remotes.iter().enumerate() {
             let link_pass = !link_runs(index);
             let frame = if shadow {
-                MainProcessRequest::shadow(sequence, batch.clone())
+                MainProcessRequest::shadow(sequence, (*batch).clone())
             } else {
-                MainProcessRequest::submit(sequence, link_pass, batch.clone())
+                MainProcessRequest::submit(sequence, link_pass, (*batch).clone())
             };
             let reporting = (&self.sequences, self.workers.len() + index);
             let part = link.send(frame, Some(reporting))?;
@@ -552,14 +561,25 @@ impl Group {
             }
         }
 
+        let own = match here {
+            Some(rank) => {
+                let mut renamed = (*batch).clone();
+                for row in &mut renamed.media {
+                    row.rank = Some(rank);
+                }
+                Arc::new(renamed)
+            }
+            None => batch,
+        };
+
         for (index, worker) in self.workers.iter().enumerate() {
             let runs = !pass
                 && named.is_none_or(|rank| rank as usize == index)
-                && worker.serves(batch.phase);
+                && worker.serves(&own.function);
 
             match (runs, shadow) {
-                (true, true) => running.push(worker.shadow(sequence, own.clone())?),
-                (true, false) => running.push(worker.submit(sequence, own.clone())?),
+                (true, true) => running.push(worker.shadow(sequence, Arc::clone(&own))?),
+                (true, false) => running.push(worker.submit(sequence, Arc::clone(&own))?),
                 (false, _) => passing.push(worker.pass(sequence)?),
             }
         }
@@ -604,16 +624,16 @@ fn stamped(request: &Request) -> bool {
 /// for and the phases this node's workers of the group serve, because one figure alone cannot
 /// show the disagreement. The refusal is `Invalid`: the batch is not servable here, which is not
 /// a broken device.
-fn route_refusal(group: &Group, phase: Phase) -> Error {
-    let served: Vec<Phase> = group
+fn route_refusal(group: &Group, function: &str) -> Error {
+    let served: Vec<String> = group
         .workers
         .iter()
-        .flat_map(|worker| worker.phases())
+        .flat_map(|worker| worker.functions())
         .collect();
 
     Error::Invalid(format!(
-        "no worker of this node in worker group {} serves phase {phase:?}; its workers of the \
-         group serve {served:?}",
+        "no worker of this node in worker group {} serves function {function:?}; its workers of \
+         the group serve {served:?}",
         group.sequences.group().0
     ))
 }

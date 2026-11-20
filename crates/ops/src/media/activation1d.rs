@@ -121,7 +121,7 @@ pub struct Args {
 pub struct Activation1d;
 
 impl Op for Activation1d {
-    const NAME: &'static str = proto::module::operator::ACTIVATION1D;
+    const NAME: &'static str = "activation1d";
 
     type Args<'a> = Args;
 }

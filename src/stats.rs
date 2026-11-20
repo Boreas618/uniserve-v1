@@ -15,7 +15,7 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use daemon::http::command::{Report, Submit};
+use daemon::connections::command::{Report, Submit};
 use daemon::package::Package;
 
 use crate::cli::StatsArgs;
@@ -24,7 +24,7 @@ use crate::cli::StatsArgs;
 /// package's name on this node or the daemon refuses the request.
 pub(crate) fn run(args: &StatsArgs) -> Result<ExitCode> {
     let package = Package::read(&args.address)?;
-    let socket = daemon::http::command::socket(&package.name)?;
+    let socket = daemon::connections::command::socket(&package.name)?;
     let mut stream = UnixStream::connect(&socket).with_context(|| {
         format!(
             "no daemon serves {} on this node (its socket {})",

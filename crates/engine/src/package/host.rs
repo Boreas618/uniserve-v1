@@ -1,40 +1,35 @@
-//! The base's side of a model package's instance on a rank: tensors, the base's kernels over
-//! the tensor library, and what a call lends.
+//! The device backends for model and kernel packages (`specs/core.md` §3.2, §5.4):
 //!
-//! Two embedders respond to a model's instance:
-//!
-//! - [`TensorHost`] serves it on a rank: a handle names a tensor of the tensor library, and each
-//!   of the base's kernels is the `nn::functional` operation today's models launch, so a
-//!   forward in the module launches what the same forward written natively launches.
-//! - [`ShapeHost`] runs it once over extents alone, before anything is allocated: what the
-//!   model's forward states of the keys and values it writes, its hidden width, its element
-//!   type and its vocabulary.
+//! - [`TensorHost`] (`device = "cuda"`): wraps `tensor::Tensor` + `ops::compute` + `Handles`,
+//!   providing strided/offset views via `Handles::derive`, unified `.cubin`/`.so` `Module::launch`,
+//!   `Graph` replay, `Checkpoint` access (`load_format` + safetensors shard reads), and runtime
+//!   step buffer lending (`DeviceObject::step_tensors`).
+//! - [`ShapeHost`] (`device = "meta"`): wraps strided [`MetaTensor`] views, makes `Module::launch`
+//!   and `Graph::replay` no-ops, and discovers model context/vocab/expert structure by running
+//!   `uniserve-builtins` wasm kernels directly with zero hardcoded operator switches in `crates/`.
 
 mod files;
 mod launch;
-mod operators;
 mod shape;
-mod weights;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 use nn::family::ExpertOrder;
 use nn::functional::{Activation, StateAxes};
-use nn::quantization::{Declaration, Nvfp4Stack, WeightOnlyStack};
+use nn::quantization::{Nvfp4Stack, WeightOnlyStack};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use registry::{Access, Argument, Handle, Handles, ObjectEntry, Objects};
 use tensor::{DType, Shape, Tensor};
 use uniserve::abi;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
 
-use crate::memory::cache::Blocks;
+use crate::memory::pool::Blocks;
 use crate::runner::model::StateViews;
 
 pub(crate) use files::Files;
 pub(crate) use shape::ShapeHost;
-use weights::FusedTables;
 
 /// Looks up a [`Slot`] payload stored in `handles` under `"Tensor"`.
 pub(super) fn slot_ref(handles: &Handles<ObjectEntry>, handle: Handle) -> Option<&Slot> {
@@ -106,7 +101,7 @@ pub(crate) trait Replaced: Send + Sync {
 
     /// Runs the kernel `key` registered by the replaced model's module over `arguments`, lending
     /// tensor slots from `tensors` and advancing `launched`; returns `false` when no covering
-    /// kernel is registered so the caller falls back to the base kernel.
+    /// kernel is registered.
     fn launch_reference(
         &self,
         key: &str,
@@ -151,94 +146,21 @@ pub(crate) fn code(dtype: DType) -> Result<u32, String> {
     Ok(abi::dtype_code(named))
 }
 
-/// What a handle of a [`TensorHost`] names: a tensor, or a temporary the package declared whose
-/// storage its first writer makes.
+/// Row-major contiguous element strides for `shape`.
+pub(super) fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; shape.len()];
+    for axis in (0..shape.len().saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1] * shape[axis + 1];
+    }
+    strides
+}
+
+/// What a handle of a [`TensorHost`] names: a bound tensor or a declared temporary whose storage
+/// is allocated on first write.
 #[derive(Clone, Debug)]
 pub(super) enum Slot {
-    Declared {
-        shape: Vec<usize>,
-        dtype: DType,
-    },
+    Declared { shape: Vec<usize>, dtype: DType },
     Bound(Tensor),
-    /// A checkpoint tensor a package read and the `load` operator has not yet brought onto the
-    /// device, its extents and element type as the checkpoint stores them: the base's `load`
-    /// kernel brings it as stored, and a cast of it reads it converted, so a representation a
-    /// package's `load` kernel chooses is the only one on the device.
-    Stored {
-        shape: Vec<usize>,
-        dtype: DType,
-        read: StoredRead,
-    },
-    /// A projection's weight its component's representation encodes (a calibrated export's
-    /// packed weight, or one the deployment's precision converts at load), read by the base as
-    /// the projection it is: its product, bias included, is the base's ([`Projection`]).
-    Projection(Projection),
-}
-
-/// What a package's read of a checkpoint tensor names ([`Slot::Stored`]).
-#[derive(Clone, Debug)]
-pub(super) enum StoredRead {
-    /// A whole tensor, by name.
-    Whole(String),
-    /// The part `split` of axis `axis` of a tensor.
-    Shard(String, u32, Split),
-    /// The selected entries of tensors, concatenated along their first axis.
-    Select(Vec<uniserve::base::Part>),
-}
-
-impl StoredRead {
-    /// The name `open` keeps the read under ([`opened_key`], [`selected_key`]), read in
-    /// `pinned` when that states a type.
-    pub(super) fn key(&self, pinned: Option<DType>) -> String {
-        let key = match self {
-            Self::Whole(name) => name.clone(),
-            Self::Shard(name, axis, split) => opened_key(name, *axis, *split),
-            Self::Select(parts) => selected_key(parts),
-        };
-        match pinned {
-            Some(dtype) => format!("{key} as {dtype:?}"),
-            None => key,
-        }
-    }
-}
-
-/// A projection the base loaded for a package's read of its weight, in the representation its
-/// component declares (`nn::modules::Linear`), with the extents `[outputs, inputs]` of this
-/// rank's share and the element type of the rows it reads and writes, which a package sees as
-/// the weight's.
-#[derive(Clone)]
-pub(super) struct Projection {
-    pub(super) linear: Arc<nn::modules::Linear>,
-    pub(super) shape: Vec<usize>,
-    pub(super) dtype: DType,
-    /// The weight's name and the share of it the read took, which a load in another element
-    /// type reads again.
-    pub(super) name: String,
-    pub(super) share: Share,
-}
-
-/// The share of a projection's weight a rank's read takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Share {
-    /// The whole matrix.
-    Whole,
-    /// The output channels `first..first + count`, one block of a split of them: a read that
-    /// selects one run of the rows.
-    Rows { first: usize, count: usize },
-    /// A tensor split's share of the matrix's axis `axis`: of its output channels (axis 0), a
-    /// column-parallel projection's, or of its contraction (axis 1), a row-parallel one's,
-    /// whose product is the share's partial sum the package reduces.
-    Split { axis: u32, split: Split },
-}
-
-impl std::fmt::Debug for Projection {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Projection")
-            .field("shape", &self.shape)
-            .field("dtype", &self.dtype)
-            .finish_non_exhaustive()
-    }
 }
 
 /// The view of field `name` (at `index`) in `layer` of the overwritten contexts.
@@ -261,19 +183,10 @@ pub(super) fn field_view<'b>(
 /// A bridged argument list and its `(caller_handle, callee_handle, written)` lending records.
 pub(super) type BridgedArguments = (Vec<Argument>, Vec<(u32, u32, bool)>);
 
-/// Prepared handle tuple `(inputs, contexts, requests)` for one video pipeline function call.
-pub(crate) type VideoCallInputs = (
-    [u32; 5],
-    Vec<(String, u32, u32)>,
-    Vec<uniserve::request::Request>,
-);
-
-/// The runner's selection of each row's token from its logits, which the base's `sample`
-/// kernel is.
+/// The runner's selection of each row's token from its logits.
 pub(crate) type Select<'a> = dyn FnMut(&Tensor) -> nn::Result<Tensor> + 'a;
 
-/// The method of the `Kernel` interface that launches a kernel of a module on an argument list
-/// (`uniserve::ops::Op::from_arguments`).
+/// The method of the `Kernel` interface that launches a kernel of a module on an argument list.
 pub(crate) const LAUNCH_ARGUMENTS: u32 = 1;
 
 /// Active-row snapshot of an `index_keys` plane kept for one compared call.
@@ -286,130 +199,23 @@ pub(super) struct PlaneSnapshot {
     pub(super) candidate: Option<Tensor>,
 }
 
-/// The base's side of a model's instance on a rank.
-pub(crate) struct TensorHost {
-    /// The checkpoint's files a model reads.
-    files: Files,
-    /// The weights a model's `open` reads, lent for that call alone
-    /// ([`TensorHost::lend_loader`]).
-    loader: Option<*const WeightLoader<'static>>,
-    /// What every `open` read through the loader, by name: the checkpoint's tensors and the
-    /// constants it made. They are the base's (`specs/design.md` §5.1): a model opened again in
-    /// a new instance of its module, after a trap ended the one before, maps the same device
-    /// memory and reads nothing again ([`TensorHost::reopened`]).
-    opened: HashMap<String, Tensor>,
-    /// The packed expert stacks `open` read, by name, which a model opened again binds as well.
-    opened_stacks: HashMap<String, Nvfp4Stack>,
-    /// The weight-only expert stacks `open` read, by name, which a model opened again binds as
-    /// well.
-    opened_weight_only: HashMap<String, WeightOnlyStack>,
-    /// Whether the checkpoint holds each name an `open` asked of ([`Host::checkpoint_holds`]),
-    /// which a model opened again is answered the same from.
-    holds: HashMap<String, bool>,
-    /// The extents and element type of each read an `open` made, by the name it keeps the read
-    /// under ([`StoredRead::key`]): what a model opened again reads of them before it brings
-    /// them onto the device.
-    extents: HashMap<String, (Vec<usize>, DType)>,
-    /// The projections whose weights their representation encodes, read as the shared library's
-    /// projections of their scheme ([`TensorHost::projection`]), by the key the read named them
-    /// by: a model opened again binds them as well.
-    opened_projections: HashMap<String, Projection>,
-    /// The packed expert stacks the package holds, by the handle of the stack's values: the
-    /// grouped products over such a handle run the stack's packed kernels.
-    packed: HashMap<u32, Nvfp4Stack>,
-    /// The weight-only expert stacks the package holds, by the handle of the stack's values:
-    /// the grouped products over such a handle decode the stack.
-    weight_only: HashMap<u32, WeightOnlyStack>,
-    /// The tables the expert exchange's one launch reads beside packed stacks laid out for it,
-    /// by the handle of the stacked first projection's values.
-    fused: HashMap<u32, FusedTables>,
-    /// How each component of a pipeline reads its weights, by its name
-    /// ([`TensorHost::declaring`]); a component it names not reads them as the loader does.
-    declarations: BTreeMap<String, Declaration>,
-    /// Whether the call in progress is the model's `open`, in which the model's tensors are
-    /// made: a computation there is one the load does once, never a launch.
-    opening: bool,
-    /// The checkpoint tensor each handle of the `open` in progress names, by handle: the
-    /// tensor read, and a view or a load of it. A cast of one is a conversion at load.
-    read: HashMap<u32, String>,
-    /// The tensors the `open` in progress made: host values it moved to the device, each
-    /// published as a constant, and tables it reserved, each writable. Each is named by its
-    /// place in that order, which an `open` again repeats.
-    made: usize,
-    /// The base's kernels the call in progress launched: whether a forward that trapped left
-    /// work on the stream.
-    launched: u64,
-    /// The batch's index columns, the appended context of keys and values its layers write and
-    /// the runner's selection, lent for one forward alone ([`TensorHost::lend_step`]). The
-    /// context is the one whose present half the package passes as the handle beside it.
-    batch: Option<*const TokenBatch>,
-    pages: Option<(u32, *const Blocks)>,
-    select: Option<*mut Select<'static>>,
-    /// The records of the requests of the call in progress, by their place in its batch
-    /// ([`TensorHost::lend_requests`]).
-    requests: Vec<Record>,
-    /// The buffers of the overwritten contexts, lent for one forward alone, and how each
-    /// context lies in them ([`TensorHost::lend_step`]).
-    state: Option<*const StateViews>,
-    overwritten: Vec<Overwritten>,
-    /// The handles of compiled kernel modules stored in `Handles` under `"Module"`, keyed by the
-    /// module's identity key so repeated requests reuse one handle.
-    module_handles: HashMap<String, Handle>,
-    /// The tensors a compared call writes, held while the candidate writes their shadow outputs
-    /// through the same handles (`Host::lend`).
-    lent: Vec<(u32, Tensor)>,
-    /// The state blocks a compared call's candidate reads through a context's field, as they
-    /// were before it ran ([`Host::context_field`]): each field's view, its blocks and their
-    /// snapshot, written back before the reference runs, so both sides advance the same states.
-    saved: Vec<(Tensor, Vec<i64>, Tensor)>,
-    /// The index-key planes lent through `index_keys` for the forward in progress: each handle
-    /// maps to `(slot_mapping, ratio)` so a compared call that writes one of these planes in
-    /// place snapshots and compares only the batch's written slots rather than copying the full
-    /// KV pool plane into the shadow region.
-    index_planes: HashMap<u32, (Tensor, usize)>,
-    /// Active index-key plane snapshots kept for the compared call in progress.
-    saved_planes: Vec<PlaneSnapshot>,
-    /// The instance of the model this host's model is prepared to replace, while an update
-    /// prepares it ([`super::replaces`]): a compared call's reference is that instance's kernel
-    /// where its module registers one covering the call (`Host::compare`).
-    replaced: Option<Weak<dyn Replaced>>,
-    /// The present half of the context of rows lent to the call in progress, and the tensor a
-    /// copy kept in it ([`TensorHost::lend_rows`]).
-    rows: Option<(u32, Option<u32>)>,
-    /// The functions a probed copy of the module brackets, by the number its calls report
-    /// (`registry::Module::probed`), and the ranges entered and not yet exited, innermost last.
-    bracketed: Vec<String>,
-    entered: Vec<(u32, ops::profiler::Range)>,
-    /// The rank's place in the mesh its model was opened at: its window of a routed block's
-    /// experts is the expert axis's share of them.
-    mesh: DeviceMesh,
-    /// The experts each routed block's slots hold, in slot order, by the block's name: the
-    /// deployment's order (`moe_config.expert_order`); a block it does not name keeps the
-    /// checkpoint's order.
-    order: ExpertOrder,
-    /// The expert group's exchange, lent for one forward alone to a model whose routed experts
-    /// are split over ranks that each hold a batch of their own ([`TensorHost::lend_step`]).
-    exchange: Option<*const ExpertExchange>,
-    /// The mesh axes of the forward in progress, in the order its execution context states
-    /// their groups (`ops::Context::set_axes`): a collective along an axis runs over the
-    /// context's group at that axis's position ([`TensorHost::set_axes`]). None states a
-    /// forward of one group, a text runner's, which carries a collective along any axis its
-    /// mesh splits.
-    axes: Option<Vec<Axis>>,
-    /// The rank's place in the group of each pipeline component's block, by the component's
-    /// directory ([`TensorHost::components`]).
-    components: Option<BTreeMap<String, DeviceMesh>>,
+/// The experts held by slots `first..first + held` of `block` in slot order.
+pub(super) fn held_experts(
+    order: &ExpertOrder,
+    block: &str,
+    first: usize,
+    held: usize,
+) -> Vec<u32> {
+    match order.get(block) {
+        Some(order) if !order.is_empty() => order.iter().skip(first).take(held).copied().collect(),
+        _ => (first as u32..(first + held) as u32).collect(),
+    }
 }
 
-/// One routed layer whose experts an expert group exchanges, as the model's forward computes it:
-/// its two stacks, each the name `open` read it under ([`opened_key`]) and the extents the
-/// forward views it at, the router's experts and the gated product's activation. What a rank
-/// with no tokens of its own computes of the layer in a step of the group
-/// ([`TensorHost::join`]).
+/// One routed layer whose experts an expert group exchanges.
 pub(crate) type ExchangedLayer = ((String, Vec<usize>), (String, Vec<usize>), usize, u64);
 
-/// The name `open` keeps a checkpoint tensor's read under: the tensor's name for a whole read,
-/// with the axis and the share for a part of it.
+/// The name `open` keeps a checkpoint tensor's read under.
 pub(super) fn opened_key(name: &str, axis: u32, split: Split) -> String {
     match split.parts {
         1 => name.to_owned(),
@@ -422,105 +228,72 @@ pub(super) fn selected_key(parts: &[uniserve::base::Part]) -> String {
     format!("{parts:?}")
 }
 
-/// The keys each attention layer writes into a context, by the context's name and the layer's
-/// index in it: `[tokens, kv_heads, head_dim]` and their element type.
-/// What every `open` of a host read, for a host a model is opened again in: the tensors, the
-/// packed and weight-only expert stacks and the projections the base loaded for encoded
-/// weights, by name, and what it asked of the checkpoint's names.
+/// What every `open` of a host read, preserved across trap recovery without rereading checkpoint files.
 #[derive(Default)]
 pub(super) struct Read {
     pub(super) tensors: HashMap<String, Tensor>,
     pub(super) stacks: HashMap<String, Nvfp4Stack>,
     pub(super) weight_only: HashMap<String, WeightOnlyStack>,
-    pub(super) projections: HashMap<String, Projection>,
     pub(super) holds: HashMap<String, bool>,
-    pub(super) extents: HashMap<String, (Vec<usize>, DType)>,
 }
 
-/// A routed block's expert stacks as the base holds them.
-pub(super) enum ExpertStacks {
-    /// `[held, 2 · intermediate, hidden]` and `[held, hidden, intermediate]`.
-    Dense(Tensor, Tensor),
-    /// The calibrated NVFP4 stacks in the routed products' arrangement, and in the expert
-    /// exchange's one launch's arrangement with its three `[held]` FP32 tables
-    /// ([`FusedTables`]) when the rank's mesh exchanges the block's routes.
-    Packed(Box<Nvfp4Stack>, Box<Nvfp4Stack>, Option<FusedTables>),
-    /// Weight-only stacks in the checkpoint's own encoding, which the grouped products decode.
-    WeightOnly(Box<WeightOnlyStack>, Box<WeightOnlyStack>),
-}
-
-/// joined step finds the stack by.
+/// Joined step key for a per-expert stack.
 pub(super) fn stack_key(list: &str, stack: &str, window: &[u32], columns: &Range<u32>) -> String {
     format!("{list}.{stack}/{window:?}/{columns:?}")
 }
 
-/// A tensor over extents alone: its extents and element type.
-pub(super) type Shaped = (Vec<usize>, DType);
-
 pub(crate) type Keys = BTreeMap<String, BTreeMap<usize, (Vec<usize>, DType)>>;
 
-/// Where one overwritten context lies in the buffers a forward is lent: the handle of the half
-/// the package writes it through, the first of the buffers' layers that are its own, and the
-/// names of each layer's fields in their order.
+/// Where one overwritten context lies in the buffers lent to a forward.
 #[derive(Clone, Debug)]
 pub(crate) struct Overwritten {
     pub(crate) present: u32,
     pub(crate) first: usize,
     pub(crate) fields: Vec<&'static str>,
-    /// The elements one request's state of each field holds, in the fields' order.
     pub(crate) elements: Vec<usize>,
 }
 
-/// The field a convolution's window is kept in, and the field a delta rule's matrices are.
+/// Standard recurrent state field names.
 pub(crate) const WINDOW: &str = "conv";
 pub(crate) const MATRICES: &str = "recurrent";
-/// The fields a ring of raw index keys is kept in: the keys and their rotary coordinates.
 pub(super) const RING_KEYS: &str = "index_ring";
 pub(super) const RING_POSITIONS: &str = "index_ring_positions";
 
-/// The I32 lanes a ring's coordinate row of `axes` rotary axes takes: the axes padded to a power
-/// of two, so a frame of the pool holds whole rows.
+/// I32 lanes a ring's coordinate row of `axes` rotary axes takes.
 pub(super) fn ring_lanes(axes: usize) -> usize {
     axes.max(1).next_power_of_two()
 }
 
-/// The order of a delta rule's matrix axes a call states ([`uniserve::ops::axes`]).
+/// Decodes a delta-rule matrix axis layout code.
 pub(super) fn state_axes(code: u64) -> Result<StateAxes, String> {
     match code as usize {
-        uniserve::ops::axes::KEY_VALUE => Ok(StateAxes::KeyValue),
-        uniserve::ops::axes::VALUE_KEY => Ok(StateAxes::ValueKey),
+        0 => Ok(StateAxes::KeyValue),
+        1 => Ok(StateAxes::ValueKey),
         other => Err(format!("no order of a matrix's axes has the code {other}")),
     }
 }
 
-/// The activation an `act_and_mul` or a `gather_gemm` names ([`uniserve::ops::activation`]).
+/// Decodes a gated activation code.
 pub(super) fn activation(code: u64) -> Result<Activation, String> {
-    use uniserve::ops::activation::{GELU, GELU_TANH, SIGMOID, SILU};
-
     match code as usize {
-        SILU => Ok(Activation::Silu),
-        GELU => Ok(Activation::Gelu),
-        GELU_TANH => Ok(Activation::GeluTanh),
-        SIGMOID => Ok(Activation::Sigmoid),
+        0 => Ok(Activation::Silu),
+        1 => Ok(Activation::Gelu),
+        2 => Ok(Activation::GeluTanh),
+        3 => Ok(Activation::Sigmoid),
         other => Err(format!("no activation has the code {other}")),
     }
 }
 
-/// The name of the constant that maps each of `experts` experts to the slot it is held in, in
-/// the checkpoint's order.
+/// Expert slot-map constant names.
 pub(super) fn expert_slots(experts: usize) -> String {
     format!("expert_slots/{experts}")
 }
 
-/// The name of the constant that maps each expert of the routed block `block` to the slot the
-/// deployment's order holds it in.
 pub(super) fn ordered_slots(block: &str) -> String {
     format!("expert_slots/{block}")
 }
 
-/// What a package reads of a request's record: the fields the base resolved from what its
-/// client sent ([`uniserve::request::Request::extra`]), and the tokens its function computed and
-/// the ones that wait.
+/// Request record fields read by model packages.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Record {
     pub(crate) extra: HashMap<String, String>,
@@ -529,13 +302,10 @@ pub(super) struct Record {
     pub(crate) prompt: u64,
 }
 
-/// The fields of a request record a package reads by number (`uniserve::base::RequestField`).
 const GENERATED: u32 = 3;
 const PENDING: u32 = 4;
 const PROMPT: u32 = 5;
 
-/// The field `field` of `record`, as a package reads it; zero for a field the record does not
-/// hold, or for no record.
 pub(super) fn record_field(record: Option<&Record>, field: u32) -> u64 {
     match field {
         GENERATED => record.map_or(0, |record| record.generated),
@@ -545,13 +315,46 @@ pub(super) fn record_field(record: Option<&Record>, field: u32) -> u64 {
     }
 }
 
-// SAFETY: the raw pointers are set only for the duration of one call made on the thread that
-// lent them (`lend_loader`, `lend_step`) and cleared when it returns (`end_lending`); between
-// calls the host holds tensors alone, which are `Send`.
+/// The CUDA device backend of a model's instance on a rank (`device = "cuda"`).
+pub(crate) struct TensorHost {
+    files: Files,
+    loader: Option<*const WeightLoader<'static>>,
+    opened: HashMap<String, Tensor>,
+    opened_stacks: HashMap<String, Nvfp4Stack>,
+    opened_weight_only: HashMap<String, WeightOnlyStack>,
+    holds: HashMap<String, bool>,
+    opening: bool,
+    open_tensors: u32,
+    open_tensor_handles: Vec<(String, u32)>,
+    launched: u64,
+    batch: Option<*const TokenBatch>,
+    pages: Option<(u32, *const Blocks)>,
+    select: Option<*mut Select<'static>>,
+    requests: Vec<Record>,
+    state: Option<*const StateViews>,
+    overwritten: Vec<Overwritten>,
+    module_handles: HashMap<String, Handle>,
+    lent: Vec<(u32, Tensor)>,
+    saved: Vec<(Tensor, Vec<i64>, Tensor)>,
+    index_planes: HashMap<u32, (Tensor, usize)>,
+    saved_planes: Vec<PlaneSnapshot>,
+    replaced: Option<Weak<dyn Replaced>>,
+    rows: Option<(u32, Option<u32>)>,
+    bracketed: Vec<String>,
+    entered: Vec<(u32, ops::profiler::Range)>,
+    mesh: DeviceMesh,
+    order: ExpertOrder,
+    exchange: Option<*const ExpertExchange>,
+    axes: Option<Vec<Axis>>,
+    components: Option<BTreeMap<String, DeviceMesh>>,
+}
+
+// SAFETY: raw pointers are lent only for the duration of one synchronous call on the owning thread
+// (`lend_loader`, `lend_step`) and cleared before returning (`end_lending`).
 unsafe impl Send for TensorHost {}
 
 impl TensorHost {
-    /// The host of a model opened from the checkpoint whose files are `files`.
+    /// Creates a CUDA device host serving checkpoint `files`.
     pub(crate) fn new(files: Files) -> Self {
         Self {
             files,
@@ -560,15 +363,9 @@ impl TensorHost {
             opened_stacks: HashMap::new(),
             opened_weight_only: HashMap::new(),
             holds: HashMap::new(),
-            extents: HashMap::new(),
-            opened_projections: HashMap::new(),
-            packed: HashMap::new(),
-            weight_only: HashMap::new(),
-            fused: HashMap::new(),
-            declarations: BTreeMap::new(),
             opening: false,
-            read: HashMap::new(),
-            made: 0,
+            open_tensors: 0,
+            open_tensor_handles: Vec::new(),
             launched: 0,
             batch: None,
             pages: None,
@@ -593,10 +390,94 @@ impl TensorHost {
         }
     }
 
-    /// Binds the rank's place in each pipeline component's group.
-    pub(crate) fn components(mut self, components: BTreeMap<String, DeviceMesh>) -> Self {
-        self.components = Some(components);
+    pub(crate) fn placed(mut self, mesh: DeviceMesh, order: ExpertOrder) -> Self {
+        self.mesh = mesh;
+        self.order = order;
         self
+    }
+
+    pub(crate) fn bracketing(mut self, functions: Vec<String>) -> Self {
+        self.bracketed = functions;
+        self
+    }
+
+    /// Lends `loader` for `Model::open`.
+    ///
+    /// # Safety
+    ///
+    /// `loader` must outlive the call before [`Self::end_lending`].
+    pub(crate) unsafe fn lend_loader(&mut self, loader: &WeightLoader<'_>) {
+        self.opening = true;
+        // SAFETY: lifetime erased for the duration of `Model::open` guaranteed by caller.
+        self.loader = Some(unsafe {
+            std::mem::transmute::<*const WeightLoader<'_>, *const WeightLoader<'static>>(
+                std::ptr::from_ref(loader),
+            )
+        });
+    }
+
+    pub(super) fn reopened(files: Files, read: Read) -> Self {
+        Self {
+            opened: read.tensors,
+            opened_stacks: read.stacks,
+            opened_weight_only: read.weight_only,
+            holds: read.holds,
+            opening: true,
+            ..Self::new(files)
+        }
+    }
+
+    pub(super) fn take_opened(&mut self) -> Read {
+        Read {
+            tensors: std::mem::take(&mut self.opened),
+            stacks: std::mem::take(&mut self.opened_stacks),
+            weight_only: std::mem::take(&mut self.opened_weight_only),
+            holds: std::mem::take(&mut self.holds),
+        }
+    }
+
+    pub(super) fn opened(
+        &mut self,
+        key: String,
+        read: impl FnOnce(&WeightLoader<'static>) -> Result<Tensor, String>,
+    ) -> Result<Tensor, String> {
+        if let Some(tensor) = self.opened.get(&key) {
+            return Ok(tensor.clone());
+        }
+        let tensor = read(self.loader()?)?;
+        self.opened.insert(key, tensor.clone());
+        Ok(tensor)
+    }
+
+    /// Materializes expert slot-map constants for routed models during `open`.
+    pub(crate) fn hold_experts(&mut self, counts: &BTreeSet<usize>) -> Result<(), String> {
+        if self.files.load_format() == "dummy" || self.loader.is_none() {
+            return Ok(());
+        }
+        let identity = counts
+            .iter()
+            .map(|&experts| (expert_slots(experts), (0..experts as u32).collect()));
+        let ordered = self.order.iter().map(|(block, order)| {
+            let mut slots = vec![0u32; order.len()];
+            for (slot, expert) in order.iter().enumerate() {
+                if let Some(held) = slots.get_mut(*expert as usize) {
+                    *held = slot as u32;
+                }
+            }
+            (ordered_slots(block), slots)
+        });
+        let maps: Vec<(String, Vec<u32>)> = identity.chain(ordered).collect();
+        for (name, slots) in maps {
+            self.opened(name.clone(), |loader| {
+                let order = Tensor::new(slots.as_slice(), &tensor::Device::Cpu)
+                    .map_err(|error| format!("the expert slots: {error}"))?;
+                loader
+                    .root()
+                    .constant_from(&name, &order)
+                    .map_err(|error| format!("the expert slots: {error}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Runs `collective` along `axis` of the forward in progress.
@@ -619,79 +500,11 @@ impl TensorHost {
         nn::collective::along(position, collective).map_err(|error| error.to_string())
     }
 
-    /// This host for a model opened at `mesh`, its routed blocks' experts held in `order`.
-    pub(crate) fn placed(mut self, mesh: DeviceMesh, order: ExpertOrder) -> Self {
-        self.mesh = mesh;
-        self.order = order;
-        self
-    }
-
-    /// This host for an instance of a probed copy of the module that brackets `functions`, in
-    /// the order the copy numbers them.
-    pub(crate) fn bracketing(mut self, functions: Vec<String>) -> Self {
-        self.bracketed = functions;
-        self
-    }
-
-    /// The host of a model opened again from the checkpoint of `files`, in a new instance of its
-    /// module: it holds what the earlier host's `open` read (`opened`), so the new `open` needs
-    /// no loader and binds the same device memory.
-    pub(super) fn reopened(files: Files, read: Read) -> Self {
-        Self {
-            opened: read.tensors,
-            opened_stacks: read.stacks,
-            opened_weight_only: read.weight_only,
-            holds: read.holds,
-            extents: read.extents,
-            opened_projections: read.projections,
-            opening: true,
-            ..Self::new(files)
-        }
-    }
-
-    /// What every `open` of this host read through the loader, by name, for the host a model is
-    /// opened again in.
-    pub(super) fn take_opened(&mut self) -> Read {
-        Read {
-            tensors: std::mem::take(&mut self.opened),
-            stacks: std::mem::take(&mut self.opened_stacks),
-            weight_only: std::mem::take(&mut self.opened_weight_only),
-            projections: std::mem::take(&mut self.opened_projections),
-            holds: std::mem::take(&mut self.holds),
-            extents: std::mem::take(&mut self.extents),
-        }
-    }
-
-    /// projection ([`Slot::Projection`]).
-    pub(crate) fn declaring(mut self, declarations: BTreeMap<String, Declaration>) -> Self {
-        self.declarations = declarations;
-        self
-    }
-
-    /// Whether `tensor` is a read of the checkpoint `load` has not brought onto the device.
-    pub(super) fn is_stored(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> bool {
-        matches!(slot_ref(handles, tensor), Some(Slot::Stored { .. }))
-    }
-
-    pub(super) fn read_name(&self, tensor: u32) -> Option<&String> {
-        self.read.get(&tensor)
-    }
-
-    /// Whether the call in progress is the model's `open`.
-    pub(super) fn opening(&self) -> bool {
-        self.opening
-    }
-
-    /// Lends `batch`, the appended context `pages` of keys and values, whose present half the
-    /// package passes as the handle `present`, the expert group's `exchange` of a model whose
-    /// experts it exchanges, the buffers `state` of the overwritten contexts that lie in them as
-    /// `overwritten` states, and `select` to the forward the caller makes next, until
-    /// [`TensorHost::end_lending`].
+    /// Lends step runtime buffers for one `Model::forward` or `Model::draft` call.
     ///
     /// # Safety
     ///
-    /// The four outlive every call into the instance before `end_lending`, and nothing else
-    /// borrows `select` meanwhile.
+    /// All borrowed references must outlive the call until [`Self::end_lending`].
     pub(crate) unsafe fn lend_step(
         &mut self,
         batch: &TokenBatch,
@@ -705,19 +518,23 @@ impl TensorHost {
         self.exchange = exchange.map(std::ptr::from_ref);
         self.state = state.map(std::ptr::from_ref);
         self.overwritten = overwritten;
-        // SAFETY: the lifetime is erased for the duration the caller guarantees.
+        // SAFETY: lifetime erased for the duration of the step guaranteed by caller.
         self.select = Some(unsafe {
             std::mem::transmute::<*mut Select<'_>, *mut Select<'static>>(std::ptr::from_mut(select))
         });
     }
 
-    /// Ends what [`TensorHost::lend_loader`], [`TensorHost::lend_step`] and
-    /// [`TensorHost::lend_requests`] lent, and every handle lent for the call that returned.
+    /// Ends all lent runtime references and lent handles for the completed call.
     pub(crate) fn end_lending(&mut self, handles: &mut Handles<ObjectEntry>) {
+        if self.opening {
+            for (key, handle) in std::mem::take(&mut self.open_tensor_handles) {
+                if let Some(Slot::Bound(tensor)) = slot_ref(handles, handle) {
+                    self.opened.insert(key, tensor.clone());
+                }
+            }
+        }
         self.loader = None;
         self.opening = false;
-        self.read.clear();
-        self.made = 0;
         self.batch = None;
         self.pages = None;
         self.exchange = None;
@@ -732,13 +549,12 @@ impl TensorHost {
     }
 
     pub(super) fn loader(&self) -> Result<&WeightLoader<'static>, String> {
-        // SAFETY: set by `lend_loader` for the duration of the call in progress.
+        // SAFETY: set by `lend_loader` for the duration of `Model::open`.
         self.loader
             .map(|loader| unsafe { &*loader })
             .ok_or_else(|| "a checkpoint's tensors are read while the model opens".to_owned())
     }
 
-    /// The batch lent to the forward in progress.
     pub(super) fn step(&self) -> Result<&TokenBatch, String> {
         match self.batch {
             // SAFETY: set by `lend_step` for the duration of the forward in progress.
@@ -747,8 +563,6 @@ impl TensorHost {
         }
     }
 
-    /// The batch and the appended context whose present half the package passed as `present`,
-    /// lent to the forward in progress.
     pub(super) fn pages(&self, present: u32) -> Result<(&TokenBatch, &Blocks), String> {
         let batch = self.step()?;
         match self.pages {
@@ -761,7 +575,6 @@ impl TensorHost {
         }
     }
 
-    /// The expert group's exchange lent to the forward in progress.
     pub(super) fn exchange(&self) -> Result<&ExpertExchange, String> {
         // SAFETY: set by `lend_step` for the duration of the forward in progress.
         self.exchange
@@ -771,20 +584,14 @@ impl TensorHost {
             })
     }
 
-    /// Lends the present half `present` of a context of rows to the call in progress, until
-    /// [`TensorHost::end_lending`]: a copy into it keeps the rows the next draft reads.
     pub(crate) fn lend_rows(&mut self, present: Option<u32>) {
         self.rows = present.map(|present| (present, None));
     }
 
-    /// What a copy kept in the context of rows during the call in progress.
     pub(crate) fn kept_rows(&self) -> Option<u32> {
         self.rows.and_then(|(_, kept)| kept)
     }
 
-    /// The batch lent to the forward in progress and the view of field `field` of layer `layer`
-    /// of the overwritten context the package writes through `present`: the field's frames of
-    /// the cache's pool, in which the batch's state columns name each row's blocks.
     pub(super) fn recurrent(
         &self,
         present: u32,
@@ -807,21 +614,17 @@ impl TensorHost {
             .iter()
             .position(|name| *name == field)
             .ok_or_else(|| format!("the overwritten context keeps no field `{field}`"))?;
-
         let layer = context.first + layer as usize;
         Ok((batch, field_view(views, layer, (index, field))?))
     }
 
-    /// The runner's selection lent to the forward in progress.
     pub(super) fn select(&mut self) -> Result<&mut Select<'static>, String> {
-        // SAFETY: set by `lend_step` for the duration of the forward in progress, and borrowed
-        // by nothing else meanwhile.
+        // SAFETY: set by `lend_step` for the duration of the forward in progress.
         self.select
             .map(|select| unsafe { &mut *select })
             .ok_or_else(|| "no selection is lent outside a forward".to_owned())
     }
 
-    /// The tensor `handle` names, bound.
     pub(crate) fn tensor<'a>(
         &self,
         handles: &'a Handles<ObjectEntry>,
@@ -832,18 +635,10 @@ impl TensorHost {
             Some(Slot::Declared { .. }) => Err(format!(
                 "tensor {handle} is read before any kernel wrote it"
             )),
-            Some(Slot::Projection(_)) => Err(format!(
-                "tensor {handle} is a projection's encoded weight, which only its product reads"
-            )),
-            Some(Slot::Stored { .. }) => Err(format!(
-                "tensor {handle} is a read of the checkpoint, which `load` brings onto the device"
-            )),
             None => Err(format!("no tensor is named {handle}")),
         }
     }
 
-    /// The tensor a kernel writes at `handle`: a tensor the package declared takes its storage
-    /// when a kernel writes it first.
     pub(super) fn storage(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -851,23 +646,20 @@ impl TensorHost {
     ) -> Result<Tensor, String> {
         if let Some(Slot::Declared { shape, dtype }) = slot_ref(handles, handle) {
             let (shape, dtype) = (shape.clone(), *dtype);
-            let made = ops::empty(Shape::from(shape), dtype)
-                .map_err(|error| error.to_string())?;
+            let made = if let Ok(loader) = self.loader() {
+                // During `Model::open`, allocate through the active weight store so `load/dummy`
+                // tensors live in real retained device storage (or meta storage on profile opens).
+                loader
+                    .writable_zeros(&format!("open.tensor.{handle}"), dtype, &Shape::from(shape))
+                    .map_err(|error| error.to_string())?
+            } else {
+                ops::empty(Shape::from(shape), dtype).map_err(|error| error.to_string())?
+            };
             self.bind(handles, handle, made)?;
         }
         self.tensor(handles, handle).cloned()
     }
 
-    /// The declared or bound element type of `handle`, when known.
-    pub(super) fn slot_dtype(&self, handles: &Handles<ObjectEntry>, handle: u32) -> Option<DType> {
-        match slot_ref(handles, handle) {
-            Some(Slot::Declared { dtype, .. }) => Some(*dtype),
-            Some(Slot::Bound(tensor)) => Some(tensor.dtype()),
-            _ => None,
-        }
-    }
-
-    /// Binds what a kernel computed to the writable tensor `handle` the package passed for it.
     pub(super) fn bind(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -877,9 +669,6 @@ impl TensorHost {
         rebind_slot(handles, handle, Slot::Bound(tensor))
     }
 
-    /// The tensors of `written` a compared call's sides write as its outputs: every one but the
-    /// present half of an overwritten context, whose states a kernel advances in place through
-    /// the context's field and which the comparison keeps and restores by block instead.
     pub(super) fn outputs(&self, written: &[u32]) -> Vec<u32> {
         written
             .iter()
@@ -893,7 +682,6 @@ impl TensorHost {
             .collect()
     }
 
-    /// Lends `tensor` for the call in progress with `access`.
     pub(crate) fn lend(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -903,7 +691,6 @@ impl TensorHost {
         lend_slot(handles, Slot::Bound(tensor), access)
     }
 
-    /// Takes the tensor `handle` names out of the package's hold.
     pub(crate) fn take(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -912,18 +699,13 @@ impl TensorHost {
         match take_slot(handles, handle)? {
             Slot::Bound(tensor) => Ok(tensor),
             Slot::Declared { .. } => Err(format!("output {handle} was never written")),
-            Slot::Projection(_) => Err(format!("output {handle} is a projection")),
-            Slot::Stored { .. } => Err(format!("output {handle} was never brought")),
         }
     }
 
-    /// Binds the serving model instance that this host compares replaced kernels against, or
-    /// clears it when `serving` is `None`.
     pub(crate) fn replace(&mut self, serving: Option<&Arc<dyn Replaced>>) {
         self.replaced = serving.map(Arc::downgrade);
     }
 
-    /// Creates a reopened host from this trapped host's cached weights and replacement target.
     pub(crate) fn reopened_from(
         &mut self,
         files: Files,
@@ -940,12 +722,10 @@ impl TensorHost {
         host
     }
 
-    /// Whether the call in progress launched any kernel on the device stream.
     pub(crate) fn launched_count(&self) -> u64 {
         self.launched
     }
 
-    /// Resets launch accounting and lends hidden states (read-only) for one `compute_logits` call.
     pub(crate) fn prepare_logits(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -955,12 +735,10 @@ impl TensorHost {
         self.lend(handles, hidden.clone(), Access::Read)
     }
 
-    /// Resets launch accounting and lends image pixels (read-only), output buffer (writable),
-    /// and grid metadata for one image `encode` call.
     pub(crate) fn prepare_encode(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        backings: &[(String, crate::memory::context::Backing)],
+        backings: &[crate::memory::context::ContextLayout],
         grid: [u32; 3],
         pixels: &Tensor,
         out: &Tensor,
@@ -968,13 +746,16 @@ impl TensorHost {
         self.launched = 0;
         let contexts = backings
             .iter()
-            .map(|(name, backing)| match backing {
-                crate::memory::context::Backing::Content => (
-                    name.clone(),
-                    self.lend(handles, pixels.clone(), Access::Read),
-                    self.lend(handles, out.clone(), Access::Write),
-                ),
-                _ => (name.clone(), 0, 0),
+            .map(|ctx| {
+                if ctx.is_content() {
+                    (
+                        ctx.name.clone(),
+                        self.lend(handles, pixels.clone(), Access::Read),
+                        self.lend(handles, out.clone(), Access::Write),
+                    )
+                } else {
+                    (ctx.name.clone(), 0, 0)
+                }
             })
             .collect();
         let [time, rows, columns] = grid;
@@ -991,7 +772,6 @@ impl TensorHost {
         )
     }
 
-    /// Lends tensor arguments from `caller` into `callee` for a replaced-module reference call.
     pub(super) fn bridge_arguments(
         &mut self,
         arguments: &[Argument],
@@ -1022,8 +802,6 @@ impl TensorHost {
         Ok((listed, lent))
     }
 
-    /// Returns written tensor slots from a replaced-module reference call back to `caller`, and
-    /// releases any tensors the reference kernel unexpectedly allocated.
     pub(super) fn return_bridged(
         &mut self,
         lent: Vec<(u32, u32, bool)>,
@@ -1052,49 +830,92 @@ impl TensorHost {
         Ok(())
     }
 
-    /// Configures collective axes and lends inputs (read-only), named contexts (`past` read-only,
-    /// `present` writable), and optional request fields for one video pipeline function call.
-    pub(crate) fn prepare_video_call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        axes: &[Axis],
-        context_names: &[&str; 4],
-        lend: nn::family::Lend<'_>,
-    ) -> VideoCallInputs {
-        self.axes = Some(axes.to_vec());
-        let inputs = lend.inputs.map(|tensor| {
-            tensor.map_or(0, |tensor| self.lend(handles, tensor.clone(), Access::Read))
-        });
-        let contexts = [lend.text, lend.conditioning, lend.video, lend.audio];
-        let lent = context_names
-            .iter()
-            .zip(contexts)
-            .map(|(name, (past, present))| {
-                let past = past.map_or(0, |tensor| {
-                    self.lend(handles, tensor.clone(), Access::Read)
-                });
-                let present = present.map_or(0, |tensor| {
-                    self.lend(handles, tensor.clone(), Access::Write)
-                });
-                ((*name).to_owned(), past, present)
-            })
-            .collect();
-        let requests = match lend.record {
-            Some(fields) => {
-                self.requests = vec![Record {
-                    extra: fields.extra.clone().into_iter().collect(),
-                    generated: u64::from(fields.generated),
-                    pending: u64::from(fields.pending),
-                    ..Record::default()
-                }];
-                vec![uniserve::request::Request::new(
-                    uniserve::request::RequestId(0),
-                    None,
-                )]
-            }
-            None => Vec::new(),
+    /// Runs every exchanged layer for an expert-group step with zero local tokens.
+    pub(crate) fn join(
+        &self,
+        layers: &[ExchangedLayer],
+        exchange: &ExpertExchange,
+    ) -> nn::Result<()> {
+        let stack = |(name, dims): &(String, Vec<usize>)| -> nn::Result<Tensor> {
+            let read = self.opened.get(name).ok_or_else(|| {
+                nn::Error::Unsupported(format!("the model's open read no stack `{name}`"))
+            })?;
+            Ok(read.reshape(Shape::from(dims.clone()))?)
         };
-        (inputs, lent, requests)
+        let none = |rows: &Tensor| rows.narrow(0, 0, 0);
+        for (up_gate, down, experts, act_code) in layers {
+            let act = activation(*act_code).map_err(nn::Error::Unsupported)?;
+            let (up_gate, down) = (stack(up_gate)?, stack(down)?);
+            self.exchange_dense(
+                (
+                    &none(&exchange.states)?,
+                    &none(&exchange.ids)?,
+                    &none(&exchange.weights)?,
+                ),
+                (&up_gate, &down),
+                *experts,
+                act,
+                None,
+                exchange,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Dense expert-group dispatch, grouped products, and combine over `exchange`.
+    pub(super) fn exchange_dense(
+        &self,
+        (x, ids, weights): (&Tensor, &Tensor, &Tensor),
+        (up_gate, down): (&Tensor, &Tensor),
+        experts: usize,
+        act: Activation,
+        live_tokens: Option<&Tensor>,
+        exchange: &ExpertExchange,
+    ) -> nn::Result<Tensor> {
+        let (held, intermediate) = (up_gate.dims()[0], up_gate.dims()[1] / 2);
+        let local = self.mesh.experts.range(experts);
+        if local.len() != held {
+            return Err(nn::Error::shape(
+                "expert_exchange",
+                format!(
+                    "a window of {held} experts on rank {} of {} expert ranks over {experts}",
+                    self.mesh.experts.index, self.mesh.experts.parts
+                ),
+            ));
+        }
+        let local = local.start as u32..local.end as u32;
+        let (experts, intermediate) = (experts as u32, intermediate as u32);
+        nn::functional::expert_dispatch(
+            x,
+            ids,
+            weights,
+            live_tokens,
+            exchange,
+            experts,
+            intermediate,
+        )?;
+        if !exchange.source_only {
+            let received = exchange.ranks as usize * exchange.step_rows as usize;
+            let states = exchange.states.narrow(0, 0, received)?;
+            let received_ids = exchange.ids.narrow(0, 0, received)?;
+            let received_weights = exchange.weights.narrow(0, 0, received)?;
+            let maps = nn::functional::moe_sort(
+                &received_ids,
+                &received_weights,
+                experts,
+                local,
+                Some(&exchange.live),
+            )?;
+            let gated = nn::functional::gather_gemm(&states, up_gate, &received_ids, &maps, act)?;
+            let products = nn::functional::route_gemm(&gated, down, &received_ids, &maps)?;
+            nn::functional::moe_unpermute(
+                &products,
+                &maps,
+                &received_weights,
+                Some(&exchange.combined.narrow(0, 0, received)?),
+            )?;
+        }
+        nn::functional::expert_combine(x.dims()[0], live_tokens, exchange, experts, intermediate)
     }
 }
 
@@ -1133,7 +954,7 @@ mod tests {
                 Split::WHOLE,
             )
             .expect("a weight the first open read");
-        assert_eq!(host.brought(&handles, handle, None).unwrap().dims(), [2, 3]);
+        assert_eq!(host.tensor(&handles, handle).unwrap().dims(), [2, 3]);
 
         // A weight the first open did not read needs the loader a reopened host has none of.
         let refused = host.checkpoint_tensor(
@@ -1143,22 +964,5 @@ mod tests {
             Split::WHOLE,
         );
         assert!(refused.is_err());
-    }
-
-    /// Base and layer-library operators (including path-qualified keys) are recognized as having
-    /// a base reference during shadow comparison, whereas brand-new package-defined fused ops
-    /// are not.
-    #[test]
-    fn covers_base_distinguishes_base_operators_from_new_package_ops() {
-        assert!(TensorHost::covers_base("rms_norm"));
-        assert!(TensorHost::covers_base("rms_norm/layers.0.norm"));
-        assert!(TensorHost::covers_base("gemm"));
-        assert!(TensorHost::covers_base("cast"));
-        assert!(TensorHost::covers_base("gelu_tanh"));
-        assert!(TensorHost::covers_base("accept"));
-
-        assert!(!TensorHost::covers_base("hc_reduce_norm_quant"));
-        assert!(!TensorHost::covers_base("hc_post_f32/layers.0"));
-        assert!(!TensorHost::covers_base("rope_heads_inv_quant"));
     }
 }

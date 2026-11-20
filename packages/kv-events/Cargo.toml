@@ -1,0 +1,17 @@
+[package]
+name = "kv-events"
+description = "SGLang KV cache event Probe package (SHA-256 block chains, MessagePack batches, ZMTP 3.0 framing)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rmp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uniserve.workspace = true
+
+[lints]
+workspace = true

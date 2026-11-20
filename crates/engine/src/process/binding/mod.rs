@@ -60,7 +60,7 @@
 //!    process, which its start reserved, and the head grants them; the schedulers grow their
 //!    regions.
 //!
-//! Each returns its ranks' segment tables ([`crate::memory::cache::info::CacheTable`]), whose
+//! Each returns its ranks' segment tables ([`crate::memory::pool::info::CacheTable`]), whose
 //! segment `i` holds the units from the sum of the units of the segments before it. An epoch switch
 //! changes no plane: two epochs of one layout name the same regions and map the same segments, and
 //! nothing of the cache is passed on or adopted (`specs/updates.md` §3.4).
@@ -95,8 +95,8 @@ use crate::executor::messages::{
     AdapterReport, DataOperation, ExpertAllocation, RankOperation, RankReports,
 };
 use crate::executor::peers::{PendingResponse, Remote, operated};
-use crate::memory::cache::KvCacheMemory;
-use crate::memory::cache::info::CacheTable;
+use crate::memory::pool::KvCacheMemory;
+use crate::memory::pool::info::CacheTable;
 use crate::memory::client::{StorageClient, quota_limit};
 use crate::memory::division::{self, process_bytes};
 use crate::memory::graph_pool::{GraphPool, Usage};
@@ -945,15 +945,19 @@ impl WeightBinding {
     }
 
     /// The pools of this process's ranks on each of their devices, with the bytes of those
-    /// ranks' communicators that NVML attributes to no process: what a measurement of the
-    /// process on the device takes out of NVML's figure and adds to it ([`measure`]).
+    /// ranks' communicators that NVML attributes to no process and their process-owned writable
+    /// tables (which `Storage::retainable` includes in `platform::created_bytes` even though they
+    /// are not published to the Storage Server): what every measurement of the process on the
+    /// device takes out of NVML's figure and adds back to it ([`measure`]).
     fn device_pools(&self) -> BTreeMap<DeviceId, DevicePools> {
         let mut devices: BTreeMap<DeviceId, DevicePools> = BTreeMap::new();
         for rank in &self.ranks {
             let rank = lock(rank);
             let (pools, unattributed) = devices.entry(rank.device).or_default();
             pools.push(Arc::clone(&rank.graphs));
-            *unattributed += rank.unattributed;
+            *unattributed = unattributed
+                .saturating_add(rank.unattributed)
+                .saturating_add(rank.weights.table_bytes());
         }
         devices
     }
@@ -1060,9 +1064,10 @@ impl WeightBinding {
     /// A peer's failure.
     pub(crate) fn served_by_peers(&self) -> Result<Vec<Served>> {
         let responses = self.ask_peers(None, || DataOperation::ServingOrder)?;
-        Ok(decode_responses::<Vec<Served>>(responses)?
+        Ok(decode_responses::<Vec<(u8, bool, Vec<String>)>>(responses)?
             .into_iter()
             .flatten()
+            .map(|(group, encodes, keys)| (GroupId(group), encodes, keys))
             .collect())
     }
 
@@ -1397,7 +1402,14 @@ impl WeightBinding {
             Op::RestoreGraphs => rmp_serde::to_vec(&self.restore_graphs()?),
             Op::ReserveServing => rmp_serde::to_vec(&self.reserve_serving()?),
             Op::CommitExperts { order } => rmp_serde::to_vec(&self.commit_experts(&order)?),
-            Op::ServingOrder => rmp_serde::to_vec(&self.served_here()),
+            Op::ServingOrder => {
+                let wire: Vec<(u8, bool, Vec<String>)> = self
+                    .served_here()
+                    .into_iter()
+                    .map(|(group, encodes, keys)| (group.0, encodes, keys))
+                    .collect();
+                rmp_serde::to_vec(&wire)
+            }
             other => return Ok(Err(other)),
         };
         encoded

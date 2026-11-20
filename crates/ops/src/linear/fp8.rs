@@ -51,7 +51,7 @@ pub struct Fp8QuantizeArgs {
 pub struct Fp8Quantize;
 
 impl Op for Fp8Quantize {
-    const NAME: &'static str = proto::module::operator::FP8_QUANTIZE;
+    const NAME: &'static str = "fp8_quantize";
 
     type Args<'a> = Fp8QuantizeArgs;
 }
@@ -76,7 +76,7 @@ pub struct Fp8GemmArgs {
 pub struct Fp8Gemm;
 
 impl Op for Fp8Gemm {
-    const NAME: &'static str = proto::module::operator::FP8_GEMM;
+    const NAME: &'static str = "fp8_gemm";
 
     type Args<'a> = Fp8GemmArgs;
 }

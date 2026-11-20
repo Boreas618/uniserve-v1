@@ -5,144 +5,49 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# The state-holding process of one node: process supervision, the node's storage
-# server and its claim, and the process interface between nodes and engines;
-# on the leader, the HTTP server and its connections, the API server (`api`:
-# the OpenAI-compatible routes, input processing, output processing,
-# tokenizers and the wire protocol), the served model over the engine
-# processes, and the client of their request interface. The API server runs
-# no numerical code: a family's request side is the built-in processor
-# (`processing`), or the processor the deployment's module registers for the
-# checkpoint's architecture (`api::processing`); the module's controllers run
-# here too (`controllers`).
+# The state-holding OS/supervision process of one node (`specs/core.md` C6): process
+# supervision, Storage Server claims, OS client connections + shared-memory buffers backed by
+# `uniserve-core::Connections`, update state machine, and the in-memory observation time-series
+# store. Zero HTTP frameworks, SQL engines, media codecs, Hub clients, ZMQ sockets, or wasm
+# runtimes live in this crate.
 [dependencies]
-# What the daemon's probes attached to, which the request path reads as the probe thread
-# replaces it (`probes`).
-arc-swap.workspace = true
 anyhow.workspace = true
-# The record batches of the observation tables and their JSON and Arrow IPC encodings.
-arrow.workspace = true
-asynk-strim-attr.workspace = true
-# The `TableProvider` trait of DataFusion, which the observation tables implement, is an async trait.
-async-trait.workspace = true
-axum.workspace = true
-base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
-# The SQL engine the observation tables are queried with (`observation`).
-datafusion.workspace = true
-# The tokenizer's decoder chain, which the served tokenizer loads.
-fastokens.workspace = true
 futures.workspace = true
-# The times a revision's record states, in RFC 3339.
 humantime.workspace = true
-# The checkpoint's own files and the Hub's cache layout.
-hf-hub.workspace = true
-http-body.workspace = true
-# The HTTP/1.1 request heads, chunk sizes and trailer sections the daemon's
-# own connections parse (`http::conn`).
-httparse.workspace = true
-image.workspace = true
-# The ordered tables of a checkpoint's tokenizer files, read in the order the file states them.
-indexmap = { workspace = true, features = ["serde"] }
-# The IANA special-purpose address registries: the destinations a media fetch may not reach.
-iprfc.workspace = true
-itertools.workspace = true
 libc.workspace = true
-# This host's name (`uname(2)`), the default host identity; an adopted
-# connection's socket family; the monotonic clock a handoff's pause is
-# measured on.
-rustix = { workspace = true, features = ["net", "time"] }
-llm-multimodal.workspace = true
-# The media decoders condition media is probed with, the ones that read it.
-media.workspace = true
-# The OTLP messages of the observation store's push (`observation::export`).
-opentelemetry-proto.workspace = true
 prost.workspace = true
-# The built-in processor: the request side of the families the base serves, linked natively
-# (`api::processing`), and the request-processing message types (`processing::protocol`).
-processing.workspace = true
 proto.workspace = true
-service.workspace = true
-# The base's side of the one mechanism: the precompiled `uniserve-builtins` module and the
-# deployment's module, whose controllers, processors, handlers and schedule run in wasmtime.
-registry.workspace = true
-reqwest = { workspace = true, features = ["http2", "rustls-tls"] }
-# The header of a checkpoint's safetensors file, read without its tensors.
-safetensors.workspace = true
+rustix = { workspace = true, features = ["net", "time"] }
 serde.workspace = true
-# The video request schema's field names (`protocol::video`).
-serde-aux.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-# The form-encoded parameters of `/admin/query`.
-serde_urlencoded.workspace = true
-serde_with.workspace = true
+service.workspace = true
 sha2.workspace = true
-# The Storage Server's claim and protocol; content digests of media, in the key chain the cache
-# stores pages under.
 storage.workspace = true
-# The deployment's storage server, which the daemon serves on a thread of its own: the node's
-# blocks by file descriptor, the buffer pool, claims and quotas (`supervision::claims`).
 storage-server.workspace = true
 thiserror.workspace = true
 thiserror-ext.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tokio-util.workspace = true
 toml.workspace = true
-# The interface crate: the messages of a controller's and a processor's calls.
-uniserve.workspace = true
-tower.workspace = true
-tower-http.workspace = true
 tracing.workspace = true
 tracing-futures.workspace = true
-url.workspace = true
+uniserve-core.workspace = true
 uuid.workspace = true
-# The Dynamo sidecar (`sidecar`): the checksums its model cards state of the checkpoint's files
-# (BLAKE3), the hash Dynamo's router keys a page's tokens by (XXH3), and the ZMQ sockets it reads
-# the schedulers' KV events from and publishes Dynamo's events on.
-blake3.workspace = true
-rmp-serde.workspace = true
-serde_bytes.workspace = true
-xxhash-rust.workspace = true
-zeromq.workspace = true
-validator.workspace = true
 
 [dev-dependencies]
-criterion.workspace = true
-# The families the tests serve through the built-in processor (`api::test_support::processors`).
-processing-testing.workspace = true
-# The paused clock of the tests that wait on a deadline (`tokio::time::pause`).
-tokio = { workspace = true, features = ["test-util"] }
 expect-test.workspace = true
-# The client side of the HTTP/1.1 connections the fixtures serve their requests over
-# (`test_support::send`): the requests go through the daemon's own connection.
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-# Test images with chunks placed where a test states them (an `eXIf` before or after the image
-# data, a header of a size no decoder would allocate).
-png.workspace = true
-# The scratch directories of the tests' files and sockets.
-tempfile.workspace = true
-# Builds the deterministic serving tokenizers of the test fixtures (`api::test_support`).
-tokenizers.workspace = true
-# The test engine: the engine's own control thread over a fake executor and
-# an in-process buffer pool; and the fake engine and node daemon at the
-# process interface an update's tests drive.
-testkit.workspace = true
-# The supervisor's stand-in rank process creates an interprocess event on a
-# device, as a rank does.
+# The supervisor's stand-in rank process creates an interprocess event on a device.
 platform.workspace = true
-
-[[bench]]
-name = "tokenizer_hf"
-harness = false
-
+tempfile.workspace = true
+# Only `testkit::process` (fake process-link engine/node) — no engine/media/wasmtime fakes.
+testkit = { path = "../testkit", default-features = false }
+tokio = { workspace = true, features = ["test-util"] }
 
 # Helper binaries of the integration tests (`tests/it`), which reach them through
-# `CARGO_BIN_EXE_<name>`: the stand-in engine a node starts as it starts an engine, and a node's
-# daemon in a process of its own.
+# `CARGO_BIN_EXE_<name>`.
 [[bin]]
 name = "stand-in-engine"
 path = "tests/bin/stand_in_engine.rs"

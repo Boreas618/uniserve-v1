@@ -1,0 +1,14 @@
+[package]
+name = "builtin-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Built-in numerical kernels, safetensors weight loader, and host storage tier compiled into uniserve-builtins."
+
+[dependencies]
+layers.workspace = true
+uniserve.workspace = true
+
+[lints]
+workspace = true

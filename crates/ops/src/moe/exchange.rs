@@ -658,7 +658,7 @@ impl ExpertExchange {
 }
 
 impl Op for ExpertExchange {
-    const NAME: &'static str = proto::module::operator::EXPERT_EXCHANGE;
+    const NAME: &'static str = "expert_exchange";
 
     type Args<'a> = ExchangeArgs;
 

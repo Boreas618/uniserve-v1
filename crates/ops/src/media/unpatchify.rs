@@ -104,7 +104,7 @@ impl Args {
 pub struct Unpatchify;
 
 impl Op for Unpatchify {
-    const NAME: &'static str = proto::module::operator::UNPATCHIFY_VIDEO;
+    const NAME: &'static str = "unpatchify_video";
 
     type Args<'a> = Args;
 }

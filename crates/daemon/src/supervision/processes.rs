@@ -762,38 +762,36 @@ mod tests {
         assert_eq!(rows[0].state, ProcessState::Stopped);
         assert_eq!(rows[1].state, ProcessState::Failed("signal: 11".to_owned()));
 
-        let events = recorder
+        let mut events: Vec<_> = recorder
             .store()
-            .query(
-                "SELECT fields['generation'] AS generation, fields['state'] AS state, \
-                 fields['reason'] AS reason FROM events \
-                 WHERE kind = 'process' AND labels['host'] = 'n0' AND labels['group'] = 'engine' \
-                 ORDER BY time, generation",
-            )
-            .await
-            .unwrap();
-        let events: serde_json::Value = serde_json::from_slice(&events.json().unwrap()).unwrap();
-        let states: Vec<(&str, &str)> = events
-            .as_array()
-            .unwrap()
+            .events_after(0, 64)
+            .into_iter()
+            .filter(|e| {
+                e.kind == crate::observation::Kind::Process
+                    && e.labels.get("host").map(String::as_str) == Some("n0")
+                    && e.labels.get("group").map(String::as_str) == Some("engine")
+            })
+            .collect();
+        events.sort_by_key(|e| (e.time, e.fields["generation"].as_u64().unwrap_or(0)));
+        let states: Vec<(u64, &str)> = events
             .iter()
-            .map(|row| {
+            .map(|e| {
                 (
-                    row["generation"].as_str().unwrap(),
-                    row["state"].as_str().unwrap(),
+                    e.fields["generation"].as_u64().unwrap(),
+                    e.fields["state"].as_str().unwrap(),
                 )
             })
             .collect();
         assert_eq!(
             states,
             [
-                ("7", "starting"),
-                ("8", "starting"),
-                ("7", "stopped"),
-                ("8", "failed")
+                (7, "starting"),
+                (8, "starting"),
+                (7, "stopped"),
+                (8, "failed")
             ]
         );
-        assert_eq!(events[3]["reason"], "signal: 11");
+        assert_eq!(events[3].fields["reason"], "signal: 11");
     }
 
     /// An engine the daemon's engine control started, which the service told of, is a launch
@@ -820,34 +818,28 @@ mod tests {
         engines.exit("n0", 1, "signal: 9");
         processes.events();
 
-        let events = recorder
+        let events: Vec<_> = recorder
             .store()
-            .query(
-                "SELECT fields['pid'] AS pid, fields['state'] AS state FROM events \
-                 WHERE kind = 'process' AND labels['host'] = 'n0' AND labels['group'] = 'engine' \
-                 AND fields['generation'] = '1' ORDER BY time",
-            )
-            .await
-            .unwrap();
-        let events: serde_json::Value = serde_json::from_slice(&events.json().unwrap()).unwrap();
-        let pid = testkit::process::pid(1).to_string();
-        let states: Vec<(&str, &str)> = events
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                (
-                    row["pid"].as_str().unwrap_or("null"),
-                    row["state"].as_str().unwrap(),
-                )
+            .events_after(0, 64)
+            .into_iter()
+            .filter(|e| {
+                e.kind == crate::observation::Kind::Process
+                    && e.labels.get("host").map(String::as_str) == Some("n0")
+                    && e.labels.get("group").map(String::as_str) == Some("engine")
+                    && e.fields["generation"].as_u64() == Some(1)
             })
+            .collect();
+        let pid = testkit::process::pid(1);
+        let states: Vec<(Option<u64>, &str)> = events
+            .iter()
+            .map(|e| (e.fields["pid"].as_u64(), e.fields["state"].as_str().unwrap()))
             .collect();
         assert_eq!(
             states,
             [
-                (pid.as_str(), "starting"),
-                (pid.as_str(), "serving"),
-                (pid.as_str(), "failed")
+                (Some(pid.into()), "starting"),
+                (Some(pid.into()), "serving"),
+                (Some(pid.into()), "failed")
             ]
         );
     }

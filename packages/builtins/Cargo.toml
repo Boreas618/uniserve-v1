@@ -12,13 +12,20 @@ path = "src/main.rs"
 
 [dependencies]
 arrival.workspace = true
+builtin-kernels.workspace = true
+dynamo.workspace = true
 graph-runner.workspace = true
+http-api.workspace = true
+kv-events.workspace = true
 openai.workspace = true
+processors.workspace = true
 qwen3.workspace = true
 qwen36-mtp.workspace = true
 qwen4-exp.workspace = true
 request-probes.workspace = true
+sql-query.workspace = true
 step-probes.workspace = true
+telemetry.workspace = true
 uniserve.workspace = true
 
 [lints]

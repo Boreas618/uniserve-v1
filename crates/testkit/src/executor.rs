@@ -44,7 +44,7 @@ use crossbeam_channel::Sender;
 use engine::Error;
 use engine::batch::cache::LIVE;
 use engine::batch::{
-    Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Phase, Rows, TimingCounters,
+    Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Rows, TimingCounters,
 };
 use engine::executor::Executor;
 use engine::scheduler::Message;
@@ -489,7 +489,7 @@ impl State {
                 .get(&(slot, class, position))
                 .is_some_and(|entry| entry.writable)
         };
-        let classes = if batch.phase == Phase::Refill {
+        let classes = if batch.function == "refill" {
             self.draft.as_slice()
         } else {
             self.cache.as_slice()
@@ -518,7 +518,7 @@ impl State {
                 }
             }
         }
-        if let Some((class, tokens)) = self.checkpoints.filter(|_| batch.phase != Phase::Refill) {
+        if let Some((class, tokens)) = self.checkpoints.filter(|_| batch.function != "refill") {
             for copy in &batch.columns.state_copies {
                 let held = tables
                     .entries
@@ -841,8 +841,8 @@ impl Executor for FakeExecutor {
 /// and keep the rest.
 pub fn output_of(batch: &Batch, end: Option<EndOfText>) -> BatchOutput {
     let token = matches!(
-        batch.phase,
-        Phase::Prefill | Phase::Decode | Phase::Verify | Phase::Refill
+        batch.function.as_ref(),
+        "prefill" | "decode" | "verify" | "refill"
     );
     let calls = (0..batch.requests.len()).map(|index| {
         if token {
@@ -896,10 +896,10 @@ fn media(batch: &Batch, index: usize) -> CallOutput {
     let Some(row) = batch.media.get(index) else {
         return output;
     };
-    match batch.phase {
-        Phase::Denoise => output.step_index = row.step + 1,
-        Phase::LatentPrepare => output.step_index = row.step,
-        Phase::Mux if row.rounds == 0 => {
+    match batch.function.as_ref() {
+        "denoise" => output.step_index = row.step + 1,
+        "latent_prepare" => output.step_index = row.step,
+        "mux" if row.rounds == 0 => {
             let payload = format!("uniserve-fake-video request={}", row.request.0);
             match publish(payload.as_bytes()) {
                 Ok(media) => output.media_output = Some(media),
@@ -1013,9 +1013,11 @@ fn unstamped(request: &Request) -> Request {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use crossbeam_channel::{Receiver, unbounded};
     use engine::batch::philox::DrawAddress;
-    use engine::batch::{BatchId, Columns, Row, Shape, Variant};
+    use engine::batch::{BatchId, Columns, Row, Shape, StepMode};
     use storage::Key;
 
     use super::*;
@@ -1033,7 +1035,7 @@ mod tests {
 
     /// A token batch of one call per `(request, slot, cache positions, draw position)`: one row
     /// each, sampling on the request's own stream at the draw position.
-    fn batch(id: u64, phase: Phase, calls: &[(u64, u32, Vec<i32>, u64)]) -> Batch {
+    fn batch(id: u64, function: &'static str, calls: &[(u64, u32, Vec<i32>, u64)]) -> Batch {
         let mut rows = Rows {
             query_offsets: vec![0],
             ..Rows::default()
@@ -1042,7 +1044,7 @@ mod tests {
         for (index, (request, slot, positions, draw)) in (0..).zip(calls) {
             rows.calls.push(Row {
                 slot: *slot,
-                kind: phase,
+                function: Cow::Borrowed(function),
                 cache_group: 0,
                 rows: index..index + 1,
             });
@@ -1061,12 +1063,12 @@ mod tests {
         Batch {
             id: BatchId(id),
             group: A,
-            phase,
+            function: Cow::Borrowed(function),
             kernels: 0,
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape::prefill(calls.len() as u32, tokens, Variant::DecodeSampled),
+            shape: Shape::prefill(calls.len() as u32, tokens, StepMode::PREFILL_OUTPUT),
             requests: calls.iter().map(|call| RequestId(call.0)).collect(),
             columns: Columns {
                 rows,
@@ -1158,7 +1160,7 @@ mod tests {
         let fake = fake.with_end(EndOfText::at(20));
         let mut decode = batch(
             1,
-            Phase::Decode,
+            "decode",
             &[(1, 1, vec![9], 10), (2, 2, vec![19], 20)],
         );
         fake.submit(decode.clone());
@@ -1186,8 +1188,8 @@ mod tests {
     fn a_held_batch_is_responded_to_on_release_and_the_group_completes_it_then() {
         let (fake, messages) = fake();
         fake.hold();
-        fake.submit(batch(1, Phase::Decode, &[(1, 1, Vec::new(), 1)]));
-        fake.submit(batch(2, Phase::Decode, &[(1, 1, Vec::new(), 2)]));
+        fake.submit(batch(1, "decode", &[(1, 1, Vec::new(), 1)]));
+        fake.submit(batch(2, "decode", &[(1, 1, Vec::new(), 2)]));
         assert!(messages.try_recv().is_err());
         assert_eq!((fake.held(), fake.completed(A)), (2, 0));
 
@@ -1212,7 +1214,7 @@ mod tests {
         fake.fail_calls(RequestId(2), refusal);
         let decode = batch(
             1,
-            Phase::Decode,
+            "decode",
             &[(1, 1, Vec::new(), 1), (2, 2, Vec::new(), 1)],
         );
         fake.submit(decode.clone());
@@ -1244,7 +1246,7 @@ mod tests {
         assert_eq!(entries[&(SLOT, KV, 2)], expected(7, false, 3));
 
         // One batch launched: what is stamped now carries its sequence.
-        fake.submit(batch(1, Phase::Decode, &[(1, SLOT, vec![4], 5)]));
+        fake.submit(batch(1, "decode", &[(1, SLOT, vec![4], 5)]));
         output(&messages).1.unwrap();
         let commit = Request::Commit {
             owner: OWNER,
@@ -1294,7 +1296,7 @@ mod tests {
             "a load's entries wait for its response"
         );
 
-        fake.submit(batch(1, Phase::Decode, &[(2, 4, Vec::new(), 1)]));
+        fake.submit(batch(1, "decode", &[(2, 4, Vec::new(), 1)]));
         let finish = Request::Finish {
             copy: runtime::RequestId(10),
             ok: true,
@@ -1341,7 +1343,7 @@ mod tests {
         let stamped = submitted(&messages);
         assert_eq!(after(&stamped[0]), vec![(A, 0)]);
 
-        fake.submit(batch(1, Phase::Decode, &[(2, 4, Vec::new(), 1)]));
+        fake.submit(batch(1, "decode", &[(2, 4, Vec::new(), 1)]));
         output(&messages).1.unwrap();
         assert!(
             messages.try_recv().is_err(),
@@ -1355,12 +1357,12 @@ mod tests {
         attached(&fake);
 
         // Positions 0 to 7 lie in the two allocated blocks.
-        fake.submit(batch(1, Phase::Prefill, &[(1, SLOT, (0..8).collect(), 8)]));
+        fake.submit(batch(1, "prefill", &[(1, SLOT, (0..8).collect(), 8)]));
         assert!(fake.violations().is_empty(), "{:?}", fake.violations());
 
         // Position 8 lies in the pinned block, position 12 in none.
-        fake.submit(batch(2, Phase::Decode, &[(1, SLOT, vec![8], 9)]));
-        fake.submit(batch(3, Phase::Decode, &[(1, SLOT, vec![12], 13)]));
+        fake.submit(batch(2, "decode", &[(1, SLOT, vec![8], 9)]));
+        fake.submit(batch(3, "decode", &[(1, SLOT, vec![12], 13)]));
         let violations = fake.violations();
         assert_eq!(violations.len(), 2, "{violations:?}");
         assert!(violations[0].contains("block 2"));
@@ -1434,7 +1436,7 @@ mod tests {
         for position in 10..13 {
             fake.submit(batch(
                 position,
-                Phase::Decode,
+                "decode",
                 &[(1, 1, Vec::new(), position)],
             ));
             tokens.extend(output(&messages).1.unwrap().calls[0].tokens.clone());
@@ -1444,7 +1446,7 @@ mod tests {
 
         let empty = Arc::new(|_: &Batch| Ok(BatchOutput::default()));
         let fake = fake.with_output(empty);
-        fake.submit(batch(13, Phase::Decode, &[(1, 1, Vec::new(), 13)]));
+        fake.submit(batch(13, "decode", &[(1, 1, Vec::new(), 13)]));
         assert_eq!(output(&messages).1.unwrap(), BatchOutput::default());
     }
 
@@ -1456,7 +1458,7 @@ mod tests {
         for position in 10..13 {
             fake.submit(batch(
                 position,
-                Phase::Decode,
+                "decode",
                 &[(1, 1, Vec::new(), position)],
             ));
             tokens.extend(output(&messages).1.unwrap().calls[0].tokens.clone());
@@ -1495,14 +1497,14 @@ mod tests {
 
         fake.fail_copies(true);
         load(10);
-        fake.submit(batch(1, Phase::Decode, &[(2, 4, Vec::new(), 1)]));
+        fake.submit(batch(1, "decode", &[(2, 4, Vec::new(), 1)]));
         assert_eq!(submitted(&messages), failed(10, 1));
         output(&messages).1.unwrap();
 
         fake.fail_copies(false);
         load(11);
         fake.hold();
-        fake.submit(batch(2, Phase::Decode, &[(2, 4, Vec::new(), 2)]));
+        fake.submit(batch(2, "decode", &[(2, 4, Vec::new(), 2)]));
         fake.fail_held("the device was lost");
         assert_eq!(submitted(&messages), failed(11, 2));
     }
@@ -1532,12 +1534,12 @@ mod tests {
         mapped(&fake, 2, allocate, allocated);
 
         // The refill writes the draft block it holds, and no class of the target.
-        fake.submit(batch(1, Phase::Refill, &[(1, SLOT, (0..4).collect(), 4)]));
+        fake.submit(batch(1, "refill", &[(1, SLOT, (0..4).collect(), 4)]));
         assert!(fake.violations().is_empty(), "{:?}", fake.violations());
 
         // A decode of a slot that holds no live block, which keeps a checkpoint at a state
         // position the slot does not hold.
-        let mut decode = batch(2, Phase::Decode, &[(1, SLOT, Vec::new(), 4)]);
+        let mut decode = batch(2, "decode", &[(1, SLOT, Vec::new(), 4)]);
         decode.columns.checkpoints = vec![4];
         fake.submit(decode);
         let violations = fake.violations();

@@ -24,13 +24,14 @@
 //! A model that computes a prompt whole (a text encoder) places its images itself, by the
 //! prompt's coordinates ([`rope_index`]) and image rows ([`vision_rows`]).
 
-use serde_json::Value;
-use uniserve::nn::{Linear, Rotary};
-use uniserve::ops::{
+use layers::nn::{Linear, Rotary};
+use layers::ops::{
     ApplyRotaryEmb, ApplyRotaryEmbArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, Gelu,
     GeluArgs, GeluTanh, GeluTanhArgs, LayerNorm as LayerNormOp, LayerNormArgs,
+    Linear as LinearOp, LinearArgs,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
+use serde_json::Value;
 
 /// The tower's normalizations' variance floor, and its rotary base.
 const LAYER_NORM_EPS: f32 = 1e-6;
@@ -53,9 +54,13 @@ fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
 pub struct VisionConfig {
     depth: usize,
     hidden: usize,
+    intermediate: usize,
     heads: usize,
     merge: usize,
     side: usize,
+    in_channels: usize,
+    temporal_patch_size: usize,
+    patch_size: usize,
     deepstack: Vec<usize>,
     /// The width of a merged row: the language model's.
     pub out_hidden: usize,
@@ -84,15 +89,26 @@ impl VisionConfig {
                 .map(|count| count as usize)
                 .ok_or_else(|| Error::new(format!("{file} states no count `{name}`")))
         };
+        let hidden = count(vision, "hidden_size")?;
+        let opt = |name: &str, default: usize| {
+            vision
+                .get(name)
+                .and_then(Value::as_u64)
+                .map_or(default, |count| count as usize)
+        };
 
         Ok(Self {
             depth: count(vision, "depth")?,
-            hidden: count(vision, "hidden_size")?,
+            hidden,
+            intermediate: opt("intermediate_size", hidden * 4),
             heads: count(vision, "num_heads")?,
             merge: count(vision, "spatial_merge_size")?,
             side: (count(vision, "num_position_embeddings")? as f64)
                 .sqrt()
                 .round() as usize,
+            in_channels: opt("in_channels", 3),
+            temporal_patch_size: opt("temporal_patch_size", 2),
+            patch_size: opt("patch_size", 16),
             deepstack: vision
                 .get("deepstack_visual_indexes")
                 .and_then(Value::as_array)
@@ -300,10 +316,10 @@ struct LayerNorm {
 }
 
 impl LayerNorm {
-    fn new(weights: &Weights<'_>) -> Result<Self> {
+    fn new(weights: &Weights<'_>, width: usize) -> Result<Self> {
         Ok(Self {
-            weight: weights.at("weight").tensor(Parallel::None)?,
-            bias: weights.at("bias").tensor(Parallel::None)?,
+            weight: weights.at("weight").tensor(&[width], Parallel::None)?,
+            bias: weights.at("bias").tensor(&[width], Parallel::None)?,
         })
     }
 
@@ -372,12 +388,17 @@ impl VisionTower {
     ///
     /// A tensor the checkpoint does not hold.
     pub fn new(config: VisionConfig, weights: &Weights<'_>) -> Result<Self> {
-        let linear = |weights: Weights<'_>| Linear::biased(weights, Parallel::None);
+        let hidden = config.hidden;
+        let merged_width = hidden * config.merge * config.merge;
+        let linear = |weights: Weights<'_>, input: usize, output: usize| {
+            Linear::biased(weights, input, output, Parallel::None)
+        };
         let merger = |weights: Weights<'_>, postshuffle: bool| -> Result<PatchMerger> {
+            let norm_width = if postshuffle { merged_width } else { hidden };
             Ok(PatchMerger {
-                norm: LayerNorm::new(&weights.at("norm"))?,
-                fc1: linear(weights.at("linear_fc1"))?,
-                fc2: linear(weights.at("linear_fc2"))?,
+                norm: LayerNorm::new(&weights.at("norm"), norm_width)?,
+                fc1: linear(weights.at("linear_fc1"), merged_width, merged_width)?,
+                fc2: linear(weights.at("linear_fc2"), merged_width, config.out_hidden)?,
                 postshuffle,
             })
         };
@@ -387,15 +408,24 @@ impl VisionTower {
                 let block = weights.at("blocks").at(index);
                 let qkv = block.at("attn").at("qkv");
                 Ok(VisionBlock {
-                    norm1: LayerNorm::new(&block.at("norm1"))?,
+                    norm1: LayerNorm::new(&block.at("norm1"), hidden)?,
                     qkv: (
-                        qkv.at("weight").tensor(Parallel::None)?,
-                        qkv.at("bias").tensor(Parallel::None)?,
+                        qkv.at("weight")
+                            .tensor(&[3 * hidden, hidden], Parallel::None)?,
+                        qkv.at("bias").tensor(&[3 * hidden], Parallel::None)?,
                     ),
-                    proj: linear(block.at("attn").at("proj"))?,
-                    norm2: LayerNorm::new(&block.at("norm2"))?,
-                    fc1: linear(block.at("mlp").at("linear_fc1"))?,
-                    fc2: linear(block.at("mlp").at("linear_fc2"))?,
+                    proj: linear(block.at("attn").at("proj"), hidden, hidden)?,
+                    norm2: LayerNorm::new(&block.at("norm2"), hidden)?,
+                    fc1: linear(
+                        block.at("mlp").at("linear_fc1"),
+                        hidden,
+                        config.intermediate,
+                    )?,
+                    fc2: linear(
+                        block.at("mlp").at("linear_fc2"),
+                        config.intermediate,
+                        hidden,
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -404,13 +434,28 @@ impl VisionTower {
             .collect::<Result<Vec<_>>>()?;
         let head_dim = config.hidden / config.heads;
 
+        let patch_proj = weights.at("patch_embed.proj");
+        let patch_weight = patch_proj
+            .at("weight")
+            .tensor(
+                &[
+                    hidden,
+                    config.in_channels,
+                    config.temporal_patch_size,
+                    config.patch_size,
+                    config.patch_size,
+                ],
+                Parallel::None,
+            )?
+            .flatten_from(1)?;
+        let patch_bias = patch_proj.at("bias").tensor(&[hidden], Parallel::None)?;
+
         Ok(Self {
-            // A 3D convolution whose kernel is the patch, `[hidden, channels, time, 16, 16]`.
-            patch_embed: linear(weights.at("patch_embed.proj"))?.flattened()?,
-            pos_embed: weights
-                .at("pos_embed")
-                .at("weight")
-                .tensor(Parallel::None)?,
+            patch_embed: Linear::from_weight(patch_weight, Parallel::None).with_bias(patch_bias),
+            pos_embed: weights.at("pos_embed").at("weight").tensor(
+                &[config.side * config.side, hidden],
+                Parallel::None,
+            )?,
             rotary: Rotary::repeated(ROPE_THETA, head_dim, 2)?,
             blocks,
             merger: merger(weights.at("merger"), false)?,
@@ -440,7 +485,7 @@ impl VisionTower {
             .sum(0)?
             .to_dtype(self.pos_embed.dtype())?;
         let frames: Vec<&Tensor> = (0..time).map(|_| &blended).collect();
-        Tensor::concat(&frames, 0)
+        concat(&frames, 0)
     }
 
     /// The features of one image of the patch grid `grid` from its `[patches, tubelet]` pixels:
@@ -491,7 +536,7 @@ impl VisionTower {
                 let weight = block.qkv.0.narrow(0, first, hidden_width)?;
                 let bias = block.qkv.1.narrow(0, first, hidden_width)?;
                 let projected = made(|out| {
-                    call::<uniserve::ops::Linear>(uniserve::ops::LinearArgs {
+                    call::<LinearOp>(LinearArgs {
                         x: &normalized,
                         weight: &weight,
                         bias: &bias,
@@ -554,7 +599,7 @@ impl VisionTower {
 
         let mut features = vec![self.merger.forward(&hidden, merged_width)?];
         features.extend(deepstack);
-        Tensor::concat(&features.iter().collect::<Vec<_>>(), 1)
+        concat(&features.iter().collect::<Vec<_>>(), 1)
     }
 }
 
@@ -632,9 +677,13 @@ mod tests {
         VisionConfig {
             depth: 1,
             hidden: 16,
+            intermediate: 64,
             heads: 1,
             merge: 2,
             side: 4,
+            in_channels: 3,
+            temporal_patch_size: 2,
+            patch_size: 16,
             deepstack: Vec::new(),
             out_hidden: 16,
             image_token: 1,

@@ -86,8 +86,9 @@ enum CaptureJob {
     /// A generation's buckets to capture.
     Work(Work),
     /// The forward instances a runner's buckets are captured over from here on: those of the
-    /// shape it serves once a generation that reshaped it committed.
-    Renew(usize, Pair),
+    /// shape it serves once a generation that reshaped it committed. The optional channel signals
+    /// once the superseded pair has been dropped on the capture thread.
+    Renew(usize, Pair, std::sync::mpsc::SyncSender<()>),
 }
 
 /// A worker's capture thread.
@@ -130,8 +131,10 @@ impl Capturer {
                 for job in jobs {
                     match job {
                         CaptureJob::Work(work) => capture(device, &instances, &queue, &work),
-                        CaptureJob::Renew(runner, pair) => {
-                            instances.insert(runner, pair);
+                        CaptureJob::Renew(runner, pair, done) => {
+                            let previous = instances.insert(runner, pair);
+                            drop(previous);
+                            let _ = done.send(());
                         }
                     }
                 }
@@ -154,13 +157,17 @@ impl Capturer {
     }
 
     /// Has the thread capture runner `runner`'s buckets over `pair` from here on, behind the
-    /// work passed before.
+    /// work passed before, and waits until the superseded forward instances have been dropped so
+    /// subsequent boundary reclamation releases every CUDA handle they held.
     ///
     /// # Errors
     ///
     /// When the thread has stopped.
     pub(crate) fn renew(&self, runner: usize, pair: Pair) -> Result<()> {
-        self.send(CaptureJob::Renew(runner, pair))
+        let (done, completed) = std::sync::mpsc::sync_channel(1);
+        self.send(CaptureJob::Renew(runner, pair, done))?;
+        let _ = completed.recv();
+        Ok(())
     }
 
     fn send(&self, job: CaptureJob) -> Result<()> {
@@ -211,7 +218,7 @@ fn capture(device: Option<DeviceId>, instances: &Instances, queue: &Queue, work:
 
         let job = Job::Captured {
             generation,
-            key: (*runner, *bucket),
+            key: (*runner, bucket.clone()),
             result,
         };
         if queue.submit(job).is_err() || failed {

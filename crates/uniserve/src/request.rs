@@ -26,6 +26,9 @@ pub enum Action {
     Cancel(String),
     /// A background request's media.
     Content(String),
+    /// A direct wire-byte reply computed by the handler without scheduling model execution
+    /// (e.g. `/health`, `/v1/models`, `/metrics`, `/admin/query`, or a protocol refusal).
+    Reply(Vec<u8>),
 }
 
 /// What a request computes next: a function of the model and the tokens that wait for it. How
@@ -78,7 +81,7 @@ pub struct RequestId(pub u64);
 
 /// A request. The record itself (its inputs, the tokens it generated, its seed) stays in the
 /// base; these methods read it.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub(crate) id: RequestId,
     pub(crate) group: Option<GroupId>,
@@ -154,6 +157,11 @@ impl Request {
     /// The media the background request `id` generated.
     pub fn content(id: impl Into<String>) -> Self {
         Self::asking(Action::Content(id.into()))
+    }
+
+    /// A complete wire-byte reply produced directly by `Handler::accept` (no model compute).
+    pub fn reply(bytes: Vec<u8>) -> Self {
+        Self::asking(Action::Reply(bytes))
     }
 
     /// The request, computed apart from its connection: the base keeps its record, which

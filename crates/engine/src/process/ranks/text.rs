@@ -7,38 +7,35 @@
 //! by, and every kernel the rank launches. Then over the device's owners, in the region of the
 //! graph pool the division mapped, as the runner the rank's worker serves with. Both runners
 //! are wired alike: the cache issues each batch's page work through the hook of
-//! `crate::runner::causal_lm::wiring::page_work`, the worker group's split is set on the graphs,
+//! `crate::runner::step::wiring::page_work`, the worker group's split is set on the graphs,
 //! and a member of an expert union joins it before its buckets are profiled.
 //!
 //! A rank whose model has a vision tower and whose group prefills ([`encodes`]) also encodes the
 //! images of the requests it prefills: its vision runner (`RunnerId(1)`) writes each image's
 //! encoder output into the rank's region of encoder outputs, and its causal runner, lent a
-//! feature buffer (`CausalLmRunner::set_features`), copies the output of every image block of a
+//! feature buffer (`StepRunner::set_features`), copies the output of every image block of a
 //! prefill into it before the replay (`specs/engine-worker-port.md` §1.1, §2.2). Both read and
 //! write that region through one media memory of the rank (`BufferMemory`), and both are
 //! profiled with it, the meta runners over a media memory that holds no device. The tower is
 //! whole on every rank of a tensor group, so each rank encodes the whole output into its own
 //! region, at the units the session gives every rank of the group alike.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use crate::batch::Stage;
 use crate::memory::buffers::BufferMemory;
-use crate::memory::cache::{CacheLayout, KvCacheMemory};
-use crate::runner::causal_lm::experts::Member;
-use crate::runner::causal_lm::{CausalLmConfig, CausalLmRunner};
+use crate::memory::pool::{CacheLayout, KvCacheMemory};
+use crate::runner::step::experts::Member;
+use crate::runner::step::{StepConfig, StepRunner, vision};
 use crate::runner::graphs::Graphs;
-use crate::runner::model::TextModel;
-use crate::runner::vision::VisionRunner;
 use anyhow::{Context as _, Result};
 use ops::Generation;
 use platform::Stream;
 use proto::config::WorkerGroupRole;
 
 use super::model::{ModelRunner, split};
-use crate::batch::capacity::variants;
-use crate::batch::{Capacity, Phase};
+use crate::batch::Capacity;
 use crate::memory::division::call_window;
 
 /// The kernels a rank's runner and owners launch, as `(operator, key)`: what the engine resolves
@@ -67,16 +64,16 @@ impl ModelRunner {
     )]
     pub(crate) fn runner(
         &self,
-        model: Arc<dyn TextModel>,
-        config: CausalLmConfig,
+        model: Arc<crate::package::PackageModel>,
+        config: StepConfig,
         graphs: Graphs,
         stream: Option<Stream>,
         cache: &Arc<Mutex<KvCacheMemory>>,
         group: Option<Arc<ops::Group>>,
         member: Option<Member>,
         kernels: &Generation,
-    ) -> Result<CausalLmRunner> {
-        let mut runner = CausalLmRunner::over_cache(model, config, graphs, stream.clone(), cache)
+    ) -> Result<StepRunner> {
+        let mut runner = StepRunner::over_cache(model, config, graphs, stream.clone(), cache)
             .context("building the rank's causal runner")?;
 
         // The group's one axis is its whole width: a rank's split is its position among the
@@ -120,7 +117,7 @@ impl ModelRunner {
     /// # Errors
     ///
     /// A rank whose group the deployment does not state.
-    pub(crate) fn encodes_images(&self, model: &dyn TextModel) -> Result<bool> {
+    pub(crate) fn encodes_images(&self, model: &crate::package::PackageModel) -> Result<bool> {
         let groups = &self.engine_config().parallel.worker_groups;
         let group = groups
             .iter()
@@ -136,7 +133,7 @@ impl ModelRunner {
     /// `lowered`): an image's grid within the widest prefill bucket, which writes its block
     /// whole, and its features within the feature bytes. Every text group captures this rank's
     /// buckets. Zero for a model without a vision tower or a launch that admits no image.
-    pub(crate) fn image_rows(&self, model: &dyn TextModel) -> u32 {
+    pub(crate) fn image_rows(&self, model: &crate::package::PackageModel) -> u32 {
         let Some(vision) = model.images() else {
             return 0;
         };
@@ -144,11 +141,11 @@ impl ModelRunner {
         let widest = self
             .buckets
             .iter()
-            .filter(|bucket| bucket.variant.stage() == Stage::Prefill)
+            .filter(|bucket| bucket.is_prefill())
             .map(|bucket| bucket.tokens)
             .max()
             .unwrap_or(0);
-        let row = u64::from(VisionRunner::feature_bytes(model)).max(1);
+        let row = u64::from(vision::feature_bytes(model)).max(1);
         let features = u32::try_from(limits.max_vision_feature_bytes / row).unwrap_or(u32::MAX);
 
         vision
@@ -180,7 +177,7 @@ pub(crate) fn encoder_class(layout: &CacheLayout) -> Result<u8> {
 /// The digest of the tensors an encoder output of `model`'s vision tower holds, which its class
 /// states (`storage::runtime::Class::tensors`): rows of features of the model's width in its
 /// activation type, then their rotary coordinates (`crate::runner::vision`).
-pub(crate) fn feature_tensors(model: &dyn TextModel) -> [u8; 32] {
+pub(crate) fn feature_tensors(model: &crate::package::PackageModel) -> [u8; 32] {
     let axes = model.images().map_or(0, |vision| vision.position_axes());
 
     let mut tensors = storage::key::Digest::new(b"uniserve.vision-features");
@@ -202,18 +199,18 @@ pub(crate) fn feature_tensors(model: &dyn TextModel) -> [u8; 32] {
 ///
 /// What the runner refuses of the model or its graphs, or a forward of the profile run.
 pub(crate) fn vision_runner(
-    model: Arc<dyn TextModel>,
+    model: Arc<crate::package::PackageModel>,
     graphs: Graphs,
     stream: Option<Stream>,
     memory: Arc<BufferMemory>,
     (class, rows): (u8, u32),
     threads: NonZeroUsize,
-) -> Result<VisionRunner> {
-    let runner = VisionRunner::new(model, graphs, stream, memory, (class, rows), threads)
-        .context("building the rank's vision runner")?;
+) -> Result<StepRunner> {
+    let runner = StepRunner::for_vision(model, graphs, stream, memory, (class, rows), threads)
+        .context("building the rank's vision step runner")?;
     crate::runner::Forward::graphs(&runner)
         .profile_run(&runner)
-        .context("profiling the rank's vision runner")?;
+        .context("profiling the rank's vision step runner")?;
     Ok(runner)
 }
 
@@ -223,7 +220,7 @@ pub(crate) fn vision_runner(
 /// # Errors
 ///
 /// What a forward refuses.
-pub(crate) fn profile(runner: &CausalLmRunner) -> Result<()> {
+pub(crate) fn profile(runner: &StepRunner) -> Result<()> {
     let graphs = crate::runner::Forward::graphs(runner);
     graphs
         .profile_run(runner)
@@ -235,7 +232,7 @@ pub(crate) fn profile(runner: &CausalLmRunner) -> Result<()> {
 /// # Errors
 ///
 /// None at present; the result keeps the callers' form.
-pub(crate) fn keys(runner: &CausalLmRunner) -> Result<Keys> {
+pub(crate) fn keys(runner: &StepRunner) -> Result<Keys> {
     Ok(crate::runner::Forward::graphs(runner).keys())
 }
 
@@ -261,17 +258,15 @@ impl ModelRunner {
     /// no image.
     pub(crate) fn capacity(
         &self,
-        config: &CausalLmConfig,
-        text_model: &dyn TextModel,
+        config: &StepConfig,
+        text_model: &crate::package::PackageModel,
         layout: &CacheLayout,
         seeds: Vec<storage::Key>,
         images: Option<u32>,
     ) -> Result<Capacity> {
-        let mut phases = 0;
-        let mut rows = [0; Phase::COUNT];
-        for phase in &config.phases {
-            phases |= 1 << phase.index();
-            rows[phase.index()] = config.slots.max(1);
+        let mut functions = BTreeMap::new();
+        for function in &config.functions {
+            functions.insert(function.clone(), config.slots.max(1));
         }
 
         // The shapes a batch is formed against: a drafter's bucket is issued behind the batch it
@@ -279,11 +274,7 @@ impl ModelRunner {
         let mut buckets: Vec<_> = config
             .buckets
             .iter()
-            .filter(|bucket| {
-                Phase::ALL
-                    .iter()
-                    .any(|phase| variants(*phase).contains(&bucket.variant))
-            })
+            .filter(|bucket| !matches!(bucket.function.as_ref(), "draft" | "expert_join"))
             .map(|bucket| bucket.shape())
             .collect();
 
@@ -291,12 +282,10 @@ impl ModelRunner {
         // one.
         let mut feature_bytes = 0;
         if let Some(images) = images {
-            let encode = Phase::VisionEncode.index();
-            phases |= 1 << encode;
-            rows[encode] = config.slots.max(1);
-            let captured = VisionRunner::captured(text_model, images)?;
+            functions.insert("encode_image".to_owned(), config.slots.max(1));
+            let captured = vision::captured(text_model, images)?;
             buckets.extend(captured.iter().map(|bucket| bucket.shape()));
-            feature_bytes = VisionRunner::feature_bytes(text_model);
+            feature_bytes = vision::feature_bytes(text_model);
         }
 
         let (calls, _) = config.buckets.bounds();
@@ -305,27 +294,22 @@ impl ModelRunner {
         let model = &self.engine_config().model;
 
         Ok(Capacity {
-            phases,
+            functions,
             slots: config.slots,
             kv_cache: Some(self.engine_config().kv_cache.clone()),
             cache_groups: layout.cache_groups(),
             seeds,
             buckets,
-            rows,
             max_model_len: model.max_model_len,
-            denoise_steps: 0,
             bos_token_id: model.bos,
             eos_token_ids: model.eos.clone(),
             token_history: text_model
                 .token_history()
                 .map_or(0, |history| history.width),
             feature_bytes,
-            // The group's encoder identity and latent seed are stated from its ranks' weights by
+            // The group's encoder identity is stated from its ranks' weights by
             // the rank start (`crate::process::ranks::capacities`).
             encoder_identity: String::new(),
-            latent_seed: 0,
-            media_bytes: Vec::new(),
-            pipeline: None,
             call_window: u32::try_from(window).unwrap_or(u32::MAX),
         })
     }

@@ -17,11 +17,10 @@
 
 use std::ops::Range;
 
+use layers::ops::{TokenHistory, TokenHistoryArgs};
+use layers::prelude::*;
 use uniserve::checkpoint::Selection;
 use uniserve::compute::collective;
-use uniserve::prelude::*;
-
-use uniserve::ops::{TokenHistory, TokenHistoryArgs};
 
 use crate::config::Config;
 use crate::kernels::{
@@ -52,14 +51,26 @@ impl Hashing {
     /// The hashing the checkpoint's view states, for `config`'s engram layers.
     pub fn new(config: &Config, weights: &Weights<'_>) -> Result<Self> {
         let engram = weights.at("engram");
-        let tensor = |name: &str| engram.at(name).tensor(Parallel::None);
+        let i32_w = engram.with_dtype(DType::I32);
+        let u32_w = engram.with_dtype(DType::U32);
+        let layers = config.engram_layer_ids.len();
+        let ngram = config.engram_max_ngram_size;
+        let heads = config.engram_n_heads;
         Ok(Self {
-            map: tensor("token_map")?,
-            multipliers: tensor("multipliers")?,
-            primes: tensor("primes")?,
-            starts: tensor("offsets")?,
+            map: i32_w
+                .at("token_map")
+                .tensor(&[config.vocab_size], Parallel::None)?,
+            multipliers: u32_w
+                .at("multipliers")
+                .tensor(&[layers, ngram, 2], Parallel::None)?,
+            primes: i32_w
+                .at("primes")
+                .tensor(&[layers, ngram - 1, heads], Parallel::None)?,
+            starts: i32_w
+                .at("offsets")
+                .tensor(&[layers, (ngram - 1) * heads], Parallel::None)?,
             pad: config.engram_pad_token_id,
-            ngram: config.engram_max_ngram_size,
+            ngram,
         })
     }
 
@@ -123,16 +134,29 @@ impl Engram {
         let split = mesh.tensor;
         let held = split.range(rows);
         let embed = weights.at("embed");
+        let head_dim = config.engram_head_dim;
+        let wkv_in = (config.engram_max_ngram_size - 1) * config.engram_n_heads * head_dim;
+        let wkv_out = (config.hc_mult + 1) * config.hidden_size;
 
         Ok(Self {
-            table: chunked(&embed.at("weight"), rows, &held)?,
-            scale: embed
-                .at("scale")
-                .select(&[(0, std::slice::from_ref(&held))])?,
+            table: chunked(&embed.with_dtype(DType::Fp8).at("weight"), rows, head_dim, &held)?,
+            scale: embed.with_dtype(DType::U8).at("scale").select(
+                &[held.len(), head_dim / 32],
+                &[(0, std::slice::from_ref(&held))],
+            )?,
             first: held.start,
-            wkv: BlockScaled::new(weights.at("wkv"), Parallel::None)?,
-            q_weight: weights.at("q_weight").tensor(Parallel::None)?,
-            k_weight: weights.at("k_weight").tensor(Parallel::None)?,
+            wkv: BlockScaled::new(
+                weights.with_dtype(DType::Fp8).at("wkv"),
+                wkv_in,
+                wkv_out,
+                Parallel::None,
+            )?,
+            q_weight: weights
+                .at("q_weight")
+                .tensor(&[config.hc_mult, config.hidden_size], Parallel::None)?,
+            k_weight: weights
+                .at("k_weight")
+                .tensor(&[config.hc_mult, config.hidden_size], Parallel::None)?,
             index,
             eps: config.rms_norm_eps,
             reduces: split.parts > 1,
@@ -175,11 +199,16 @@ impl Engram {
 /// One run of rows of a stored tensor, as a [`Selection`] of one axis lists it.
 type RowRun<'a> = [(usize, &'a [Range<usize>]); 1];
 
-/// The rows `held` of a table of `rows` rows the view stores whole at `weights`, or as row
-/// chunks of [`CHUNK_ROWS`] (`<name>.<k>`) when it is larger.
-fn chunked(weights: &Weights<'_>, rows: usize, held: &Range<usize>) -> Result<Tensor> {
+/// The rows `held` of a table of `rows` rows and `width` columns the view stores whole at `weights`,
+/// or as row chunks of [`CHUNK_ROWS`] (`<name>.<k>`) when it is larger.
+fn chunked(
+    weights: &Weights<'_>,
+    rows: usize,
+    width: usize,
+    held: &Range<usize>,
+) -> Result<Tensor> {
     if rows <= CHUNK_ROWS {
-        return weights.select(&[(0, std::slice::from_ref(held))]);
+        return weights.select(&[held.len(), width], &[(0, std::slice::from_ref(held))]);
     }
 
     let runs: Vec<(usize, Range<usize>)> = (held.start / CHUNK_ROWS..held.end.div_ceil(CHUNK_ROWS))
@@ -199,5 +228,5 @@ fn chunked(weights: &Weights<'_>, rows: usize, held: &Range<usize>) -> Result<Te
         .map(|((chunk, _), selection)| (weights.at(chunk), selection.as_slice()))
         .collect();
 
-    Weights::concat(&parts)
+    Weights::concat(&[held.len(), width], &parts)
 }

@@ -48,6 +48,7 @@ enum EncodedValue {
     Bool(bool),
     Text(String),
     Type { name: String, aligned: bool },
+    List(Vec<i64>),
 }
 
 /// Converts decoded package files into owned [`compile::File`] entries.
@@ -99,6 +100,7 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
                 EncodedValue::Float(value) => Value::Float(value),
                 EncodedValue::Bool(value) => Value::Bool(value),
                 EncodedValue::Text(text) => Value::from(text),
+                EncodedValue::List(values) => Value::List(values),
                 EncodedValue::Type { name, aligned } => Value::Type {
                     name: name.into(),
                     aligned,
@@ -144,7 +146,7 @@ pub(crate) fn launch(
             (Argument::Read(_), Some(operand)) => Arg::Read(operand),
             (Argument::Write(_), Some(operand)) => Arg::Write(operand),
             (Argument::Float(value), _) => Arg::F32(*value),
-            (Argument::Integer(value), _) => Arg::I64(*value as i64),
+            (Argument::Integer(value), _) => Arg::U64(*value),
             (other, _) => return Err(format!("a launch takes no argument {other:?}")),
         });
     }

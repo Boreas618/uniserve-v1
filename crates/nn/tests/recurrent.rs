@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use nn::functional;
-use nn::{DType, Device, NO_SLOT, Phase, Tensor, TokenBatch};
+use nn::{DType, Device, NO_SLOT, Tensor, TokenBatch};
 use nn_testing::{Recording, assert_close, meta, record, sequence, tensor, values};
 use ops::recurrent::{CausalConv1d, CausalConv1dArgs, GatedDeltaRule, GatedDeltaRuleArgs};
 use ops::{Kernel, Registry};
@@ -108,9 +108,9 @@ fn state(
     }
 }
 
-/// A batch of `phase` over pages of `page_size` tokens, on the CPU or of meta tensors; the
-/// recurrent functions read nothing else of it.
-fn batch(phase: Phase, page_size: u32, on_meta: bool) -> TokenBatch {
+/// A batch over pages of `page_size` tokens, on the CPU or of meta tensors; the recurrent
+/// functions read nothing else of it.
+fn batch(decode: bool, page_size: u32, on_meta: bool) -> TokenBatch {
     let column = |dtype| {
         if on_meta {
             meta(1, dtype)
@@ -125,7 +125,7 @@ fn batch(phase: Phase, page_size: u32, on_meta: bool) -> TokenBatch {
         seq_lens: column(DType::U32),
         query_offsets: column(DType::U32),
         logits_rows: column(DType::U32),
-        phase,
+        decode,
         page_size,
         num_tokens: 1,
         max_kv_len: 4096,
@@ -202,7 +202,7 @@ fn causal_conv1d_continues_each_row_from_its_slots_last_inputs() {
         &tensor(&x, (7, channels), DType::F32),
         &tensor(&weight, (channels, width), DType::F32),
         (1, true),
-        &state.lent(batch(Phase::Decode, 64, false)),
+        &state.lent(batch(true, 64, false)),
         state.field(0),
     )
     .unwrap();
@@ -241,7 +241,7 @@ fn causal_conv1d_continues_each_row_from_its_slots_last_inputs() {
 
     // A view of another element type than the state's, and a batch that states no state rows.
     let input = tensor(&x, (7, channels), DType::F32);
-    let decode = batch(Phase::Decode, 64, false);
+    let decode = batch(true, 64, false);
     let weight = tensor(&weight, (channels, width), DType::F32);
     let other = state.field(0).to_dtype(DType::BF16).unwrap();
     let refused = functional::causal_conv1d(
@@ -414,7 +414,7 @@ fn the_gated_delta_rule_is_its_recurrence_over_each_rows_tokens() {
     fill(&state.live(0), 2, &held);
 
     let inputs = Inputs::new(6, 4);
-    let decode = batch(Phase::Decode, 64, false);
+    let decode = batch(true, 64, false);
     let out = inputs.rule(6, (&a_log, &dt_bias), &decode, &state).unwrap();
     assert_eq!(out.dims(), [6, VALUE_HEADS, VALUE_DIM]);
 
@@ -460,7 +460,7 @@ fn a_decode_continues_the_state_its_prompt_left() {
         .rule(
             5,
             (&a_log, &dt_bias),
-            &batch(Phase::Prefill, 64, false),
+            &batch(false, 64, false),
             &prefill,
         )
         .unwrap();
@@ -472,7 +472,7 @@ fn a_decode_continues_the_state_its_prompt_left() {
         .rule(
             1,
             (&a_log, &dt_bias),
-            &batch(Phase::Decode, 64, false),
+            &batch(true, 64, false),
             &decode,
         )
         .unwrap();
@@ -498,7 +498,7 @@ fn the_rule_refuses_what_its_form_cannot_keep() {
     let refused = inputs.rule(
         2,
         (&a_log, &dt_bias),
-        &batch(Phase::Prefill, 64, false),
+        &batch(false, 64, false),
         &verifying,
     );
     assert!(refused.unwrap_err().to_string().contains("none after each"));
@@ -507,7 +507,7 @@ fn the_rule_refuses_what_its_form_cannot_keep() {
     let refused = inputs.rule(
         2,
         (&a_log, &dt_bias),
-        &batch(Phase::Prefill, 48, false),
+        &batch(false, 48, false),
         &plain,
     );
     assert!(refused.unwrap_err().to_string().contains("whole number"));
@@ -518,7 +518,7 @@ fn the_rule_refuses_what_its_form_cannot_keep() {
     let refused = inputs.rule(
         2,
         (&a_log, &dt_bias),
-        &batch(Phase::Decode, 64, false),
+        &batch(true, 64, false),
         &narrow,
     );
     assert!(refused.unwrap_err().to_string().contains("state view"));
@@ -660,7 +660,7 @@ fn the_recurrent_functions_call_their_operators() {
             &meta((tokens, channels), DType::BF16),
             &meta((channels, 4), DType::BF16),
             (1, true),
-            &state.lent(batch(Phase::Decode, 64, true)),
+            &state.lent(batch(true, 64, true)),
             state.field(0),
         )
     };
@@ -679,10 +679,10 @@ fn the_recurrent_functions_call_their_operators() {
         ["causal_conv1d dilation 1 activation true frame 96 token blocks false"]
     );
 
-    // A decode advances token by token and any other batch in chunks: the call's key is its
-    // phase. The queries, keys and values are three runs of heads of one convolved row.
-    let rule = |phase, state: &State| {
-        let batch = batch(phase, 64, true);
+    // A decode advances token by token and any other batch in chunks. The queries, keys and
+    // values are three runs of heads of one convolved row.
+    let rule = |decode, state: &State| {
+        let batch = batch(decode, 64, true);
         let row = meta((tokens, channels), DType::BF16)
             .reshape((tokens, channels / 4, 4))
             .unwrap();
@@ -703,7 +703,7 @@ fn the_recurrent_functions_call_their_operators() {
     };
 
     let verifying = meta_state(&config, tokens, true);
-    let (out, Recording { launches, .. }) = record(&[], || rule(Phase::Decode, &verifying));
+    let (out, Recording { launches, .. }) = record(&[], || rule(true, &verifying));
     assert_eq!(out.unwrap().dims(), [tokens, 4, 4]);
     assert_eq!(
         launches,
@@ -712,13 +712,13 @@ fn the_recurrent_functions_call_their_operators() {
             "gated_delta_rule".to_owned()
         )]
     );
-    let (_, calls) = stated(|| rule(Phase::Decode, &verifying));
+    let (_, calls) = stated(|| rule(true, &verifying));
     assert_eq!(
         calls,
         ["gated_delta_rule/decode Recurrent KeyValue token blocks true"]
     );
 
-    let (out, Recording { launches, .. }) = record(&[], || rule(Phase::Prefill, &state));
+    let (out, Recording { launches, .. }) = record(&[], || rule(false, &state));
     out.unwrap();
     assert_eq!(
         launches,
@@ -727,7 +727,7 @@ fn the_recurrent_functions_call_their_operators() {
             "gated_delta_rule".to_owned()
         )]
     );
-    let (_, calls) = stated(|| rule(Phase::Prefill, &state));
+    let (_, calls) = stated(|| rule(false, &state));
     assert_eq!(
         calls,
         ["gated_delta_rule/prefill Chunked KeyValue token blocks false"]

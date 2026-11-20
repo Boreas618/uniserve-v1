@@ -5,11 +5,12 @@
 //! worker groups serves, from which the engine's schedulers build their whole view of the groups
 //! (`engine::batch::Capacity`), as they do from a rank start's.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 use engine::batch::Capacity;
-use engine::batch::{Phase, Shape, Variant};
-use engine::memory::cache::CacheLayout;
+use engine::batch::{Shape, StepMode};
+use engine::memory::pool::CacheLayout;
 use proto::config::{EngineArgs, WorkerGroupConfig};
 use proto::request::{ModelDtype, PrefixCacheDtype};
 
@@ -157,20 +158,19 @@ pub fn capacity(launch: &EngineArgs, cache: &CacheLayout) -> Capacity {
     #[expect(clippy::expect_used, reason = "a fixture's launch states its slots")]
     let slots = u32::try_from(config.max_running_requests.get()).expect("slots a u32 holds");
 
-    let served = [Phase::Prefill, Phase::Decode];
-    let mut rows = [0; Phase::COUNT];
-    let mut phases = 0;
-    for phase in served {
-        phases |= 1 << phase.index();
-        rows[phase.index()] = slots;
-    }
+    let functions = BTreeMap::from([("prefill".to_owned(), slots), ("decode".to_owned(), slots)]);
 
-    let prefills = engine::batch::capacity::variants(Phase::Prefill)
-        .iter()
-        .map(|variant| Shape::prefill(BATCH_CALLS, BATCH_TOKENS, *variant));
-    let decodes = [Variant::DecodeGreedy, Variant::DecodeSampled]
+    let prefills = [
+        StepMode::PREFILL_WRITE,
+        StepMode::PREFILL_GREEDY,
+        StepMode::PREFILL_OUTPUT,
+        StepMode::PREFILL_SCORED,
+    ]
+    .into_iter()
+    .map(|mode| Shape::prefill(BATCH_CALLS, BATCH_TOKENS, mode));
+    let decodes = [true, false]
         .into_iter()
-        .map(|variant| Shape::decode(BATCH_CALLS, variant));
+        .map(|greedy| Shape::decode(BATCH_CALLS, greedy));
     // The batches the launch's worker group keeps in flight, as a rank of it reports its window.
     #[expect(
         clippy::expect_used,
@@ -192,23 +192,18 @@ pub fn capacity(launch: &EngineArgs, cache: &CacheLayout) -> Capacity {
     identity.text(&config.model.model);
     let seed = storage::key::page_seed(&identity.key());
     Capacity {
-        phases,
+        functions,
         slots,
         kv_cache: Some(config.kv_cache.clone()),
         cache_groups: cache.cache_groups(),
         seeds: vec![seed; cache.group_count()],
         buckets: prefills.chain(decodes).collect(),
-        rows,
         max_model_len: config.model.max_model_len,
-        denoise_steps: 0,
         bos_token_id: config.model.bos,
         eos_token_ids: config.model.eos.clone(),
         token_history: 0,
         feature_bytes: 0,
         encoder_identity: String::new(),
-        latent_seed: 0,
-        media_bytes: Vec::new(),
-        pipeline: None,
         call_window: u32::try_from(window).unwrap_or(u32::MAX),
     }
 }

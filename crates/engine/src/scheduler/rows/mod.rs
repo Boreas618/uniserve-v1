@@ -26,6 +26,7 @@
 //! state a prompt that transfers its KV keeps at its end `p`, which ends no block, lies at the
 //! position of the block that holds token `p - 1` (`kv::state_position`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::iter;
 use std::ops::Range;
@@ -34,16 +35,13 @@ use std::sync::Arc;
 use crate::batch::ValidationResult;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
-    Batch, Columns, DraftWork, Extent, MediaRow, NewSlot, Phase, Row, Shape, StateCopy, Variant,
-    VisionRows,
+    Batch, DraftWork, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode, VisionRows,
+    is_token_function,
 };
 use proto::module::commit::{self, COMMIT_FIELDS};
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE};
-use proto::request::{
-    DiffusionRequest, GenerationRequest, ImageEncoder, RequestId, SamplingParams,
-};
+use proto::request::{GenerationRequest, ImageEncoder, RequestId, SamplingParams};
 
-use super::group::variants;
 use super::kv::{kept_for, restored};
 use super::{Capacity, Request, Scheduler};
 
@@ -72,10 +70,10 @@ impl Scheduler {
         &mut self,
         batch: &mut Batch,
         id: RequestId,
-        phase: Phase,
+        function: &str,
         tokens: u32,
     ) -> bool {
-        let Some(started) = self.append_token_row(batch, id, phase, tokens) else {
+        let Some(started) = self.append_token_row(batch, id, function, tokens) else {
             return false;
         };
 
@@ -98,7 +96,7 @@ impl Scheduler {
         &self,
         batch: &mut Batch,
         id: RequestId,
-        phase: Phase,
+        function: &str,
         tokens: u32,
     ) -> Option<bool> {
         let request = self.requests.get(&id)?;
@@ -116,15 +114,15 @@ impl Scheduler {
         // first token is its committed token and the rest its drafts. A refill evaluates tokens
         // the cache holds, from the end of the draft cache, and writes only the draft cache.
         let prompt = request.num_prompt_tokens;
-        let (start, context_tokens, writes) = match phase {
-            Phase::Prefill => (request.num_computed_tokens, tokens, true),
-            Phase::Decode if tokens == 1 => (request.num_computed_tokens, 1, true),
-            Phase::Verify => (request.num_computed_tokens, 1, true),
-            Phase::Refill => (request.num_draft_tokens, tokens, false),
+        let (start, context_tokens, writes) = match function {
+            "prefill" => (request.num_computed_tokens, tokens, true),
+            "decode" if tokens == 1 => (request.num_computed_tokens, 1, true),
+            "verify" => (request.num_computed_tokens, 1, true),
+            "refill" => (request.num_draft_tokens, tokens, false),
             _ => return None,
         };
         let end = start.checked_add(tokens)?;
-        if phase == Phase::Prefill && end > prompt {
+        if function == "prefill" && end > prompt {
             return None;
         }
 
@@ -145,8 +143,8 @@ impl Scheduler {
         // One call writes an image block whole, and a refill reads none. Only a pipelined
         // decode reads a token in flight, which the runner takes from the slot.
         if cut
-            || (phase == Phase::Refill && !vision.is_empty())
-            || (phase != Phase::Decode && ids.contains(&-1))
+            || (function == "refill" && !vision.is_empty())
+            || (function != "decode" && ids.contains(&-1))
         {
             return None;
         }
@@ -154,9 +152,9 @@ impl Scheduler {
         // Only the chunk that ends the prompt samples, and not when the context ends with an
         // image block; a decode and a verification sample their row.
         let image_end = ends_with_image(input);
-        let samples = match phase {
-            Phase::Decode | Phase::Verify => true,
-            Phase::Prefill => end == prompt && !image_end,
+        let samples = match function {
+            "decode" | "verify" => true,
+            "prefill" => end == prompt && !image_end,
             _ => false,
         };
         let generated = request.generated_ids();
@@ -164,8 +162,7 @@ impl Scheduler {
         // The tokens the row may not sample: under the `min_tokens` floor counted with the
         // decodes in flight, the end-of-sequence tokens; and the last token of each bad word.
         let banned = if samples {
-            let decode = Phase::Decode.index();
-            let in_flight = request.scheduled[decode].saturating_sub(request.completed[decode]);
+            let in_flight = request.in_flight("decode");
             banned_tokens(
                 &input.sampling,
                 &capacity.eos_token_ids,
@@ -181,7 +178,7 @@ impl Scheduler {
         // after it: the next input, after the last the next prompt token, after the prompt's last
         // none. A chunk with image blocks scores nothing.
         let mut targets = vec![-1; tokens as usize];
-        if phase == Phase::Prefill
+        if function == "prefill"
             && input.sampling.prompt_logprobs_requested()
             && vision.is_empty()
         {
@@ -197,16 +194,16 @@ impl Scheduler {
             && capacity
                 .cache_groups
                 .iter()
-                .any(|(kind, _)| kind.is_draft());
+                .any(|(kind, _)| kind.is_optional());
         let proposals = if request.num_draft_tokens >= start {
             u32::try_from(self.config.draft_tokens).ok()?
         } else {
             0
         };
-        let draft = match phase {
+        let draft = match function {
             // A chunk short of the prompt's end knows the token after it, unless an image row
             // follows, which carries none.
-            Phase::Prefill if speculates => DraftWork {
+            "prefill" if speculates => DraftWork {
                 proposals: if end == prompt { proposals } else { 0 },
                 lookahead: if end < prompt {
                     lookahead(request, end, bos)
@@ -215,12 +212,12 @@ impl Scheduler {
                 },
                 refill: None,
             },
-            Phase::Verify => DraftWork {
+            "verify" => DraftWork {
                 proposals,
                 lookahead: None,
                 refill: None,
             },
-            Phase::Refill => DraftWork {
+            "refill" => DraftWork {
                 proposals: 0,
                 lookahead: Some(lookahead(request, end, bos)?),
                 refill: Some(start),
@@ -241,7 +238,7 @@ impl Scheduler {
             if !seen && start > 0 {
                 restore = Some(restored(request, start, block)?);
             }
-            keep = kept_for(request, phase, (start, end), block, interval);
+            keep = kept_for(request, function, (start, end), block, interval);
         }
 
         // Each row draws at the rotary position of the token it samples, in its request's
@@ -250,14 +247,14 @@ impl Scheduler {
             key: request_sampling_key(input.sampling.seed, 0, id.0, 0),
             position: u64::from(after),
         };
-        let drawn =
-            request.completed[Phase::Decode.index()] + u32::from(start >= prompt && !image_end);
+        let drawn = request.completed.get("decode").copied().unwrap_or(0)
+            + u32::from(start >= prompt && !image_end);
 
         // The commit row: how the step advances the slot's device state.
-        let mode = match phase {
-            Phase::Decode => commit::mode::DECODE,
-            Phase::Verify => commit::mode::VERIFY,
-            Phase::Prefill if samples => commit::mode::EXPLICIT,
+        let mode = match function {
+            "decode" => commit::mode::DECODE,
+            "verify" => commit::mode::VERIFY,
+            "prefill" if samples => commit::mode::EXPLICIT,
             _ => commit::mode::CACHE,
         };
         let columns = &batch.columns;
@@ -282,9 +279,9 @@ impl Scheduler {
         cells[commit::column::MODE] = mode;
         cells[commit::column::TASK] = task;
         // A prefill states its cache extent, and a refill the target's, which it leaves.
-        cells[commit::column::CACHE_LENGTH] = match phase {
-            Phase::Prefill => i64::from(end),
-            Phase::Refill => i64::from(request.num_computed_tokens),
+        cells[commit::column::CACHE_LENGTH] = match function {
+            "prefill" => i64::from(end),
+            "refill" => i64::from(request.num_computed_tokens),
             _ => 0,
         };
         cells[commit::column::LOGICAL] = logical;
@@ -357,7 +354,7 @@ impl Scheduler {
         let calls = columns.rows.calls.len();
         columns.rows.calls.push(Row {
             slot,
-            kind: phase,
+            function: static_function(function),
             cache_group: 0,
             rows: row..row + 1,
         });
@@ -408,20 +405,14 @@ impl Scheduler {
         Some(!seen)
     }
 
-    /// Appends request `id`'s call of the media phase `phase` to `batch`: one media row from the
-    /// request's input and counters, with the results its call reads and then those it writes
-    /// as positions in the request's product table (`Request::results`), and for a text
-    /// encoding the request's prompt as the batch's columns. The call is the request's next of
-    /// the phase, `Request::scheduled`, which the caller advances after this returns.
-    ///
-    /// A token request's image encoding writes the encoder output of its next encoder block to
-    /// compute, `Request::num_encoded_inputs` in context order, named by its position in the
-    /// request's encoder-output table, and carries the image.
+    /// Appends request `id`'s image encoding call of `function` to `batch`: one media row writing
+    /// the encoder output of its next encoder block to compute (`Request::num_encoded_inputs`),
+    /// named by its position in the request's encoder-output table.
     ///
     /// Returns false and appends nothing when the request's state does not state the row: a
-    /// phase the request has no call of, or no slot on the batch's group.
+    /// function the request has no call of, or no slot on the batch's group.
     #[must_use]
-    pub(super) fn push_media_row(&self, batch: &mut Batch, id: RequestId, phase: Phase) -> bool {
+    pub(super) fn push_media_row(&self, batch: &mut Batch, id: RequestId, function: &str) -> bool {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
@@ -430,85 +421,16 @@ impl Scheduler {
         };
 
         let row = match &request.input {
-            proto::request::Request::Generation(input) => image_row(request, input, phase, slot),
-            proto::request::Request::Diffusion(input) => {
-                self.video_row(request, input, phase, slot)
-            }
+            proto::request::Request::Generation(input) => image_row(request, input, function, slot),
+            proto::request::Request::Diffusion(_) => None,
         };
         let Some(row) = row else {
             return false;
         };
 
-        // A text encoding reads its prompt as one row of token columns.
-        if let (Phase::TextEncode, proto::request::Request::Diffusion(input)) =
-            (phase, &request.input)
-            && push_prompt(&mut batch.columns, &input.prompt_token_ids).is_none()
-        {
-            return false;
-        }
         batch.requests.push(id);
         batch.media.push(row);
         true
-    }
-
-    /// The media row of a video request's next call of `phase` on slot `slot`.
-    fn video_row(
-        &self,
-        request: &Request,
-        input: &DiffusionRequest,
-        phase: Phase,
-        slot: u32,
-    ) -> Option<MediaRow> {
-        let index = request.scheduled[phase.index()];
-        // A video request's token-phase calls have no media row.
-        if matches!(
-            phase,
-            Phase::Prefill | Phase::Decode | Phase::Verify | Phase::Refill
-        ) {
-            return None;
-        }
-
-        // What the call reads and writes, and the media units it covers, are the request's
-        // rounds (`video.rs`): a decode round writes the splice tail of each unit it decodes and
-        // a round after the first reads the tail of the unit before its own.
-        let step = request.scheduled[Phase::Denoise.index()];
-        let steps = request.placement[Phase::Denoise.index()]
-            .and_then(|group| self.group(group))
-            .map_or(0, |group| request.denoise_steps(group));
-        let (named, read) = request.results(phase, index, &self.groups);
-
-        // A video call's row names no rank: every rank of the decoder group decodes the units of
-        // a round dealt to it, and the encode of a round reads its units wherever they lie in the
-        // process (SD §3.3).
-        let unit = request.round_units(phase, index, &self.groups).start;
-
-        // A muxing call hands over the encode round it follows; the last hands none.
-        let mux_rounds =
-            u32::from(phase == Phase::Mux && request.completed[Phase::VideoEncode.index()] > index);
-
-        Some(MediaRow {
-            request: request.id,
-            slot,
-            conditioning: input.conditioning.clone(),
-            // The reader decodes the condition media; no other call reads them.
-            media: if phase == Phase::MediaRead {
-                input.media.clone()
-            } else {
-                Vec::new()
-            },
-            step,
-            steps,
-            seed: input.sampling.seed,
-            width: input.sampling.width,
-            height: input.sampling.height,
-            frames: input.sampling.num_frames,
-            rounds: mux_rounds,
-            unit,
-            rank: None,
-            image: None,
-            results: named,
-            reads: read,
-        })
     }
 
     /// Completes a batch the step formed: stamps the generation it is assembled for, orders its
@@ -542,13 +464,52 @@ impl Scheduler {
     fn shape(&self, batch: &Batch) -> Option<Shape> {
         let columns = &batch.columns;
 
-        // A row is greedy at temperature zero; the rows that sample are those whose logits are
-        // read.
+        // A row qualifies for the pure-greedy bucket only when its temperature is zero and it
+        // needs no per-request logit shaping (penalties, logit bias, bans) or generated token
+        // logprobs. Any row needing shaping or logprobs routes to the sampled variant, which
+        // serves temperature 0.0 as a deterministic draw with full shaping and scoring.
+        let one_row_per_call = columns.rows.calls.len() == columns.rows();
         let greedy = |row: usize| {
-            columns
+            let base = row * PARAMETERS;
+            let temp = columns
                 .parameters
-                .get(row * PARAMETERS + TEMPERATURE as usize)
-                .is_none_or(|temperature| *temperature == 0.0)
+                .get(base + TEMPERATURE as usize)
+                .copied()
+                .unwrap_or(0.0);
+            if temp != 0.0 {
+                return false;
+            }
+            // Offsets 4, 5, 6: repetition, frequency, presence penalties (`proto::module::sampler`).
+            let rep = columns.parameters.get(base + 4).copied().unwrap_or(1.0);
+            let freq = columns.parameters.get(base + 5).copied().unwrap_or(0.0);
+            let pres = columns.parameters.get(base + 6).copied().unwrap_or(0.0);
+            if rep != 1.0 || freq != 0.0 || pres != 0.0 {
+                return false;
+            }
+            if columns.biased.get(row).copied().unwrap_or(false) {
+                return false;
+            }
+            if columns.banned.get(row).is_some_and(|b| !b.is_empty()) {
+                return false;
+            }
+            let owner = if one_row_per_call {
+                Some(row)
+            } else {
+                columns
+                    .rows
+                    .calls
+                    .iter()
+                    .position(|call| call.rows.contains(&(row as u32)))
+            };
+            if owner
+                .and_then(|idx| batch.requests.get(idx))
+                .and_then(|id| self.requests.get(id))
+                .and_then(Request::generation)
+                .is_some_and(|input| input.sampling.generated_logprobs_requested())
+            {
+                return false;
+            }
+            true
         };
         let sampling: Vec<usize> = (0..columns.rows())
             .filter(|row| {
@@ -563,44 +524,35 @@ impl Scheduler {
         let greedy_endings = sampling.iter().all(|row| greedy(*row));
         let greedy_rows = (0..columns.rows()).all(greedy);
 
-        let variant = match batch.phase {
-            Phase::Prefill | Phase::Refill if scores => Variant::PrefillScored,
-            Phase::Prefill | Phase::Refill if sampling.is_empty() => Variant::PrefillWrite,
-            Phase::Prefill | Phase::Refill if greedy_endings => Variant::PrefillGreedy,
-            Phase::Prefill | Phase::Refill => Variant::PrefillOutput,
-            Phase::Decode if greedy_rows => Variant::DecodeGreedy,
-            Phase::Decode => Variant::DecodeSampled,
-            Phase::Verify if greedy_rows => Variant::VerifyGreedy,
-            Phase::Verify => Variant::VerifySampled,
-            // A media phase is served by its one variant.
-            phase => *variants(phase).first()?,
+        let (function, mode) = match batch.function.as_ref() {
+            "prefill" | "refill" if scores => (Cow::Borrowed("prefill"), StepMode::PREFILL_SCORED),
+            "prefill" | "refill" if sampling.is_empty() => {
+                (Cow::Borrowed("prefill"), StepMode::PREFILL_WRITE)
+            }
+            "prefill" | "refill" if greedy_endings => {
+                (Cow::Borrowed("prefill"), StepMode::PREFILL_GREEDY)
+            }
+            "prefill" | "refill" => (Cow::Borrowed("prefill"), StepMode::PREFILL_OUTPUT),
+            "decode" if greedy_rows => (Cow::Borrowed("decode"), StepMode::DECODE_GREEDY),
+            "decode" => (Cow::Borrowed("decode"), StepMode::DECODE_SAMPLED),
+            "verify" if greedy_rows => (Cow::Borrowed("verify"), StepMode::VERIFY_GREEDY),
+            "verify" => (Cow::Borrowed("verify"), StepMode::VERIFY_SAMPLED),
+            "encode_image" | "encode_latent" => (Cow::Borrowed("encode_image"), StepMode::HOST),
+            _ => return None,
         };
 
-        let first = batch
-            .requests
-            .first()
-            .and_then(|id| self.requests.get(id))
-            .map(|request| &request.input);
-        let extent = match first {
-            Some(proto::request::Request::Diffusion(input)) if variant.media() => Extent::Request {
-                frames: input.sampling.num_frames,
-                width: input.sampling.width,
-                height: input.sampling.height,
-                text_rows: u32::try_from(input.prompt_token_ids.len()).ok()?,
-                condition_rows: input.sampling.condition_rows,
-            },
-            _ => Extent::None,
-        };
-        let rows = if variant.media() {
+        let is_media = !is_token_function(&function);
+        let rows = if is_media {
             batch.media.len()
         } else {
             columns.rows()
         };
         Some(Shape {
+            function,
+            mode,
             rows: u32::try_from(rows).ok()?,
             tokens: u32::try_from(columns.tokens()).ok()?,
-            variant,
-            extent,
+            extent: Extent::None,
         })
     }
 }
@@ -775,7 +727,7 @@ fn lookahead(request: &Request, end: u32, bos: u32) -> Option<u32> {
 fn image_row(
     request: &Request,
     input: &GenerationRequest,
-    phase: Phase,
+    function: &str,
     slot: u32,
 ) -> Option<MediaRow> {
     let block = request.num_encoded_inputs as usize;
@@ -786,10 +738,10 @@ fn image_row(
         .flat_map(|image| image.encoders.iter().map(move |encoder| (image, encoder)))
         .nth(block)?;
     let encodes = match encoder.encoder {
-        ImageEncoder::Vision => Phase::VisionEncode,
-        ImageEncoder::Latent => Phase::LatentEncode,
+        ImageEncoder::Vision => "encode_image",
+        ImageEncoder::Latent => "encode_latent",
     };
-    if phase != encodes {
+    if function != encodes {
         return None;
     }
     let output = u32::try_from(block).ok()?;
@@ -814,26 +766,19 @@ fn image_row(
     })
 }
 
-/// Appends a text encoding's prompt to `columns`: one row of its tokens from rotary position 0,
-/// whose last token's hidden state is read. `None`, appending nothing, for a prompt the columns
-/// cannot count.
-fn push_prompt(columns: &mut Columns, prompt: &[u32]) -> Option<()> {
-    let ids = prompt
-        .iter()
-        .map(|token| i32::try_from(*token).ok())
-        .collect::<Option<Vec<_>>>()?;
-    let length = i32::try_from(prompt.len()).ok()?;
-    let end = i32::try_from(columns.input_ids.len() + prompt.len()).ok()?;
-
-    if columns.rows.query_offsets.is_empty() {
-        columns.rows.query_offsets.push(0);
+/// Borrows static storage for canonical function names to keep hot-path batch assembly allocation-free.
+fn static_function(function: &str) -> Cow<'static, str> {
+    match function {
+        "prefill" => Cow::Borrowed("prefill"),
+        "decode" => Cow::Borrowed("decode"),
+        "verify" => Cow::Borrowed("verify"),
+        "refill" => Cow::Borrowed("refill"),
+        "encode_image" => Cow::Borrowed("encode_image"),
+        "encode_latent" => Cow::Borrowed("encode_latent"),
+        "draft" => Cow::Borrowed("draft"),
+        "expert_join" => Cow::Borrowed("expert_join"),
+        other => Cow::Owned(other.to_owned()),
     }
-    columns.input_ids.extend(ids);
-    columns.rows.positions.extend(0..length);
-    columns.rows.seq_lens.push(length);
-    columns.rows.query_offsets.push(end);
-    columns.rows.logits_rows.push(end - 1);
-    Some(())
 }
 
 /// The token request a request is, if it is one.
@@ -895,7 +840,7 @@ fn state_block(capacity: &Capacity) -> Option<u32> {
     capacity
         .cache_groups
         .iter()
-        .find(|(kind, _)| kind.is_state())
+        .find(|(kind, _)| kind.is_overwrite())
         .map(|&(_, block)| block)
         .filter(|block| *block > 0)
 }

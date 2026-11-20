@@ -1,0 +1,2157 @@
+//! Sessions, regions and epochs: what `Open` and `Close` on the Storage
+//! Server's socket, the loss of an engine and the end of an update's trial
+//! do to the buffer pool.
+
+use vstd::prelude::*;
+
+use crate::key::Key;
+use crate::storage::{GROUPS, GroupId, Medium, Open, Segment, Segments};
+
+#[cfg(verus_keep_ghost)]
+use super::region::{lemma_full_outside_covers_span, runs_wf};
+use super::region::Region;
+use super::util::{
+    checked_add_u32, clone_class, clone_segments, contains_u8,
+    div_ceil_u64, insert_range, medium_eq, memory_desc_eq, push_u64, remove_range, sat_add_u32,
+    sat_sub_u32, sat_sub_usize, segment_eq, sort_task_keys, str_eq, versions_agree,
+};
+use super::{BufferPool, Class, ClientId, Deferred, Group, Memories, Validity};
+
+verus! {
+
+/// The most regions a pool numbers at once: a run names its region by a byte (§11), and a
+/// region's number is reused once the region is closed (every session that named it ended).
+const REGIONS: usize = 255;
+
+/// How a region numbers the units of its memory space: the space, the
+/// bytes of a unit, and the first unit it may allocate with the limit of
+/// its numbering.
+type Numbering = (u8, u64, (u32, u32));
+
+/// The memories a layout states, each a bit of a block's validity.
+fn stated_memories(open: &Open) -> Vec<(String, Option<u32>)> {
+    let mut stated: Vec<(String, Option<u32>)> = Vec::new();
+    let mut gi: usize = 0;
+    while gi < open.groups.len()
+        invariant
+            0 <= gi <= open.groups@.len(),
+        decreases open.groups@.len() - gi,
+    {
+        let item = (open.groups[gi].memory.as_str().to_owned(), None);
+        if !contains_memory_desc(stated.as_slice(), &item) {
+            stated.push(item);
+        }
+        gi = gi + 1;
+    }
+    let mut ri: usize = 0;
+    while ri < open.regions.len()
+        invariant
+            0 <= ri <= open.regions@.len(),
+        decreases open.regions@.len() - ri,
+    {
+        if open.regions[ri].memory.as_str().len() > 0 {
+            let item = (open.regions[ri].memory.as_str().to_owned(), None);
+            if !contains_memory_desc(stated.as_slice(), &item) {
+                stated.push(item);
+            }
+        }
+        ri = ri + 1;
+    }
+    let mut gj: usize = 0;
+    while gj < open.groups.len()
+        invariant
+            0 <= gj <= open.groups@.len(),
+        decreases open.groups@.len() - gj,
+    {
+        let parts = &open.groups[gj].parts;
+        let mut pi: usize = 0;
+        while pi < parts.len()
+            invariant
+                0 <= pi <= parts@.len(),
+            decreases parts@.len() - pi,
+        {
+            let plist = &parts[pi];
+            let mut pj: usize = 0;
+            while pj < plist.len()
+                invariant
+                    0 <= pj <= plist@.len(),
+                decreases plist@.len() - pj,
+            {
+                let item = (plist[pj].0.as_str().to_owned(), Some(plist[pj].1));
+                if !contains_memory_desc(stated.as_slice(), &item) {
+                    stated.push(item);
+                }
+                pj = pj + 1;
+            }
+            pi = pi + 1;
+        }
+        gj = gj + 1;
+    }
+    stated
+}
+
+fn contains_memory_desc(list: &[(String, Option<u32>)], target: &(String, Option<u32>)) -> bool {
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant
+            0 <= i <= list@.len(),
+        decreases list@.len() - i,
+    {
+        if memory_desc_eq(&list[i], target) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn contains_str(list: &[String], target: &str) -> bool {
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant
+            0 <= i <= list@.len(),
+        decreases list@.len() - i,
+    {
+        if str_eq(list[i].as_str(), target) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn format_segment_name(segment: Segment) -> String {
+    let mut name = "segment ".to_owned();
+    push_u64(&mut name, segment.epoch);
+    name.push('/');
+    push_u64(&mut name, segment.ordinal as u64);
+    name
+}
+
+impl BufferPool {
+    /// Adds a range of a memory space to its free ranges.
+    pub fn grant(&mut self, space: u8, offset: u64, bytes: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if bytes > u64::MAX - offset {
+            return;
+        }
+        self.ensure_quota_space(space);
+        self.grant_in_space(space as usize, offset, bytes);
+    }
+
+    /// Ensures `self.quota.len() > space as usize`, preserving `inv()`.
+    pub(crate) fn ensure_quota_space(&mut self, space: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            (space as usize) < final(self).quota@.len(),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).blocks@ == old(self).blocks@,
+            final(self).cache@ == old(self).cache@,
+            final(self).memories@ == old(self).memories@,
+            final(self).groups@ == old(self).groups@,
+    {
+        while self.quota.len() <= space as usize
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.blocks@ == old(self).blocks@,
+                self.cache@ == old(self).cache@,
+                self.memories@ == old(self).memories@,
+                self.groups@ == old(self).groups@,
+            decreases (space as int) + 1 - self.quota@.len(),
+        {
+            let empty: Vec<(u64, u64)> = Vec::new();
+            self.quota.push(empty);
+        }
+    }
+
+    /// Inserts `[offset, offset + bytes)` into `self.quota[idx]`, preserving `inv()`.
+    pub(crate) fn grant_in_space(&mut self, idx: usize, offset: u64, bytes: u64)
+        requires
+            old(self).inv(),
+            idx < old(self).quota@.len(),
+            offset as int + bytes as int <= u64::MAX as int,
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).blocks@ == old(self).blocks@,
+            final(self).cache@ == old(self).cache@,
+            final(self).memories@ == old(self).memories@,
+            final(self).groups@ == old(self).groups@,
+            final(self).quota@.len() == old(self).quota@.len(),
+    {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        self.quota.set_and_swap(idx, &mut ranges);
+        insert_range(&mut ranges, offset, bytes);
+        self.quota.set_and_swap(idx, &mut ranges);
+    }
+
+    /// Takes a range out of a memory space's free ranges.
+    pub fn withdraw(&mut self, space: u8, offset: u64, bytes: u64) -> (ok: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if bytes > u64::MAX - offset {
+            return false;
+        }
+        let idx = space as usize;
+        if idx >= self.quota.len() {
+            return false;
+        }
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        self.quota.set_and_swap(idx, &mut ranges);
+        let ok = remove_range(&mut ranges, offset, bytes);
+        self.quota.set_and_swap(idx, &mut ranges);
+        ok
+    }
+
+    /// The bytes of the units of a segment that a region numbered as `numbering` allocates from.
+    fn segment_bytes(numbering: Numbering, first: u32, units: u32) -> (res: Option<(u64, u64)>)
+        ensures
+            match res {
+                Some((off, len)) => off as int + len as int <= u64::MAX as int,
+                None => true,
+            },
+    {
+        let (_, unit_bytes, (reserved, limit)) = numbering;
+        let from = if first > reserved { first } else { reserved };
+        let sum = sat_add_u32(first, units);
+        let to = if sum < limit { sum } else { limit };
+        if from >= to {
+            return None;
+        }
+        if unit_bytes == 0 {
+            return Some((0, 0));
+        }
+        let offset = match super::util::checked_mul_u64(from as u64, unit_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        let bytes = match super::util::checked_mul_u64((to - from) as u64, unit_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        if bytes > u64::MAX - offset {
+            return None;
+        }
+        Some((offset, bytes))
+    }
+
+    /// Why a segment cannot join its memory space's table and free ranges, if it cannot.
+    fn ungrantable(&self, numbering: Numbering, stated: (Segment, u32, u32)) -> Option<String>
+        requires
+            self.inv(),
+    {
+        let (space, _, (_, limit)) = numbering;
+        let (segment, first, units) = stated;
+        let name = format_segment_name(segment);
+        let end = match checked_add_u32(first, units) {
+            Some(e) if units > 0 && e <= limit => e,
+            _ => {
+                let mut msg = name;
+                msg.push_str(" of ");
+                push_u64(&mut msg, units as u64);
+                msg.push_str(" units from ");
+                push_u64(&mut msg, first as u64);
+                msg.push_str(" lies past a numbering of ");
+                push_u64(&mut msg, limit as u64);
+                return Some(msg);
+            }
+        };
+        if (space as usize) < self.segments.len() {
+            let table = &self.segments[space as usize];
+            let mut i: usize = 0;
+            while i < table.len()
+                invariant
+                    0 <= i <= table@.len(),
+                decreases table@.len() - i,
+            {
+                let (other, from, count) = table[i];
+                let other_end = sat_add_u32(from, count);
+                if segment_eq(other, segment) || (from < end && first < other_end) {
+                    let mut msg = name;
+                    msg.push_str(" or one of its units is in the table");
+                    return Some(msg);
+                }
+                i = i + 1;
+            }
+        }
+
+        let (offset, bytes) = match Self::segment_bytes(numbering, first, units) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        let seg_end = offset + bytes;
+        let mut free = false;
+        if (space as usize) < self.quota.len() {
+            let quota = &self.quota[space as usize];
+            let mut qi: usize = 0;
+            while qi < quota.len()
+                invariant
+                    self.inv(),
+                    (space as usize) < self.quota@.len(),
+                    0 <= qi <= quota@.len(),
+                decreases quota@.len() - qi,
+            {
+                let (start, length) = quota[qi];
+                if start < seg_end && offset < super::util::sat_add_u64(start, length) {
+                    free = true;
+                    break;
+                }
+                qi = qi + 1;
+            }
+        }
+        let mut held = false;
+        let mut ri: usize = 0;
+        while ri < self.regions.len() && !held
+            invariant
+                self.inv(),
+                0 <= ri <= self.regions@.len(),
+            decreases self.regions@.len() - ri,
+        {
+            if self.regions[ri].space == space {
+                let ub = self.regions[ri].unit_bytes;
+                if ub > 0 {
+                    let from_u = offset / ub;
+                    let to_u = div_ceil_u64(seg_end, ub);
+                    let from_u32 = if from_u > u32::MAX as u64 {
+                        u32::MAX
+                    } else {
+                        from_u as u32
+                    };
+                    let to_u32 = if to_u > u32::MAX as u64 {
+                        u32::MAX
+                    } else {
+                        to_u as u32
+                    };
+                    if !self.regions[ri].outside_holds(from_u32, to_u32) {
+                        held = true;
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+        if free || held {
+            let mut msg = "a unit of ".to_owned();
+            msg.push_str(name.as_str());
+            msg.push_str(" is free or in a region");
+            Some(msg)
+        } else {
+            None
+        }
+    }
+
+    /// Enters a segment into its memory space's table and free ranges.
+    fn enter_segment(&mut self, numbering: Numbering, stated: (Segment, u32, u32))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let (space, _, _) = numbering;
+        let (_, first, units) = stated;
+        if let Some((offset, bytes)) = Self::segment_bytes(numbering, first, units) {
+            self.grant(space, offset, bytes);
+        }
+        while self.segments.len() <= space as usize
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+            decreases (space as int) + 1 - self.segments@.len(),
+        {
+            self.segments.push(Vec::new());
+        }
+        let table = &mut self.segments[space as usize];
+        let mut at: usize = 0;
+        while at < table.len() && table[at].1 < first
+            invariant
+                0 <= at <= table@.len(),
+            decreases table@.len() - at,
+        {
+            at = at + 1;
+        }
+        table.insert(at, stated);
+    }
+
+    /// How a region numbers its units.
+    fn numbering(&self, region: u8) -> (res: Option<Numbering>)
+        requires
+            self.inv(),
+        ensures
+            res.is_some() ==> (region as usize) < self.regions@.len(),
+    {
+        if (region as usize) >= self.regions.len() {
+            return None;
+        }
+        let found = &self.regions[region as usize];
+        Some((found.space, found.unit_bytes, found.span()))
+    }
+
+    /// Grants a segment to device region `region`.
+    pub fn grant_segment(
+        &mut self,
+        region: u8,
+        segment: Segment,
+        first: u32,
+        units: u32,
+    ) -> (res: Result<(), String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let numbering = match self.numbering(region) {
+            Some(n) if medium_eq(self.regions[region as usize].tier, Medium::Device) => n,
+            _ => {
+                let mut msg = "region ".to_owned();
+                push_u64(&mut msg, region as u64);
+                msg.push_str(" is no device region");
+                return Err(msg);
+            }
+        };
+        let stated = (segment, first, units);
+        if let Some(refusal) = self.ungrantable(numbering, stated) {
+            return Err(refusal);
+        }
+        self.enter_segment(numbering, stated);
+        Ok(())
+    }
+
+    /// Withdraws a segment from the memory space of `region`.
+    pub fn withdraw_segment(&mut self, region: u8, segment: Segment) -> (res: Result<(), String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let numbering = match self.numbering(region) {
+            Some(n) => n,
+            None => {
+                let mut msg = "no region ".to_owned();
+                push_u64(&mut msg, region as u64);
+                return Err(msg);
+            }
+        };
+        let space = numbering.0 as usize;
+        let name = format_segment_name(segment);
+        let mut at: Option<usize> = None;
+        if space < self.segments.len() {
+            let table = &self.segments[space];
+            let mut i: usize = 0;
+            while i < table.len()
+                invariant
+                    0 <= i <= table@.len(),
+                decreases table@.len() - i,
+            {
+                if segment_eq(table[i].0, segment) {
+                    at = Some(i);
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        let pos = match at {
+            Some(p) if space < self.segments.len() && p < self.segments[space].len() => p,
+            _ => {
+                let mut msg = name;
+                msg.push_str(" is not in the table");
+                return Err(msg);
+            }
+        };
+        let (_, first, units) = self.segments[space][pos];
+        if let Some((offset, bytes)) = Self::segment_bytes(numbering, first, units) {
+            if !self.withdraw(numbering.0, offset, bytes) {
+                let mut msg = "a unit of ".to_owned();
+                msg.push_str(name.as_str());
+                msg.push_str(" is in a region");
+                return Err(msg);
+            }
+        }
+        if space < self.segments.len() && pos < self.segments[space].len() {
+            let mut segs: Segments = Vec::new();
+            self.segments.set_and_swap(space, &mut segs);
+            let _ = segs.remove(pos);
+            self.segments.set_and_swap(space, &mut segs);
+        }
+        Ok(())
+    }
+
+    /// The segment table of the memory space of a region.
+    pub fn segments_of(&self, region: u8) -> Segments
+        requires
+            self.inv(),
+    {
+        match self.numbering(region) {
+            Some((space, _, _)) if (space as usize) < self.segments.len() => {
+                clone_segments(&self.segments[space as usize])
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The limit of the numbering of a region.
+    pub fn limit_of(&self, region: u8) -> u32
+        requires
+            self.inv(),
+    {
+        match self.numbering(region) {
+            Some((_, _, (_, limit))) => limit,
+            None => 0,
+        }
+    }
+
+    /// The limit of the numbering a layout's region `stated` is opened with.
+    fn stated_limit(&self, stated: &crate::storage::Region) -> u32
+        requires
+            self.inv(),
+    {
+        let mut i: usize = 0;
+        while i < self.regions.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.regions@.len(),
+            decreases self.regions@.len() - i,
+        {
+            if str_eq(self.regions[i].name.as_str(), stated.name.as_str()) {
+                return self.regions[i].span().1;
+            }
+            i = i + 1;
+        }
+        stated.limit
+    }
+
+    /// The number of the region stated under `name`.
+    pub fn region_number(&self, name: &str) -> (res: Option<u8>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(n) => (n as usize) < self.num_regions_spec(),
+                None => true,
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.regions.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.regions@.len(),
+            decreases self.regions@.len() - i,
+        {
+            if str_eq(self.regions[i].name.as_str(), name) {
+                return Some(i as u8);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Opens a region named `name` of `limit` units over a memory space.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_region(
+        &mut self,
+        name: &str,
+        tier: Medium,
+        space: u8,
+        bytes: (u64, u64),
+        reserved: u32,
+        units: u32,
+        limit: u32,
+    ) -> (id: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() >= old(self).num_regions_spec(),
+    {
+        self.open_region_with(name, tier, space, bytes, reserved, units, limit, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_region_with(
+        &mut self,
+        name: &str,
+        tier: Medium,
+        space: u8,
+        (unit_bytes, part_bytes): (u64, u64),
+        reserved: u32,
+        units: u32,
+        limit: u32,
+        memory: Option<u8>,
+    ) -> (id: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() >= old(self).regions@.len(),
+    {
+        // A closed region with zero held units leaves its number to a new one.
+        let mut reused: Option<usize> = None;
+        let mut idx: usize = 0;
+        while idx < self.regions.len()
+            invariant_except_break
+                reused.is_none(),
+            invariant
+                self.inv(),
+                0 <= idx <= self.regions@.len(),
+            ensures
+                match reused {
+                    Some(r) => r < self.regions@.len()
+                        && self.regions@[r as int].closed_spec()
+                        && self.regions@[r as int].units_spec() == 0,
+                    None => true,
+                },
+            decreases self.regions@.len() - idx,
+        {
+            if self.regions[idx].is_closed() && self.regions[idx].units() == 0 {
+                reused = Some(idx);
+                break;
+            }
+            idx = idx + 1;
+        }
+        let target_idx: usize = match reused {
+            Some(r) => r,
+            None => {
+                if self.regions.len() >= REGIONS {
+                    return (REGIONS - 1) as u8;
+                }
+                self.regions.len()
+            }
+        };
+        let id = target_idx as u8;
+        let safe_reserved = if reserved <= limit { reserved } else { limit };
+        let mut region = Region::new(
+            id,
+            name,
+            tier,
+            space,
+            (unit_bytes, part_bytes),
+            safe_reserved,
+            0,
+            limit,
+            memory,
+        );
+        if (space as usize) < self.quota.len()
+            && (unit_bytes == 0 || (limit as u64) <= u64::MAX / unit_bytes)
+        {
+            proof {
+                if unit_bytes > 0 {
+                    assert((limit as int) * (unit_bytes as int) <= u64::MAX as int) by (nonlinear_arith)
+                        requires
+                            unit_bytes > 0,
+                            (limit as u64) <= u64::MAX / unit_bytes;
+                }
+            }
+            let mut ranges: Vec<(u64, u64)> = Vec::new();
+            self.quota.set_and_swap(space as usize, &mut ranges);
+            let _ = region.grow_from_quota(units, &mut ranges);
+            self.quota.set_and_swap(space as usize, &mut ranges);
+        }
+
+        let ghost old_regions = self.regions@;
+        match reused {
+            Some(r) => {
+                proof {
+                    // Since `old_regions[r].units == 0`, its `outside` covers its entire span,
+                    // so NO live block in `self.blocks` holds any run in region `r`!
+                    let old_reg = old_regions[r as int];
+                    lemma_full_outside_covers_span(
+                        old_reg.outside_seq(),
+                        r as u8,
+                        old_reg.span_spec().0,
+                        old_reg.span_spec().1,
+                    );
+                    assert forall|bid: int, k: int|
+                        0 <= bid < self.blocks@.len()
+                            && self.blocks@[bid].is_some()
+                            && 0 <= k < self.blocks@[bid].unwrap().runs@.len()
+                        implies (#[trigger] self.blocks@[bid].unwrap().runs@[k]).region != r as u8
+                    by {
+                        let run = self.blocks@[bid].unwrap().runs@[k];
+                        if run.region == r as u8 {
+                            let u = run.first as int;
+                            assert(run.unit_set().contains(u));
+                            assert(old_reg.outside_set().contains(u));
+                            assert(!old_reg.outside_set().disjoint(run.unit_set()));
+                        }
+                    };
+                }
+                self.regions[r] = region;
+                proof {
+                    assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
+                        match #[trigger] self.blocks@[bid] {
+                            None => true,
+                            Some(b) => b.wf(self.regions@),
+                        }
+                    by {
+                        if let Some(b) = self.blocks@[bid] {
+                            assert forall|k: int| 0 <= k < b.runs@.len() implies {
+                                let run = #[trigger] b.runs@[k];
+                                &&& (run.region as int) < self.regions@.len()
+                                &&& run.wf(
+                                    run.region,
+                                    self.regions@[run.region as int].span_spec().0,
+                                    self.regions@[run.region as int].span_spec().1,
+                                )
+                                &&& self.regions@[run.region as int].free_set().disjoint(run.unit_set())
+                                &&& self.regions@[run.region as int].outside_set().disjoint(run.unit_set())
+                            } by {
+                                let run = b.runs@[k];
+                                assert(run.region != r as u8);
+                                assert(self.regions@[run.region as int] == old_regions[run.region as int]);
+                            };
+                        }
+                    };
+                }
+            }
+            None => {
+                self.regions.push(region);
+                proof {
+                    assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
+                        match #[trigger] self.blocks@[bid] {
+                            None => true,
+                            Some(b) => b.wf(self.regions@),
+                        }
+                    by {
+                        if let Some(b) = self.blocks@[bid] {
+                            assert forall|k: int| 0 <= k < b.runs@.len() implies {
+                                let run = #[trigger] b.runs@[k];
+                                &&& (run.region as int) < self.regions@.len()
+                                &&& run.wf(
+                                    run.region,
+                                    self.regions@[run.region as int].span_spec().0,
+                                    self.regions@[run.region as int].span_spec().1,
+                                )
+                                &&& self.regions@[run.region as int].free_set().disjoint(run.unit_set())
+                                &&& self.regions@[run.region as int].outside_set().disjoint(run.unit_set())
+                            } by {
+                                let run = b.runs@[k];
+                                assert((run.region as int) < old_regions.len());
+                                assert(self.regions@[run.region as int] == old_regions[run.region as int]);
+                            };
+                        }
+                    };
+                }
+            }
+        }
+        id
+    }
+
+    /// Closes a region that no session names any more: its copies leave
+    /// their entries and its memory returns to the quota.
+    pub fn close_region(&mut self, region: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if (region as usize) >= self.regions.len() {
+            return;
+        }
+        let mut cached: Vec<Key> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.cache.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.cache@.len(),
+            decreases self.cache@.len() - i,
+        {
+            if self.entry_copy_in_at(i, region).is_some() {
+                cached.push(self.cache[i].0);
+            }
+            i = i + 1;
+        }
+        let mut ci: usize = 0;
+        while ci < cached.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= ci <= cached@.len(),
+            decreases cached@.len() - ci,
+        {
+            let _ = self.evict_in(&cached[ci], region);
+            ci = ci + 1;
+        }
+        self.close_region_and_return_quota(region);
+        self.settle_counts();
+    }
+
+    /// Admits session `client` with layout `open`.
+    pub fn admit(&mut self, client: ClientId, open: &Open) -> (res: Result<Vec<(u8, u32)>, String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() >= old(self).num_regions_spec(),
+    {
+        if self.sessions_find(client).is_some() {
+            let mut msg = "session ".to_owned();
+            push_u64(&mut msg, client as u64);
+            msg.push_str(" is open");
+            return Err(msg);
+        }
+        if let Err(msg) = self.fits(open) {
+            return Err(msg);
+        }
+
+        // Reopen any closed region named again by this layout before allocating fresh numbers.
+        let mut ri: usize = 0;
+        while ri < open.regions.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() >= old(self).regions@.len(),
+                0 <= ri <= open.regions@.len(),
+            decreases open.regions@.len() - ri,
+        {
+            if let Some(num) = self.region_number(open.regions[ri].name.as_str()) {
+                self.region_reopen(num as usize);
+            }
+            ri = ri + 1;
+        }
+
+        let mut reserved = self.memories_in_use();
+        let named = self.named_by_sessions();
+        let mut numbers: Vec<u8> = Vec::with_capacity(open.regions.len());
+        let mut rj: usize = 0;
+        while rj < open.regions.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() >= old(self).regions@.len(),
+                0 <= rj <= open.regions@.len(),
+                numbers@.len() == rj,
+            decreases open.regions@.len() - rj,
+        {
+            let stated = &open.regions[rj];
+            let known = self.region_number(stated.name.as_str());
+            let space = match known {
+                Some(num) => self.regions[num as usize].space,
+                None => self.space(stated),
+            };
+            let limit = self.stated_limit(stated);
+            let numbering = (space, stated.unit_bytes, (stated.reserved, limit));
+            let ghost r_len = self.regions@.len();
+            let mut si: usize = 0;
+            while si < stated.segments.len()
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() >= r_len,
+                    r_len >= old(self).regions@.len(),
+                    0 <= si <= stated.segments@.len(),
+                decreases stated.segments@.len() - si,
+            {
+                let seg = stated.segments[si];
+                if !self.tabled(space, &seg) {
+                    self.enter_segment(numbering, seg);
+                }
+                si = si + 1;
+            }
+
+            if let Some(found_num) = known {
+                if !contains_u8(named.as_slice(), found_num) {
+                    let cur = self.regions[found_num as usize].units();
+                    let missing = sat_sub_u32(stated.units, cur);
+                    let _ = self.grow_region_from_quota(found_num, missing);
+                }
+                numbers.push(found_num);
+                rj = rj + 1;
+                continue;
+            }
+            let memory = if stated.memory.as_str().len() > 0 {
+                Some(self.number_memory((stated.memory.as_str().to_owned(), None), &mut reserved))
+            } else {
+                None
+            };
+            let number = self.open_region_with(
+                stated.name.as_str(),
+                stated.tier,
+                space,
+                (stated.unit_bytes, stated.part_bytes),
+                stated.reserved,
+                stated.units,
+                stated.limit,
+                memory,
+            );
+            numbers.push(number);
+            rj = rj + 1;
+        }
+
+        let mut classes: Vec<Class> = Vec::with_capacity(open.classes.len());
+        let mut ci: usize = 0;
+        while ci < open.classes.len()
+            invariant
+                0 <= ci <= open.classes@.len(),
+            decreases open.classes@.len() - ci,
+        {
+            let mut c = clone_class(&open.classes[ci]);
+            c.host = match c.host {
+                Some((reg_idx, u)) if (reg_idx as usize) < numbers.len() => {
+                    Some((numbers[reg_idx as usize], u))
+                }
+                other => other,
+            };
+            classes.push(c);
+            ci = ci + 1;
+        }
+
+        let mut groups: Vec<(GroupId, Group)> = Vec::with_capacity(open.groups.len());
+        let mut gi: usize = 0;
+        while gi < open.groups.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() >= old(self).regions@.len(),
+                0 <= gi <= open.groups@.len(),
+            decreases open.groups@.len() - gi,
+        {
+            let group = &open.groups[gi];
+            let memory =
+                self.number_memory((group.memory.as_str().to_owned(), None), &mut reserved);
+            let mut parts: Vec<Memories> = Vec::with_capacity(group.parts.len());
+            let mut pi: usize = 0;
+            while pi < group.parts.len()
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() >= old(self).regions@.len(),
+                    0 <= pi <= group.parts@.len(),
+                decreases group.parts@.len() - pi,
+            {
+                let mut set = Memories::NONE;
+                let plist = &group.parts[pi];
+                let mut pj: usize = 0;
+                while pj < plist.len()
+                    invariant
+                        self.inv(),
+                        self.now == old(self).now,
+                        self.regions@.len() >= old(self).regions@.len(),
+                        0 <= pj <= plist@.len(),
+                    decreases plist@.len() - pj,
+                {
+                    let bit = self.number_memory(
+                        (plist[pj].0.as_str().to_owned(), Some(plist[pj].1)),
+                        &mut reserved,
+                    );
+                    set = set.union(Memories::one(bit));
+                    pj = pj + 1;
+                }
+                parts.push(set);
+                pi = pi + 1;
+            }
+            let slots_num = if (group.slots as usize) < numbers.len() {
+                numbers[group.slots as usize]
+            } else {
+                0
+            };
+            let reg_lists = Self::remap_region_lists(&group.regions, numbers.as_slice());
+            let rec_lists = Self::remap_region_lists(&group.receives, numbers.as_slice());
+            let found = Group::new(memory, slots_num, reg_lists)
+                .with_receives(rec_lists)
+                .with_parts(parts);
+            groups.push((group.id, found));
+            gi = gi + 1;
+        }
+        self.open(client, open.epoch, open.trial, (classes, open.trajectory), groups);
+
+        let mut out: Vec<(u8, u32)> = Vec::with_capacity(numbers.len());
+        let mut oi: usize = 0;
+        while oi < numbers.len()
+            invariant
+                self.inv(),
+                0 <= oi <= numbers@.len(),
+            decreases numbers@.len() - oi,
+        {
+            let num = numbers[oi];
+            let u = if (num as usize) < self.regions.len() {
+                self.regions[num as usize].units()
+            } else {
+                0
+            };
+            out.push((num, u));
+            oi = oi + 1;
+        }
+        Ok(out)
+    }
+
+    fn remap_region_lists(lists: &Vec<Vec<u8>>, numbers: &[u8]) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(lists.len());
+        let mut i: usize = 0;
+        while i < lists.len()
+            invariant
+                0 <= i <= lists@.len(),
+            decreases lists@.len() - i,
+        {
+            let inner = &lists[i];
+            let mut row: Vec<u8> = Vec::with_capacity(inner.len());
+            let mut j: usize = 0;
+            while j < inner.len()
+                invariant
+                    0 <= j <= inner@.len(),
+                decreases inner@.len() - j,
+            {
+                let idx = inner[j] as usize;
+                let num = if idx < numbers.len() { numbers[idx] } else { 0 };
+                row.push(num);
+                j = j + 1;
+            }
+            out.push(row);
+            i = i + 1;
+        }
+        out
+    }
+
+    /// The number of the memory space a region of a layout states.
+    fn space(&mut self, stated: &crate::storage::Region) -> (sp: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut i: usize = 0;
+        while i < self.spaces.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.spaces@.len(),
+            decreases self.spaces@.len() - i,
+        {
+            if str_eq(self.spaces[i].as_str(), stated.space.as_str()) {
+                return i as u8;
+            }
+            i = i + 1;
+        }
+        self.spaces.push(stated.space.as_str().to_owned());
+        let space = (self.spaces.len() - 1) as u8;
+        self.ensure_quota_space(space);
+        if stated.segments.len() > 0 {
+            return space;
+        }
+        let end = if medium_eq(stated.tier, Medium::Host) {
+            stated.limit
+        } else {
+            sat_add_u32(stated.reserved, stated.units)
+        };
+        if end > stated.reserved {
+            if let (Some(first), Some(bytes)) = (
+                super::util::checked_mul_u64(stated.reserved as u64, stated.unit_bytes),
+                super::util::checked_mul_u64((end - stated.reserved) as u64, stated.unit_bytes),
+            ) {
+                if bytes > 0 {
+                    self.grant(space, first, bytes);
+                }
+            }
+        }
+        space
+    }
+
+    /// Numbers a memory name into `self.memories`, reusing an unused bit when possible.
+    pub(crate) fn number_memory(
+        &mut self,
+        memory: (String, Option<u32>),
+        reserved: &mut Memories,
+    ) -> (bit: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut found: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < self.memories.len()
+            invariant_except_break
+                found.is_none(),
+            invariant
+                self.inv(),
+                0 <= i <= self.memories@.len(),
+            ensures
+                match found {
+                    Some(n) => n < self.memories@.len(),
+                    None => true,
+                },
+            decreases self.memories@.len() - i,
+        {
+            if memory_desc_eq(&self.memories[i], &memory) {
+                found = Some(i);
+                break;
+            }
+            i = i + 1;
+        }
+        let number: usize = match found {
+            Some(n) => n,
+            None => {
+                let mut free_idx: Option<usize> = None;
+                let mut j: usize = 0;
+                while j < self.memories.len()
+                    invariant_except_break
+                        free_idx.is_none(),
+                    invariant
+                        self.inv(),
+                        0 <= j <= self.memories@.len(),
+                    ensures
+                        match free_idx {
+                            Some(n) => n < self.memories@.len(),
+                            None => true,
+                        },
+                    decreases self.memories@.len() - j,
+                {
+                    if !reserved.meets(Memories::one(j as u8)) {
+                        free_idx = Some(j);
+                        break;
+                    }
+                    j = j + 1;
+                }
+                match free_idx {
+                    Some(n) => {
+                        self.memories.set(n, memory);
+                        n
+                    }
+                    None => {
+                        if self.memories.len() < Memories::CAPACITY {
+                            self.memories.push(memory);
+                            self.memories.len() - 1
+                        } else {
+                            Memories::CAPACITY - 1
+                        }
+                    }
+                }
+            }
+        };
+        let bit = number as u8;
+        *reserved = reserved.union(Memories::one(bit));
+        bit
+    }
+
+    /// The memories currently in use across groups, regions, live blocks, and copies.
+    pub(crate) fn memories_in_use(&self) -> Memories
+        requires
+            self.inv(),
+    {
+        let mut acc = Memories::NONE;
+        let mut gi: usize = 0;
+        while gi < self.groups.len()
+            invariant
+                0 <= gi <= self.groups@.len(),
+            decreases self.groups@.len() - gi,
+        {
+            let grp = &self.groups[gi].1;
+            acc = acc.union(Memories::one(grp.memory));
+            let mut pi: usize = 0;
+            while pi < grp.parts.len()
+                invariant
+                    0 <= pi <= grp.parts@.len(),
+                decreases grp.parts@.len() - pi,
+            {
+                acc = acc.union(grp.parts[pi]);
+                pi = pi + 1;
+            }
+            gi = gi + 1;
+        }
+        let mut ri: usize = 0;
+        while ri < self.regions.len()
+            invariant
+                self.inv(),
+                0 <= ri <= self.regions@.len(),
+            decreases self.regions@.len() - ri,
+        {
+            if let Some(m) = self.regions[ri].memory() {
+                acc = acc.union(Memories::one(m));
+            }
+            ri = ri + 1;
+        }
+        let mut bi: usize = 0;
+        while bi < self.blocks.len()
+            invariant
+                0 <= bi <= self.blocks@.len(),
+            decreases self.blocks@.len() - bi,
+        {
+            if let Some(ref b) = self.blocks[bi] {
+                if let Some(m) = b.valid.memories() {
+                    acc = acc.union(m);
+                }
+            }
+            bi = bi + 1;
+        }
+        let mut ci: usize = 0;
+        while ci < self.copies.len()
+            invariant
+                0 <= ci <= self.copies@.len(),
+            decreases self.copies@.len() - ci,
+        {
+            let list = &self.copies[ci].1;
+            let mut cj: usize = 0;
+            while cj < list.len()
+                invariant
+                    0 <= cj <= list@.len(),
+                decreases list@.len() - cj,
+            {
+                acc = acc.union(list[cj].memory);
+                cj = cj + 1;
+            }
+            ci = ci + 1;
+        }
+        acc
+    }
+
+    /// Whether a memory space's table holds a segment as stated.
+    fn tabled(&self, space: u8, stated: &(Segment, u32, u32)) -> bool {
+        if (space as usize) >= self.segments.len() {
+            return false;
+        }
+        let table = &self.segments[space as usize];
+        let mut i: usize = 0;
+        while i < table.len()
+            invariant
+                0 <= i <= table@.len(),
+            decreases table@.len() - i,
+        {
+            if segment_eq(table[i].0, stated.0)
+                && table[i].1 == stated.1
+                && table[i].2 == stated.2
+            {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Validates all segments stated in `open`.
+    fn segments_fit(&self, open: &Open) -> Result<(), String>
+        requires
+            self.inv(),
+    {
+        let mut stated: Vec<(String, (Segment, u32, u32))> = Vec::new();
+        let mut ri: usize = 0;
+        while ri < open.regions.len()
+            invariant
+                self.inv(),
+                0 <= ri <= open.regions@.len(),
+            decreases open.regions@.len() - ri,
+        {
+            let region = &open.regions[ri];
+            if region.segments.len() > 0 && !medium_eq(region.tier, Medium::Device) {
+                let mut msg = "region ".to_owned();
+                msg.push_str(region.name.as_str());
+                msg.push_str(" states segments off the device");
+                return Err(msg);
+            }
+            let mut space_opt: Option<u8> = None;
+            let mut si: usize = 0;
+            while si < self.spaces.len()
+                invariant
+                    0 <= si <= self.spaces@.len(),
+                decreases self.spaces@.len() - si,
+            {
+                if str_eq(self.spaces[si].as_str(), region.space.as_str()) {
+                    space_opt = Some(si as u8);
+                    break;
+                }
+                si = si + 1;
+            }
+            let limit = self.stated_limit(region);
+            let mut sj: usize = 0;
+            while sj < region.segments.len()
+                invariant
+                    self.inv(),
+                    0 <= sj <= region.segments@.len(),
+                decreases region.segments@.len() - sj,
+            {
+                let seg = region.segments[sj];
+                let (identity, first, units) = seg;
+                let end = match checked_add_u32(first, units) {
+                    Some(e) if units > 0 && e <= limit => e,
+                    _ => {
+                        let mut msg = "region ".to_owned();
+                        msg.push_str(region.name.as_str());
+                        msg.push_str(" states segment ");
+                        push_u64(&mut msg, identity.epoch);
+                        msg.push('/');
+                        push_u64(&mut msg, identity.ordinal as u64);
+                        msg.push_str(" past its numbering");
+                        return Err(msg);
+                    }
+                };
+                let mut clash = false;
+                let mut ti: usize = 0;
+                while ti < stated.len()
+                    invariant
+                        0 <= ti <= stated@.len(),
+                    decreases stated@.len() - ti,
+                {
+                    let (ref of_space, (other, from, count)) = stated[ti];
+                    let same_seg = segment_eq(other, identity) && from == first && count == units;
+                    let from_end = sat_add_u32(from, count);
+                    if str_eq(of_space.as_str(), region.space.as_str())
+                        && (segment_eq(other, identity) || (from < end && first < from_end))
+                        && !same_seg
+                    {
+                        clash = true;
+                        break;
+                    }
+                    ti = ti + 1;
+                }
+                if clash {
+                    let mut msg = "segment ".to_owned();
+                    push_u64(&mut msg, identity.epoch);
+                    msg.push('/');
+                    push_u64(&mut msg, identity.ordinal as u64);
+                    msg.push_str(" of ");
+                    msg.push_str(region.space.as_str());
+                    msg.push_str(" is stated twice, or shares a unit with another");
+                    return Err(msg);
+                }
+                stated.push((region.space.as_str().to_owned(), seg));
+
+                if let Some(sp) = space_opt {
+                    if !self.tabled(sp, &seg) {
+                        let numbering = (sp, region.unit_bytes, (region.reserved, limit));
+                        if let Some(refusal) = self.ungrantable(numbering, seg) {
+                            let mut msg = "region ".to_owned();
+                            msg.push_str(region.name.as_str());
+                            msg.push_str(": ");
+                            msg.push_str(refusal.as_str());
+                            return Err(msg);
+                        }
+                    }
+                }
+                sj = sj + 1;
+            }
+            ri = ri + 1;
+        }
+        Ok(())
+    }
+
+    /// Validates whether layout `open` fits the pool.
+    fn fits(&self, open: &Open) -> Result<(), String>
+        requires
+            self.inv(),
+    {
+        if let Err(msg) = versions_agree(open.oldest, open.newest) {
+            return Err(msg);
+        }
+        if let Err(msg) = self.segments_fit(open) {
+            return Err(msg);
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut ri: usize = 0;
+        while ri < open.regions.len()
+            invariant
+                self.inv(),
+                0 <= ri <= open.regions@.len(),
+            decreases open.regions@.len() - ri,
+        {
+            let region = &open.regions[ri];
+            if contains_str(names.as_slice(), region.name.as_str()) {
+                let mut msg = "region ".to_owned();
+                msg.push_str(region.name.as_str());
+                msg.push_str(" is stated twice");
+                return Err(msg);
+            }
+            names.push(region.name.as_str().to_owned());
+
+            if region.part_bytes == 0
+                || region.unit_bytes % region.part_bytes != 0
+                || (region.unit_bytes / region.part_bytes) > u32::MAX as u64
+            {
+                let mut msg = "region ".to_owned();
+                msg.push_str(region.name.as_str());
+                msg.push_str(" states parts of ");
+                push_u64(&mut msg, region.part_bytes);
+                msg.push_str(" bytes, which do not divide its units of ");
+                push_u64(&mut msg, region.unit_bytes);
+                msg.push_str(" bytes");
+                return Err(msg);
+            }
+            let end_ok = match checked_add_u32(region.reserved, region.units) {
+                Some(e) => e <= region.limit,
+                None => false,
+            };
+            if region.unit_bytes == 0 || medium_eq(region.tier, Medium::Remote) || !end_ok {
+                let mut msg = "region ".to_owned();
+                msg.push_str(region.name.as_str());
+                msg.push_str(" states ");
+                push_u64(&mut msg, region.reserved as u64);
+                msg.push_str(" reserved and ");
+                push_u64(&mut msg, region.units as u64);
+                msg.push_str(" units of ");
+                push_u64(&mut msg, region.unit_bytes);
+                msg.push_str(" bytes, parts of ");
+                push_u64(&mut msg, region.part_bytes);
+                msg.push_str(", in ");
+                push_u64(&mut msg, region.limit as u64);
+                return Err(msg);
+            }
+            if region.memory.as_str().len() > 0 && !medium_eq(region.tier, Medium::Device) {
+                let mut msg = "region ".to_owned();
+                msg.push_str(region.name.as_str());
+                msg.push_str(" states a memory off the device");
+                return Err(msg);
+            }
+            if let Some(num) = self.region_number(region.name.as_str()) {
+                let found = &self.regions[num as usize];
+                let space_matches = (found.space as usize) < self.spaces.len()
+                    && str_eq(self.spaces[found.space as usize].as_str(), region.space.as_str());
+                let lies: &str = match found.memory() {
+                    Some(bit) if (bit as usize) < self.memories.len() => {
+                        self.memories[bit as usize].0.as_str()
+                    }
+                    _ => "",
+                };
+                let same = medium_eq(found.tier, region.tier)
+                    && space_matches
+                    && found.unit_bytes == region.unit_bytes
+                    && found.part_bytes == region.part_bytes
+                    && found.span().0 == region.reserved
+                    && str_eq(lies, region.memory.as_str());
+                if !same {
+                    let mut msg = "region ".to_owned();
+                    msg.push_str(region.name.as_str());
+                    msg.push_str(" is stated with another layout than before");
+                    return Err(msg);
+                }
+            }
+            ri = ri + 1;
+        }
+
+        let mut new_count: usize = 0;
+        let mut ni: usize = 0;
+        while ni < names.len()
+            invariant
+                self.inv(),
+                0 <= ni <= names@.len(),
+                new_count <= ni,
+            decreases names@.len() - ni,
+        {
+            if self.region_number(names[ni].as_str()).is_none() {
+                new_count = new_count + 1;
+            }
+            ni = ni + 1;
+        }
+        let mut reusable: usize = 0;
+        let mut rk: usize = 0;
+        while rk < self.regions.len()
+            invariant
+                self.inv(),
+                0 <= rk <= self.regions@.len(),
+                reusable <= rk,
+            decreases self.regions@.len() - rk,
+        {
+            if self.regions[rk].is_closed()
+                && self.regions[rk].units() == 0
+                && !contains_str(names.as_slice(), self.regions[rk].name.as_str())
+            {
+                reusable = reusable + 1;
+            }
+            rk = rk + 1;
+        }
+        if sat_sub_usize(new_count, reusable) > REGIONS - self.regions.len() {
+            let mut msg = "a deployment's buffer pool numbers at most ".to_owned();
+            push_u64(&mut msg, REGIONS as u64);
+            msg.push_str(" regions");
+            return Err(msg);
+        }
+
+        if open.classes.len() > 256 {
+            let mut msg = String::new();
+            push_u64(&mut msg, open.classes.len() as u64);
+            msg.push_str(" classes are too many");
+            return Err(msg);
+        }
+        if open.classes.len() > 0 && (open.trajectory as usize) >= open.classes.len() {
+            let mut msg = "class ".to_owned();
+            push_u64(&mut msg, open.trajectory as u64);
+            msg.push_str(" names no class");
+            return Err(msg);
+        }
+        let mut ci: usize = 0;
+        while ci < open.classes.len()
+            invariant
+                0 <= ci <= open.classes@.len(),
+            decreases open.classes@.len() - ci,
+        {
+            if let Some((host, _)) = open.classes[ci].host {
+                let ok_host = (host as usize) < open.regions.len()
+                    && medium_eq(open.regions[host as usize].tier, Medium::Host);
+                if !ok_host {
+                    let mut msg = "class ".to_owned();
+                    push_u64(&mut msg, ci as u64);
+                    msg.push_str("'s host region ");
+                    push_u64(&mut msg, host as u64);
+                    msg.push_str(" is no host region");
+                    return Err(msg);
+                }
+            }
+            ci = ci + 1;
+        }
+
+        let mut ids: Vec<u8> = Vec::new();
+        let mut gi: usize = 0;
+        while gi < open.groups.len()
+            invariant
+                0 <= gi <= open.groups@.len(),
+            decreases open.groups@.len() - gi,
+        {
+            let group = &open.groups[gi];
+            if contains_u8(ids.as_slice(), group.id.0) {
+                let mut msg = "group ".to_owned();
+                push_u64(&mut msg, group.id.0 as u64);
+                msg.push_str(" is stated twice");
+                return Err(msg);
+            }
+            ids.push(group.id.0);
+            if group.id.0 >= GROUPS {
+                let mut msg = "group ".to_owned();
+                push_u64(&mut msg, group.id.0 as u64);
+                msg.push_str(" is numbered past the ");
+                push_u64(&mut msg, GROUPS as u64);
+                msg.push_str(" groups a session states");
+                return Err(msg);
+            }
+            let mut bad_reg = group.regions.len() > open.classes.len()
+                || group.receives.len() > open.classes.len()
+                || group.parts.len() > open.classes.len()
+                || (group.slots as usize) >= open.regions.len()
+                || !medium_eq(open.regions[group.slots as usize].tier, Medium::Device);
+            let mut li: usize = 0;
+            while li < group.regions.len() && !bad_reg
+                invariant
+                    0 <= li <= group.regions@.len(),
+                decreases group.regions@.len() - li,
+            {
+                let mut lj: usize = 0;
+                while lj < group.regions[li].len()
+                    invariant
+                        li < group.regions@.len(),
+                        0 <= lj <= group.regions@[li as int]@.len(),
+                    decreases group.regions@[li as int]@.len() - lj,
+                {
+                    let r = group.regions[li][lj] as usize;
+                    if r >= open.regions.len() || !medium_eq(open.regions[r].tier, Medium::Device) {
+                        bad_reg = true;
+                        break;
+                    }
+                    lj = lj + 1;
+                }
+                li = li + 1;
+            }
+            let mut li2: usize = 0;
+            while li2 < group.receives.len() && !bad_reg
+                invariant
+                    0 <= li2 <= group.receives@.len(),
+                decreases group.receives@.len() - li2,
+            {
+                let mut lj2: usize = 0;
+                while lj2 < group.receives[li2].len()
+                    invariant
+                        li2 < group.receives@.len(),
+                        0 <= lj2 <= group.receives@[li2 as int]@.len(),
+                    decreases group.receives@[li2 as int]@.len() - lj2,
+                {
+                    let r = group.receives[li2][lj2] as usize;
+                    if r >= open.regions.len() || !medium_eq(open.regions[r].tier, Medium::Device) {
+                        bad_reg = true;
+                        break;
+                    }
+                    lj2 = lj2 + 1;
+                }
+                li2 = li2 + 1;
+            }
+            if bad_reg {
+                let mut msg = "group ".to_owned();
+                push_u64(&mut msg, group.id.0 as u64);
+                msg.push_str(" names a region that is not one of its device regions");
+                return Err(msg);
+            }
+            gi = gi + 1;
+        }
+
+        let in_use = self.memories_in_use();
+        let mut needed: u64 = in_use.count() as u64;
+        let stated = stated_memories(open);
+        let mut mi: usize = 0;
+        while mi < stated.len()
+            invariant
+                self.inv(),
+                0 <= mi <= stated@.len(),
+            decreases stated@.len() - mi,
+        {
+            let mut known_in_use = false;
+            let mut mk: usize = 0;
+            while mk < self.memories.len()
+                invariant
+                    self.inv(),
+                    mi < stated@.len(),
+                    0 <= mk <= self.memories@.len(),
+                decreases self.memories@.len() - mk,
+            {
+                if memory_desc_eq(&self.memories[mk], &stated[mi]) {
+                    if in_use.meets(Memories::one(mk as u8)) {
+                        known_in_use = true;
+                    }
+                    break;
+                }
+                mk = mk + 1;
+            }
+            if !known_in_use && needed < u64::MAX {
+                needed = needed + 1;
+            }
+            mi = mi + 1;
+        }
+        if needed > Memories::CAPACITY as u64 {
+            let mut msg = "the deployment's sessions would state ".to_owned();
+            push_u64(&mut msg, needed);
+            msg.push_str(" memories and host parts in use, more than ");
+            push_u64(&mut msg, Memories::CAPACITY as u64);
+            return Err(msg);
+        }
+
+        if open.schedulers.len() > u16::MAX as usize {
+            let mut msg = String::new();
+            push_u64(&mut msg, open.schedulers.len() as u64);
+            msg.push_str(" schedulers are too many");
+            return Err(msg);
+        }
+        let mut scheduled: Vec<u8> = Vec::new();
+        let mut si: usize = 0;
+        while si < open.schedulers.len()
+            invariant
+                0 <= si <= open.schedulers@.len(),
+            decreases open.schedulers@.len() - si,
+        {
+            let slist = &open.schedulers[si];
+            let mut sj: usize = 0;
+            while sj < slist.len()
+                invariant
+                    0 <= sj <= slist@.len(),
+                decreases slist@.len() - sj,
+            {
+                let g = slist[sj].0;
+                if !contains_u8(ids.as_slice(), g) || contains_u8(scheduled.as_slice(), g) {
+                    let mut msg = "group ".to_owned();
+                    push_u64(&mut msg, g as u64);
+                    msg.push_str(" is of no group of the layout, or of two schedulers");
+                    return Err(msg);
+                }
+                scheduled.push(g);
+                sj = sj + 1;
+            }
+            si = si + 1;
+        }
+        Ok(())
+    }
+
+    /// A session of an engine epoch, while one is open.
+    pub fn session(&self, epoch: u64) -> Option<ClientId>
+        requires
+            self.inv(),
+    {
+        let mut i: usize = 0;
+        while i < self.sessions.len()
+            invariant
+                0 <= i <= self.sessions@.len(),
+            decreases self.sessions@.len() - i,
+        {
+            if self.sessions[i].1 == epoch {
+                return Some(self.sessions[i].0);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// The name of the device memory, or of the memory of a main process, numbered `memory`.
+    fn memory_name(&self, memory: u8) -> Option<&str>
+        requires
+            self.inv(),
+    {
+        if (memory as usize) >= self.memories.len() {
+            return None;
+        }
+        match &self.memories[memory as usize] {
+            (name, None) => Some(name.as_str()),
+            (_, Some(_)) => None,
+        }
+    }
+
+    /// The memories and the host parts of `valid` by their names.
+    pub fn memory_names(&self, valid: Validity) -> (Vec<&str>, Vec<(&str, u32)>)
+        requires
+            self.inv(),
+    {
+        let set = match valid.memories() {
+            Some(m) => m,
+            None => Memories::NONE,
+        };
+        let bits = set.to_vec();
+        let mut names: Vec<&str> = Vec::new();
+        let mut parts: Vec<(&str, u32)> = Vec::new();
+        let mut i: usize = 0;
+        while i < bits.len()
+            invariant
+                self.inv(),
+                0 <= i <= bits@.len(),
+            decreases bits@.len() - i,
+        {
+            if let Some(n) = self.memory_name(bits[i]) {
+                names.push(n);
+            }
+            if let Some(p) = self.host_part(bits[i]) {
+                parts.push(p);
+            }
+            i = i + 1;
+        }
+        (names, parts)
+    }
+
+    /// The regions a session names (deduplicated).
+    fn named(&self, client: ClientId) -> Vec<u8>
+        requires
+            self.inv(),
+    {
+        let mut out: Vec<u8> = Vec::new();
+        let mut gi: usize = 0;
+        while gi < self.groups.len()
+            invariant
+                0 <= gi <= self.groups@.len(),
+            decreases self.groups@.len() - gi,
+        {
+            if self.groups[gi].0.0 == client {
+                let grp = &self.groups[gi].1;
+                if !contains_u8(out.as_slice(), grp.slots) {
+                    out.push(grp.slots);
+                }
+                let mut ci: usize = 0;
+                while ci < grp.regions.len()
+                    invariant
+                        0 <= ci <= grp.regions@.len(),
+                    decreases grp.regions@.len() - ci,
+                {
+                    let list = &grp.regions[ci];
+                    let mut rj: usize = 0;
+                    while rj < list.len()
+                        invariant
+                            0 <= rj <= list@.len(),
+                        decreases list@.len() - rj,
+                    {
+                        if !contains_u8(out.as_slice(), list[rj]) {
+                            out.push(list[rj]);
+                        }
+                        rj = rj + 1;
+                    }
+                    ci = ci + 1;
+                }
+            }
+            gi = gi + 1;
+        }
+        if let Some(cidx) = self.classes_find(client) {
+            let clist = &self.classes[cidx].1;
+            let mut k: usize = 0;
+            while k < clist.len()
+                invariant
+                    0 <= k <= clist@.len(),
+                decreases clist@.len() - k,
+            {
+                if let Some((reg, _)) = clist[k].host {
+                    if !contains_u8(out.as_slice(), reg) {
+                        out.push(reg);
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        out
+    }
+
+    /// The regions named by any open session.
+    fn named_by_sessions(&self) -> Vec<u8>
+        requires
+            self.inv(),
+    {
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.sessions.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.sessions@.len(),
+            decreases self.sessions@.len() - i,
+        {
+            let client = self.sessions[i].0;
+            let list = self.named(client);
+            let mut j: usize = 0;
+            while j < list.len()
+                invariant
+                    0 <= j <= list@.len(),
+                decreases list@.len() - j,
+            {
+                if !contains_u8(out.as_slice(), list[j]) {
+                    out.push(list[j]);
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Opens a session directly.
+    pub(crate) fn open(
+        &mut self,
+        client: ClientId,
+        epoch: u64,
+        trial: bool,
+        classes: (Vec<Class>, u8),
+        mut groups: Vec<(GroupId, Group)>,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        self.classes_insert(client, classes.0, classes.1);
+        self.sessions_insert(client, epoch);
+        if self.trial_find(epoch).is_none() {
+            self.trial.push((epoch, trial));
+        }
+        super::util::vec_reverse(&mut groups);
+        while groups.len() > 0
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+            decreases groups@.len(),
+        {
+            if let Some((group_id, found)) = groups.pop() {
+                self.groups_insert(client, group_id, found);
+            }
+        }
+    }
+
+    /// Ends a session: closes it and closes every device region it named that no other open session names.
+    pub fn end(&mut self, client: ClientId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let named = self.named(client);
+        self.close(client);
+        let still = self.named_by_sessions();
+        let mut i: usize = 0;
+        while i < named.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= i <= named@.len(),
+            decreases named@.len() - i,
+        {
+            let region = named[i];
+            if !contains_u8(still.as_slice(), region)
+                && (region as usize) < self.regions.len()
+                && medium_eq(self.regions[region as usize].tier, Medium::Device)
+            {
+                self.close_region(region);
+            }
+            i = i + 1;
+        }
+    }
+
+    /// Closes a session (A7, R9).
+    pub fn close(&mut self, client: ClientId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let mut mine: Vec<((u32, u16), u64)> = Vec::new();
+        let mut ci: usize = 0;
+        while ci < self.copies.len()
+            invariant
+                0 <= ci <= self.copies@.len(),
+            decreases self.copies@.len() - ci,
+        {
+            let (q, rid) = self.copies[ci].0;
+            if q.0 == client {
+                mine.push((q, rid.0));
+            }
+            ci = ci + 1;
+        }
+        sort_task_keys(&mut mine);
+        let mut mi: usize = 0;
+        while mi < mine.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= mi <= mine@.len(),
+            decreases mine@.len() - mi,
+        {
+            let task = (mine[mi].0, crate::storage::RequestId(mine[mi].1));
+            let is_import = self.imports_find(task).is_some();
+            let run_by_worker = if is_import {
+                false
+            } else {
+                match self.copies_find(task) {
+                    Some(cidx) => {
+                        let list = &self.copies[cidx].1;
+                        let mut all_none = true;
+                        let mut k: usize = 0;
+                        while k < list.len()
+                            invariant
+                                0 <= k <= list@.len(),
+                            decreases list@.len() - k,
+                        {
+                            if list[k].deadline.is_some() {
+                                all_none = false;
+                                break;
+                            }
+                            k = k + 1;
+                        }
+                        all_none
+                    }
+                    None => false,
+                }
+            };
+            if run_by_worker {
+                let _ = self.finished(task.0, task.1, false);
+            } else if self.responses_remove(task).is_some() {
+                let _ = self.evictions_remove(task);
+                self.stopped.push_back(task);
+            }
+            mi = mi + 1;
+        }
+
+        let mut group_ids: Vec<GroupId> = Vec::new();
+        let mut gi: usize = 0;
+        while gi < self.groups.len()
+            invariant
+                0 <= gi <= self.groups@.len(),
+            decreases self.groups@.len() - gi,
+        {
+            if self.groups[gi].0.0 == client {
+                group_ids.push(self.groups[gi].0.1);
+            }
+            gi = gi + 1;
+        }
+        let mut gj: usize = 0;
+        while gj < group_ids.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= gj <= group_ids@.len(),
+            decreases group_ids@.len() - gj,
+        {
+            if let Some(mut found) = self.groups_remove(client, group_ids[gj]) {
+                super::util::vec_reverse(&mut found.deferred);
+                while found.deferred.len() > 0
+                    invariant
+                        self.inv(),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                    decreases found.deferred@.len(),
+                {
+                    if let Some((_, work)) = found.deferred.pop() {
+                        match work {
+                            Deferred::Release { blocks } => {
+                                let mut bi: usize = 0;
+                                while bi < blocks.len()
+                                    invariant
+                                        self.inv(),
+                                        self.now == old(self).now,
+                                        self.regions@.len() == old(self).regions@.len(),
+                                        0 <= bi <= blocks@.len(),
+                                    decreases blocks@.len() - bi,
+                                {
+                                    self.reclaim(blocks[bi]);
+                                    bi = bi + 1;
+                                }
+                            }
+                            Deferred::Commit { block, .. } => {
+                                self.disown_block(block);
+                                self.reclaim(block);
+                            }
+                            Deferred::Replicate {
+                                queue,
+                                request,
+                                block,
+                                ..
+                            } => {
+                                let _ = self.responses_remove((queue, request));
+                                self.reclaim(block);
+                            }
+                            Deferred::Lend { .. } | Deferred::Finish { .. } => {}
+                        }
+                    }
+                }
+            }
+            gj = gj + 1;
+        }
+
+        let mut owner_ids: Vec<crate::storage::OwnerId> = Vec::new();
+        let mut oi: usize = 0;
+        while oi < self.owners.len()
+            invariant
+                0 <= oi <= self.owners@.len(),
+            decreases self.owners@.len() - oi,
+        {
+            if self.owners[oi].0.0 == client {
+                owner_ids.push(self.owners[oi].0.1);
+            }
+            oi = oi + 1;
+        }
+        let mut oj: usize = 0;
+        while oj < owner_ids.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= oj <= owner_ids@.len(),
+            decreases owner_ids@.len() - oj,
+        {
+            let owner_id = owner_ids[oj];
+            self.orphan(client, owner_id);
+            if let Some(found) = self.owners_remove(client, owner_id) {
+                let blocks = self.disown_owner(found);
+                let mut bi: usize = 0;
+                while bi < blocks.len()
+                    invariant
+                        self.inv(),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                        0 <= bi <= blocks@.len(),
+                    decreases blocks@.len() - bi,
+                {
+                    self.reclaim(blocks[bi]);
+                    bi = bi + 1;
+                }
+            }
+            oj = oj + 1;
+        }
+
+        self.region_uninstall_all(client);
+        self.numbers_remove_client(client);
+        self.lends_remove_client(client);
+        self.completions_remove_client(client);
+        self.sessions_remove(client);
+        self.classes_remove(client);
+        self.sweep();
+        self.settle();
+        self.settle_counts();
+    }
+
+    /// The update of an epoch on trial is committed: what the epoch made is visible to every epoch.
+    pub fn commit_update(&mut self, epoch: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if let Some(tidx) = self.trial_find(epoch) {
+            self.trial[tidx].1 = false;
+        }
+        let mut i: usize = 0;
+        let ghost old_cache = self.cache@;
+        while i < self.cache.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                self.cache@.len() == old_cache.len(),
+                forall|k: int| 0 <= k < self.cache@.len() ==> self.cache@[k].0 == old_cache[k].0,
+                0 <= i <= self.cache@.len(),
+            decreases self.cache@.len() - i,
+        {
+            let dlen = self.cache[i].1.device.len();
+            let mut d: usize = 0;
+            while d < dlen
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    self.cache@.len() == old_cache.len(),
+                    forall|k: int| 0 <= k < self.cache@.len() ==> self.cache@[k].0 == old_cache[k].0,
+                    i < self.cache@.len(),
+                    dlen == self.cache@[i as int].1.device@.len(),
+                    0 <= d <= dlen,
+                decreases dlen - d,
+            {
+                if self.cache[i].1.device[d].1 == Some(epoch) {
+                    let bid = self.cache[i].1.device[d].0;
+                    self.cache[i].1.device[d] = (bid, None);
+                }
+                d = d + 1;
+            }
+            if let Some((hid, maker, enc)) = self.cache[i].1.host {
+                if maker == Some(epoch) {
+                    self.cache[i].1.host = Some((hid, None, enc));
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    /// The update of an epoch on trial is rolled back once its session is closed.
+    pub fn roll_back(&mut self, epoch: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let on_trial = match self.trial_find(epoch) {
+            Some(idx) => self.trial[idx].1,
+            None => false,
+        };
+        if on_trial && self.session(epoch).is_none() {
+            if let Some(idx) = self.trial_find(epoch) {
+                self.trial.remove(idx);
+            }
+            self.sweep();
+            self.settle_counts();
+        }
+    }
+}
+
+} // verus!

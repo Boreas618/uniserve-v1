@@ -69,7 +69,7 @@ pub struct SparseArgs {
 pub struct SparseAttention;
 
 impl Op for SparseAttention {
-    const NAME: &'static str = proto::module::operator::SPARSE_ATTENTION;
+    const NAME: &'static str = "sparse_attention";
 
     type Args<'a> = SparseArgs;
 }

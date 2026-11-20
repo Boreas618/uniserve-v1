@@ -182,7 +182,7 @@ use platform::DeviceId;
 use service::lock;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
-use crate::batch::{Batch, BatchId, Phase, Variant};
+use crate::batch::{Batch, BatchId};
 
 use self::completion::{Status, Submission, Waker};
 
@@ -261,14 +261,14 @@ pub(crate) enum Job {
     /// number among the group's jobs that address its device block tables; an expert join has
     /// none.
     Execute {
-        batch: Box<Batch>,
+        batch: Arc<Batch>,
         sequence: Option<u64>,
     },
     /// End `batch`, numbered `sequence`, whose host work its runner started and which ended:
     /// the runner writes what the work produced, and the batch ends with the copies that started
     /// with it.
     Resume {
-        batch: Box<Batch>,
+        batch: Arc<Batch>,
         sequence: u64,
         /// The copies that started with the batch, and the runners that issued them.
         copies: Started,
@@ -281,7 +281,7 @@ pub(crate) enum Job {
     /// is being prepared, computes the batch with every call of a changed function computed by
     /// both sides on the same inputs.
     Shadow {
-        batch: Box<Batch>,
+        batch: Arc<Batch>,
         /// The shadow batch's number, as a batch's.
         sequence: u64,
     },
@@ -391,13 +391,13 @@ impl std::fmt::Display for Job {
         match self {
             Self::Execute { batch, .. } => write!(
                 formatter,
-                "executing batch {} of phase {:?} ({})",
-                batch.id.0, batch.phase, batch.shape
+                "executing batch {} of function {:?} ({})",
+                batch.id.0, batch.function, batch.shape
             ),
             Self::Resume { batch, .. } => write!(
                 formatter,
-                "ending batch {} of phase {:?} ({}) after its host work",
-                batch.id.0, batch.phase, batch.shape
+                "ending batch {} of function {:?} ({}) after its host work",
+                batch.id.0, batch.function, batch.shape
             ),
             Self::Pass(sequence) => write!(
                 formatter,
@@ -405,8 +405,8 @@ impl std::fmt::Display for Job {
             ),
             Self::Shadow { batch, .. } => write!(
                 formatter,
-                "shadowing generation {} on batch {} of phase {:?} ({})",
-                batch.kernels, batch.id.0, batch.phase, batch.shape
+                "shadowing generation {} on batch {} of function {:?} ({})",
+                batch.kernels, batch.id.0, batch.function, batch.shape
             ),
             Self::Map { id, .. } => write!(
                 formatter,
@@ -466,13 +466,13 @@ pub(crate) fn alone(batch: &Batch) -> Result<Option<u32>> {
 /// it takes its number, hands the runners the tables' changes and starts the copies the copy
 /// budget admits as any batch does, and runs no forward.
 pub(super) fn empty(batch: &Batch) -> bool {
-    batch.requests.is_empty() && batch.shape.variant != Variant::ExpertJoin
+    batch.requests.is_empty() && !batch.shape.is_expert_join()
 }
 
 /// Whether `batch` runs a forward on the device: it has rows, and its work is not the host's. Only
 /// such a batch is a step its graphs' probe points name.
 pub(super) fn forwards(batch: &Batch) -> bool {
-    !empty(batch) && !batch.shape.variant.host()
+    !empty(batch) && !batch.shape.mode.host
 }
 
 /// How many of the oldest queued copies, which move `sizes` bytes each in the order they were
@@ -571,11 +571,11 @@ impl Worker {
             )));
         }
 
-        let phases: Vec<Phase> = runners
+        let functions: Vec<String> = runners
             .iter()
-            .flat_map(|runner| runner.phases().iter().copied())
+            .flat_map(|runner| runner.functions().iter().cloned())
             .collect();
-        let queue = Queue::new(phases);
+        let queue = Queue::new(functions);
 
         // Each runner's forward is instanced twice for the capture thread: over graphs beside
         // the runner's, which capture, and over a rehearsal's, which run kernels' first uses.
@@ -668,15 +668,15 @@ impl Worker {
         self.queue.close();
     }
 
-    /// The phases the runners serve, in the runners' order: during a kernel generation whose
-    /// shapes serve other phases, those of both shapes.
-    pub(crate) fn phases(&self) -> Vec<Phase> {
-        self.queue.phases()
+    /// The function names the runners serve, in the runners' order: during a kernel generation
+    /// whose shapes serve other functions, those of both shapes.
+    pub(crate) fn functions(&self) -> Vec<String> {
+        self.queue.functions()
     }
 
-    /// Whether a runner of this worker serves `phase`.
-    pub(crate) fn serves(&self, phase: Phase) -> bool {
-        self.queue.phases().contains(&phase)
+    /// Whether a runner of this worker serves `function`.
+    pub(crate) fn serves(&self, function: &str) -> bool {
+        self.queue.functions().iter().any(|served| served == function)
     }
 
     /// Submits `batch`, the group's job number `sequence`, for execution; the submission completes
@@ -688,9 +688,9 @@ impl Worker {
     /// # Errors
     ///
     /// As [`Queue::submit`]: a batch no runner serves is refused here.
-    pub(crate) fn submit(&self, sequence: u64, batch: Batch) -> Result<Submission> {
+    pub(crate) fn submit(&self, sequence: u64, batch: impl Into<Arc<Batch>>) -> Result<Submission> {
         self.queue.submit(Job::Execute {
-            batch: Box::new(batch),
+            batch: batch.into(),
             sequence: Some(sequence),
         })
     }
@@ -713,16 +713,17 @@ impl Worker {
     ///
     /// A batch of another variant, or as [`Queue::submit`].
     pub(crate) fn join(&self, batch: Batch) -> Result<Submission> {
-        if batch.shape.variant != Variant::ExpertJoin {
+        if !batch.shape.is_expert_join() {
             return Err(Error::Invalid(format!(
-                "batch {} of variant {} is no expert join: a batch that addresses the device \
+                "batch {} of {} is no expert join: a batch that addresses the device \
                  block tables is numbered by its group",
-                batch.id.0, batch.shape.variant
+                batch.id.0,
+                batch.shape.label()
             )));
         }
 
         self.queue.submit(Job::Execute {
-            batch: Box::new(batch),
+            batch: Arc::new(batch),
             sequence: None,
         })
     }
@@ -733,9 +734,9 @@ impl Worker {
     /// # Errors
     ///
     /// As [`Queue::submit`].
-    pub(crate) fn shadow(&self, sequence: u64, batch: Batch) -> Result<Submission> {
+    pub(crate) fn shadow(&self, sequence: u64, batch: impl Into<Arc<Batch>>) -> Result<Submission> {
         self.queue.submit(Job::Shadow {
-            batch: Box::new(batch),
+            batch: batch.into(),
             sequence,
         })
     }

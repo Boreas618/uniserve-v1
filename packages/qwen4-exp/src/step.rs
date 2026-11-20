@@ -2,8 +2,8 @@
 //! position, its request's state block and its place in its request's entry, and each token's n-gram
 //! context, as tensor expressions over the step's offsets, lengths and slots.
 
-use uniserve::ops::binary;
-use uniserve::prelude::*;
+use layers::ops::binary;
+use layers::prelude::*;
 
 /// One element of `value` in `like`'s element type on its device, `[1]`: an integer constant
 /// of a tensor expression, exact where a scalar operand would pass through floating point.
@@ -115,7 +115,7 @@ pub fn ngram_context(ids: &Tensor, before: &Tensor, columns: &Columns) -> Result
 
     // The history the context is read from: every entry's ids before it, `width` an entry, then
     // the step's token ids.
-    let history = Tensor::concat(&[&before.reshape(&[entries * width])?, ids], 0)?;
+    let history = concat(&[&before.reshape(&[entries * width])?, ids], 0)?;
     let own = token.binary(&constant(width * entries)?, ADD)?;
     let before_entry = columns
         .entry
@@ -142,5 +142,5 @@ pub fn ngram_context(ids: &Tensor, before: &Tensor, columns: &Columns) -> Result
         .iter()
         .map(|column| column.reshape(&[tokens, 1]))
         .collect::<Result<_>>()?;
-    Tensor::concat(&columns.iter().collect::<Vec<_>>(), 1)
+    concat(&columns.iter().collect::<Vec<_>>(), 1)
 }

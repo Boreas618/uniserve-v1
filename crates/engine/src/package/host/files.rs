@@ -20,6 +20,8 @@ pub(crate) struct Files {
     components: BTreeMap<String, PathBuf>,
     adapter: Option<PathBuf>,
     hidden: BTreeSet<String>,
+    /// Deployment weight load format (`"safetensors"` or `"dummy"`).
+    load_format: String,
 }
 
 impl Files {
@@ -27,7 +29,23 @@ impl Files {
     pub(crate) fn at(root: PathBuf) -> Self {
         Self {
             root,
+            load_format: "safetensors".to_owned(),
             ..Self::default()
+        }
+    }
+
+    /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
+    pub(crate) fn with_format(mut self, format: impl Into<String>) -> Self {
+        self.load_format = format.into();
+        self
+    }
+
+    /// The weight load format (`"safetensors"` by default).
+    pub(crate) fn load_format(&self) -> &str {
+        if self.load_format.is_empty() {
+            "safetensors"
+        } else {
+            &self.load_format
         }
     }
 
@@ -55,12 +73,6 @@ impl Files {
             adapter,
             ..Self::at(checkpoint.root().to_path_buf())
         }
-    }
-
-    /// These files without those of the components `hidden`.
-    pub(crate) fn without<'a>(mut self, hidden: impl IntoIterator<Item = &'a str>) -> Self {
-        self.hidden.extend(hidden.into_iter().map(str::to_owned));
-        self
     }
 
     /// Whether the checkpoint holds the component `name` and the rank computes with it.
@@ -446,4 +458,142 @@ pub(super) fn concatenated(
     }
     let extents = extents.ok_or("a read of no parts")?;
     Ok((extents, blocks))
+}
+
+/// Constructs a CPU-resident [`Tensor`] of `shape` and `dtype` from raw little-endian `bytes`.
+pub(super) fn host_tensor(
+    shape: &[usize],
+    dtype: DType,
+    bytes: &[u8],
+) -> Result<Tensor, String> {
+    let count: usize = shape.iter().product();
+    let expected = count
+        * dtype
+            .size_in_bytes()
+            .ok_or_else(|| format!("{dtype:?} has no whole-byte host representation"))?;
+    if bytes.len() != expected {
+        return Err(format!(
+            "{} bytes for {shape:?} {dtype:?} (expected {expected})",
+            bytes.len()
+        ));
+    }
+    let shape = Shape::from(shape.to_vec());
+    match dtype {
+        DType::F32 => {
+            let values: Vec<f32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect();
+            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
+        }
+        DType::U32 => {
+            let values: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect();
+            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
+        }
+        DType::I32 => {
+            let values: Vec<i32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_le_bytes)
+                .collect();
+            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
+        }
+        DType::I64 => {
+            let values: Vec<i64> = bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(i64::from_le_bytes)
+                .collect();
+            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
+        }
+        DType::U8 => Tensor::from_vec(bytes.to_vec(), shape, &tensor::Device::Cpu),
+        DType::BF16 => {
+            let values: Vec<half::bf16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(half::bf16::from_le_bytes)
+                .collect();
+            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
+        }
+        DType::F16 => {
+            let values: Vec<half::f16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(half::f16::from_le_bytes)
+                .collect();
+            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
+        }
+        other => {
+            return Err(format!(
+                "host_tensor does not support element type {other:?}"
+            ));
+        }
+    }
+    .map_err(|error| format!("host_tensor: {error}"))
+}
+
+/// Extracts raw little-endian bytes from a host-resident (or CPU-copyable) [`Tensor`].
+pub(super) fn read_bytes_of(tensor: &Tensor) -> Result<Vec<u8>, String> {
+    let cpu = tensor
+        .to_device(&tensor::Device::Cpu)
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.contiguous())
+        .map_err(|error| format!("read_bytes: {error}"))?;
+    match cpu.dtype() {
+        DType::F32 => Ok(cpu
+            .to_vec1::<f32>()
+            .map_err(|e| format!("read_bytes: {e}"))?
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect()),
+        DType::U32 => Ok(cpu
+            .to_vec1::<u32>()
+            .map_err(|e| format!("read_bytes: {e}"))?
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()),
+        DType::I32 => Ok(cpu
+            .to_vec1::<i32>()
+            .map_err(|e| format!("read_bytes: {e}"))?
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect()),
+        DType::I64 => Ok(cpu
+            .to_vec1::<i64>()
+            .map_err(|e| format!("read_bytes: {e}"))?
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect()),
+        DType::U8 => cpu.to_vec1::<u8>().map_err(|e| format!("read_bytes: {e}")),
+        DType::BF16 => Ok(cpu
+            .to_vec1::<half::bf16>()
+            .map_err(|e| format!("read_bytes: {e}"))?
+            .into_iter()
+            .flat_map(half::bf16::to_le_bytes)
+            .collect()),
+        DType::F16 => Ok(cpu
+            .to_vec1::<half::f16>()
+            .map_err(|e| format!("read_bytes: {e}"))?
+            .into_iter()
+            .flat_map(half::f16::to_le_bytes)
+            .collect()),
+        other => Err(format!("read_bytes does not support dtype {other:?}")),
+    }
 }

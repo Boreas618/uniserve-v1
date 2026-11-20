@@ -2,17 +2,17 @@
 //! replay prepares, bucket choice and the generation state machine with its switch bucket by
 //! bucket, over a small causal language model of `nn` modules on meta weights.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape as BatchShape, Variant};
-use nn::functional::{WeightOrder, embedding, rms_norm};
-use nn::modules::Linear;
+use crate::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
+use nn::functional::{WeightOrder, embedding, linear, rms_norm};
 use nn::{ExpertExchange, TokenBatch};
 
-use crate::memory::cache::Blocks;
-use crate::runner::model::{CausalLm, StateViews};
+use crate::memory::pool::Blocks;
+use crate::runner::model::StateViews;
 use ops::fill;
 use ops::norm::{RmsNorm, RmsNormArgs};
 use ops::{Generation, Image};
@@ -50,7 +50,7 @@ fn weight(address: u64, dims: &[usize]) -> Tensor {
 struct Tiny {
     table: Tensor,
     gain: Tensor,
-    head: Linear,
+    head: Tensor,
     /// Whether the decoder normalizes twice: another launch table for the same bucket.
     deep: AtomicBool,
 }
@@ -60,12 +60,7 @@ impl Tiny {
         Self {
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
             gain: weight(0x2_0000, &[HIDDEN]),
-            head: Linear::new(
-                weight(0x3_0000, &[VOCABULARY, HIDDEN]),
-                None,
-                WeightOrder::NxK,
-            )
-            .unwrap(),
+            head: weight(0x3_0000, &[VOCABULARY, HIDDEN]),
             deep: AtomicBool::new(false),
         }
     }
@@ -91,7 +86,7 @@ fn unread() -> Blocks {
     }
 }
 
-impl CausalLm for Tiny {
+impl Tiny {
     fn embed_input_ids(&self, ids: &Tensor) -> nn::Result<Tensor> {
         embedding(ids, &self.table, 0)
     }
@@ -122,13 +117,14 @@ impl CausalLm for Tiny {
     }
 
     fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
-        self.head.forward(hidden)
+        linear(hidden, &self.head, None, WeightOrder::NxK)
     }
 }
 
 /// A runner of [`Tiny`]: decode buckets of four and of two rows over five input columns.
 struct TinyRunner {
     model: Arc<Tiny>,
+    functions: Vec<String>,
     graphs: Graphs,
     /// The key bound of the step being prepared: the plain value the model's host value holds.
     bound: Cell<u32>,
@@ -138,6 +134,7 @@ impl TinyRunner {
     fn new(kernels: Arc<Generation>) -> Self {
         Self {
             model: Arc::new(Tiny::new()),
+            functions: vec!["decode".to_owned()],
             graphs: Graphs::meta(kernels, INPUTS),
             bound: Cell::new(16),
         }
@@ -151,10 +148,7 @@ impl TinyRunner {
 
 impl Forward for TinyRunner {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![
-            Bucket::decode(ROWS as u32, Variant::DecodeGreedy),
-            Bucket::decode(2, Variant::DecodeGreedy),
-        ]
+        vec![Bucket::decode(ROWS as u32, true), Bucket::decode(2, true)]
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -167,7 +161,7 @@ impl Forward for TinyRunner {
             seq_lens: self.column(LENGTHS, rows, DType::U32)?,
             query_offsets: self.column(OFFSETS, rows + 1, DType::U32)?,
             logits_rows: self.column(IDS, rows, DType::U32)?,
-            phase: Phase::Decode,
+            decode: true,
             page_size: 16,
             num_tokens: bucket.tokens,
             max_kv_len: self.bound.get(),
@@ -201,13 +195,14 @@ impl Forward for TinyRunner {
 }
 
 impl Runner for TinyRunner {
-    fn phases(&self) -> &[Phase] {
-        &[Phase::Decode]
+    fn functions(&self) -> &[String] {
+        &self.functions
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         Ok(Box::new(Self {
             model: Arc::clone(&self.model),
+            functions: self.functions.clone(),
             graphs,
             bound: Cell::new(16),
         }))
@@ -240,12 +235,12 @@ fn batch(ids: &[i32], bound: u32) -> Batch {
     Batch {
         id: BatchId(1),
         group: GroupId(0),
-        phase: Phase::Decode,
+        function: Cow::Borrowed("decode"),
         kernels: 1,
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: BatchShape::decode(ids.len() as u32, Variant::DecodeGreedy),
+        shape: BatchShape::decode(ids.len() as u32, true),
         requests: Vec::new(),
         columns: Columns {
             input_ids: ids.to_vec(),
@@ -302,18 +297,6 @@ fn replacing(
     let replaced = modules(&runner.graphs.keys(), Some(operator), &kernel);
 
     Arc::new(serving.next(number).with_modules(replaced))
-}
-
-/// Warms `bucket` of `runner` up as its worker's capture thread does: a capture instance of its
-/// forward captures it under the serving generation, and the graph is installed.
-pub(crate) fn warm(runner: &dyn Runner, bucket: &Bucket) -> Result<()> {
-    let kernels = runner.graphs().kernels();
-    let instance = runner.capturer(runner.graphs().beside()?)?;
-    let graph = instance.graphs().capture(&*instance, bucket, &kernels)?;
-
-    runner
-        .graphs()
-        .install(bucket, kernels.number(), Some(graph))
 }
 
 /// What the worker's capture thread does for `runner`'s buckets of generation `kernels` beside
@@ -395,9 +378,10 @@ fn replayed(runner: &mut TinyRunner, rows: usize, stamp: u64) -> (Bucket, Option
 /// The host values the prepared replay's input copies read: the values area of its slot.
 fn prepared_values(graphs: &Graphs, bytes: usize) -> Vec<u8> {
     let mut state = graphs.state.borrow_mut();
-    let Some(Prepared::Inputs(_, slot, _, _)) = state.prepared else {
+    let Some(Prepared::Inputs(_, slot, _, _)) = &state.prepared else {
         panic!("inputs are prepared");
     };
+    let slot = *slot;
     let (base, length) = state.buffer.as_mut().unwrap().values_ptr(slot);
     assert!(bytes as u64 <= length);
 
@@ -417,7 +401,7 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
     let runner = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
     runner.graphs.profile_run(&runner).unwrap();
 
-    let large = Bucket::decode(ROWS as u32, Variant::DecodeGreedy);
+    let large = Bucket::decode(ROWS as u32, true);
     let table = runner.graphs.launch_table(&large).unwrap();
 
     // The model's operators in the order it launches them: the embedding, the host value's
@@ -457,6 +441,7 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
 /// normalizations of its rows of 64 BF16 elements, then one fill of a row of 512 FP32 elements
 /// each, in decode buckets of four and two rows.
 struct Writes {
+    functions: Vec<String>,
     graphs: Graphs,
     weight: Tensor,
     norms: usize,
@@ -465,6 +450,7 @@ struct Writes {
 impl Writes {
     fn new(norms: usize) -> Self {
         Self {
+            functions: vec!["decode".to_owned()],
             graphs: Graphs::meta(Arc::new(crate::modules::kernels::generation(0)), 4 * 64 * 2),
             weight: weight(0x4_0000, &[64]),
             norms,
@@ -474,10 +460,7 @@ impl Writes {
 
 impl Forward for Writes {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![
-            Bucket::decode(4, Variant::DecodeGreedy),
-            Bucket::decode(2, Variant::DecodeGreedy),
-        ]
+        vec![Bucket::decode(4, true), Bucket::decode(2, true)]
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -517,12 +500,13 @@ impl Forward for Writes {
 }
 
 impl Runner for Writes {
-    fn phases(&self) -> &[Phase] {
-        &[Phase::Decode]
+    fn functions(&self) -> &[String] {
+        &self.functions
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         Ok(Box::new(Self {
+            functions: self.functions.clone(),
             graphs,
             weight: self.weight.clone(),
             norms: self.norms,
@@ -562,8 +546,8 @@ fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies()
     let (runner, _) = captured();
 
     for (bucket, bytes) in [
-        (Bucket::decode(4, Variant::DecodeGreedy), 16),
-        (Bucket::decode(2, Variant::DecodeGreedy), 8),
+        (Bucket::decode(4, true), 16),
+        (Bucket::decode(2, true), 8),
     ] {
         let copies = runner.graphs.input_copies(&bucket).unwrap();
         assert_eq!(copies.len(), 1);
@@ -575,10 +559,7 @@ fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies()
 
     assert_eq!(
         runner.graphs.buckets(),
-        [
-            Bucket::decode(2, Variant::DecodeGreedy),
-            Bucket::decode(4, Variant::DecodeGreedy)
-        ]
+        [Bucket::decode(2, true), Bucket::decode(4, true)]
     );
 }
 
@@ -589,7 +570,7 @@ fn a_capture_whose_launches_differ_from_the_profile_run_is_refused() {
 
     // The forward the capture runs is not the one the profile run stated keys for.
     let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
-    let bucket = Bucket::decode(2, Variant::DecodeGreedy);
+    let bucket = Bucket::decode(2, true);
     let kernels = generation_of(&runner, 1);
     instance
         .graphs()
@@ -606,7 +587,7 @@ fn a_capture_whose_launches_differ_from_the_profile_run_is_refused() {
 #[test]
 fn prepare_inputs_writes_each_replay_s_host_values_where_the_input_copies_read() {
     let (mut runner, _) = captured();
-    let bucket = Bucket::decode(4, Variant::DecodeGreedy);
+    let bucket = Bucket::decode(4, true);
     let (offset, _, bytes) = runner.graphs.input_copies(&bucket).unwrap()[0];
     assert_eq!(offset, 0);
 
@@ -632,12 +613,12 @@ fn a_step_runs_the_smallest_bucket_that_holds_it() {
     let small = runner
         .prepare_inputs(&batch(&[1, 2], 16), &tables())
         .unwrap();
-    assert_eq!(small, Bucket::decode(2, Variant::DecodeGreedy));
+    assert_eq!(small, Bucket::decode(2, true));
 
     let large = runner
         .prepare_inputs(&batch(&[1, 2, 3], 16), &tables())
         .unwrap();
-    assert_eq!(large, Bucket::decode(4, Variant::DecodeGreedy));
+    assert_eq!(large, Bucket::decode(4, true));
 
     // A batch no bucket holds is an error, and so is another computation's.
     assert!(
@@ -645,7 +626,7 @@ fn a_step_runs_the_smallest_bucket_that_holds_it() {
             .prepare_inputs(&batch(&[1, 2, 3, 4, 5], 16), &tables())
             .is_err()
     );
-    let sampled = BatchShape::decode(2, Variant::DecodeSampled);
+    let sampled = BatchShape::decode(2, false);
     assert_eq!(runner.graphs.select(|bucket| bucket.holds(&sampled)), None);
 }
 
@@ -673,7 +654,7 @@ fn an_unpaired_batch_is_reported_uncompared_and_not_compared() {
         .prepare(&runner, replacing(&runner, &serving, 2, "rms_norm"))
         .unwrap();
 
-    let bucket = runner.buckets()[0];
+    let bucket = runner.buckets()[0].clone();
     runner
         .graphs
         .unpaired(&bucket, "its rows hold no scratch page".to_owned());
@@ -745,10 +726,10 @@ fn a_generation_that_changes_no_launched_kernel_keeps_every_graph() {
     assert_eq!(runner.graphs.generation(), 2);
 
     // The buckets serve from the graphs they had.
-    let shape = BatchShape::decode(2, Variant::DecodeGreedy);
+    let shape = BatchShape::decode(2, true);
     assert_eq!(
         runner.graphs.select(|bucket| bucket.holds(&shape)),
-        Some(Bucket::decode(2, Variant::DecodeGreedy))
+        Some(Bucket::decode(2, true))
     );
     assert_eq!(runner.graphs.state.borrow().graphs.len(), 2);
     runner.graphs.commit(2).unwrap();
@@ -758,7 +739,7 @@ fn a_generation_that_changes_no_launched_kernel_keeps_every_graph() {
 fn a_changed_launch_table_is_captured_again() {
     let (runner, serving) = captured();
     let next = Arc::new(serving.next(2));
-    let bucket = Bucket::decode(4, Variant::DecodeGreedy);
+    let bucket = Bucket::decode(4, true);
 
     // The forward itself launches differently for the new generation, under the same kernels:
     // its native kernels run at shapes no serving graph ran, so the bucket is rehearsed first.
@@ -785,20 +766,17 @@ fn a_changed_launch_table_is_captured_again() {
 fn a_bucket_switches_ahead_of_the_others_within_its_batches_stamp() {
     let (mut runner, serving) = captured();
     let next = replacing(&runner, &serving, 2, "rms_norm");
-    let (large, small) = (
-        Bucket::decode(4, Variant::DecodeGreedy),
-        Bucket::decode(2, Variant::DecodeGreedy),
-    );
+    let (large, small) = (Bucket::decode(4, true), Bucket::decode(2, true));
 
     // Nothing switches before its capture is installed.
     let buckets = runner.graphs.prepare(&runner, Arc::clone(&next)).unwrap();
-    assert!(runner.graphs.switch_buckets(2, &[large]).is_err());
+    assert!(runner.graphs.switch_buckets(2, std::slice::from_ref(&large)).is_err());
     captured_beside(&runner, &buckets, Some(&serving), &next);
 
     // The large bucket switches; the small one serves its kept graph.
-    runner.graphs.switch_buckets(2, &[large]).unwrap();
-    assert_eq!(replayed(&mut runner, 3, 2), (large, Some(2)));
-    assert_eq!(replayed(&mut runner, 2, 2), (small, Some(1)));
+    runner.graphs.switch_buckets(2, std::slice::from_ref(&large)).unwrap();
+    assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(2)));
+    assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
 
     // A batch stamped with the kept generation replays the kept graph of a switched bucket.
     assert_eq!(replayed(&mut runner, 3, 1), (large, Some(1)));
@@ -837,7 +815,7 @@ fn after_a_rollback_no_step_replays_the_rolled_back_generation() {
 #[test]
 fn a_rollback_on_trial_serves_the_kept_generation_again() {
     let (runner, serving) = captured();
-    let bucket = Bucket::decode(4, Variant::DecodeGreedy);
+    let bucket = Bucket::decode(4, true);
     let kept = runner.graphs.launch_table(&bucket).unwrap();
 
     runner.model.deep.store(true, Ordering::Relaxed);
@@ -913,19 +891,13 @@ fn a_generation_examines_the_most_replayed_bucket_first() {
         .state
         .borrow_mut()
         .uses
-        .insert(Bucket::decode(2, Variant::DecodeGreedy), 7);
+        .insert(Bucket::decode(2, true), 7);
 
     let order = runner
         .graphs
         .prepare(&runner, replacing(&runner, &serving, 2, "rms_norm"))
         .unwrap();
-    assert_eq!(
-        order,
-        [
-            Bucket::decode(2, Variant::DecodeGreedy),
-            Bucket::decode(4, Variant::DecodeGreedy)
-        ]
-    );
+    assert_eq!(order, [Bucket::decode(2, true), Bucket::decode(4, true)]);
 }
 
 #[test]

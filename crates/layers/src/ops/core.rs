@@ -1,0 +1,717 @@
+//! Core numerical operators for transformer and causal-LM layers.
+
+use uniserve::kernel::{Arg, Op, listed};
+use uniserve::tensor::Tensor;
+
+/// Declares an operator whose arguments are named fields of one kind each: `read` (`&Tensor`),
+/// `write` (`&mut Tensor`), `output` (an unbound `&mut Tensor` the kernel binds), `float` (`f32`),
+/// and `integer` (`usize`).
+macro_rules! operator {
+    (
+        $(#[$meta:meta])*
+        $op:ident, $args:ident = $name:literal {
+            $($(#[$field_meta:meta])* $field:ident: $kind:ident),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        pub struct $op;
+
+        #[doc = concat!("The arguments of [`", stringify!($op), "`].")]
+        pub struct $args<'a> {
+            $($(#[$field_meta])* pub $field: operator!(@type 'a, $kind),)*
+        }
+
+        impl uniserve::kernel::Op for $op {
+            const NAME: &'static str = $name;
+            type Args<'a> = $args<'a>;
+
+            fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<uniserve::kernel::Arg<'a>> {
+                vec![$(operator!(@arg $kind, arguments.$field)),*]
+            }
+
+            fn from_arguments<'a>(
+                arguments: Vec<uniserve::kernel::Arg<'a>>,
+            ) -> uniserve::Result<$args<'a>> {
+                let [$($field),*] = uniserve::kernel::listed(Self::NAME, arguments)?;
+                Ok($args {
+                    $($field: operator!(@from $kind, $field),)*
+                })
+            }
+        }
+    };
+
+    (@type $lifetime:lifetime, read) => { &$lifetime uniserve::tensor::Tensor };
+    (@type $lifetime:lifetime, write) => { &$lifetime mut uniserve::tensor::Tensor };
+    (@type $lifetime:lifetime, output) => { &$lifetime mut uniserve::tensor::Tensor };
+    (@type $lifetime:lifetime, float) => { f32 };
+    (@type $lifetime:lifetime, integer) => { usize };
+
+    (@arg read, $value:expr) => { uniserve::kernel::Arg::Read($value) };
+    (@arg write, $value:expr) => { uniserve::kernel::Arg::Write(&mut *$value) };
+    (@arg output, $value:expr) => { uniserve::kernel::Arg::Output(&mut *$value) };
+    (@arg float, $value:expr) => { uniserve::kernel::Arg::Float($value) };
+    (@arg integer, $value:expr) => { uniserve::kernel::Arg::Integer($value) };
+
+    (@from read, $value:ident) => { $value.read()? };
+    (@from write, $value:ident) => { $value.write()? };
+    (@from output, $value:ident) => { $value.output()? };
+    (@from float, $value:ident) => { $value.float()? };
+    (@from integer, $value:ident) => { $value.integer()? };
+}
+
+/// `into = x + into`.
+pub struct Add;
+
+pub struct AddArgs<'a> {
+    pub x: &'a Tensor,
+    pub into: &'a mut Tensor,
+}
+
+impl Op for Add {
+    const NAME: &'static str = "scaled_add";
+    type Args<'a> = AddArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AddArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::Read(arguments.x), Arg::Write(arguments.into)]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<AddArgs<'a>> {
+        let [x, into] = listed(Self::NAME, arguments)?;
+        Ok(AddArgs {
+            x: x.read()?,
+            into: into.write()?,
+        })
+    }
+}
+
+/// `out = [left, right]` along the last axis.
+pub struct Cat;
+
+pub struct CatArgs<'a> {
+    pub left: &'a Tensor,
+    pub right: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Cat {
+    const NAME: &'static str = "cat";
+    type Args<'a> = CatArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut CatArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.left),
+            Arg::Read(arguments.right),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<CatArgs<'a>> {
+        let [left, right, out] = listed(Self::NAME, arguments)?;
+        Ok(CatArgs {
+            left: left.read()?,
+            right: right.read()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// `out[i] = table[ids[i] - first]`, and zeros for an id outside the table's rows.
+pub struct Embedding;
+
+pub struct EmbeddingArgs<'a> {
+    pub ids: &'a Tensor,
+    pub table: &'a Tensor,
+    /// The vocabulary id of the table's first row.
+    pub first: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Embedding {
+    const NAME: &'static str = "embedding";
+    type Args<'a> = EmbeddingArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut EmbeddingArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.table),
+            Arg::Integer(arguments.first),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<EmbeddingArgs<'a>> {
+        let [ids, table, first, out] = listed(Self::NAME, arguments)?;
+        Ok(EmbeddingArgs {
+            ids: ids.read()?,
+            table: table.read()?,
+            first: first.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// `out = x · weightᵀ`.
+pub struct Gemm;
+
+pub struct GemmArgs<'a> {
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Gemm {
+    const NAME: &'static str = "gemm";
+    type Args<'a> = GemmArgs<'a>;
+
+    /// A weight's element type selects the kernel: `gemm/bf16`, `gemm/f16`.
+    fn key(arguments: &GemmArgs<'_>) -> String {
+        arguments.weight.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut GemmArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<GemmArgs<'a>> {
+        let [x, weight, out] = listed(Self::NAME, arguments)?;
+        Ok(GemmArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// Block-scaled MXFP8 dense product.
+pub struct Mxfp8Gemm;
+
+pub struct Mxfp8GemmArgs<'a> {
+    pub codes: &'a Tensor,
+    pub a_scale: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub w_scale: &'a Tensor,
+    pub groups: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Mxfp8Gemm {
+    const NAME: &'static str = "mxfp8_gemm";
+    type Args<'a> = Mxfp8GemmArgs<'a>;
+
+    fn key(arguments: &Mxfp8GemmArgs<'_>) -> String {
+        arguments.out.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut Mxfp8GemmArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.codes),
+            Arg::Read(arguments.a_scale),
+            Arg::Read(arguments.weight),
+            Arg::Read(arguments.w_scale),
+            Arg::Integer(arguments.groups),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<Mxfp8GemmArgs<'a>> {
+        let [codes, a_scale, weight, w_scale, groups, out] = listed(Self::NAME, arguments)?;
+        Ok(Mxfp8GemmArgs {
+            codes: codes.read()?,
+            a_scale: a_scale.read()?,
+            weight: weight.read()?,
+            w_scale: w_scale.read()?,
+            groups: groups.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// `out[i] = x[indices[i]]` along the first axis.
+pub struct IndexSelect;
+
+pub struct IndexSelectArgs<'a> {
+    pub x: &'a Tensor,
+    pub indices: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for IndexSelect {
+    const NAME: &'static str = "index_select";
+    type Args<'a> = IndexSelectArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut IndexSelectArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.indices),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<IndexSelectArgs<'a>> {
+        let [x, indices, out] = listed(Self::NAME, arguments)?;
+        Ok(IndexSelectArgs {
+            x: x.read()?,
+            indices: indices.read()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// Chooses each request's next token from its logits, under its sampling parameters and seed.
+pub struct Sample;
+
+pub struct SampleArgs<'a> {
+    pub logits: &'a Tensor,
+    /// Each request's temperature, top-p, top-k and seed, from its record.
+    pub sampling: &'a Tensor,
+    pub tokens: &'a mut Tensor,
+}
+
+impl Op for Sample {
+    const NAME: &'static str = "sample";
+    type Args<'a> = SampleArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut SampleArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.logits),
+            Arg::Read(arguments.sampling),
+            Arg::Write(arguments.tokens),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<SampleArgs<'a>> {
+        let [logits, sampling, tokens] = listed(Self::NAME, arguments)?;
+        Ok(SampleArgs {
+            logits: logits.read()?,
+            sampling: sampling.read()?,
+            tokens: tokens.write()?,
+        })
+    }
+}
+
+/// `residual = x + residual`, then `out = rms_norm(residual) · weight` (or `· (1 + weight)`).
+pub struct AddRmsNorm;
+
+pub struct AddRmsNormArgs<'a> {
+    pub x: &'a Tensor,
+    pub residual: &'a mut Tensor,
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub centred: bool,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for AddRmsNorm {
+    const NAME: &'static str = "add_rms_norm";
+    type Args<'a> = AddRmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AddRmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Write(arguments.residual),
+            Arg::Read(arguments.weight),
+            Arg::Float(arguments.eps),
+            Arg::Integer(usize::from(arguments.centred)),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<AddRmsNormArgs<'a>> {
+        let [x, residual, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
+        Ok(AddRmsNormArgs {
+            x: x.read()?,
+            residual: residual.write()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            centred: centred.integer()? != 0,
+            out: out.write()?,
+        })
+    }
+}
+
+/// `out = rms_norm(x) · weight` (or `· (1 + weight)`).
+pub struct RmsNorm;
+
+pub struct RmsNormArgs<'a> {
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub centred: bool,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for RmsNorm {
+    const NAME: &'static str = "rms_norm";
+    type Args<'a> = RmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::Float(arguments.eps),
+            Arg::Integer(usize::from(arguments.centred)),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<RmsNormArgs<'a>> {
+        let [x, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
+        Ok(RmsNormArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            centred: centred.integer()? != 0,
+            out: out.write()?,
+        })
+    }
+}
+
+/// `out = silu(gate) · up`.
+pub struct SiluAndMul;
+
+pub struct SiluAndMulArgs<'a> {
+    pub gate: &'a Tensor,
+    pub up: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for SiluAndMul {
+    const NAME: &'static str = "silu_and_mul";
+    type Args<'a> = SiluAndMulArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut SiluAndMulArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.gate),
+            Arg::Read(arguments.up),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<SiluAndMulArgs<'a>> {
+        let [gate, up, out] = listed(Self::NAME, arguments)?;
+        Ok(SiluAndMulArgs {
+            gate: gate.read()?,
+            up: up.read()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// Inverse frequencies of a rotary embedding over `dim` channels of base `theta`, FP32 `[dim / 2]`.
+pub struct InvFreq;
+
+pub struct InvFreqArgs<'a> {
+    pub theta: f32,
+    pub dim: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for InvFreq {
+    const NAME: &'static str = "inv_freq";
+    type Args<'a> = InvFreqArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut InvFreqArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Float(arguments.theta),
+            Arg::Integer(arguments.dim),
+            Arg::Output(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<InvFreqArgs<'a>> {
+        let [theta, dim, out] = listed(Self::NAME, arguments)?;
+        Ok(InvFreqArgs {
+            theta: theta.float()?,
+            dim: dim.integer()?,
+            out: out.output()?,
+        })
+    }
+}
+
+/// Rotation factor tables of a batch's positions: `cos` and `sin`, FP32 `[tokens, dim / 2]`.
+pub struct Rotary;
+
+pub struct RotaryArgs<'a> {
+    pub positions: &'a Tensor,
+    pub inv_freq: &'a Tensor,
+    pub cos: &'a mut Tensor,
+    pub sin: &'a mut Tensor,
+}
+
+impl Op for Rotary {
+    const NAME: &'static str = "rotary";
+    type Args<'a> = RotaryArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RotaryArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.positions),
+            Arg::Read(arguments.inv_freq),
+            Arg::Write(arguments.cos),
+            Arg::Write(arguments.sin),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<RotaryArgs<'a>> {
+        let [positions, inv_freq, cos, sin] = listed(Self::NAME, arguments)?;
+        Ok(RotaryArgs {
+            positions: positions.read()?,
+            inv_freq: inv_freq.read()?,
+            cos: cos.write()?,
+            sin: sin.write()?,
+        })
+    }
+}
+
+/// Each head of `query` and `key`, `[tokens, heads, head_dim]`, RMS-normalized and rotated in place.
+pub struct QkNormRope;
+
+pub struct QkNormRopeArgs<'a> {
+    pub query: &'a mut Tensor,
+    pub key: &'a mut Tensor,
+    pub query_weight: &'a Tensor,
+    pub key_weight: &'a Tensor,
+    pub cos: &'a Tensor,
+    pub sin: &'a Tensor,
+    pub eps: f32,
+    pub centred: bool,
+}
+
+impl Op for QkNormRope {
+    const NAME: &'static str = "qk_norm_rope";
+    type Args<'a> = QkNormRopeArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut QkNormRopeArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Write(arguments.query),
+            Arg::Write(arguments.key),
+            Arg::Read(arguments.query_weight),
+            Arg::Read(arguments.key_weight),
+            Arg::Read(arguments.cos),
+            Arg::Read(arguments.sin),
+            Arg::Float(arguments.eps),
+            Arg::Integer(usize::from(arguments.centred)),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<QkNormRopeArgs<'a>> {
+        let [query, key, query_weight, key_weight, cos, sin, eps, centred] =
+            listed(Self::NAME, arguments)?;
+        Ok(QkNormRopeArgs {
+            query: query.write()?,
+            key: key.write()?,
+            query_weight: query_weight.read()?,
+            key_weight: key_weight.read()?,
+            cos: cos.read()?,
+            sin: sin.read()?,
+            eps: eps.float()?,
+            centred: centred.integer()? != 0,
+        })
+    }
+}
+
+/// Causal paged attention over a request's keys and values.
+pub struct PagedAttention;
+
+pub struct PagedAttentionArgs<'a> {
+    pub query: &'a Tensor,
+    pub key: &'a Tensor,
+    pub value: &'a Tensor,
+    pub past: &'a Tensor,
+    pub present: &'a mut Tensor,
+    pub layer: usize,
+    pub scale: f32,
+    pub max_kv_len: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for PagedAttention {
+    const NAME: &'static str = "paged_attention";
+    type Args<'a> = PagedAttentionArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut PagedAttentionArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.query),
+            Arg::Read(arguments.key),
+            Arg::Read(arguments.value),
+            Arg::Read(arguments.past),
+            Arg::Write(arguments.present),
+            Arg::Integer(arguments.layer),
+            Arg::Float(arguments.scale),
+            Arg::Integer(arguments.max_kv_len),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<PagedAttentionArgs<'a>> {
+        let [
+            query,
+            key,
+            value,
+            past,
+            present,
+            layer,
+            scale,
+            max_kv_len,
+            out,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(PagedAttentionArgs {
+            query: query.read()?,
+            key: key.read()?,
+            value: value.read()?,
+            past: past.read()?,
+            present: present.write()?,
+            layer: layer.integer()?,
+            scale: scale.float()?,
+            max_kv_len: max_kv_len.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// Unpads vocabulary shards into FP32 `[rows, vocabulary]` logits.
+pub struct VocabUnpad;
+
+pub struct VocabUnpadArgs<'a> {
+    pub projected: &'a Tensor,
+    pub vocabulary: usize,
+    pub ranks: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for VocabUnpad {
+    const NAME: &'static str = "vocab_unpad";
+    type Args<'a> = VocabUnpadArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut VocabUnpadArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.projected),
+            Arg::Integer(arguments.vocabulary),
+            Arg::Integer(arguments.ranks),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<VocabUnpadArgs<'a>> {
+        let [projected, vocabulary, ranks, out] = listed(Self::NAME, arguments)?;
+        Ok(VocabUnpadArgs {
+            projected: projected.read()?,
+            vocabulary: vocabulary.integer()?,
+            ranks: ranks.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// `out = x` with its elements in row-major contiguous order.
+pub struct Contiguous;
+
+pub struct ContiguousArgs<'a> {
+    pub x: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Contiguous {
+    const NAME: &'static str = "contiguous";
+    type Args<'a> = ContiguousArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut ContiguousArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::Read(arguments.x), Arg::Output(arguments.out)]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<ContiguousArgs<'a>> {
+        let [x, out] = listed(Self::NAME, arguments)?;
+        Ok(ContiguousArgs {
+            x: x.read()?,
+            out: out.output()?,
+        })
+    }
+}
+
+/// The activations [`ActAndMul`] and [`super::GatherGemm`] apply.
+pub mod activation {
+    pub const SILU: usize = 0;
+    pub const GELU: usize = 1;
+    pub const GELU_TANH: usize = 2;
+    pub const SIGMOID: usize = 3;
+}
+
+/// `out = activation(gate) · value`.
+pub struct ActAndMul;
+
+pub struct ActAndMulArgs<'a> {
+    pub gate: &'a Tensor,
+    pub value: &'a Tensor,
+    pub activation: usize,
+    pub stepwise: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for ActAndMul {
+    const NAME: &'static str = "act_and_mul";
+    type Args<'a> = ActAndMulArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut ActAndMulArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.gate),
+            Arg::Read(arguments.value),
+            Arg::Integer(arguments.activation),
+            Arg::Integer(arguments.stepwise),
+            Arg::Output(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<ActAndMulArgs<'a>> {
+        let [gate, value, activation, stepwise, out] = listed(Self::NAME, arguments)?;
+        Ok(ActAndMulArgs {
+            gate: gate.read()?,
+            value: value.read()?,
+            activation: activation.integer()?,
+            stepwise: stepwise.integer()?,
+            out: out.output()?,
+        })
+    }
+}
+
+/// `out = rms_norm(x) · weight · act(gate)` per row.
+pub struct GatedRmsNorm;
+
+pub struct GatedRmsNormArgs<'a> {
+    pub x: &'a Tensor,
+    pub gate: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub sigmoid: bool,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for GatedRmsNorm {
+    const NAME: &'static str = "gated_rms_norm";
+    type Args<'a> = GatedRmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut GatedRmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.gate),
+            Arg::Read(arguments.weight),
+            Arg::Float(arguments.eps),
+            Arg::Integer(usize::from(arguments.sigmoid)),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<GatedRmsNormArgs<'a>> {
+        let [x, gate, weight, eps, sigmoid, out] = listed(Self::NAME, arguments)?;
+        Ok(GatedRmsNormArgs {
+            x: x.read()?,
+            gate: gate.read()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            sigmoid: sigmoid.integer()? != 0,
+            out: out.write()?,
+        })
+    }
+}

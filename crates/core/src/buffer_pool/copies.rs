@@ -1,0 +1,1283 @@
+//! The copies a worker runs: `Clone`, `Load`, `Store` to the host, `Save`
+//! and `Restore`, and the `Finish` that ends each.
+//!
+//! The handler allocates the destination and responds with `Copy` with the runs to
+//! read and to write. The copy holds what it reads and what it writes until
+//! its `Finish` takes effect, which is when the `completed` of the copy's
+//! group has reached the stamp of the `Finish`: the worker has then ended
+//! the batch the copy ran with.
+
+use vstd::prelude::*;
+
+use crate::key::Key;
+use crate::storage::{Cause, Completion, GroupId, Medium, OwnerId, RequestId, Stamps};
+
+use super::util::{
+    bytes32_eq, div_ceil_u64, medium_eq, sat_add_u32,
+};
+use super::{
+    BlockId, BufferPool, ClientId, Copy, Deferred, Encoding, Held, Memories, QueueId, Taken,
+    Target, Validity,
+};
+
+verus! {
+
+impl BufferPool {
+    /// Records the copies the request `task` started. Each holds what it
+    /// reads and what it writes until it ends, and what it writes for a
+    /// target that exists, in place of no content others read, is private
+    /// by it.
+    pub(crate) fn hold_copies(&mut self, task: (QueueId, RequestId), copies: Vec<Copy>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups@ == old(self).groups@,
+    {
+        let client = task.0.0;
+        let mut i: usize = 0;
+        while i < copies.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                self.groups@ == old(self).groups@,
+                0 <= i <= copies@.len(),
+            decreases copies@.len() - i,
+        {
+            let mut r: usize = 0;
+            while r < copies[i].reads.len()
+                invariant
+                    self.inv(),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    self.groups@ == old(self).groups@,
+                    i < copies@.len(),
+                    0 <= r <= copies@[i as int].reads@.len(),
+                decreases copies@[i as int].reads@.len() - r,
+            {
+                self.touch(copies[i].reads[r]);
+                r = r + 1;
+            }
+            if self.live(client, &copies[i]) {
+                self.own_block(copies[i].write);
+            }
+            self.touch(copies[i].write);
+            i = i + 1;
+        }
+        self.copies_insert(task, copies);
+    }
+
+    /// A copy of the session `client` ended: it lets go of what it read and
+    /// what it wrote.
+    pub(crate) fn drop_copy(&mut self, client: ClientId, copy: Copy)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups@ == old(self).groups@,
+    {
+        if self.live(client, &copy) {
+            self.disown_block(copy.write);
+        }
+        let mut r: usize = 0;
+        while r < copy.reads.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                self.groups@ == old(self).groups@,
+                0 <= r <= copy.reads@.len(),
+            decreases copy.reads@.len() - r,
+        {
+            self.reclaim(copy.reads[r]);
+            r = r + 1;
+        }
+        self.reclaim(copy.write);
+    }
+
+    /// Whether a copy reads or writes for the owner: one that writes for a
+    /// position of its tables or for its slot, or reads its slot.
+    pub(crate) fn copied(&self, client: ClientId, owner: OwnerId) -> bool
+        requires
+            self.inv(),
+    {
+        let slot = match self.owners_find(client, owner) {
+            Some(idx) => self.owners[idx].1.slot,
+            None => return false,
+        };
+        let mut i: usize = 0;
+        while i < self.copies.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.copies@.len(),
+            decreases self.copies@.len() - i,
+        {
+            if self.copies[i].0.0.0 == client {
+                let list = &self.copies[i].1;
+                let mut j: usize = 0;
+                while j < list.len()
+                    invariant
+                        0 <= j <= list@.len(),
+                    decreases list@.len() - j,
+                {
+                    let named = match list[j].to {
+                        Target::Owner { owner: target, .. } | Target::Slot { owner: target } => {
+                            target.0 == owner.0
+                        }
+                        _ => false,
+                    };
+                    if named {
+                        return true;
+                    }
+                    let mut r: usize = 0;
+                    while r < list[j].reads.len()
+                        invariant
+                            j < list@.len(),
+                            0 <= r <= list@[j as int].reads@.len(),
+                        decreases list@[j as int].reads@.len() - r,
+                    {
+                        if list[j].reads[r] == slot {
+                            return true;
+                        }
+                        r = r + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// The class of a session that holds stored trajectories (R1).
+    fn trajectory(&self, client: ClientId) -> Result<u8, Cause>
+        requires
+            self.inv(),
+    {
+        match self.classes_find(client) {
+            Some(idx) => Ok(self.classes[idx].2),
+            None => Err(Cause::Class),
+        }
+    }
+
+    /// The units of a host copy of a block of a class: the configured size,
+    /// or the units whose part on one rank holds what the block holds on one
+    /// rank (`crate::storage::Region::part_bytes`).
+    fn host_units(&self, client: ClientId, class: u8, block_id: BlockId) -> Result<(u8, u32), Cause>
+        requires
+            self.inv(),
+    {
+        let found = match self.class(client, class) {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        let (region, units) = match found.host {
+            Some(pair) => pair,
+            None => return Err(Cause::Class),
+        };
+        if units > 0 {
+            return Ok((region, units));
+        }
+        let breg = self.block_region(block_id) as usize;
+        if breg >= self.regions.len() || (region as usize) >= self.regions.len() {
+            return Err(Cause::Class);
+        }
+        let part = self.regions[breg].part_bytes;
+        let dest_part = self.regions[region as usize].part_bytes;
+        if dest_part == 0 {
+            return Err(Cause::Size);
+        }
+        let blk_units = self.block_units(block_id) as u64;
+        let bytes = match super::util::checked_mul_u64(blk_units, part) {
+            Some(b) => b,
+            None => return Err(Cause::Size),
+        };
+        let size = div_ceil_u64(bytes, dest_part);
+        if size > u32::MAX as u64 {
+            return Err(Cause::Size);
+        }
+        Ok((region, size as u32))
+    }
+
+    /// Whether the owners of a class may be given a host copy written in
+    /// `written`, and the encodings its copy names: `None` when the copy is
+    /// in the class's own encoding and its bytes are copied as they are.
+    fn convertible(
+        &self,
+        client: ClientId,
+        class: u8,
+        host_id: BlockId,
+        written: Encoding,
+    ) -> Result<Option<Encoding>, Cause>
+        requires
+            self.inv(),
+    {
+        let found = match self.class(client, class) {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        if !bytes32_eq(&written.0, &found.tensors) {
+            return Err(Cause::Class);
+        }
+        match found.host {
+            Some((own, _)) if own == self.block_region(host_id) => {
+                if !bytes32_eq(&written.1, &found.encoding) {
+                    Ok(Some((written.1, found.encoding)))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Err(Cause::Class),
+        }
+    }
+
+    /// R5: a clone is a new private block that the worker fills from the
+    /// cached one; the cached block is never given out as private.
+    pub(crate) fn clone_block(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        key: Key,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let group = match self.settled(client, owner) {
+            Ok(idx) => self.owners[idx].1.group,
+            Err(c) => return Err(c),
+        };
+        if let Err(c) = self.class(client, class) {
+            return Err(c);
+        }
+        if !self.free_positions(client, owner, class, at, 1) {
+            return Err(Cause::Position);
+        }
+        // The copy holds the block it reads, so no eviction for its destination takes it.
+        let source = match self.usable(client, group, class, &key) {
+            Some(bid) => bid,
+            None => return Err(Cause::Key),
+        };
+        let region = self.block_region(source);
+        let size = self.block_units(source);
+
+        let mut skip: Vec<BlockId> = Vec::new();
+        skip.push(source);
+        let evicted = match self.room(queue, region, 1, size, skip.as_slice()) {
+            Some(keys) => keys,
+            None => return Ok(Some(Completion::Full { region })),
+        };
+        let mut blocks = self.obtain(region, class, 1, size, evicted.as_slice(), Validity::NOWHERE);
+        let write = match blocks.pop() {
+            Some(bid) => bid,
+            None => return Err(Cause::Size),
+        };
+
+        let from = self.block_stated(source);
+        let to = self.block_stated(write);
+        let target = Target::Owner {
+            owner,
+            class,
+            at,
+            key: None,
+        };
+        let memory = self.memory(client, group);
+        self.retain_block(source);
+        let mut reads: Vec<BlockId> = Vec::new();
+        reads.push(source);
+        let copy = Copy {
+            memory,
+            reads,
+            write,
+            to: target,
+            fill: false,
+            deadline: None,
+        };
+        let mut copies: Vec<Copy> = Vec::new();
+        copies.push(copy);
+        self.hold_copies((queue, id), copies);
+        let mut stated_keys: Vec<Key> = Vec::new();
+        stated_keys.push(key);
+        Ok(Some(Completion::Copy {
+            group,
+            keys: stated_keys,
+            from,
+            to,
+            evicted,
+            encodings: None,
+            parts: Vec::new(),
+        }))
+    }
+
+    /// Whether something fills one of the memories `memory` of the block: a
+    /// load, a transfer or a crossing on the device, a store on the host.
+    pub(crate) fn filling(&self, block_id: BlockId, memory: Memories) -> bool
+        requires
+            self.inv(),
+    {
+        let mut i: usize = 0;
+        while i < self.copies.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.copies@.len(),
+            decreases self.copies@.len() - i,
+        {
+            let list = &self.copies[i].1;
+            let mut j: usize = 0;
+            while j < list.len()
+                invariant
+                    0 <= j <= list@.len(),
+                decreases list@.len() - j,
+            {
+                if list[j].fill && list[j].memory.meets(memory) && list[j].write == block_id {
+                    return true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        keys: &[Key],
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let group = match self.settled(client, owner) {
+            Ok(idx) => self.owners[idx].1.group,
+            Err(c) => return Err(c),
+        };
+        if let Err(c) = self.class(client, class) {
+            return Err(c);
+        }
+        let region = match self.region(client, group, class) {
+            Ok(r) => r,
+            Err(c) => return Err(c),
+        };
+        let memory = self.memory(client, group);
+        let my_maker = self.made_by(client);
+
+        let mut sources: Vec<(Key, BlockId, Option<BlockId>)> = Vec::new();
+        let mut skip: Vec<BlockId> = Vec::new();
+        let mut encoded: Option<(Encoding, Option<Encoding>)> = None;
+        let mut ki: usize = 0;
+        while ki < keys.len()
+            invariant
+                self.inv(),
+                0 <= ki <= keys@.len(),
+            decreases keys@.len() - ki,
+        {
+            let key = keys[ki];
+            let cidx = match self.cache_find(&key) {
+                Ok(idx) if self.cache[idx].1.class == class => idx,
+                _ => break,
+            };
+            let (host_id, written) = match self.cache[cidx].1.host {
+                Some((h_id, maker, w))
+                    if self.visible(maker, client) && self.loadable(client, group, class, h_id) =>
+                {
+                    (h_id, w)
+                }
+                _ => break,
+            };
+            // Find existing device copy in `region`, if any.
+            let mut dev_found: Option<(BlockId, Option<u64>)> = None;
+            let dev_len = self.cache[cidx].1.device.len();
+            let mut di: usize = 0;
+            while di < dev_len
+                invariant
+                    self.inv(),
+                    cidx < self.cache@.len(),
+                    dev_len == self.cache@[cidx as int].1.device@.len(),
+                    0 <= di <= dev_len,
+                decreases dev_len - di,
+            {
+                let (bid, maker) = self.cache[cidx].1.device[di];
+                if self.block_region(bid) == region {
+                    dev_found = Some((bid, maker));
+                    break;
+                }
+                di = di + 1;
+            }
+            let fills: Option<BlockId> = match dev_found {
+                Some((bid, maker))
+                    if !self.block_valid(bid).meets(memory) && maker == my_maker =>
+                {
+                    if self.filling(bid, memory) {
+                        break;
+                    }
+                    Some(bid)
+                }
+                Some((bid, maker))
+                    if self.block_valid(bid).meets(memory) && self.visible(maker, client) =>
+                {
+                    break;
+                }
+                _ => None,
+            };
+            let converted = match self.convertible(client, class, host_id, written) {
+                Ok(conv) => conv,
+                Err(cause) => {
+                    if sources.len() == 0 {
+                        return Err(cause);
+                    }
+                    break;
+                }
+            };
+            match encoded {
+                Some((first, _)) => {
+                    if !bytes32_eq(&first.0, &written.0) || !bytes32_eq(&first.1, &written.1) {
+                        break;
+                    }
+                }
+                None => {
+                    encoded = Some((written, converted));
+                }
+            }
+            skip.push(host_id);
+            if let Some(fill_id) = fills {
+                skip.push(fill_id);
+            }
+            sources.push((key, host_id, fills));
+            ki = ki + 1;
+        }
+        if sources.len() == 0 {
+            return Ok(Some(Completion::Loaded));
+        }
+        let encodings = match encoded {
+            Some((_, conv)) => conv,
+            None => None,
+        };
+        if sources.len() > u32::MAX as usize
+            || !self.free_positions(client, owner, class, at, sources.len() as u32)
+        {
+            return Err(Cause::Position);
+        }
+
+        let mut new_count: u32 = 0;
+        let mut si: usize = 0;
+        while si < sources.len()
+            invariant
+                0 <= si <= sources@.len(),
+                new_count as usize <= si,
+            decreases sources@.len() - si,
+        {
+            if sources[si].2.is_none() {
+                new_count = sat_add_u32(new_count, 1);
+            }
+            si = si + 1;
+        }
+
+        let fixed_size = match self.class(client, class) {
+            Ok(c) => c.units,
+            Err(e) => return Err(e),
+        };
+        let size = if fixed_size > 0 {
+            fixed_size
+        } else {
+            let host0 = sources[0].1;
+            let hreg = self.block_region(host0) as usize;
+            if hreg >= self.regions.len() || (region as usize) >= self.regions.len() {
+                return Err(Cause::Class);
+            }
+            let dest_part = self.regions[region as usize].part_bytes;
+            if dest_part == 0 {
+                return Err(Cause::Size);
+            }
+            let hpart = self.regions[hreg].part_bytes;
+            let hunits = self.block_units(host0) as u64;
+            let bytes = match super::util::checked_mul_u64(hunits, hpart) {
+                Some(b) => b,
+                None => return Err(Cause::Size),
+            };
+            let sz = div_ceil_u64(bytes, dest_part);
+            if sz > u32::MAX as u64 {
+                return Err(Cause::Size);
+            }
+            sz as u32
+        };
+
+        let evicted = match self.room(queue, region, new_count, size, skip.as_slice()) {
+            Some(keys) => keys,
+            None => return Ok(Some(Completion::Full { region })),
+        };
+        let blocks = self.obtain(region, class, new_count, size, evicted.as_slice(), Validity::NOWHERE);
+
+        let mut from: Vec<crate::storage::Run> = Vec::new();
+        let mut to: Vec<crate::storage::Run> = Vec::new();
+        let mut copies: Vec<Copy> = Vec::new();
+        let mut stated: Vec<Key> = Vec::with_capacity(sources.len());
+        let mut bi: usize = 0;
+        let mut idx: usize = 0;
+        while idx < sources.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= idx <= sources@.len(),
+                0 <= bi <= blocks@.len(),
+            decreases sources@.len() - idx,
+        {
+            let (key, host_id, fills) = sources[idx];
+            stated.push(key);
+            let fill = fills.is_some();
+            let write_id = match fills {
+                Some(fid) => {
+                    self.retain_block(fid);
+                    fid
+                }
+                None => {
+                    if bi >= blocks.len() {
+                        break;
+                    }
+                    let bid = blocks[bi];
+                    bi = bi + 1;
+                    bid
+                }
+            };
+            let hruns = self.block_stated(host_id);
+            let mut r1: usize = 0;
+            while r1 < hruns.len()
+                invariant
+                    0 <= r1 <= hruns@.len(),
+                decreases hruns@.len() - r1,
+            {
+                from.push(hruns[r1]);
+                r1 = r1 + 1;
+            }
+            let wruns = self.block_stated(write_id);
+            let mut r2: usize = 0;
+            while r2 < wruns.len()
+                invariant
+                    0 <= r2 <= wruns@.len(),
+                decreases wruns@.len() - r2,
+            {
+                to.push(wruns[r2]);
+                r2 = r2 + 1;
+            }
+            self.retain_block(host_id);
+            let mut reads: Vec<BlockId> = Vec::new();
+            reads.push(host_id);
+            let position = sat_add_u32(at, idx as u32);
+            let target = Target::Owner {
+                owner,
+                class,
+                at: position,
+                key: Some(key),
+            };
+            copies.push(Copy {
+                memory,
+                reads,
+                write: write_id,
+                to: target,
+                fill,
+                deadline: None,
+            });
+            idx = idx + 1;
+        }
+        // Any unused newly obtained blocks (cannot happen when `room` succeeded, but safe):
+        while bi < blocks.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= bi <= blocks@.len(),
+            decreases blocks@.len() - bi,
+        {
+            self.reclaim(blocks[bi]);
+            bi = bi + 1;
+        }
+        self.hold_copies((queue, id), copies);
+        Ok(Some(Completion::Copy {
+            group,
+            keys: stated,
+            from,
+            to,
+            evicted,
+            encodings,
+            parts: Vec::new(),
+        }))
+    }
+
+    pub(crate) fn store(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        group: GroupId,
+        keys: &[Key],
+        tier: Medium,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let gidx = match self.groups_find(client, group) {
+            Some(i) => i,
+            None => return Err(Cause::Group),
+        };
+        if !medium_eq(tier, Medium::Host) {
+            return Err(Cause::Class);
+        }
+        let memory = self.memory(client, group);
+        let maker = self.made_by(client);
+
+        // `(key, device_id, host_region, units, fill_host_or_none, write_parts, class)`
+        let mut sources: Vec<(Key, BlockId, u8, u32, Option<BlockId>, Memories, u8)> = Vec::new();
+        let mut ki: usize = 0;
+        while ki < keys.len()
+            invariant
+                self.inv(),
+                gidx < self.groups@.len(),
+                0 <= ki <= keys@.len(),
+            decreases keys@.len() - ki,
+        {
+            let key = keys[ki];
+            let cidx = match self.cache_find(&key) {
+                Ok(idx) => idx,
+                Err(_) => {
+                    ki = ki + 1;
+                    continue;
+                }
+            };
+            let entry_class = self.cache[cidx].1.class;
+            if (entry_class as usize) >= self.groups[gidx].1.regions.len() {
+                ki = ki + 1;
+                continue;
+            }
+            // Find a device copy in one of the group's regions for `entry_class`.
+            let mut dev_id: Option<BlockId> = None;
+            let dev_len = self.cache[cidx].1.device.len();
+            let mut di: usize = 0;
+            while di < dev_len
+                invariant
+                    self.inv(),
+                    gidx < self.groups@.len(),
+                    cidx < self.cache@.len(),
+                    (entry_class as usize) < self.groups@[gidx as int].1.regions@.len(),
+                    dev_len == self.cache@[cidx as int].1.device@.len(),
+                    0 <= di <= dev_len,
+                decreases dev_len - di,
+            {
+                let (bid, dev_maker) = self.cache[cidx].1.device[di];
+                let breg = self.block_region(bid);
+                let in_own = super::util::contains_u8(
+                    self.groups[gidx].1.regions[entry_class as usize].as_slice(),
+                    breg,
+                );
+                if in_own && self.block_valid(bid).meets(memory) && self.visible(dev_maker, client) {
+                    dev_id = Some(bid);
+                    break;
+                }
+                di = di + 1;
+            }
+            let block_id = match dev_id {
+                Some(bid) => bid,
+                None => {
+                    ki = ki + 1;
+                    continue;
+                }
+            };
+            let parts = self.parts(client, group, entry_class);
+            let (fill_host, write_parts) = match self.cache[cidx].1.host {
+                None => (None, parts),
+                Some((host_id, made, _)) => {
+                    let lacking = self.block_valid(host_id).lacking(parts);
+                    if lacking.is_empty() || made != maker || self.filling(host_id, Memories::ALL) {
+                        ki = ki + 1;
+                        continue;
+                    }
+                    (Some(host_id), lacking)
+                }
+            };
+            let (region, units) = match fill_host {
+                Some(host_id) => (self.block_region(host_id), self.block_units(host_id)),
+                None => match self.host_units(client, entry_class, block_id) {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        ki = ki + 1;
+                        continue;
+                    }
+                },
+            };
+            sources.push((key, block_id, region, units, fill_host, write_parts, entry_class));
+            ki = ki + 1;
+        }
+        if sources.len() == 0 {
+            return Ok(Some(Completion::Stored { keys: Vec::new() }));
+        }
+        let region = sources[0].2;
+        let size = sources[0].3;
+        let class = sources[0].6;
+
+        // One request stores blocks of one class, host region and size.
+        let mut filtered: Vec<(Key, BlockId, Option<BlockId>, Memories)> = Vec::new();
+        let mut skip: Vec<BlockId> = Vec::new();
+        let mut new_count: u32 = 0;
+        let mut fi: usize = 0;
+        while fi < sources.len()
+            invariant
+                0 <= fi <= sources@.len(),
+            decreases sources@.len() - fi,
+        {
+            let (key, dev_id, other_reg, units, fill_host, write_parts, of_class) = sources[fi];
+            if other_reg == region && units == size && of_class == class {
+                skip.push(dev_id);
+                if let Some(hid) = fill_host {
+                    skip.push(hid);
+                } else {
+                    new_count = sat_add_u32(new_count, 1);
+                }
+                filtered.push((key, dev_id, fill_host, write_parts));
+            }
+            fi = fi + 1;
+        }
+
+        let evicted = match self.room(queue, region, new_count, size, skip.as_slice()) {
+            Some(keys) => keys,
+            None => return Ok(Some(Completion::Full { region })),
+        };
+        let blocks = self.obtain(region, class, new_count, size, evicted.as_slice(), Validity::NOWHERE);
+
+        let mut from: Vec<crate::storage::Run> = Vec::new();
+        let mut to: Vec<crate::storage::Run> = Vec::new();
+        let mut copies: Vec<Copy> = Vec::new();
+        let mut written: Vec<u64> = Vec::new();
+        let mut stated: Vec<Key> = Vec::with_capacity(filtered.len());
+        let mut bi: usize = 0;
+        let mut idx: usize = 0;
+        while idx < filtered.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= idx <= filtered@.len(),
+                0 <= bi <= blocks@.len(),
+            decreases filtered@.len() - idx,
+        {
+            let (key, dev_id, fill_host, write_parts) = filtered[idx];
+            stated.push(key);
+            let (write_id, fill) = match fill_host {
+                Some(hid) => {
+                    self.retain_block(hid);
+                    (hid, true)
+                }
+                None => {
+                    if bi >= blocks.len() {
+                        break;
+                    }
+                    let bid = blocks[bi];
+                    bi = bi + 1;
+                    (bid, false)
+                }
+            };
+            written.push(self.stated_parts(client, group, class, write_parts));
+            let druns = self.block_stated(dev_id);
+            let mut r1: usize = 0;
+            while r1 < druns.len()
+                invariant
+                    0 <= r1 <= druns@.len(),
+                decreases druns@.len() - r1,
+            {
+                from.push(druns[r1]);
+                r1 = r1 + 1;
+            }
+            let wruns = self.block_stated(write_id);
+            let mut r2: usize = 0;
+            while r2 < wruns.len()
+                invariant
+                    0 <= r2 <= wruns@.len(),
+                decreases wruns@.len() - r2,
+            {
+                to.push(wruns[r2]);
+                r2 = r2 + 1;
+            }
+            self.retain_block(dev_id);
+            let mut reads: Vec<BlockId> = Vec::new();
+            reads.push(dev_id);
+            copies.push(Copy {
+                memory: write_parts,
+                reads,
+                write: write_id,
+                to: Target::Entry { key, remote: false },
+                fill,
+                deadline: None,
+            });
+            idx = idx + 1;
+        }
+        while bi < blocks.len()
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= bi <= blocks@.len(),
+            decreases blocks@.len() - bi,
+        {
+            self.reclaim(blocks[bi]);
+            bi = bi + 1;
+        }
+        self.hold_copies((queue, id), copies);
+        Ok(Some(Completion::Copy {
+            group,
+            keys: stated,
+            from,
+            to,
+            evicted,
+            encodings: None,
+            parts: written,
+        }))
+    }
+
+    pub(crate) fn save(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        owner: OwnerId,
+        key: Key,
+        units: u32,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let (group, slot) = match self.settled(client, owner) {
+            Ok(idx) => (self.owners[idx].1.group, self.owners[idx].1.slot),
+            Err(c) => return Err(c),
+        };
+        // R1: one save or restore of an owner's slot at a time.
+        if self.copied(client, owner) {
+            return Err(Cause::Copy);
+        }
+        let trajectory = match self.trajectory(client) {
+            Ok(t) => t,
+            Err(c) => return Err(c),
+        };
+        if let Some(entry) = self.cache_get(&key) {
+            if entry.host.is_some() || entry.class != trajectory {
+                return Err(Cause::Key);
+            }
+        }
+        let region = match self.class(client, trajectory) {
+            Ok(c) => match c.host {
+                Some((r, _)) => r,
+                None => return Err(Cause::Class),
+            },
+            Err(e) => return Err(e),
+        };
+        if units == 0 {
+            return Err(Cause::Size);
+        }
+
+        let mut skip: Vec<BlockId> = Vec::new();
+        skip.push(slot);
+        let evicted = match self.room(queue, region, 1, units, skip.as_slice()) {
+            Some(keys) => keys,
+            None => return Ok(Some(Completion::Full { region })),
+        };
+        let parts = self.parts(client, group, trajectory);
+        let mut blocks =
+            self.obtain(region, trajectory, 1, units, evicted.as_slice(), Validity::NOWHERE);
+        let write = match blocks.pop() {
+            Some(bid) => bid,
+            None => return Err(Cause::Size),
+        };
+
+        let from = self.block_stated(slot);
+        let to = self.block_stated(write);
+        let target = Target::Entry { key, remote: false };
+        self.retain_block(slot);
+        let mut reads: Vec<BlockId> = Vec::new();
+        reads.push(slot);
+        let copy = Copy {
+            memory: parts,
+            reads,
+            write,
+            to: target,
+            fill: false,
+            deadline: None,
+        };
+        let mut copies: Vec<Copy> = Vec::new();
+        copies.push(copy);
+        self.hold_copies((queue, id), copies);
+        let mut stated_keys: Vec<Key> = Vec::new();
+        stated_keys.push(key);
+        let mut stated_parts: Vec<u64> = Vec::new();
+        stated_parts.push(self.stated_parts(client, group, trajectory, parts));
+        Ok(Some(Completion::Copy {
+            group,
+            keys: stated_keys,
+            from,
+            to,
+            evicted,
+            encodings: None,
+            parts: stated_parts,
+        }))
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        owner: OwnerId,
+        key: Key,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let (group, slot) = match self.settled(client, owner) {
+            Ok(idx) => (self.owners[idx].1.group, self.owners[idx].1.slot),
+            Err(c) => return Err(c),
+        };
+        if self.copied(client, owner) {
+            return Err(Cause::Copy);
+        }
+        let trajectory = match self.trajectory(client) {
+            Ok(t) => t,
+            Err(c) => return Err(c),
+        };
+        let cidx = match self.cache_find(&key) {
+            Ok(idx) if self.cache[idx].1.class == trajectory => idx,
+            _ => return Err(Cause::Key),
+        };
+        let (host_id, written) = match self.cache[cidx].1.host {
+            Some((h_id, maker, w))
+                if self.visible(maker, client) && self.loadable(client, group, trajectory, h_id) =>
+            {
+                (h_id, w)
+            }
+            _ => return Err(Cause::Key),
+        };
+        let encodings = match self.convertible(client, trajectory, host_id, written) {
+            Ok(enc) => enc,
+            Err(c) => return Err(c),
+        };
+
+        let from = self.block_stated(host_id);
+        let to = self.block_stated(slot);
+        let target = Target::Slot { owner };
+        self.retain_block(host_id);
+        self.retain_block(slot);
+        let mut reads: Vec<BlockId> = Vec::new();
+        reads.push(host_id);
+        let copy = Copy {
+            memory: Memories::NONE,
+            reads,
+            write: slot,
+            to: target,
+            fill: false,
+            deadline: None,
+        };
+        let mut copies: Vec<Copy> = Vec::new();
+        copies.push(copy);
+        self.hold_copies((queue, id), copies);
+        let mut stated_keys: Vec<Key> = Vec::new();
+        stated_keys.push(key);
+        Ok(Some(Completion::Copy {
+            group,
+            keys: stated_keys,
+            from,
+            to,
+            evicted: Vec::new(),
+            encodings,
+            parts: Vec::new(),
+        }))
+    }
+
+    /// One `Finish` ends a copy: R1 refuses one that names no copy a
+    /// worker of the session runs, or a copy whose `Finish` waits.
+    pub(crate) fn finish(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        copy: RequestId,
+        ok: bool,
+        after: Stamps,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let run_by_worker = match self.copies_find((queue, copy)) {
+            Some(cidx) => {
+                let list = &self.copies[cidx].1;
+                let mut all_none = true;
+                let mut i: usize = 0;
+                while i < list.len()
+                    invariant
+                        0 <= i <= list@.len(),
+                    decreases list@.len() - i,
+                {
+                    if list[i].deadline.is_some() {
+                        all_none = false;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                all_none
+            }
+            None => false,
+        };
+        let mut waits = false;
+        let mut gi: usize = 0;
+        while gi < self.groups.len() && !waits
+            invariant
+                0 <= gi <= self.groups@.len(),
+            decreases self.groups@.len() - gi,
+        {
+            let deferred = &self.groups[gi].1.deferred;
+            let mut di: usize = 0;
+            while di < deferred.len()
+                invariant
+                    0 <= di <= deferred@.len(),
+                decreases deferred@.len() - di,
+            {
+                if let Deferred::Finish {
+                    queue: of,
+                    copy: other,
+                    ..
+                } = &deferred[di].1
+                {
+                    if of.0 == queue.0 && of.1 == queue.1 && other.0 == copy.0 {
+                        waits = true;
+                        break;
+                    }
+                }
+                di = di + 1;
+            }
+            gi = gi + 1;
+        }
+        if !run_by_worker || waits {
+            return Err(Cause::Copy);
+        }
+        if let Err(c) = self.stamped(queue.0, &after) {
+            return Err(c);
+        }
+
+        self.defer(
+            queue.0,
+            after,
+            Deferred::Finish {
+                queue,
+                request: id,
+                copy,
+                ok,
+                rest: Vec::new(),
+            },
+        );
+        Ok(None)
+    }
+
+    /// The end of a copy takes effect (R3: its workers have ended the batch
+    /// it ran with). When it failed the destinations retire, nothing is
+    /// cached and the positions are free.
+    pub(crate) fn finished(&mut self, queue: QueueId, copy: RequestId, ok: bool) -> (res: Completion)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups@ == old(self).groups@,
+    {
+        let client = queue.0;
+        let mut copies = match self.copies_remove((queue, copy)) {
+            Some(c) => c,
+            None => Vec::new(),
+        };
+        let mut completion = Completion::Done;
+        let mut duplicate = false;
+
+        // Drain copies in original order.
+        super::util::vec_reverse(&mut copies);
+        while copies.len() > 0
+            invariant
+                self.inv(),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                self.groups@ == old(self).groups@,
+            decreases copies@.len(),
+        {
+            let cp = match copies.pop() {
+                Some(c) => c,
+                None => break,
+            };
+            let memory = cp.memory;
+            if ok {
+                completion = match cp.to {
+                    Target::Owner {
+                        owner,
+                        class,
+                        at,
+                        key,
+                    } => {
+                        let (held, comp, is_dup) = match key {
+                            None => {
+                                self.set_block_valid(cp.write, Validity::In(memory));
+                                (Held::Private(cp.write), Completion::Cloned, false)
+                            }
+                            Some(k) => self.loaded(client, &cp, (k, class), memory, duplicate),
+                        };
+                        duplicate = is_dup;
+                        if let Some(oidx) = self.owners_find(client, owner) {
+                            if (class as usize) < self.owners[oidx].1.tables.len() {
+                                self.retain_block(held.block_id());
+                                if held.is_private() {
+                                    self.own_block(held.block_id());
+                                }
+                                if let Some(oi2) = self.owners_find(client, owner) {
+                                    if let Some(prev) = self.owner_table_insert(oi2, class, at, held) {
+                                        if prev.is_private() {
+                                            self.disown_block(prev.block_id());
+                                        }
+                                        self.reclaim(prev.block_id());
+                                    }
+                                }
+                            }
+                        }
+                        comp
+                    }
+                    Target::Entry { key, .. } => {
+                        duplicate = false;
+                        self.stored(client, &cp, key)
+                    }
+                    Target::Slot { .. } => {
+                        duplicate = false;
+                        Completion::Restored
+                    }
+                    Target::Import { .. } | Target::Memory { .. } => {
+                        duplicate = false;
+                        Completion::Done
+                    }
+                };
+            }
+            self.drop_copy(client, cp);
+        }
+        completion
+    }
+
+    /// A load's copy ended well: what the owner's table gets (without retaining for the owner yet),
+    /// and the response of its `Finish`.
+    fn loaded(
+        &mut self,
+        client: ClientId,
+        copy: &Copy,
+        (key, class): (Key, u8),
+        memory: Memories,
+        duplicate: bool,
+    ) -> (res: (Held, Completion, bool))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups@ == old(self).groups@,
+    {
+        let response = if duplicate {
+            Completion::Duplicate
+        } else {
+            Completion::Loaded
+        };
+        if copy.fill {
+            let v = self.block_valid(copy.write).and(memory);
+            self.set_block_valid(copy.write, v);
+            return (Held::Shared(copy.write), response, duplicate);
+        }
+
+        self.set_block_valid(copy.write, Validity::In(memory));
+        let region = self.block_region(copy.write);
+        let maker = self.made_by(client);
+        let cidx = self.cache_ensure(key, class, 0);
+        if self.entry_copy_in_at(cidx, region).is_some() {
+            // R4: the key gained a device block meanwhile; this block stays private to the owner.
+            return (Held::Private(copy.write), Completion::Duplicate, true);
+        }
+        // The block is shared on the device and pinned for the owner.
+        self.retain_block(copy.write);
+        self.cache_push_device(cidx, copy.write, maker);
+        self.set_block_cached(copy.write, Some(key));
+        (Held::Shared(copy.write), response, duplicate)
+    }
+
+    /// A store's or a save's copy ended well.
+    fn stored(&mut self, client: ClientId, copy: &Copy, key: Key) -> (res: Completion)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups@ == old(self).groups@,
+    {
+        let is_save = copy.reads.len() > 0 && self.block_class(copy.reads[0]).is_none();
+        let response = if is_save {
+            Completion::Saved
+        } else {
+            Completion::Stored { keys: Vec::new() }
+        };
+        if copy.fill {
+            let v = self.block_valid(copy.write).and(copy.memory);
+            self.set_block_valid(copy.write, v);
+            return response;
+        }
+        let class = match self.block_class(copy.write) {
+            Some(c) => c,
+            None => return Completion::Done,
+        };
+        let written: Encoding = match self.class(client, class) {
+            Ok(found) => (found.tensors, found.encoding),
+            Err(_) => return Completion::Done,
+        };
+        let maker = self.made_by(client);
+        let cidx = self.cache_ensure(key, class, 0);
+        if self.cache[cidx].1.host.is_none() {
+            self.retain_block(copy.write);
+            self.cache_set_host(cidx, Some((copy.write, maker, written)));
+            self.set_block_cached(copy.write, Some(key));
+            self.set_block_valid(copy.write, Validity::In(copy.memory));
+        }
+        response
+    }
+}
+
+} // verus!

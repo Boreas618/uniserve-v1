@@ -1,32 +1,10 @@
-//! The module vocabulary: the operators a build has, by the name a kernel's key starts with, and
-//! the tables the base and its kernels share (the commit table and the sampler's parameters),
+//! The tables the base and its kernels share (the commit table and the sampler's parameters),
 //! stated here below every consumer so a daemon or a scheduler names them without linking the
 //! numerical library.
 
 /// Which phase of a request an operator call belongs to ([`crate::phase::Phase`]), which the
 /// scheduler and a kernel's key name work by alike.
 pub use crate::phase::Phase;
-
-/// The operators of this build, by the name a kernel's key starts with.
-///
-/// Each constant names one operator: the `NAME` of an operator of the kernel library
-/// (`ops::Op::NAME`), which takes it from here, or the engine's range markers
-/// ([`operator::RANGE_MARKER`]: a stamp of the device's clock at a module's entry and exit, and a
-/// read of that clock for a calibration, `crates/engine/src/profiling/markers.rs`).
-///
-/// The constants and [`ALL`](operator::ALL) are compiled from the vocabulary
-/// `src/module/operators.toml` (`build.rs`), the one statement of the names.
-pub mod operator {
-    include!(concat!(env!("OUT_DIR"), "/operators.rs"));
-
-    /// `name`, interned, when this build has an operator by that name.
-    ///
-    /// An operator's name that arrives as text gives back the static name a generation is keyed
-    /// by, or `None` when this build has no operator named `name`.
-    pub fn named(name: &str) -> Option<&'static str> {
-        ALL.iter().copied().find(|candidate| *candidate == name)
-    }
-}
 
 /// The commit table a batch's producer writes and the `slot_commit` operator reads: one row of
 /// [`commit::COMMIT_FIELDS`] columns per call, which states how the call's step advances its slot's

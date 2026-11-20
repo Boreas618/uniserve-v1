@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use engine::memory::cache::{CacheLayout, KvCacheConfig, KvCacheMemory, segments};
+use engine::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory, segments};
 use engine::memory::client::StorageClient;
 use engine::memory::reload::{MetaWeights, Reload, paired};
 use engine::memory::tables::Change;

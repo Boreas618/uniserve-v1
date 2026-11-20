@@ -572,14 +572,10 @@ pub fn paged_attention(
             format!("a {max_kv_len}-key bound is shorter than a {page}-token page"),
         ));
     }
-    let phase = match batch.phase {
-        proto::module::Phase::Prefill => Phase::Prefill,
-        proto::module::Phase::Decode => Phase::Decode,
-        other => {
-            return Err(Error::Unsupported(format!(
-                "paged_attention: phase {other} is not an attention phase"
-            )));
-        }
+    let phase = if batch.decode {
+        Phase::Decode
+    } else {
+        Phase::Prefill
     };
 
     let (heads, head_dim) = heads_of(OWNER, "the query", query)?;

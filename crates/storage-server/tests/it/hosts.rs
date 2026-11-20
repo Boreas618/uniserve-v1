@@ -16,9 +16,9 @@ use std::os::unix::fs::FileExt;
 
 use ::storage::protocol::UnitRun;
 use ::storage::runtime::{
-    Class, Completion, Group, GroupId, Lender, Open, OwnerId, Request, Tier, VERSIONS,
+    Class, Completion, Group, GroupId, Lender, Open, OwnerId, Request, Medium, VERSIONS,
 };
-use ::storage::{Access, Claimant, Key, Location};
+use ::storage::{Sharing, Claimant, Key, Location};
 
 use crate::server::{Running, engine_head, head, host, key, memfd, scope, tensor, transfer_child};
 use crate::sessions::{
@@ -101,7 +101,7 @@ fn an_import_reads_a_lend_of_another_host_through_this_host_s_transfer_server() 
         tables: vec![(KV, 0, 2)],
         lender: lent.clone(),
         push: false,
-        transport: uniserve::kv::Transport::Nixl,
+        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
         trace: 0,
     };
     let units = imported_units(decode.ask(import));
@@ -113,7 +113,7 @@ fn an_import_reads_a_lend_of_another_host_through_this_host_s_transfer_server() 
         tables: vec![(KV, 2, 2)],
         lender: lent,
         push: false,
-        transport: uniserve::kv::Transport::Nixl,
+        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
         trace: 0,
     };
     assert_eq!(decode.ask(again), Completion::Failed);
@@ -132,7 +132,7 @@ fn an_import_pushed_from_another_host_is_written_by_that_host_s_transfer_server(
         tables: vec![(KV, 0, 2)],
         lender: lent,
         push: true,
-        transport: uniserve::kv::Transport::Nixl,
+        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
         trace: 0,
     };
     let units = imported_units(decode.ask(import));
@@ -160,7 +160,7 @@ fn processes() -> Open {
     let region =
         |name: &str, unit_bytes, reserved, units, memory: &str| ::storage::runtime::Region {
             name: name.into(),
-            tier: Tier::Device,
+            tier: Medium::Device,
             space: name.into(),
             unit_bytes,
             part_bytes: unit_bytes,
@@ -250,7 +250,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
             .claim(Claimant::Head, 0, vec![scope(group, 0)], Vec::new())
             .unwrap();
         let mut worker = rank(&server.socket, group, 0, claim);
-        let buffer_tensor = tensor(key(name), "products", 0, 0, Access::Exclusive);
+        let buffer_tensor = tensor(key(name), "products", 0, 0, Sharing::Private);
         worker
             .put(vec![buffer_tensor], &[(host(1024), buffer.as_fd())])
             .unwrap();

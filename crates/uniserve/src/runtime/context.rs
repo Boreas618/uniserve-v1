@@ -31,7 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ops::Op;
+use crate::kernel::Op;
 use crate::tensor::Tensor;
 use crate::{Result, base};
 
@@ -190,5 +190,16 @@ pub fn field<O: Op>(present: &Tensor, layer: usize) -> Result<Field> {
         checkpoints: Tensor::from_handle(checkpoints),
         checkpoint_blocks: Tensor::from_handle(checkpoint_blocks),
         frames: Tensor::from_handle(frames),
+    })
+}
+
+/// Returns the lent runtime tensors backing layer `layer` of `present` for `operator`
+/// (used by built-in kernels such as `paged_attention`, `kv_write`, `index_keys`, and `ring`).
+pub fn handles(present: &Tensor, layer: usize, operator: &str) -> Result<Vec<Tensor>> {
+    base::context_field(present.handle(), layer, operator).map(|handles| {
+        handles
+            .into_iter()
+            .map(Tensor::from_handle)
+            .collect()
     })
 }

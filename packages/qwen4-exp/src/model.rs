@@ -1,10 +1,10 @@
 //! The model: open, declare, next, forward.
 
-use uniserve::nn::{
+use layers::nn::{
     Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, sample,
 };
-use uniserve::ops::{TokenHistory, TokenHistoryArgs};
-use uniserve::prelude::*;
+use layers::ops::{TokenHistory, TokenHistoryArgs};
+use layers::prelude::*;
 
 use crate::attention::Attention;
 use crate::config::{Config, LayerType, TextConfig};
@@ -70,6 +70,7 @@ impl DecoderLayer {
             LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
                 config.gated_delta(),
                 weights.at("linear_attn"),
+                config.hidden_size,
                 mesh,
             )?),
         };
@@ -207,6 +208,7 @@ fn sparse_moe(
         (experts, &block),
         mesh.experts.range(experts),
         width.range(intermediate),
+        config.hidden_size,
     )?;
     let routing = Routing {
         experts,
@@ -222,13 +224,23 @@ fn sparse_moe(
 
     Ok(SparseMoe::new(
         Moe::new(
-            Linear::new(weights.at("gate"), Parallel::None)?,
+            Linear::new(weights.at("gate"), config.hidden_size, experts, Parallel::None)?,
             stacks,
             routing,
             mesh,
         ),
-        Mlp::new(weights.at("shared_expert"), shared)?,
-        Linear::new(weights.at("shared_expert_gate"), Parallel::None)?,
+        Mlp::new(
+            weights.at("shared_expert"),
+            config.hidden_size,
+            config.shared_expert_intermediate_size,
+            shared,
+        )?,
+        Linear::new(
+            weights.at("shared_expert_gate"),
+            config.hidden_size,
+            1,
+            Parallel::None,
+        )?,
     ))
 }
 
@@ -272,7 +284,7 @@ impl Qwen4Exp {
         let tokens = positions.len();
         let row = positions.reshape(&[1, tokens])?;
 
-        Tensor::concat(&vec![&row; axes], 0)
+        concat(&vec![&row; axes], 0)
     }
 
     /// The rotation of the step.
@@ -309,7 +321,7 @@ impl Qwen4Exp {
             false => None,
         };
 
-        let mut residual = Tensor::concat(&vec![&hidden; streams], 1)?;
+        let mut residual = concat(&vec![&hidden; streams], 1)?;
         drop(hidden);
         let mut pending: Option<(Tensor, Tensor)> = None;
         for layer in &self.layers {
@@ -342,7 +354,8 @@ impl Model for Qwen4Exp {
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
         let text = config.text_config;
-        let weights = checkpoint.weights().at("model").at("language_model");
+        let dtype = text.dtype();
+        let weights = checkpoint.weights(dtype).at("model").at("language_model");
         text.validate()?;
 
         // The layers are split over tensor and expert ranks alone: the hyper-connected streams
@@ -373,8 +386,12 @@ impl Model for Qwen4Exp {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed_tokens =
-            Embedding::vocab_parallel(weights.at("embed_tokens"), text.vocab_size, mesh.tensor)?;
+        let embed_tokens = Embedding::vocab_parallel(
+            weights.at("embed_tokens"),
+            text.vocab_size,
+            text.hidden_size,
+            mesh.tensor,
+        )?;
         let element = embed_tokens.dtype().size();
         // The key/value heads a rank holds: its share, or the one head its consecutive ranks
         // share when the split exceeds them. The gated delta layers' state is the rank's share
@@ -391,7 +408,8 @@ impl Model for Qwen4Exp {
                 false,
             )?,
             lm_head: Head::vocab_parallel(
-                checkpoint.weights().at("lm_head"),
+                checkpoint.weights(dtype).at("lm_head"),
+                text.hidden_size,
                 text.vocab_size,
                 mesh.tensor,
             )?,

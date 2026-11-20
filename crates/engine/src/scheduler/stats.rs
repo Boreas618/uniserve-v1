@@ -17,63 +17,20 @@
 //! once per batch in its one domain: the wait in the worker's queue, the device time, and the
 //! copy and host time.
 
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Phase};
-use proto::phase::PhaseClass;
+use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode};
 use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats};
 use proto::request::RequestId;
 use storage::runtime::Completion;
 
 use super::{Output, Scheduler};
 
-/// The domain a call is counted in: the class of its batch's phase, with media work and the work
-/// of no phase of its own (a latent preparation) counted together as a media request's flow.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Domain {
-    /// Context ingestion: prefills, refills and encodes.
-    Prefill,
-    /// Token progress: decodes and verifications.
-    Decode,
-    /// A media request's work and its latent preparation.
-    Flow,
-}
+/// The three reporting domains in wire order: context ingestion, token progress, and other work.
+const DOMAINS: [&str; 3] = ["prefill", "decode", "flow"];
 
 /// How often a scheduler reports: one report per second.
 pub(crate) const STATS_PERIOD: Duration = Duration::from_secs(1);
-
-impl Domain {
-    /// The domain of the calls of a phase of `class`.
-    const fn of(class: PhaseClass) -> Self {
-        match class {
-            PhaseClass::Context => Self::Prefill,
-            PhaseClass::Token => Self::Decode,
-            PhaseClass::Media | PhaseClass::Background => Self::Flow,
-        }
-    }
-
-    /// The domain's name in the report (`DomainSchedulerStats::domain`).
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Prefill => "prefill",
-            Self::Decode => "decode",
-            Self::Flow => "flow",
-        }
-    }
-}
-
-/// The domains a report states, in its order: the domain of every phase, each once, in the order
-/// of [`Domain`]. Derived from the phases, so a phase's calls always have their domain's entry.
-static DOMAINS: LazyLock<Vec<Domain>> = LazyLock::new(|| {
-    let mut domains: Vec<Domain> = Phase::ALL
-        .iter()
-        .map(|phase| Domain::of(phase.class()))
-        .collect();
-    domains.sort_unstable();
-    domains.dedup();
-    domains
-});
 
 /// The report a scheduler counts into from its start: every counter zero, with every domain in
 /// place.
@@ -82,7 +39,7 @@ pub(super) fn empty() -> SchedulerStats {
         domain_stats: DOMAINS
             .iter()
             .map(|domain| DomainSchedulerStats {
-                domain: domain.name().to_owned(),
+                domain: (*domain).to_owned(),
                 ..DomainSchedulerStats::default()
             })
             .collect(),
@@ -92,7 +49,7 @@ pub(super) fn empty() -> SchedulerStats {
 
 impl Scheduler {
     /// Counts a batch passed to its executor: one more batch submitted, and its calls launched in
-    /// its phase's domain, where each holds a credit until its output is applied. `formed` is the
+    /// its function's domain, where each holds a credit until its output is applied. `formed` is the
     /// start of the step that formed the batch: each call is charged the scheduler's time from
     /// there to its submission.
     pub(super) fn count_submitted(&mut self, batch: &Batch, formed: Instant) {
@@ -100,7 +57,7 @@ impl Scheduler {
         let waited = micros(formed.elapsed());
         add(&mut self.stats.step_counter, 1);
 
-        let domain = &mut self.stats.domain_stats[domain_of(batch.phase)];
+        let domain = &mut self.stats.domain_stats[domain_of(&batch.function)];
         add(&mut domain.launched_calls, calls);
         add(&mut domain.active_credits, calls);
         domain.peak_credits = domain.peak_credits.max(domain.active_credits);
@@ -127,7 +84,7 @@ impl Scheduler {
             .filter(|call| call.error_code == Some(ErrorCode::NumericalFault))
             .count() as u64;
 
-        let domain = &mut self.stats.domain_stats[domain_of(batch.phase)];
+        let domain = &mut self.stats.domain_stats[domain_of(&batch.function)];
         add(&mut domain.completed_calls, calls);
         add(&mut domain.error_calls, failed);
         add(&mut domain.reclaimed_credits, calls);
@@ -141,10 +98,8 @@ impl Scheduler {
         );
 
         // The batch's query tokens are those of its token calls; a media call computes none.
-        let tokens = match batch.phase {
-            Phase::Prefill | Phase::Refill | Phase::Decode | Phase::Verify => {
-                batch.columns.tokens() as u64
-            }
+        let tokens = match batch.function.as_ref() {
+            "prefill" | "refill" | "decode" | "verify" => batch.columns.tokens() as u64,
             _ => 0,
         };
         let roundtrip = [timing.device_us, timing.copy_us, timing.host_us]
@@ -408,18 +363,14 @@ impl Scheduler {
     }
 }
 
-/// The index in [`DOMAINS`], and in a report's `domain_stats`, of the domain a phase's calls are
-/// counted in.
-#[expect(
-    clippy::expect_used,
-    reason = "the domains are derived from every phase, so each phase's domain is among them"
-)]
-fn domain_of(phase: Phase) -> usize {
-    let domain = Domain::of(phase.class());
-    DOMAINS
-        .iter()
-        .position(|stated| *stated == domain)
-        .expect("every phase's domain is a domain of the report")
+/// The index in [`DOMAINS`], and in a report's `domain_stats`, of the domain a function's calls
+/// are counted in.
+fn domain_of(function: &str) -> usize {
+    match function {
+        "prefill" | "refill" | "encode" | "encode_image" | "encode_latent" => 0,
+        "decode" | "verify" => 1,
+        _ => 2,
+    }
 }
 
 /// Adds `value` to a counter, which saturates at the wire's limit as `ForwardStats::merge` does.
@@ -434,11 +385,12 @@ fn micros(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::time::Duration;
 
     use crate::batch::{
-        Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Extent, Phase,
-        Row, Shape, TimingCounters, Variant,
+        Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Row, Shape,
+        TimingCounters,
     };
     use crossbeam_channel::Receiver;
     use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats};
@@ -467,15 +419,15 @@ mod tests {
             .collect()
     }
 
-    /// A token batch of `phase` with one call per entry of `calls`, each the input ids of one row.
-    fn token_batch(phase: Phase, calls: &[&[i32]]) -> Batch {
+    /// A token batch of `function` with one call per entry of `calls`, each the input ids of one row.
+    fn token_batch(function: &'static str, calls: &[&[i32]]) -> Batch {
         let mut columns = Columns::default();
         columns.rows.query_offsets.push(0);
         for (index, inputs) in calls.iter().enumerate() {
             let row = index as u32;
             columns.rows.calls.push(Row {
                 slot: row + 1,
-                kind: phase,
+                function: Cow::Borrowed(function),
                 cache_group: 0,
                 rows: row..row + 1,
             });
@@ -492,16 +444,17 @@ mod tests {
         Batch {
             id: BatchId(1),
             group: GroupId(0),
-            phase,
+            function: Cow::Borrowed(function),
             kernels: 0,
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape {
+                function: Cow::Borrowed(function),
+                mode: crate::batch::StepMode::DECODE_GREEDY,
                 rows: calls.len() as u32,
                 tokens: columns.input_ids.len() as u32,
-                variant: Variant::DecodeGreedy,
-                extent: Extent::None,
+                extent: crate::batch::Extent::None,
             },
             requests: (0..calls.len() as u64).map(RequestId).collect(),
             columns,
@@ -540,8 +493,8 @@ mod tests {
         let scheduler = &mut bench.scheduler;
         let start = scheduler.published;
 
-        let decode = token_batch(Phase::Decode, &[&[7], &[9]]);
-        let prefill = token_batch(Phase::Prefill, &[&[1, 2, 3]]);
+        let decode = token_batch("decode", &[&[7], &[9]]);
+        let prefill = token_batch("prefill", &[&[1, 2, 3]]);
         scheduler.count_submitted(&decode, start);
         scheduler.count_submitted(&prefill, start);
 
@@ -617,7 +570,7 @@ mod tests {
         let id = RequestId(1);
         let arrival = scheduler.requests[&id].arrival;
 
-        let batch = token_batch(Phase::Decode, &[&[7]]);
+        let batch = token_batch("decode", &[&[7]]);
         scheduler.count_submitted(&batch, start);
         scheduler.count_admitted(id, arrival + Duration::from_millis(3));
         scheduler.count_without_blocks();
@@ -688,7 +641,7 @@ mod tests {
         // ends on a finish token among its drafts, 32, which it commits with 31; row 2 is a
         // decode, which carries no drafts.
         let batch = token_batch(
-            Phase::Verify,
+            "verify",
             &[&[20, 21, 22, 23], &[30, 31, 32, 33], &[40]],
         );
         scheduler.count_speculation(&batch, 0, &output(CallStatus::Ok, None, &[21, 99]));

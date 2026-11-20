@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Epoch, Gpu, Rank, Storage};
 use crate::Key;
-use crate::records::{Access, Location};
+use crate::records::{Sharing, Location};
 use crate::transfer::{LinkBandwidth, Listing, TensorListing};
 
 /// The name a rank's manifest is retained under, by which the manifests an
@@ -208,7 +208,7 @@ pub fn sources<E>(
         return Ok(None);
     };
     let retains = |tensor: &TensorListing| {
-        tensor.access == Access::ReadOnly
+        tensor.access == Sharing::Shared
             && tensor.retainers.iter().any(|retainer| {
                 retainer.scope.deployment == deployment
                     && epochs.is_none_or(|epochs| epochs.contains(&retainer.epoch))

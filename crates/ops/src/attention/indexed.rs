@@ -49,7 +49,7 @@ pub struct IndexScoresArgs {
 pub struct IndexScores;
 
 impl Op for IndexScores {
-    const NAME: &'static str = proto::module::operator::INDEX_SCORES;
+    const NAME: &'static str = "index_scores";
 
     type Args<'a> = IndexScoresArgs;
 }
@@ -84,7 +84,7 @@ pub struct IndexedAttentionArgs {
 pub struct IndexedAttention;
 
 impl Op for IndexedAttention {
-    const NAME: &'static str = proto::module::operator::INDEXED_ATTENTION;
+    const NAME: &'static str = "indexed_attention";
 
     type Args<'a> = IndexedAttentionArgs;
 }

@@ -16,16 +16,17 @@
 //! model's: `completed` goes up to 1, a sequence makes as many copies as the shape states, and
 //! one prefetch or put is in flight at a time.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use storage::protocol::Key;
-use storage::runtime::{GroupId, Lender, OwnerId, Request, RequestId, Stamps, Tier};
+use storage::runtime::{GroupId, Lender, OwnerId, Request, RequestId, Stamps, Medium};
 
 use super::replay::{SessionNames, apply, copies_asked, stated_input};
+use uniserve_core::{Machine, harness};
 use super::trace::Input;
-use super::{BufferPool, Class, ClientId, Copy, Group, Memories, Target};
+use super::{BufferPool, Class, Group, Memories};
 
 const KV: u8 = 0;
 const TRAJECTORY: u8 = 1;
@@ -412,17 +413,17 @@ enum Step {
 /// Numbers the memories of a shape as admission numbers a layout's: the device memories of its
 /// `memories` groups first, then its host parts, so that each is the number the shape states.
 fn name_memories(pool: &mut BufferPool, shape: &Shape, memories: u8) {
-    let mut reserved = Memories::NONE;
+    let mut reserved = Memories::none();
     for memory in 0..memories {
         assert_eq!(
-            pool.number_memory((format!("g{memory}"), None), &mut reserved),
+            pool.number_memory_for_verification((format!("g{memory}"), None), &mut reserved),
             memory
         );
     }
     let parts: BTreeSet<u8> = shape.parts.iter().copied().flatten().copied().collect();
     for part in parts {
         assert_eq!(
-            pool.number_memory(("host".to_owned(), Some(u32::from(part))), &mut reserved),
+            pool.number_memory_for_verification(("host".to_owned(), Some(u32::from(part))), &mut reserved),
             part
         );
     }
@@ -479,7 +480,7 @@ impl Driver {
         }
         pool.open_region(
             "units",
-            Tier::Device,
+            Medium::Device,
             0,
             (64, 64),
             1,
@@ -490,7 +491,7 @@ impl Driver {
             let rows = format!("rows {group}");
             pool.open_region(
                 &rows,
-                Tier::Device,
+                Medium::Device,
                 group + 1,
                 (8, 8),
                 1,
@@ -501,7 +502,7 @@ impl Driver {
         if shape.beside {
             pool.open_region(
                 "rows beside",
-                Tier::Device,
+                Medium::Device,
                 shape.groups + 1,
                 (8, 8),
                 1,
@@ -511,7 +512,7 @@ impl Driver {
         }
         pool.open_region(
             "host",
-            Tier::Host,
+            Medium::Host,
             host,
             (64, 64),
             0,
@@ -525,10 +526,8 @@ impl Driver {
                 .iter()
                 .map(|part| Memories::one(*part))
                 .collect();
-            let found = Group {
-                parts: vec![parts, parts],
-                ..Group::new(group, group + 1, vec![vec![UNITS], Vec::new()])
-            };
+            let found = Group::new(group, group + 1, vec![vec![UNITS], Vec::new()])
+                .with_parts(vec![parts, parts]);
             (GroupId(group), found)
         });
         let beside = shape.beside.then(|| {
@@ -538,12 +537,10 @@ impl Driver {
                 .iter()
                 .map(|part| Memories::one(*part))
                 .collect();
-            Group {
-                parts: vec![parts, parts],
-                ..Group::new(0, shape.groups + 1, vec![vec![UNITS], Vec::new()])
-            }
+            Group::new(0, shape.groups + 1, vec![vec![UNITS], Vec::new()])
+                .with_parts(vec![parts, parts])
         });
-        pool.open(
+        pool.open_for_verification(
             SESSION,
             1,
             false,
@@ -551,7 +548,7 @@ impl Driver {
             groups.collect(),
         );
         if let Some(group) = beside {
-            pool.open(
+            pool.open_for_verification(
                 TARGET,
                 2,
                 false,
@@ -622,7 +619,7 @@ impl Driver {
         }
         pool.open_region(
             "units a",
-            Tier::Device,
+            Medium::Device,
             0,
             (64, 64),
             1,
@@ -631,7 +628,7 @@ impl Driver {
         );
         pool.open_region(
             "rows a",
-            Tier::Device,
+            Medium::Device,
             1,
             (8, 8),
             1,
@@ -640,11 +637,11 @@ impl Driver {
         );
         // The target's units, numbered as the serving region's and each over
         // the bytes of the serving unit of its number.
-        pool.open_region("units b", Tier::Device, 0, (64, 64), 1, 0, shape.units + 1);
+        pool.open_region("units b", Medium::Device, 0, (64, 64), 1, 0, shape.units + 1);
         let target_rows = if shape.resize_rows { 0 } else { shape.rows };
         pool.open_region(
             "rows b",
-            Tier::Device,
+            Medium::Device,
             2,
             (8, 8),
             1,
@@ -653,7 +650,7 @@ impl Driver {
         );
         pool.open_region(
             "host",
-            Tier::Host,
+            Medium::Host,
             3,
             (64, 64),
             0,
@@ -666,19 +663,16 @@ impl Driver {
                 .iter()
                 .map(|part| Memories::one(*part))
                 .collect();
-            Group {
-                parts: vec![parts, parts],
-                ..Group::new(memory, slots, vec![vec![units], Vec::new()])
-            }
+            Group::new(memory, slots, vec![vec![units], Vec::new()]).with_parts(vec![parts, parts])
         };
-        pool.open(
+        pool.open_for_verification(
             SESSION,
             1,
             false,
             (classes(), TRAJECTORY),
             vec![(GroupId(0), group(0, 1, UNITS))],
         );
-        pool.open(
+        pool.open_for_verification(
             TARGET,
             2,
             shape.trial,
@@ -709,94 +703,6 @@ impl Driver {
     }
 }
 
-impl BufferPool {
-    /// Whether `client` currently has an open session.
-    fn has_session(&self, client: ClientId) -> bool {
-        self.sessions.contains_key(&client)
-    }
-
-    /// The `completed` word last read for `group` of `client`, if open.
-    fn group_completed(&self, client: ClientId, group: GroupId) -> Option<u64> {
-        self.groups
-            .get(&(client, group))
-            .map(|found| found.completed)
-    }
-
-    /// Forces `completed` for `group` of `client` (used to forge an illegal transition).
-    fn set_group_completed(
-        &mut self,
-        client: ClientId,
-        group: GroupId,
-        value: u64,
-    ) -> Result<(), String> {
-        match self.groups.get_mut(&(client, group)) {
-            Some(found) => {
-                found.completed = value;
-                Ok(())
-            }
-            None => Err("the forged transition's group is not open".to_owned()),
-        }
-    }
-
-    /// Current units in `region`.
-    fn region_units(&self, region: u8) -> u32 {
-        self.regions[usize::from(region)].units()
-    }
-
-    /// Whether `epoch` is currently on trial (`Some(true)`), committed (`Some(false)`), or absent.
-    fn trial_state(&self, epoch: u64) -> Option<bool> {
-        self.trial.get(&epoch).copied()
-    }
-
-    /// Whether `task` is an active import task.
-    fn has_import(&self, task: &((u32, u16), RequestId)) -> bool {
-        self.imports.contains_key(task)
-    }
-
-    /// The copies in flight by the request that started each: those a worker runs, or the tasks
-    /// (including an import of no page).
-    fn in_flight(&self, tasks: bool) -> Vec<((u32, u16), RequestId)> {
-        let of_kind = |id: &((u32, u16), RequestId), copies: &Vec<Copy>| {
-            let import = self.imports.contains_key(id);
-            if tasks {
-                import || copies.first().is_some_and(|copy| copy.deadline.is_some())
-            } else {
-                !import && copies.first().is_some_and(|copy| copy.deadline.is_none())
-            }
-        };
-        let mut found: Vec<_> = self
-            .copies
-            .iter()
-            .filter(|(id, copies)| of_kind(id, copies))
-            .map(|(id, _)| *id)
-            .collect();
-        found.sort_unstable();
-        found
-    }
-
-    /// Whether a prefetch or a put is in flight.
-    fn has_tier_task(&self) -> bool {
-        let tier = |copies: &Vec<Copy>| {
-            matches!(
-                copies.first(),
-                Some(Copy {
-                    to: Target::Entry { .. },
-                    deadline: Some(_),
-                    ..
-                })
-            )
-        };
-        self.copies.values().any(tier)
-    }
-
-    /// Appends each region's returned-row order to `identity`.
-    fn append_returned_rows(&self, identity: &mut String) {
-        for (id, region) in self.regions.iter().enumerate() {
-            let _ = write!(identity, "\n# rows {id} {:?}", region.returned());
-        }
-    }
-}
-
 impl Driver {
     /// Whether the shape has a second session: an update's target, or a
     /// session beside the serving one.
@@ -817,20 +723,6 @@ impl Driver {
         } else {
             (QUEUE, OwnerId(owner))
         }
-    }
-
-    /// A second driver in the same state: the enumeration branches from a
-    /// state without replaying the steps that led to it, by making the
-    /// pool again from its image.
-    fn duplicate(&self) -> Result<Self, String> {
-        let image = rmp_serde::to_vec(&self.pool).map_err(|error| error.to_string())?;
-        Ok(Self {
-            shape: self.shape,
-            pool: rmp_serde::from_slice(&image).map_err(|error| error.to_string())?,
-            names: self.names.clone(),
-            number: self.number,
-            copies: self.copies,
-        })
     }
 
     /// A request on `queue`, under the next number, as the buffer pool's
@@ -1070,7 +962,7 @@ impl Driver {
             Step::Store(group) => Request::Store {
                 group: GroupId(group),
                 keys: vec![key()],
-                tier: Tier::Host,
+                tier: Medium::Host,
             },
             Step::Evict => Request::Evict { keys: vec![key()] },
             Step::Release(o, mask) => Request::Release {
@@ -1123,7 +1015,7 @@ impl Driver {
                     },
                 },
                 push: false,
-                transport: uniserve::kv::Transport::Nixl,
+                transport: storage::runtime::TransportCode(0),
                 trace: 0,
             },
             Step::GiveBack(o) => return self.acted(Input::GiveBack(queue.0, owner(o))),
@@ -1147,7 +1039,7 @@ impl Driver {
             Step::Put => Request::Store {
                 group: GroupId(0),
                 keys: vec![key()],
-                tier: Tier::Remote,
+                tier: Medium::Remote,
             },
             Step::Advance(client, group) => {
                 let completed = self
@@ -1214,9 +1106,9 @@ impl Driver {
         driver
             .pool
             .set_group_completed(SESSION, GroupId(0), MAX_COMPLETED)?;
-        driver.pool.settle();
+        driver.pool.settle_for_verification();
         driver.pool.set_group_completed(SESSION, GroupId(0), 0)?;
-        driver.pool.settle_counts();
+        driver.pool.settle_for_verification();
         while driver.pool.next_completion().is_some() {}
         Ok(format!(
             "{}state 0\n{before}\n\nstate 1\n{}\n\nstep 0 1 {}\n",
@@ -1228,43 +1120,126 @@ impl Driver {
 
     /// Every request sequence of one configuration ([`enumerate`]): the distinct states reached
     /// and the distinct transitions between two of them.
+    /// Every request sequence of one configuration, driven through the shared
+    /// [`uniserve_core::harness::enumerate`] harness (`specs/core.md` §2.1, §8 C2).
     fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<(usize, usize), String> {
+        struct StepMachine {
+            driver: Driver,
+            last_input: Option<String>,
+            error: Option<String>,
+        }
+
+        impl Machine for StepMachine {
+            type Input = Step;
+            type Output = String;
+
+            fn take(&mut self, step: Step) {
+                let pre_text = |driver: &Driver, input: &Input| {
+                    stated_input(&driver.pool, &driver.names, input)
+                };
+                // Capture `stated_input` against the pre-state before mutating `driver.pool` so
+                // session names match `tools/verification/buffer-pool/scripts/steps.py`.
+                let pre_pool = super::serde_image::to_vec(&self.driver.pool).ok();
+                let pre_names = self.driver.names.clone();
+                match self.driver.apply(step) {
+                    Ok(input) => {
+                        let text = match pre_pool.and_then(|bytes| super::serde_image::from_slice(&bytes).ok()) {
+                            Some(pool) => stated_input(&pool, &pre_names, &input),
+                            None => pre_text(&self.driver, &input),
+                        };
+                        self.last_input = Some(text);
+                    }
+                    Err(err) => self.error = Some(err),
+                }
+            }
+
+            fn next(&mut self) -> Option<String> {
+                self.last_input.take()
+            }
+        }
+
+        #[derive(Clone)]
+        struct Snapshot {
+            identity: String,
+            image: Vec<u8>,
+            copies: u32,
+            number: u64,
+            names: SessionNames,
+            shape: Shape,
+        }
+
         let start = Self::new(shape)?;
         let layout = start.pool.replay_layout(&SessionNames::default());
         let mut index = BTreeMap::from([(start.identity(), 0usize)]);
-        let mut frontier = VecDeque::from([(0usize, start)]);
         let mut transitions = BTreeSet::new();
         let mut steps = BTreeSet::new();
-        let mut most_copies = 0;
+        let mut most_copies = 0u32;
 
-        while let Some((source, from)) = frontier.pop_front() {
-            for step in from.steps() {
-                let mut driver = from.duplicate()?;
-                let input = driver.apply(step)?;
-                if let Err(inconsistency) = driver.pool.check() {
-                    return Err(format!(
-                        "{}: {inconsistency} after {step:?} from\n{}",
-                        shape.name,
-                        from.state()
-                    ));
-                }
-                most_copies = most_copies.max(driver.copies);
+        let initial = StepMachine {
+            driver: start,
+            last_input: None,
+            error: None,
+        };
 
-                let known = index.len();
-                let target = *index.entry(driver.identity()).or_insert(known);
-                if target == known {
-                    frontier.push_back((target, driver));
+        let capture = |m: &StepMachine| Snapshot {
+            identity: m.driver.identity(),
+            image: super::serde_image::to_vec(&m.driver.pool).unwrap_or_default(),
+            copies: m.driver.copies,
+            number: m.driver.number,
+            names: m.driver.names.clone(),
+            shape: m.driver.shape,
+        };
+        let rebuild = |s: &Snapshot, _path: &[Step]| {
+            let pool = super::serde_image::from_slice(&s.image).unwrap_or_else(|_| BufferPool::new((1_000, 1_000)));
+            StepMachine {
+                driver: Driver {
+                    shape: s.shape,
+                    pool,
+                    names: s.names.clone(),
+                    number: s.number,
+                    copies: s.copies,
+                },
+                last_input: None,
+                error: None,
+            }
+        };
+
+        harness::enumerate(
+            initial,
+            usize::MAX,
+            capture,
+            rebuild,
+            |s| s.identity.clone(),
+            |m| m.driver.steps(),
+            |m| {
+                if let Some(err) = &m.error {
+                    return Err(err.clone());
                 }
+                m.driver.pool.check().map_err(|inconsistency| {
+                    format!("{}: {inconsistency} at
+{}", shape.name, m.driver.state())
+                })
+            },
+            |t| {
+                most_copies = most_copies.max(t.post.copies);
+                let source = {
+                    let known = index.len();
+                    *index.entry(t.pre.identity).or_insert(known)
+                };
+                let target = {
+                    let known = index.len();
+                    *index.entry(t.post.identity).or_insert(known)
+                };
                 if target != source {
                     transitions.insert((source, target));
-                    steps.insert((
-                        source,
-                        target,
-                        stated_input(&from.pool, &from.names, &input),
-                    ));
+                    if let Some(input_text) = t.outputs.into_iter().next() {
+                        steps.insert((source, target, input_text));
+                    }
                 }
-            }
-        }
+            },
+        )
+        .map_err(|err| format!("{}: {err:?}", shape.name))?;
+
         if most_copies < shape.copies {
             return Err(format!(
                 "{}: the sequences made at most {most_copies} copies, short of the bound {}",
@@ -1281,9 +1256,15 @@ impl Driver {
                     .lines()
                     .filter(|line| !line.starts_with('#'))
                     .collect();
-                let _ = writeln!(text, "state {number}\n{}\n", stated.join("\n"));
+                let _ = writeln!(text, "state {number}
+{}
+", stated.join("
+"));
                 let lines: Vec<&str> = state.lines().filter(|line| !line.is_empty()).collect();
-                let _ = writeln!(with_inputs, "state {number}\n{}\n", lines.join("\n"));
+                let _ = writeln!(with_inputs, "state {number}
+{}
+", lines.join("
+"));
             }
             for (source, target) in &transitions {
                 let _ = writeln!(text, "step {source} {target}");

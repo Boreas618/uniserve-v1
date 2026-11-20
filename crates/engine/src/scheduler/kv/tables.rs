@@ -49,15 +49,14 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Instant;
 
-use crate::batch::Phase;
-use crate::batch::cache::{CacheGroupKind, LIVE, state_blocks};
+use crate::batch::cache::{ContextPolicy, LIVE, state_blocks};
 use proto::config::{KvCacheConfig, SchedulerConfig};
 use proto::request::ImageEncoder;
 use storage::Key;
 use storage::key::{Digest, encoder_output, page_key, page_root};
 use storage::runtime::{self, GroupId, OwnerId};
 
-use super::super::group::{products, state_interval};
+use super::super::group::state_interval;
 use super::super::types::monotonic_nanos;
 use super::super::{Blocks, Budget, Request, RequestStatus, WorkerGroup};
 use super::cache::{Cached, LOW_WATERMARK};
@@ -76,14 +75,14 @@ pub(super) fn checkpoints(blocks: &Blocks) -> [Option<u32>; 2] {
 /// The blocks of a class a reader continuing from token `boundary` needs (SD §4.4 "The hit"):
 /// every block before it for full attention and the draft cache, the blocks covering the window
 /// before it for a sliding window, and for a recurrent state the checkpoint that ends there.
-pub(super) fn needed(kind: CacheGroupKind, block: u32, boundary: u32) -> Range<u32> {
+pub(super) fn needed(policy: ContextPolicy, block: u32, boundary: u32) -> Range<u32> {
     let end = boundary / block;
-    match kind {
-        CacheGroupKind::State => end.saturating_sub(1)..end,
-        CacheGroupKind::SlidingWindow { window } => {
-            (boundary.saturating_sub(window) / block).min(end)..end
-        }
-        CacheGroupKind::Full | CacheGroupKind::Draft => 0..end,
+    if policy.is_overwrite() {
+        end.saturating_sub(1)..end
+    } else if let Some(window) = policy.window() {
+        (boundary.saturating_sub(window) / block).min(end)..end
+    } else {
+        0..end
     }
 }
 
@@ -108,15 +107,14 @@ fn usable(tiers: &[u8], range: Range<u32>, host: bool) -> Option<(u32, u32)> {
     (device + loaded == slice.len()).then_some((count(device), count(loaded)))
 }
 
-/// The block boundary a call of `phase` over tokens `start..end` keeps the recurrent state at,
+/// The block boundary a call of `function` over tokens `start..end` keeps the recurrent state at,
 /// in blocks of `block` tokens (SD §3.4, §7.4): a prompt or refill chunk the last it reaches, a
 /// decode or a verification only a multiple of the state interval. The checkpoint of boundary
 /// `b` lies at position `b / block - 1` of the state table, which the row's `checkpoints` and
 /// `state_copies` name (`rows.rs`).
-pub(crate) fn kept(phase: Phase, start: u32, end: u32, block: u32, interval: u32) -> Option<u32> {
+pub(crate) fn kept(function: &str, start: u32, end: u32, block: u32, interval: u32) -> Option<u32> {
     let boundary = end / block * block;
-    let keeps =
-        matches!(phase, Phase::Prefill | Phase::Refill) || boundary.is_multiple_of(interval);
+    let keeps = matches!(function, "prefill" | "refill") || boundary.is_multiple_of(interval);
     (boundary > start && keeps).then_some(boundary)
 }
 
@@ -127,13 +125,13 @@ pub(crate) fn kept(phase: Phase, start: u32, end: u32, block: u32, interval: u32
 /// earlier chunk at its last block boundary, so that the prefix cache keeps that boundary too.
 pub(crate) fn kept_for(
     request: &Request,
-    phase: Phase,
+    function: &str,
     (start, end): (u32, u32),
     block: u32,
     interval: u32,
 ) -> Option<u32> {
-    kept(phase, start, end, block, interval).or_else(|| {
-        let tail = phase == Phase::Prefill
+    kept(function, start, end, block, interval).or_else(|| {
+        let tail = function == "prefill"
             && start < end
             && end == request.num_prompt_tokens
             && transfers(request);
@@ -198,8 +196,8 @@ pub(super) fn ask(blocks: &mut Blocks, at: u32, count: u32) {
 }
 
 /// The largest block size of the classes that bound a hit: all but the draft cache's.
-pub(super) fn step(shapes: &[(CacheGroupKind, u32)]) -> u32 {
-    let sizes = shapes.iter().filter(|(kind, _)| !kind.is_draft());
+pub(super) fn step(shapes: &[(ContextPolicy, u32)]) -> u32 {
+    let sizes = shapes.iter().filter(|(kind, _)| !kind.is_optional());
     sizes.map(|&(_, block)| block).max().unwrap_or(1).max(1)
 }
 
@@ -209,7 +207,7 @@ pub(super) fn step(shapes: &[(CacheGroupKind, u32)]) -> u32 {
 /// `prompt`, the last boundary a reissue of the prompt can reuse and the last boundary of the
 /// prompt.
 pub(super) fn before_boundary(
-    shapes: &[(CacheGroupKind, u32)],
+    shapes: &[(ContextPolicy, u32)],
     kv: &KvCacheConfig,
     prompt: Option<u32>,
     at: u32,
@@ -297,7 +295,7 @@ pub(crate) fn commit(
 /// The owner of a token request's cache classes: its owner on the group that computes its
 /// prompt, which decodes it too.
 pub(crate) fn kv_owner(request: &Request) -> Option<OwnerId> {
-    request.owner_on(Phase::Prefill)
+    request.owner_on("prefill")
 }
 
 /// The group whose memory holds a token request's cache: its cache owner's; before it is
@@ -307,10 +305,10 @@ pub(crate) fn kv_group(request: &Request, groups: &[WorkerGroup]) -> Option<Grou
     let attached = kv_owner(request).and_then(|owner| request.attachment(owner));
     attached
         .map(|(group, _)| group)
-        .or(request.placement[Phase::Prefill.index()])
+        .or_else(|| request.placement.get("prefill").copied())
         .or_else(|| {
             let serving = groups.iter().find(|group| {
-                group.serves(Phase::Prefill) && !group.capacity.cache_groups.is_empty()
+                group.serves("prefill") && !group.capacity.cache_groups.is_empty()
             });
             serving.map(WorkerGroup::id)
         })
@@ -334,7 +332,7 @@ pub(super) fn kv_worker<'a>(
 pub(crate) fn shapes<'a>(
     request: &Request,
     groups: &'a [WorkerGroup],
-) -> &'a [(CacheGroupKind, u32)] {
+) -> &'a [(ContextPolicy, u32)] {
     kv_worker(request, groups).map_or(&[], |group| &group.capacity.cache_groups)
 }
 
@@ -347,7 +345,7 @@ pub(super) fn longest(request: &Request, groups: &[WorkerGroup]) -> u32 {
 /// The positions of an attention class's table of `block`-token blocks that a call writing the
 /// tokens before `end` needs held: the blocks it writes and the low watermark after them (SD
 /// §4.4), within the blocks a sequence of `longest` tokens holds. Every rank's pooled page table
-/// holds that many positions per request slot (`crate::memory::cache::tables`), so a block past
+/// holds that many positions per request slot (`crate::memory::pool::tables`), so a block past
 /// them is one no call can write, and a request in its last block keeps no watermark.
 pub(crate) fn reach(end: u32, block: u32, longest: u32) -> u32 {
     let written = end.div_ceil(block);
@@ -364,7 +362,7 @@ fn kv_config<'a>(request: &Request, groups: &'a [WorkerGroup]) -> Option<&'a KvC
 pub(crate) fn state_shape(request: &Request, groups: &[WorkerGroup]) -> Option<(usize, u32, u32)> {
     let group = kv_worker(request, groups)?;
     let shapes = &group.capacity.cache_groups;
-    let class = shapes.iter().position(|(kind, _)| kind.is_state())?;
+    let class = shapes.iter().position(|(kind, _)| kind.is_overwrite())?;
     Some((class, shapes[class].1, state_interval(&group.capacity)?))
 }
 
@@ -404,8 +402,7 @@ impl Kv {
     /// deployment).
     pub(super) fn encoder_class(&self, request: &Request, groups: &[WorkerGroup]) -> Option<u8> {
         let class = shapes(request, groups).len();
-        let products = usize::from(self.trajectory).checked_sub(products(groups).len())?;
-        (class < products)
+        (class < usize::from(self.trajectory))
             .then(|| u8::try_from(class).ok())
             .flatten()
     }
@@ -496,15 +493,8 @@ impl Kv {
     /// the daemon computes from the request's facts); a request that names no digests has none, and
     /// its conditioning is neither found nor stored (`S/encoder_outputs.rs:14-21`).
     pub(crate) fn encodings_of(&self, request: &Request) -> Vec<(Key, Option<u32>)> {
-        let input = match &request.input {
-            proto::request::Request::Generation(input) => input,
-            proto::request::Request::Diffusion(video) => {
-                let text = video.encoder_inputs.as_ref().map(|inputs| inputs.text);
-                let identity = &self.encoder_identity;
-                let name = uniserve::video::Product::Conditioning.name();
-                let key = |text: [u8; 32]| Key(encoder_output(name, identity, &text));
-                return text.into_iter().map(|text| (key(text), None)).collect();
-            }
+        let Some(input) = request.generation() else {
+            return Vec::new();
         };
         let samples = false;
         let mut draws = 0u64;
@@ -583,18 +573,12 @@ impl Kv {
         groups: &[WorkerGroup],
     ) -> Option<u32> {
         let (_, rows) = self.encoding_at(request, class, at, groups)?;
-        if request.is_video() {
-            let results = self.declared_results(request, groups)?;
-            return results.get(at as usize).map(|&(_, _, units)| units);
-        }
         Some(self.encoding_units((group, class), rows, groups))
     }
 
     /// Which of a request's encoder outputs position `at` of `class` holds, as an index into
-    /// `Request::encodings`, and its rows (SD §4.2, §4.3): for a token request, encoder input
-    /// `at`'s output in the encoder-output class, of its block's rows; for a video request, its
-    /// conditioning at its position in the conditioning's product class, of its prompt's rows.
-    /// `None` for any other block.
+    /// `Request::encodings`, and its rows (SD §4.2, §4.3): encoder input `at`'s output in the
+    /// encoder-output class, of its block's rows. `None` for any other block.
     pub(super) fn encoding_at(
         &self,
         request: &Request,
@@ -602,11 +586,6 @@ impl Kv {
         at: u32,
         groups: &[WorkerGroup],
     ) -> Option<(usize, u32)> {
-        if let Some(video) = request.video() {
-            let conditioning = Some(class) == self.conditioning_class(groups)
-                && Some(at) == request.conditioning_position(groups);
-            return conditioning.then(|| (0, count(video.prompt_token_ids.len())));
-        }
         if Some(class) != self.encoder_class(request, groups) {
             return None;
         }
@@ -632,7 +611,7 @@ pub(crate) fn allocated(request: &Request, groups: &[WorkerGroup]) -> u32 {
 /// model whose drafter keeps no cache of its own.
 pub(crate) fn draft_class(request: &Request, groups: &[WorkerGroup]) -> Option<(usize, u32)> {
     let shapes = shapes(request, groups);
-    let class = shapes.iter().position(|(kind, _)| kind.is_draft())?;
+    let class = shapes.iter().position(|(kind, _)| kind.is_optional())?;
     Some((class, shapes[class].1))
 }
 
@@ -661,14 +640,14 @@ fn proposals(request: &Request, config: &SchedulerConfig) -> u32 {
 /// media call's blocks are held from its admission.
 pub(crate) fn holds_blocks_for(
     request: &Request,
-    (phase, tokens): (Phase, u32),
+    (function, tokens): (&str, u32),
     groups: &[WorkerGroup],
     config: &SchedulerConfig,
 ) -> bool {
     let computed = request.num_computed_tokens;
-    let (start, end, draft) = match phase {
-        Phase::Prefill | Phase::Decode => (computed, computed.saturating_add(tokens), false),
-        Phase::Verify => {
+    let (start, end, draft) = match function {
+        "prefill" | "decode" => (computed, computed.saturating_add(tokens), false),
+        "verify" => {
             let end = computed.saturating_add(tokens);
             (
                 computed,
@@ -676,7 +655,7 @@ pub(crate) fn holds_blocks_for(
                 false,
             )
         }
-        Phase::Refill => {
+        "refill" => {
             let start = request.num_draft_tokens;
             (start, start.saturating_add(tokens), true)
         }
@@ -693,21 +672,21 @@ pub(crate) fn holds_blocks_for(
 
     let classes = shapes(request, groups).iter().zip(&request.blocks);
     let writable = classes
-        .filter(|((kind, _), _)| !kind.is_state() && kind.is_draft() == draft)
+        .filter(|((kind, _), _)| !kind.is_overwrite() && kind.is_optional() == draft)
         .all(|(&(_, block), blocks)| start / block >= blocks.shared);
     // Every call reads and writes the live block; a verification also writes a block of the
     // state after each token it evaluates (its proposals run on the drafter alone).
-    let working = match phase {
-        Phase::Verify => 1 + tokens,
+    let working = match function {
+        "verify" => 1 + tokens,
         _ => 1,
     };
-    writable && holds_state(request, (phase, working), (start, end), groups)
+    writable && holds_state(request, (function, working), (start, end), groups)
 }
 
 /// The recurrent-state part of [`holds_blocks_for`].
 fn holds_state(
     request: &Request,
-    (phase, working): (Phase, u32),
+    (function, working): (&str, u32),
     (start, end): (u32, u32),
     groups: &[WorkerGroup],
 ) -> bool {
@@ -723,7 +702,7 @@ fn holds_state(
         return false;
     }
 
-    let group = request.placement[phase.index()];
+    let group = request.placement.get(function).copied();
     let seen = request
         .attachments
         .iter()
@@ -734,7 +713,7 @@ fn holds_state(
     {
         return false;
     }
-    kept_for(request, phase, (start, end), block, interval).is_none_or(|at| {
+    kept_for(request, function, (start, end), block, interval).is_none_or(|at| {
         let position = state_position(at, block);
         held.contains(&Some(position)) && position >= blocks.shared
     })
@@ -747,13 +726,13 @@ fn holds_state(
 /// (`Request::clip_to_images`) after the budget cut a chunk.
 pub(crate) fn fit_chunk(
     request: &Request,
-    phase: Phase,
+    function: &str,
     tokens: u32,
     groups: &[WorkerGroup],
 ) -> u32 {
-    let start = match phase {
-        Phase::Prefill => request.num_computed_tokens,
-        Phase::Refill => request.num_draft_tokens,
+    let start = match function {
+        "prefill" => request.num_computed_tokens,
+        "refill" => request.num_draft_tokens,
         _ => return tokens,
     };
     let Some((class, block, _)) = state_shape(request, groups) else {
@@ -780,7 +759,7 @@ pub(crate) fn fit_chunk(
     // A prompt that transfers keeps its last block boundary and its end in two chunks: a chunk
     // that would reach the end past that boundary stops there ([`kept_for`]).
     let last = request.num_prompt_tokens / block * block;
-    let tail = phase == Phase::Prefill
+    let tail = function == "prefill"
         && transfers(request)
         && start.saturating_add(fitted) >= request.num_prompt_tokens
         && last < request.num_prompt_tokens
@@ -803,22 +782,22 @@ pub(super) fn first_chunk(request: &Request, from: u32, budget: &Budget) -> u32 
 /// else a verification of its drafts and proposals in a deployment that speculates, else one
 /// decoded token. `None` once the prompt is scheduled and its calls in flight may sample the
 /// last token its limit allows: it may make no further call (`Request::reaches_limit`).
-pub(crate) fn next_call(request: &Request, step: &Step) -> Option<(Phase, u32, u32)> {
+pub(crate) fn next_call(request: &Request, step: &Step) -> Option<(&'static str, u32, u32)> {
     let start = request.num_computed_tokens;
     if start < request.num_prompt_tokens {
         let end = start.saturating_add(first_chunk(request, start, step.budget));
-        return Some((Phase::Prefill, start, end));
+        return Some(("prefill", start, end));
     }
     if request.reaches_limit() {
         return None;
     }
     if step.config.draft_tokens == 0 {
-        return Some((Phase::Decode, start, start.saturating_add(1)));
+        return Some(("decode", start, start.saturating_add(1)));
     }
     let eos =
         kv_worker(request, step.groups).map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
     let verified = 1 + request.drafts(eos) + proposals(request, step.config);
-    Some((Phase::Verify, start, start.saturating_add(verified)))
+    Some(("verify", start, start.saturating_add(verified)))
 }
 
 /// The `Allocate`s a running token request needs so that the blocks asked for cover its next
@@ -838,7 +817,7 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
     if request.status != RequestStatus::Running || request.generation().is_none() {
         return asks;
     }
-    let Some((phase, start, end)) = next_call(request, step) else {
+    let Some((function, start, end)) = next_call(request, step) else {
         return asks;
     };
     let groups = step.groups;
@@ -851,7 +830,7 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
     // refills (SD §3.5 `place`). The checkpoint a refill that never runs keeps would hold the
     // state table's place ahead, and the checkpoint the decode's next kept boundary needs would
     // never be asked for.
-    let refills = request.placement[Phase::Refill.index()].is_some();
+    let refills = request.placement.contains_key("refill");
     let refill =
         (drafts > 0 && refills && request.num_draft_tokens < request.refill_end()).then(|| {
             let from = request.refill_start(state);
@@ -864,7 +843,7 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
     // while a refill is in flight, those of the chunk after it, which starts where the one in
     // flight ends, within the draft blocks the table holds.
     let refilled = refill.map(|(_, end)| {
-        if request.in_flight(Phase::Refill) == 0 {
+        if request.in_flight("refill") == 0 {
             return end;
         }
         let held = allocated_draft(request, groups);
@@ -881,7 +860,7 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
         let Ok(class) = u8::try_from(index) else {
             continue;
         };
-        if kind.is_state() {
+        if kind.is_overwrite() {
             // The live block, and a verification's blocks, the request holds while it runs.
             let working = state_blocks(u32::try_from(drafts).unwrap_or(u32::MAX));
             if request.live_asked < working {
@@ -890,10 +869,10 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
             }
             // The checkpoint of the next call is needed when the call keeps it; a refill's is
             // not, since a refill takes only the units the regions have free.
-            let target = checkpoint_ahead(request, phase, (start, end), groups);
+            let target = checkpoint_ahead(request, function, (start, end), groups);
             let refilled = || {
                 let (start, end) = refill?;
-                let (position, _) = checkpoint_ahead(request, Phase::Refill, (start, end), groups)?;
+                let (position, _) = checkpoint_ahead(request, "refill", (start, end), groups)?;
                 Some((position, false))
             };
             if let Some((position, kept)) = target.or_else(refilled) {
@@ -901,13 +880,13 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
             }
             continue;
         }
-        let (end, required) = match (kind.is_draft(), refilled) {
+        let (end, required) = match (kind.is_optional(), refilled) {
             (false, _) => (end, true),
             (true, None) => (end, false),
             (true, Some(end)) => (end, false),
         };
         let written = end.div_ceil(block);
-        let wanted = if kind.is_draft() {
+        let wanted = if kind.is_optional() {
             written.saturating_add(LOW_WATERMARK)
         } else {
             reach(end, block, longest)
@@ -924,14 +903,14 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
     asks
 }
 
-/// The position of the recurrent-state checkpoint a call of `phase` over `start..end` keeps and
+/// The position of the recurrent-state checkpoint a call of `function` over `start..end` keeps and
 /// that the request does not hold or ask for yet, when it may ask for it now: the table holds at
 /// most its base and asks for nothing, and the position lies beyond it; with whether the call
 /// itself keeps it. A decode asks for the checkpoint of the next kept boundary once it lies
 /// within the low watermark, before a call keeps it.
 fn checkpoint_ahead(
     request: &Request,
-    phase: Phase,
+    function: &str,
     (start, end): (u32, u32),
     groups: &[WorkerGroup],
 ) -> Option<(u32, bool)> {
@@ -941,8 +920,8 @@ fn checkpoint_ahead(
         return None;
     }
 
-    let boundary = match phase {
-        Phase::Prefill | Phase::Refill => kept_for(request, phase, (start, end), block, interval)?,
+    let boundary = match function {
+        "prefill" | "refill" => kept_for(request, function, (start, end), block, interval)?,
         _ => {
             // The kept boundaries of decodes are the multiples of both sizes.
             let (mut a, mut b) = (block, interval.max(1));
@@ -956,7 +935,7 @@ fn checkpoint_ahead(
     };
     let position = state_position(boundary, block);
     let beyond = blocks.first == blocks.end || position >= blocks.end;
-    let keeps = kept_for(request, phase, (start, end), block, interval) == Some(boundary);
+    let keeps = kept_for(request, function, (start, end), block, interval) == Some(boundary);
     beyond.then_some((position, keeps))
 }
 
@@ -994,7 +973,7 @@ impl Kv {
             for (class, _, count, _) in ahead(request, step) {
                 let drafts = shapes
                     .get(usize::from(class))
-                    .is_some_and(|(kind, _)| kind.is_draft());
+                    .is_some_and(|(kind, _)| kind.is_optional());
                 if !drafts {
                     self.charge_units(&mut reserve, (group, class), (count, 0), step.groups);
                 }
@@ -1035,7 +1014,7 @@ impl Kv {
                 1
             };
 
-            for (index, (&(kind, block), blocks)) in shapes(request, groups)
+            for (index, (&(policy, block), blocks)) in shapes(request, groups)
                 .iter()
                 .zip(&request.blocks)
                 .enumerate()
@@ -1043,20 +1022,24 @@ impl Kv {
                 let Ok(class) = u8::try_from(index) else {
                     continue;
                 };
+                if policy.is_optional() {
+                    continue;
+                }
                 let block = block.max(1);
-                let most = match kind {
-                    CacheGroupKind::Draft => continue,
-                    CacheGroupKind::State => 2,
-                    CacheGroupKind::SlidingWindow { window } => end
-                        .div_ceil(block)
-                        .min((window + chunk).div_ceil(block) + 1),
-                    CacheGroupKind::Full => end.div_ceil(block),
+                let most = if policy.is_overwrite() {
+                    2
+                } else if let Some(window) = policy.window() {
+                    end.div_ceil(block)
+                        .min((window + chunk).div_ceil(block) + 1)
+                } else {
+                    end.div_ceil(block)
                 };
                 let asked = blocks.asked.saturating_sub(blocks.first);
-                // The watermark of an attention class stays within the longest sequence's blocks.
-                let ceiling = match kind {
-                    CacheGroupKind::State => u32::MAX,
-                    _ => longest.div_ceil(block).max(most),
+                // The watermark of an appended class stays within the longest sequence's blocks.
+                let ceiling = if policy.is_overwrite() {
+                    u32::MAX
+                } else {
+                    longest.div_ceil(block).max(most)
                 };
                 let need = most
                     .saturating_add(LOW_WATERMARK)
@@ -1108,7 +1091,7 @@ impl Kv {
                 // The live block and a verification's, asked beside the table's positions.
                 if shapes(request, groups)
                     .get(index)
-                    .is_some_and(|(kind, _)| kind.is_state())
+                    .is_some_and(|(kind, _)| kind.is_overwrite())
                 {
                     held = held.saturating_add(request.live_asked);
                 }
@@ -1196,25 +1179,6 @@ impl Kv {
         budget: &Budget,
     ) -> Vec<u32> {
         let mut units = vec![0; self.regions.len()];
-        if request.is_video() {
-            let results = self.declared_results(request, groups).unwrap_or_default();
-            for (at, (phase, class, size)) in (0u32..).zip(results) {
-                let group = request.placement[phase.index()].or_else(|| {
-                    let serving = groups.iter().find(|group| group.serves(phase));
-                    serving.map(WorkerGroup::id)
-                });
-                let Some(group) = group else {
-                    continue;
-                };
-                // Its conditioning is its encoder output, pinned where `cache` holds it.
-                if !alone && Some(at) == request.conditioning_position(groups) {
-                    self.charge_encoding(&mut units, request, (0, group, class, size), groups);
-                } else {
-                    self.charge_units(&mut units, (group, class), (1, size), groups);
-                }
-            }
-            return units;
-        }
         let Some(group) = kv_group(request, groups) else {
             return units;
         };
@@ -1228,44 +1192,44 @@ impl Kv {
         // A request alone in the regions holds every block of its hit, whatever its tier.
         let tiers = (hit.is_some() && !alone).then(|| self.tiers(request, group, groups));
         let host = reads_host(request);
-        for (index, &(kind, block)) in shapes(request, groups).iter().enumerate() {
+        for (index, &(policy, block)) in shapes(request, groups).iter().enumerate() {
             let Ok(class) = u8::try_from(index) else {
                 continue;
             };
-            if kind.is_draft() {
+            if policy.is_optional() {
                 continue;
             }
             let pages = prompt.div_ceil(block);
-            let least = match kind {
-                CacheGroupKind::State => pages.min(2),
-                CacheGroupKind::SlidingWindow { window } => {
-                    pages.min((window + chunk).div_ceil(block) + 1)
-                }
-                _ => pages,
+            let least = if policy.is_overwrite() {
+                pages.min(2)
+            } else if let Some(window) = policy.window() {
+                pages.min((window + chunk).div_ceil(block) + 1)
+            } else {
+                pages
             };
             let reaches = |from: u32, to: u32| u32::from(to / block * block > from);
             // The blocks the admission's first round or rounds hold before the request runs:
             // its first chunk from the hit and the low watermark, the checkpoint the chunk keeps
             // for a recurrent state (`settled`).
-            let first = if kind.is_state() {
+            let first = if policy.is_overwrite() {
                 reaches(cached, cached + chunk)
             } else {
                 reach(cached + chunk, block, longest) - cached / block
             };
             let blocks = if !keyed(request) && request.image_spans().next().is_some() {
-                if kind.is_state() {
+                if policy.is_overwrite() {
                     u32::from(prompt >= block)
                 } else {
                     pages
                 }
             } else if hit.is_none() {
                 least
-            } else if kind.is_state() {
+            } else if policy.is_overwrite() {
                 reaches(cached, prompt).min(least)
             } else {
                 pages.saturating_sub(cached / block).min(least)
             };
-            let range = needed(kind, block, cached);
+            let range = needed(policy, block, cached);
             let read = if alone {
                 range.end.saturating_sub(range.start)
             } else {
@@ -1286,7 +1250,7 @@ impl Kv {
             let mut blocks = blocks.max(first).saturating_add(read);
             // A recurrent state's live block and a verification's, which the admission asks
             // beside its table's positions (`first_call_asks`).
-            if kind.is_state() {
+            if policy.is_overwrite() {
                 blocks = blocks.saturating_add(budget.state_blocks);
             }
             self.charge_units(&mut units, (group, class), (blocks, 0), groups);
@@ -1294,11 +1258,11 @@ impl Kv {
 
         if let Some(class) = self.encoder_class(request, groups) {
             for (index, (_, rows, _, input)) in request.image_spans().enumerate() {
-                let phase = match input.encoder {
-                    ImageEncoder::Vision => Phase::VisionEncode,
-                    ImageEncoder::Latent => Phase::LatentEncode,
+                let function = match input.encoder {
+                    ImageEncoder::Vision => "encode_image",
+                    ImageEncoder::Latent => "encode_latent",
                 };
-                let encoder = request.placement[phase.index()].unwrap_or(group);
+                let encoder = request.placement.get(function).copied().unwrap_or(group);
                 let size = self.encoding_units((encoder, class), rows, groups);
                 if alone {
                     self.charge_units(&mut units, (encoder, class), (1, size), groups);
@@ -1425,7 +1389,7 @@ impl Kv {
         let host = reads_host(request);
         let tiers = self.tiers(request, group, groups);
         let required: Vec<usize> = (0..shapes.len())
-            .filter(|&class| !shapes[class].0.is_draft())
+            .filter(|&class| !shapes[class].0.is_optional())
             .collect();
 
         let accepts = |boundary: u32| {
@@ -1446,7 +1410,7 @@ impl Kv {
             let held = required.iter().all(|&class| {
                 let (kind, block) = shapes[class];
                 let rest = end % block;
-                if (kind.is_state() && rest != 0)
+                if (kind.is_overwrite() && rest != 0)
                     || usable(&tiers[class], needed(kind, block, end), host).is_none()
                 {
                     return false;
@@ -1464,7 +1428,7 @@ impl Kv {
 
         for (class, &(kind, block)) in shapes.iter().enumerate() {
             let tiers = &tiers[class];
-            outlooks[class] = if kind.is_draft() {
+            outlooks[class] = if kind.is_optional() {
                 let range = 0..(hit / block).min(count(tiers.len()));
                 let device = tiers[..range.end as usize]
                     .iter()
@@ -1525,7 +1489,7 @@ impl Kv {
         let present = |boundary: u32| {
             shapes.iter().zip(&tiers).all(|(&(kind, block), tiers)| {
                 let range = needed(kind, block, boundary);
-                kind.is_draft()
+                kind.is_optional()
                     || tiers
                         .get(range.start as usize..range.end as usize)
                         .is_some_and(|tiers| {
@@ -1562,7 +1526,7 @@ impl Kv {
             let keys = keys
                 .get(from..(range.end as usize).min(keys.len()))
                 .unwrap_or_default();
-            if kind.is_draft() || keys.is_empty() {
+            if kind.is_optional() || keys.is_empty() {
                 continue;
             }
             asks.push(runtime::Request::Prefetch {
@@ -1597,30 +1561,7 @@ impl Kv {
         // A new owner holds no block of the state group yet.
         (request.live, request.live_asked) = (0, 0);
 
-        if request.is_video() {
-            let results = self.declared_results(request, groups).unwrap_or_default();
-            // The conditioning is the request's encoder output, held where `cache` holds it.
-            let conditioning = request.conditioning_position(groups);
-            let key = request.encodings.first().map(|&(key, _)| key);
-            for (at, (phase, class, units)) in (0u32..).zip(results) {
-                let (Some(owner), Some(group)) =
-                    (request.owner_on(phase), request.placement[phase.index()])
-                else {
-                    continue;
-                };
-                asks.push(match key.filter(|_| Some(at) == conditioning) {
-                    Some(key) => self.encoder_ask(owner, (class, at), key, Some(group), units),
-                    None => allocate(owner, class, at, 1, units),
-                });
-                if let Some(table) = blocks.get_mut(usize::from(class)) {
-                    ask(table, at, 1);
-                }
-            }
-            let key = request.restore_key(self.latent_seed, groups);
-            if let (Some(owner), Some(key)) = (request.owner_on(Phase::Denoise), key) {
-                asks.push(runtime::Request::Restore { owner, key });
-            }
-        } else if let (Some(owner), Some(group)) = (kv_owner(request), kv_group(request, groups)) {
+        if let (Some(owner), Some(group)) = (kv_owner(request), kv_group(request, groups)) {
             let outlooks;
             (hit, outlooks) = self.lookup(request, (group, true), groups, step.budget);
             let cloned = outlooks.iter().any(|outlook| outlook.end > outlook.shared);
@@ -1723,13 +1664,14 @@ impl Kv {
         let reads = request.generation().is_some_and(|input| input.cache.read);
         let inputs = request.encodings.iter().zip(request.image_spans());
         for (at, ((key, _), (_, rows, _, input))) in (0u32..).zip(inputs) {
-            let phase = match input.encoder {
-                ImageEncoder::Vision => Phase::VisionEncode,
-                ImageEncoder::Latent => Phase::LatentEncode,
+            let function = match input.encoder {
+                ImageEncoder::Vision => "encode_image",
+                ImageEncoder::Latent => "encode_latent",
             };
-            let (Some(owner), Some(group)) =
-                (request.owner_on(phase), request.placement[phase.index()])
-            else {
+            let (Some(owner), Some(group)) = (
+                request.owner_on(function),
+                request.placement.get(function).copied(),
+            ) else {
                 continue;
             };
             let units = self.encoding_units((group, class), rows, groups);
@@ -1804,7 +1746,7 @@ impl Kv {
             let Ok(class) = u8::try_from(index) else {
                 continue;
             };
-            let (at, count) = if kind.is_draft() {
+            let (at, count) = if kind.is_optional() {
                 // The draft cache over the first chunk, where the deployment drafts: the prefill
                 // writes its entries, which count only in draft blocks the request holds (SD
                 // §4.4). Draft blocks are outside admission: a `Full` to them leaves the draft
@@ -1817,8 +1759,8 @@ impl Kv {
                 }
                 let wanted = end.div_ceil(block) + LOW_WATERMARK;
                 (table.asked, wanted.saturating_sub(table.asked))
-            } else if kind.is_state() {
-                let Some(at) = kept_for(request, Phase::Prefill, (hit, end), block, interval)
+            } else if kind.is_overwrite() {
+                let Some(at) = kept_for(request, "prefill", (hit, end), block, interval)
                 else {
                     continue;
                 };
@@ -1827,7 +1769,7 @@ impl Kv {
                 let wanted = reach(end, block, longest(request, groups));
                 (table.asked, wanted.saturating_sub(table.asked))
             };
-            if count > 0 && !(kind.is_state() && checkpoints(table).contains(&Some(at))) {
+            if count > 0 && !(kind.is_overwrite() && checkpoints(table).contains(&Some(at))) {
                 asks.push(allocate(owner, class, at, count, 0));
                 ask(table, at, count);
             }

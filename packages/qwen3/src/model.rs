@@ -1,10 +1,10 @@
 //! The model: open, declare, next, forward.
 
-use uniserve::nn::{
+use layers::nn::{
     Attention, Embedding, Head, Heads, Linear, Mlp, Moe, Pipeline, RmsNorm, Rotary, Routing,
     sample, ulysses,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
 
 use crate::config::Config;
 
@@ -56,23 +56,40 @@ impl DecoderLayer {
         let self_attn = match mesh.sequence.parts {
             1 => Attention::new(
                 weights.at("self_attn"),
+                config.hidden_size,
+                heads,
                 parallel,
-                heads.split(mesh.tensor)?,
                 config.rms_norm_eps,
             )?,
-            _ => Attention::sequence(weights.at("self_attn"), heads, config.rms_norm_eps, mesh)?,
+            _ => Attention::sequence(
+                weights.at("self_attn"),
+                config.hidden_size,
+                heads,
+                config.rms_norm_eps,
+                mesh,
+            )?,
         };
 
         Ok(Self {
-            input_layernorm: RmsNorm::new(weights.at("input_layernorm"), config.rms_norm_eps)?,
+            input_layernorm: RmsNorm::new(
+                weights.at("input_layernorm"),
+                config.hidden_size,
+                config.rms_norm_eps,
+            )?,
             self_attn,
             post_attention_layernorm: RmsNorm::new(
                 weights.at("post_attention_layernorm"),
+                config.hidden_size,
                 config.rms_norm_eps,
             )?,
             mlp: match config.routes(layer) {
                 true => FeedForward::Routed(experts(config, weights.at("mlp"), mesh, layer)?),
-                false => FeedForward::Dense(Mlp::new(weights.at("mlp"), parallel)?),
+                false => FeedForward::Dense(Mlp::new(
+                    weights.at("mlp"),
+                    config.hidden_size,
+                    config.intermediate_size,
+                    parallel,
+                )?),
             },
         })
     }
@@ -113,10 +130,11 @@ fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usiz
         (experts, &routing.block),
         mesh.experts.range(experts),
         width.range(intermediate),
+        config.hidden_size,
     )?;
 
     Ok(Moe::new(
-        Linear::new(weights.at("gate"), Parallel::None)?,
+        Linear::new(weights.at("gate"), config.hidden_size, experts, Parallel::None)?,
         stacks,
         routing,
         mesh,
@@ -142,7 +160,8 @@ impl Model for Qwen3 {
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
-        let weights = checkpoint.weights().at("model");
+        let dtype = config.dtype();
+        let weights = checkpoint.weights(dtype).at("model");
 
         // A forward runs over one group: at most one of the tensor, pipeline and sequence axes
         // splits the model.
@@ -160,20 +179,24 @@ impl Model for Qwen3 {
             .clone()
             .map(|index| DecoderLayer::new(&config, weights.at("layers").at(index), mesh, index))
             .collect::<Result<Vec<_>>>()?;
-        let embed_tokens =
-            Embedding::vocab_parallel(weights.at("embed_tokens"), config.vocab_size, mesh.tensor)?;
+        let embed_tokens = Embedding::vocab_parallel(
+            weights.at("embed_tokens"),
+            config.vocab_size,
+            config.hidden_size,
+            mesh.tensor,
+        )?;
 
         // A tied head reads the embedding table.
         let head = match config.tie_word_embeddings {
             true => weights.at("embed_tokens"),
-            false => checkpoint.weights().at("lm_head"),
+            false => checkpoint.weights(dtype).at("lm_head"),
         };
         let kv_heads =
             config.num_key_value_heads / (mesh.tensor.parts * mesh.sequence.parts) as usize;
 
         Ok(Self {
-            lm_head: Head::vocab_parallel(head, config.vocab_size, mesh.tensor)?,
-            norm: RmsNorm::new(weights.at("norm"), config.rms_norm_eps)?,
+            lm_head: Head::vocab_parallel(head, config.hidden_size, config.vocab_size, mesh.tensor)?,
+            norm: RmsNorm::new(weights.at("norm"), config.hidden_size, config.rms_norm_eps)?,
             rotary: Rotary::new(config.rope_theta().map_err(Error::new)?, config.head_dim)?,
             kv_bytes: config.kv_bytes(held.len(), kv_heads, embed_tokens.dtype().size()),
             embed_tokens,

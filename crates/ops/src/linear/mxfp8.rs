@@ -37,7 +37,7 @@ pub struct Mxfp8GemmArgs {
 pub struct Mxfp8Gemm;
 
 impl Op for Mxfp8Gemm {
-    const NAME: &'static str = proto::module::operator::MXFP8_GEMM;
+    const NAME: &'static str = "mxfp8_gemm";
 
     type Args<'a> = Mxfp8GemmArgs;
 

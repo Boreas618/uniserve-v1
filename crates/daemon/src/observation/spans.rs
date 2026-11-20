@@ -16,8 +16,6 @@
 //! `request` (the trace id the daemon gave the request) or the `batch` (`<epoch>.<batch id>`,
 //! which names one batch in the deployment), its `stage`, and the `bytes` a stage moved.
 
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
@@ -107,23 +105,10 @@ pub(crate) fn since(now: SystemTime, window: Duration) -> u64 {
         })
 }
 
-/// The trace id of the next request the daemon receives: the daemon's start second in the high
-/// 24 of the 48 bits a span names, and a count in the low 24, so the ids of one daemon's life
-/// are distinct and apart from those an earlier daemon gave.
-pub(crate) fn next_trace() -> u64 {
-    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| {
-        let seconds = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        AtomicU64::new(((seconds & 0xff_ffff) << 24) | 1)
-    });
-    NEXT.fetch_add(1, Ordering::Relaxed) % service::span::IDS
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use service::span::Process;
 
@@ -263,36 +248,48 @@ mod tests {
         });
         store.read_spans(Some(Arc::clone(&source) as Arc<dyn Source>));
 
-        let rows = |sql: &'static str| {
+        let rows = |kinds: &'static [&'static str]| {
             let store = store.clone();
             async move {
-                let rows = store.query(sql).await.unwrap();
-                let json: serde_json::Value =
-                    serde_json::from_slice(&rows.json().unwrap()).unwrap();
+                let kinds: Vec<String> = kinds.iter().map(|s| (*s).to_owned()).collect();
+                let bytes = store
+                    .events_with_spans_snapshot_json(&kinds, 0, usize::MAX)
+                    .await;
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 json.as_array().unwrap().clone()
             }
         };
-        assert_eq!(
-            rows("SELECT * FROM events WHERE kind = 'log'").await.len(),
-            1
-        );
+        assert_eq!(rows(&["log"]).await.len(), 1);
         assert_eq!(source.reads.load(Ordering::Relaxed), 0);
-        assert_eq!(rows("SELECT * FROM events").await.len(), 6);
+        assert_eq!(rows(&[]).await.len(), 6);
 
-        let request = rows(
-            "SELECT fields['stage'] AS stage, fields['batch'] AS batch FROM events \
-             WHERE kind = 'span' AND (fields['request'] = '9' OR (fields['request'] IS NULL \
-             AND fields['batch'] IN (SELECT fields['batch'] FROM events WHERE kind = 'span' \
-             AND fields['request'] = '9' AND fields['batch'] IS NOT NULL))) \
-             ORDER BY CAST(fields['start'] AS BIGINT)",
-        )
-        .await;
+        let all_spans = rows(&["span"]).await;
+        let batches: std::collections::HashSet<String> = all_spans
+            .iter()
+            .filter(|row| row["fields"]["request"].as_str() == Some("9"))
+            .filter_map(|row| row["fields"]["batch"].as_str().map(str::to_owned))
+            .collect();
+        let mut request: Vec<&serde_json::Value> = all_spans
+            .iter()
+            .filter(|row| {
+                let req = row["fields"]["request"].as_str();
+                let batch = row["fields"]["batch"].as_str();
+                req == Some("9")
+                    || (req.is_none() && batch.is_some_and(|b| batches.contains(b)))
+            })
+            .collect();
+        request.sort_by_key(|row| {
+            row["fields"]["start"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+        });
         let read: Vec<(String, Option<String>)> = request
             .iter()
             .map(|row| {
                 (
-                    row["stage"].as_str().unwrap().to_owned(),
-                    row["batch"].as_str().map(str::to_owned),
+                    row["fields"]["stage"].as_str().unwrap().to_owned(),
+                    row["fields"]["batch"].as_str().map(str::to_owned),
                 )
             })
             .collect();
@@ -307,9 +304,6 @@ mod tests {
 
         // Without a source, nothing is read.
         store.read_spans(None);
-        assert_eq!(
-            rows("SELECT * FROM events WHERE kind = 'span'").await.len(),
-            0
-        );
+        assert_eq!(rows(&["span"]).await.len(), 0);
     }
 }

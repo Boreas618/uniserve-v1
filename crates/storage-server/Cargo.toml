@@ -19,10 +19,11 @@ clap.workspace = true
 platform.workspace = true
 libc.workspace = true
 mooncake_store.workspace = true
-# The unified package registry that hosts the deployment's KV policy (`programs`), and the
-# KV policy interface types (`uniserve::kv`).
-registry.workspace = true
+# Optional KV policy host (`kv-programs`); off by default so Storage Server executes zero
+# package code (`specs/core.md` C6).
+registry = { workspace = true, optional = true }
 uniserve.workspace = true
+uniserve-core = { path = "../core" }
 # NIXL's C API library, which the Transfer Server opens at run time (`transfer::nixl`).
 libloading.workspace = true
 rmp-serde.workspace = true
@@ -35,10 +36,6 @@ serde_json.workspace = true
 service.workspace = true
 storage.workspace = true
 thiserror.workspace = true
-# The cluster directory's subscription to Mooncake's object events (`directory::events`): a
-# ZMQ SUB socket on a thread of its own, which runs its own single-threaded runtime.
-tokio = { workspace = true, features = ["rt", "time"] }
-zeromq.workspace = true
 # The connector's settings document on its standard input.
 toml.workspace = true
 tracing.workspace = true
@@ -55,7 +52,9 @@ tracing-subscriber.workspace = true
 [features]
 # The checks of the buffer pool against its design model (`buffer_pool::replay`,
 # `buffer_pool::enumeration`, the `buffer-pool-verify` command): verification, not serving.
-verification = []
+verification = ["uniserve-core/verification"]
+# Optional in-process wasm KV program runner (off by default).
+kv-programs = ["dep:registry"]
 
 # The integration tests' helper executable: the `storage-server` command, which a test's server
 # runs its children and a restart's successor from, and the client processes a test's server

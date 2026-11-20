@@ -1,0 +1,170 @@
+//! End-to-end C6 verification: raw connection bytes managed by `uniserve_core::connections::Connections`
+//! flow through the engine-hosted wasm32 `Handler` (`uniserve-builtins`: `http-api`, `openai`,
+//! `sql-query`, `telemetry`) with zero HTTP crate or wasm runtime in the daemon.
+
+use engine::handlers::{AcceptedFrame, HandlerContext, HandlerHost};
+use uniserve::handler::{Output, Usage};
+use uniserve_core::Machine as _;
+use uniserve_core::connections::{Connections, Input as ConnInput};
+
+fn feed(conns: &mut Connections, input: ConnInput) {
+    conns.take(input);
+    while conns.next().is_some() {}
+    assert!(conns.invariants_hold());
+}
+
+#[test]
+fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connections() {
+    let mut conns = Connections::new([0]);
+    let mut host = HandlerHost::new(
+        None,
+        "/",
+        HandlerContext {
+            models: vec!["qwen3-mock".to_owned()],
+            capabilities: b"{}".to_vec(),
+            stats_json: br#"[{"name":"steps","value":42.0,"labels":{}}]"#.to_vec(),
+            events_json: br#"[{"id":1,"kind":"step","message":"ok"}]"#.to_vec(),
+        },
+    )
+    .expect("instantiate HandlerHost over uniserve-builtins");
+
+    // 1. Accept connection & deliver partial HTTP request -> NeedMore (0 bytes consumed).
+    feed(
+        &mut conns,
+        ConnInput::Accept {
+            listener: 0,
+            connection: 1,
+        },
+    );
+    feed(
+        &mut conns,
+        ConnInput::Read {
+            connection: 1,
+            bytes: b"GET /health HTTP/1.1\r\nHost: local".to_vec(),
+        },
+    );
+    let partial = host.accept(conns.unread(1)).expect("accept partial");
+    assert!(matches!(partial, AcceptedFrame::NeedMore), "{partial:?}");
+
+    // 2. Finish `/health` request -> immediate 200 JSON reply, Connections commits exact bytes.
+    feed(
+        &mut conns,
+        ConnInput::Read {
+            connection: 1,
+            bytes: b"\r\n\r\n".to_vec(),
+        },
+    );
+    let unread = conns.unread(1).to_vec();
+    let gen_id = conns.engine_gen();
+    feed(
+        &mut conns,
+        ConnInput::AcceptStart {
+            connection: 1,
+            len: unread.len(),
+        },
+    );
+    match host.accept(&unread).expect("accept /health") {
+        AcceptedFrame::Reply { consumed, bytes } => {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            assert!(text.contains(r#""status":"ok""#), "{text}");
+            feed(
+                &mut conns,
+                ConnInput::AcceptCommit {
+                    connection: 1,
+                    generation: gen_id,
+                    consumed,
+                },
+            );
+            feed(
+                &mut conns,
+                ConnInput::Respond {
+                    connection: 1,
+                    generation: gen_id,
+                    bytes: bytes.clone(),
+                },
+            );
+            feed(
+                &mut conns,
+                ConnInput::Written {
+                    connection: 1,
+                    count: bytes.len(),
+                },
+            );
+        }
+        other => panic!("expected direct /health reply, got {other:?}"),
+    }
+    assert!(conns.unread(1).is_empty());
+
+    // 3. `GET /v1/models` reads served model list through `HandlerHostObject` handle!
+    let models_req = b"GET /v1/models HTTP/1.1\r\nHost: local\r\n\r\n";
+    match host.accept(models_req).expect("accept /v1/models") {
+        AcceptedFrame::Reply { bytes, .. } => {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            assert!(text.contains("qwen3-mock"), "{text}");
+        }
+        other => panic!("expected /v1/models reply, got {other:?}"),
+    }
+
+    // 4. `POST /v1/chat/completions` -> Compute request -> `Handler::respond` produces OpenAI JSON.
+    let body = br#"{"model":"qwen3-mock","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#;
+    let chat_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    );
+    match host.accept(chat_req.as_bytes()).expect("accept chat") {
+        AcceptedFrame::Compute {
+            consumed,
+            key,
+            request,
+        } => {
+            assert_eq!(consumed, chat_req.len());
+            assert_eq!(key, "/v1/chat/completions");
+            let outputs = [
+                Output::Text("hello".to_owned()),
+                Output::Finished {
+                    reason: "stop".to_owned(),
+                    stop: None,
+                    tool_calls: 0,
+                    usage: Usage {
+                        prompt_tokens: 3,
+                        completion_tokens: 1,
+                        cached_tokens: 0,
+                    },
+                },
+            ];
+            let wire = host.respond(&key, &request, &outputs).expect("respond chat");
+            let text = String::from_utf8_lossy(&wire);
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            assert!(text.contains("hello"), "{text}");
+            assert!(text.contains("chat.completion"), "{text}");
+        }
+        other => panic!("expected Compute frame for /v1/chat/completions, got {other:?}"),
+    }
+
+    // 5. `GET /metrics` and `POST /admin/query` execute through wasm telemetry & sql-query packages.
+    let metrics_req = b"GET /metrics HTTP/1.1\r\nHost: local\r\n\r\n";
+    match host.accept(metrics_req).expect("accept /metrics") {
+        AcceptedFrame::Reply { bytes, .. } => {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        }
+        other => panic!("expected /metrics reply, got {other:?}"),
+    }
+
+    let sql_body = b"SELECT name, value FROM stats";
+    let sql_req = format!(
+        "POST /admin/query HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+        sql_body.len(),
+        std::str::from_utf8(sql_body).unwrap()
+    );
+    match host.accept(sql_req.as_bytes()).expect("accept /admin/query") {
+        AcceptedFrame::Reply { bytes, .. } => {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        }
+        other => panic!("expected /admin/query reply, got {other:?}"),
+    }
+}

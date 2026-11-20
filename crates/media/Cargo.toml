@@ -14,11 +14,18 @@ links = "ffmpeg"
 vendored = []
 
 [dependencies]
+base64.workspace = true
 image.workspace = true
 # The greatest common divisor a video stream's display aspect is reduced by.
 num-integer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[[bin]]
+name = "uniserve-media"
+path = "src/bin/uniserve_media.rs"
 
 [build-dependencies]
 cc = "1.2"

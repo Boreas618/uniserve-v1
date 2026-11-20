@@ -9,12 +9,12 @@
 //! out         = o_proj(o)
 //! ```
 
-use uniserve::nn::{Heads, Linear, RmsNorm};
-use uniserve::ops::{
+use layers::nn::{Heads, Linear, RmsNorm};
+use layers::ops::{
     ActAndMul, ActAndMulArgs, Contiguous, ContiguousArgs, PagedAttention, PagedAttentionArgs,
     QkNormRope, QkNormRopeArgs, activation,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
 
 /// Causal self-attention over the request's appended keys and values, its heads gated.
 pub struct GatedAttention {
@@ -40,7 +40,13 @@ impl GatedAttention {
     ///
     /// A split that does not divide the query heads, or neither divides nor replicates the key
     /// and value heads evenly; weights the checkpoint lacks.
-    pub fn new(weights: Weights<'_>, mesh: &DeviceMesh, heads: Heads, eps: f32) -> Result<Self> {
+    pub fn new(
+        weights: Weights<'_>,
+        hidden: usize,
+        mesh: &DeviceMesh,
+        heads: Heads,
+        eps: f32,
+    ) -> Result<Self> {
         let tensor = mesh.tensor;
         let parts = tensor.parts.max(1) as usize;
         if !heads.heads.is_multiple_of(parts) {
@@ -59,6 +65,8 @@ impl GatedAttention {
             1 => Parallel::None,
             _ => Parallel::Row(tensor),
         };
+        let full_query = heads.heads * heads.head_dim;
+        let full_kv = heads.kv_heads * heads.head_dim;
         let heads = Heads {
             heads: heads.heads / parts,
             kv_heads: heads.kv_heads / kv.parts as usize,
@@ -66,12 +74,12 @@ impl GatedAttention {
         };
 
         Ok(Self {
-            query: Linear::new(weights.at("q_proj"), column(tensor))?,
-            key: Linear::new(weights.at("k_proj"), column(kv))?,
-            value: Linear::new(weights.at("v_proj"), column(kv))?,
-            output: Linear::new(weights.at("o_proj"), reduce)?,
-            query_norm: RmsNorm::centred(weights.at("q_norm"), eps)?,
-            key_norm: RmsNorm::centred(weights.at("k_norm"), eps)?,
+            query: Linear::new(weights.at("q_proj"), hidden, 2 * full_query, column(tensor))?,
+            key: Linear::new(weights.at("k_proj"), hidden, full_kv, column(kv))?,
+            value: Linear::new(weights.at("v_proj"), hidden, full_kv, column(kv))?,
+            output: Linear::new(weights.at("o_proj"), full_query, hidden, reduce)?,
+            query_norm: RmsNorm::centred(weights.at("q_norm"), heads.head_dim, eps)?,
+            key_norm: RmsNorm::centred(weights.at("k_norm"), heads.head_dim, eps)?,
             heads,
             scale: 1.0 / (heads.head_dim as f32).sqrt(),
         })

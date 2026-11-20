@@ -50,26 +50,9 @@ fn root_file(checkpoint: &Path, name: &str) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-
-    use std::sync::Arc;
-
-    use nn::family::{Model, VideoCheckpoint, VideoFamily};
     use processing::{ChatProfile, Serving};
 
     use super::*;
-
-    /// A pipeline that opens nothing: resolution reads only a family's classes.
-    struct NoModel;
-
-    impl VideoFamily for NoModel {
-        fn open(
-            &self,
-            _: &nn::Sources,
-            _: &proto::config::Quantization,
-        ) -> nn::Result<(nn::Checkpoint, Box<dyn VideoCheckpoint>)> {
-            Err(nn::Error::Unsupported("no checkpoint".to_owned()))
-        }
-    }
 
     /// The families of a text class and a video class.
     fn registry() -> Registry {
@@ -92,7 +75,6 @@ mod tests {
                     classes: &["TextForCausalLM"],
                     serving: chat,
                 },
-                model: Model::Text,
             },
             Family {
                 request: processing::Family {
@@ -101,7 +83,6 @@ mod tests {
                     classes: &["VideoModularPipeline"],
                     serving: chat,
                 },
-                model: Model::Video(Arc::new(NoModel)),
             },
         ])
         .unwrap()

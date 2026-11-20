@@ -24,7 +24,7 @@ use ::storage::protocol::{
     ErrorKind, Event, Link, LinkEnd, Priority, Region, Span, TaskFailure, TaskStatus, TaskTotal,
     Throttle,
 };
-use ::storage::{Access, Claimant, Client, Role};
+use ::storage::{Sharing, Claimant, Client, Role};
 use storage_server::transfer::Calibration;
 
 use crate::server::{
@@ -258,19 +258,19 @@ fn a_transfer_copies_host_regions_and_ends_complete() {
     let scratch = memfd(&[0; 64]);
     worker
         .put(
-            vec![tensor(key(1), "weights", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
             &[(host(64), source.as_fd())],
         )
         .unwrap();
     worker
         .put(
-            vec![tensor(key(2), "cache", 0, 16, Access::Exclusive)],
+            vec![tensor(key(2), "cache", 0, 16, Sharing::Private)],
             &[(host(64), destination.as_fd())],
         )
         .unwrap();
     worker
         .put(
-            vec![tensor(key(3), "scratch", 0, 0, Access::Exclusive)],
+            vec![tensor(key(3), "scratch", 0, 0, Sharing::Private)],
             &[(host(64), scratch.as_fd())],
         )
         .unwrap();
@@ -406,8 +406,8 @@ fn concurrent_transfers_can_be_collected_in_reverse_order() {
     worker
         .put(
             vec![
-                tensor(key(1), "source", 0, 0, Access::ReadOnly),
-                tensor(key(2), "destination", 1, 0, Access::Exclusive),
+                tensor(key(1), "source", 0, 0, Sharing::Shared),
+                tensor(key(2), "destination", 1, 0, Sharing::Private),
             ],
             &[(host(64), source.as_fd()), (host(64), destination.as_fd())],
         )
@@ -450,8 +450,8 @@ fn a_span_of_rows_copies_each_row_at_its_pitches() {
     worker
         .put(
             vec![
-                tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(2), "weights receiving", 1, 0, Access::Exclusive),
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "weights receiving", 1, 0, Sharing::Private),
             ],
             &[(host(64), source.as_fd()), (host(64), destination.as_fd())],
         )
@@ -499,8 +499,8 @@ fn a_transfer_is_refused_whole_unless_every_span_fits_storage_of_its_deployment(
     worker
         .put(
             vec![
-                tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(2), "latents", 1, 0, Access::Exclusive),
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "latents", 1, 0, Sharing::Private),
             ],
             &[(host(32), source.as_fd()), (host(32), destination.as_fd())],
         )
@@ -588,7 +588,7 @@ fn a_transfer_is_refused_whole_unless_every_span_fits_storage_of_its_deployment(
     let mut worker = crate::server::worker(&bare.socket, scope("text", 0), 1, claim);
     worker
         .put(
-            vec![tensor(key(1), "weights", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
             &[(host(32), source.as_fd())],
         )
         .unwrap();
@@ -622,8 +622,8 @@ pub(crate) fn slow(server: &Running, bytes: u64) -> Slow {
     worker
         .put(
             vec![
-                tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(2), "cache", 1, 0, Access::Exclusive),
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "cache", 1, 0, Sharing::Private),
             ],
             &[
                 (host(bytes), source.as_fd()),
@@ -724,8 +724,8 @@ fn a_throttle_without_links_takes_the_deployments_tasks_links() {
     worker
         .put(
             vec![
-                tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                tensor(key(2), "cache", 1, 0, Access::Exclusive),
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "cache", 1, 0, Sharing::Private),
             ],
             &[
                 (host(bytes), source.as_fd()),
@@ -910,7 +910,7 @@ fn an_offload_the_host_cannot_hold_is_refused_and_moves_nothing() {
     let storage = memfd(&[1; 4]);
     first
         .put(
-            vec![tensor(key(1), "weights", 0, 0, Access::ReadOnly)],
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
             &[(device(bytes, None), storage.as_fd())],
         )
         .unwrap();
@@ -938,7 +938,7 @@ pub(crate) mod device {
         Event, Link, LinkEnd, Location, Priority, Region, StorageRecord, TaskFailure, TaskStatus,
         Throttle,
     };
-    use ::storage::{Access, Claimant};
+    use ::storage::{Sharing, Claimant};
     use platform::{
         CopyBatch, DeviceAllocation, DeviceId, HandleType, Nvml, PinnedBuffer, ShareableHandle,
         SourceOrder, Stream,
@@ -1028,9 +1028,9 @@ pub(crate) mod device {
         worker
             .put(
                 vec![
-                    tensor(key(1), "source", 0, 0, Access::ReadOnly),
-                    tensor(key(2), "staging", 1, 0, Access::Exclusive),
-                    tensor(key(3), "destination", 2, 0, Access::Exclusive),
+                    tensor(key(1), "source", 0, 0, Sharing::Shared),
+                    tensor(key(2), "staging", 1, 0, Sharing::Private),
+                    tensor(key(3), "destination", 2, 0, Sharing::Private),
                 ],
                 &[
                     (record(device, granularity), source_fd.as_fd()),
@@ -1206,8 +1206,8 @@ pub(crate) mod device {
         worker
             .put(
                 vec![
-                    tensor(key(1), "offloaded", 0, 0, Access::ReadOnly),
-                    tensor(key(2), "cache", 1, 0, Access::Exclusive),
+                    tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
+                    tensor(key(2), "cache", 1, 0, Sharing::Private),
                 ],
                 &[
                     (host(bytes as u64), source.as_fd()),
@@ -1320,8 +1320,8 @@ pub(crate) mod device {
         worker
             .put(
                 vec![
-                    tensor(key(1), "offloaded", 0, 0, Access::ReadOnly),
-                    tensor(key(2), "cache", 1, 0, Access::Exclusive),
+                    tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
+                    tensor(key(2), "cache", 1, 0, Sharing::Private),
                 ],
                 &[
                     (host(granularity as u64), source.as_fd()),
@@ -1415,8 +1415,8 @@ pub(crate) mod device {
         previous
             .put(
                 vec![
-                    tensor(key(1), "own", 0, 0, Access::ReadOnly),
-                    tensor(key(2), "shared", 1, 0, Access::ReadOnly),
+                    tensor(key(1), "own", 0, 0, Sharing::Shared),
+                    tensor(key(2), "shared", 1, 0, Sharing::Shared),
                 ],
                 &[
                     (record(first, granularity), own_fd.as_fd()),
@@ -1444,7 +1444,7 @@ pub(crate) mod device {
         let copy = memfd(&vec![0; granularity]);
         successor
             .put(
-                vec![tensor(key(3), "copy", 0, 0, Access::Exclusive)],
+                vec![tensor(key(3), "copy", 0, 0, Sharing::Private)],
                 &[(host(size), copy.as_fd())],
             )
             .unwrap();
@@ -1511,10 +1511,10 @@ pub(crate) mod device {
         worker
             .put(
                 vec![
-                    tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                    tensor(key(2), "cache", 1, 0, Access::Exclusive),
-                    tensor(key(3), "staged", 2, 0, Access::ReadOnly),
-                    tensor(key(4), "offloaded", 3, 0, Access::Exclusive),
+                    tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                    tensor(key(2), "cache", 1, 0, Sharing::Private),
+                    tensor(key(3), "staged", 2, 0, Sharing::Shared),
+                    tensor(key(4), "offloaded", 3, 0, Sharing::Private),
                 ],
                 &[
                     (record(first, granularity), source_fd.as_fd()),
@@ -1591,8 +1591,8 @@ pub(crate) mod device {
         worker
             .put(
                 vec![
-                    tensor(key(1), "weights", 0, 0, Access::ReadOnly),
-                    tensor(key(5), "peer", 1, 0, Access::Exclusive),
+                    tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                    tensor(key(5), "peer", 1, 0, Sharing::Private),
                 ],
                 &[
                     (record(first, granularity), source_fd.as_fd()),
@@ -1655,7 +1655,7 @@ pub(crate) mod device {
         let (destination, destination_fd) = device_storage(last, &vec![0; granularity]);
         worker
             .put(
-                vec![tensor(key(2), "cache", 0, 0, Access::Exclusive)],
+                vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, granularity), destination_fd.as_fd())],
             )
             .unwrap();

@@ -519,46 +519,70 @@ fn daemon_of(record: &Value) -> Option<Value> {
     record.get("daemon").cloned()
 }
 
-/// One input applied after the input sequence `path`: the transition it makes, or `None` for
-/// an input that is no updater's (the nodes' refusal changing), with the state reached and
-/// whether the nodes refuse claims there.
-fn step(
-    configuration: &Configuration,
-    alphabet: &[Input],
-    path: &[usize],
-    input: usize,
-    (pre, refusing): (&Value, bool),
-) -> (Option<Value>, Value, bool) {
-    let mut deployment = Deployment::new(configuration);
-    for step in path {
-        deployment.act(configuration, &alphabet[*step]);
-    }
-    let before = deployment.trace.records().len();
-    let input = &alphabet[input];
-    deployment.act(configuration, input);
-    let records = deployment.trace.records();
-    let (recorded, out, post) = match records.get(before..) {
-        Some([.., last]) => (
-            last["input"].clone(),
-            last["out"].clone(),
-            daemon_of(last).expect("an updater's record states its state"),
-        ),
-        // The updater acted on nothing and recorded nothing: a step that changes nothing.
-        _ => (stutter_input(input), serde_json::json!([]), pre.clone()),
-    };
-    match input {
-        Input::RefuseClaims(refuse) => (None, post, *refuse),
-        _ => (
-            Some(serde_json::json!({"pre": pre, "input": recorded, "out": out, "post": post})),
-            post,
-            refusing,
-        ),
-    }
-}
-
-/// Enumerates `configuration` breadth first, level by level, the inputs of a level spread over
-/// threads, and hands every transition to `write`; returns the states and transitions reached.
+/// Enumerates `configuration` breadth first through the shared core verification harness
+/// (`uniserve_core::harness::enumerate`), handing every transition to `write`; returns the states
+/// and transitions reached.
 fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (usize, usize) {
+    use uniserve_core::{Machine, harness};
+
+    struct EnumMachine<'a> {
+        configuration: &'a Configuration,
+        deployment: Deployment,
+        refusing: bool,
+        last_transition: Option<Value>,
+    }
+
+    impl Machine for EnumMachine<'_> {
+        type Input = Input;
+        type Output = Value;
+
+        fn take(&mut self, input: Input) {
+            let before = self.deployment.trace.records().len();
+            let pre = self
+                .deployment
+                .trace
+                .records()
+                .iter()
+                .rev()
+                .find_map(daemon_of)
+                .expect("the updater's trace states its pre-state");
+            self.deployment.act(self.configuration, &input);
+            let records = self.deployment.trace.records();
+            let (recorded, out, post) = match records.get(before..) {
+                Some([.., last]) => (
+                    last["input"].clone(),
+                    last["out"].clone(),
+                    daemon_of(last).expect("an updater's record states its state"),
+                ),
+                _ => (stutter_input(&input), serde_json::json!([]), pre.clone()),
+            };
+            match input {
+                Input::RefuseClaims(refuse) => {
+                    self.refusing = refuse;
+                    self.last_transition = None;
+                }
+                _ => {
+                    self.last_transition = Some(serde_json::json!({
+                        "pre": pre,
+                        "input": recorded,
+                        "out": out,
+                        "post": post,
+                    }));
+                }
+            }
+        }
+
+        fn next(&mut self) -> Option<Value> {
+            self.last_transition.take()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Snapshot {
+        daemon: String,
+        refusing: bool,
+    }
+
     let alphabet = alphabet(configuration);
     let start = Deployment::new(configuration);
     let records = start.trace.records();
@@ -573,65 +597,61 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
     write(&serde_json::json!({
         "pre": opened, "input": last["input"], "out": last["out"], "post": initial,
     }));
-    let mut transitions = 1;
+    let mut transitions = 1usize;
 
-    // A state is the updater's, with whether the nodes refuse claims, which no updater state
-    // records.
-    let mut seen: std::collections::BTreeSet<(String, bool)> =
-        std::collections::BTreeSet::from([(initial.to_string(), false)]);
-    let mut level: Vec<(Vec<usize>, Value, bool)> = vec![(Vec::new(), initial, false)];
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(12));
-    for _ in 0..configuration.depth {
-        let work: Vec<(usize, usize)> = (0..level.len())
-            .flat_map(|state| (0..alphabet.len()).map(move |input| (state, input)))
-            .collect();
-        let chunk = work.len().div_ceil(threads).max(1);
-        let reached: Vec<(usize, usize, Option<Value>, Value, bool)> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = work
-                    .chunks(chunk)
-                    .map(|part| {
-                        let (level, alphabet) = (&level, &alphabet);
-                        scope.spawn(move || {
-                            part.iter()
-                                .map(|&(state, input)| {
-                                    let (path, pre, refusing) = &level[state];
-                                    let (transition, post, refusing) = step(
-                                        configuration,
-                                        alphabet,
-                                        path,
-                                        input,
-                                        (pre, *refusing),
-                                    );
-                                    (state, input, transition, post, refusing)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|handle| handle.join().expect("an enumeration thread"))
-                    .collect()
-            });
-        let mut next = Vec::new();
-        for (state, input, transition, post, refusing) in reached {
-            if let Some(transition) = transition {
+    let initial_machine = EnumMachine {
+        configuration,
+        deployment: start,
+        refusing: false,
+        last_transition: None,
+    };
+    let report = harness::enumerate(
+        initial_machine,
+        configuration.depth,
+        |m| {
+            let daemon = m
+                .deployment
+                .trace
+                .records()
+                .iter()
+                .rev()
+                .find_map(daemon_of)
+                .expect("the updater's trace states its state")
+                .to_string();
+            Snapshot {
+                daemon,
+                refusing: m.refusing,
+            }
+        },
+        |_snap, path| {
+            let mut deployment = Deployment::new(configuration);
+            let mut refusing = false;
+            for step in path {
+                if let Input::RefuseClaims(flag) = step {
+                    refusing = *flag;
+                }
+                deployment.act(configuration, step);
+            }
+            EnumMachine {
+                configuration,
+                deployment,
+                refusing,
+                last_transition: None,
+            }
+        },
+        |s| format!("{}:{}", s.daemon, s.refusing),
+        |_| alphabet.clone(),
+        |m| m.deployment.updater.check_invariants(),
+        |t| {
+            for transition in t.outputs {
                 write(&transition);
                 transitions += 1;
             }
-            if seen.insert((post.to_string(), refusing)) {
-                let mut path = level[state].0.clone();
-                path.push(input);
-                next.push((path, post, refusing));
-            }
-        }
-        if next.is_empty() {
-            break;
-        }
-        level = next;
-    }
-    (seen.len(), transitions)
+        },
+    )
+    .expect("updater invariant holds on every reachable state");
+
+    (report.states, transitions)
 }
 
 /// The model's input for an input the updater recorded nothing for.

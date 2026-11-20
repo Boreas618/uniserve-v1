@@ -135,6 +135,8 @@ driver_table! {
     graph_instantiate = "cuGraphInstantiateWithFlags": fn(*mut Handle, Handle, u64);
     graph_exec_destroy = "cuGraphExecDestroy": fn(Handle);
     graph_exec_update = "cuGraphExecUpdate_v2": fn(Handle, Handle, *mut ExecUpdateInfo);
+    device_graph_mem_trim = "cuDeviceGraphMemTrim": fn(i32);
+    device_get_graph_mem_attribute = "cuDeviceGetGraphMemAttribute": fn(i32, u32, *mut c_void);
 
     event_create = "cuEventCreate": fn(*mut Handle, u32);
     event_record_with_flags = "cuEventRecordWithFlags": fn(Handle, Handle, u32);

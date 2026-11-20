@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use proto::config::SchedulerConfig;
 use storage::Key;
-use storage::runtime::{self, Cause, Completion, GroupId, Groups, Tier};
+use storage::runtime::{self, Cause, Completion, GroupId, Groups, Medium};
 use uniserve::schedule::{Block, BlockId};
 use uniserve::time::Instant as Moment;
 
@@ -234,7 +234,7 @@ impl Kv {
             (
                 R::Store {
                     keys,
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     ..
                 },
                 Completion::Stored { .. },
@@ -256,7 +256,7 @@ impl Kv {
             (
                 R::Store {
                     keys,
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     ..
                 },
                 Completion::Full { .. },
@@ -265,7 +265,7 @@ impl Kv {
             (
                 R::Store {
                     keys,
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     ..
                 },
                 Completion::Copy { keys: covered, .. },
@@ -281,7 +281,7 @@ impl Kv {
             (
                 R::Store {
                     keys,
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     ..
                 },
                 Completion::Stored { .. } | Completion::Done,
@@ -289,7 +289,7 @@ impl Kv {
             ) => self.refuse(keys, false, groups),
             (
                 R::Store {
-                    tier: Tier::Remote, ..
+                    tier: Medium::Remote, ..
                 },
                 Completion::Stored { keys },
                 None,
@@ -455,7 +455,7 @@ impl Kv {
         let Some(class) = self.cache.get(&Cached::id(key)).map(|row| row.class) else {
             return;
         };
-        if self.on_tier(region, Tier::Host) {
+        if self.on_tier(region, Medium::Host) {
             self.change_row(key, None, groups, |row| row.tiers &= !HOST);
             return;
         }
@@ -979,7 +979,7 @@ impl Kv {
             .map(|(group, keys)| runtime::Request::Store {
                 group,
                 keys,
-                tier: Tier::Host,
+                tier: Medium::Host,
             })
             .collect()
     }
@@ -1049,10 +1049,10 @@ mod tests {
     use std::num::NonZeroU32;
     use std::sync::atomic::Ordering;
 
-    use crate::batch::cache::CacheGroupKind;
+    use crate::batch::cache::ContextPolicy;
     use proto::config::{KvCacheConfig, SchedulerConfig};
     use storage::Key;
-    use storage::runtime::{self, Cause, Completion, OwnerId, Tier};
+    use storage::runtime::{self, Cause, Completion, OwnerId, Medium};
 
     use super::super::super::tests::{A, B, Bench, KV, OWNER_A, PRODUCT, attached, bench, key};
     use super::super::super::{Request, WorkerGroup};
@@ -1282,7 +1282,7 @@ mod tests {
             block_size: NonZeroU32::new(64),
             ..KvCacheConfig::default()
         });
-        capacity.cache_groups = vec![(CacheGroupKind::Full, 16)];
+        capacity.cache_groups = vec![(ContextPolicy::append(), 16)];
 
         let listed: Vec<(Key, u8)> = lookup(10).into_iter().map(|key| (key, DEVICE)).collect();
         alone.list(&listed);
@@ -1424,7 +1424,7 @@ mod tests {
     fn a_block_the_host_tier_evicted_is_not_offered_again_while_on_the_device() {
         let mut alone = alone();
         // The region numbered 6 (index 2) is the host region of class `KV`, its blocks one unit.
-        alone.kv.regions_mut()[2].1.tier = Tier::Host;
+        alone.kv.regions_mut()[2].1.tier = Medium::Host;
         alone.kv.classes_mut()[usize::from(KV)].host = Some((2, 1));
         alone.list(&[(key(1), DEVICE | HOST), (key(2), DEVICE)]);
         assert!(alone.kv.unhosted().is_empty(), "a listing offers nothing");
@@ -1433,7 +1433,7 @@ mod tests {
         let store = runtime::Request::Store {
             group: A,
             keys: vec![key(2)],
-            tier: Tier::Host,
+            tier: Medium::Host,
         };
         let copy = Completion::Copy {
             group: A,
@@ -1459,7 +1459,7 @@ mod tests {
         let remote = runtime::Request::Store {
             group: A,
             keys: vec![key(1)],
-            tier: Tier::Remote,
+            tier: Medium::Remote,
         };
         let stored = Completion::Stored { keys: vec![key(1)] };
         alone.learn(&remote, &stored, false);

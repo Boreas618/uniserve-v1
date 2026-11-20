@@ -2,14 +2,18 @@
 //! for [`super::Communicator`].
 //!
 //! Operates transparently on arbitrary non-multicast user buffers by staging
-//! through compact per-communicator multicast windows (`34 MiB` per GPU):
+//! through compact per-communicator multicast windows (`30 MiB` per GPU) with
+//! single-packet GPU-aggregated NVSwitch barriers and Blackwell Programmatic
+//! Dependent Launch (PDL):
 //!
-//! - `<= 2.5 MiB`: fixed 32-CTA ping-pong 1-shot (`uniserve_ar_oneshot_{f32,bf16}`)
-//!   with one per-CTA `u64` `multimem.red.release.sys` barrier and zero exit
-//!   barrier or `multimem.st` traffic.
-//! - `2.5 MiB < bytes <= 24 MiB`: fixed 128-CTA 2x-unrolled per-CTA 2-shot
-//!   (`uniserve_ar_twoshot_{f32,bf16}`) on a disjoint `24 MiB` multicast window
-//!   and separate barrier flag slice (`flag[64..192]`).
+//! - `<= 1 MiB`: ping-pong 1-shot (`uniserve_ar_oneshot_{f32,bf16}`) over two
+//!   `2 MiB` windows with ONE GPU-aggregated `multimem.red.release.sys` barrier
+//!   and zero exit barrier or `multimem.st` traffic.
+//! - `1 MiB < bytes <= 24 MiB`: 2-shot (`uniserve_ar_twoshot_{f32,bf16}`) on a
+//!   disjoint `24 MiB` multicast window and 128-byte-separated barrier flag
+//!   (`flag + 128`), partitioning the global vector contiguously across ranks so
+//!   every CTA stays 100% utilized across 2x-unrolled `multimem.ld_reduce` +
+//!   `multimem.st`.
 //!
 //! Arbitrary mixed-size call sequences, eager launches, and CUDA graph capture /
 //! replay are race-free without host synchronization or barrier resets between
@@ -34,21 +38,27 @@ use crate::{
 /// Embedded Blackwell `sm_100a` PTX compiled from `multicast_sm100.cu`.
 const MULTICAST_PTX: &[u8] = include_bytes!("multicast_sm100.ptx");
 
-/// Fixed CTA / thread configuration matching `multicast_sm100.cu`.
-const ONESHOT_CTAS: u32 = 32;
-const TWOSHOT_CTAS: u32 = 128;
+/// Maximum CTA count launched for both 1-shot and 2-shot kernels; clamped per
+/// device to its multiprocessor count so all CTAs are guaranteed co-resident
+/// for the GPU-wide arrival barrier.
+const MAX_CTAS: u32 = 128;
 const BLOCK_THREADS: u32 = 512;
 
-/// Maximum payload routed through the ping-pong 1-shot kernel (2.5 MiB).
-const ONESHOT_MAX_BYTES: usize = 2_621_440;
-/// Backing size of each 1-shot ping-pong multicast window (4 MiB).
-const ONESHOT_SLOT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum payload routed through the ping-pong 1-shot kernel (1 MiB).
+/// Above 1 MiB, the single-flag global-partition 2-shot kernel is faster.
+const ONESHOT_MAX_BYTES: usize = 1024 * 1024;
+/// Backing size of each 1-shot ping-pong multicast window (2 MiB).
+const ONESHOT_SLOT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum payload routed through the 2-shot kernel (24 MiB).
 const TWOSHOT_MAX_BYTES: usize = 24 * 1024 * 1024;
 /// Backing size of the shared barrier flag multicast window (2 MiB).
 const FLAG_BYTES: usize = 2 * 1024 * 1024;
-/// Byte offset of the 2-shot CTA flags inside the flag window (`64 * sizeof(u64)`).
-const TWOSHOT_FLAG_OFFSET_BYTES: u64 = 64 * 8;
+/// Byte offset of the 2-shot barrier flag inside the flag window (one 128 B
+/// cache line past the 1-shot flag at offset 0).
+const TWOSHOT_FLAG_OFFSET_BYTES: u64 = 128;
+/// Per-kernel-family device state size: `[0] = seq`, `[16] = local_arrive`
+/// (256 bytes, placing the two counters on separate 128 B cache lines).
+const STATE_BYTES: usize = 32 * size_of::<u64>();
 
 /// `CU_MULTICAST_GRANULARITY_MINIMUM`.
 const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
@@ -405,14 +415,15 @@ pub(super) struct MulticastRank {
     group: Arc<MulticastGroup>,
     rank: usize,
     nranks: usize,
+    ctas: u32,
     // Kept alive so the four resolved `Function` handles remain valid.
     _library: Library,
     oneshot_f32: Function,
     oneshot_bf16: Function,
     twoshot_f32: Function,
     twoshot_bf16: Function,
-    seq1: DeviceAllocation,
-    seq2: DeviceAllocation,
+    state1: DeviceAllocation,
+    state2: DeviceAllocation,
 }
 
 // SAFETY: every field is `Send`; `Communicator` enforces single-thread use.
@@ -495,22 +506,21 @@ impl MulticastRank {
         group: Arc<MulticastGroup>,
     ) -> Result<Self> {
         let dev = Device::new(device)?;
+        let ctas = device.multiprocessors()?.min(MAX_CTAS);
         let library = Library::load(&dev, MULTICAST_PTX)?;
         let oneshot_f32 = library.kernel("uniserve_ar_oneshot_f32")?;
         let oneshot_bf16 = library.kernel("uniserve_ar_oneshot_bf16")?;
         let twoshot_f32 = library.kernel("uniserve_ar_twoshot_f32")?;
         let twoshot_bf16 = library.kernel("uniserve_ar_twoshot_bf16")?;
 
-        let seq1_bytes = ONESHOT_CTAS as usize * size_of::<u64>();
-        let seq2_bytes = TWOSHOT_CTAS as usize * size_of::<u64>();
-        let seq1 = DeviceAllocation::linear(device, seq1_bytes)?;
-        let seq2 = DeviceAllocation::linear(device, seq2_bytes)?;
+        let state1 = DeviceAllocation::linear(device, STATE_BYTES)?;
+        let state2 = DeviceAllocation::linear(device, STATE_BYTES)?;
 
         let stream = Stream::new(device)?;
         // SAFETY: both allocations belong exclusively to this rank and are not yet in use.
         unsafe {
-            memset_d8(seq1.address(), 0, seq1_bytes, &stream)?;
-            memset_d8(seq2.address(), 0, seq2_bytes, &stream)?;
+            memset_d8(state1.address(), 0, STATE_BYTES, &stream)?;
+            memset_d8(state2.address(), 0, STATE_BYTES, &stream)?;
         }
         stream.synchronize()?;
 
@@ -518,13 +528,14 @@ impl MulticastRank {
             group,
             rank,
             nranks,
+            ctas,
             _library: library,
             oneshot_f32,
             oneshot_bf16,
             twoshot_f32,
             twoshot_bf16,
-            seq1,
-            seq2,
+            state1,
+            state2,
         })
     }
 
@@ -563,6 +574,9 @@ impl MulticastRank {
         let mut nranks_arg = self.nranks as i64;
         let mut n_elems_arg = count as i64;
 
+        let mut config = LaunchConfig::new([self.ctas, 1, 1], [BLOCK_THREADS, 1, 1]);
+        config.pdl = true;
+
         if bytes <= ONESHOT_MAX_BYTES {
             let mut uc0 = self.group.buf1a.slices[self.rank].uc_addr;
             let mut uc1 = self.group.buf1b.slices[self.rank].uc_addr;
@@ -570,7 +584,7 @@ impl MulticastRank {
             let mut mc1 = self.group.buf1b.slices[self.rank].mc_addr;
             let mut mc_flag = self.group.flag.slices[self.rank].mc_addr;
             let mut uc_flag = self.group.flag.slices[self.rank].uc_addr;
-            let mut seq = self.seq1.address();
+            let mut state = self.state1.address();
 
             let mut params: [*mut c_void; 11] = [
                 (&raw mut src_arg).cast(),
@@ -581,11 +595,10 @@ impl MulticastRank {
                 (&raw mut mc1).cast(),
                 (&raw mut mc_flag).cast(),
                 (&raw mut uc_flag).cast(),
-                (&raw mut seq).cast(),
+                (&raw mut state).cast(),
                 (&raw mut nranks_arg).cast(),
                 (&raw mut n_elems_arg).cast(),
             ];
-            let config = LaunchConfig::new([ONESHOT_CTAS, 1, 1], [BLOCK_THREADS, 1, 1]);
             let kernel = if is_bf16 {
                 &self.oneshot_bf16
             } else {
@@ -597,7 +610,7 @@ impl MulticastRank {
             let mut mc = self.group.buf2.slices[self.rank].mc_addr;
             let mut mc_flag = self.group.flag.slices[self.rank].mc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
             let mut uc_flag = self.group.flag.slices[self.rank].uc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
-            let mut seq = self.seq2.address();
+            let mut state = self.state2.address();
             let mut rank_arg = self.rank as i64;
 
             let mut params: [*mut c_void; 10] = [
@@ -607,12 +620,11 @@ impl MulticastRank {
                 (&raw mut mc).cast(),
                 (&raw mut mc_flag).cast(),
                 (&raw mut uc_flag).cast(),
-                (&raw mut seq).cast(),
+                (&raw mut state).cast(),
                 (&raw mut rank_arg).cast(),
                 (&raw mut nranks_arg).cast(),
                 (&raw mut n_elems_arg).cast(),
             ];
-            let config = LaunchConfig::new([TWOSHOT_CTAS, 1, 1], [BLOCK_THREADS, 1, 1]);
             let kernel = if is_bf16 {
                 &self.twoshot_bf16
             } else {

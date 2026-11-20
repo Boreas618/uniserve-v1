@@ -34,7 +34,7 @@ pub struct Args {
 pub struct Fill;
 
 impl Op for Fill {
-    const NAME: &'static str = proto::module::operator::FILL;
+    const NAME: &'static str = "fill";
 
     type Args<'a> = Args;
 }

@@ -27,8 +27,6 @@ pub use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use processing::protocol::{Family, Serving};
-
 pub use args::{Stated, parse, parse_table, printed};
 use proto::admin::{InFlight, PreviousEpoch, RollbackConfig};
 pub use proto::config::{
@@ -89,6 +87,7 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         lora: Of(Kind::Video),
         lora_dir: Of(Kind::Video),
         dtype: Every,
+        load_format: Every,
         quantization: Every,
         mm_processor_kwargs: Every,
         package: Every,
@@ -164,20 +163,14 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
 
 /// A kind of model some options belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub enum ModelKind {
     Chat,
     Video,
 }
 
-impl Kind {
-    /// Whether `family` is of this kind.
-    fn serves(self, family: &Family) -> bool {
-        match (self, &family.serving) {
-            (Self::Chat, Serving::Chat { .. }) | (Self::Video, Serving::Video(_)) => true,
-            (Self::Chat, Serving::Video(_)) | (Self::Video, Serving::Chat { .. }) => false,
-        }
-    }
+type Kind = ModelKind;
 
+impl ModelKind {
     /// The kind as the refusal names it.
     fn name(self) -> &'static str {
         match self {
@@ -188,23 +181,25 @@ impl Kind {
 }
 
 /// Refuses a stated option in `stated` that configures a kind of model other than
-/// the served model's, rather than ignoring it.
+/// `served`, rather than ignoring it.
 ///
 /// # Errors
 ///
-/// Fails, naming the first such option and the served family, when a
-/// video pipeline states a chat option, or a chat model states a video
-/// table.
-pub fn refuse_foreign_options(stated: &Stated, family: &Family) -> anyhow::Result<()> {
+/// Fails, naming the first such option and `model_label`, when a video pipeline states a chat
+/// option, or a chat model states a video table.
+pub fn refuse_foreign_options(
+    stated: &Stated,
+    served: ModelKind,
+    model_label: &str,
+) -> anyhow::Result<()> {
     for (path, scope) in scoped_options() {
         if let Scope::Kind(kind) = scope
-            && !kind.serves(family)
+            && kind != served
             && stated.contains(path)
         {
             anyhow::bail!(
-                "`{path}` configures {}, but the served checkpoint is a {} model; remove it",
+                "`{path}` configures {}, but the served checkpoint is a {model_label} model; remove it",
                 kind.name(),
-                family.id
             );
         }
     }
@@ -252,6 +247,11 @@ pub struct Config {
     /// Element type of parameters and activations.
     #[reload(epoch)]
     pub dtype: ModelDtype,
+    /// Weight load format selecting `load/<load_format>/<dtype>` (`"safetensors"`, `"dummy"`,
+    /// etc.). Overrides `load_config.format` when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[reload(epoch)]
+    pub load_format: Option<String>,
     /// Precision policy: a `mode` and representations selected by module
     /// under `modules`, which the model family interprets and refuses when
     /// it does not serve them; empty selects the checkpoint's own
@@ -417,6 +417,7 @@ impl Default for Config {
             lora: None,
             lora_dir: None,
             dtype: ModelDtype::BFloat16,
+            load_format: None,
             quantization: proto::config::Quantization::default(),
             mm_processor_kwargs: serde_json::Map::new(),
             package: None,
@@ -712,7 +713,13 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         scheduler: config.scheduler_config.clone(),
         media: config.media_config.clone(),
         mem_fraction_static: config.mem_fraction_static,
-        load: config.load_config.clone(),
+        load: {
+            let mut load = config.load_config.clone();
+            if let Some(format) = &config.load_format {
+                load.format = format.clone();
+            }
+            load
+        },
         kv_cache: config.kv_cache_config.clone(),
         moe: config.moe_config.clone(),
         cuda_graph: config.cuda_graph_config.clone(),

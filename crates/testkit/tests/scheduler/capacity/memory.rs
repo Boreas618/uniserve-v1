@@ -19,22 +19,22 @@
 
 use std::collections::{HashMap, HashSet};
 
-use engine::batch::cache::CacheGroupKind;
-use engine::batch::{Batch, Phase};
+use engine::batch::Batch;
+use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, RequestId};
 use storage::Key;
 use storage::key::{page_key, page_root};
-use storage::runtime::{Cause, Completion, GroupId, OwnerId, Request, Tier, monotonic_nanos};
+use storage::runtime::{Cause, Completion, GroupId, OwnerId, Request, Medium, monotonic_nanos};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, prompt, sharing, token};
 
 /// A sliding window of eight tokens, two blocks.
-const WINDOW: CacheGroupKind = CacheGroupKind::SlidingWindow { window: 8 };
+const WINDOW: ContextPolicy = ContextPolicy::windowed(8);
 
 /// The model of a full-attention cache group (class 0) and a sliding window (class 1).
-pub(crate) const HYBRID: [(CacheGroupKind, u32); 2] =
-    [(CacheGroupKind::Full, BLOCK), (WINDOW, BLOCK)];
+pub(crate) const HYBRID: [(ContextPolicy, u32); 2] =
+    [(ContextPolicy::append(), BLOCK), (WINDOW, BLOCK)];
 
 /// The commits of `owner` the buffer pool took, per class, each class's keys by position.
 pub(crate) fn commits(harness: &Harness, owner: OwnerId) -> HashMap<u8, Vec<(u32, Key)>> {
@@ -103,7 +103,7 @@ fn hits(harness: &mut Harness) -> (u64, u64) {
 }
 
 /// Steps until every `Store` to `tier` the buffer pool took has been responded to with `Stored`.
-fn stored(harness: &mut Harness, tier: Tier) {
+fn stored(harness: &mut Harness, tier: Medium) {
     harness.run_until(100, |harness| {
         let stores = harness
             .taken()
@@ -115,7 +115,7 @@ fn stored(harness: &mut Harness, tier: Tier) {
             .into_iter()
             .filter(|response| match response {
                 (Request::Store { tier: of, .. }, Completion::Stored { .. }) => *of == tier,
-                (Request::Finish { ok: true, .. }, Completion::Stored { .. }) => tier == Tier::Host,
+                (Request::Finish { ok: true, .. }, Completion::Stored { .. }) => tier == Medium::Host,
                 _ => false,
             });
         stores > 0 && responded.count() == stores
@@ -130,7 +130,7 @@ fn stored_on_the_host() -> (Harness, Vec<Key>) {
     let mut harness = Deployment::tokens().host(64).build();
     let first = harness.submit(token(1, 13, 3));
     harness.settle(100);
-    stored(&mut harness, Tier::Host);
+    stored(&mut harness, Medium::Host);
     let keys = harness.committed(harness.owner(first, A).unwrap());
     assert_eq!(harness.resize("kv-0", 0), 0);
     assert_eq!(harness.resize("kv-0", 256), 256);
@@ -214,7 +214,7 @@ fn a_prompt_longer_than_the_region_is_computed_in_chunks_when_a_window_bounds_it
     let prefills = windowed
         .batches_of(id)
         .iter()
-        .filter(|batch| batch.phase == Phase::Prefill)
+        .filter(|batch| batch.function == "prefill")
         .count();
     assert_eq!(prefills, 5, "five chunks of eight tokens");
     let released = windowed
@@ -288,8 +288,8 @@ fn a_sliding_window_gives_up_its_blocks_behind_the_window_and_never_one_a_later_
 fn checkpoints_are_kept_only_at_kept_boundaries_and_the_table_keeps_the_latest() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (CacheGroupKind::Full, BLOCK),
-            (CacheGroupKind::State, BLOCK),
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
         ])
         .chunk(8)
         .build();
@@ -298,20 +298,20 @@ fn checkpoints_are_kept_only_at_kept_boundaries_and_the_table_keeps_the_latest()
     assert_eq!(harness.tokens(id).len(), 3);
     let owner = harness.owner(id, A).unwrap();
 
-    let kept: Vec<(Phase, i32)> = harness
+    let kept: Vec<(String, i32)> = harness
         .batches_of(id)
         .iter()
         .map(|batch| {
             let row = batch.requests.iter().position(|of| *of == id).unwrap();
             (
-                batch.phase,
+                batch.function.to_string(),
                 batch.columns.checkpoints.get(row).copied().unwrap_or(-1),
             )
         })
         .collect();
     let prefills: Vec<i32> = kept
         .iter()
-        .filter(|(phase, _)| *phase == Phase::Prefill)
+        .filter(|(function, _)| function == "prefill")
         .map(|(_, boundary)| *boundary)
         .collect();
     // A chunk ends at a boundary whose checkpoint it holds, or short of the boundary.
@@ -319,7 +319,7 @@ fn checkpoints_are_kept_only_at_kept_boundaries_and_the_table_keeps_the_latest()
     assert_eq!(boundaries, [8, 16, 20], "{prefills:?}");
     assert!(
         kept.iter()
-            .filter(|(phase, _)| *phase == Phase::Decode)
+            .filter(|(function, _)| function == "decode")
             .all(|(_, boundary)| *boundary < 0),
         "{kept:?}"
     );
@@ -620,8 +620,8 @@ fn in_the_remote_store_alone() -> (Harness, Vec<Key>) {
     let mut harness = Deployment::tokens().host(80).remote().batch(8, 512).build();
     let first = harness.submit(token(1, 264, 1));
     harness.settle(200);
-    stored(&mut harness, Tier::Host);
-    stored(&mut harness, Tier::Remote);
+    stored(&mut harness, Medium::Host);
+    stored(&mut harness, Medium::Remote);
     let keys = harness.committed(harness.owner(first, A).unwrap());
     assert_eq!(keys.len(), 66);
     for key in &keys {
@@ -716,7 +716,7 @@ pub(crate) fn host_stores(harness: &Harness) -> Vec<Key> {
         .flat_map(|request| match request {
             Request::Store {
                 keys,
-                tier: Tier::Host,
+                tier: Medium::Host,
                 ..
             } => keys,
             _ => Vec::new(),
@@ -782,8 +782,8 @@ fn host_copies_are_stored_on_to_the_remote_store() {
     let mut harness = Deployment::tokens().host(64).remote().build();
     let id = harness.submit(token(1, 13, 3));
     harness.settle(100);
-    stored(&mut harness, Tier::Host);
-    stored(&mut harness, Tier::Remote);
+    stored(&mut harness, Medium::Host);
+    stored(&mut harness, Medium::Remote);
     let keys = harness.committed(harness.owner(id, A).unwrap());
     assert_eq!(keys.len(), 3);
 
@@ -798,7 +798,7 @@ fn host_copies_are_stored_on_to_the_remote_store() {
         let host = taken.iter().find_map(|(number, request)| match request {
             Request::Store {
                 keys,
-                tier: Tier::Host,
+                tier: Medium::Host,
                 ..
             } if keys.contains(key) => Some(*number),
             _ => None,
@@ -807,7 +807,7 @@ fn host_copies_are_stored_on_to_the_remote_store() {
             matches!(request, Request::Finish { copy, ok: true, .. } if Some(copy.0) == host)
         });
         let remote = taken.iter().position(|(_, request)| {
-            matches!(request, Request::Store { keys, tier: Tier::Remote, .. } if keys.contains(key))
+            matches!(request, Request::Store { keys, tier: Medium::Remote, .. } if keys.contains(key))
         });
         assert!(finished.is_some() && remote > finished, "{key:?}");
     }
@@ -817,7 +817,7 @@ fn host_copies_are_stored_on_to_the_remote_store() {
         .flat_map(|response| match response {
             (
                 Request::Store {
-                    tier: Tier::Remote, ..
+                    tier: Medium::Remote, ..
                 },
                 Completion::Stored { keys },
             ) => keys,
@@ -1060,7 +1060,7 @@ fn host_hits_beyond_what_the_device_has_free_are_admitted_in_turn_and_all_end() 
         let id = harness.submit(request);
         harness.run_until(400, |harness| harness.terminal(id).is_some());
     }
-    stored(&mut harness, Tier::Host);
+    stored(&mut harness, Medium::Host);
     crate::lifecycle::pause_flush_resize::flush(&mut harness);
     harness.run(5);
 
@@ -1207,8 +1207,8 @@ fn a_request_resumed_from_another_epoch_reads_every_block_that_epoch_committed()
 fn a_chunk_from_the_start_keeps_its_checkpoint_in_a_private_block_where_a_pinned_one_lies() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (CacheGroupKind::Full, BLOCK),
-            (CacheGroupKind::State, BLOCK),
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
         ])
         .build();
     let first = harness.submit(token(1, 34, 2));
@@ -1236,7 +1236,7 @@ fn a_chunk_from_the_start_keeps_its_checkpoint_in_a_private_block_where_a_pinned
 
     // Its first chunk computed the prompt from its start and kept the state at boundary 32,
     // the end of the pinned checkpoint's block.
-    let prefill = harness.batches_of_phase(second, Phase::Prefill).remove(0);
+    let prefill = harness.batches_of_function(second, "prefill").remove(0);
     let row = prefill
         .requests
         .iter()
@@ -1262,7 +1262,7 @@ fn a_prefill_waiting_for_its_blocks_leaves_the_step_to_the_requests_that_are_rea
     let prefilling = harness.submit(token(2, 64, 4));
     harness.run_until(50, |harness| {
         !harness
-            .batches_of_phase(prefilling, Phase::Prefill)
+            .batches_of_function(prefilling, "prefill")
             .is_empty()
     });
     let owner = harness.owner(prefilling, A).unwrap();
@@ -1273,7 +1273,7 @@ fn a_prefill_waiting_for_its_blocks_leaves_the_step_to_the_requests_that_are_rea
     // The prompt's blocks run out within a few chunks; the decodes go on at every step.
     let before = harness.tokens(decoding).len();
     harness.run(30);
-    let chunks = harness.batches_of_phase(prefilling, Phase::Prefill).len();
+    let chunks = harness.batches_of_function(prefilling, "prefill").len();
     assert!(chunks < 8, "the prompt's last chunks wait for their blocks");
     assert!(harness.pool.withheld() > 0, "{}", harness.summary());
     let decoded = harness.tokens(decoding).len() - before;

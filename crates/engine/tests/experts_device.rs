@@ -14,17 +14,17 @@
 
 mod device;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use engine::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape as BatchShape, Variant};
+use engine::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
 use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
 use nn::functional::{self, WeightOrder, embedding};
-use nn::modules::Linear;
 use ops::Generation;
 use platform::{DeviceAllocation, DeviceRange, Stream};
 use storage::runtime::GroupId;
@@ -105,7 +105,7 @@ fn indices(
 /// top-k, which writes each route's slot and counts the live routes into the layer's load.
 struct Router {
     table: Tensor,
-    router: Linear,
+    router: Tensor,
     /// The slot of each logical expert.
     map: Tensor,
     /// The weights' and the map's device memory, when they are on a device.
@@ -120,12 +120,7 @@ impl Router {
 
         Self {
             table: tensor(0x1_0000, &[VOCABULARY, HIDDEN], DType::F32),
-            router: Linear::new(
-                tensor(0x2_0000, &[EXPERTS, HIDDEN], DType::F32),
-                None,
-                WeightOrder::NxK,
-            )
-            .unwrap(),
+            router: tensor(0x2_0000, &[EXPERTS, HIDDEN], DType::F32),
             map: tensor(0x3_0000, &[EXPERTS], DType::U32),
             _memory: Vec::new(),
         }
@@ -146,7 +141,7 @@ impl Router {
 
         Ok(Self {
             table,
-            router: Linear::new(router, None, WeightOrder::NxK)?,
+            router,
             map,
             _memory: vec![table_memory, router_memory, map_memory],
         })
@@ -161,7 +156,7 @@ struct RouterRunner {
 
 impl Forward for RouterRunner {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![Bucket::decode(ROWS as u32, Variant::DecodeGreedy)]
+        vec![Bucket::decode(ROWS as u32, true)]
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -170,7 +165,7 @@ impl Forward for RouterRunner {
         let live = self.graphs.input(LIVE, 1, DType::U32)?;
 
         let hidden = embedding(&ids, &self.router.table, 0)?;
-        let scores = self.router.router.forward(&hidden)?;
+        let scores = functional::linear(&hidden, &self.router.router, None, WeightOrder::NxK)?;
         let load = ops::moe::layer_load(LAYER);
         let (slots, _) = functional::topk_softmax(
             &scores,
@@ -195,8 +190,9 @@ impl Forward for RouterRunner {
 }
 
 impl Runner for RouterRunner {
-    fn phases(&self) -> &[Phase] {
-        &[Phase::Decode]
+    fn functions(&self) -> &[String] {
+        static FNS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        FNS.get_or_init(|| vec!["decode".to_owned()])
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
@@ -207,7 +203,7 @@ impl Runner for RouterRunner {
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
-        let bucket = self.buckets()[0];
+        let bucket = self.buckets()[0].clone();
         let ids = &batch.columns.input_ids;
         if ids.len() > ROWS {
             return Err(Error::Invalid(format!(
@@ -240,12 +236,12 @@ fn batch(ids: &[u32]) -> Batch {
     Batch {
         id: BatchId(1),
         group: GroupId(0),
-        phase: Phase::Decode,
+        function: Cow::Borrowed("decode"),
         kernels: 1,
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: BatchShape::decode(ids.len() as u32, Variant::DecodeGreedy),
+        shape: BatchShape::decode(ids.len() as u32, true),
         requests: Vec::new(),
         columns: Columns {
             input_ids: ids.iter().map(|id| *id as i32).collect(),
@@ -303,7 +299,7 @@ fn replays_and_eager_forwards_count_each_live_route_by_its_logical_expert() -> T
 
     // The bucket is captured beside the runner's graphs, as a worker's capture thread does,
     // rehearsed first when a kernel's first use is host work; a rehearsal counts nothing.
-    let bucket = runner.buckets()[0];
+    let bucket = runner.buckets()[0].clone();
     let capture = runner.capturer(runner.graphs.beside()?)?;
     let rehearsal = runner.capturer(runner.graphs.rehearsal()?)?;
     let (_, rehearse) = capture

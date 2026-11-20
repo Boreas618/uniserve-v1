@@ -2,23 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A content address: the 32-byte digest of everything that determines a
-/// tensor's bytes, computed by the client.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Key(pub [u8; 32]);
-
-impl Key {
-    /// The key's lowercase hexadecimal form.
-    pub fn hex(&self) -> String {
-        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-}
-
-impl std::fmt::Debug for Key {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Key({})", self.hex())
-    }
-}
+pub use uniserve_core::key::Key;
+pub use uniserve_core::storage::{Segment, Sharing};
 
 /// Where a storage's physical storage is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -42,6 +27,7 @@ pub struct StorageRecord {
     /// The KV cache segment the storage is part of, which its GPU's quota
     /// reserves as that segment ([`Item::CacheSegment`]); `None` for any other
     /// storage.
+    #[serde(with = "crate::serde_core::opt_segment")]
     pub segment: Option<Segment>,
     /// The fabric handle the device allocation's creator exported, when it
     /// holds the allocation and its GPU belongs to an NVLink fabric
@@ -84,15 +70,6 @@ impl<'de> Deserialize<'de> for FabricHandle {
     }
 }
 
-/// One segment of a KV cache's value planes: the epoch that created its
-/// storage and its ordinal there. A segment is one storage per layer and
-/// plane, which a quota reserves together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Segment {
-    pub epoch: u64,
-    pub ordinal: u32,
-}
-
 /// A GPU's UUID as `nvidia-smi` prints it: `GPU-` and its bytes in groups
 /// of 8, 4, 4, 4 and 12 hexadecimal digits.
 pub fn gpu_name(gpu: &[u8; 16]) -> String {
@@ -107,19 +84,10 @@ pub fn gpu_name(gpu: &[u8; 16]) -> String {
     )
 }
 
-/// How a tensor may be accessed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Access {
-    /// Immutable after `put`; any number of readers.
-    ReadOnly,
-    /// One writer at a time.
-    Exclusive,
-}
-
 /// One tensor: a strided window of one storage, with DLPack metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TensorRecord {
+    #[serde(with = "crate::serde_core::key")]
     pub key: Key,
     /// A readable name, for listing and diagnostics.
     pub name: String,
@@ -132,7 +100,8 @@ pub struct TensorRecord {
     pub shape: Vec<u64>,
     /// Strides in elements.
     pub strides: Vec<u64>,
-    pub access: Access,
+    #[serde(alias = "access", with = "crate::serde_core::sharing")]
+    pub access: Sharing,
 }
 
 /// What the pages of a pool the connector maps are (a rank's part of a
@@ -147,6 +116,7 @@ pub struct PageShape {
     /// standby with other code share their pools, and their keys differ,
     /// since the content the worker reports (the model fingerprint with
     /// this layout) seeds them.
+    #[serde(with = "crate::serde_core::key")]
     pub layout: Key,
     /// The first kv head the pages hold.
     pub kv_head_offset: u32,

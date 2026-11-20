@@ -528,11 +528,13 @@ impl InProcessPool {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use crossbeam_channel::{Receiver, unbounded};
-    use engine::batch::{Batch, BatchId, Columns, Phase, Row, Rows, Shape, Variant};
+    use engine::batch::{Batch, BatchId, Columns, Row, Rows, Shape, StepMode};
     use engine::executor::Executor;
     use engine::scheduler::Message;
-    use storage::runtime::{Class, Group, OwnerId, Region, Tier, VERSIONS};
+    use storage::runtime::{Class, Group, OwnerId, Region, Medium, VERSIONS};
 
     use super::*;
 
@@ -576,10 +578,10 @@ mod tests {
             epoch: 1,
             trial: false,
             regions: vec![
-                region("units", Tier::Device, 64, 1, 8),
-                region("rows a", Tier::Device, 8, 1, 4),
-                region("rows b", Tier::Device, 8, 1, 4),
-                region("host", Tier::Host, 64, 0, 4),
+                region("units", Medium::Device, 64, 1, 8),
+                region("rows a", Medium::Device, 8, 1, 4),
+                region("rows b", Medium::Device, 8, 1, 4),
+                region("host", Medium::Host, 64, 0, 4),
             ],
             classes: vec![Class {
                 units: 1,
@@ -697,18 +699,18 @@ mod tests {
         Batch {
             id: BatchId(1),
             group: A,
-            phase: Phase::Prefill,
+            function: Cow::Borrowed("prefill"),
             kernels: 0,
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape::prefill(1, tokens as u32, Variant::PrefillOutput),
+            shape: Shape::prefill(1, tokens as u32, StepMode::PREFILL_OUTPUT),
             requests: vec![proto::request::RequestId(1)],
             columns: Columns {
                 rows: Rows {
                     calls: vec![Row {
                         slot,
-                        kind: Phase::Prefill,
+                        function: Cow::Borrowed("prefill"),
                         cache_group: 0,
                         rows: 0..1,
                     }],
@@ -883,7 +885,7 @@ mod tests {
                 owner: OwnerId(1),
             },
             push: false,
-            transport: uniserve::kv::Transport::Nixl,
+            transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
             trace: 0,
         };
         let imported = bench.ask(B, 1, import(2));
@@ -910,7 +912,7 @@ mod tests {
                 owner: OwnerId(1),
             },
             push: true,
-            transport: uniserve::kv::Transport::Nixl,
+            transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
             trace: 0,
         };
         assert_eq!(bench.ask(B, 4, remote), Completion::Failed);

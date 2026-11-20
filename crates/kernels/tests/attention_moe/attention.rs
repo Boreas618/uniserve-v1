@@ -10,7 +10,7 @@
 
 use crate::support;
 
-use nn::{DType, Device, Phase, Tensor, TokenBatch, functional};
+use nn::{DType, Device, Tensor, TokenBatch, functional};
 
 /// Uniform values in `[-scale, scale)` from a fixed seed: a linear congruential sequence, so a
 /// check's inputs are the same on every run.
@@ -117,7 +117,7 @@ impl Paged {
     /// (an E4M3 cache with one scale per page).
     #[allow(clippy::too_many_arguments)]
     fn new(
-        phase: Phase,
+        decode: bool,
         seq_lens: &[u32],
         queries: &[u32],
         (q_heads, kv_heads, head_dim): (usize, usize, usize),
@@ -159,9 +159,10 @@ impl Paged {
         };
         let (key, key_scale) = plane(11);
         let (value, value_scale) = plane(12);
-        let tokens: u32 = match phase {
-            Phase::Decode => rows as u32,
-            _ => queries.iter().sum(),
+        let tokens: u32 = if decode {
+            rows as u32
+        } else {
+            queries.iter().sum()
         };
         let mut offsets = vec![0_u32];
         for count in queries {
@@ -174,7 +175,7 @@ impl Paged {
             seq_lens: column(seq_lens),
             query_offsets: column(&offsets),
             logits_rows: column(&vec![0; rows]),
-            phase,
+            decode,
             page_size: page,
             num_tokens: tokens,
             max_kv_len,
@@ -252,7 +253,7 @@ fn check_paged(bench: &mut support::Bench, case: &str, paged: &Paged) {
     let device = paged.upload(bench);
     let attended = bench.run(|| device.attend());
     let attended = bench.download(&attended);
-    if paged.batch.phase == Phase::Prefill {
+    if !paged.batch.decode {
         // Every query token is a row's: no padding to compare.
         assert_eq!(attended.dims()[0], paged.batch.tokens(), "{case}");
     }
@@ -270,7 +271,7 @@ fn paged_attention_on_trtllm_gen_matches_the_cpu() {
     let lengths: Vec<u32> = (0..8).map(|row| 3000 + row * 137).collect();
     for dtype in [DType::BF16, DType::F16] {
         let decode = Paged::new(
-            Phase::Decode,
+            true,
             &lengths,
             &[1; 8],
             (32, 4, 128),
@@ -281,7 +282,7 @@ fn paged_attention_on_trtllm_gen_matches_the_cpu() {
         check_paged(&mut bench, &format!("{dtype:?} decode"), &decode);
     }
     let prefill = Paged::new(
-        Phase::Prefill,
+        false,
         &[300, 200],
         &[100, 60],
         (32, 4, 128),
@@ -291,7 +292,7 @@ fn paged_attention_on_trtllm_gen_matches_the_cpu() {
     );
     check_paged(&mut bench, "BF16 prefill", &prefill);
     let narrow = Paged::new(
-        Phase::Decode,
+        true,
         &[700, 90, 1],
         &[1; 3],
         (16, 2, 64),
@@ -311,7 +312,7 @@ fn paged_attention_on_the_triton_programs_matches_the_cpu() {
     };
     for cache in [DType::F8E4M3, DType::F16] {
         let decode = Paged::new(
-            Phase::Decode,
+            true,
             &[513, 64, 7],
             &[1; 3],
             (32, 4, 128),
@@ -321,7 +322,7 @@ fn paged_attention_on_the_triton_programs_matches_the_cpu() {
         );
         check_paged(&mut bench, &format!("{cache:?} decode"), &decode);
         let prefill = Paged::new(
-            Phase::Prefill,
+            false,
             &[200, 70],
             &[50, 70],
             (32, 4, 128),

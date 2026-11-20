@@ -27,11 +27,27 @@ fn refused(status: u16, message: &str) -> http::Response {
 }
 
 impl Handler for Echo {
-    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
-        let prompt = std::str::from_utf8(http.body())
-            .map_err(|error| refused(400, &format!("the prompt is not UTF-8: {error}")))?;
+    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+        let Some((consumed, http)) = http::parse_request(bytes)? else {
+            return Ok(None);
+        };
+        let prompt = match std::str::from_utf8(http.body()) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                return Ok(Some((
+                    consumed,
+                    Request::reply(
+                        refused(400, &format!("the prompt is not UTF-8: {error}"))
+                            .to_http1_bytes(),
+                    ),
+                )));
+            }
+        };
         if prompt.is_empty() {
-            return Err(refused(400, "the request states no prompt"));
+            return Ok(Some((
+                consumed,
+                Request::reply(refused(400, "the request states no prompt").to_http1_bytes()),
+            )));
         }
 
         // One user message, answered greedily without the model's reasoning.
@@ -42,28 +58,45 @@ impl Handler for Echo {
             "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": false},
         });
-        Ok(Request::chat(body.to_string().into_bytes()).streamed())
+        Ok(Some((
+            consumed,
+            Request::chat(body.to_string().into_bytes()).streamed(),
+        )))
     }
 
-    fn respond(&self, _request: &Request, outputs: &[Output]) -> http::Response {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+        if let Some(uniserve::request::Action::Reply(bytes)) = request.action() {
+            return bytes.clone();
+        }
         // The head, before any output.
         if outputs.is_empty() {
-            return http::Response::new(200).header("content-type", "text/plain");
+            return http::Response::new(200)
+                .header("content-type", "text/plain")
+                .to_http1_stream_head();
         }
 
         // The text each step adds; the end of generation ends the line.
         let mut body = Vec::new();
+        let mut done = false;
         for output in outputs {
             match output {
                 Output::Text(text) => body.extend_from_slice(text.as_bytes()),
-                Output::Finished { .. } => body.push(b'\n'),
+                Output::Finished { .. } => {
+                    body.push(b'\n');
+                    done = true;
+                }
                 Output::Failed(Failure { message, .. }) => {
                     body.extend_from_slice(format!("\nfailed: {message}\n").as_bytes());
+                    done = true;
                 }
                 _ => {}
             }
         }
-        http::Response::new(200).body(body)
+        let mut wire = http::encode_chunk(&body);
+        if done {
+            wire.extend_from_slice(http::FINAL_CHUNK);
+        }
+        wire
     }
 }
 
@@ -71,26 +104,38 @@ impl Handler for Echo {
 struct Greedy;
 
 impl Handler for Greedy {
-    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
+    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+        let Some((consumed, http)) = http::parse_request(bytes)? else {
+            return Ok(None);
+        };
         // A body that is not a JSON object goes to the built-in endpoint as it came, which
         // refuses it.
-        let Ok(serde_json::Value::Object(mut body)) = serde_json::from_slice(http.body()) else {
-            return ChatCompletions.accept(http);
-        };
-        body.insert("temperature".to_owned(), serde_json::json!(0));
-        body.remove("top_p");
-        body.remove("top_k");
+        let request = match serde_json::from_slice::<serde_json::Value>(http.body()) {
+            Ok(serde_json::Value::Object(mut body)) => {
+                body.insert("temperature".to_owned(), serde_json::json!(0));
+                body.remove("top_p");
+                body.remove("top_k");
 
-        let greedy = http::Request::new(
-            http.method(),
-            http.path(),
-            http.headers().to_vec(),
-            serde_json::Value::Object(body).to_string().into_bytes(),
-        );
-        ChatCompletions.accept(&greedy)
+                let greedy = http::Request::new(
+                    http.method(),
+                    http.path(),
+                    http.headers().to_vec(),
+                    serde_json::Value::Object(body).to_string().into_bytes(),
+                );
+                match ChatCompletions.accept_http(&greedy) {
+                    Ok(req) => req,
+                    Err(resp) => Request::reply(resp.to_http1_bytes()),
+                }
+            }
+            _ => match ChatCompletions.accept_http(&http) {
+                Ok(req) => req,
+                Err(resp) => Request::reply(resp.to_http1_bytes()),
+            },
+        };
+        Ok(Some((consumed, request)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> http::Response {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
         ChatCompletions.respond(request, outputs)
     }
 }

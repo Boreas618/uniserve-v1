@@ -218,6 +218,18 @@ impl Checkpoint {
         Self::shards(&Source::Local(root.to_path_buf()), Library::Transformers)
     }
 
+    /// Opens a configuration-only checkpoint directory `root` without reading or mapping any
+    /// `.safetensors` weight shards (used for `load_format = "dummy"`).
+    pub fn config_only(root: &Path) -> Self {
+        Self {
+            shards: Shards::empty(Source::Local(root.to_path_buf())),
+            stages: BTreeMap::new(),
+            directories: BTreeMap::new(),
+            read: Mutex::new(BTreeSet::new()),
+            adapter: None,
+        }
+    }
+
     /// Open the shard set the directory `source` declares under `library`'s names.
     ///
     /// # Errors

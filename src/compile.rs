@@ -28,7 +28,7 @@ use crate::cli::{CompileArgs, LogLevels};
 /// Runs the `compile` command with `args`, logging under `log`.
 pub(crate) fn run(args: CompileArgs, log: &LogLevels) -> Result<ExitCode> {
     let mut package = Package::read(&args.address)?;
-    let socket = daemon::http::command::socket(&package.name)?;
+    let socket = daemon::connections::command::socket(&package.name)?;
     anyhow::ensure!(
         UnixStream::connect(&socket).is_err(),
         "{} serves on this node: its devices are the serving deployment's",

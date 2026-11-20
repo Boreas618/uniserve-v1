@@ -9,7 +9,7 @@
 use crate::support;
 
 use nn::functional::StateAxes;
-use nn::{DType, Device, NO_SLOT, Phase, Tensor, TokenBatch};
+use nn::{DType, Device, NO_SLOT, Tensor, TokenBatch};
 
 /// The widths of the checks: a convolution of four taps over 64 channels, and a rule of two key
 /// heads serving four value heads, every head 128 wide (two programs' value blocks).
@@ -119,8 +119,8 @@ fn upload(bench: &mut support::Bench, state: &State) -> State {
     }
 }
 
-/// A batch of `phase` over pages of 64 tokens; the recurrent functions read nothing else of it.
-fn batch(phase: Phase) -> TokenBatch {
+/// A batch over pages of 64 tokens; the recurrent functions read nothing else of it.
+fn batch(decode: bool) -> TokenBatch {
     let column = |dtype| Tensor::zeros(1, dtype, &Device::Cpu).unwrap();
 
     TokenBatch {
@@ -129,7 +129,7 @@ fn batch(phase: Phase) -> TokenBatch {
         seq_lens: column(DType::U32),
         query_offsets: column(DType::U32),
         logits_rows: column(DType::U32),
-        phase,
+        decode,
         page_size: 64,
         num_tokens: 1,
         max_kv_len: 4096,
@@ -194,10 +194,10 @@ fn the_convolution_continues_each_row_as_the_cpu_does() {
         };
 
         let expected = state(rows, history, Some(tokens));
-        let out = convolve(&x, &weight, &batch(Phase::Decode), &expected).unwrap();
+        let out = convolve(&x, &weight, &batch(true), &expected).unwrap();
 
         let device = upload(&mut bench, &state(rows, history, Some(tokens)));
-        let decode = batch(Phase::Decode);
+        let decode = batch(true);
         let got = bench.run(|| convolve(&device_x, &device_weight, &decode, &device));
 
         let tolerance = 1e-5;
@@ -258,9 +258,9 @@ fn the_rule_steps_through_a_decode_and_solves_a_prefill_as_the_cpu_does() {
     // checkpointed at the page boundary 64, and a row of 10 continuing slot 0's block at position
     // 64. Each over states of key rows and of value rows (the square heads give both orders one
     // extent).
-    let cases: [(Phase, Columns<'_>, Option<usize>, f32); 2] = [
+    let cases: [(bool, Columns<'_>, Option<usize>, f32); 2] = [
         (
-            Phase::Decode,
+            true,
             [
                 &[0, 2, 3, 4],
                 &[6, 1, 9],
@@ -273,7 +273,7 @@ fn the_rule_steps_through_a_decode_and_solves_a_prefill_as_the_cpu_does() {
         ),
         // The chunked form's products are split TF32 products on the tensor cores.
         (
-            Phase::Prefill,
+            false,
             [
                 &[0, 70, 80],
                 &[70, 74],
@@ -285,24 +285,25 @@ fn the_rule_steps_through_a_decode_and_solves_a_prefill_as_the_cpu_does() {
             2e-3,
         ),
     ];
-    for ((phase, rows, verified, tolerance), axes) in cases
+    for ((decode, rows, verified, tolerance), axes) in cases
         .into_iter()
         .flat_map(|case| [(case, StateAxes::KeyValue), (case, StateAxes::ValueKey)])
     {
         let tokens = (*rows[0].last().unwrap()) as usize;
         let inputs = rule_inputs(tokens);
         let expected = state(rows, WIDTH - 1, verified);
-        let out = rule(&inputs, axes, &batch(phase), &expected).unwrap();
+        let out = rule(&inputs, axes, &batch(decode), &expected).unwrap();
 
         let device = upload(&mut bench, &state(rows, WIDTH - 1, verified));
         let device_inputs = inputs.each_ref().map(|input| bench.upload(input));
-        let step = batch(phase);
+        let step = batch(decode);
         let got = bench.run(|| rule(&device_inputs, axes, &step, &device));
 
         let difference = support::max_difference(&bench.download(&got), &out);
+        let label = if decode { "decode" } else { "prefill" };
         assert!(
             difference <= tolerance,
-            "the {phase:?} rule's output over {axes:?}: {difference}"
+            "the {label} rule's output over {axes:?}: {difference}"
         );
         assert_state(&bench, &device, &expected, tolerance);
     }

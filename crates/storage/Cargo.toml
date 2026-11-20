@@ -22,11 +22,11 @@ rmp-serde.workspace = true
 rustix = { workspace = true, features = ["time"] }
 # The KV policy's handoff, path and log level the protocol carries (`uniserve::kv`, `uniserve::objects`).
 uniserve.workspace = true
+uniserve-core = { path = "../core" }
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
 service.workspace = true
-sha2.workspace = true
 # A request's name, from its variant (`Request` into `&str`).
 strum.workspace = true
 thiserror.workspace = true

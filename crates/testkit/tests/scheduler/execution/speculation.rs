@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use engine::batch::philox::DrawAddress;
-use engine::batch::{Batch, Phase};
+use engine::batch::Batch;
 use proto::request::{Event, RequestId};
 use storage::runtime::Request;
 use testkit::executor::output_of;
@@ -40,7 +40,7 @@ fn sample(key: u64, position: u64) -> u32 {
 fn drafter(harness: &Harness, right: usize) {
     let response = move |batch: &Batch| {
         let mut output = output_of(batch, None);
-        if !matches!(batch.phase, Phase::Prefill | Phase::Decode | Phase::Verify) {
+        if !matches!(batch.function.as_ref(), "prefill" | "decode" | "verify") {
             return Ok(output);
         }
         let columns = &batch.columns;
@@ -56,7 +56,7 @@ fn drafter(harness: &Harness, right: usize) {
 
             // The draw of a row lies at the position after its last token.
             let mut last = position;
-            if batch.phase == Phase::Verify {
+            if batch.function == "verify" {
                 let start = rows.query_offsets[row.rows.start as usize] as usize;
                 let end = rows.query_offsets[row.rows.end as usize] as usize;
                 let first = position - (end - start) as u64 + 1;
@@ -103,7 +103,7 @@ fn model(key: u64, prompt_tokens: u32, count: usize) -> Vec<u32> {
 /// Request `id`'s verifications in order: each one's first cache position, which holds its
 /// request's last committed token, and the drafts after it.
 fn verifications(harness: &Harness, id: RequestId) -> Vec<(i32, Vec<u32>)> {
-    let verifications = harness.batches_of_phase(id, Phase::Verify);
+    let verifications = harness.batches_of_function(id, "verify");
     verifications
         .iter()
         .map(|batch| {
@@ -119,7 +119,7 @@ fn verifications(harness: &Harness, id: RequestId) -> Vec<(i32, Vec<u32>)> {
 
 /// Request `id`'s refills in order: the positions of its draft cache each one evaluates.
 fn refills(harness: &Harness, id: RequestId) -> Vec<Range<u32>> {
-    let refills = harness.batches_of_phase(id, Phase::Refill);
+    let refills = harness.batches_of_function(id, "refill");
     refills
         .iter()
         .map(|batch| {
@@ -302,7 +302,7 @@ fn a_draft_cache_with_a_gap_is_refilled_from_its_valid_end_when_the_policy_names
     harness.settle(300);
 
     let prefill = harness.batches_of(id).remove(0);
-    assert_eq!(prefill.phase, Phase::Prefill);
+    assert_eq!(prefill.function, "prefill");
     assert_eq!(
         prefill.columns.rows.cache_positions[0], 12,
         "it runs from its hit"
@@ -312,10 +312,10 @@ fn a_draft_cache_with_a_gap_is_refilled_from_its_valid_end_when_the_policy_names
     let calls = harness.batches_of(id);
     let last_refill = calls
         .iter()
-        .rposition(|batch| batch.phase == Phase::Refill)
+        .rposition(|batch| batch.function == "refill")
         .unwrap();
     for (at, batch) in calls.iter().enumerate() {
-        if batch.phase == Phase::Verify && at < last_refill {
+        if batch.function == "verify" && at < last_refill {
             assert_eq!(
                 batch.columns.input_ids.len(),
                 1,

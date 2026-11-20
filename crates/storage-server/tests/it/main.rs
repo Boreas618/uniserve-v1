@@ -7,6 +7,7 @@ mod directory;
 mod exec;
 mod handoff;
 mod hosts;
+#[cfg(feature = "kv-programs")]
 mod programs;
 mod quotas;
 mod remote;

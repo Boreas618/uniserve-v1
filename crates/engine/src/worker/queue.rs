@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use crate::batch::{BatchId, BatchOutput, Phase};
+use crate::batch::{BatchId, BatchOutput};
 use storage::runtime::Request;
 
 use super::Job;
@@ -36,12 +36,12 @@ use service::lock;
 
 /// The jobs of one worker, in submission order.
 pub(crate) struct Queue {
-    /// The phases the worker's runners serve: what a submitted batch is checked against. A
-    /// kernel generation whose shapes serve other phases adds theirs from its preparation until
-    /// its commit or rollback leaves the phases of the shapes that serve
-    /// ([`Queue::set_phases`]): the batches of either shape reach the worker in order around
+    /// The function names the worker's runners serve: what a submitted batch is checked against. A
+    /// kernel generation whose shapes serve other functions adds theirs from its preparation until
+    /// its commit or rollback leaves the functions of the shapes that serve
+    /// ([`Queue::set_functions`]): the batches of either shape reach the worker in order around
     /// the switch.
-    phases: Mutex<Vec<Phase>>,
+    functions: Mutex<Vec<String>>,
     state: Mutex<State>,
     /// Signalled when a job is queued or the queue closes: what an idle worker blocks on.
     ready: Condvar,
@@ -80,10 +80,10 @@ struct InFlight {
 }
 
 impl Queue {
-    /// An open queue for a worker whose runners serve `phases`.
-    pub(super) fn new(phases: Vec<Phase>) -> Arc<Self> {
+    /// An open queue for a worker whose runners serve `functions`.
+    pub(super) fn new(functions: Vec<String>) -> Arc<Self> {
         Arc::new(Self {
-            phases: Mutex::new(phases),
+            functions: Mutex::new(functions),
             state: Mutex::new(State {
                 next: 0,
                 pending: VecDeque::new(),
@@ -96,15 +96,15 @@ impl Queue {
         })
     }
 
-    /// The phases the worker's runners serve, in the runners' order.
-    pub(crate) fn phases(&self) -> Vec<Phase> {
-        lock(&self.phases).clone()
+    /// The function names the worker's runners serve, in the runners' order.
+    pub(crate) fn functions(&self) -> Vec<String> {
+        lock(&self.functions).clone()
     }
 
-    /// States the phases the worker's runners serve from here on: what a batch submitted after
-    /// this returns is checked against.
-    pub(super) fn set_phases(&self, phases: Vec<Phase>) {
-        *lock(&self.phases) = phases;
+    /// States the function names the worker's runners serve from here on: what a batch submitted
+    /// after this returns is checked against.
+    pub(super) fn set_functions(&self, functions: Vec<String>) {
+        *lock(&self.functions) = functions;
     }
 
     /// Queues `job` behind every job submitted before it and returns the submission that
@@ -113,16 +113,16 @@ impl Queue {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a batch whose phase no runner of the worker serves, and
+    /// [`Error::Invalid`] for a batch whose function no runner of the worker serves, and
     /// [`Error::State`] once the queue is closed.
     pub(super) fn submit(&self, job: Job) -> Result<Submission> {
         if let Some(batch) = job.batch() {
-            let phases = lock(&self.phases);
-            if !phases.contains(&batch.phase) {
+            let functions = lock(&self.functions);
+            if !functions.iter().any(|served| served == batch.function.as_ref()) {
                 return Err(Error::Invalid(format!(
-                    "no runner of this worker serves phase {:?} of batch {}; its runners serve \
+                    "no runner of this worker serves function {:?} of batch {}; its runners serve \
                      {:?}",
-                    batch.phase, batch.id.0, *phases
+                    batch.function, batch.id.0, *functions
                 )));
             }
         }

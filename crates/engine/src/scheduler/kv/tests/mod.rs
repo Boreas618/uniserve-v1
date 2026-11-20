@@ -5,16 +5,17 @@
 
 mod commits;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::batch::cache::CacheGroupKind;
-use crate::batch::{Batch, BatchId, Columns, Phase, Shape, Variant};
+use crate::batch::cache::ContextPolicy;
+use crate::batch::{Batch, BatchId, Columns, Shape};
 use proto::config::{KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{Event, FinishReason, GenerationLimits, GenerationRequest, RequestId};
-use storage::runtime::{self, Class, Completion, GroupId, OwnerId, Region, Tier};
+use storage::runtime::{self, Class, Completion, GroupId, OwnerId, Region, Medium};
 use storage::{Key, QueuePair};
 
 /// The event window a test's consumer states in its welcome.
@@ -51,13 +52,13 @@ struct Session {
 /// A session whose group A serves prefills and decodes of a model of `shapes`: regions 4
 /// (the device's KV units), 5 (the host's) and 6 (slot rows), one class per cache group and
 /// the class of trajectories after them.
-fn serving(shapes: &[(CacheGroupKind, u32)], kv: KvCacheConfig) -> Session {
+fn serving(shapes: &[(ContextPolicy, u32)], kv: KvCacheConfig) -> Session {
     layout(shapes, kv, 0)
 }
 
 /// A session as [`serving`] states it, with `sized` sized classes before the trajectories':
 /// with 14, the encoder-output class and the product classes.
-fn layout(shapes: &[(CacheGroupKind, u32)], kv: KvCacheConfig, sized: usize) -> Session {
+fn layout(shapes: &[(ContextPolicy, u32)], kv: KvCacheConfig, sized: usize) -> Session {
     let region = |name: &str, tier| Region {
         name: name.to_owned(),
         tier,
@@ -84,9 +85,9 @@ fn layout(shapes: &[(CacheGroupKind, u32)], kv: KvCacheConfig, sized: usize) -> 
         epoch: 1,
         trial: false,
         regions: vec![
-            region("kv", Tier::Device),
-            region("host", Tier::Host),
-            region("slots", Tier::Device),
+            region("kv", Medium::Device),
+            region("host", Medium::Host),
+            region("slots", Medium::Device),
         ],
         trajectory: u8::try_from(shapes.len() + sized).unwrap(),
         groups: vec![runtime::Group {
@@ -123,9 +124,9 @@ fn layout(shapes: &[(CacheGroupKind, u32)], kv: KvCacheConfig, sized: usize) -> 
         BTreeMap::new(),
     );
     let mut stated = capacity();
-    stated.phases = [Phase::Prefill, Phase::Decode, Phase::VisionEncode]
-        .iter()
-        .fold(0, |phases, phase| phases | (1 << phase.index()));
+    for function in ["prefill", "decode", "encode_image"] {
+        stated.functions.insert(function.to_owned(), stated.slots);
+    }
     stated.feature_bytes = 1 << 16;
     stated.kv_cache = Some(kv);
     stated.cache_groups = shapes.to_vec();
@@ -168,12 +169,12 @@ fn layout(shapes: &[(CacheGroupKind, u32)], kv: KvCacheConfig, sized: usize) -> 
     session
 }
 
-fn full(block: u32) -> (CacheGroupKind, u32) {
-    (CacheGroupKind::Full, block)
+fn full(block: u32) -> (ContextPolicy, u32) {
+    (ContextPolicy::append(), block)
 }
 
-fn window(window: u32, block: u32) -> (CacheGroupKind, u32) {
-    (CacheGroupKind::SlidingWindow { window }, block)
+fn window(window: u32, block: u32) -> (ContextPolicy, u32) {
+    (ContextPolicy::windowed(window), block)
 }
 
 impl Session {
@@ -198,9 +199,9 @@ impl Session {
             lend: None,
         };
         let mut request = Request::new(input.into(), 1, Instant::now(), WINDOW, 0);
-        request.placement[Phase::Prefill.index()] = Some(A);
-        request.placement[Phase::Decode.index()] = Some(A);
-        request.placement[Phase::VisionEncode.index()] = Some(A);
+        for function in ["prefill", "decode", "encode_image"] {
+            request.placement.insert(function.to_owned(), A);
+        }
         request.attachments = vec![(A, OwnerId(id), 1, true)];
         request.blocks = vec![Blocks::default(); self.scheduler.kv.class_count()];
         request.keys = self.scheduler.kv.keys_of(&request, &self.scheduler.groups);
@@ -322,17 +323,17 @@ fn allocated(count: u32) -> Completion {
     }
 }
 
-/// A batch of `phase` whose one row kept the recurrent state at `checkpoint` (0: none).
-fn batch(phase: Phase, checkpoint: i32) -> Batch {
+/// A batch of `function` whose one row kept the recurrent state at `checkpoint` (0: none).
+fn batch(function: &'static str, checkpoint: i32) -> Batch {
     Batch {
         id: BatchId(1),
         group: A,
-        phase,
+        function: Cow::Borrowed(function),
         kernels: 0,
         schedule: 0,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: Shape::decode(1, Variant::DecodeGreedy),
+        shape: Shape::decode(1, true),
         requests: Vec::new(),
         columns: Columns {
             checkpoints: vec![checkpoint],
@@ -382,7 +383,7 @@ fn keys_chain_the_prompt_under_the_seed_and_the_isolation_key() {
 
     // A draft block's key covers the token after it: seven tokens complete one block.
     let mut session = serving(
-        &[full(4), (CacheGroupKind::Draft, 4)],
+        &[full(4), (ContextPolicy::optional_lookahead(), 4)],
         KvCacheConfig::default(),
     );
     let id = session.request(1, (1..=8).collect());
@@ -408,7 +409,7 @@ fn keys_chain_the_prompt_under_the_seed_and_the_isolation_key() {
 #[test]
 fn a_draft_cache_hit_allocates_its_first_chunk_before_admission_ends() {
     let mut session = serving(
-        &[full(4), (CacheGroupKind::Draft, 4)],
+        &[full(4), (ContextPolicy::optional_lookahead(), 4)],
         KvCacheConfig::default(),
     );
     session.scheduler.config.draft_tokens = 3;
@@ -843,13 +844,13 @@ fn a_running_request_asks_ahead_and_writes_only_blocks_it_holds_writable() {
     );
     assert!(holds_blocks_for(
         session.row(id),
-        (Phase::Decode, 1),
+        ("decode", 1),
         &session.scheduler.groups,
         &session.scheduler.config
     ));
     assert!(!holds_blocks_for(
         session.row(id),
-        (Phase::Prefill, 3),
+        ("prefill", 3),
         &session.scheduler.groups,
         &session.scheduler.config
     ));
@@ -860,7 +861,7 @@ fn a_running_request_asks_ahead_and_writes_only_blocks_it_holds_writable() {
     session.row_mut(id).blocks[0].shared = 3;
     assert!(!holds_blocks_for(
         session.row(id),
-        (Phase::Decode, 1),
+        ("decode", 1),
         &session.scheduler.groups,
         &session.scheduler.config
     ));
@@ -883,7 +884,7 @@ fn a_request_whose_calls_in_flight_reach_its_limit_asks_for_nothing_ahead() {
     let request = session.row_mut(id);
     request.status = RequestStatus::Running;
     request.num_computed_tokens = 8;
-    request.scheduled[Phase::Prefill.index()] = 1;
+    request.scheduled.insert("prefill".to_owned(), 1);
     request.blocks[0] = Blocks {
         first: 0,
         shared: 0,
@@ -969,7 +970,7 @@ fn a_request_the_cache_cannot_hold_ends_once_its_calls_in_flight_return() {
     request.status = RequestStatus::Running;
     request.queued = false;
     request.num_computed_tokens = 16;
-    request.scheduled[Phase::Prefill.index()] = 1;
+    request.scheduled.insert("prefill".to_owned(), 1);
     request.blocks[0] = Blocks {
         first: 0,
         shared: 0,
@@ -982,7 +983,10 @@ fn a_request_the_cache_cannot_hold_ends_once_its_calls_in_flight_return() {
     assert_eq!(session.row(id).status, RequestStatus::Running);
     assert!(outputs.try_recv().is_err());
 
-    session.row_mut(id).completed[Phase::Prefill.index()] = 1;
+    session
+        .row_mut(id)
+        .completed
+        .insert("prefill".to_owned(), 1);
     session.scheduler.preempt(id, 0);
     let ended: Vec<Event> = outputs
         .try_iter()

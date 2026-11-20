@@ -39,7 +39,7 @@
 //! ([`Chain::namespaced`]), as SGLang namespaces the hashes of an adapter's pages: such a hash
 //! is opaque, and no unisolated page's equals it.
 
-use sha2::{Digest as _, Sha256};
+use uniserve_core::sha256::Sha256;
 
 /// Where a page's copy lies, as an event's `medium` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -325,13 +325,13 @@ impl Chain {
     pub fn next(previous: Option<&Chain>, tokens: &[u32]) -> Self {
         let mut digest = Sha256::new();
         if let Some(previous) = previous {
-            digest.update(previous.digest);
+            digest.update(&previous.digest);
         }
         for token in tokens {
-            digest.update(token.to_le_bytes());
+            digest.update(&token.to_le_bytes());
         }
         Self {
-            digest: digest.finalize().into(),
+            digest: digest.finalize(),
         }
     }
 
@@ -361,13 +361,13 @@ impl Chain {
         };
         let mut seed = Sha256::new();
         seed.update(b"uniserve-kv-event-isolation");
-        seed.update(isolation.to_le_bytes());
-        let seed: [u8; 32] = seed.finalize().into();
+        seed.update(&isolation.to_le_bytes());
+        let seed: [u8; 32] = seed.finalize();
 
         let mut digest = Sha256::new();
-        digest.update(seed);
-        digest.update(hash.to_be_bytes());
-        let digest: [u8; 32] = digest.finalize().into();
+        digest.update(&seed);
+        digest.update(&hash.to_be_bytes());
+        let digest: [u8; 32] = digest.finalize();
         let mut leading = [0; 8];
         leading.copy_from_slice(&digest[..8]);
         i64::from_be_bytes(leading)

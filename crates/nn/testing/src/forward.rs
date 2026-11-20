@@ -163,7 +163,12 @@ pub fn assert_operators(
 pub fn assert_generic(what: &str, launches: &[Launch]) {
     assert!(!launches.is_empty(), "{what} launched nothing");
 
-    let families: BTreeSet<String> = processing::FAMILIES
+    let families: BTreeSet<String> = [
+        processing::qwen::QWEN3,
+        processing::qwen::QWEN3_5_MOE,
+        processing::qwen::QWEN4_EXP,
+        processing::minimax_h3::FAMILY,
+    ]
         .iter()
         .flat_map(|family| {
             [family.id]

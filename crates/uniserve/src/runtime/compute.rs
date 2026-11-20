@@ -1,6 +1,6 @@
 //! `compute`: the device, collectives, kernel launches, and runner graph capture/replay.
 //!
-//! A model's `forward` calls operators ([`crate::ops::call`]) and collectives. A kernel's
+//! A model's `forward` calls operators ([`crate::kernel::call`]) and collectives. A kernel's
 //! `launch` compiles its source for the host's device ([`module`]) and launches it
 //! ([`launch`]). A runner executes a call on every rank ([`execute`]), or captures it once and
 //! replays it ([`capture`], [`replay`]).
@@ -10,8 +10,8 @@ use serde::Serialize;
 use crate::Result;
 use crate::abi::{self, Argument};
 use crate::base;
+pub use crate::kernel::Arg;
 use crate::model::{Batch, Call};
-pub use crate::ops::device::Arg;
 pub use crate::runtime::collective;
 use crate::schedule::Bucket;
 use crate::tensor::{DType, Tensor};
@@ -49,7 +49,7 @@ pub enum Source {
 }
 
 /// A value compiled into a kernel.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Value {
     Integer(i64),
     Float(f64),
@@ -62,6 +62,20 @@ pub enum Value {
         name: &'static str,
         aligned: bool,
     },
+    /// Extents, such as rotary sections or tiles.
+    List(Vec<i64>),
+}
+
+impl From<Vec<i64>> for Value {
+    fn from(values: Vec<i64>) -> Self {
+        Self::List(values)
+    }
+}
+
+impl From<&[i64]> for Value {
+    fn from(values: &[i64]) -> Self {
+        Self::List(values.to_vec())
+    }
 }
 
 impl From<DType> for Value {
@@ -105,6 +119,11 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// A 3-D launch grid `[x, y, z]`.
+    pub const fn new(blocks: [usize; 3]) -> Self {
+        Self { blocks }
+    }
+
     /// `count` programs along one axis.
     pub fn linear(count: usize) -> Self {
         Self {

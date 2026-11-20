@@ -1,0 +1,15 @@
+[package]
+name = "layers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The independent numerical layer and operator library for UniServe model packages (`specs/core.md` §7)."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uniserve.workspace = true
+
+[lints]
+workspace = true

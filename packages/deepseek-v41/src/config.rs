@@ -34,10 +34,15 @@ pub struct Config {
     pub index_n_heads: usize,
     pub index_head_dim: usize,
     pub index_topk: usize,
-    /// The indexer's first level: the blocks of `candidate_block_size` entries it keeps,
-    /// `candidate_topk_blocks` of them.
+    /// The indexer's first level: the candidate-source layer and the blocks of
+    /// `candidate_block_size` entries it keeps, `candidate_topk_blocks` of them.
+    #[serde(default)]
+    pub candidate_source_layer_id: Option<usize>,
     pub candidate_topk_blocks: usize,
     pub candidate_block_size: usize,
+    /// Maximum sequence context supported by the checkpoint.
+    #[serde(default)]
+    pub max_position_embeddings: Option<usize>,
 
     pub rope_theta: f32,
     /// The base of the rotary embedding of a layer with entries.
@@ -66,6 +71,22 @@ pub struct Config {
     pub engram_head_dim: usize,
     /// The token that stands for a position before the sequence in an n-gram.
     pub engram_pad_token_id: usize,
+
+    /// DSpark speculative drafter configuration (weights under `mtp.*`).
+    #[serde(default)]
+    pub num_nextn_predict_layers: Option<usize>,
+    #[serde(default)]
+    pub dspark_block_size: Option<usize>,
+    #[serde(default)]
+    pub dspark_noise_token_id: Option<u32>,
+    #[serde(default)]
+    pub dspark_target_layer_ids: Vec<usize>,
+    #[serde(default)]
+    pub dspark_markov_rank: Option<usize>,
+    #[serde(default)]
+    pub dspark_n_routed_experts: Option<usize>,
+    #[serde(default)]
+    pub dspark_num_experts_per_tok: Option<usize>,
 }
 
 /// YaRN's frequency interpolation (`rope_scaling`), applied in the layers with entries.
@@ -93,11 +114,17 @@ impl Config {
             .max()
     }
 
-    /// The positions a request's state holds the entries of: the reach of the indexer's first
-    /// level, whose selection is every entry within it. The model computes the reference exactly
-    /// over contexts of no more.
+    /// The maximum sequence context indexed by the two-level candidate indexer: 131,072 tokens
+    /// (128K), bounded by `max_position_embeddings`.
     pub fn positions(&self) -> usize {
-        self.candidate_topk_blocks * self.candidate_block_size
+        self.max_position_embeddings
+            .unwrap_or(131_072)
+            .min(131_072)
+    }
+
+    /// Whether the checkpoint carries a DSpark drafter (`mtp.*`).
+    pub fn has_dspark(&self) -> bool {
+        self.num_nextn_predict_layers.unwrap_or(0) > 0 && !self.dspark_target_layer_ids.is_empty()
     }
 
     /// YaRN's interpolation of a compressing layer's frequencies, `(factor, low, high)`: the

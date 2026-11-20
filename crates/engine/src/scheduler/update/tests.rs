@@ -3,9 +3,11 @@
 //! with a prompt of three tokens and room for four more. Its requests hold no keys and no
 //! blocks, so no call commits or gives up a block.
 
+use std::borrow::Cow;
+
 use crate::batch::{
-    Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Extent, Phase, Row,
-    Shape, TimingCounters, Variant,
+    Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Row, Shape,
+    TimingCounters,
 };
 use crossbeam_channel::Receiver;
 use proto::request::{
@@ -29,29 +31,32 @@ fn scheduler() -> (Bench, Receiver<Output>) {
     (bench, outputs)
 }
 
-/// Request 1 running on group A, which serves `phases`, with its prompt computed.
-fn running(bench: &mut Bench, phases: &[Phase]) {
+/// Request 1 running on group A, which serves `functions`, with its prompt computed.
+fn running(bench: &mut Bench, functions: &[&str]) {
     bench.attach(&[(A, OWNER_A, 3)]);
     let scheduler = &mut bench.scheduler;
     let group = &mut scheduler.groups[0];
-    group.capacity.phases = phases.iter().map(|phase| 1 << phase.index()).sum();
+    group.capacity.functions = functions
+        .iter()
+        .map(|name| ((*name).to_owned(), group.capacity.slots))
+        .collect();
     group.capacity.eos_token_ids = vec![EOS];
 
     let request = scheduler.requests.get_mut(&ID).unwrap();
     request.status = RequestStatus::Running;
     request.queued = false;
-    for phase in phases {
-        request.placement[phase.index()] = Some(A);
+    for function in functions {
+        request.placement.insert((*function).to_owned(), A);
     }
     request.num_computed_tokens = 3;
     scheduler.running.push(ID);
 }
 
-/// Hands `calls` calls of `phase` of request 1 to group A, each of `tokens` tokens, as
+/// Hands `calls` calls of `function` of request 1 to group A, each of `tokens` tokens, as
 /// `schedule` does.
-fn schedule(bench: &mut Bench, phase: Phase, calls: u32, tokens: u32) {
+fn schedule(bench: &mut Bench, function: &str, calls: u32, tokens: u32) {
     let request = bench.scheduler.requests.get_mut(&ID).unwrap();
-    request.scheduled[phase.index()] += calls;
+    *request.scheduled.entry(function.to_owned()).or_default() += calls;
     request.num_computed_tokens += calls * tokens;
     let cur = bench.scheduler.groups[0].occupancy.in_flight();
     bench.scheduler.groups[0]
@@ -59,13 +64,13 @@ fn schedule(bench: &mut Bench, phase: Phase, calls: u32, tokens: u32) {
         .set_in_flight(cur + calls);
 }
 
-/// A batch of group A with request 1's call of `phase`: `tokens` tokens from cache position
+/// A batch of group A with request 1's call of `function`: `tokens` tokens from cache position
 /// `start`.
-fn batch(phase: Phase, start: u32, tokens: u32) -> Batch {
+fn batch(function: &'static str, start: u32, tokens: u32) -> Batch {
     let mut columns = Columns::default();
     columns.rows.calls.push(Row {
         slot: 3,
-        kind: phase,
+        function: Cow::Borrowed(function),
         cache_group: 0,
         rows: 0..1,
     });
@@ -75,20 +80,17 @@ fn batch(phase: Phase, start: u32, tokens: u32) -> Batch {
     columns.rows.seq_lens = vec![(start + tokens) as i32];
     columns.rows.logits_rows = vec![tokens as i32 - 1];
     columns.input_ids = vec![1; tokens as usize];
+    let mut shape = Shape::decode(1, true);
+    shape.tokens = tokens;
     Batch {
         id: BatchId(7),
         group: A,
-        phase,
+        function: Cow::Borrowed(function),
         kernels: 0,
         schedule: 0,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: Shape {
-            rows: 1,
-            tokens,
-            variant: Variant::DecodeGreedy,
-            extent: Extent::None,
-        },
+        shape,
         requests: vec![ID],
         columns,
         media: Vec::new(),
@@ -178,10 +180,10 @@ fn input(bench: &mut Bench) -> &mut proto::request::GenerationRequest {
 #[test]
 fn a_decode_sends_its_token_and_an_end_of_sequence_token_finishes_the_request() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+    running(&mut bench, &["prefill", "decode"]);
 
-    schedule(&mut bench, Phase::Decode, 1, 1);
-    apply(&mut bench, batch(Phase::Decode, 3, 1), output(&[7]));
+    schedule(&mut bench, "decode", 1, 1);
+    apply(&mut bench, batch("decode", 3, 1), output(&[7]));
     let sent = events(&outputs);
     assert!(matches!(
         sent[..],
@@ -192,11 +194,11 @@ fn a_decode_sends_its_token_and_an_end_of_sequence_token_finishes_the_request() 
     ));
     let request = &bench.scheduler.requests[&ID];
     assert_eq!(request.token_ids, [1, 2, 3, 7]);
-    assert_eq!(request.completed[Phase::Decode.index()], 1);
+    assert_eq!(request.completed.get("decode").copied(), Some(1));
     assert_eq!(bench.scheduler.groups[0].occupancy.in_flight(), 0);
 
-    schedule(&mut bench, Phase::Decode, 1, 1);
-    apply(&mut bench, batch(Phase::Decode, 4, 1), output(&[EOS]));
+    schedule(&mut bench, "decode", 1, 1);
+    apply(&mut bench, batch("decode", 4, 1), output(&[EOS]));
     let sent = events(&outputs);
     assert!(matches!(
         sent[..],
@@ -218,15 +220,15 @@ fn a_decode_sends_its_token_and_an_end_of_sequence_token_finishes_the_request() 
 #[test]
 fn an_end_of_sequence_token_at_the_limit_is_sent_under_ignore_eos() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+    running(&mut bench, &["prefill", "decode"]);
     let generation = input(&mut bench);
     generation.sampling.ignore_eos = true;
     generation.max_und_tokens = 2;
 
-    schedule(&mut bench, Phase::Decode, 1, 1);
-    apply(&mut bench, batch(Phase::Decode, 3, 1), output(&[EOS]));
-    schedule(&mut bench, Phase::Decode, 1, 1);
-    apply(&mut bench, batch(Phase::Decode, 4, 1), output(&[EOS]));
+    schedule(&mut bench, "decode", 1, 1);
+    apply(&mut bench, batch("decode", 3, 1), output(&[EOS]));
+    schedule(&mut bench, "decode", 1, 1);
+    apply(&mut bench, batch("decode", 4, 1), output(&[EOS]));
     let sent = events(&outputs);
     assert!(
         matches!(
@@ -250,7 +252,7 @@ fn an_end_of_sequence_token_at_the_limit_is_sent_under_ignore_eos() {
 #[test]
 fn a_prompt_chunk_that_samples_nothing_states_its_committed_position() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+    running(&mut bench, &["prefill", "decode"]);
     bench
         .scheduler
         .requests
@@ -258,8 +260,8 @@ fn a_prompt_chunk_that_samples_nothing_states_its_committed_position() {
         .unwrap()
         .num_computed_tokens = 0;
 
-    schedule(&mut bench, Phase::Prefill, 1, 2);
-    apply(&mut bench, batch(Phase::Prefill, 0, 2), output(&[]));
+    schedule(&mut bench, "prefill", 1, 2);
+    apply(&mut bench, batch("prefill", 0, 2), output(&[]));
     assert!(matches!(
         events(&outputs)[..],
         [Event::Commit {
@@ -267,8 +269,8 @@ fn a_prompt_chunk_that_samples_nothing_states_its_committed_position() {
         }]
     ));
 
-    schedule(&mut bench, Phase::Prefill, 1, 1);
-    apply(&mut bench, batch(Phase::Prefill, 2, 1), output(&[7]));
+    schedule(&mut bench, "prefill", 1, 1);
+    apply(&mut bench, batch("prefill", 2, 1), output(&[7]));
     assert!(matches!(
         events(&outputs)[..],
         [Event::TextToken { id: 7, .. }]
@@ -280,10 +282,10 @@ fn a_prompt_chunk_that_samples_nothing_states_its_committed_position() {
 #[test]
 fn a_finished_requests_call_in_flight_is_dropped_and_then_its_blocks_are_given_up() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
-    schedule(&mut bench, Phase::Decode, 2, 1);
+    running(&mut bench, &["prefill", "decode"]);
+    schedule(&mut bench, "decode", 2, 1);
 
-    apply(&mut bench, batch(Phase::Decode, 3, 1), output(&[EOS]));
+    apply(&mut bench, batch("decode", 3, 1), output(&[EOS]));
     assert!(matches!(
         events(&outputs)[..],
         [Event::Finished {
@@ -297,7 +299,7 @@ fn a_finished_requests_call_in_flight_is_dropped_and_then_its_blocks_are_given_u
     );
     assert!(bench.stamps().is_empty());
 
-    apply(&mut bench, batch(Phase::Decode, 4, 1), output(&[9]));
+    apply(&mut bench, batch("decode", 4, 1), output(&[9]));
     assert!(events(&outputs).is_empty());
     assert!(bench.scheduler.requests.is_empty());
     assert_eq!(bench.stamps(), [(A, detach(OWNER_A))]);
@@ -308,15 +310,15 @@ fn a_finished_requests_call_in_flight_is_dropped_and_then_its_blocks_are_given_u
 #[test]
 fn a_verification_takes_back_the_drafts_it_rejected() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Verify]);
-    schedule(&mut bench, Phase::Verify, 1, 3);
+    running(&mut bench, &["prefill", "verify"]);
+    schedule(&mut bench, "verify", 1, 3);
     assert_eq!(bench.scheduler.requests[&ID].num_computed_tokens, 6);
 
     let call = CallOutput {
         draft_token_ids: vec![11, 12],
         ..output(&[5, 6])
     };
-    apply(&mut bench, batch(Phase::Verify, 3, 3), call);
+    apply(&mut bench, batch("verify", 3, 3), call);
 
     let request = &bench.scheduler.requests[&ID];
     assert_eq!(request.num_computed_tokens, 5);
@@ -330,9 +332,9 @@ fn a_verification_takes_back_the_drafts_it_rejected() {
 #[test]
 fn a_token_carries_the_scores_its_request_asked_for() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+    running(&mut bench, &["prefill", "decode"]);
     input(&mut bench).sampling.n_logprobs = 1;
-    schedule(&mut bench, Phase::Decode, 1, 1);
+    schedule(&mut bench, "decode", 1, 1);
 
     let entry = |token_id, logprob| TokenLogprob {
         token_id,
@@ -348,7 +350,7 @@ fn a_token_carries_the_scores_its_request_asked_for() {
         ]],
         ..output(&[7])
     };
-    apply(&mut bench, batch(Phase::Decode, 3, 1), call);
+    apply(&mut bench, batch("decode", 3, 1), call);
 
     let sent = events(&outputs);
     assert!(matches!(
@@ -375,13 +377,13 @@ fn a_token_carries_the_scores_its_request_asked_for() {
 fn a_prompt_is_scored_at_every_position_but_its_first() {
     let scored = |positions: usize| {
         let (mut bench, outputs) = scheduler();
-        running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+        running(&mut bench, &["prefill", "decode"]);
         let request = bench.scheduler.requests.get_mut(&ID).unwrap();
         request.num_computed_tokens = 0;
         input(&mut bench).sampling.n_prompt_logprobs = 1;
-        schedule(&mut bench, Phase::Prefill, 1, 3);
+        schedule(&mut bench, "prefill", 1, 3);
 
-        let mut prefill = batch(Phase::Prefill, 0, 3);
+        let mut prefill = batch("prefill", 0, 3);
         prefill.columns.targets = vec![2, 3, -1];
         let entries = vec![
             TokenLogprob {
@@ -435,9 +437,9 @@ fn a_prompt_is_scored_at_every_position_but_its_first() {
 fn a_failed_call_ends_its_request_by_its_class() {
     let fail = |call: CallOutput| {
         let (mut bench, outputs) = scheduler();
-        running(&mut bench, &[Phase::Prefill, Phase::Decode]);
-        schedule(&mut bench, Phase::Decode, 1, 1);
-        apply(&mut bench, batch(Phase::Decode, 3, 1), call);
+        running(&mut bench, &["prefill", "decode"]);
+        schedule(&mut bench, "decode", 1, 1);
+        apply(&mut bench, batch("decode", 3, 1), call);
         assert!(bench.scheduler.requests.is_empty() || bench.scheduler.stopped);
         outputs.try_iter().collect::<Vec<Output>>()
     };
@@ -461,7 +463,7 @@ fn a_failed_call_ends_its_request_by_its_class() {
             [
                 (ID, Event::Error { message }),
                 (ID, Event::Finished { reason: FinishReason::Error, .. }),
-            ] if message == "call 7.0 (Decode) failed: compute_error"
+            ] if message == "call 7.0 (decode) failed: compute_error"
         )
     ));
 
@@ -489,8 +491,8 @@ fn a_failed_call_ends_its_request_by_its_class() {
 #[test]
 fn an_output_of_other_calls_than_its_batch_stops_the_scheduler() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
-    schedule(&mut bench, Phase::Decode, 1, 1);
+    running(&mut bench, &["prefill", "decode"]);
+    schedule(&mut bench, "decode", 1, 1);
     let output = BatchOutput {
         calls: Vec::new(),
         timing: TimingCounters::default(),
@@ -498,7 +500,7 @@ fn an_output_of_other_calls_than_its_batch_stops_the_scheduler() {
     };
     bench
         .scheduler
-        .update(batch(Phase::Decode, 3, 1), Ok(output));
+        .update(batch("decode", 3, 1), Ok(output));
     assert!(
         outputs
             .try_iter()
@@ -513,12 +515,12 @@ fn an_output_of_other_calls_than_its_batch_stops_the_scheduler() {
 fn stop_strings_hold_the_finish_for_the_decoder() {
     let finish = || {
         let (mut bench, outputs) = scheduler();
-        running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+        running(&mut bench, &["prefill", "decode"]);
         input(&mut bench).stop_strings = vec!["end".to_owned()];
-        schedule(&mut bench, Phase::Decode, 1, 1);
-        apply(&mut bench, batch(Phase::Decode, 3, 1), output(&[7]));
-        schedule(&mut bench, Phase::Decode, 1, 1);
-        apply(&mut bench, batch(Phase::Decode, 4, 1), output(&[EOS]));
+        schedule(&mut bench, "decode", 1, 1);
+        apply(&mut bench, batch("decode", 3, 1), output(&[7]));
+        schedule(&mut bench, "decode", 1, 1);
+        apply(&mut bench, batch("decode", 4, 1), output(&[EOS]));
         assert!(matches!(
             events(&outputs)[..],
             [Event::TextToken { id: 7, .. }]
@@ -572,8 +574,8 @@ fn a_cancel_ends_a_request_at_once() {
     assert!(bench.scheduler.requests.is_empty() && bench.scheduler.waiting.is_empty());
 
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
-    schedule(&mut bench, Phase::Decode, 1, 1);
+    running(&mut bench, &["prefill", "decode"]);
+    schedule(&mut bench, "decode", 1, 1);
     bench.scheduler.cancel(ID, FinishReason::Aborted);
     assert!(matches!(
         events(&outputs)[..],
@@ -583,7 +585,7 @@ fn a_cancel_ends_a_request_at_once() {
         }]
     ));
     assert!(bench.stamps().is_empty());
-    apply(&mut bench, batch(Phase::Decode, 3, 1), output(&[7]));
+    apply(&mut bench, batch("decode", 3, 1), output(&[7]));
     assert!(events(&outputs).is_empty());
     assert_eq!(bench.stamps(), [(A, detach(OWNER_A))]);
 }
@@ -599,8 +601,8 @@ fn a_full_returns_an_admission_to_the_queue_detached() {
     scheduler.waiting.push_back(ID);
     let request = scheduler.requests.get_mut(&ID).unwrap();
     request.pending = 2;
-    request.placement[Phase::Prefill.index()] = Some(A);
-    request.placement[Phase::Decode.index()] = Some(B);
+    request.placement.insert("prefill".to_owned(), A);
+    request.placement.insert("decode".to_owned(), B);
     scheduler.groups[0].occupancy.set_requests(1);
     scheduler.groups[1].occupancy.set_requests(1);
     for (owner, group) in [(OWNER_A, A), (OWNER_B, B)] {
@@ -628,7 +630,7 @@ fn a_full_returns_an_admission_to_the_queue_detached() {
     let request = &scheduler.requests[&ID];
     assert_eq!(request.status, RequestStatus::Waiting);
     assert!(request.queued && request.attachments.is_empty() && request.pending == 0);
-    assert!(request.placement.iter().all(Option::is_none));
+    assert!(request.placement.is_empty());
     assert_eq!(scheduler.waiting, [ID]);
     assert!(scheduler.owners.is_empty());
     assert_eq!(scheduler.groups[0].occupancy.requests(), 0);
@@ -721,7 +723,7 @@ fn a_request_that_transfers_lends_its_blocks_and_ends_with_the_lend() {
 #[test]
 fn a_failed_scheduler_tells_the_engine_before_its_requests_leave_as_migratable() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Decode]);
+    running(&mut bench, &["decode"]);
 
     bench.scheduler.fail(super::super::Error::Executor(
         "a worker was lost".to_owned(),
@@ -754,7 +756,7 @@ fn a_failed_scheduler_tells_the_engine_before_its_requests_leave_as_migratable()
 /// Request 1, which transfers, prefilled on group A: its prompt's one chunk returned its first
 /// token.
 fn prefilled(bench: &mut Bench) {
-    running(bench, &[Phase::Prefill, Phase::Decode]);
+    running(bench, &["prefill", "decode"]);
     input(bench).transfer = true;
     bench
         .scheduler
@@ -763,8 +765,8 @@ fn prefilled(bench: &mut Bench) {
         .unwrap()
         .num_computed_tokens = 0;
 
-    schedule(bench, Phase::Prefill, 1, 3);
-    apply(bench, batch(Phase::Prefill, 0, 3), output(&[7]));
+    schedule(bench, "prefill", 1, 3);
+    apply(bench, batch("prefill", 0, 3), output(&[7]));
 }
 
 /// Group A's workers return request 1's `Lend`, stamped.
@@ -780,7 +782,7 @@ fn stamp_lend(bench: &mut Bench, lease: u64) {
 #[test]
 fn an_allocate_that_found_no_room_leaves_its_class_short() {
     let (mut bench, _outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+    running(&mut bench, &["prefill", "decode"]);
     let blocks = &mut bench.scheduler.requests.get_mut(&ID).unwrap().blocks[0];
     blocks.end = 2;
     blocks.asked = 3;
@@ -925,7 +927,7 @@ fn a_drain_responds_to_the_bounds_it_ends() {
 #[test]
 fn consumed_events_return_their_credit() {
     let (mut bench, _outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+    running(&mut bench, &["prefill", "decode"]);
     bench.scheduler.requests.get_mut(&ID).unwrap().event_credit = 60;
     bench.scheduler.send(
         ID,
@@ -941,21 +943,21 @@ fn consumed_events_return_their_credit() {
     assert_eq!(bench.scheduler.requests[&ID].event_credit, 64);
 }
 
-/// Outputs of one phase are counted in the order their calls were scheduled, those that
+/// Outputs of one function are counted in the order their calls were scheduled, those that
 /// returned ahead of an earlier call once it returned.
 #[test]
 fn outputs_are_counted_in_call_order() {
     let (mut bench, _outputs) = scheduler();
     bench.attach(&[]);
     let request = bench.scheduler.requests.get_mut(&ID).unwrap();
-    super::complete(request, Phase::VideoEncode, 1);
-    super::complete(request, Phase::VideoEncode, 2);
-    assert_eq!(request.completed[Phase::VideoEncode.index()], 0);
-    super::complete(request, Phase::VideoEncode, 0);
-    assert_eq!(request.completed[Phase::VideoEncode.index()], 3);
+    super::complete(request, "encode_image", 1);
+    super::complete(request, "encode_image", 2);
+    assert_eq!(request.completed.get("encode_image").copied().unwrap_or(0), 0);
+    super::complete(request, "encode_image", 0);
+    assert_eq!(request.completed.get("encode_image").copied(), Some(3));
     assert!(request.early.is_empty());
-    super::complete(request, Phase::VideoEncode, 1);
-    assert_eq!(request.completed[Phase::VideoEncode.index()], 3);
+    super::complete(request, "encode_image", 1);
+    assert_eq!(request.completed.get("encode_image").copied(), Some(3));
 }
 
 /// A block a request's `Commit` left private to it, responded to with `Duplicate`, was never counted as
@@ -964,7 +966,7 @@ fn outputs_are_counted_in_call_order() {
 #[test]
 fn a_duplicate_is_given_up_without_unpinning_the_cached_block() {
     let (mut bench, _outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+    running(&mut bench, &["prefill", "decode"]);
     // Another request of the scheduler holds the block cached under key 1 in group A.
     let key = super::super::tests::key(1);
     let cached = Cached {
@@ -1015,10 +1017,10 @@ fn a_duplicate_is_given_up_without_unpinning_the_cached_block() {
 #[test]
 fn a_stop_token_ends_the_request_unpublished() {
     let (mut bench, outputs) = scheduler();
-    running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+    running(&mut bench, &["prefill", "decode"]);
     input(&mut bench).stop_token_ids = vec![9];
-    schedule(&mut bench, Phase::Decode, 1, 1);
-    apply(&mut bench, batch(Phase::Decode, 3, 1), output(&[9]));
+    schedule(&mut bench, "decode", 1, 1);
+    apply(&mut bench, batch("decode", 3, 1), output(&[9]));
     assert!(matches!(
         events(&outputs)[..],
         [Event::Finished {

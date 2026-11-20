@@ -19,7 +19,7 @@ use super::{
     COUNT_PERIOD, Counters, Error, Fault, Job, MODEL_FORWARD, Reshape, Result, Sequences, Started,
     admitted, alone, empty, forwards,
 };
-use crate::batch::{Batch, BatchOutput, Phase};
+use crate::batch::{Batch, BatchOutput};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::profiling;
 use crate::runner::buckets::Bucket;
@@ -394,7 +394,7 @@ impl Thread {
                 copies,
                 queued,
             } => {
-                let index = self.runner_of(batch.phase)?;
+                let index = self.runner_of(&batch.function)?;
                 let output = self.runners[index].execute(&batch, &self.tables);
                 Ok(ControlFlow::Break(
                     self.ended(&batch, sequence, output, copies, queued)?,
@@ -483,11 +483,11 @@ impl Thread {
     /// their `Finish { ok: false }` ([`Thread::failed`]).
     fn execute(
         &mut self,
-        batch: Box<Batch>,
+        batch: Arc<Batch>,
         sequence: Option<u64>,
         queued: Duration,
     ) -> Result<ControlFlow<(BatchOutput, Vec<Request>), Job>> {
-        let index = self.runner_of(batch.phase)?;
+        let index = self.runner_of(&batch.function)?;
         let step = batch.id.0;
         let queued = (queued, Instant::now());
 
@@ -628,7 +628,7 @@ impl Thread {
         if !batch.media.is_empty() {
             tracing::info!(
                 device = ?self.device,
-                phase = ?batch.phase,
+                function = %batch.function,
                 batch = batch.id.0,
                 queued_ms = queued.as_millis() as u64,
                 total_ms = started.elapsed().as_millis() as u64,
@@ -700,15 +700,22 @@ impl Thread {
         }
     }
 
-    /// Hands every runner the tables' changes since the last batch, each change once.
+    /// Hands every runner the tables' changes since the last batch, each change once, and
+    /// applies V1 read-only/read-write VMM protection transitions for published/private blocks.
     fn write_tables(&mut self) -> Result<()> {
         let changes = self.tables.take_changes();
-        if changes.is_empty() {
+        let protections = self.tables.take_protections();
+        if changes.is_empty() && protections.is_empty() {
             return Ok(());
         }
 
         for runner in &mut self.runners {
-            runner.write_tables(&changes)?;
+            if !protections.is_empty() {
+                runner.protect_blocks(&protections)?;
+            }
+            if !changes.is_empty() {
+                runner.write_tables(&changes)?;
+            }
         }
         Ok(())
     }
@@ -805,7 +812,7 @@ impl Thread {
     /// serving one for that probe (`Graphs::agreement`). The paired forwards are counted
     /// ([`Worker::paired`]).
     fn shadow(&mut self, batch: &Batch) -> Result<()> {
-        let index = self.runner_of(batch.phase)?;
+        let index = self.runner_of(&batch.function)?;
         if !self.kernels.contains_key(&batch.kernels) {
             return Err(Error::Invariant(format!(
                 "shadow batch {} names generation {}, which this worker does not hold",
@@ -976,17 +983,17 @@ impl Thread {
             }
         }
 
-        // The batches of the phases the shapes serve reach the worker from the switch on, beside
+        // The batches of the functions the shapes serve reach the worker from the switch on, beside
         // those of the shapes that serve until then.
-        let mut phases = self.queue.phases();
+        let mut functions = self.queue.functions();
         for runner in &self.runners {
-            for phase in runner.reshaped_phases() {
-                if !phases.contains(phase) {
-                    phases.push(*phase);
+            for function in runner.reshaped_functions() {
+                if !functions.contains(function) {
+                    functions.push(function.clone());
                 }
             }
         }
-        self.queue.set_phases(phases);
+        self.queue.set_functions(functions);
 
         // The update's evidence starts empty.
         self.compared =
@@ -1051,7 +1058,10 @@ impl Thread {
             let graphs = runner.graphs();
             let sent = order
                 .into_iter()
-                .map(|bucket| ((index, bucket), graphs.launch_table(&bucket)))
+                .map(|bucket| {
+                    let table = graphs.launch_table(&bucket);
+                    ((index, bucket), table)
+                })
                 .collect();
             return Ok((sent, None));
         }
@@ -1085,7 +1095,7 @@ impl Thread {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cancelled.insert(number, Arc::clone(&cancelled));
         self.readiness
-            .begin(number, buckets.iter().map(|(key, _)| *key).collect());
+            .begin(number, buckets.iter().map(|(key, _)| key.clone()).collect());
 
         self.capturer.submit(Work {
             kernels,
@@ -1101,7 +1111,7 @@ impl Thread {
     /// bucket ready. A failed capture fails the generation's readiness; a result of a
     /// generation rolled back meanwhile is dropped.
     fn captured(&mut self, number: u64, key: Key, result: Result<Option<Graph>>) -> Result<()> {
-        let (index, bucket) = key;
+        let (index, bucket) = key.clone();
         let rolled_back = self
             .cancelled
             .get(&number)
@@ -1149,7 +1159,7 @@ impl Thread {
             let buckets: Vec<Bucket> = keys
                 .iter()
                 .filter(|(of, _)| *of == index)
-                .map(|(_, bucket)| *bucket)
+                .map(|(_, bucket)| bucket.clone())
                 .collect();
             if !buckets.is_empty() {
                 runner.graphs().switch_buckets(number, &buckets)?;
@@ -1204,15 +1214,15 @@ impl Thread {
             self.cancelled.retain(|held, _| *held > number);
             self.readiness.forget(number);
         }
-        self.queue.set_phases(self.served_phases());
+        self.queue.set_functions(self.served_functions());
         committed
     }
 
-    /// The phases the runners' serving shapes serve, in the runners' order.
-    fn served_phases(&self) -> Vec<Phase> {
+    /// The function names the runners' serving shapes serve, in the runners' order.
+    fn served_functions(&self) -> Vec<String> {
         self.runners
             .iter()
-            .flat_map(|runner| runner.phases().iter().copied())
+            .flat_map(|runner| runner.functions().iter().cloned())
             .collect()
     }
 
@@ -1274,7 +1284,7 @@ impl Thread {
             self.publish_uncompared();
             self.readiness.forget(number);
         }
-        self.queue.set_phases(self.served_phases());
+        self.queue.set_functions(self.served_functions());
         rolled_back
     }
 
@@ -1342,13 +1352,15 @@ impl Thread {
         }
     }
 
-    /// The runner that serves `phase`.
-    fn runner_of(&self, phase: Phase) -> Result<usize> {
+    /// The runner that serves `function`.
+    fn runner_of(&self, function: &str) -> Result<usize> {
         self.runners
             .iter()
-            .position(|runner| runner.phases().contains(&phase))
+            .position(|runner| runner.functions().iter().any(|served| served == function))
             .ok_or_else(|| {
-                Error::Invariant(format!("no runner of this worker serves phase {phase:?}"))
+                Error::Invariant(format!(
+                    "no runner of this worker serves function {function:?}"
+                ))
             })
     }
 }

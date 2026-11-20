@@ -67,7 +67,6 @@
 //! | [`collective`], [`profiler`] | The model-facing forms of the device side's collectives and profiler ranges |
 
 pub mod capability;
-pub mod causal_lm;
 pub mod collective;
 pub mod config;
 pub mod diffusion;
@@ -75,7 +74,6 @@ pub mod error;
 pub mod family;
 pub mod functional;
 mod load;
-pub mod modules;
 pub mod profiler;
 pub mod vae;
 

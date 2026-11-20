@@ -61,7 +61,7 @@ pub struct Args {
 pub struct KvWrite;
 
 impl Op for KvWrite {
-    const NAME: &'static str = proto::module::operator::KV_WRITE;
+    const NAME: &'static str = "kv_write";
 
     type Args<'a> = Args;
 }
@@ -110,7 +110,7 @@ pub struct ScaledWriteArgs {
 pub struct KvWriteScaled;
 
 impl Op for KvWriteScaled {
-    const NAME: &'static str = proto::module::operator::KV_WRITE_SCALED;
+    const NAME: &'static str = "kv_write_scaled";
 
     type Args<'a> = ScaledWriteArgs;
 }

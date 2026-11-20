@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use ::storage::protocol::{ErrorKind, KvProgram, ProgramEvent, ProgramRecord, ProgramStart};
 use ::storage::{Client, Error};
 use uniserve::kv::Level;
-use uniserve::kv::{Found, Handoff, Path, Tier, Transport};
+use uniserve::kv::{Found, Handoff, Path, Medium, Transport};
 
 use crate::PATIENCE;
 use crate::server::{Running, head};
@@ -82,7 +82,7 @@ fn handoff(host: u32, transports: Vec<Transport>) -> Handoff {
         pages: 3,
         tail: 8,
         found: vec![Found {
-            tier: Tier::Host,
+            tier: Medium::Host,
             pages: host,
         }],
         local: false,
@@ -140,7 +140,7 @@ fn a_kv_program_chooses_each_handoff_path_and_its_state_passes_to_its_replacemen
     for _ in 0..2 {
         assert_eq!(
             head.handoff_path(handoff(3, nixl.clone())).unwrap(),
-            Path::Pull(Tier::Host)
+            Path::Pull(Medium::Host)
         );
     }
     assert_eq!(
@@ -336,11 +336,11 @@ fn a_kv_policy_module_runs_both_hooks_and_persists_state_through_registry() {
         tail: 10,
         found: vec![
             Found {
-                tier: Tier::Store,
+                tier: Medium::Store,
                 pages: 4,
             },
             Found {
-                tier: Tier::Host,
+                tier: Medium::Host,
                 pages: 4,
             },
         ],
@@ -348,7 +348,7 @@ fn a_kv_policy_module_runs_both_hooks_and_persists_state_through_registry() {
         transports: vec![Transport::Mooncake],
     };
     let path: Path = kv.call("KvPolicy", "kv", 1, &(&handoff,)).unwrap();
-    assert_eq!(path, Path::Pull(Tier::Host));
+    assert_eq!(path, Path::Pull(Medium::Host));
 
     handoff.found.clear();
     let path: Path = kv.call("KvPolicy", "kv", 1, &(&handoff,)).unwrap();
@@ -361,7 +361,7 @@ fn a_kv_policy_module_runs_both_hooks_and_persists_state_through_registry() {
             nodes: vec![Node {
                 name: "gb200-a".into(),
                 tiers: vec![Holding {
-                    tier: Tier::Device,
+                    tier: Medium::Device,
                     keys: keys.clone(),
                     capacity: 6,
                 }],
@@ -372,11 +372,11 @@ fn a_kv_policy_module_runs_both_hooks_and_persists_state_through_registry() {
     let moves: Vec<Move> = kv.call("KvPolicy", "kv", 2, &(&tiering,)).unwrap();
     let device = Location {
         node: 0,
-        tier: Tier::Device,
+        tier: Medium::Device,
     };
     let host = Location {
         node: 0,
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     assert_eq!(
         moves,

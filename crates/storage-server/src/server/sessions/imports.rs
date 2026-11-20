@@ -265,7 +265,7 @@ impl Sessions {
                     from_ranks,
                     &to_ranks,
                     &resharded,
-                    work.transport,
+                    storage::runtime::transport_from_code(work.transport),
                 )?);
             }
             for (_, source, destination) in whole {
@@ -274,7 +274,7 @@ impl Sessions {
                     &to_ranks,
                     source,
                     destination,
-                    work.transport,
+                    storage::runtime::transport_from_code(work.transport),
                 )?);
             }
         }
@@ -293,7 +293,7 @@ impl Sessions {
                 host(&span.destination)
             };
             let mut here = Here::Neither;
-            let transport = work.transport;
+            let transport = storage::runtime::transport_from_code(work.transport);
             let mut name = |region: Region, destination: bool| match region {
                 // The host that runs the span reaches its own region as its own.
                 Region::Remote {

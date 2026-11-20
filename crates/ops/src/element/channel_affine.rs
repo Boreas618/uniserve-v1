@@ -32,7 +32,7 @@ pub struct Args {
 pub struct ChannelAffine;
 
 impl Op for ChannelAffine {
-    const NAME: &'static str = proto::module::operator::CHANNEL_AFFINE;
+    const NAME: &'static str = "channel_affine";
 
     type Args<'a> = Args;
 }

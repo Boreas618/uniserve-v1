@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use proto::request::RequestId;
 use storage::Key;
-use storage::runtime::{self, Cause, Completion, GroupId, OwnerId, Tier};
+use storage::runtime::{self, Cause, Completion, GroupId, OwnerId, Medium};
 
 use crate::batch::Batch;
 
@@ -109,6 +109,9 @@ impl Scheduler {
 
     /// Hands `request` to the executor for the stamps of the workers of `groups` and keeps it in
     /// `stamping` until each has returned it; with no group it is held at once, with no stamp.
+    ///
+    /// Stamps are buffered per group in `pending_stamps` and flushed in one `Executor::stamp`
+    /// call per group before any subsequent `map`, `submit`, `post`, or end of `apply`.
     fn hand(&mut self, request: runtime::Request, groups: Vec<GroupId>) {
         if groups.is_empty() {
             self.held.push(request);
@@ -117,11 +120,35 @@ impl Scheduler {
 
         let key = self.next_submission;
         self.next_submission += 1;
-        for &group in &groups {
-            self.executor.stamp(group, vec![request.clone()]);
+        if self.batch_stamps {
+            for &group in &groups {
+                if let Some((_, queued)) = self
+                    .pending_stamps
+                    .iter_mut()
+                    .find(|(existing, _)| *existing == group)
+                {
+                    queued.push(request.clone());
+                } else {
+                    self.pending_stamps.push((group, vec![request.clone()]));
+                }
+            }
+        } else {
+            for &group in &groups {
+                self.executor.stamp(group, vec![request.clone()]);
+            }
         }
         let count = u8::try_from(groups.len()).unwrap_or(u8::MAX);
         self.stamping.insert(key, (request, count, Vec::new()));
+    }
+
+    /// Flushes all buffered stamp requests to the executor, one `Executor::stamp` call per group.
+    pub(super) fn flush_stamps(&mut self) {
+        if self.pending_stamps.is_empty() {
+            return;
+        }
+        for (group, requests) in std::mem::take(&mut self.pending_stamps) {
+            self.executor.stamp(group, requests);
+        }
     }
 
     /// Raises the count of a held or waiting `Allocate` that `request` continues: the same
@@ -214,12 +241,8 @@ impl Scheduler {
                 .stamping
                 .iter()
                 .filter(|(_, (waiting, _, _))| {
-                    let mut waiting = waiting.clone();
-                    let gathered = stamps_of(&mut waiting)
-                        .map(std::mem::take)
-                        .unwrap_or_default();
-                    waiting == request
-                        && !gathered
+                    same_request_ignoring_stamps(waiting, &request)
+                        && !stamps_slice(waiting)
                             .iter()
                             .any(|(group, _)| stamps.iter().any(|(stamp, _)| stamp == group))
                 })
@@ -379,7 +402,8 @@ impl Scheduler {
             .next_completion(&mut record)
             .map_err(storage_error)?
         {
-            let (id, completion) = Completion::decode(&record).map_err(storage_error)?;
+            let (id, completion) =
+                Completion::decode(&record).map_err(|e| Error::Storage(e.to_string()))?;
             let (owner, request, bytes) = self.outstanding.remove(&id.0).ok_or_else(|| {
                 Error::Storage(format!(
                     "a completion responds to request {}, which is not outstanding",
@@ -500,6 +524,7 @@ impl Scheduler {
             let bound = Instant::now() + self.config.copy_timeout(tokens);
             self.copies.insert(id.0, (*copier, bound));
         }
+        self.flush_stamps();
         self.executor.map(group, slot, id, request, completion);
     }
 
@@ -693,7 +718,7 @@ impl Scheduler {
                 runtime::Request::Commit { .. } => 1,
                 runtime::Request::Store {
                     keys,
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     ..
                 }
                 | runtime::Request::Prefetch { keys, .. } => keys.len(),
@@ -871,17 +896,12 @@ impl Scheduler {
                 .collect(),
             (_, Completion::Copy { group, .. }) => vec![(*group, self.slot_of(owner, *group))],
             (
-                runtime::Request::Allocate {
-                    owner, class, at, ..
-                }
-                | runtime::Request::Pin {
-                    owner, class, at, ..
-                },
+                runtime::Request::Allocate { owner, class, .. }
+                | runtime::Request::Pin { owner, class, .. },
                 Completion::Allocated { .. } | Completion::Pinned { .. },
             ) => self
                 .holders(*owner, Some(*class))
                 .into_iter()
-                .filter(|group| self.reads_where_written(*owner, (*class, *at), *group))
                 .map(|group| (group, self.slot_of(Some(*owner), group)))
                 .collect(),
             (runtime::Request::Replicate { owner, group, .. }, Completion::Replicated { .. }) => {
@@ -924,18 +944,8 @@ impl Scheduler {
     /// in the receiving regions of the group it copies into; and from its class's host region, a
     /// `Prefetch` a host block per key, which it brings the key into.
     pub(super) fn taken(&self, request: &runtime::Request) -> Vec<(usize, u32)> {
-        if let runtime::Request::Replicate {
-            owner,
-            at,
-            from,
-            group,
-            ..
-        } = *request
-        {
-            return self
-                .request_of(owner)
-                .map(|row| self.receiving(row, (at, group, from)))
-                .unwrap_or_default();
+        if matches!(request, runtime::Request::Replicate { .. }) {
+            return Vec::new();
         }
         // An import takes the blocks of every table it names.
         if let runtime::Request::Import { owner, tables, .. } = request {
@@ -1117,7 +1127,7 @@ impl Scheduler {
             }),
             runtime::Request::Store {
                 keys,
-                tier: Tier::Remote,
+                tier: Medium::Remote,
                 ..
             }
             | runtime::Request::Evict { keys } => Some(LIST + KEY.saturating_mul(keys.len())),
@@ -1150,22 +1160,7 @@ impl Scheduler {
                 .map(|tail| 4 + LIST + KEY * tail as usize),
             // The block's runs in the group's regions and receiving regions of the class, and a
             // key evicted per unit its receiving runs take.
-            runtime::Request::Replicate {
-                owner,
-                class,
-                at,
-                from,
-                group,
-                ..
-            } => self
-                .request_of(*owner)
-                .zip(self.group(*group))
-                .map(|(row, reader)| {
-                    let receiving = self.receiving(row, (*at, *group, *from));
-                    let runs = reader.regions(*class).len() + receiving.len();
-                    let evicted = receiving.iter().map(|(_, units)| *units as usize).sum();
-                    LIST + RUN.saturating_mul(runs) + LIST + KEY.saturating_mul(evicted)
-                }),
+            runtime::Request::Replicate { .. } => None,
             // Every cached block in the region's tail, which other queue pairs' blocks share.
             runtime::Request::List | runtime::Request::Tail { .. } => None,
         };
@@ -1195,14 +1190,8 @@ impl Scheduler {
         }
     }
 
-    /// The first round of request `id`'s admission ([`Kv::admission_requests`]); a video
-    /// request's crossings follow its placement.
+    /// The first round of request `id`'s admission ([`Kv::admission_requests`]).
     pub(super) fn admission_requests(&mut self, id: RequestId) -> Vec<runtime::Request> {
-        let crossings = match self.requests.get(&id) {
-            Some(request) if request.is_video() => Some(self.crossings_of(request)),
-            Some(_) => None,
-            None => return Vec::new(),
-        };
         let step = Step {
             groups: &self.groups,
             config: &self.config,
@@ -1212,9 +1201,6 @@ impl Scheduler {
         let Some(request) = self.requests.get_mut(&id) else {
             return Vec::new();
         };
-        if let Some(crossings) = crossings {
-            request.crossings = crossings;
-        }
         self.kv.admission_requests(request, &step)
     }
 
@@ -1268,56 +1254,23 @@ impl Scheduler {
     }
 
     /// Per region, the units the running requests still need to reach their next call and the
-    /// low watermark ([`Kv::admission_reserve`]), and the runs a video request's crossings not
-    /// asked yet take in their receiving regions.
+    /// low watermark ([`Kv::admission_reserve`]).
     pub(super) fn admission_reserve(&self) -> Vec<u32> {
         let running = || self.running.iter().filter_map(|id| self.requests.get(id));
-        let mut reserve = self.kv.admission_reserve(running(), &self.kv_step());
-        for request in running() {
-            for &(at, group, from, state) in &request.crossings {
-                if state.is_some() || !request.reads_result(at, &self.groups) {
-                    continue;
-                }
-                for (region, units) in self.receiving(request, (at, group, from)) {
-                    if let Some(reserved) = reserve.get_mut(region) {
-                        *reserved = reserved.saturating_add(units);
-                    }
-                }
-            }
-        }
-        reserve
+        self.kv.admission_reserve(running(), &self.kv_step())
     }
 
     /// Per region, the units the admission of `request` with a prefix hit of `hit` tokens
-    /// allocates ([`Kv::units_needed`]), and for a video request the runs its crossings take.
+    /// allocates ([`Kv::units_needed`]).
     pub(super) fn units_needed(&self, request: &Request, hit: u32) -> Vec<u32> {
-        let units = self
-            .kv
-            .units_needed(request, hit, &self.groups, &self.budget);
-        self.with_crossings(request, units)
+        self.kv
+            .units_needed(request, hit, &self.groups, &self.budget)
     }
 
     /// Per region, the units `request`'s admission holds when no other request holds any
-    /// ([`Kv::units_alone`]), and for a video request the runs its crossings take.
+    /// ([`Kv::units_alone`]).
     pub(super) fn units_alone(&self, request: &Request) -> Vec<u32> {
-        let units = self.kv.units_alone(request, &self.groups, &self.budget);
-        self.with_crossings(request, units)
-    }
-
-    /// `units` with the runs a video request's crossings take, each in every memory its reading
-    /// group reads its result in where the block has none.
-    fn with_crossings(&self, request: &Request, mut units: Vec<u32>) -> Vec<u32> {
-        if !request.is_video() {
-            return units;
-        }
-        for (at, group, from, _) in self.crossings_of(request) {
-            for (region, taken) in self.receiving(request, (at, group, from)) {
-                if let Some(units) = units.get_mut(region) {
-                    *units = units.saturating_add(taken);
-                }
-            }
-        }
-        units
+        self.kv.units_alone(request, &self.groups, &self.budget)
     }
 
     /// Submits the `Commit`s of the blocks the output of request `id`'s call in `batch`'s row
@@ -1399,7 +1352,7 @@ impl Scheduler {
     /// the number the buffer pool names it by.
     pub(super) fn device_regions(&self) -> Vec<(usize, u8)> {
         let used = self.kv.used().iter();
-        used.filter(|&&(_, index)| self.kv.on_tier(index, Tier::Device))
+        used.filter(|&&(_, index)| self.kv.on_tier(index, Medium::Device))
             .map(|&(number, index)| (index, number))
             .collect()
     }
@@ -1439,7 +1392,7 @@ impl Scheduler {
             .filter_map(|request| match request {
                 runtime::Request::Store {
                     keys,
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                     ..
                 } => Some(keys),
                 _ => None,
@@ -1494,65 +1447,6 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    /// Asks for each crossing of a running video request whose product its writer's call wrote
-    /// and which is not asked yet ([`Request::written`]), once per pass of the loop: a `Replicate`
-    /// for the result's owner on its writing group, read from the run its writer wrote, into the
-    /// group that reads it (SD §4.1). It is stamped by the executors of the groups that may hold
-    /// the result's entry (`Scheduler::submit`), after the `Commit` of a conditioning its text
-    /// encoding computed, which its output's application submitted. A request waiting for units
-    /// since a shortage asks once they show (`allocate_ahead`).
-    pub(super) fn cross(&mut self) {
-        let mut asks = Vec::new();
-        for id in &self.running {
-            let Some(request) = self.requests.get(id) else {
-                continue;
-            };
-            if request.status != RequestStatus::Running || self.short.contains_key(id) {
-                continue;
-            }
-            for (index, &(at, group, from, state)) in request.crossings.iter().enumerate() {
-                let due =
-                    request.reads_result(at, &self.groups) && request.written(at, &self.groups);
-                if state.is_some() || !due {
-                    continue;
-                }
-                let Some(&(phase, kind)) = request.declared(&self.groups).get(at as usize) else {
-                    continue;
-                };
-                let (Some(owner), Some(class)) = (
-                    request.owner_on(phase),
-                    self.kv.product_class(kind, &self.groups),
-                ) else {
-                    continue;
-                };
-                let replicate = runtime::Request::Replicate {
-                    owner,
-                    class,
-                    at,
-                    from,
-                    group,
-                    after: Vec::new(),
-                };
-                asks.push((*id, index, replicate));
-            }
-        }
-
-        for (id, index, replicate) in asks {
-            // The runs it takes are not available to the step's later requests.
-            for (region, units) in self.taken(&replicate) {
-                self.kv.take(region, units);
-            }
-            let crossing = self
-                .requests
-                .get_mut(&id)
-                .and_then(|row| row.crossings.get_mut(index));
-            if let Some(crossing) = crossing {
-                crossing.3 = Some(false);
-            }
-            self.submit(replicate);
-        }
-    }
-
     /// Whether what was on its way back to `region` (an index) at a request's shortage,
     /// `awaited` ([`Self::given_back`] then), is still on its way: a `Release`, a `Detach` or an
     /// `Evict` of the region not yet responded to, or a finished request that still holds units
@@ -1654,5 +1548,106 @@ impl Scheduler {
     pub(super) fn state_class(&self, request: &Request) -> Option<u8> {
         let (class, _, _) = kv::state_shape(request, &self.groups)?;
         u8::try_from(class).ok()
+    }
+}
+
+/// The stamps currently attached to `request`, or an empty slice for unstamped variants.
+fn stamps_slice(request: &runtime::Request) -> &[(GroupId, u64)] {
+    match request {
+        runtime::Request::Detach { after, .. }
+        | runtime::Request::Release { after, .. }
+        | runtime::Request::Commit { after, .. }
+        | runtime::Request::Lend { after, .. }
+        | runtime::Request::Replicate { after, .. }
+        | runtime::Request::Finish { after, .. } => after,
+        _ => &[],
+    }
+}
+
+/// Compares two buffer-pool requests while ignoring their `after` stamp vectors, avoiding cloning
+/// every entry in `Scheduler::stamping` on each returned stamp.
+fn same_request_ignoring_stamps(lhs: &runtime::Request, rhs: &runtime::Request) -> bool {
+    match (lhs, rhs) {
+        (
+            runtime::Request::Detach { owner: a, .. },
+            runtime::Request::Detach { owner: b, .. },
+        ) => a == b,
+        (
+            runtime::Request::Release {
+                owner: a_o,
+                class: a_c,
+                at: a_at,
+                count: a_n,
+                ..
+            },
+            runtime::Request::Release {
+                owner: b_o,
+                class: b_c,
+                at: b_at,
+                count: b_n,
+                ..
+            },
+        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_n == b_n,
+        (
+            runtime::Request::Commit {
+                owner: a_o,
+                class: a_c,
+                at: a_at,
+                key: a_k,
+                tokens: a_t,
+                ..
+            },
+            runtime::Request::Commit {
+                owner: b_o,
+                class: b_c,
+                at: b_at,
+                key: b_k,
+                tokens: b_t,
+                ..
+            },
+        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_k == b_k && a_t == b_t,
+        (
+            runtime::Request::Lend {
+                owner: a_o,
+                lease: a_l,
+                ..
+            },
+            runtime::Request::Lend {
+                owner: b_o,
+                lease: b_l,
+                ..
+            },
+        ) => a_o == b_o && a_l == b_l,
+        (
+            runtime::Request::Replicate {
+                owner: a_o,
+                class: a_c,
+                at: a_at,
+                from: a_f,
+                group: a_g,
+                ..
+            },
+            runtime::Request::Replicate {
+                owner: b_o,
+                class: b_c,
+                at: b_at,
+                from: b_f,
+                group: b_g,
+                ..
+            },
+        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_f == b_f && a_g == b_g,
+        (
+            runtime::Request::Finish {
+                copy: a_c,
+                ok: a_ok,
+                ..
+            },
+            runtime::Request::Finish {
+                copy: b_c,
+                ok: b_ok,
+                ..
+            },
+        ) => a_c == b_c && a_ok == b_ok,
+        _ => lhs == rhs,
     }
 }

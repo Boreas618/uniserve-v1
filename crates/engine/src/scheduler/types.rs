@@ -1,6 +1,7 @@
 //! Shared scheduler protocol types, executor trait, error/message/output enums, step budget,
 //! clock conversion, buffer-pool request overlap helpers, and doorbell relay.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -14,14 +15,13 @@ use proto::request::{Event, FinishReason, MigrationCause, RequestId};
 use storage::QueuePair;
 use storage::runtime::{self, GroupId, OwnerId};
 
-use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Phase};
+use crate::batch::{Batch, BatchId, BatchOutput, Capacity};
 
 /// The tracing target of each step's trace line (`schedule.rs`, `mod.rs`).
 pub(super) const STEPS: &str = "engine::scheduler::steps";
 
-/// The phases of a token sequence whose workers must state a longest sequence.
-pub(super) const SEQUENCE_PHASES: [Phase; 4] =
-    [Phase::Prefill, Phase::Decode, Phase::Verify, Phase::Refill];
+/// The function names of a token sequence whose workers must state a longest sequence.
+pub(super) const SEQUENCE_FUNCTIONS: [&str; 4] = ["prefill", "decode", "verify", "refill"];
 
 /// The executor of a scheduler's worker groups, as the scheduler drives it (BP §9 and §17, A1
 /// to A4).
@@ -247,10 +247,10 @@ pub struct GraphLimits {
     pub config: SchedulerConfig,
     /// The shapes each group's workers captured, which replace its capacity's.
     pub buckets: Vec<(GroupId, Vec<crate::batch::Shape>)>,
-    /// The phases each group's workers serve under the generation (`Capacity::phases`, bit
-    /// `Phase::index` per phase), which replace its capacity's: a generation of drafts serves
-    /// verifications where one of none serves decodes.
-    pub phases: Vec<(GroupId, u32)>,
+    /// The functions each group's workers serve under the generation (`Capacity::functions`),
+    /// which replace its capacity's: a generation of drafts serves `"verify"` where one of none
+    /// serves `"decode"`.
+    pub functions: Vec<(GroupId, BTreeMap<String, u32>)>,
     /// The most likely tokens a request may ask for at a position (`max_logprobs`).
     pub max_logprobs: u32,
 }
@@ -630,7 +630,7 @@ pub fn ceilings<'a>(capacities: impl IntoIterator<Item = &'a Capacity>) -> Ceili
 
     let tokens = buckets
         .iter()
-        .filter(|shape| shape.variant.stage() == crate::batch::Stage::Prefill)
+        .filter(|shape| shape.is_prefill())
         .map(|shape| shape.tokens)
         .max()
         .unwrap_or(u32::MAX);

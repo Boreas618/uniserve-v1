@@ -79,7 +79,7 @@ pub struct ActAndMulArgs {
 pub struct ActAndMul;
 
 impl Op for ActAndMul {
-    const NAME: &'static str = proto::module::operator::ACT_AND_MUL;
+    const NAME: &'static str = "act_and_mul";
 
     type Args<'a> = ActAndMulArgs;
 }
@@ -103,7 +103,7 @@ pub struct ValueFirstSwigluArgs {
 pub struct ValueFirstSwiglu;
 
 impl Op for ValueFirstSwiglu {
-    const NAME: &'static str = proto::module::operator::VALUE_FIRST_SWIGLU;
+    const NAME: &'static str = "value_first_swiglu";
 
     type Args<'a> = ValueFirstSwigluArgs;
 }
@@ -131,7 +131,7 @@ pub struct SwigluArgs {
 pub struct Swiglu;
 
 impl Op for Swiglu {
-    const NAME: &'static str = proto::module::operator::SWIGLU;
+    const NAME: &'static str = "swiglu";
 
     type Args<'a> = SwigluArgs;
 }

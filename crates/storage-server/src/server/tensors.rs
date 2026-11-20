@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use ::storage::protocol::{
-    Access, Allocation, Claim, Claimant, ErrorKind, HostStorage, Item, Key, Location, Mode, Quota,
+    Allocation, Claim, Claimant, ErrorKind, HostStorage, Item, Key, Location, Mode, Sharing, Quota,
     Response, Scope, StorageRecord, TensorRecord, Tensors, Usage,
 };
 
@@ -453,7 +453,7 @@ impl Server {
             .tensors
             .iter_mut()
             .filter(|((key, _), tensor)| {
-                tensor.access == Access::Exclusive && !cache_keys.contains(key)
+                tensor.access == Sharing::Private && !cache_keys.contains(key)
             })
             .filter_map(|(key, tensor)| {
                 tensor.retainers.retain(|retainer| {
@@ -624,13 +624,13 @@ impl Server {
                 continue;
             };
             match (tensor.access, mode) {
-                (Access::Exclusive, Mode::Read) => {
+                (Sharing::Private, Mode::Read) => {
                     return Err(invalid(&format!(
                         "{} is exclusive and is taken for writing or in standby",
                         tensor.name
                     )));
                 }
-                (Access::Exclusive, Mode::Write) => {
+                (Sharing::Private, Mode::Write) => {
                     victims.extend(self.writer_out(holder, tensor.writer.as_ref())?);
                 }
                 // A buffer pool region's storage records no writer: every
@@ -656,7 +656,7 @@ impl Server {
                 continue;
             };
             let key = &id.0;
-            if tensor.access == Access::Exclusive {
+            if tensor.access == Sharing::Private {
                 match mode {
                     Mode::Write => tensor.writer = Some(holder.clone()),
                     Mode::Standby => {
@@ -716,7 +716,7 @@ impl Server {
                 dtype: "uint8".into(),
                 shape: vec![bytes],
                 strides: vec![1],
-                access: Access::Exclusive,
+                access: Sharing::Private,
             }],
             &[StorageRecord {
                 location: at,
@@ -756,7 +756,7 @@ impl Server {
             // the put only adds the caller's scope to it. Exclusive tensors
             // are created once.
             if let Some(existing) = self.tensors.get(&(tensor.key, storage.location))
-                && (existing.access, tensor.access) != (Access::ReadOnly, Access::ReadOnly)
+                && (existing.access, tensor.access) != (Sharing::Shared, Sharing::Shared)
             {
                 return Err(invalid(&format!("{} is already retained", tensor.name)));
             }
@@ -814,7 +814,7 @@ impl Server {
                 // they map.
                 let storage = ids[tensor.storage as usize];
                 let previous = std::mem::replace(&mut existing.storage, storage);
-                let exclusive = existing.access == Access::Exclusive;
+                let exclusive = existing.access == Sharing::Private;
                 existing.publisher = (holder.scope.deployment.clone(), holder.epoch);
                 existing.name.clone_from(&tensor.name);
                 existing.offset = tensor.offset;
@@ -838,7 +838,7 @@ impl Server {
             let storage = ids[tensor.storage as usize];
             if let Some(entry) = self.storages.get_mut(&storage) {
                 entry.tensors += 1;
-                if tensor.access == Access::Exclusive {
+                if tensor.access == Sharing::Private {
                     entry.exclusive_tensors += 1;
                 }
             }
@@ -854,7 +854,7 @@ impl Server {
                     access: tensor.access,
                     retainers: BTreeSet::from([holder.retainer()]),
                     publisher: (holder.scope.deployment.clone(), holder.epoch),
-                    writer: (tensor.access == Access::Exclusive).then(|| holder.clone()),
+                    writer: (tensor.access == Sharing::Private).then(|| holder.clone()),
                     standby: Vec::new(),
                 },
             );
@@ -1015,7 +1015,7 @@ impl Server {
         };
         let empty = self.storages.get_mut(&tensor.storage).is_some_and(|entry| {
             entry.tensors -= 1;
-            if tensor.access == Access::Exclusive {
+            if tensor.access == Sharing::Private {
                 entry.exclusive_tensors -= 1;
             }
             entry.tensors == 0

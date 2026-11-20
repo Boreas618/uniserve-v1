@@ -2,21 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use nn::Split;
-use nn::family::{ExpertOrder, Family, Model, SequenceSplit, TextPlacement, VideoCheckpoint};
+use nn::family::{ExpertOrder, Family, SequenceSplit, TextPlacement};
 use platform::DeviceId;
 use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
-use uniserve::video::Pipeline;
 
 use crate::parallel::HostGroup;
 use crate::runner::buckets::Buckets;
-use crate::runner::causal_lm::experts::{JoinHook, Member};
-use crate::runner::model::TextModel;
-use crate::runner::thread_pool::ThreadPool;
+use crate::runner::step::experts::{JoinHook, Member};
 
 /// One rank's model runner: it loads the rank's model on its device, divides what the device's
 /// quota leaves among the rank's storages and builds the rank's runner. The ranks of a process
@@ -52,12 +49,6 @@ pub(crate) struct ModelRunner {
     /// The members of the expert union of this node's ranks, on a deployment whose experts are
     /// split; `None` outside a union.
     pub(super) union: Option<u32>,
-    /// The media pipeline the checkpoint serves, as its family declares it (`uniserve::video`),
-    /// checked once against the deployment's blocks; `None` for a text deployment.
-    pub(super) pipeline: Option<Arc<uniserve::video::Pipeline>>,
-    /// The condition rows the denoiser's layouts hold, resolved once against the checkpoint
-    /// (`ModelRunner::condition_capacity`); `None` for a text deployment.
-    pub(super) condition_rows: Option<u32>,
 }
 
 /// The buckets every rank of a deployment of `config` captures under the sizes of
@@ -155,14 +146,6 @@ impl ModelRunner {
         standby(&self.launch)
     }
 
-    /// The launch generation of the engine whose session this rank serves in.
-    pub(super) fn session_engine(&self) -> u64 {
-        self.launch
-            .world
-            .as_ref()
-            .map_or(self.launch.engine, |world| world.scheduler)
-    }
-
     /// This rank's model runner pointed at `target`'s checkpoint, drafts, and deployment module.
     pub(super) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {
         let mut model_runner = self.clone();
@@ -170,13 +153,6 @@ impl ModelRunner {
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
         config.speculative.num_draft_tokens = target.drafts;
         config.package.clone_from(&target.package);
-        if model_runner.is_video()
-            && let Some(package) = &target.package
-            && let Some(family) =
-                crate::package::pipeline::family(package, model_runner.checkpoint())?
-        {
-            model_runner.family = family;
-        }
         Ok(model_runner)
     }
 
@@ -223,7 +199,7 @@ impl ModelRunner {
     pub(crate) fn union_member(
         &self,
         (device, multiprocessors): (DeviceId, u32),
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
         group: Arc<HostGroup>,
         join: JoinHook,
     ) -> Result<Option<Member>> {
@@ -245,7 +221,7 @@ impl ModelRunner {
     fn transport_shape(
         &self,
         (device, multiprocessors): (DeviceId, u32),
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
     ) -> Result<(ops::moe::exchange::TransportShape, ops::moe::exchange::Mode)> {
         let experts = model
             .experts()
@@ -278,7 +254,7 @@ impl ModelRunner {
     pub(crate) fn transport_bytes(
         &self,
         (device, multiprocessors): (DeviceId, u32),
-        model: &dyn TextModel,
+        model: &crate::package::PackageModel,
         kernels: &ops::Generation,
     ) -> Result<u64> {
         let (shape, mode) = self.transport_shape((device, multiprocessors), model)?;
@@ -343,16 +319,6 @@ impl ModelRunner {
         self.buckets.iter().len() as u64
     }
 
-    #[cfg(test)]
-    pub(super) fn bucket_bounds(&self) -> (u32, u32) {
-        self.buckets.bounds()
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_single_device(&self, device: DeviceId) -> bool {
-        self.devices.as_slice() == [device]
-    }
-
     /// Batches the rank's worker group keeps in flight: the group's `queue_depth`, which the
     /// rank-layout shorthand takes from `device_config.queue_depth`. A change of it reaches the
     /// schedulers at their next step (`proto::config::Tuning::queue_depths`).
@@ -395,25 +361,15 @@ impl ModelRunner {
             .collect()
     }
 
-    /// Whether this rank serves a media deployment: its family's model is a video pipeline.
-    pub(crate) fn is_video(&self) -> bool {
-        matches!(self.family.model, Model::Video(_))
-    }
-
-    /// The causal language model this rank's checkpoint holds, its weights reached through
-    /// `weights` in the order the model's load asks for them. An update runs the same code, so
-    /// what this function reads is exactly what a load of another checkpoint or another expert
-    /// order would, and a meta load responds to the same weights' element types and extents without
-    /// reading them. A media rank's pipeline is [`ModelRunner::load_video`]'s.
-    ///
-    /// # Errors
-    ///
-    /// The checkpoint's or the family's refusal, and a checkpoint of a media family.
+    /// The model this rank's checkpoint holds, its weights reached through `weights` in the
+    /// order the model's load asks for them. An update runs the same code, so what this function
+    /// reads is exactly what a load of another checkpoint or another expert order would, and a
+    /// meta load responds to the same weights' element types and extents without reading them.
     pub(crate) fn load_text(
         &self,
         weights: &dyn nn::RetainedWeights,
         experts: &ExpertOrder,
-    ) -> Result<Arc<dyn TextModel>> {
+    ) -> Result<Arc<crate::package::PackageModel>> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
         self.load_drafting(weights, experts, drafts)
     }
@@ -422,23 +378,18 @@ impl ModelRunner {
     /// with its drafter for drafts above zero, and its state sized by them
     /// ([`ModelRunner::text_placement`]). What a kernel generation of other drafts loads beside
     /// the serving model.
-    ///
-    /// # Errors
-    ///
-    /// As [`ModelRunner::load_text`].
     pub(crate) fn load_drafting(
         &self,
         weights: &dyn nn::RetainedWeights,
         experts: &ExpertOrder,
         drafts: u32,
-    ) -> Result<Arc<dyn TextModel>> {
-        if !matches!(self.family.model, Model::Text) {
-            bail!(
-                "{} is a media model, which a text rank does not load",
-                self.checkpoint().display()
-            );
-        }
-        let opened = nn::Checkpoint::open(self.checkpoint())?;
+    ) -> Result<Arc<crate::package::PackageModel>> {
+        let load_format = self.engine_config().load.format.as_str();
+        let opened = if load_format == "dummy" {
+            nn::Checkpoint::config_only(self.checkpoint())
+        } else {
+            nn::Checkpoint::open(self.checkpoint())?
+        };
 
         // The model the deployment's module or a built-in package registers for the
         // checkpoint's architecture (`specs/design.md` §3.4), opened at the rank's place in the
@@ -455,8 +406,12 @@ impl ModelRunner {
         if !crate::package::serves(module.as_ref(), &opened, &architecture)? {
             bail!("no model package registers a model for {architecture}");
         }
-        let loader = crate::package::loader(&opened, weights)?;
-        Ok(crate::package::load(
+        let loader = if load_format == "dummy" {
+            nn::WeightLoader::new(&opened, weights, None)
+        } else {
+            crate::package::loader(&opened, weights)?
+        };
+        Ok(crate::package::load_with_format(
             module.as_ref(),
             (&architecture, &self.family.request),
             (
@@ -466,6 +421,7 @@ impl ModelRunner {
             ),
             &loader,
             &crate::probes::module_functions(package),
+            load_format,
         )?)
     }
 
@@ -475,18 +431,7 @@ impl ModelRunner {
     /// a kernel generation of other drafts verifies over it in place.
     /// `None` for a checkpoint that carries no drafter, and for one whose drafter this rank's
     /// placement does not load, which no generation speculates with either.
-    ///
-    /// # Errors
-    ///
-    /// A checkpoint that cannot be read, or a media checkpoint.
     pub(crate) fn drafter_cache(&self) -> Result<Option<crate::memory::context::KeyValues>> {
-        if !matches!(self.family.model, Model::Text) {
-            bail!(
-                "{} is a media model, which keeps no draft cache",
-                self.checkpoint().display()
-            );
-        }
-
         // The placement of one draft states the drafter's layers as any count of drafts does; a
         // model that computes no draft function states none.
         let drafts = self.engine_config().speculative.num_draft_tokens.max(1);
@@ -503,12 +448,8 @@ impl ModelRunner {
     }
 
     /// The routed expert layers of this rank's checkpoint, by module path, each with the experts
-    /// its router names; none for a dense model, a media model or a checkpoint whose
-    /// configuration cannot be read.
+    /// its router names; none for a dense model or a checkpoint whose configuration cannot be read.
     pub(crate) fn expert_layers(&self) -> BTreeMap<String, u32> {
-        if !matches!(self.family.model, Model::Text) {
-            return BTreeMap::new();
-        }
         // The model over extents states its routed blocks as it routes them.
         self.load_drafting(&nn::MetaWeights::new(), &ExpertOrder::new(), 0)
             .map(|model| model.expert_layers())
@@ -527,20 +468,9 @@ impl ModelRunner {
     }
 }
 
-/// What the main process reads of a rank to run it: its thread pools and its devices' build
+/// What the main process reads of a rank to run it: its thread counts and its devices' build
 /// targets.
 impl ModelRunner {
-    /// The thread pool media host work runs on, one per process: [`ModelRunner::host_threads`]
-    /// threads holding [`ModelRunner::media_tasks`] tasks.
-    pub(crate) fn media_pool(&self) -> Result<ThreadPool> {
-        let threads = self.host_threads()?;
-        Ok(ThreadPool::new(
-            "media",
-            self.media_tasks()?,
-            threads.get(),
-        )?)
-    }
-
     /// The threads of the process's host work (`worker_config.host_threads`): the deployment's,
     /// or half the CPUs the process may run on, at least one, the other half left to its
     /// workers', schedulers' and communicators' threads. The CPUs are those its affinity mask
@@ -556,18 +486,6 @@ impl ModelRunner {
         let cpus = std::thread::available_parallelism()
             .context("reading the CPUs the process may run on for its host work")?;
         Ok(NonZeroUsize::new(cpus.get() / 2).unwrap_or(NonZeroUsize::MIN))
-    }
-
-    /// The tasks the process's media pool holds at once, the requests a host phase's stage holds
-    /// (`Capacity::rows`): each of its [`ModelRunner::host_threads`] threads with
-    /// `worker_config.host_queue_depth` tasks of room.
-    ///
-    /// # Errors
-    ///
-    /// As [`ModelRunner::host_threads`].
-    pub(crate) fn media_tasks(&self) -> Result<usize> {
-        let depth = self.engine_config().worker.host_queue_depth.get();
-        Ok(self.host_threads()?.get().saturating_mul(depth))
     }
 }
 
@@ -643,76 +561,15 @@ pub(crate) fn split(rank: usize, ranks: usize) -> (u64, u64) {
 
 impl ModelRunner {
     /// The checkpoint the deployment's family reads, which the model the executors compute opens
-    /// over: a causal model's shards, or a video pipeline composed from the deployment's sources
-    /// ([`Self::open_video_checkpoint`]).
-    ///
-    /// # Errors
-    ///
-    /// A checkpoint whose headers do not read, or sources that do not compose.
+    /// over.
     pub(crate) fn checkpoint_read(&self) -> Result<nn::Checkpoint> {
-        match self.family.model {
-            Model::Video(_) => Ok(self.open_video_checkpoint()?.0),
-            Model::Text => nn::Checkpoint::open(self.checkpoint())
-                .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display())),
+        if self.engine_config().load.format == "dummy" {
+            Ok(nn::Checkpoint::config_only(self.checkpoint()))
+        } else {
+            nn::Checkpoint::open(self.checkpoint()).with_context(|| {
+                format!("opening the checkpoint {}", self.checkpoint().display())
+            })
         }
-    }
-
-    /// This rank's video checkpoint as its family composes it from the deployment's sources (the
-    /// checkpoint the launch names, the base release it continues and the adapter fused into
-    /// it), with the family's reading of it under the epoch's precision policy.
-    ///
-    /// The launch carries the deployment's local paths, so each is a local source, whose files
-    /// are identified by their status.
-    pub(super) fn open_video_checkpoint(
-        &self,
-    ) -> Result<(nn::Checkpoint, Box<dyn VideoCheckpoint>)> {
-        let Model::Video(family) = &self.family.model else {
-            bail!("a causal language model holds no video pipeline");
-        };
-        let model = &self.engine_config().model;
-        let local = |path: &String| nn::Source::Local(PathBuf::from(path));
-        let sources = nn::Sources {
-            checkpoint: nn::Source::Local(self.checkpoint().to_path_buf()),
-            base: model.base.as_ref().map(local),
-            adapter: model.lora_path.as_ref().map(local),
-        };
-
-        family
-            .open(&sources, &model.quantization)
-            .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
-    }
-
-    /// The media pipeline the rank's checkpoint serves, as its family declares it (`uniserve::video`),
-    /// which [`ModelRunner::of`](super::ModelRunner::of) read and checked once.
-    ///
-    /// # Errors
-    ///
-    /// A rank of a text deployment, which serves no pipeline.
-    pub(crate) fn pipeline(&self) -> Result<&Pipeline> {
-        self.pipeline
-            .as_deref()
-            .context("a rank of a text deployment serves no media pipeline")
-    }
-
-    /// The deployment's configuration of this rank's worker group.
-    pub(super) fn worker_group(&self) -> Option<&WorkerGroupConfig> {
-        self.engine_config()
-            .parallel
-            .worker_groups
-            .iter()
-            .find(|group| group.id.0 == self.group)
-    }
-
-    /// This rank's position in its worker group.
-    ///
-    /// # Errors
-    ///
-    /// A rank the deployment's groups do not place.
-    pub(crate) fn position(&self) -> Result<usize> {
-        let groups = &self.engine_config().parallel.worker_groups;
-        WorkerGroupConfig::place_rank(groups, self.rank as usize)
-            .map(|(_, position)| position)
-            .with_context(|| format!("the deployment's worker groups place no rank {}", self.rank))
     }
 }
 

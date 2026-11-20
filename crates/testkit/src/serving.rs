@@ -115,7 +115,7 @@ impl Drop for StorageServer {
 }
 
 /// The launch of epoch 1's one main process, engine 1, serving the Qwen3-MoE fixture in BF16
-/// (`models::fixtures::qwen3_moe_bf16`) on one rank of one group of [`SLOTS`] request slots, on
+/// (`crate::fixtures::qwen3_moe_bf16`) on one rank of one group of [`SLOTS`] request slots, on
 /// the device the configuration defaults to: decode buckets of one and two rows, prefill buckets
 /// of up to 32 tokens.
 ///
@@ -124,7 +124,7 @@ impl Drop for StorageServer {
 /// Never: the slots and the bucket sizes are positive constants.
 #[expect(clippy::unwrap_used, reason = "constant slots and bucket sizes")]
 pub fn launch() -> EngineArgs {
-    let checkpoint = models::fixtures::qwen3_moe_bf16()
+    let checkpoint = crate::fixtures::qwen3_moe_bf16()
         .to_string_lossy()
         .into_owned();
     let group = WorkerGroupConfig::placed(

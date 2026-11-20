@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::base::{self, SpanField};
 use crate::interface;
+use crate::kernel::{Arg, Op};
 use crate::request::{Request, RequestId};
 use crate::schedule::{Batch, Queue};
+use crate::tensor::Tensor;
 use crate::time::{Duration, Instant};
 
 /// A probe. Every function is a probe point; a probe chooses the ones it attaches to and gets
@@ -161,5 +163,36 @@ impl Span {
     /// and with the code on trial; each of the two spans refers to the other.
     pub fn reference(&self) -> Option<Span> {
         crate::abi::decode(&base::span_field(self.id, SpanField::Reference)).ok()
+    }
+}
+
+/// A probe point on the device. When a probe attaches to a function that runs on the device,
+/// the base inserts this call at the function's entry and exit as it captures the function.
+/// The kernel writes one record into a slot of a ring of pinned host memory, which the base
+/// reads after the step and hands to the probe with the call's span.
+pub struct RangeMarker;
+
+/// The arguments of [`RangeMarker`].
+pub struct RangeMarkerArgs<'a> {
+    /// The function the point belongs to.
+    pub function: &'a str,
+    /// The tensors the function was called with or returned.
+    pub tensors: &'a [&'a Tensor],
+    pub record: &'a mut Tensor,
+}
+
+impl Op for RangeMarker {
+    const NAME: &'static str = "range_marker";
+    type Args<'a> = RangeMarkerArgs<'a>;
+
+    fn key(arguments: &RangeMarkerArgs<'_>) -> String {
+        arguments.function.to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut RangeMarkerArgs<'_>) -> Vec<Arg<'a>> {
+        let mut list = vec![Arg::Text(arguments.function)];
+        list.extend(arguments.tensors.iter().map(|tensor| Arg::Read(tensor)));
+        list.push(Arg::Write(arguments.record));
+        list
     }
 }

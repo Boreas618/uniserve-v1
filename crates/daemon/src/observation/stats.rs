@@ -19,8 +19,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use arrow::error::ArrowError;
-use datafusion::error::DataFusionError;
 use proto::histogram::Histogram;
 
 /// The labels of a row, by key: its place in the deployment (replica,
@@ -80,22 +78,6 @@ pub enum Error {
     Value { name: String, value: f64 },
     #[error("retention: {0}")]
     Retention(&'static str),
-    #[error(transparent)]
-    Query(Box<DataFusionError>),
-    #[error(transparent)]
-    Encode(Box<ArrowError>),
-}
-
-impl From<DataFusionError> for Error {
-    fn from(error: DataFusionError) -> Self {
-        Self::Query(Box::new(error))
-    }
-}
-
-impl From<ArrowError> for Error {
-    fn from(error: ArrowError) -> Self {
-        Self::Encode(Box::new(error))
-    }
 }
 
 /// How a metric's writes combine within a time bucket.
@@ -276,6 +258,7 @@ impl Data {
     }
 
     /// Appends every fine bucket lying within `[from, to)` as owned export points.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "series identity and export window"
@@ -373,6 +356,7 @@ struct Metric {
 }
 
 /// One fine bucket of one series, owned, as an export reads it ([`Table::fine`]).
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Point {
     pub(crate) name: String,
@@ -477,6 +461,7 @@ impl Table {
 
     /// The fine buckets that start at or after `from` and end at or before `to` (nanoseconds
     /// since the Unix epoch), of every series, owned: what an export of the window sends.
+    #[cfg(test)]
     pub(crate) fn fine(&self, from: i64, to: i64) -> Vec<Point> {
         let width = self.limits.fine_width;
         let mut points = Vec::new();

@@ -59,7 +59,7 @@ pub struct Args {
 pub struct TileStitch;
 
 impl Op for TileStitch {
-    const NAME: &'static str = proto::module::operator::TILE_STITCH;
+    const NAME: &'static str = "tile_stitch";
 
     type Args<'a> = Args;
 }

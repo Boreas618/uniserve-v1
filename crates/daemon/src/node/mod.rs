@@ -4,7 +4,6 @@
 pub(crate) mod handoff;
 pub(crate) mod serve;
 pub(crate) mod status;
-pub(crate) mod streams;
 #[cfg(test)]
 mod tests;
 

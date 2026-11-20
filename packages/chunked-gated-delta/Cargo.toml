@@ -7,6 +7,7 @@ publish = false
 description = "A kernel package: the gated delta rule's prompt steps as a Triton program that solves the rule in chunks, its triangular inverse by forward substitution."
 
 [dependencies]
+layers.workspace = true
 uniserve.workspace = true
 
 [lints]

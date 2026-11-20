@@ -401,13 +401,13 @@ mod tests {
     use super::super::messages::*;
     use super::super::peers::*;
     use super::*;
-    use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Columns, Phase, Shape, Variant};
+    use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Columns, Shape};
     use crate::executor::tests::host_batch;
     use crate::worker::Sequences;
     use crate::worker::completion::Waker;
     use service::Listener;
     use storage::protocol::{Location, Segment, UnitRun};
-    use storage::runtime::{Open, Opened, Region, RequestId, Tier, VERSIONS};
+    use storage::runtime::{Open, Opened, Region, RequestId, Medium, VERSIONS};
 
     use testkit::LONG;
 
@@ -436,12 +436,12 @@ mod tests {
         Batch {
             id: BatchId(id),
             group: GROUP,
-            phase: Phase::Decode,
+            function: std::borrow::Cow::Borrowed("decode"),
             kernels: 0,
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape::decode(1, Variant::DecodeGreedy),
+            shape: Shape::decode(1, true),
             requests: Vec::new(),
             columns: Columns::default(),
             media: Vec::new(),
@@ -502,26 +502,19 @@ mod tests {
 
     /// A text group's capacity: decode on two slots.
     fn capacity() -> Capacity {
-        let mut rows = [0; Phase::COUNT];
-        rows[Phase::Decode.index()] = 2;
         Capacity {
-            phases: 1 << Phase::Decode.index(),
+            functions: std::collections::BTreeMap::from([("decode".to_owned(), 2)]),
             slots: 2,
             kv_cache: None,
             cache_groups: Vec::new(),
             seeds: vec![storage::Key([4; 32])],
-            buckets: vec![Shape::decode(2, Variant::DecodeGreedy)],
-            rows,
+            buckets: vec![Shape::decode(2, true)],
             max_model_len: 4096,
-            denoise_steps: 0,
             bos_token_id: 1,
             eos_token_ids: vec![2],
             token_history: 0,
             feature_bytes: 0,
             encoder_identity: String::new(),
-            latent_seed: 0,
-            media_bytes: Vec::new(),
-            pipeline: None,
             call_window: 2,
         }
     }
@@ -593,7 +586,7 @@ mod tests {
             trial: false,
             regions: vec![Region {
                 name: "kv 0 ab".to_owned(),
-                tier: Tier::Device,
+                tier: Medium::Device,
                 space: "kv 0 ab".to_owned(),
                 unit_bytes: 128,
                 part_bytes: 64,
@@ -818,14 +811,14 @@ mod tests {
         ];
         let route = Route::new(vec![Arc::clone(&sequences)], Vec::new(), links).expect("the route");
 
-        let encode = host_batch(1, GROUP, Phase::VideoEncode, Variant::VideoEncode);
+        let encode = host_batch(1, GROUP, "video_encode", true);
         let Status::Success((encoded, _)) = route.submit(encode).expect("passed").wait() else {
             panic!("the encode failed");
         };
         assert_eq!(encoded.calls.len(), 1);
         assert_eq!(encoded.calls[0].status, crate::batch::CallStatus::Error);
 
-        let track = host_batch(2, GROUP, Phase::AudioEncode, Variant::AudioEncode);
+        let track = host_batch(2, GROUP, "audio_encode", false);
         let Status::Success((muxed, _)) = route.submit(track).expect("passed").wait() else {
             panic!("the audio encode failed");
         };

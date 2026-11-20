@@ -2,11 +2,11 @@
 
 use std::ops::Range;
 
+use layers::nn::{GatedDeltaConfig, Rotary};
+use layers::ops::axes;
 use serde::Deserialize;
 use uniserve::mesh::DeviceMesh;
-use uniserve::nn::{GatedDeltaConfig, Rotary};
-use uniserve::ops::axes;
-use uniserve::prelude::{Error, Result};
+use uniserve::prelude::{DType, Error, Result};
 
 /// A Qwen3.6 checkpoint's configuration: Hugging Face's `Qwen3_5MoeConfig`, whose language
 /// model's fields are under `text_config`.
@@ -77,6 +77,8 @@ pub struct TextConfig {
     /// The multi-token-prediction layers the checkpoint carries: its drafter.
     #[serde(default)]
     pub mtp_num_hidden_layers: usize,
+    #[serde(default, alias = "dtype")]
+    pub torch_dtype: Option<String>,
 }
 
 fn gated() -> bool {
@@ -192,5 +194,13 @@ impl TextConfig {
 
         self.layers_of(layers, LayerType::LinearAttention)
             * self.gated_delta().layer_bytes(parts, element)
+    }
+
+    pub fn dtype(&self) -> DType {
+        match self.torch_dtype.as_deref() {
+            Some("float16" | "f16") => DType::F16,
+            Some("float32" | "f32") => DType::F32,
+            _ => DType::Bf16,
+        }
     }
 }

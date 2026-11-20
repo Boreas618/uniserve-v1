@@ -7,7 +7,6 @@
 #![cfg(test)]
 
 mod capacity;
-mod diffusion;
 mod execution;
 mod harness;
 mod lifecycle;

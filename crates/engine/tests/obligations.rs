@@ -66,13 +66,14 @@
 // The helpers below unwrap, as tests do (`clippy.toml`).
 #![cfg(test)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
-use engine::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape, Variant};
+use engine::batch::{Batch, BatchId, BatchOutput, Columns, Shape};
 use engine::executor::Route;
 use engine::executor::peers::{Liveness, Remote, accept, register};
 use engine::executor::upstream::Upstream;
@@ -85,7 +86,7 @@ use engine::worker::{Error, Result};
 use engine::worker::{Sequences, Worker};
 use ops::Generation;
 use service::lock;
-use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Run, Stamps, Tier};
+use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Run, Stamps, Medium};
 use storage::{Interest, Key, QueuePair};
 use tensor::Tensor;
 use testkit::LONG;
@@ -270,7 +271,7 @@ fn store(id: u64, from: Run, to: Run) -> Hand {
     let request = Request::Store {
         group: GROUP,
         keys: vec![key(id as u8)],
-        tier: Tier::Host,
+        tier: Medium::Host,
     };
     map(0, id, request, copied(id, from, to))
 }
@@ -287,7 +288,7 @@ fn imported(id: u64, owner: u64, slot: u32, units: &[u32]) -> Hand {
             owner: OwnerId(9),
         },
         push: false,
-        transport: uniserve::kv::Transport::Nixl,
+        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
         trace: 0,
     };
     let filled = Completion::Imported {
@@ -1008,7 +1009,7 @@ struct Flights {
 /// until the test releases it, which is when the batch's device work ends.
 struct Reader {
     rank: usize,
-    phases: [Phase; 1],
+    functions: Vec<String>,
     graphs: Graphs,
     turns: Turns,
     /// The device block table, as the runner writes it from the changes it is passed.
@@ -1098,8 +1099,8 @@ impl Forward for Reader {
 }
 
 impl Runner for Reader {
-    fn phases(&self) -> &[Phase] {
-        &self.phases
+    fn functions(&self) -> &[String] {
+        &self.functions
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
@@ -1211,7 +1212,7 @@ fn worker(
     };
     let runner = Reader {
         rank,
-        phases: [Phase::Decode],
+        functions: vec!["decode".to_owned()],
         graphs: Graphs::meta(Arc::clone(&kernels), 0),
         turns,
         device: BTreeMap::new(),
@@ -1389,12 +1390,12 @@ fn batch(number: u64) -> Batch {
     Batch {
         id: BatchId(number),
         group: GROUP,
-        phase: Phase::Decode,
+        function: Cow::Borrowed("decode"),
         kernels: 1,
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: Shape::decode(1, Variant::DecodeGreedy),
+        shape: Shape::decode(1, true),
         requests: vec![proto::request::RequestId(number)],
         columns: Columns::default(),
         media: Vec::new(),

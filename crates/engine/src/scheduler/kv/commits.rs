@@ -7,10 +7,10 @@ use std::time::Instant;
 use proto::config::SchedulerConfig;
 use proto::request::RequestId;
 use storage::Key;
-use storage::runtime::{self, Completion, GroupId, OwnerId, Tier};
+use storage::runtime::{self, Completion, GroupId, OwnerId, Medium};
 
-use crate::batch::cache::{CacheGroupKind, LIVE};
-use crate::batch::{Batch, Phase};
+use crate::batch::cache::LIVE;
+use crate::batch::Batch;
 use crate::scheduler::types::{monotonic_nanos, span};
 use crate::scheduler::{Blocks, Budget, Request, RequestStatus, WorkerGroup};
 
@@ -122,17 +122,8 @@ impl Kv {
         let held = count(held);
 
         // An encoder output is one block at its position. One the response did not hold is
-        // allocated, of its declared result's size for a video request's conditioning and of its
-        // rows of features for a chat image's. A video request's conditioning a `Pin` found is
-        // read from the cached block's one run when it crosses to another process.
+        // allocated, of its rows of features for a chat image's.
         if let Some((index, _)) = self.encoding_at(request, class, at, groups) {
-            let pinned = match completion {
-                Completion::Pinned { blocks, .. } => blocks
-                    .first()
-                    .and_then(|runs| runs.first())
-                    .map(|run| run.0),
-                _ => None,
-            };
             if held == 0 {
                 let units = self
                     .encoding_size(request, (class, at), group, groups)
@@ -141,10 +132,6 @@ impl Kv {
             } else {
                 if let Some(entry) = request.encodings.get_mut(index) {
                     entry.1 = Some(at);
-                }
-                let crossings = request.crossings.iter_mut();
-                for crossing in crossings.filter(|(position, ..)| *position == at) {
-                    crossing.2 = pinned.unwrap_or(crossing.2);
                 }
                 raise_end(request, class, at.saturating_add(1));
             }
@@ -163,8 +150,8 @@ impl Kv {
             && (request.live_asked > 0
                 || shapes(request, groups).iter().zip(&request.blocks).any(
                     |(&(kind, block), table)| {
-                        !kind.is_draft()
-                            && !kind.is_state()
+                        !kind.is_optional()
+                            && !kind.is_overwrite()
                             && table.asked > expected.div_ceil(block)
                     },
                 ));
@@ -255,7 +242,7 @@ impl Kv {
         ) else {
             return Vec::new();
         };
-        if !admitting || keys.is_empty() || kind.is_state() || kind.is_draft() {
+        if !admitting || keys.is_empty() || kind.is_overwrite() || kind.is_optional() {
             return Vec::new();
         }
 
@@ -322,7 +309,7 @@ impl Kv {
         let allocated = shapes
             .iter()
             .zip(&blocks)
-            .find(|((kind, _), _)| !kind.is_draft())
+            .find(|((kind, _), _)| !kind.is_optional())
             .is_some_and(|(&(_, block), table)| table.asked > expected.div_ceil(block));
         let cloned = !expected.is_multiple_of(block_step);
 
@@ -389,7 +376,7 @@ impl Kv {
                 let clone = !tail
                     || boundary.is_multiple_of(block)
                     || (table.shared == boundary / block && table.end > boundary / block);
-                kind.is_draft() || (read && clone)
+                kind.is_optional() || (read && clone)
             });
             read && self.holds_alone(request, boundary, groups, budget)
         };
@@ -425,10 +412,10 @@ pub(crate) fn settled(request: &Request, groups: &[WorkerGroup], budget: &Budget
     let interval = state_shape(request, groups).map_or(1, |(_, _, interval)| interval);
     let shapes = shapes(request, groups).iter().zip(&request.blocks);
     shapes
-        .filter(|((kind, _), _)| !kind.is_draft())
+        .filter(|((kind, _), _)| !kind.is_optional())
         .all(|(&(kind, block), blocks)| {
             let range = needed(kind, block, hit);
-            let read = if kind.is_state()
+            let read = if kind.is_overwrite()
                 && whole_lend(request) == Some(hit)
                 && !hit.is_multiple_of(block)
             {
@@ -440,8 +427,8 @@ pub(crate) fn settled(request: &Request, groups: &[WorkerGroup], budget: &Budget
             };
             let tail = hit.is_multiple_of(block)
                 || (blocks.shared == hit / block && blocks.end > hit / block);
-            let private = if kind.is_state() {
-                kept_for(request, Phase::Prefill, (hit, end), block, interval)
+            let private = if kind.is_overwrite() {
+                kept_for(request, "prefill", (hit, end), block, interval)
                     .is_none_or(|at| checkpoints(blocks).contains(&Some(state_position(at, block))))
             } else {
                 blocks.end >= reach(end, block, longest(request, groups))
@@ -483,11 +470,11 @@ fn finalize(
             continue;
         };
 
-        if kind.is_state() {
+        if kind.is_overwrite() {
             let [base, ahead] = checkpoints(table);
             let start = hit.checked_div(block).and_then(|end| end.checked_sub(1));
             let keep = base.filter(|base| Some(*base) == start && table.shared > *base);
-            let wanted = kept_for(request, Phase::Prefill, (hit, end), block, interval)
+            let wanted = kept_for(request, "prefill", (hit, end), block, interval)
                 .map(|at| state_position(at, block));
             // The first chunk keeps its checkpoint into a private block: a held one at that
             // position serves only when private, and a read-only one there (a checkpoint the
@@ -518,13 +505,13 @@ fn finalize(
         // The read-only entries the hit reads, and those outside it given up; the draft cache
         // gives up its private entries too, and holds the first chunk again from the end of its
         // read-only ones.
-        let keep = if kind.is_draft() {
+        let keep = if kind.is_optional() {
             0..table.shared.min(hit / block)
         } else {
             needed(kind, block, hit)
         };
         let read = table.first..table.shared;
-        let held = if kind.is_draft() {
+        let held = if kind.is_optional() {
             table.end.max(read.end)
         } else {
             read.end
@@ -535,7 +522,7 @@ fn finalize(
         );
         give_up(request, (owner, index, before, read.end), asks, unpinned);
         give_up(request, (owner, index, beyond, read.end), asks, unpinned);
-        if kind.is_draft() {
+        if kind.is_optional() {
             *table = run(0, keep.end, keep.end);
             let reach = end.div_ceil(block) + LOW_WATERMARK;
             if step.config.draft_tokens > 0 && reach > keep.end {
@@ -572,6 +559,10 @@ fn finalize(
         } else {
             keep.end.max(held.end)
         };
+        // Every response from earlier rounds has arrived, so nothing past `table.end` remains
+        // asked; leaving a stale higher `asked` from a dropped read causes subsequent growth to
+        // allocate past the end and leave an unallocated hole in the table (A4).
+        table.asked = table.end;
         for missing in [
             wanted.start..held.start.min(wanted.end),
             held.end.max(wanted.start)..wanted.end,
@@ -622,7 +613,7 @@ fn kept_by(
     let boundary = u32::try_from(*batch.columns.checkpoints.get(row)?).ok()?;
     let committed = request
         .num_computed_tokens
-        .saturating_sub(request.in_flight(Phase::Decode));
+        .saturating_sub(request.in_flight("decode"));
     // The state a handoff keeps at its prompt's end ends no block: it is lent, never committed
     // under a block's key.
     if boundary > committed || !boundary.is_multiple_of(block) {
@@ -695,7 +686,7 @@ impl Kv {
     ) -> Vec<(u8, u32, Key, u16)> {
         let visible = request
             .num_computed_tokens
-            .saturating_sub(request.in_flight(Phase::Decode));
+            .saturating_sub(request.in_flight("decode"));
         let mut commits = Vec::new();
         let classes = shapes(request, groups).iter().zip(&request.blocks);
         for (index, (&(kind, block), table)) in classes.enumerate() {
@@ -703,7 +694,7 @@ impl Kv {
                 continue;
             };
             let tokens = u16::try_from(block).unwrap_or(u16::MAX);
-            if kind.is_state() {
+            if kind.is_overwrite() {
                 let held = checkpoint.filter(|position| {
                     *position >= table.shared && checkpoints(table).contains(&Some(*position))
                 });
@@ -719,7 +710,7 @@ impl Kv {
             // before its last (SD §4.4 "The hit": a partial last block ends at most at
             // `prompt_len - 1`); a decode in flight as it left wrote that last token's entry,
             // which no lookup reaches. Its blocks are committed as it looks them up.
-            let written = if kind.is_draft() {
+            let written = if kind.is_optional() {
                 request.num_draft_tokens
             } else if tails {
                 visible.min(count(request.token_ids.len()).saturating_sub(1))
@@ -761,7 +752,7 @@ impl Kv {
             let shapes = shapes(request, groups);
             let published = shapes
                 .iter()
-                .position(|(kind, _)| *kind == CacheGroupKind::Full);
+                .position(|(policy, _)| policy.is_full_history());
             let isolation = request
                 .generation()
                 .and_then(|input| input.cache.isolation_key);
@@ -813,14 +804,10 @@ impl Kv {
             .media
             .get(row)
             .and_then(|media| media.results.get(media.reads as usize));
-        let (Some(&at), Some(owner)) = (written, request.owner_on(batch.phase)) else {
+        let (Some(&at), Some(owner)) = (written, request.owner_on(batch.function.as_ref())) else {
             return None;
         };
-        let class = if request.is_video() {
-            self.conditioning_class(groups)
-        } else {
-            self.encoder_class(request, groups)
-        }?;
+        let class = self.encoder_class(request, groups)?;
         let (index, rows) = self.encoding_at(request, class, at, groups)?;
         let &(key, _) = request.encodings.get(index)?;
         // A video request names the digests that key its conditioning to have it found and kept.
@@ -858,53 +845,49 @@ impl Kv {
         };
         let visible = request
             .num_computed_tokens
-            .saturating_sub(request.in_flight(Phase::Decode));
+            .saturating_sub(request.in_flight("decode"));
         let written = kept_by(request, (batch, row), groups);
         let lagging =
             config.draft_tokens > 0 && request.num_draft_tokens < request.num_computed_tokens;
 
         let (mut asks, mut unpinned) = (Vec::new(), Vec::new());
         let mut tables = request.blocks.clone();
-        for (index, (&(kind, block), table)) in shapes(request, groups)
+        for (index, (&(policy, block), table)) in shapes(request, groups)
             .iter()
             .zip(tables.iter_mut())
             .enumerate()
         {
-            match kind {
-                CacheGroupKind::SlidingWindow { window } => {
-                    let bound = (visible.saturating_sub(window) / block).min(table.end);
-                    if bound > table.first {
-                        let behind = table.first..bound;
-                        let given = (owner, index, behind, table.shared);
-                        give_up(request, given, &mut asks, &mut unpinned);
-                        table.first = bound;
-                        table.shared = table.shared.max(bound);
-                    }
+            if let Some(window) = policy.window() {
+                let bound = (visible.saturating_sub(window) / block).min(table.end);
+                if bound > table.first {
+                    let behind = table.first..bound;
+                    let given = (owner, index, behind, table.shared);
+                    give_up(request, given, &mut asks, &mut unpinned);
+                    table.first = bound;
+                    table.shared = table.shared.max(bound);
                 }
-                CacheGroupKind::State => {
-                    let [Some(base), Some(ahead)] = checkpoints(table) else {
-                        continue;
-                    };
-                    if written != Some(ahead) {
-                        continue;
-                    }
-                    let continues = batch.phase != Phase::Refill
-                        && lagging
-                        && request.num_draft_tokens == (base + 1) * block;
-                    if continues {
-                        let given = (owner, index, ahead..ahead + 1, table.shared);
-                        give_up(request, given, &mut asks, &mut unpinned);
-                        table.end = base + 1;
-                        table.asked = table.end;
-                        table.shared = table.shared.min(table.end);
-                    } else {
-                        let given = (owner, index, base..base + 1, table.shared);
-                        give_up(request, given, &mut asks, &mut unpinned);
-                        table.first = ahead;
-                        table.shared = table.shared.max(ahead);
-                    }
+            } else if policy.is_overwrite() {
+                let [Some(base), Some(ahead)] = checkpoints(table) else {
+                    continue;
+                };
+                if written != Some(ahead) {
+                    continue;
                 }
-                CacheGroupKind::Full | CacheGroupKind::Draft => {}
+                let continues = batch.function.as_ref() != "refill"
+                    && lagging
+                    && request.num_draft_tokens == (base + 1) * block;
+                if continues {
+                    let given = (owner, index, ahead..ahead + 1, table.shared);
+                    give_up(request, given, &mut asks, &mut unpinned);
+                    table.end = base + 1;
+                    table.asked = table.end;
+                    table.shared = table.shared.min(table.end);
+                } else {
+                    let given = (owner, index, base..base + 1, table.shared);
+                    give_up(request, given, &mut asks, &mut unpinned);
+                    table.first = ahead;
+                    table.shared = table.shared.max(ahead);
+                }
             }
         }
 
@@ -949,28 +932,28 @@ impl Kv {
                 let kv = capacity.kv_cache.as_ref()?;
                 self.classes.get(usize::from(*class))?.host?;
                 let shapes = &capacity.cache_groups;
-                let &(kind, block) = shapes.get(usize::from(*class))?;
+                let &(policy, block) = shapes.get(usize::from(*class))?;
                 let prompt = holder.map(|request| request.num_prompt_tokens);
                 // The step's values switch the host tier off where the epoch opened it.
                 let tier = kv.host_tier && budget.host_tier;
-                let stores = match kind {
-                    CacheGroupKind::Full => tier,
-                    CacheGroupKind::SlidingWindow { window } => {
-                        tier && before_boundary(shapes, kv, prompt, *at, block, window)
-                    }
-                    CacheGroupKind::State | CacheGroupKind::Draft => false,
+                let stores = if policy.is_full_history() {
+                    tier
+                } else if let Some(window) = policy.window() {
+                    tier && before_boundary(shapes, kv, prompt, *at, block, window)
+                } else {
+                    false
                 };
                 stores.then(|| runtime::Request::Store {
                     group: stamped,
                     keys: vec![*key],
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                 })
             }
             (
                 runtime::Request::Store {
                     group: storing,
                     keys,
-                    tier: Tier::Host,
+                    tier: Medium::Host,
                 },
                 Completion::Stored { .. },
             ) => {
@@ -980,7 +963,7 @@ impl Kv {
                 (remote && !keys.is_empty()).then(|| runtime::Request::Store {
                     group: *storing,
                     keys: keys.clone(),
-                    tier: Tier::Remote,
+                    tier: Medium::Remote,
                 })
             }
             _ => None,

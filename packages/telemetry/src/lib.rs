@@ -1,0 +1,334 @@
+//! Prometheus text exposition (`/metrics` [`Handler`](uniserve::handler::Handler)) and
+//! OTLP/HTTP Protobuf push ([`Probe`](uniserve::probe::Probe)) packaged for `wasm32-unknown-unknown`
+//! (`specs/core.md` §3.6, §8 C6).
+//!
+//! Encodes Prometheus 0.0.4 text and OTLP Protobuf wire messages in pure Rust without linking
+//! `reqwest`, `opentelemetry-proto`, or `axum` into the daemon.
+
+pub mod otlp;
+pub mod prometheus;
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use uniserve::handler::{Handler, Output, http};
+use uniserve::probe::{Function, Probe, Span};
+use uniserve::request::{Action, Request};
+
+pub use otlp::{ExportCursor, OtlpConfig, encode_logs_request, encode_metrics_request};
+pub use prometheus::exposition;
+
+/// Metric instrument kind stored in the observation table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Instrument {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+/// One bucket of a histogram snapshot (`(lower, upper, count)`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bucket {
+    pub lower: f64,
+    pub upper: f64,
+    pub count: u64,
+}
+
+/// Histogram snapshot attached to a metric point.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistogramPoint {
+    pub count: u64,
+    pub sum: f64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub scale: i32,
+    #[serde(default)]
+    pub zero_count: u64,
+    #[serde(default)]
+    pub positive_offset: i32,
+    #[serde(default)]
+    pub positive_counts: Vec<u64>,
+    #[serde(default)]
+    pub negative_offset: i32,
+    #[serde(default)]
+    pub negative_counts: Vec<u64>,
+    #[serde(default)]
+    pub buckets: Vec<Bucket>,
+}
+
+/// One row read from the daemon's `stats` observation table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetricPoint {
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub name: String,
+    pub instrument: Instrument,
+    pub labels: BTreeMap<String, String>,
+    pub value: f64,
+    #[serde(default)]
+    pub histogram: Option<HistogramPoint>,
+    pub revision: u64,
+}
+
+/// One row read from the daemon's `events` observation table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub id: u64,
+    pub time_ns: i64,
+    pub kind: String,
+    pub labels: BTreeMap<String, String>,
+    pub fields: BTreeMap<String, String>,
+    pub revision: u64,
+}
+
+/// The `/metrics` Prometheus exposition handler.
+pub struct Prometheus;
+
+impl Prometheus {
+    /// Builds the Prometheus 0.0.4 HTTP response from `points`.
+    pub fn handle_http(&self, req: &http::Request, points: &[MetricPoint]) -> http::Response {
+        if req.method() != "GET" {
+            return http::Response::new(405)
+                .header("content-type", "text/plain")
+                .body(format!("{} {} is not served\n", req.method(), req.path_only()).into_bytes());
+        }
+        let body = exposition(points).into_bytes();
+        http::Response::new(200)
+            .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+            .body(body)
+    }
+}
+
+impl Handler for Prometheus {
+    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+        let Some((consumed, req)) = http::parse_request(bytes)? else {
+            return Ok(None);
+        };
+        let points = uniserve::base::observation_stats(&[])
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Vec<MetricPoint>>(&raw).ok())
+            .unwrap_or_default();
+        let resp = self.handle_http(&req, &points);
+        Ok(Some((consumed, Request::reply(resp.to_http1_bytes()))))
+    }
+
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> Vec<u8> {
+        match request.action() {
+            Some(Action::Reply(bytes)) => bytes.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// OTLP/HTTP Protobuf push probe.
+pub struct OtlpProbe {
+    config: Option<OtlpConfig>,
+    cursor: ExportCursor,
+    last_push_ns: u64,
+}
+
+impl OtlpProbe {
+    /// Creates a new OTLP probe (idle until configured).
+    pub fn new(config: Option<OtlpConfig>) -> Self {
+        Self {
+            config,
+            cursor: ExportCursor::default(),
+            last_push_ns: 0,
+        }
+    }
+
+    /// Pushes pending metrics and events over outbound connections when the configured period has
+    /// elapsed, advancing the cursor only after the outbound write succeeds.
+    pub fn push_if_due(&mut self, now_ns: u64, points: &[MetricPoint], events: &[EventRecord]) {
+        let Some(cfg) = &self.config else {
+            return;
+        };
+        if now_ns.saturating_sub(self.last_push_ns) < cfg.period_ns {
+            return;
+        }
+        self.last_push_ns = now_ns;
+        let (pending_points, pending_events) = self.cursor.select(points, events);
+        if !pending_points.is_empty() {
+            let body = encode_metrics_request(&cfg.deployment, &pending_points);
+            let req = otlp::http_post_protobuf(&cfg.host, "/v1/metrics", &body);
+            if send_http(&cfg.address, &req).is_err() {
+                return;
+            }
+        }
+        if !pending_events.is_empty() {
+            let body = encode_logs_request(&cfg.deployment, &pending_events);
+            let req = otlp::http_post_protobuf(&cfg.host, "/v1/logs", &body);
+            if send_http(&cfg.address, &req).is_err() {
+                return;
+            }
+        }
+        self.cursor.advance(&pending_points, &pending_events);
+    }
+}
+
+fn send_http(address: &str, wire: &[u8]) -> uniserve::Result<()> {
+    let conn = uniserve::base::connect(address)?;
+    let res = uniserve::base::connection_write(conn, wire);
+    let _ = uniserve::base::connection_close(conn);
+    res
+}
+
+impl Probe for OtlpProbe {
+    fn enabled(&self, function: &Function) -> bool {
+        self.config.is_some() && function.is("Schedule::pick")
+    }
+
+    fn on_close(&mut self, span: &Span) {
+        let points = uniserve::base::observation_stats(&[])
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Vec<MetricPoint>>(&raw).ok())
+            .unwrap_or_default();
+        let events = uniserve::base::observation_events(&[], self.cursor.after_event_id, 65_536)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Vec<EventRecord>>(&raw).ok())
+            .unwrap_or_default();
+        self.push_if_due(span.end().as_nanos(), &points, &events);
+    }
+}
+
+/// Registers the Prometheus `/metrics` handler and the OTLP probe.
+pub fn register() {
+    uniserve::register::handler("/metrics", Prometheus);
+    uniserve::register::probe("telemetry.otlp", OtlpProbe::new(None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prometheus_exposition_formats_counter_gauge_and_cumulative_histogram() {
+        let labels = BTreeMap::from([("kernel".to_owned(), "kernel::gemm".to_owned())]);
+        let points = vec![
+            MetricPoint {
+                start_ns: 1_000,
+                end_ns: 2_000,
+                name: "generation_tokens_total".to_owned(),
+                instrument: Instrument::Counter,
+                labels: BTreeMap::new(),
+                value: 3.0,
+                histogram: None,
+                revision: 1,
+            },
+            MetricPoint {
+                start_ns: 2_000,
+                end_ns: 3_000,
+                name: "generation_tokens_total".to_owned(),
+                instrument: Instrument::Counter,
+                labels: BTreeMap::new(),
+                value: 4.0,
+                histogram: None,
+                revision: 1,
+            },
+            MetricPoint {
+                start_ns: 1_000,
+                end_ns: 2_000,
+                name: "num_requests_running".to_owned(),
+                instrument: Instrument::Gauge,
+                labels: BTreeMap::new(),
+                value: 2.0,
+                histogram: None,
+                revision: 1,
+            },
+            MetricPoint {
+                start_ns: 2_000,
+                end_ns: 3_000,
+                name: "num_requests_running".to_owned(),
+                instrument: Instrument::Gauge,
+                labels: BTreeMap::new(),
+                value: 5.0,
+                histogram: None,
+                revision: 1,
+            },
+            MetricPoint {
+                start_ns: 1_000,
+                end_ns: 2_000,
+                name: "kernel_seconds".to_owned(),
+                instrument: Instrument::Histogram,
+                labels,
+                value: 0.006,
+                histogram: Some(HistogramPoint {
+                    count: 2,
+                    sum: 0.006,
+                    min: Some(0.002),
+                    max: Some(0.004),
+                    scale: 3,
+                    zero_count: 0,
+                    positive_offset: -9,
+                    positive_counts: vec![1, 1],
+                    negative_offset: 0,
+                    negative_counts: vec![],
+                    buckets: vec![
+                        Bucket {
+                            lower: 0.001,
+                            upper: 0.002,
+                            count: 1,
+                        },
+                        Bucket {
+                            lower: 0.002,
+                            upper: 0.004,
+                            count: 1,
+                        },
+                    ],
+                }),
+                revision: 1,
+            },
+        ];
+
+        let text = exposition(&points);
+        assert!(text.contains("# TYPE generation_tokens_total counter\ngeneration_tokens_total 7\n"));
+        assert!(text.contains("# TYPE num_requests_running gauge\nnum_requests_running 5\n"));
+        assert!(text.contains("kernel_seconds_bucket{kernel=\"kernel::gemm\",le=\"0.002\"} 1\n"));
+        assert!(text.contains("kernel_seconds_bucket{kernel=\"kernel::gemm\",le=\"0.004\"} 2\n"));
+        assert!(text.contains("kernel_seconds_bucket{kernel=\"kernel::gemm\",le=\"+Inf\"} 2\n"));
+        assert!(text.contains("kernel_seconds_sum{kernel=\"kernel::gemm\"} 0.006\n"));
+        assert!(text.contains("kernel_seconds_count{kernel=\"kernel::gemm\"} 2\n"));
+    }
+
+    #[test]
+    fn otlp_protobuf_and_http_post_encoding_are_nonempty_and_cursor_advances() {
+        let points = vec![MetricPoint {
+            start_ns: 1_000_000_000,
+            end_ns: 2_000_000_000,
+            name: "uniserve_requests_total".to_owned(),
+            instrument: Instrument::Counter,
+            labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
+            value: 3.0,
+            histogram: None,
+            revision: 4,
+        }];
+        let events = vec![EventRecord {
+            id: 7,
+            time_ns: 1_500_000_000,
+            kind: "request".to_owned(),
+            labels: BTreeMap::new(),
+            fields: BTreeMap::from([("finish_reason".to_owned(), "stop".to_owned())]),
+            revision: 4,
+        }];
+
+        let metrics_pb = encode_metrics_request("sim", &points);
+        assert!(metrics_pb.windows(b"uniserve_requests_total".len()).any(|w| w == b"uniserve_requests_total"));
+        assert!(metrics_pb.windows(b"sim".len()).any(|w| w == b"sim"));
+
+        let logs_pb = encode_logs_request("sim", &events);
+        assert!(logs_pb.windows(b"finish_reason".len()).any(|w| w == b"finish_reason"));
+
+        let wire = otlp::http_post_protobuf("127.0.0.1:4318", "/v1/metrics", &metrics_pb);
+        assert!(wire.starts_with(b"POST /v1/metrics HTTP/1.1\r\n"));
+        assert!(wire.windows(b"application/x-protobuf".len()).any(|w| w == b"application/x-protobuf"));
+
+        let mut cursor = ExportCursor::default();
+        let (p1, e1) = cursor.select(&points, &events);
+        assert_eq!((p1.len(), e1.len()), (1, 1));
+        cursor.advance(&p1, &e1);
+        let (p2, e2) = cursor.select(&points, &events);
+        assert!(p2.is_empty() && e2.is_empty());
+    }
+}

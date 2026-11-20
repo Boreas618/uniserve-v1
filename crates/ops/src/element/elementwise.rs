@@ -197,7 +197,7 @@ pub struct UnaryArgs {
 pub struct ElementwiseUnary;
 
 impl Op for ElementwiseUnary {
-    const NAME: &'static str = proto::module::operator::ELEMENTWISE_UNARY;
+    const NAME: &'static str = "elementwise_unary";
 
     type Args<'a> = UnaryArgs;
 }
@@ -321,7 +321,7 @@ pub struct BinaryArgs {
 pub struct ElementwiseBinary;
 
 impl Op for ElementwiseBinary {
-    const NAME: &'static str = proto::module::operator::ELEMENTWISE_BINARY;
+    const NAME: &'static str = "elementwise_binary";
 
     type Args<'a> = BinaryArgs;
 }
@@ -345,7 +345,7 @@ pub struct WhereArgs {
 pub struct ElementwiseWhere;
 
 impl Op for ElementwiseWhere {
-    const NAME: &'static str = proto::module::operator::ELEMENTWISE_WHERE;
+    const NAME: &'static str = "elementwise_where";
 
     type Args<'a> = WhereArgs;
 }

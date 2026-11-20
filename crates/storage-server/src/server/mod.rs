@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex};
 use rustix::event::{PollFd, PollFlags, poll};
 
 use ::storage::protocol::{
-    Access, Allocation, Child, Claim, Claimant, ClientMessage, ErrorKind, Event, Hello, Key,
-    Location, Priority, Refusal, Request, Response, Retainer, Role, Scope, ServerMessage,
+    Allocation, Child, Claim, Claimant, ClientMessage, ErrorKind, Event, Hello, Key,
+    Location, Priority, Refusal, Request, Response, Retainer, Role, Scope, ServerMessage, Sharing,
     StorageRecord, TaskStatus, Usage, VERSIONS, Welcome,
 };
 use service::{Connection, Endpoint, Endpoints, State};
@@ -176,7 +176,7 @@ struct TensorEntry {
     dtype: String,
     shape: Vec<u64>,
     strides: Vec<u64>,
-    access: Access,
+    access: Sharing,
     /// The scopes of the epochs that retain the tensor. An epoch retains what
     /// its workers use until they release it or the head retires the
     /// epoch, so an epoch's storage outlives its processes and is released

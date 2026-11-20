@@ -10,6 +10,8 @@ publish = false
 # is a process of the compile environment (`python/`), and what the cache reads of a device (its
 # target and model) its caller hands it, as it hands the deployment's options of the cache.
 [dependencies]
+# Process-group termination, resource limits, and O_NOFOLLOW workspace enforcement (J1).
+libc.workspace = true
 # The deployment's options of the cache, its roots and its jobs' bounds
 # (`proto::config::CompileConfig`, `compile_config`).
 proto.workspace = true

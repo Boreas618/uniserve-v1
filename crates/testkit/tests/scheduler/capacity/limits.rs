@@ -12,7 +12,7 @@
 
 use std::num::NonZeroUsize;
 
-use engine::batch::{Batch, Phase};
+use engine::batch::Batch;
 use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, RejectionKind, RequestId};
 use storage::runtime::Request;
@@ -189,7 +189,7 @@ fn a_step_charges_at_most_max_num_batched_tokens() {
     // The first prefill step takes request 1's prompt whole and the four tokens it leaves of
     // request 2's; request 2's next chunk takes the rest.
     let chunks = |id: RequestId| -> Vec<Vec<i32>> {
-        let prefills = harness.batches_of_phase(id, Phase::Prefill);
+        let prefills = harness.batches_of_function(id, "prefill");
         prefills
             .iter()
             .map(|batch| row_positions(batch, id))
@@ -203,7 +203,7 @@ fn a_step_charges_at_most_max_num_batched_tokens() {
     let together = steps.iter().any(|formed| {
         formed
             .iter()
-            .any(|batch| batch.phase == Phase::Prefill && batch.requests == [first, second])
+            .any(|batch| batch.function == "prefill" && batch.requests == [first, second])
     });
     assert!(together, "the first chunks share one step");
     harness.settle(100);
@@ -236,7 +236,7 @@ fn a_policy_that_states_no_token_budget_is_budgeted_by_the_scheduler() {
         prefills.extend(
             formed
                 .into_iter()
-                .filter(|batch| batch.phase == Phase::Prefill),
+                .filter(|batch| batch.function == "prefill"),
         );
         if !prefills.is_empty() {
             break;

@@ -131,8 +131,13 @@ pub(crate) fn make_room(
 
     // Per region of the KV planes whose release makes room: its index, its number, the
     // scheduler that resizes it, the first segment released and the units the region keeps,
-    // those below that segment's.
+    // those below that segment's. Multiple KV regions on the same GPU (such as main KV cache
+    // plus a smaller speculative drafter cache) share the device's memory pool, so bytes freed
+    // by earlier regions count toward later regions' GPU targets and feasibility is checked
+    // across all regions together.
     let mut releases = Vec::new();
+    let mut freed_by_gpu: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+    let mut gpu_rooms = BTreeMap::new();
     {
         let head = lock(head);
         let (open, opened) = epoch::session(&head)?;
@@ -145,8 +150,12 @@ pub(crate) fn make_room(
                 continue;
             };
             let rooms = binding.device_rooms(&epoch::groups_of(open, index), number)?;
+            for (gpu, room, _) in &rooms {
+                gpu_rooms.entry(*gpu).or_insert(*room);
+            }
 
-            // The release from `first` on gives each device the bytes of the segments there.
+            // The release from `first` on gives each device the bytes of the segments there,
+            // on top of bytes already planned for release from earlier KV regions on that GPU.
             let leaves_room = |first: usize| {
                 let units: u64 = table
                     .iter()
@@ -154,24 +163,47 @@ pub(crate) fn make_room(
                     .map(|&(_, _, units)| u64::from(units))
                     .sum();
                 rooms.iter().all(|(gpu, room, unit_bytes)| {
-                    room.holds(needed(gpu), units.saturating_mul(*unit_bytes))
+                    let already = freed_by_gpu.get(gpu).copied().unwrap_or(0);
+                    let total_freed = already.saturating_add(units.saturating_mul(*unit_bytes));
+                    room.holds(needed(gpu), total_freed)
                 })
             };
             // Segment 0 holds the unit a pooled table names where a row holds no page: it stays.
+            // If this region alone cannot satisfy every device yet, plan releasing all segments
+            // past segment 0 so its freed bytes contribute toward the shared GPU target.
             let held = table.len();
-            let Some(first) = (1..=held.max(1)).rev().find(|first| leaves_room(*first)) else {
-                bail!(
-                    "a release of every KV cache segment of region {number} past the first leaves \
-                     a device too little room for {bytes} bytes (by device {devices:?}): {rooms:?}"
-                );
-            };
+            let first = (1..=held.max(1))
+                .rev()
+                .find(|first| leaves_room(*first))
+                .unwrap_or(1);
             let Some(&(_, start, _)) = table.get(first) else {
                 continue;
             };
 
+            let released_units: u64 = table
+                .iter()
+                .skip(first)
+                .map(|&(_, _, units)| u64::from(units))
+                .sum();
+            for (gpu, _, unit_bytes) in &rooms {
+                let entry = freed_by_gpu.entry(*gpu).or_insert(0);
+                *entry = entry.saturating_add(released_units.saturating_mul(*unit_bytes));
+            }
+
             let scheduler = epoch::scheduler_of(opened, number)?;
             let kept = start.saturating_sub(stated.reserved);
             releases.push((index, number, scheduler, (first, held), kept));
+        }
+    }
+
+    for (gpu, room) in &gpu_rooms {
+        let freed = freed_by_gpu.get(gpu).copied().unwrap_or(0);
+        if !room.holds(needed(gpu), freed) {
+            bail!(
+                "a release of every KV cache segment past the first across all regions leaves \
+                 a device too little room for {bytes} bytes (by device {devices:?}, freed \
+                 {freed}): {room:?}"
+            );
         }
     }
 

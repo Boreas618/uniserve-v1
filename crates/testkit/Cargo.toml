@@ -11,38 +11,58 @@ publish = false
 # daemon's tests, the policy module a test engine instantiates, the fake engine at the process
 # interface, and what the engine's own unit and integration tests serve from (a Storage Server on
 # a thread and the launch of a fixture checkpoint). Never a dependency of a serving build.
+[features]
+default = ["engine-fakes"]
+engine-fakes = [
+    "dep:anyhow",
+    "dep:crossbeam-channel",
+    "dep:engine",
+    "dep:nn-testing",
+    "dep:media",
+    "dep:service",
+    "dep:storage",
+    "dep:storage-server",
+    "dep:uniserve",
+    "dep:ops",
+    "dep:platform",
+    "dep:rustix",
+    "dep:serde_json",
+    "dep:uuid",
+    "dep:tempfile",
+    "dep:toml",
+    "dep:wasmtime",
+]
+
 [dependencies]
-anyhow.workspace = true
-crossbeam-channel.workspace = true
-engine.workspace = true
+anyhow = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }
+engine = { workspace = true, optional = true }
 # The released checkpoints an ignored test reads, resolved into the Hugging Face cache
 # (`nn_testing::Release`).
-nn-testing.workspace = true
-# The tiny checkpoints the engine's tests serve (`models::fixtures`).
-models = { workspace = true, features = ["fixtures"] }
+nn-testing = { workspace = true, optional = true }
 # The FFmpeg libraries the engine links through the media crate; `build.rs` reads their
 # directories from its `links` metadata for the test executables' run path.
-media.workspace = true
+media = { workspace = true, optional = true }
 # The connections of a fake engine's request and process interfaces.
-service.workspace = true
-storage.workspace = true
-storage-server.workspace = true
+service = { workspace = true, optional = true }
+storage = { workspace = true, optional = true }
+storage-server = { workspace = true, optional = true }
 # The video pipeline and KV handoff vocabulary (`uniserve::video`, `uniserve::kv`).
-uniserve.workspace = true
+uniserve = { workspace = true, optional = true }
 # The kernel a test's generation holds and never launches (`serving::unlaunched_kernel`).
-ops.workspace = true
-platform.workspace = true
+ops = { workspace = true, optional = true }
+platform = { workspace = true, optional = true }
 # The pipe that wakes a Storage Server's loop to stop.
-rustix = { workspace = true, features = ["pipe"] }
+rustix = { workspace = true, features = ["pipe"], optional = true }
 # The reports of `cargo metadata` and of a policy package's build.
-serde_json.workspace = true
-uuid.workspace = true
+serde_json = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 proto.workspace = true
-tempfile.workspace = true
+tempfile = { workspace = true, optional = true }
 # The policy package's declared parameters, read as the policy's arguments.
-toml.workspace = true
+toml = { workspace = true, optional = true }
 # The runtime of the policy module a test engine's schedulers instantiate.
-wasmtime.workspace = true
+wasmtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The step values a scheduler of the harness reads at every step, which a case replaces.

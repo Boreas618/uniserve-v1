@@ -27,7 +27,6 @@
 
 mod cache;
 mod commits;
-mod events;
 mod handoff;
 mod tables;
 #[cfg(test)]
@@ -37,15 +36,153 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use proto::config::SchedulerConfig;
 use storage::Key;
-use storage::runtime::{self, Completion, Tier};
+use storage::runtime::{self, Completion, Medium};
 
-use super::group::{pipeline, products};
-use super::request::Request;
 use super::{Budget, ENCODER_IDENTITIES, Error, WorkerGroup, agreed, differ};
-use crate::batch::Phase;
-use events::Events;
 use proto::config::KvEventsConfig;
-use uniserve::video::Product;
+
+/// One block-lifecycle record emitted by the scheduler for out-of-band `kv-events` probes.
+///
+/// The scheduler thread stays free of ZMQ sockets, async runtimes, and background threads:
+/// wire framing (SGLang MessagePack/ZMTP 3.0) lives in the `kv-events` package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KvEventRecord {
+    Stored {
+        key: Key,
+        parent: Option<Key>,
+        tokens: Vec<u32>,
+        block_size: usize,
+        isolation: Option<u64>,
+    },
+    Removed {
+        key: Key,
+    },
+    Cleared,
+}
+
+#[derive(Clone, Debug)]
+struct PendingKvBlock {
+    parent: Option<Key>,
+    tokens: Vec<u32>,
+    block_size: usize,
+    isolation: Option<u64>,
+}
+
+/// Pure in-memory KV block event recorder held by [`Kv`].
+struct KvEventLog {
+    ordinal: u32,
+    endpoint: Option<String>,
+    pending: HashMap<Key, PendingKvBlock>,
+    published: HashSet<Key>,
+    step_records: Vec<KvEventRecord>,
+    batches: std::collections::VecDeque<Vec<KvEventRecord>>,
+}
+
+impl KvEventLog {
+    const MAX_BATCHES: usize = 1024;
+
+    fn new(ordinal: u32) -> Self {
+        Self {
+            ordinal,
+            endpoint: None,
+            pending: HashMap::new(),
+            published: HashSet::new(),
+            step_records: Vec::new(),
+            batches: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn publishing(&self) -> bool {
+        self.endpoint.is_some()
+    }
+
+    fn configure(&mut self, settings: &KvEventsConfig) {
+        let next = settings
+            .endpoint
+            .as_deref()
+            .and_then(|endpoint| KvEventsConfig::offset(endpoint, self.ordinal));
+        if self.endpoint == next {
+            return;
+        }
+        self.endpoint = next;
+        self.pending.clear();
+        self.published.clear();
+        self.step_records.clear();
+        if self.endpoint.is_some() {
+            self.step_records.push(KvEventRecord::Cleared);
+        }
+    }
+
+    fn offer(
+        &mut self,
+        key: Key,
+        previous: Option<&Key>,
+        at: usize,
+        block: usize,
+        token_ids: &[u32],
+        isolation: Option<u64>,
+    ) {
+        if !self.publishing() {
+            return;
+        }
+        let start = at.saturating_mul(block);
+        let Some(tokens) = token_ids.get(start..start.saturating_add(block)) else {
+            return;
+        };
+        self.pending.insert(
+            key,
+            PendingKvBlock {
+                parent: previous.copied(),
+                tokens: tokens.to_vec(),
+                block_size: block,
+                isolation,
+            },
+        );
+    }
+
+    fn changed(&mut self, key: &Key, tiers: u8) {
+        if !self.publishing() {
+            return;
+        }
+        let on_device = tiers & DEVICE != 0;
+        if on_device {
+            if !self.published.contains(key)
+                && let Some(block) = self.pending.remove(key)
+            {
+                self.published.insert(*key);
+                self.step_records.push(KvEventRecord::Stored {
+                    key: *key,
+                    parent: block.parent,
+                    tokens: block.tokens,
+                    block_size: block.block_size,
+                    isolation: block.isolation,
+                });
+            }
+        } else if self.published.remove(key) {
+            self.step_records.push(KvEventRecord::Removed { key: *key });
+        }
+    }
+
+    fn settled(&mut self, key: &Key) {
+        self.pending.remove(key);
+    }
+
+    fn flush(&mut self) {
+        if self.step_records.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.step_records);
+        if self.batches.len() >= Self::MAX_BATCHES {
+            self.batches.pop_front();
+        }
+        self.batches.push_back(batch);
+    }
+
+    #[cfg(test)]
+    fn drain_batches(&mut self) -> Vec<Vec<KvEventRecord>> {
+        self.batches.drain(..).collect()
+    }
+}
 
 pub(crate) use cache::{Cached, covered, stamped_groups};
 
@@ -184,12 +321,9 @@ pub(crate) struct Kv {
     /// (`encoder_output`): what its encoding groups state (`Capacity::encoder_identity`), empty
     /// when none does.
     encoder_identity: String,
-    /// The seed of the keys of stored trajectories (`latent_content`): what its denoising groups
-    /// state (`Capacity::latent_seed`), 0 when none does.
-    latent_seed: u64,
 
-    /// The KV events published of the cached blocks the scheduler commits (`kv_events_config`).
-    events: Events,
+    /// The KV events recorded of the cached blocks the scheduler commits (`kv_events_config`).
+    events: KvEventLog,
 }
 
 impl Kv {
@@ -217,8 +351,6 @@ impl Kv {
             .ok_or_else(|| differ("page seeds for their cache groups"))?;
         let encoder_identity = agreed(stated().map(|capacity| &capacity.encoder_identity))
             .ok_or_else(|| differ(ENCODER_IDENTITIES))?;
-        let latent_seed = agreed(stated().map(|capacity| &capacity.latent_seed))
-            .ok_or_else(|| differ("latent seeds for their stored trajectories"))?;
 
         let regions: Vec<(u8, runtime::Region)> = opened
             .regions
@@ -276,8 +408,7 @@ impl Kv {
             lists_responded: 0,
             seeds,
             encoder_identity,
-            latent_seed,
-            events: Events::new(rank),
+            events: KvEventLog::new(rank),
         })
     }
 
@@ -299,19 +430,25 @@ impl Kv {
         self.lists_asked
     }
 
-    /// Numbers the scheduler's KV event stream before the publisher starts.
+    /// Numbers the scheduler's KV event stream before recording starts.
     pub(crate) fn set_ordinal(&mut self, ordinal: u32) {
-        self.events = Events::new(ordinal);
+        self.events = KvEventLog::new(ordinal);
     }
 
-    /// Applies updated KV event publisher settings.
+    /// Applies updated KV event settings.
     pub(crate) fn configure_events(&mut self, settings: &KvEventsConfig) {
         self.events.configure(settings);
     }
 
-    /// Publishes the step's accumulated KV events as one batch.
+    /// Closes the step's accumulated KV event batch for out-of-band `kv-events` probes.
     pub(crate) fn flush_events(&mut self) {
         self.events.flush();
+    }
+
+    /// Drains flushed KV event batches recorded by this scheduler.
+    #[cfg(test)]
+    pub(crate) fn drain_kv_event_batches(&mut self) -> Vec<Vec<KvEventRecord>> {
+        self.events.drain_batches()
     }
 }
 
@@ -332,16 +469,6 @@ impl Kv {
             .collect()
     }
 
-    /// The class of stored trajectories.
-    pub(crate) fn trajectory(&self) -> u8 {
-        self.trajectory
-    }
-
-    /// The seed of the keys of stored trajectories.
-    pub(crate) fn latent_seed(&self) -> u64 {
-        self.latent_seed
-    }
-
     /// Number of regions in the session.
     pub(crate) fn region_count(&self) -> usize {
         self.regions.len()
@@ -352,29 +479,9 @@ impl Kv {
         self.regions
             .iter()
             .enumerate()
-            .filter(|(_, (_, region))| region.tier == Tier::Host)
+            .filter(|(_, (_, region))| region.tier == Medium::Host)
             .map(|(index, _)| index)
             .collect()
-    }
-
-    /// Protocol number of region `index`.
-    pub(crate) fn region_number(&self, index: u8) -> Option<u8> {
-        self.regions
-            .get(usize::from(index))
-            .map(|&(number, _)| number)
-    }
-
-    /// Memory name of region `index`, when its units live in a specific process memory.
-    pub(crate) fn region_memory(&self, index: u8) -> Option<&str> {
-        let (_, stated) = self.regions.get(usize::from(index))?;
-        (!stated.memory.is_empty()).then_some(stated.memory.as_str())
-    }
-
-    /// Unit size in bytes of region `index` (clamped to at least 1).
-    pub(crate) fn region_unit_bytes(&self, index: u8) -> u64 {
-        self.regions
-            .get(usize::from(index))
-            .map_or(1, |(_, stated)| stated.unit_bytes.max(1))
     }
 
     /// The regions the queue pair has capacity words of: each one's number and index.
@@ -390,7 +497,7 @@ impl Kv {
     }
 
     /// Whether region `region` (an index) lies on `tier`.
-    pub(crate) fn on_tier(&self, region: usize, tier: Tier) -> bool {
+    pub(crate) fn on_tier(&self, region: usize, tier: Medium) -> bool {
         self.regions
             .get(region)
             .is_some_and(|(_, stated)| stated.tier == tier)
@@ -443,15 +550,6 @@ impl Kv {
         let runs = Self::class_regions(group, class).len().max(1);
         let units = usize::try_from(self.block_units(class, units)?).ok()?;
         Some((runs, units.max(1)))
-    }
-
-    /// The units of the session's region `region` (an index into its regions) that hold `bytes`
-    /// on one rank, a part of each unit (`Region::part_bytes`): at least one, since a block has a
-    /// size.
-    pub(crate) fn units_in(&self, region: u8, bytes: u64) -> Option<u32> {
-        let (_, stated) = self.regions.get(usize::from(region))?;
-        let units = bytes.div_ceil(stated.part_bytes.max(1)).max(1);
-        u32::try_from(units).ok()
     }
 
     /// The fields of the largest `Copy` responding to a `Store` to the host of `keys` from `group`
@@ -744,68 +842,6 @@ impl Kv {
     }
 }
 
-/// The state a scheduler's test sets up directly, where its case starts from a cache or regions
-/// no sequence of completions on its bench reaches as briefly.
-/// Where a video request's products lie in the session's classes (SD §4.4 "Classes",
-/// "Products"): the KV decisions size its blocks and find its conditioning by these.
-impl Kv {
-    /// Per declared result of a video request, in position order: the phase whose call writes
-    /// it, its product class, and the units of its block, rounded up from the bytes the group
-    /// that denoises states for the request's captured shape to the unit of the class's region on
-    /// the writing group (SD §4.4 "Classes", "Products"), among `groups`. The request's admission
-    /// asks for each result by an `Allocate` at its position for its owner on the writing group,
-    /// with these units. `None` when a block cannot be sized: no captured shape holds the
-    /// request, or the writing group states no region of the class.
-    pub(super) fn declared_results(
-        &self,
-        request: &Request,
-        groups: &[WorkerGroup],
-    ) -> Option<Vec<(Phase, u8, u32)>> {
-        let (_, _, bytes) = request.media_shape(groups)?;
-        request
-            .declared(groups)
-            .into_iter()
-            .map(|(phase, kind)| {
-                let class = self.product_class(kind, groups)?;
-                let group = request.serving(phase, groups)?;
-                let region = *group.regions(class).first()?;
-                let units = self.units_in(region, *bytes.get(kind)?)?;
-                Some((phase, class, units))
-            })
-            .collect()
-    }
-
-    /// A video request's trajectory's size in units of the host latent region, the host region
-    /// of the class of stored trajectories: the trajectory bytes of the request's captured shape,
-    /// rounded up, or the class's fixed host block size when it states one (SD §3.8, §4.4).
-    /// `None` when no captured shape holds the request or the class has no host region.
-    pub(super) fn trajectory_units(
-        &self,
-        request: &Request,
-        groups: &[WorkerGroup],
-    ) -> Option<u32> {
-        let (_, bytes, _) = request.media_shape(groups)?;
-        let (region, units) = self.classes.get(usize::from(self.trajectory))?.host?;
-        if units > 0 {
-            return Some(units);
-        }
-        self.units_in(region, *bytes)
-    }
-
-    /// The class of a video request's conditioning, the product class of its kind.
-    pub(super) fn conditioning_class(&self, groups: &[WorkerGroup]) -> Option<u8> {
-        let kind = pipeline(groups)?.kind(Product::Conditioning)?;
-        self.product_class(kind, groups)
-    }
-
-    /// The class of product kind `kind`: the `kind`-th of the classes just before the class of
-    /// stored trajectories, one per product of the pipeline `groups` serve.
-    pub(super) fn product_class(&self, kind: usize, groups: &[WorkerGroup]) -> Option<u8> {
-        let first = usize::from(self.trajectory()).checked_sub(products(groups).len())?;
-        u8::try_from(first.checked_add(kind)?).ok()
-    }
-}
-
 #[cfg(test)]
 impl Kv {
     /// Every region's units available to allocations.
@@ -826,11 +862,6 @@ impl Kv {
     /// The session's regions, each with its number.
     pub(crate) fn regions_mut(&mut self) -> &mut Vec<(u8, runtime::Region)> {
         &mut self.regions
-    }
-
-    /// The class of stored trajectories.
-    pub(crate) fn trajectory_mut(&mut self) -> &mut u8 {
-        &mut self.trajectory
     }
 
     /// Every region's count of `Store`s to the host that stored a block.

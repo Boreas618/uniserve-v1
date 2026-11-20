@@ -326,17 +326,10 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
-
     use super::*;
 
-    async fn rows(recorder: &Recorder, sql: &str) -> Value {
-        let rows = recorder.store().query(sql).await.unwrap().json().unwrap();
-        serde_json::from_slice(&rows).unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_nodes_deployment_is_its_node_events() {
+    #[test]
+    fn a_nodes_deployment_is_its_node_events() {
         let recorder = crate::test_support::recorder();
         node(&recorder, NodeState::Starting, "model", None);
         node(
@@ -345,45 +338,50 @@ mod tests {
             "model",
             Some("it did not come up: no device"),
         );
+        let events: Vec<_> = recorder
+            .store()
+            .events_after(0, 16)
+            .into_iter()
+            .filter(|e| e.kind == Kind::Log && e.labels.get("source").map(String::as_str) == Some("node"))
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].fields["state"], "starting");
+        assert_eq!(events[0].fields["message"], "model comes up");
+        assert!(events[0].fields.get("error").is_none());
+        assert_eq!(events[1].fields["state"], "idle");
+        assert_eq!(events[1].fields["error"], "it did not come up: no device");
         assert_eq!(
-            rows(
-                &recorder,
-                "SELECT fields['state'] AS state, fields['error'] AS error, \
-                 fields['message'] AS message FROM events \
-                 WHERE kind = 'log' AND labels['source'] = 'node' ORDER BY time",
-            )
-            .await,
-            json!([
-                {"state": "starting", "error": null, "message": "model comes up"},
-                {
-                    "state": "idle",
-                    "error": "it did not come up: no device",
-                    "message": "model failed: it did not come up: no device",
-                },
-            ])
+            events[1].fields["message"],
+            "model failed: it did not come up: no device"
         );
     }
 
     #[tokio::test]
     async fn a_sample_states_each_replicas_state_and_the_requests_held() {
-        let leader = Arc::new(crate::test_support::served_engine(
-            crate::test_support::CHAT,
-        ));
+        let leader = Arc::new(crate::test_support::scripted_leader());
         sample(&leader, leader.recorder());
-        let gauges = rows(
-            leader.recorder(),
-            "SELECT name, labels, value FROM stats WHERE name IN \
-             ('uniserve_requests_held', 'uniserve_requests_in_flight', 'uniserve_replica_state') \
-             ORDER BY name",
-        )
-        .await;
+        let stats = leader.recorder().store().stats();
+        let span = Duration::from_secs(60);
         assert_eq!(
-            gauges,
-            json!([
-                {"name": "uniserve_replica_state", "labels": {"replica": "0", "state": "serving"}, "value": 1.0},
-                {"name": "uniserve_requests_held", "labels": {}, "value": 0.0},
-                {"name": "uniserve_requests_in_flight", "labels": {"replica": "0"}, "value": 0.0},
-            ])
+            stats
+                .series("uniserve_replica_state")
+                .label("replica", "0")
+                .label("state", "serving")
+                .window(span)
+                .last(),
+            Some(1.0)
+        );
+        assert_eq!(
+            stats.series("uniserve_requests_held").window(span).last(),
+            Some(0.0)
+        );
+        assert_eq!(
+            stats
+                .series("uniserve_requests_in_flight")
+                .label("replica", "0")
+                .window(span)
+                .last(),
+            Some(0.0)
         );
     }
 

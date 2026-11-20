@@ -13,14 +13,14 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use engine::batch::cache::CacheGroupKind;
-use engine::batch::{Batch, Phase};
+use engine::batch::Batch;
+use engine::batch::cache::ContextPolicy;
 use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{BLOCK, Deployment, Harness, pipeline, token, video};
+use crate::harness::{BLOCK, Deployment, Harness, token};
 
 /// Whether `event` is the `Migratable` of a drain with no stored step.
 fn drained(event: Option<&Event>) -> bool {
@@ -139,43 +139,6 @@ fn requests_that_end_before_the_deadline_end_on_this_engine() {
     assert!(replied_within(&mut harness, &replied, 10));
 }
 
-/// A video request whose denoising steps are on the device at the deadline is not cut inside a
-/// step: no further step is formed, and it leaves as migratable once the steps in flight
-/// returned. With no trajectory identity it stores nothing (SD §3.8, §7.3 "Preemption").
-#[test]
-fn a_video_request_at_the_deadline_leaves_at_its_step_boundary() {
-    let mut harness = Deployment::video(&[&pipeline().phases]).build();
-    let id = harness.submit_video(video(1, 1));
-    harness.denoise_and_hold(id, 1);
-    assert!(harness.fake.held() > 0, "a denoising step is on the device");
-
-    let steps = harness.media_rows(id, Phase::Denoise).len();
-    let replied = harness.drain(Instant::now(), false);
-    harness.run(5);
-    assert!(
-        harness.terminal(id).is_none(),
-        "its steps in flight have not returned"
-    );
-
-    harness.fake.resume();
-    assert!(replied_within(&mut harness, &replied, 20));
-    assert!(
-        drained(harness.events(id).last()),
-        "{:?}",
-        harness.events(id)
-    );
-    assert_eq!(
-        harness.media_rows(id, Phase::Denoise).len(),
-        steps,
-        "no step was formed after the deadline"
-    );
-    let saved = harness
-        .taken()
-        .into_iter()
-        .any(|request| matches!(request, Request::Save { .. }));
-    assert!(!saved, "a request with no trajectory identity stores none");
-}
-
 /// The tokens a migrated request may generate in all.
 const BUDGET: usize = 12;
 
@@ -256,7 +219,7 @@ fn continued(harness: &Harness, id: RequestId, prompt: u32, batches: &[Batch], p
 
     let prefill = batches
         .iter()
-        .find(|batch| batch.phase == Phase::Prefill && batch.requests.contains(&id))
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&id))
         .unwrap();
     assert_eq!(prefill.columns.rows.cache_positions, positions);
 }
@@ -508,7 +471,7 @@ fn a_shrinking_drain_keeps_what_a_running_request_takes_when_the_words_predate_i
     const WIDE_BLOCK: u32 = 16;
     const UNITS: u32 = 256;
     let mut harness = Deployment::tokens()
-        .cache(&[(CacheGroupKind::Full, WIDE_BLOCK)])
+        .cache(&[(ContextPolicy::append(), WIDE_BLOCK)])
         .kv_units(UNITS)
         .build();
     let kv = harness.region("kv-0");

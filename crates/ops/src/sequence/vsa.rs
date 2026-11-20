@@ -50,7 +50,7 @@ pub struct ZeroPaddingArgs {
 pub struct VsaZeroPadding;
 
 impl Op for VsaZeroPadding {
-    const NAME: &'static str = proto::module::operator::VSA_ZERO_PADDING;
+    const NAME: &'static str = "vsa_zero_padding";
 
     type Args<'a> = ZeroPaddingArgs;
 }
@@ -74,7 +74,7 @@ pub struct AddGatedTilesArgs {
 pub struct VsaAddGatedTiles;
 
 impl Op for VsaAddGatedTiles {
-    const NAME: &'static str = proto::module::operator::VSA_ADD_GATED_TILES;
+    const NAME: &'static str = "vsa_add_gated_tiles";
 
     type Args<'a> = AddGatedTilesArgs;
 }
@@ -109,7 +109,7 @@ pub struct ComposeGatedRowsArgs {
 pub struct VsaComposeGatedRows;
 
 impl Op for VsaComposeGatedRows {
-    const NAME: &'static str = proto::module::operator::VSA_COMPOSE_GATED_ROWS;
+    const NAME: &'static str = "vsa_compose_gated_rows";
 
     type Args<'a> = ComposeGatedRowsArgs;
 }
@@ -139,7 +139,7 @@ pub struct SelectTilesArgs {
 pub struct VsaSelectTiles;
 
 impl Op for VsaSelectTiles {
-    const NAME: &'static str = proto::module::operator::VSA_SELECT_TILES;
+    const NAME: &'static str = "vsa_select_tiles";
 
     type Args<'a> = SelectTilesArgs;
 }
@@ -189,7 +189,7 @@ pub struct PrepareTilesArgs {
 pub struct VsaPrepareTiles;
 
 impl Op for VsaPrepareTiles {
-    const NAME: &'static str = proto::module::operator::VSA_PREPARE_TILES;
+    const NAME: &'static str = "vsa_prepare_tiles";
 
     type Args<'a> = PrepareTilesArgs;
 }
@@ -221,7 +221,7 @@ pub struct ScoresArgs {
 pub struct VsaScores;
 
 impl Op for VsaScores {
-    const NAME: &'static str = proto::module::operator::VSA_SCORES;
+    const NAME: &'static str = "vsa_scores";
 
     type Args<'a> = ScoresArgs;
 }
@@ -258,7 +258,7 @@ pub struct CompressPooledArgs {
 pub struct VsaCompressPooled;
 
 impl Op for VsaCompressPooled {
-    const NAME: &'static str = proto::module::operator::VSA_COMPRESS_POOLED;
+    const NAME: &'static str = "vsa_compress_pooled";
 
     type Args<'a> = CompressPooledArgs;
 }

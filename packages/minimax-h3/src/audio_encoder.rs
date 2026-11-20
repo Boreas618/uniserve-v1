@@ -27,12 +27,12 @@
 //! feed-forward over the sum. Everything is FP32; a track is right-padded with zeros to whole
 //! latent frames before it is encoded, as the reference pads it.
 
-use uniserve::nn::Linear;
-use uniserve::ops::{
+use layers::nn::Linear;
+use layers::ops::{
     ActAndMul, ActAndMulArgs, AdaptiveAvgPool, AdaptiveAvgPoolArgs, DenseAttention,
     DenseAttentionArgs, LayerNorm, LayerNormArgs, Snake, SnakeArgs, activation,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
 
 use crate::audio::{AudioVaeConfig, Convolution};
 use crate::config::AUDIO_CHANNELS;
@@ -46,7 +46,7 @@ const LAYER_NORM_EPS: f32 = 1e-5;
 
 /// A Snake activation's per-channel frequency, `[channels]`.
 fn alpha(weights: &Weights<'_>) -> Result<Tensor> {
-    let alpha = weights.at("alpha").tensor(Parallel::None)?;
+    let alpha = weights.at("alpha").tensor(&[], Parallel::None)?;
     let channels = alpha.shape().iter().product();
     alpha.reshape(&[channels])
 }
@@ -77,10 +77,10 @@ struct Norm {
 }
 
 impl Norm {
-    fn new(weights: &Weights<'_>) -> Result<Self> {
+    fn new(weights: &Weights<'_>, width: usize) -> Result<Self> {
         Ok(Self {
-            weight: weights.at("weight").tensor(Parallel::None)?,
-            bias: weights.at("bias").tensor(Parallel::None)?,
+            weight: weights.at("weight").tensor(&[width], Parallel::None)?,
+            bias: weights.at("bias").tensor(&[width], Parallel::None)?,
         })
     }
 
@@ -144,26 +144,30 @@ impl Projection {
             let weight = attn
                 .at("qkv")
                 .at("weight")
-                .select(&[(0, std::slice::from_ref(&rows))])?;
-            let bias = attn.at(bias).tensor(Parallel::None)?;
+                .select(&[wide, wide], &[(0, std::slice::from_ref(&rows))])?;
+            let bias = attn.at(bias).tensor(&[wide], Parallel::None)?;
             Ok(Linear::from_weight(weight, Parallel::None).with_bias(bias))
         };
         let mlp = weights.at("mlp");
-        let biased = |name: Weights<'_>| Linear::biased(name, Parallel::None);
+        let stored_biased = |w: Weights<'_>| -> Result<Linear> {
+            let weight = w.at("weight").tensor(&[], Parallel::None)?;
+            let bias = w.at("bias").tensor(&[], Parallel::None)?;
+            Ok(Linear::from_weight(weight, Parallel::None).with_bias(bias))
+        };
 
         Ok(Self {
-            norm3: Norm::new(&weights.at("norm3"))?,
-            proj: biased(weights.at("proj"))?,
-            norm1: Norm::new(&weights.at("norm1"))?,
+            norm3: Norm::new(&weights.at("norm3"), wide)?,
+            proj: Linear::biased(weights.at("proj"), wide, channels, Parallel::None)?,
+            norm1: Norm::new(&weights.at("norm1"), wide)?,
             query: window(0, "q_bias")?,
             key: window(1, "zero_k_bias")?,
             value: window(2, "v_bias")?,
-            attn_proj: biased(attn.at("proj"))?,
-            norm2: Norm::new(&weights.at("norm2"))?,
-            mlp_norm: Norm::new(&mlp.at("norm"))?,
-            gate: biased(mlp.at("w0"))?,
-            up: biased(mlp.at("w1"))?,
-            down: biased(mlp.at("w2"))?,
+            attn_proj: Linear::biased(attn.at("proj"), channels, channels, Parallel::None)?,
+            norm2: Norm::new(&weights.at("norm2"), channels)?,
+            mlp_norm: Norm::new(&mlp.at("norm"), channels)?,
+            gate: stored_biased(mlp.at("w0"))?,
+            up: stored_biased(mlp.at("w1"))?,
+            down: stored_biased(mlp.at("w2"))?,
             heads,
             head_dim: wide / heads,
             latent_channels: channels,
@@ -366,7 +370,7 @@ impl AudioEncoder {
 
         // The posterior's mean over `[2, latent_channels, frames]`, then the latent space's
         // normalization over `[2, frames, latent_channels]`, a subtraction and a division.
-        let stacked = Tensor::concat(&[&projected[0], &projected[1]], 0)?
+        let stacked = concat(&[&projected[0], &projected[1]], 0)?
             .reshape(&[stereo, frames, self.latent_channels])?
             .permute(&[0, 2, 1])?;
         let mean = self.mean_proj.forward(&stacked)?;

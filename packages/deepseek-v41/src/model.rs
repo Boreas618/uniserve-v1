@@ -1,36 +1,40 @@
-//! The model: open, declare, next, forward.
+//! The model: open, declare, next, forward (target backbone + optional DSpark speculative drafter).
 
-use uniserve::compute::collective;
-use uniserve::nn::{Embedding, RmsNorm, sample};
-use uniserve::ops::{
+use std::cell::RefCell;
+
+use layers::nn::{Embedding, RmsNorm, sample};
+use layers::ops::{
     IndexKeys, IndexKeysArgs, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs, VocabUnpad,
     VocabUnpadArgs,
 };
-use uniserve::prelude::*;
+use layers::prelude::*;
+use uniserve::compute::collective;
 
-use crate::attention::{Attention, Layout, Lent, Rope};
+use crate::attention::{Attention, Layout, Lent, PLANES, PLANE_WIDTH, Rope};
 use crate::config::Config;
+use crate::dspark::Dspark;
 use crate::engram::{Engram, Hashing};
-use crate::hyper::{Connection, Spread, Streams};
+use crate::hyper::{Connection, NormQuant, Spread, Streams};
+use crate::kernels::{
+    DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
+};
 use crate::linear::BlockScaled;
 use crate::moe::Experts;
 
-/// What one request keeps on the device.
+/// What one request keeps on the device:
+/// - `rows`: 16-plane compact MXFP8/NVFP4 target KV + index key context (`39,936 B/pos`).
+/// - `hidden`: DSpark conditioning `main_x` (`[tokens, 5120]` BF16 = `10,240 B/pos`).
+/// - `drafter`: 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`).
 #[derive(State)]
 pub struct DeepseekV41State {
-    /// One row a position, appended: the attention state of every layer at the position
-    /// ([`Layout`]), held as the index keys of the context's one layer (one key of the row's
-    /// width a position), beside a key and value head of [`MARK`] channels, the embedding's
-    /// leading ones, which the base's flags of written pages follow. The base pages it, shares a
-    /// common prefix's pages and offloads them to the host tier.
     pub rows: Context,
+    pub hidden: Context,
+    pub drafter: Context,
 }
 
-/// The channels of a position's key and value head in [`DeepseekV41State::rows`].
-const MARK: usize = 64;
+/// The channels of a position's key and value head in each plane (`MARK = 16` BF16).
+pub(crate) const MARK: usize = 16;
 
-/// One block: an optional engram lookup, then attention and the feed-forward experts, each
-/// read from and written back to the token's streams through a hyper-connection.
 struct Block {
     engram: Option<Engram>,
     attn_connection: Connection,
@@ -41,64 +45,152 @@ struct Block {
     ffn: Experts,
 }
 
-/// What a block reads besides its streams: the batch, the rotations, the n-gram hashes and the
-/// last index source's selection.
 struct Step<'a> {
     lent: Lent<'a>,
     rope: &'a Rope,
     hashes: Option<Tensor>,
     selection: Option<Tensor>,
+    candidates: Option<Tensor>,
 }
 
 impl Block {
-    /// The block over the streams `h` `[tokens, hc, hidden]`, its attention reading them with
-    /// `pre` (the previous block's feed-forward weights): the streams after it and its own
-    /// feed-forward weights.
     fn forward(
         &self,
-        h: Tensor,
+        h: &Tensor,
         pre: Option<Spread>,
+        pre_input: Option<NormQuant>,
+        next_attn_norm: Option<&RmsNorm>,
         streams: &Streams,
         step: &mut Step<'_>,
-    ) -> Result<(Tensor, Spread)> {
-        let h = match (&self.engram, &step.hashes) {
-            (Some(engram), Some(hashes)) => engram.forward(&h, hashes)?,
-            _ => h,
+    ) -> Result<(Tensor, Spread, Option<NormQuant>)> {
+        let engram_h = match (&self.engram, &step.hashes) {
+            (Some(engram), Some(hashes)) => Some(engram.forward(h, hashes)?),
+            _ => None,
         };
+        let h_in = engram_h.as_ref().unwrap_or(h);
 
-        let attn_spread = streams.spread(&self.attn_connection, &h)?;
-        let x = self.attn_norm.forward(&streams.read(&h, pre.as_ref())?)?;
+        let attn_spread = streams.spread(&self.attn_connection, h_in)?;
+        let (x, x_codes, x_scales) = match (engram_h.is_none(), pre_input) {
+            (true, Some(inp)) => inp,
+            _ => streams.read_norm_quant(h_in, pre.as_ref(), &self.attn_norm)?,
+        };
         drop(pre);
-        let f = self
-            .attn
-            .forward(&x, &step.lent, step.rope, &mut step.selection)?;
-        drop(x);
-        let h = streams.write(&f, &h, &attn_spread)?;
-        drop(f);
+        let f = self.attn.forward_quantized(
+            &x,
+            &x_codes,
+            &x_scales,
+            &step.lent,
+            step.rope,
+            &mut step.selection,
+            &mut step.candidates,
+        )?;
+        drop((x, x_codes, x_scales));
+        let (h_mid, x, x_codes, x_scales) =
+            streams.write_and_read_norm_quant(&f, h_in, &attn_spread, &self.ffn_norm)?;
+        drop((f, engram_h, attn_spread));
 
-        let ffn_spread = streams.spread(&self.ffn_connection, &h)?;
-        let x = self
-            .ffn_norm
-            .forward(&streams.read(&h, Some(&attn_spread))?)?;
-        drop(attn_spread);
-        let f = self.ffn.forward(&x)?;
-        drop(x);
-        Ok((streams.write(&f, &h, &ffn_spread)?, ffn_spread))
+        let ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
+        let f = self.ffn.forward_quantized(&x, &x_codes, &x_scales)?;
+        drop((x, x_codes, x_scales));
+        match next_attn_norm {
+            Some(next_norm) => {
+                let (h_next, nx, nc, ns) =
+                    streams.write_and_read_norm_quant(&f, &h_mid, &ffn_spread, next_norm)?;
+                Ok((h_next, ffn_spread, Some((nx, nc, ns))))
+            }
+            None => Ok((streams.write(&f, &h_mid, &ffn_spread)?, ffn_spread, None)),
+        }
     }
 }
 
-/// The language model head: FP32 logits of the vocabulary, its rows split over the tensor
-/// group.
-struct Head {
-    /// `[vocabulary / ranks, hidden]` BF16.
+/// Vocabulary projection head: FP32 logits sharded across the tensor-parallel group.
+pub(crate) struct Head {
     projection: BlockScaled,
     vocabulary: usize,
     ranks: usize,
+    rank: usize,
 }
 
 impl Head {
-    /// The logits of the rows `rows` of `hidden`, FP32 `[rows, vocabulary]`.
-    fn forward(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
+    pub(crate) fn new(
+        projection: BlockScaled,
+        vocabulary: usize,
+        ranks: usize,
+        rank: usize,
+    ) -> Self {
+        Self {
+            projection,
+            vocabulary,
+            ranks,
+            rank,
+        }
+    }
+
+    pub(crate) fn vocabulary(&self) -> usize {
+        self.vocabulary
+    }
+
+    pub(crate) fn ranks(&self) -> usize {
+        self.ranks
+    }
+
+    pub(crate) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Computes only this TP rank's vocabulary shard (`[rows, shard]` FP32) with zero collectives.
+    pub(crate) fn local_project(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.projection.forward(hidden, DType::F32)
+    }
+
+    /// Pure-greedy distributed argmax over TP-sharded logits: gathers 8 bytes/row instead of
+    /// `[rows, vocab]` FP32 (eliminates 268 MB `all_gather` + `VocabUnpad` + `sampler.score`).
+    pub(crate) fn greedy_argmax(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        let count = rows.len();
+        let mut gathered = Tensor::temporary(&[count, hidden.width()], hidden.dtype());
+        call::<IndexSelect>(IndexSelectArgs {
+            x: hidden,
+            indices: rows,
+            out: &mut gathered,
+        })?;
+        let local_logits = self.local_project(&gathered)?;
+        drop(gathered);
+
+        let shard_step = self.vocabulary.div_ceil(self.ranks);
+        let rank_base = self.rank * shard_step;
+        let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
+
+        let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
+        call::<LocalArgmax>(LocalArgmaxArgs {
+            local_logits: &local_logits,
+            out_best: &mut local_best,
+            valid_cols,
+            rank_base,
+        })?;
+        drop(local_logits);
+
+        let mut tokens = Tensor::temporary(&[count], DType::U32);
+        if self.ranks == 1 {
+            call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
+                all_best: &local_best,
+                out_tok: &mut tokens,
+                ranks: 1,
+                vocab: self.vocabulary,
+            })?;
+        } else {
+            let mut all_best = Tensor::temporary(&[count, 2 * self.ranks], DType::I32);
+            collective::all_gather(Axis::Tensor, &local_best, &mut all_best)?;
+            call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
+                all_best: &all_best,
+                out_tok: &mut tokens,
+                ranks: self.ranks,
+                vocab: self.vocabulary,
+            })?;
+        }
+        Ok(tokens)
+    }
+
+    pub(crate) fn forward(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
         let mut gathered = Tensor::temporary(&[rows.len(), hidden.width()], hidden.dtype());
         call::<IndexSelect>(IndexSelectArgs {
             x: hidden,
@@ -109,12 +201,10 @@ impl Head {
         self.project(&gathered)
     }
 
-    /// The logits of `hidden`, its rows already gathered: FP32 `[rows, vocabulary]`.
-    fn project(&self, hidden: &Tensor) -> Result<Tensor> {
+    pub(crate) fn project(&self, hidden: &Tensor) -> Result<Tensor> {
         let rows = hidden.len();
         let projected = self.projection.forward(hidden, DType::F32)?;
 
-        // The group's shards of every row, side by side: rank `r`'s columns at `r · shard`.
         let shards = match self.ranks {
             1 => projected,
             ranks => {
@@ -135,7 +225,7 @@ impl Head {
     }
 }
 
-/// DeepSeek-V4.1 on one rank.
+/// DeepSeek-V4.1 on one rank, with optional DSpark 3-layer speculative drafter.
 pub struct DeepseekV41 {
     embed: Embedding,
     hashing: Option<Hashing>,
@@ -145,6 +235,8 @@ pub struct DeepseekV41 {
     streams: Streams,
     layout: Layout,
     rope: Rope,
+    dspark: Option<Dspark>,
+    hidden_size: usize,
 }
 
 impl Model for DeepseekV41 {
@@ -152,7 +244,7 @@ impl Model for DeepseekV41 {
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
-        let weights = checkpoint.weights();
+        let weights = checkpoint.weights(DType::Bf16);
         if config.compress_ratios.len() < config.num_hidden_layers {
             return Err(Error::new(format!(
                 "{} compression ratios for {} layers",
@@ -168,6 +260,7 @@ impl Model for DeepseekV41 {
         let layout = Layout::new(&config)?;
         let rope = Rope::new(&config)?;
         let eps = config.rms_norm_eps;
+        let hidden = config.hidden_size;
         let blocks = (0..config.num_hidden_layers)
             .map(|index| {
                 let block = weights.at("layers").at(index);
@@ -177,11 +270,11 @@ impl Model for DeepseekV41 {
                 };
                 Ok(Block {
                     engram,
-                    attn_connection: Connection::new(&block, "hc_attn")?,
-                    attn_norm: RmsNorm::new(block.at("attn_norm"), eps)?,
+                    attn_connection: Connection::new(&block, "hc_attn", config.hc_mult, hidden)?,
+                    attn_norm: RmsNorm::new(block.at("attn_norm"), hidden, eps)?,
                     attn: Attention::new(&config, block.at("attn"), mesh, index, &layout)?,
-                    ffn_connection: Connection::new(&block, "hc_ffn")?,
-                    ffn_norm: RmsNorm::new(block.at("ffn_norm"), eps)?,
+                    ffn_connection: Connection::new(&block, "hc_ffn", config.hc_mult, hidden)?,
+                    ffn_norm: RmsNorm::new(block.at("ffn_norm"), hidden, eps)?,
                     ffn: Experts::new(&config, block.at("ffn"), mesh)?,
                 })
             })
@@ -189,11 +282,14 @@ impl Model for DeepseekV41 {
 
         let split = mesh.tensor;
         let ranks = split.parts as usize;
-        let head = match ranks {
-            1 => BlockScaled::new(weights.at("head"), Parallel::None)?,
-            _ if config.vocab_size.is_multiple_of(ranks) => {
-                BlockScaled::new(weights.at("head"), Parallel::Column(split))?
-            }
+        let head_proj = match ranks {
+            1 => BlockScaled::new(weights.at("head"), hidden, config.vocab_size, Parallel::None)?,
+            _ if config.vocab_size.is_multiple_of(ranks) => BlockScaled::new(
+                weights.at("head"),
+                hidden,
+                config.vocab_size,
+                Parallel::Column(split),
+            )?,
             _ => {
                 return Err(Error::new(format!(
                     "a head of {} rows over {ranks} ranks",
@@ -202,16 +298,17 @@ impl Model for DeepseekV41 {
             }
         };
 
+        let dspark = match config.has_dspark() {
+            true => Some(Dspark::open(&config, &weights, mesh)?),
+            false => None,
+        };
+
         Ok(Self {
-            embed: Embedding::new(weights.at("embed"))?,
+            embed: Embedding::new(weights.at("embed"), config.vocab_size, hidden)?,
             hashing,
             blocks,
-            norm: RmsNorm::new(weights.at("norm"), eps)?,
-            head: Head {
-                projection: head,
-                vocabulary: config.vocab_size,
-                ranks,
-            },
+            norm: RmsNorm::new(weights.at("norm"), hidden, eps)?,
+            head: Head::new(head_proj, config.vocab_size, ranks, split.index as usize),
             streams: Streams {
                 hc: config.hc_mult,
                 iterations: config.hc_sinkhorn_iters,
@@ -220,28 +317,67 @@ impl Model for DeepseekV41 {
             },
             layout,
             rope,
+            dspark,
+            hidden_size: config.hidden_size,
         })
     }
 
     fn state(&self) -> DeepseekV41State {
+        let bf16 = DType::Bf16.size();
+        let plane_bytes = (2 * MARK + self.layout.plane_width) * bf16;
         DeepseekV41State {
-            rows: Context::append((2 * MARK + self.layout.width) * DType::Bf16.size()),
+            rows: Context::append(self.layout.planes * plane_bytes),
+            hidden: Context::append(self.hidden_size * bf16),
+            drafter: Context::append(plane_bytes),
         }
     }
 
     fn next(&self, request: &Request) -> Option<Call> {
-        // The tokens not yet computed: the rest of the prompt, or the token just sampled.
-        match request.pending() {
-            0 => None,
-            tokens => Some(Call::new("forward", tokens)),
+        let tokens = request.pending();
+        if tokens == 0 {
+            return None;
         }
+        let function = match self.dspark.is_some() {
+            true => "verify",
+            false => "forward",
+        };
+        Some(Call::new(function, tokens))
     }
 
     fn forward(&self, batch: &mut Batch<DeepseekV41State>) -> Result<Outputs> {
+        if batch.function() == "draft" {
+            let Some(dspark) = &self.dspark else {
+                return Err(Error::new("checkpoint carries no DSpark drafter"));
+            };
+            // Stateless Step-0 detection: Step 0 carries `tokens > rows` (`4*R`, `512`, or `4096`)
+            // during serving/capture, and `F32` dummy sampling during `ShapeHost` discovery;
+            // chained Steps 1..DRAFT_TOKENS always pass `ids.len() == logits.len() == rows` with
+            // `U32` sampling. Keeping this stateless avoids cross-thread races between concurrent
+            // paired comparisons on the worker thread and graph capture on the capture thread.
+            let is_step0 =
+                batch.ids.len() != batch.logits.len() || batch.sampling.dtype() != DType::U32;
+            let (past_hidden, _) = batch.state.hidden.split();
+            return if is_step0 {
+                dspark.draft_step0(
+                    batch.ids,
+                    batch.positions,
+                    batch.logits,
+                    past_hidden,
+                    &mut batch.state.drafter,
+                    &self.embed,
+                    &self.head,
+                    &self.streams,
+                    &self.rope,
+                )
+            } else {
+                dspark.draft_pop(past_hidden)
+            };
+        }
+
         let (ids, logits_rows, sampling) = (batch.ids, batch.logits, batch.sampling);
         let (positions, offsets) = (batch.positions, batch.offsets);
         let embedded = self.embed.forward(ids)?;
-        let (tables, slots, rows) = self.place(&embedded, &mut batch.state.rows)?;
+        let (tables, slots, planes) = self.place(&embedded, &mut batch.state.rows)?;
         let mut h = self.streams.expand(&embedded)?;
         drop(embedded);
 
@@ -251,75 +387,119 @@ impl Model for DeepseekV41 {
                 offsets,
                 tables,
                 slots,
-                rows: std::cell::RefCell::new(rows),
+                planes: RefCell::new(planes),
             },
             rope: &self.rope,
             hashes: None,
             selection: None,
+            candidates: None,
         };
         if let Some(hashing) = &self.hashing {
             step.hashes = Some(hashing.hash(ids, positions, offsets)?);
         }
 
+        let mut captured: Vec<Tensor> = Vec::with_capacity(3);
         let mut pre = None;
-        for block in &self.blocks {
-            let (next, spread) = block.forward(h, pre, &self.streams, &mut step)?;
+        let mut pre_input = None;
+        for (layer_id, block) in self.blocks.iter().enumerate() {
+            let next_attn_norm = self
+                .blocks
+                .get(layer_id + 1)
+                .filter(|next_block| next_block.engram.is_none())
+                .map(|next_block| &next_block.attn_norm);
+            let (next, spread, next_input) =
+                block.forward(&h, pre, pre_input, next_attn_norm, &self.streams, &mut step)?;
+            if let Some(dspark) = &self.dspark
+                && dspark.target_layers.contains(&layer_id)
+            {
+                captured.push(h);
+            }
             h = next;
             pre = Some(spread);
+            pre_input = next_input;
         }
+        drop(pre_input);
         drop(step);
 
-        // Every token's streams read with the last feed-forward weights and normalized: the
-        // hidden states, whose rows that choose a token the head projects.
         let x = self.streams.read(&h, pre.as_ref())?;
         drop((h, pre));
         let normalized = self.norm.forward(&x)?;
         drop(x);
-        let logits = self.head.forward(&normalized, logits_rows)?;
-        let tokens = sample(&logits, sampling)?;
+        let tokens = if sampling.shape().len() == 2 && sampling.width() == 0 {
+            self.head.greedy_argmax(&normalized, logits_rows)?
+        } else {
+            let logits = self.head.forward(&normalized, logits_rows)?;
+            let tokens = sample(&logits, sampling)?;
+            drop(logits);
+            tokens
+        };
 
+        if let Some(dspark) = &self.dspark {
+            drop(normalized);
+            let main_x = dspark.combine_hidden(&captured[0], &captured[1], &captured[2])?;
+            drop(captured);
+            let (_, kept) = batch.state.hidden.split();
+            compute::copy(kept, &main_x)?;
+            return Ok(Outputs::tokens(tokens).hidden(main_x));
+        }
+
+        let (_, kept) = batch.state.hidden.split();
+        compute::copy(kept, &normalized)?;
         Ok(Outputs::tokens(tokens).hidden(normalized))
     }
 
-    /// The head's logits of normalized hidden rows, as the forward projects its chosen rows.
     fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
         self.head.project(hidden)
     }
 }
 
 impl DeepseekV41 {
-    /// The step's place in the rows context: each token's key and value head of [`MARK`]
-    /// channels written (the leading channels of its embedding), then the rows of every
-    /// position, `[pages, page, width]` BF16, with each request's pages `[requests, pitch]` U32
-    /// and each token's slot `[tokens]` I32, as the base lends them: `(tables, slots, rows)`.
-    fn place(&self, embedded: &Tensor, rows: &mut Context) -> Result<(Tensor, Tensor, Tensor)> {
+    /// Binds all 16 planes of the target context (`rows`), returning `(tables, slots, planes)`.
+    fn place(
+        &self,
+        embedded: &Tensor,
+        rows: &mut Context,
+    ) -> Result<(Tensor, Tensor, Vec<Tensor>)> {
         let tokens = embedded.len();
         let key = embedded
             .narrow(1, 0, MARK)?
             .contiguous()?
             .reshape(&[tokens, 1, MARK])?;
-        let (past, present) = rows.split();
-        call::<KvWrite>(KvWriteArgs {
-            key: &key,
-            value: &key,
-            past,
-            present,
-            layer: 0,
-        })?;
 
-        let (mut plane, mut tables, mut slots) =
-            (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
-        let (past, present) = rows.split();
-        call::<IndexKeys>(IndexKeysArgs {
-            past,
-            present,
-            layer: 0,
-            width: self.layout.width,
-            ratio: 1,
-            keys: &mut plane,
-            tables: &mut tables,
-            slots: &mut slots,
-        })?;
-        Ok((tables, slots, plane))
+        let mut planes = Vec::with_capacity(PLANES);
+        let mut tables = Tensor::unbound();
+        let mut slots = Tensor::unbound();
+
+        for layer in 0..PLANES {
+            let (past, present) = rows.split();
+            call::<KvWrite>(KvWriteArgs {
+                key: &key,
+                value: &key,
+                past,
+                present,
+                layer,
+            })?;
+
+            let mut plane = Tensor::unbound();
+            let (mut t, mut s) = (Tensor::unbound(), Tensor::unbound());
+            let (past, present) = rows.split();
+            call::<IndexKeys>(IndexKeysArgs {
+                past,
+                present,
+                layer,
+                width: PLANE_WIDTH,
+                ratio: 1,
+                keys: &mut plane,
+                tables: &mut t,
+                slots: &mut s,
+            })?;
+            if layer == 0 {
+                tables = t;
+                slots = s;
+            }
+            planes.push(plane);
+        }
+
+        Ok((tables, slots, planes))
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::executor::messages::{FromPeer, MainProcessRequest, MainProcessResponse, ToPeer};
 use crate::executor::peers::{Liveness, accept, register};
-use crate::memory::cache::info::CacheSegment;
+use crate::memory::pool::info::CacheSegment;
 use crate::process::generation;
 use std::thread::JoinHandle;
 

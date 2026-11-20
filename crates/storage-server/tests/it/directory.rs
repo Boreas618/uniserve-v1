@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{Hits, Holding, NodeHits};
-use ::storage::runtime::Tier;
+use ::storage::runtime::Medium;
 use ::storage::{Client, Key};
 
 use crate::PATIENCE;
@@ -99,7 +99,7 @@ fn a_report_replaces_what_its_node_reported_before() {
         peer.report_holdings(
             "model".into(),
             "other".into(),
-            vec![holding(Tier::Device, device), holding(Tier::Host, host)],
+            vec![holding(Medium::Device, device), holding(Medium::Host, host)],
         )
         .unwrap();
     };
@@ -176,38 +176,111 @@ fn batch(events: &[(&str, String)]) -> Vec<u8> {
     out
 }
 
+/// Minimal pure-Rust ZMTP 3.0 NULL-security PUB server for testing `directory::events`.
+struct TestZmtpPub {
+    endpoint: String,
+    sender: std::sync::mpsc::Sender<Vec<Vec<u8>>>,
+}
+
+impl TestZmtpPub {
+    fn start() -> Self {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<Vec<u8>>>();
+        let clients: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let accepted = std::sync::Arc::clone(&clients);
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else { break };
+                let _ = stream.set_nodelay(true);
+                let mut greeting = [0_u8; 64];
+                greeting[0] = 0xFF;
+                greeting[9] = 0x7F;
+                greeting[10] = 3;
+                greeting[12..16].copy_from_slice(b"NULL");
+                if stream.write_all(&greeting).is_err() {
+                    continue;
+                }
+                let mut peer = [0_u8; 64];
+                if stream.read_exact(&mut peer).is_err() {
+                    continue;
+                }
+                let mut ready = Vec::new();
+                ready.push(5);
+                ready.extend_from_slice(b"READY");
+                ready.push(11);
+                ready.extend_from_slice(b"Socket-Type");
+                ready.extend_from_slice(&3_u32.to_be_bytes());
+                ready.extend_from_slice(b"PUB");
+                let _ = stream.write_all(&[0x04, ready.len() as u8]);
+                let _ = stream.write_all(&ready);
+                // Read client READY + subscription frame.
+                let mut hdr = [0_u8; 2];
+                if stream.read_exact(&mut hdr).is_err() {
+                    continue;
+                }
+                let mut buf = vec![0_u8; usize::from(hdr[1])];
+                if stream.read_exact(&mut buf).is_err() {
+                    continue;
+                }
+                if stream.read_exact(&mut hdr).is_err() {
+                    continue;
+                }
+                let mut sub = vec![0_u8; usize::from(hdr[1])];
+                if stream.read_exact(&mut sub).is_err() {
+                    continue;
+                }
+                accepted.lock().unwrap().push(stream);
+            }
+        });
+
+        std::thread::spawn(move || {
+            while let Ok(frames) = receiver.recv() {
+                let mut encoded = Vec::new();
+                for (index, frame) in frames.iter().enumerate() {
+                    let more = u8::from(index + 1 < frames.len());
+                    if frame.len() < 256 {
+                        encoded.push(more);
+                        encoded.push(frame.len() as u8);
+                    } else {
+                        encoded.push(more | 0x02);
+                        encoded.extend_from_slice(&(frame.len() as u64).to_be_bytes());
+                    }
+                    encoded.extend_from_slice(frame);
+                }
+                let mut guard = clients.lock().unwrap();
+                guard.retain_mut(|stream| stream.write_all(&encoded).is_ok());
+            }
+        });
+
+        Self { endpoint, sender }
+    }
+
+    fn send(&self, frames: Vec<Vec<u8>>) {
+        let _ = self.sender.send(frames);
+    }
+}
+
 /// The directory subscribes to the master's object events: the pages whose objects the master
 /// stored count as the store's hit, past them none, and a page whose every object the master
 /// removed counts no more. A batch numbered below the last one is a master that restarted, whose
 /// store holds nothing of what it held before.
 #[test]
 fn the_directory_follows_the_store_s_pages_by_the_master_s_object_events() {
-    use zeromq::{Socket as _, SocketSend as _};
-
-    // The socket's tasks (accepting the subscriber, reading its subscription) run on a worker
-    // of the test's runtime while the test waits.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let _entered = runtime.enter();
-    let mut publisher = zeromq::PubSocket::new();
-    let bound = runtime
-        .block_on(publisher.bind("tcp://127.0.0.1:0"))
-        .unwrap();
-    let endpoint = bound.to_string();
-    let endpoint = endpoint.trim_start_matches("tcp://").to_owned();
-
-    let leader = Running::with_settings(settings(None, Some(endpoint)));
+    let publisher = TestZmtpPub::start();
+    let leader = Running::with_settings(settings(None, Some(publisher.endpoint.clone())));
     let mut head = head(&leader.socket);
     let chain = [key(1), key(2), key(3)];
-    let mut send = |sequence: u64, events: &[(&str, String)]| {
-        let frames = [Vec::new(), sequence.to_be_bytes().to_vec(), batch(events)];
-        let mut message = zeromq::ZmqMessage::from(frames[0].clone());
-        message.push_back(frames[1].clone().into());
-        message.push_back(frames[2].clone().into());
-        runtime.block_on(publisher.send(message)).unwrap();
+    let send = |sequence: u64, events: &[(&str, String)]| {
+        publisher.send(vec![
+            Vec::new(),
+            sequence.to_be_bytes().to_vec(),
+            batch(events),
+        ]);
     };
 
     // The subscriber connects at its own pace: the master's events are published until the

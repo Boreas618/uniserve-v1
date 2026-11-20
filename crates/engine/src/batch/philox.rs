@@ -6,7 +6,7 @@
 //! depth, completion order, and replay.
 //!
 //! This module is the one implementation of a token draw: the causal-LM
-//! runner (`crate::runner::causal_lm`) computes each sampled row's uniform
+//! runner (`crate::runner::step`) computes each sampled row's uniform
 //! from the row's [`DrawAddress`], which the scheduler writes into the batch,
 //! and the engine simulator draws the same values for the same coordinates.
 //! The scheme is sglang's seeded sampling (`multinomial_with_seed`: a hash of

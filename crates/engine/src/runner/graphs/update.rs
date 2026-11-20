@@ -74,6 +74,9 @@ pub(super) struct State {
     /// The step the next replay or eager forward is, when the worker stated one
     /// ([`Graphs::mark_step`]): its batch's number.
     pub(super) step: Option<u64>,
+    /// The step id for aligning local TP ranks in [`Graphs::replay`]; kept independent of
+    /// `step` so [`Graphs::bracket_step`] can consume `step` without suppressing replay alignment.
+    pub(super) align_step: Option<u64>,
     /// What paired forwards are compared with, once the device's scratch pool gave its region
     /// ([`Graphs::set_shadow`]).
     pub(super) shadow: Option<Arc<Mutex<ops::Comparison>>>,
@@ -286,7 +289,7 @@ impl Graphs {
         let mut state = self.state.borrow_mut();
         validate_install_state(&mut state, bucket, number, graph.is_some())?;
         if let Some(graph) = graph {
-            record_installed_graph(&mut state, *bucket, number, graph);
+            record_installed_graph(&mut state, bucket.clone(), number, graph);
         }
         Ok(())
     }
@@ -319,7 +322,7 @@ impl Graphs {
     /// ascending order; empty when every one is, or no generation is being prepared.
     pub(crate) fn pending(&self) -> Vec<Bucket> {
         match &self.state.borrow().update {
-            Update::Preparing { pending, .. } => pending.iter().copied().collect(),
+            Update::Preparing { pending, .. } => pending.iter().cloned().collect(),
             _ => Vec::new(),
         }
     }
@@ -335,7 +338,11 @@ impl Graphs {
     /// installed yet.
     pub fn switch_buckets(&self, number: u64, buckets: &[Bucket]) -> Result<()> {
         let mut state = self.state.borrow_mut();
-        let held: BTreeSet<Bucket> = state.graphs.keys().map(|(bucket, _)| *bucket).collect();
+        let held: BTreeSet<Bucket> = state
+            .graphs
+            .keys()
+            .map(|(bucket, _)| bucket.clone())
+            .collect();
 
         let Update::Preparing {
             next,
@@ -361,7 +368,7 @@ impl Graphs {
                      installed"
                 )));
             }
-            switched.insert(*bucket);
+            switched.insert(bucket.clone());
         }
         Ok(())
     }
@@ -449,6 +456,11 @@ impl Graphs {
 
         // The last reference to the kept generation's kernels that no graph holds drops here.
         state.update = Update::Steady;
+        drop(state);
+        let _ = platform::reclaim::flush();
+        if let Some(cuda) = &self.device {
+            let _ = cuda.stream.device().trim_graph_memory();
+        }
         Ok(())
     }
 
@@ -477,6 +489,11 @@ impl Graphs {
         state
             .graphs
             .retain(|(_, generation), _| *generation != number);
+        drop(state);
+        let _ = platform::reclaim::flush();
+        if let Some(cuda) = &self.device {
+            let _ = cuda.stream.device().trim_graph_memory();
+        }
         Ok(())
     }
 
@@ -742,11 +759,11 @@ fn validate_install_state(
 /// Inserts an installed `graph` for `(bucket, number)` and updates input-value bounds and profile.
 fn record_installed_graph(state: &mut State, bucket: Bucket, number: u64, graph: Graph) {
     let bound = input_bound(&graph.copies);
-    let held = state.inputs.entry(bucket).or_default();
+    let held = state.inputs.entry(bucket.clone()).or_default();
     *held = (*held).max(bound);
     state
         .profiles
-        .entry(bucket)
+        .entry(bucket.clone())
         .or_insert_with(|| graph.table.clone());
     state.graphs.insert((bucket, number), graph);
 }
@@ -762,7 +779,7 @@ fn replaced_graph_keys(state: &State) -> Vec<(Bucket, u64)> {
                 .keys()
                 .any(|(other, newer)| other == bucket && newer > generation)
         })
-        .copied()
+        .cloned()
         .collect()
 }
 
@@ -796,6 +813,7 @@ impl State {
             buffer,
             prepared: None,
             step: None,
+            align_step: None,
             shadow: None,
             uncompared: Vec::new(),
             launches: 0,

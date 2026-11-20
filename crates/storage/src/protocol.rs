@@ -61,14 +61,14 @@
 //! retain and release under its own epoch alone, so an epoch that starts
 //! beside another neither takes nor releases the other's storage.
 //!
-//! **Tensor.** Read-only retained storage with a key
-//! ([`TensorRecord`] with [`Access::ReadOnly`] over a [`StorageRecord`]):
+//! **Tensor.** Shared retained storage with a key
+//! ([`TensorRecord`] with [`Sharing::Shared`] over a [`StorageRecord`]):
 //! weights, shared by every process that maps them. Published with
 //! [`Request::Put`], mapped with [`Request::Get`] ([`Mode::Read`]), kept with
 //! [`Request::Retain`].
 //!
-//! **Storage.** Exclusive storage with one writer
-//! ([`TensorRecord`] with [`Access::Exclusive`]): cache segments, buffer
+//! **Storage.** Private storage with one writer
+//! ([`TensorRecord`] with [`Sharing::Private`]): cache segments, buffer
 //! pools, latent buffers. Its creator writes it; a successor of the same
 //! scope adopts it ([`Request::Get`] with [`Mode::Write`], once the previous
 //! writer is out) or maps it in standby and is promoted
@@ -225,7 +225,11 @@ pub enum Request {
     /// Release every tensor the caller's scope retains in the caller's epoch
     /// that `keys` does not list; the copies of listed keys at the locations
     /// `at` lists are retained (every copy when `at` is empty).
-    Retain { keys: Vec<Key>, at: Vec<Location> },
+    Retain {
+        #[serde(with = "crate::serde_core::vec_key")]
+        keys: Vec<Key>,
+        at: Vec<Location>,
+    },
     /// Epochs in the head's deployment retain their weights and the exact
     /// `cache_keys` holding completed rollback copies. Their retention of
     /// every other exclusive tensor ends. A tensor no other epoch retains
@@ -237,6 +241,7 @@ pub enum Request {
     /// Responded with `Retained`.
     KeepWeights {
         epochs: Vec<u64>,
+        #[serde(with = "crate::serde_core::vec_key")]
         cache_keys: Vec<Key>,
     },
     /// From a head: epoch `epoch` of its deployment keeps its weights in
@@ -262,6 +267,7 @@ pub enum Request {
     /// every location when `at` is empty), with their storages'
     /// descriptors, and the keys with no such copy.
     Get {
+        #[serde(with = "crate::serde_core::vec_key")]
         keys: Vec<Key>,
         mode: Mode,
         at: Vec<Location>,
@@ -269,7 +275,12 @@ pub enum Request {
     /// Allocate an exclusive byte tensor in host storage after host
     /// admission. Returns its retained storage through `Got`, with write
     /// ownership belonging to this worker and lifetime to its epoch.
-    AllocateHost { key: Key, name: String, bytes: u64 },
+    AllocateHost {
+        #[serde(with = "crate::serde_core::key")]
+        key: Key,
+        name: String,
+        bytes: u64,
+    },
     /// Publish tensors whose bytes are written, over the storages this
     /// message carries. Read-only tensors become readable; exclusive ones
     /// keep the caller as their writer. A key names what a tensor's bytes
@@ -283,10 +294,16 @@ pub enum Request {
     },
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
-    Promote { keys: Vec<Key> },
+    Promote {
+        #[serde(with = "crate::serde_core::vec_key")]
+        keys: Vec<Key>,
+    },
     /// Give up write access: the caller has drained its streams and
     /// unmapped or downgraded its mappings.
-    Release { keys: Vec<Key> },
+    Release {
+        #[serde(with = "crate::serde_core::vec_key")]
+        keys: Vec<Key>,
+    },
     /// Every tensor, storage and claim the server holds.
     List,
     /// Serve with `settings` from now on, every one of which the running server takes
@@ -452,7 +469,7 @@ pub enum Request {
     /// numbering, or more than eight device memories over the deployment's
     /// sessions. A host region's storage is admitted part by part, as each
     /// rank of this host takes its part ([`Request::HostPart`]), not here.
-    Open(Open),
+    Open(#[serde(with = "crate::serde_core::open")] Open),
     /// From the engine's main process that opened its session: its
     /// workers have stopped, and the session closes as the session of an
     /// engine that is gone (`specs/buffer-pool.md` §12.4). Responded with
@@ -511,6 +528,7 @@ pub enum Request {
     /// the table, the free ranges or a region already.
     Grant {
         region: String,
+        #[serde(with = "crate::serde_core::segment")]
         segment: Segment,
         first: u32,
         units: u32,
@@ -524,7 +542,11 @@ pub enum Request {
     /// the storages; refused, changing nothing, while a unit of it is in a
     /// region (a resize shrinks the regions first), or when the table holds
     /// no such segment.
-    Withdraw { region: String, segment: Segment },
+    Withdraw {
+        region: String,
+        #[serde(with = "crate::serde_core::segment")]
+        segment: Segment,
+    },
     /// From a worker: part `part` of the host region `region` of its
     /// deployment's buffer pool, `bytes` of every unit, whose memfd the
     /// server creates at the first request (on `numa_node` when given) and
@@ -577,6 +599,7 @@ pub enum Request {
     Pages {
         region: String,
         part: u32,
+        #[serde(with = "crate::serde_core::vec_key_pair")]
         pages: Vec<(Key, u32)>,
         upload: bool,
     },
@@ -629,14 +652,19 @@ pub enum Request {
     /// pages held, and may lag what the tiers hold, which costs only reuse. A server that holds
     /// no directory (one that reports to another) knows its own node alone. Responded with
     /// [`Response::Hits`], one entry per chain in order.
-    Hits { chains: Vec<Vec<Key>> },
+    Hits {
+        #[serde(with = "crate::serde_core::vec_vec_key")]
+        chains: Vec<Vec<Key>>,
+    },
 }
 
 /// The pages one tier of a node holds, as a node reports them to the cluster directory
 /// ([`Request::Holdings`]): least recently used first, and the pages the tier can hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holding {
-    pub tier: crate::runtime::Tier,
+    #[serde(with = "crate::serde_core::medium")]
+    pub tier: crate::runtime::Medium,
+    #[serde(with = "crate::serde_core::vec_key")]
     pub keys: Vec<Key>,
     pub capacity: u64,
 }
@@ -806,7 +834,7 @@ pub enum Response {
     /// The session a [`Request::Open`] opened. The descriptors of each
     /// scheduler's queue pair (`crate::QueueDescriptors`) travel with it, in
     /// the order of [`Open::schedulers`].
-    Opened(Opened),
+    Opened(#[serde(with = "crate::serde_core::opened")] Opened),
     Closed,
     Placed,
     Granted,
@@ -941,6 +969,7 @@ pub enum Event {
     Upload {
         task: u64,
         pool: u64,
+        #[serde(with = "crate::serde_core::vec_key_pair")]
         pages: Vec<(Key, u64)>,
     },
     /// To the connector: read these pages from the KV storage into their
@@ -948,6 +977,7 @@ pub enum Event {
     Download {
         task: u64,
         pool: u64,
+        #[serde(with = "crate::serde_core::vec_key_pair")]
         pages: Vec<(Key, u64)>,
     },
     /// To the head that asked for task `task` ([`Request::Pages`]): one

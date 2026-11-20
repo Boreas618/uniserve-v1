@@ -49,7 +49,7 @@ pub struct WeightedRmsNormArgs {
 pub struct WeightedRmsNorm;
 
 impl Op for WeightedRmsNorm {
-    const NAME: &'static str = proto::module::operator::WEIGHTED_RMS_NORM;
+    const NAME: &'static str = "weighted_rms_norm";
 
     type Args<'a> = WeightedRmsNormArgs;
 }
@@ -86,7 +86,7 @@ pub struct ScaledResidualRmsNormArgs {
 pub struct ScaledResidualRmsNorm;
 
 impl Op for ScaledResidualRmsNorm {
-    const NAME: &'static str = proto::module::operator::SCALED_RESIDUAL_RMS_NORM;
+    const NAME: &'static str = "scaled_residual_rms_norm";
 
     type Args<'a> = ScaledResidualRmsNormArgs;
 }
@@ -120,7 +120,7 @@ pub struct ScaledResidualLayerNormArgs {
 pub struct ScaledResidualLayerNorm;
 
 impl Op for ScaledResidualLayerNorm {
-    const NAME: &'static str = proto::module::operator::SCALED_RESIDUAL_LAYER_NORM;
+    const NAME: &'static str = "scaled_residual_layer_norm";
 
     type Args<'a> = ScaledResidualLayerNormArgs;
 }
@@ -143,7 +143,7 @@ pub struct ScaledResidualArgs {
 pub struct ScaledResidual;
 
 impl Op for ScaledResidual {
-    const NAME: &'static str = proto::module::operator::SCALED_RESIDUAL;
+    const NAME: &'static str = "scaled_residual";
 
     type Args<'a> = ScaledResidualArgs;
 }
@@ -167,7 +167,7 @@ pub struct SigmoidGatedAddArgs {
 pub struct SigmoidGatedAdd;
 
 impl Op for SigmoidGatedAdd {
-    const NAME: &'static str = proto::module::operator::SIGMOID_GATED_ADD;
+    const NAME: &'static str = "sigmoid_gated_add";
 
     type Args<'a> = SigmoidGatedAddArgs;
 }
@@ -201,7 +201,7 @@ pub struct ScaledAddArgs {
 pub struct ScaledAdd;
 
 impl Op for ScaledAdd {
-    const NAME: &'static str = proto::module::operator::SCALED_ADD;
+    const NAME: &'static str = "scaled_add";
 
     type Args<'a> = ScaledAddArgs;
 }

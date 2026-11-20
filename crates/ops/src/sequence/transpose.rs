@@ -35,7 +35,7 @@ pub struct Args {
 pub struct Transpose;
 
 impl Op for Transpose {
-    const NAME: &'static str = proto::module::operator::TRANSPOSE;
+    const NAME: &'static str = "transpose";
 
     type Args<'a> = Args;
 }

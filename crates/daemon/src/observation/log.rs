@@ -44,13 +44,6 @@ pub(crate) struct StatsLog {
 }
 
 impl StatsLog {
-    /// Adds a finished request's tokens.
-    pub(crate) fn usage(&self, prompt_tokens: u64, generation_tokens: u64) {
-        let mut interval = service::lock(&self.interval);
-        interval.prompt_tokens += prompt_tokens;
-        interval.generation_tokens += generation_tokens;
-    }
-
     /// Adds one scheduler's interval report.
     pub(crate) fn scheduler(&self, replica: u32, scheduler: u32, stats: &SchedulerStats) {
         let mut interval = service::lock(&self.interval);

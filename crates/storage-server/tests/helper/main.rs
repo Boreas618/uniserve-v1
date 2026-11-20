@@ -17,7 +17,7 @@ use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ::storage::protocol::{Access, Claim, Key, Location, Role, Scope, StorageRecord, TensorRecord};
+use ::storage::protocol::{Sharing, Claim, Key, Location, Role, Scope, StorageRecord, TensorRecord};
 use ::storage::runtime::{Completion, GroupId, Open, OwnerId, Request, RequestId};
 use ::storage::{Client, Interest, QueuePair};
 use clap::Parser as _;
@@ -167,7 +167,7 @@ fn writer(
             dtype: "uint8".into(),
             shape: vec![bytes],
             strides: vec![1],
-            access: Access::Exclusive,
+            access: Sharing::Private,
         }],
         &[(
             StorageRecord {
@@ -187,7 +187,8 @@ fn writer(
 }
 
 fn engine(socket: &std::path::Path, epoch: u64, open: &str) -> anyhow::Result<()> {
-    let open: Open = ::storage::protocol::decode(&unhex(open)?)?;
+    let open: Open =
+        ::storage::protocol::decode::<::storage::serde_core::OpenOwned>(&unhex(open)?)?.0;
     let mut engine = Client::connect(
         socket,
         Role::Head {

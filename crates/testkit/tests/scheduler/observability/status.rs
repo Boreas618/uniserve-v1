@@ -8,11 +8,11 @@
 //! waiting queue, its tokens while it runs, and one terminal event when it ends, after which
 //! nothing more is sent for it.
 
-use engine::batch::{ErrorCode, Phase};
+use engine::batch::ErrorCode;
 use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, RejectionKind, RequestId, StopReason};
 
-use crate::harness::{Deployment, EOS, Harness, chat_image, pipeline, token, video};
+use crate::harness::{Deployment, EOS, Harness, chat_image, token};
 
 /// Tokens a case scripts: below the fake's sampled window, above every prompt's ids.
 const FIRST: u32 = 950;
@@ -350,7 +350,7 @@ fn a_failed_call_fails_its_request_with_an_error_naming_the_call() {
     };
     let failed = harness.batches_of(id).pop().unwrap();
     let row = failed.requests.iter().position(|of| *of == id).unwrap();
-    let call = format!("call {}.{row} ({:?}) failed", failed.id.0, Phase::Decode);
+    let call = format!("call {}.{row} (decode) failed", failed.id.0);
     assert!(message.starts_with(&call), "{message}");
     assert!(
         message.contains(ErrorCode::ResourceError.as_str()),
@@ -403,50 +403,6 @@ fn a_request_that_outgrows_the_cache_ends_at_the_length_the_cache_holds() {
     );
 }
 
-/// A video request runs from waiting to `Completed`: its progress while it runs, then its
-/// artifact, then its end (SD §7.3 "Progress and artifact").
-#[test]
-fn a_video_request_finishes_completed_after_its_artifact() {
-    let mut harness = Deployment::video(&[&pipeline().phases]).build();
-    let id = harness.submit_video(video(1, 1));
-    harness.settle(200);
-    video_completed(&harness, id);
-}
-
-/// A video request whose media units take several decode rounds completes as one of one round.
-#[test]
-fn a_video_request_of_several_units_finishes_completed() {
-    let mut harness = Deployment::video(&[&pipeline().phases]).build();
-    let id = harness.submit_video(video(1, 2));
-    harness.settle(300);
-    video_completed(&harness, id);
-}
-
-/// Request `id`'s events are those of a video request that completed: `Scheduled`, its progress,
-/// its artifact, then `Finished` with `Completed` and its prompt as its usage.
-fn video_completed(harness: &Harness, id: RequestId) {
-    let events = harness.events(id);
-    assert!(
-        matches!(events.first(), Some(Event::Scheduled { .. })),
-        "{events:?}"
-    );
-    let [.., Event::Artifact(artifact), terminal] = &events[..] else {
-        panic!("{events:?}");
-    };
-    assert_eq!(artifact.content_type, "video/mp4");
-    assert_eq!(
-        format!("{terminal:?}"),
-        finished(FinishReason::Completed, None, 40, 0)
-    );
-    let running = &events[1..events.len() - 2];
-    assert!(
-        running
-            .iter()
-            .all(|event| matches!(event, Event::MediaProgress { .. })),
-        "{events:?}"
-    );
-}
-
 /// A request that fails its validation is rejected as invalid at its arrival, and the scheduler
 /// keeps nothing of it.
 #[test]
@@ -491,7 +447,7 @@ fn a_request_beyond_the_queue_bound_is_rejected_at_arrival_as_overloaded() {
 /// A token request to a deployment that holds no KV cache is rejected as invalid at its arrival.
 #[test]
 fn a_token_request_without_a_kv_cache_to_run_on_is_rejected_at_arrival() {
-    let mut harness = Deployment::video(&[&pipeline().phases]).build();
+    let mut harness = Deployment::no_kv().build();
     let id = harness.submit(token(1, 10, 4));
     let events = harness.events(id);
     let [Event::Rejected { kind, message }] = &events[..] else {

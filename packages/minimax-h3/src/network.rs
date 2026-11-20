@@ -37,17 +37,17 @@
 //!   stage, the next stage's input and, from the last stage, every stage's rows, from which each
 //!   reads the velocities.
 
+use layers::nn::{
+    AdaLnBlock, AdaLnOut, DenseAttention, FeedForward, Linear, RmsNorm, Rotary, Tiles,
+    TimestepEmbedding, VsaAttention, silu,
+};
+use layers::ops::{
+    DenseAttentionVarlen, DenseAttentionVarlenArgs, Linear as LinearOp, LinearArgs, QkNormRope,
+    QkNormRopeArgs, Sinusoidal, SinusoidalArgs,
+};
+use layers::prelude::*;
 use uniserve::compute::collective::Work;
 use uniserve::mesh::Projection;
-use uniserve::nn::{
-    AdaLnBlock, AdaLnOut, DenseAttention, FeedForward, Linear, RmsNorm, Rotary, Tiles,
-    VsaAttention, silu,
-};
-use uniserve::ops::{
-    DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs, Sinusoidal,
-    SinusoidalArgs,
-};
-use uniserve::prelude::*;
 
 use crate::config::{DenoiserConfig, ScheduleConfig, TransformerConfig};
 
@@ -160,6 +160,9 @@ impl Attention {
         }
         let heads = all_heads / shares;
 
+        let hidden = transformer.hidden_size as usize;
+        let inner = all_heads * head_dim;
+
         // A member's heads' rows of an input projection: its share of its tensor rank's heads,
         // which lie together.
         let member = |name: &str, index: u32| -> Result<Linear> {
@@ -170,7 +173,7 @@ impl Attention {
                     index: tensor.index * members + index,
                 }),
             };
-            Linear::new(weights.at(name), parallel)
+            Linear::new(weights.at(name), hidden, inner, parallel)
         };
         let reads = match config.vsa {
             Some(_) => &INPUTS[..],
@@ -190,8 +193,14 @@ impl Attention {
 
         let mixer = match config.vsa {
             None => Mixer::Dense {
-                query_gain: weights.at("norm_q").at("weight").tensor(Parallel::None)?,
-                key_gain: weights.at("norm_k").at("weight").tensor(Parallel::None)?,
+                query_gain: weights
+                    .at("norm_q")
+                    .at("weight")
+                    .tensor(&[head_dim], Parallel::None)?,
+                key_gain: weights
+                    .at("norm_k")
+                    .at("weight")
+                    .tensor(&[head_dim], Parallel::None)?,
             },
             Some(vsa) => Mixer::Sparse(VsaAttention::new(
                 &weights,
@@ -212,7 +221,7 @@ impl Attention {
 
         Ok(Self {
             inputs,
-            output: Linear::new(weights.at("to_out.0"), output)?,
+            output: Linear::new(weights.at("to_out.0"), inner, hidden, output)?,
             mixer,
             heads,
             head_dim,
@@ -253,7 +262,7 @@ impl Attention {
             .iter()
             .map(|projection| projection.forward(rows))
             .collect::<Result<Vec<_>>>()?;
-        Tensor::concat(&blocks.iter().collect::<Vec<_>>(), 0)
+        concat(&blocks.iter().collect::<Vec<_>>(), 0)
     }
 
     /// Input projection `index` of `rows` ([`Self::gathered_rows`]) as this rank's heads of its group's
@@ -661,7 +670,7 @@ impl Block {
             outputs.push(output);
         }
 
-        Tensor::concat(&outputs.iter().collect::<Vec<_>>(), 0)
+        concat(&outputs.iter().collect::<Vec<_>>(), 0)
     }
 }
 
@@ -697,21 +706,22 @@ impl OutputHead {
     fn new(
         weights: Weights<'_>,
         (out, hidden): (usize, usize),
+        output_heads: usize,
         fusion: Option<Vec<f32>>,
     ) -> Result<Self> {
         let Some(fusion) = fusion else {
             return Ok(Self::Single(
-                Linear::biased(weights, Parallel::None)?.to_dtype(DType::F32)?,
+                Linear::biased(weights, hidden, out, Parallel::None)?.to_dtype(DType::F32)?,
             ));
         };
 
         let weight = weights
             .at("weight")
-            .tensor(Parallel::None)?
+            .tensor(&[output_heads * out, hidden], Parallel::None)?
             .to_dtype(DType::F32)?;
         let bias = weights
             .at("bias")
-            .tensor(Parallel::None)?
+            .tensor(&[output_heads * out], Parallel::None)?
             .to_dtype(DType::F32)?;
         let heads = weight.len() / out;
         if heads == 0 || fusion.is_empty() || !fusion.len().is_multiple_of(heads) {
@@ -780,7 +790,7 @@ impl OutputHead {
         let weight = weight.take(&index, 0)?.reshape(&[out, hidden])?;
         let bias = bias.take(&index, 0)?.reshape(&[out])?;
         made(|out| {
-            call::<uniserve::ops::Linear>(uniserve::ops::LinearArgs {
+            call::<LinearOp>(LinearArgs {
                 x: normalized,
                 weight: &weight,
                 bias: &bias,
@@ -840,15 +850,20 @@ impl Transformer {
         let stage = stage_blocks(layers, mesh.pipeline);
 
         // The end projections are FP32 parameters at every precision: they touch the trajectory.
-        let projection = |name: &str| -> Result<Linear> {
-            Linear::biased(weights.at(name), Parallel::None)?.to_dtype(DType::F32)
+        let projection = |name: &str, input: usize| -> Result<Linear> {
+            Linear::biased(weights.at(name), input, hidden, Parallel::None)?.to_dtype(DType::F32)
         };
         // A parallel-decoding student's heads fuse under each modality's shift.
         let head = |name: &str, out: usize, shift: f32| -> Result<OutputHead> {
             let fusion = (transformer.output_heads > 1)
                 .then(|| config.schedule.head_weights(shift))
                 .transpose()?;
-            OutputHead::new(weights.at(name), (out, hidden), fusion)
+            OutputHead::new(
+                weights.at(name),
+                (out, hidden),
+                transformer.output_heads as usize,
+                fusion,
+            )
         };
         let blocks = stage
             .clone()
@@ -859,7 +874,13 @@ impl Transformer {
                         &block,
                         hidden,
                         transformer.norm_eps,
-                        FeedForward::split(block.at("ff"), true, mesh.tensor)?,
+                        FeedForward::split(
+                            block.at("ff"),
+                            hidden,
+                            transformer.intermediate_size as usize,
+                            true,
+                            mesh.tensor,
+                        )?,
                     )?,
                     attention: Attention::new(config, block.at("attn"), mesh)?,
                 })
@@ -867,8 +888,8 @@ impl Transformer {
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
-            proj_in: projection("proj_in")?,
-            audio_proj_in: projection("audio_proj_in")?,
+            proj_in: projection("proj_in", transformer.patch_width() as usize)?,
+            audio_proj_in: projection("audio_proj_in", transformer.audio_channels as usize)?,
             rotary: Rotary::repeated(transformer.rope_theta, transformer.rotated() as usize, 3)?,
             blocks,
             first_block: stage.start,
@@ -1125,7 +1146,7 @@ pub(crate) fn levels(schedule: &ScheduleConfig, conditioned: bool) -> Vec<Vec<f3
 /// The modulation of every level the schedule reaches: each block's `[levels, 3 · 6 · hidden]`
 /// and the output norm's `[levels, 2 · hidden]`, computed once from the weights.
 pub(crate) struct Modulation {
-    time: uniserve::nn::TimestepEmbedding,
+    time: TimestepEmbedding,
     blocks: Vec<Linear>,
     output: Linear,
     /// Each distinct level's sinusoid, `[levels, frequency_dim]` FP32 on the device, the levels
@@ -1145,7 +1166,11 @@ impl Modulation {
         weights: &Weights<'_>,
         levels: &[Vec<f32>],
     ) -> Result<Self> {
-        let projection = |weights: Weights<'_>| Linear::biased(weights, Parallel::None);
+        let time_dim = transformer.time_dim as usize;
+        let hidden = transformer.hidden_size as usize;
+        let projection = |weights: Weights<'_>, output: usize| {
+            Linear::biased(weights, time_dim, output, Parallel::None)
+        };
 
         let mut times: Vec<f32> = Vec::new();
         let entries = levels
@@ -1173,10 +1198,11 @@ impl Modulation {
                         .at(index)
                         .at("adaln_proj")
                         .at("linear"),
+                    TAGS * AdaLnBlock::VECTORS * hidden,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let output = projection(weights.at("norm_out").at("linear"))?;
+        let output = projection(weights.at("norm_out").at("linear"), 2 * hidden)?;
 
         // One row per distinct level, in the projection's element type.
         let table =
@@ -1198,7 +1224,13 @@ impl Modulation {
         })?)?;
 
         Ok(Self {
-            time: uniserve::nn::TimestepEmbedding::new(weights.at("time_embedder"), DType::F32)?,
+            time: TimestepEmbedding::new(
+                weights.at("time_embedder"),
+                transformer.frequency_dim as usize,
+                time_dim,
+                time_dim,
+                DType::F32,
+            )?,
             blocks,
             output,
             sinusoid,
@@ -1261,6 +1293,8 @@ impl Refiner {
     pub(crate) fn new(transformer: &TransformerConfig, weights: &Weights<'_>) -> Result<Self> {
         let refiner = weights.at("token_refiner");
         let eps = transformer.norm_eps;
+        let hidden = transformer.hidden_size as usize;
+        let intermediate = transformer.intermediate_size as usize;
         let heads = (
             transformer.num_attention_heads as usize,
             transformer.head_dim as usize,
@@ -1270,18 +1304,23 @@ impl Refiner {
             .map(|index| {
                 let block = refiner.at("refiner_blocks").at(index);
                 Ok((
-                    RmsNorm::new(block.at("norm1"), eps)?,
-                    DenseAttention::new(block.at("attn"), heads, transformer.qk_norm_eps)?,
-                    RmsNorm::new(block.at("norm2"), eps)?,
-                    FeedForward::new(block.at("ff"), true)?,
+                    RmsNorm::new(block.at("norm1"), hidden, eps)?,
+                    DenseAttention::new(block.at("attn"), hidden, heads, transformer.qk_norm_eps)?,
+                    RmsNorm::new(block.at("norm2"), hidden, eps)?,
+                    FeedForward::new(block.at("ff"), hidden, intermediate, true)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
-            input: Linear::biased(weights.at("context_embedder"), Parallel::None)?,
+            input: Linear::biased(
+                weights.at("context_embedder"),
+                transformer.text_dim as usize,
+                hidden,
+                Parallel::None,
+            )?,
             blocks,
-            norm: RmsNorm::new(refiner.at("final_norm"), eps)?,
+            norm: RmsNorm::new(refiner.at("final_norm"), hidden, eps)?,
         })
     }
 

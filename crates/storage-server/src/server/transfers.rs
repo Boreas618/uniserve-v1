@@ -58,8 +58,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ::storage::protocol::{
-    Access, Allocation, ContextBytes, ErrorKind, Event, FabricExport, FabricHandle, Link,
-    LinkBandwidth, LinkEnd, Move, Priority, Region, Registration, Response, Role, Span,
+    Allocation, ContextBytes, ErrorKind, Event, FabricExport, FabricHandle, Link,
+    LinkBandwidth, LinkEnd, Move, Priority, Region, Registration, Response, Role, Sharing, Span,
     TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
@@ -898,7 +898,7 @@ impl Server {
                         )));
                     }
                 };
-                if destination && tensor.access == Access::ReadOnly {
+                if destination && tensor.access == Sharing::Shared {
                     return Err(invalid(&format!(
                         "{} is read-only and is not written",
                         tensor.name

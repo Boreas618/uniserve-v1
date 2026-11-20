@@ -23,29 +23,12 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
-use registry::Module;
 
 use super::Package;
 
 /// Prefix of staging files written beside their destination when adding missing paths to an
 /// existing copy; skipped by [`read_at`].
 const STAGING_PREFIX: &str = ".uniserve-tmp-";
-
-/// The module of `package`, as this node builds it: from this node's copy of its source when it
-/// holds one, else from the package's directory ([`service::module_source`]), with cargo's
-/// target directory in the user's cache, which keeps every crate's build.
-///
-/// # Errors
-///
-/// The cache directory is not stated, the crate does not build, or its module does not
-/// compile.
-pub(crate) fn module(package: &proto::config::Package) -> Result<Module, String> {
-    let cache = service::cache_directory()
-        .map_err(|error| format!("finding the user's cache directory: {error}"))?;
-    let directory = service::module_source(&package.digest, Path::new(&package.directory))
-        .map_err(|error| format!("finding the user's cache directory: {error}"))?;
-    Module::build(&directory, &cache.join("packages")).map_err(|error| error.to_string())
-}
 
 /// Keeps the leader's copy of the source `package`'s module is built from, when the package
 /// has a module and its deployment several nodes, which the leader sends the other nodes: the

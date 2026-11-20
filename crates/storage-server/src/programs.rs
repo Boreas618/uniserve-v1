@@ -29,20 +29,22 @@
 //! it was saved under the same arguments and decodes as the policy's state type; otherwise it is
 //! configured anew from its arguments.
 
-use std::collections::{HashMap, VecDeque};
-use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
-use std::path::{Path as FilePath, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+#[cfg(feature = "kv-programs")]
+mod host {
+    use std::collections::{HashMap, VecDeque};
+    use std::io;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::path::{Path as FilePath, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
 
-use ::storage::protocol::{KvProgram, ProgramEvent, ProgramRecord, ProgramStart};
-use registry::{Access, Budget, Error, Instance, Level, Module, Objects};
-use uniserve::kv::{Directory, Handoff, Key, Location, Move, Path, Tier, Tiering, Transport};
-use uniserve::objects::LogObject;
-use uniserve::time::Instant;
+    use ::storage::protocol::{KvProgram, ProgramEvent, ProgramRecord, ProgramStart};
+    use registry::{Access, Budget, Error, Instance, Level, Module, Objects};
+    use uniserve::kv::{Directory, Handoff, Key, Location, Move, Path, Medium, Tiering, Transport};
+    use uniserve::objects::LogObject;
+    use uniserve::time::Instant;
 
-use crate::timer::Timer;
+    use crate::timer::Timer;
 
 /// The interface and key under which KV policies register (`uniserve::register::kv`).
 const KV_POLICY: &str = "KvPolicy";
@@ -585,7 +587,7 @@ fn refusal(handoff: &Handoff, path: Path) -> Option<String> {
             ))
         }
         Path::Push(_) | Path::Read(_) => None,
-        Path::Pull(Tier::Device) => {
+        Path::Pull(Medium::Device) => {
             Some("a pull reads the node's host memory or Mooncake Store, never a device".to_owned())
         }
         Path::Pull(tier) => {
@@ -641,7 +643,7 @@ fn carry(directory: &Directory, found: Move) -> Result<Key, ProgramEvent> {
     }
     let local = |location: Location| location.node == 0;
     match (from.tier, to.tier) {
-        (Tier::Host, Tier::Store) if local(from) => {
+        (Medium::Host, Medium::Store) if local(from) => {
             if !copy {
                 tracing::debug!(
                     ?key,
@@ -650,14 +652,14 @@ fn carry(directory: &Directory, found: Move) -> Result<Key, ProgramEvent> {
             }
             Ok(key)
         }
-        (Tier::Device, _) | (_, Tier::Device) => Err(skipped(format!(
+        (Medium::Device, _) | (_, Medium::Device) => Err(skipped(format!(
             "the move of {key:?} touches device memory, which only its engine moves"
         ))),
-        (_, Tier::Host) => Err(skipped(format!(
+        (_, Medium::Host) => Err(skipped(format!(
             "the move of {key:?} reads into host memory, whose blocks only a scheduler's prefetch \
              allocates"
         ))),
-        (Tier::Host, Tier::Store) => Err(skipped(format!(
+        (Medium::Host, Medium::Store) => Err(skipped(format!(
             "the move of {key:?} copies a host page of node {}, whose own server holds it",
             from.node
         ))),
@@ -674,3 +676,110 @@ impl Drop for Programs {
         self.save_all();
     }
 }
+}
+
+#[cfg(feature = "kv-programs")]
+pub(crate) use host::{Programs, Upload};
+
+/// Default no-wasm KV policy stub (`specs/core.md` C6): Storage Server holds OS/memory state
+/// only and executes zero wasm package code.
+#[cfg(not(feature = "kv-programs"))]
+mod host {
+    use std::os::fd::BorrowedFd;
+
+    use ::storage::protocol::{KvProgram, ProgramRecord, ProgramStart};
+    use uniserve::kv::{Directory, Handoff, Path};
+
+    /// A move of the tiering hook (always empty when wasm KV programs are hosted outside
+    /// Storage Server).
+    pub(crate) struct Upload {
+        pub(crate) keys: Vec<::storage::protocol::Key>,
+    }
+
+    /// Stateless default KV policy rules (no wasm execution inside Storage Server).
+    #[derive(Default)]
+    pub(crate) struct Programs {
+        next_holder: u64,
+    }
+
+    impl Programs {
+        pub(crate) fn set(
+            &mut self,
+            _deployment: &str,
+            setup: Option<KvProgram>,
+        ) -> Result<Option<ProgramStart>, String> {
+            match setup {
+                None => Ok(None),
+                Some(_) => Err(
+                    "in-process KV wasm programs are disabled in Storage Server; enable feature \
+                     `kv-programs` or host policies in engine packages"
+                        .to_owned(),
+                ),
+            }
+        }
+
+        pub(crate) fn handoff(
+            &mut self,
+            _deployment: &str,
+            handoff: &Handoff,
+        ) -> Result<Path, String> {
+            let Some(&transport) = handoff.transports.first() else {
+                return Err("the two sides of the handoff have no transport in common".to_owned());
+            };
+            Ok(Path::Push(transport))
+        }
+
+        pub(crate) fn drain(&mut self, _deployment: &str) -> Vec<ProgramRecord> {
+            Vec::new()
+        }
+
+        pub(crate) fn timers(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+            std::iter::empty()
+        }
+
+        pub(crate) fn due(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+
+        pub(crate) fn tiering(&mut self, _deployment: &str, _directory: Directory) -> Upload {
+            Upload { keys: Vec::new() }
+        }
+
+        pub(crate) fn skipped(
+            &mut self,
+            _deployment: &str,
+            _key: &::storage::protocol::Key,
+            _reason: &str,
+        ) {
+        }
+
+        pub(crate) fn holder(&mut self) -> u64 {
+            self.next_holder += 1;
+            self.next_holder
+        }
+
+        pub(crate) fn moving(&mut self, _deployment: &str, _holder: u64, _tasks: usize) {}
+
+        pub(crate) fn moved(
+            &mut self,
+            _holder: u64,
+            _keys: &[::storage::protocol::Key],
+            _results: &[bool],
+        ) -> Option<String> {
+            None
+        }
+
+        pub(crate) fn save_all(&mut self) {}
+
+        pub(crate) fn setups(&self) -> Vec<(String, KvProgram)> {
+            Vec::new()
+        }
+
+        pub(crate) fn resume(_setups: Vec<(String, KvProgram)>) -> Self {
+            Self::default()
+        }
+    }
+}
+
+#[cfg(not(feature = "kv-programs"))]
+pub(crate) use host::Programs;

@@ -1,0 +1,318 @@
+//! Byte-stream HTTP/1.1 API package (`specs/core.md` §3.6, §8 C6).
+//!
+//! Replaces `crates/daemon/src/http/` (`axum`, `hyper`, `tower`, `httparse`) with a pure-Rust
+//! wasm32 [`Handler`](uniserve::handler::Handler) over raw connection bytes:
+//! - `GET /health`
+//! - `GET /version`
+//! - `GET /metrics` -> [`telemetry::Prometheus`]
+//! - `GET|POST /admin/query` -> [`sql_query::SqlQuery`]
+//! - `POST /v1/chat/completions` -> [`openai::ChatCompletions`]
+//! - `GET /v1/models` -> [`openai::Models`]
+//! - `/v1/videos*` -> [`openai::Videos`]
+//! - `GET /v1/capabilities` -> [`openai::Capabilities`]
+
+use openai::{Capabilities, ChatCompletions, Models, Videos};
+use serde_json::json;
+use sql_query::SqlQuery;
+use telemetry::Prometheus;
+use uniserve::handler::{Failure, Handler, Output, http};
+use uniserve::request::{Action, Request};
+
+/// Extra field tagging which sub-handler owns a computed request during `respond`.
+const ROUTE_EXTRA: &str = "http_api.route";
+
+/// Top-level byte-stream HTTP/1.1 router package.
+#[derive(Clone, Debug, Default)]
+pub struct HttpApi {
+    api_key: Option<String>,
+}
+
+impl HttpApi {
+    /// Creates an unauthenticated HTTP/1.1 API handler.
+    pub fn new() -> Self {
+        Self { api_key: None }
+    }
+
+    /// Requires `Authorization: Bearer <key>` on `/v1/*` endpoints.
+    pub fn with_api_key(api_key: impl Into<String>) -> Self {
+        Self {
+            api_key: Some(api_key.into()),
+        }
+    }
+
+    fn authorized(&self, req: &http::Request) -> bool {
+        let Some(expected) = &self.api_key else {
+            return true;
+        };
+        if !req.path_only().starts_with("/v1/") {
+            return true;
+        }
+        req.header("authorization")
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .is_some_and(|token| token == expected)
+    }
+
+    /// Routes one parsed HTTP/1.1 request to either a compute [`Request`] or direct wire reply.
+    pub fn route(&self, req: &http::Request, raw_bytes: &[u8]) -> uniserve::Result<Request> {
+        if !self.authorized(req) {
+            let resp = openai::failure(&Failure {
+                status: 401,
+                code: "invalid_api_key".to_owned(),
+                message: "Incorrect or missing API key".to_owned(),
+                param: None,
+            });
+            return Ok(Request::reply(resp.to_http1_bytes()));
+        }
+
+        let path = req.path_only();
+        match path {
+            "/health" => {
+                if req.method() != "GET" {
+                    return Ok(Request::reply(method_not_allowed(req).to_http1_bytes()));
+                }
+                let resp = http::Response::new(200)
+                    .header("content-type", "application/json")
+                    .body(json!({"status": "ok"}).to_string().into_bytes());
+                Ok(Request::reply(resp.to_http1_bytes()))
+            }
+            "/version" => {
+                if req.method() != "GET" {
+                    return Ok(Request::reply(method_not_allowed(req).to_http1_bytes()));
+                }
+                let resp = http::Response::new(200)
+                    .header("content-type", "application/json")
+                    .body(
+                        json!({"version": env!("CARGO_PKG_VERSION")})
+                            .to_string()
+                            .into_bytes(),
+                    );
+                Ok(Request::reply(resp.to_http1_bytes()))
+            }
+            "/metrics" => match Prometheus.accept(raw_bytes)? {
+                Some((_, request)) => Ok(request),
+                None => Ok(Request::reply(
+                    http::Response::new(400).to_http1_bytes(),
+                )),
+            },
+            "/admin/query" => match SqlQuery.accept(raw_bytes)? {
+                Some((_, request)) => Ok(request),
+                None => Ok(Request::reply(
+                    http::Response::new(400).to_http1_bytes(),
+                )),
+            },
+            "/v1/chat/completions" => match ChatCompletions.accept_http(req) {
+                Ok(request) => Ok(request.with_extra(ROUTE_EXTRA, "chat")),
+                Err(resp) => Ok(Request::reply(resp.to_http1_bytes())),
+            },
+            "/v1/models" => Ok(Request::reply(Models.accept_http(req).to_http1_bytes())),
+            "/v1/capabilities" => {
+                Ok(Request::reply(Capabilities.accept_http(req).to_http1_bytes()))
+            }
+            p if p == "/v1/videos" || p.starts_with("/v1/videos/") => match Videos.accept_http(req) {
+                Ok(request) => Ok(request.with_extra(ROUTE_EXTRA, "videos")),
+                Err(resp) => Ok(Request::reply(resp.to_http1_bytes())),
+            },
+            _ => {
+                let resp = openai::failure(&Failure {
+                    status: 404,
+                    code: "route_not_found".to_owned(),
+                    message: format!("no route serves {} {path}", req.method()),
+                    param: None,
+                });
+                Ok(Request::reply(resp.to_http1_bytes()))
+            }
+        }
+    }
+}
+
+fn method_not_allowed(req: &http::Request) -> http::Response {
+    openai::failure(&Failure {
+        status: 405,
+        code: "method_not_allowed".to_owned(),
+        message: format!("{} {} is not served", req.method(), req.path_only()),
+        param: None,
+    })
+}
+
+impl Handler for HttpApi {
+    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+        let Some((consumed, req)) = http::parse_request(bytes)? else {
+            return Ok(None);
+        };
+        let routed = self.route(&req, &bytes[..consumed])?;
+        Ok(Some((consumed, routed)))
+    }
+
+    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+        if let Some(Action::Reply(bytes)) = request.action() {
+            return bytes.clone();
+        }
+        match request.extra(ROUTE_EXTRA).as_deref() {
+            Some("videos") => Videos.respond(request, outputs),
+            _ => ChatCompletions.respond(request, outputs),
+        }
+    }
+}
+
+/// Registers the root byte-stream HTTP/1.1 API router.
+pub fn register() {
+    uniserve::register::handler("/", HttpApi::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use uniserve::handler::Usage;
+    use uniserve_core::connections::{Connections, Input, Output as ConnOutput};
+    use uniserve_core::machine::{Machine as _, drain};
+
+    use super::*;
+
+    /// Lightweight end-to-end loopback test driving `HttpApi` over `uniserve_core::Connections`,
+    /// verifying partial reads (`AcceptNeedMore`), pipelined HTTP/1.1 requests, daemon `exec`
+    /// preservation, engine loss + stale generation rejection + restart, and HTTP/1.1 wire output.
+    #[test]
+    fn http_api_over_connections_survives_fragmentation_exec_and_engine_loss() {
+        let handler = HttpApi::with_api_key("secret");
+        let mut conns = Connections::new([1]);
+        conns.take(Input::Accept {
+            listener: 1,
+            connection: 1,
+        });
+        let _ = drain(&mut conns);
+
+        // Fragment 1: incomplete HTTP/1.1 request -> Handler returns Ok(None) -> AcceptNeedMore.
+        conns.take(Input::Read {
+            connection: 1,
+            bytes: b"GET /hea".to_vec(),
+        });
+        let avail = conns.unread(1).len();
+        conns.take(Input::AcceptStart {
+            connection: 1,
+            len: avail,
+        });
+        assert!(handler.accept(conns.unread(1)).unwrap().is_none());
+        conns.take(Input::AcceptNeedMore {
+            connection: 1,
+            generation: conns.engine_gen(),
+        });
+        assert_eq!(conns.rx_off(1), 0);
+
+        // Fragment 2 completes `/health` AND pipelines an unauthorized `/v1/models` request.
+        conns.take(Input::Read {
+            connection: 1,
+            bytes: b"lth HTTP/1.1\r\nHost: localhost\r\n\r\nGET /v1/models HTTP/1.1\r\n\r\n"
+                .to_vec(),
+        });
+
+        // Daemon `exec` happens before engine commits `/health`: unread bytes survive intact.
+        conns.take(Input::DaemonExecStart);
+        let _ = drain(&mut conns);
+        let mut conns = Connections::restore(conns.snapshot());
+        conns.take(Input::DaemonExecFinish);
+        let _ = drain(&mut conns);
+
+        // Engine dies mid-accept and restarts at generation 1.
+        let avail = conns.unread(1).len();
+        conns.take(Input::AcceptStart {
+            connection: 1,
+            len: avail,
+        });
+        conns.take(Input::LoseEngine);
+        conns.take(Input::RestartEngine);
+        let _ = drain(&mut conns);
+        assert_eq!(conns.engine_gen(), 1);
+
+        // Generation 1 parses and commits `/health`.
+        let avail = conns.unread(1).len();
+        conns.take(Input::AcceptStart {
+            connection: 1,
+            len: avail,
+        });
+        let (consumed1, req1) = handler.accept(conns.unread(1)).unwrap().unwrap();
+        conns.take(Input::AcceptCommit {
+            connection: 1,
+            generation: 1,
+            consumed: consumed1,
+        });
+        let resp1 = handler.respond(&req1, &[]);
+        conns.take(Input::Respond {
+            connection: 1,
+            generation: 1,
+            bytes: resp1.clone(),
+        });
+        let outs = drain(&mut conns);
+        assert!(outs.iter().any(|o| matches!(o, ConnOutput::Write { .. })));
+        let resp1_text = std::str::from_utf8(&resp1).unwrap();
+        assert!(resp1_text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp1_text.contains("\"status\":\"ok\""));
+
+        // Second pipelined request (`/v1/models` without Bearer token) gets 401.
+        let avail2 = conns.unread(1).len();
+        conns.take(Input::AcceptStart {
+            connection: 1,
+            len: avail2,
+        });
+        let (consumed2, req2) = handler.accept(conns.unread(1)).unwrap().unwrap();
+        conns.take(Input::AcceptCommit {
+            connection: 1,
+            generation: 1,
+            consumed: consumed2,
+        });
+        let resp2 = handler.respond(&req2, &[]);
+        assert!(std::str::from_utf8(&resp2)
+            .unwrap()
+            .starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(conns.unread(1).is_empty());
+        assert!(conns.invariants_hold());
+    }
+
+    #[test]
+    fn http_api_streams_chat_completion_as_chunked_sse() {
+        let handler = HttpApi::new();
+        let req = Request::chat(Vec::new())
+            .streamed()
+            .with_extra(ROUTE_EXTRA, "chat")
+            .with_extra(
+                "openai.chat",
+                json!({
+                    "id": "chatcmpl-1",
+                    "model": "qwen3",
+                    "created": 100,
+                    "include_usage": false,
+                    "logprobs": false,
+                    "top_logprobs": 0,
+                    "prompt_logprobs": false,
+                    "include_reasoning": true,
+                    "return_token_ids": false,
+                    "return_tokens_as_token_ids": false
+                })
+                .to_string(),
+            );
+        let head = handler.respond(&req, &[]);
+        let head_str = std::str::from_utf8(&head).unwrap();
+        assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_str.contains("text/event-stream"));
+        assert!(head_str.contains("transfer-encoding: chunked"));
+
+        let chunk = handler.respond(
+            &req,
+            &[
+                Output::Text("hello".to_owned()),
+                Output::Finished {
+                    reason: "stop".to_owned(),
+                    stop: None,
+                    tool_calls: 0,
+                    usage: Usage {
+                        prompt_tokens: 2,
+                        completion_tokens: 1,
+                        cached_tokens: 0,
+                    },
+                },
+            ],
+        );
+        let chunk_str = std::str::from_utf8(&chunk).unwrap();
+        assert!(chunk_str.contains("\"content\":\"hello\""));
+        assert!(chunk_str.contains("data: [DONE]\n\n"));
+        assert!(chunk_str.ends_with("0\r\n\r\n"));
+    }
+}

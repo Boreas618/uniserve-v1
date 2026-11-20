@@ -209,4 +209,16 @@ impl Parallel {
             Self::Row(split) => (1, split),
         }
     }
+
+    /// This rank's local tensor shape for a full weight of `shape` under this sharding.
+    pub fn shard_shape(self, shape: &[usize]) -> Vec<usize> {
+        let mut local = shape.to_vec();
+        let (axis, split) = self.shard();
+        if split.parts > 1
+            && let Some(extent) = local.get_mut(axis as usize)
+        {
+            *extent = split.range(*extent).len();
+        }
+        local
+    }
 }

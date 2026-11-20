@@ -64,7 +64,7 @@ impl Args {
 pub struct Patch;
 
 impl Op for Patch {
-    const NAME: &'static str = proto::module::operator::PATCH;
+    const NAME: &'static str = "patch";
 
     type Args<'a> = Args;
 }

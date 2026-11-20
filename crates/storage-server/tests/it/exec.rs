@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{ErrorKind, Item, Priority, TaskStatus};
-use ::storage::{Access, Claimant, Client, Error, Role};
+use ::storage::{Sharing, Claimant, Client, Error, Role};
 use storage_server::Children;
 
 use crate::server::{
@@ -69,9 +69,9 @@ fn an_exec_under_load_hands_everything_over() {
             worker
                 .put(
                     vec![
-                        tensor(key(weights), "weights", 0, 0, Access::ReadOnly),
-                        tensor(key(cache), "cache", 1, 0, Access::Exclusive),
-                        tensor(key(30 + rank), "planes", 2, 0, Access::Exclusive),
+                        tensor(key(weights), "weights", 0, 0, Sharing::Shared),
+                        tensor(key(cache), "cache", 1, 0, Sharing::Private),
+                        tensor(key(30 + rank), "planes", 2, 0, Sharing::Private),
                     ],
                     &[
                         (host(64), source.as_fd()),

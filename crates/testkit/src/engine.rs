@@ -39,7 +39,7 @@ use proto::config::EngineArgs;
 use service::Connection;
 use storage::QueuePair;
 use storage::protocol::Segment;
-use storage::runtime::{Open, Opened, Region, Tier};
+use storage::runtime::{Open, Opened, Region, Medium};
 
 use crate::{FakeExecutor, InProcessPool};
 
@@ -231,7 +231,7 @@ fn relay(receiver: Receiver<Message>, inbox: Sender<Message>) -> Result<()> {
 /// region, which the layout opens with none.
 fn short(stated: &Region, units: u32) -> Option<u32> {
     let numbered = stated.limit.saturating_sub(stated.reserved);
-    (stated.tier == Tier::Device && units < numbered).then_some(numbered)
+    (stated.tier == Medium::Device && units < numbered).then_some(numbered)
 }
 
 /// Starts the `buffer-pool` thread (module documentation) over a new [`InProcessPool`] that opens

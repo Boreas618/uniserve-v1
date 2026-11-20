@@ -32,7 +32,6 @@ use uniserve::request::{Request as View, RequestId as ViewId};
 use uniserve::schedule::{Batch, Block, BlockId, Bucket, Budget, Group, Queue, Shortage, Victim};
 use uniserve::time::Instant as Moment;
 
-use crate::batch::Phase;
 use crate::package::{Next, Waiting};
 
 use super::{Request, RequestStatus, Scheduler, monotonic_nanos};
@@ -42,10 +41,6 @@ const INTERFACE: &str = "Schedule";
 const KEY: &str = "schedule";
 
 /// The methods of `Schedule` in their declaration order (`uniserve::schedule`).
-/// The most answers a video request's `next` gives before it ends the request: the functions of
-/// a pipeline are few, and a model that names functions past this is defective.
-const MAX_FUNCTIONS: usize = 64;
-
 const PICK: u32 = 0;
 const PREEMPT: u32 = 1;
 
@@ -514,55 +509,50 @@ impl Scheduler {
         Schedule::new(Some(module.clone()), fuel).map(drop)
     }
 
-    /// The groups a schedule sees: those whose workers serve a request's first placed phase
-    /// (`Phase::Prefill` for token requests, `Phase::Denoise` for video requests; falling back to
-    /// any group serving a phase when none serves either, such as a decode-only test fixture), by
-    /// their index in the scheduler's groups. Auxiliary groups (e.g. a split `text_encoder` or
-    /// `video_decoder` group) are placed by [`Scheduler::admit`] alongside the request's primary
-    /// group and cannot accept a waiting request's first phase.
+    /// The groups a schedule sees: those whose workers serve `"prefill"` (falling back to any
+    /// group serving a function when none serves `"prefill"`, such as a decode-only test fixture),
+    /// by their index in the scheduler's groups.
     fn scheduled_groups(&self) -> Vec<usize> {
         let primary: Vec<usize> = (0..self.groups.len())
-            .filter(|&index| {
-                let group = &self.groups[index];
-                group.serves(Phase::Prefill) || group.serves(Phase::Denoise)
-            })
+            .filter(|&index| self.groups[index].serves("prefill"))
             .collect();
         if !primary.is_empty() {
             return primary;
         }
         (0..self.groups.len())
-            .filter(|&index| self.groups[index].capacity.phases != 0)
+            .filter(|&index| !self.groups[index].capacity.functions.is_empty())
             .collect()
     }
 
     /// The tokens `request`'s next call computes, as the schedule reads them (`pending()`): the
     /// prompt left for a prefill, one for a decode, one and its drafts for a verification, one
-    /// for a media call; none while the step cannot form its call (its blocks or its consumer's
-    /// window, [`Request::callable`]) or it has no call ready.
+    /// for an image encoding; none while the step cannot form its call (its blocks or its
+    /// consumer's window, [`Request::callable`]) or it has no call ready.
     fn pending(&self, request: &Request) -> u32 {
         let prompt_left = request
             .num_prompt_tokens
             .saturating_sub(request.num_computed_tokens.max(request.num_cached_tokens));
 
         if request.queued {
-            return match request.is_video() {
-                true => 1,
-                false => prompt_left.max(1),
-            };
+            return prompt_left.max(1);
         }
         // A request that waits for its transfer computes nothing.
         if request.status != RequestStatus::Running || !request.callable {
             return 0;
         }
-        match request.ready_phases(&self.groups).next() {
+        match request.ready_functions(&self.groups).next() {
             None => 0,
-            Some(Phase::Prefill) => prompt_left.max(1),
-            Some(Phase::Verify) => {
-                let group = request.placement[Phase::Verify.index()].and_then(|id| self.group(id));
+            Some("prefill") => prompt_left.max(1),
+            Some("verify") => {
+                let group = request
+                    .placement
+                    .get("verify")
+                    .copied()
+                    .and_then(|id| self.group(id));
                 let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
                 1 + request.drafts(eos)
             }
-            // A decode, a refill (which the base sizes) and a media call.
+            // A decode, a refill (which the base sizes), or an image encoding.
             Some(_) => 1,
         }
     }
@@ -578,34 +568,22 @@ impl Scheduler {
             priority: request.input.priority(),
             arrived_at: monotonic_nanos(request.arrival),
             emitted_at: monotonic_nanos(request.last_progress),
-            generated: if request.is_video() {
-                0
-            } else {
-                request.generated()
-            },
+            generated: request.generated(),
             pending,
         }
     }
 
-    /// The queue number of the group that holds running `request`: the group of its primary phase
-    /// (`Phase::Denoise` for video requests, `Phase::Prefill` for token requests) in `groups`,
-    /// falling back to the first placed phase held by a group in `groups` so an auxiliary stage
-    /// (such as a split text encoder) does not hide the primary group.
+    /// The queue number of the group that holds running `request`: the group of `"prefill"` in
+    /// `groups`, falling back to any placed group in `groups`.
     fn holder(request: &Request, groups: &[usize], all: &[super::WorkerGroup]) -> Option<usize> {
-        let primary = if request.is_video() {
-            request.placement[Phase::Denoise.index()]
-        } else {
-            request.placement[Phase::Prefill.index()]
-        };
-        if let Some(held) = primary
+        if let Some(&held) = request.placement.get("prefill")
             && let Some(position) = groups.iter().position(|&index| all[index].id() == held)
         {
             return Some(position);
         }
         request
             .placement
-            .iter()
-            .flatten()
+            .values()
             .find_map(|held| groups.iter().position(|&index| all[index].id() == *held))
     }
 
@@ -727,10 +705,10 @@ impl Scheduler {
         batch: &crate::batch::Batch,
         output: &crate::batch::BatchOutput,
     ) {
-        let function = match batch.phase {
-            Phase::Prefill => "prefill",
-            Phase::Decode => "decode",
-            Phase::Verify => "verify",
+        let function = match batch.function.as_ref() {
+            "prefill" => "prefill",
+            "decode" => "decode",
+            "verify" => "verify",
             _ => return,
         };
         let measured = output.timing.device_us;
@@ -814,9 +792,8 @@ impl Scheduler {
     /// Asks the model the scheduler serves what each request computes next, of every request that
     /// arrived or computed a step since it was last asked (`specs/design.md` §4.3 step 2): a
     /// request's `pending()` is what `next` says waits, within what the base can compute of it
-    /// this step, and a request `next` ends is finished as stopped. A video request is asked
-    /// once for each function of its chain, which plans its calls ([`Scheduler::plan_videos`]).
-    /// A scheduler that asks no model leaves its requests unasked.
+    /// this step, and a request `next` ends is finished as stopped. A scheduler that asks no
+    /// model leaves its requests unasked.
     ///
     /// # Errors
     ///
@@ -824,7 +801,6 @@ impl Scheduler {
     pub(super) fn ask_next(&mut self) -> Result<(), Fault> {
         let requests = &self.requests;
         self.next.retain(|id, _| requests.contains_key(id));
-        self.plan_videos()?;
 
         let unasked: Vec<RequestId> = self
             .running
@@ -833,8 +809,7 @@ impl Scheduler {
             .copied()
             .filter(|id| {
                 self.requests.get(id).is_some_and(|request| {
-                    !request.is_video()
-                        && request.status != RequestStatus::Finished
+                    request.status != RequestStatus::Finished
                         && self
                             .next
                             .get(id)
@@ -877,84 +852,6 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Asks the model what each video request that has no plan yet computes, function after
-    /// function (design §4.3 step 2): the model names the function the request computes next and
-    /// its calls, the base counts them given and asks again, until the model ends the request.
-    /// A video request's functions follow from its record alone, so the answers are its plan
-    /// ([`Request::plan`]): the calls of each phase the scheduler forms batches of, one batch per
-    /// named function. A scheduler that asks no model plans nothing.
-    ///
-    /// # Errors
-    ///
-    /// A `next` that fails, that names a function no phase computes, or that names functions
-    /// past [`MAX_FUNCTIONS`] answers.
-    fn plan_videos(&mut self) -> Result<(), Fault> {
-        let unplanned: Vec<RequestId> = self
-            .running
-            .iter()
-            .chain(self.waiting.iter())
-            .copied()
-            .filter(|id| {
-                self.requests.get(id).is_some_and(|request| {
-                    request.is_video()
-                        && request.plan.is_none()
-                        && request.status != RequestStatus::Finished
-                })
-            })
-            .collect();
-
-        for id in unplanned {
-            let Some(request) = self.requests.get(&id) else {
-                continue;
-            };
-            let units = request
-                .video()
-                .map_or(0, |video| video.sampling.video_units);
-            let prompt = request.video().map_or(0, |video| {
-                u32::try_from(video.prompt_token_ids.len()).unwrap_or(u32::MAX)
-            });
-
-            let mut plan = [0; Phase::COUNT];
-            for _ in 0..MAX_FUNCTIONS {
-                let (generated, extra) = super::request::plan_fields(&plan, units);
-                let waiting = Waiting {
-                    prompt,
-                    generated,
-                    uncomputed: 0,
-                    extra,
-                };
-                let Some(next) = self.schedule.next(waiting) else {
-                    return Ok(());
-                };
-                let Some(call) = next? else {
-                    break;
-                };
-                let phase = super::request::phase_of(call.name()).ok_or_else(|| {
-                    Fault::Model(format!(
-                        "the model's `next` names `{}`, which no phase of a video request \
-                         computes",
-                        call.name()
-                    ))
-                })?;
-                plan[phase.index()] = plan[phase.index()].saturating_add(call.tokens());
-            }
-            let calls: Vec<String> = super::request::FUNCTIONS
-                .iter()
-                .map(|(phase, function)| format!("{function}:{}", plan[phase.index()]))
-                .collect();
-            tracing::info!(
-                scheduler = self.index,
-                request = id.0,
-                calls = calls.join(","),
-                "the model planned a video request's functions"
-            );
-            if let Some(request) = self.requests.get_mut(&id) {
-                request.plan = Some(plan);
-            }
-        }
-        Ok(())
-    }
-
     /// The tokens of `request` the base has not computed: the rest of its prompt, or the token it
     /// sampled last with the drafts that follow it.
     fn uncomputed(&self, request: &Request) -> u32 {
@@ -965,7 +862,11 @@ impl Scheduler {
             return prompt_left;
         }
 
-        let group = request.placement[Phase::Verify.index()].and_then(|id| self.group(id));
+        let group = request
+            .placement
+            .get("verify")
+            .copied()
+            .and_then(|id| self.group(id));
         let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
         1 + request.drafts(eos)
     }

@@ -37,7 +37,7 @@
 //!
 //! There is no table of roles: a module asks for its weight through its
 //! [`VarBuilder`](crate::VarBuilder), and the module's type decides what a packed weight means. A
-//! [`Linear`](crate::modules::Linear) reads an NVFP4 weight as an activation encoder and a packed
+//! `Linear` reads an NVFP4 weight as an activation encoder and a packed
 //! product, and an FP8 weight as a product that encodes its activations by their static scale.
 //! Every other packed tensor reaching a module is refused by name instead of being read as a
 //! matrix.

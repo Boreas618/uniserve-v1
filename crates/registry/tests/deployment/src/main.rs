@@ -10,9 +10,9 @@
 //! - `Picks`: a probe of `Schedule::pick` and of `waiting_first`: the queue's waiting requests as
 //!   a gauge, and each call's duration as a histogram labelled by the function.
 
+use layers::ops::{Add, AddArgs, Cat, CatArgs};
+use layers::prelude::*;
 use uniserve::compute::Arg;
-use uniserve::ops::{Add, AddArgs, Cat, CatArgs};
-use uniserve::prelude::*;
 use uniserve::schedule::{Batch as Work, Budget, Queue, Schedule, Shortage, Victim};
 
 /// `out = 2 x`, by one of two kernels.
@@ -41,7 +41,7 @@ impl Op for Double {
 
     /// `fast` is read by the key alone, which the base resolved before.
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<DoubleArgs<'a>> {
-        let [x, out] = uniserve::ops::listed(Self::NAME, arguments)?;
+        let [x, out] = uniserve::kernel::listed(Self::NAME, arguments)?;
         Ok(DoubleArgs {
             x: x.read()?,
             out: out.write()?,
@@ -97,7 +97,10 @@ impl Model for Toy {
         let width = config["hidden_size"]
             .as_u64()
             .ok_or_else(|| Error::new("no hidden_size"))? as usize;
-        let weight = checkpoint.weights().at("w").tensor(Parallel::None)?;
+        let weight = checkpoint
+            .weights(DType::Bf16)
+            .at("w")
+            .tensor(&[width], Parallel::None)?;
 
         Ok(Self { width, weight })
     }
@@ -123,7 +126,7 @@ impl Model for Toy {
             },
             "write_weight" => {
                 // Attempt to write a read-only weight handle via `all_reduce`.
-                let _ = uniserve::base::all_reduce(
+                uniserve::base::all_reduce(
                     uniserve::mesh::Axis::Tensor,
                     self.weight.handle(),
                 )?;
@@ -131,7 +134,7 @@ impl Model for Toy {
             }
             "write_past" => {
                 let (past, _) = batch.state.kv.split();
-                let _ = uniserve::base::copy(past.handle(), batch.ids.handle())?;
+                uniserve::base::copy(past.handle(), batch.ids.handle())?;
                 unreachable!("writing past must fault at the handle boundary");
             }
             "register_late" => {
@@ -154,7 +157,7 @@ impl Model for Toy {
             into: present,
         })?;
 
-        let tokens = uniserve::nn::sample(&doubled, batch.sampling)?;
+        let tokens = layers::nn::sample(&doubled, batch.sampling)?;
         Ok(Outputs::tokens(tokens).with("doubled", doubled))
     }
 }

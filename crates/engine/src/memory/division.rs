@@ -47,7 +47,7 @@
 //! slots' state a commit writes and the outputs a speculating runner keeps included, and
 //! `Graphs::shadow_peak` takes the largest over every profiled forward. A paired forward
 //! computes over other pages than the profiled one: its cache writes write the scratch page
-//! set's planes of one layer in place (`CausalLmRunner::cache_writes`), which the region holds
+//! set's planes of one layer in place (`StepRunner::cache_writes`), which the region holds
 //! beside the largest call. A paired call that needs more than the region launches the serving
 //! kernel alone and compares nothing: the update names the operator and the batch uncompared.
 //!
@@ -61,8 +61,8 @@
 //! A causal runner's paired forwards write their keys and values to a scratch page set in the
 //! scratch pool, beside its shadow region (`KvCacheMemory::open_scratch`). The set is one set
 //! the rows of a batch share, `ceil(T / page) + R` pages for the `T` tokens and `R` rows of the
-//! runner's largest bucket (`CausalLmRunner::scratch_pages`), with a page table of a row per
-//! page (`memory::cache::scratch::bytes`). The rows take its pages in order, each the pages of
+//! runner's largest bucket (`StepRunner::scratch_pages`), with a page table of a row per
+//! page (`memory::pool::scratch::bytes`). The rows take its pages in order, each the pages of
 //! the context it reads, so every batch whose rows' contexts sum to at most `T` tokens fits; a
 //! batch whose rows need more is not paired, and the update names it uncompared.
 //!

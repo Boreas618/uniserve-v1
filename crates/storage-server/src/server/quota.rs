@@ -51,7 +51,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ::storage::protocol::{
-    Access, Item, Quota, Reservation, Retainer, Scope, Segment, StorageRecord,
+    Item, Quota, Reservation, Retainer, Scope, Segment, Sharing, StorageRecord,
 };
 use serde::{Deserialize, Serialize};
 
@@ -278,9 +278,9 @@ impl Quotas {
                 continue;
             }
             let item = match (access, record.segment) {
-                (Access::ReadOnly, _) => Item::Weights,
-                (Access::Exclusive, Some(_)) => Item::CacheSegment,
-                (Access::Exclusive, None) => Item::Exclusive,
+                (Sharing::Shared, _) => Item::Weights,
+                (Sharing::Private, Some(_)) => Item::CacheSegment,
+                (Sharing::Private, None) => Item::Exclusive,
             };
             let mut by_deployment: BTreeMap<&str, Vec<&Retainer>> = BTreeMap::new();
             for retainer in &retainers {

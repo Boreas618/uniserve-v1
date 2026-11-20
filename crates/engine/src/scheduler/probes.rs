@@ -41,8 +41,7 @@ impl Scheduler {
             let request = self.requests.get(id)?;
             let group = request
                 .placement
-                .iter()
-                .flatten()
+                .values()
                 .next()
                 .map(|group| group.0);
             Some((

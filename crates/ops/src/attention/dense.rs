@@ -76,7 +76,7 @@ pub struct DenseArgs {
 pub struct DenseAttention;
 
 impl Op for DenseAttention {
-    const NAME: &'static str = proto::module::operator::DENSE_ATTENTION;
+    const NAME: &'static str = "dense_attention";
 
     type Args<'a> = DenseArgs;
 
