@@ -5,9 +5,8 @@ TP2 text encoder beside the decoders and the media stages. One ``t2va``
 request is served uninterrupted as the reference. The same request, as a
 video job, is then preempted at a denoising step boundary, where the
 scheduler saves its trajectory (``Save``) into a host block of the
-deployment's buffer pool under the trajectory's key (``specs/buffer-pool.md``
-§6, §13), and later restores it (``Restore``) into the slot of the admission
-that continues it:
+deployment's buffer pool under the trajectory's key, and later restores it
+(``Restore``) into the slot of the admission that continues it:
 
 - by a sleep, which serving uses to give back device storage, applied once
   the request completed its first step: the request waits in the hold
@@ -19,8 +18,8 @@ that continues it:
   switch promotes the target and drains the serving engine with the deadline of
   zero its package states (``update_config.drain_s``), which ends the
   request in flight at its next step boundary with its trajectory saved; the
-  daemon resubmits it to the target, which restores it and continues
-  (``specs/updates.md`` §3.7). A FastH3 request denoises in seconds while a
+  daemon resubmits it to the target, which restores it and continues.
+  A FastH3 request denoises in seconds while a
   target prepares for tens of them, so the request starts once the target
   prepares, and the serving engine's process is paused (``SIGSTOP``, as
   fault-injection suites pause a process) after its first denoising step and

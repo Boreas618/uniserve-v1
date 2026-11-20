@@ -1,7 +1,5 @@
 """The Qwen3.6 model package responds chat requests with images.
 
-``specs/design.md`` §6.2 and §14.2, stage 3.
-
 Qwen3.6-35B-A3B serves as the model package ``packages/qwen36`` in place of
 the built-in package, its vision tower the shared package ``packages/qwen3-vl``.
 A request keeps the package's three contexts, ``Qwen36State { kv: append,

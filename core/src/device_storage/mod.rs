@@ -1,4 +1,4 @@
-//! Pure Storage Server device-storage state machine (`specs/core.md` §6.2, §7).
+//! Pure Storage Server device-storage state machine.
 //!
 //! Models deployments, claims, epochs, read-only and exclusive retained tensors, storages,
 //! per-(deployment, GPU) quotas with worker and Transfer Server reservations, shoot-downs for

@@ -1,4 +1,4 @@
-"""API endpoints as packages (``specs/design.md`` §4.2, §14.2 stage 7).
+"""API endpoints as packages.
 
 The base keeps connections and HTTP; an endpoint is a ``Handler`` registered
 at its path: ``accept`` turns an HTTP request into a new request, which the

@@ -1,7 +1,5 @@
 """The Qwen3 model served by a module and by the built-in package.
 
-``specs/design.md`` §14.2, stage 3.
-
 Qwen3-32B (``Qwen3ForCausalLM``) and Qwen3-30B-A3B (``Qwen3MoeForCausalLM``,
 every layer routed over 128 experts) serve as the model package
 ``packages/qwen3``: the deployment is a crate that depends on the interface

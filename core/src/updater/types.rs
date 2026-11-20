@@ -1949,7 +1949,7 @@ pub(super) enum Continuation {
     },
 }
 
-/// Pure, deterministic updater state machine (`specs/core.md` §2.2, §8 C2).
+/// Pure, deterministic updater state machine.
 #[derive(Clone, Debug)]
 pub struct Updater {
     pub(super) records: Vec<(u64, EpochRecord)>,

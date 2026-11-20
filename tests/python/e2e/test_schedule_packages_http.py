@@ -1,4 +1,4 @@
-"""A deployment's schedule package (``specs/design.md`` §4.4).
+"""A deployment's schedule package.
 
 Each case serves a deployment crate whose ``main`` is the one of
 ``tests/deployments/<package>``, registering the schedule package of

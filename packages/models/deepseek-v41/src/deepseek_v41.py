@@ -108,7 +108,7 @@ def _fp4_dequant(x, GROUP: tl.constexpr, E4M3: tl.constexpr):  # noqa: N803
 
 @triton.jit
 def _e2m1_nibbles(v):
-    """Encode clamped FP32 values in [-6, 6] to 4-bit OCP/IEEE E2M1 codes (int32 in 0..15)."""
+    """Encode clamped FP32 values in [-6, 6] to 4-bit E2M1 codes (0..15)."""
     sign = (v < 0.0).to(tl.int32) << 3
     m = tl.abs(v)
     code = tl.where(m <= 0.25, 0, 1)
@@ -138,11 +138,12 @@ def _unpack_e2m1(nibble):
 
 @triton.jit
 def _pack_fp4(x, GROUP: tl.constexpr, E4M3: tl.constexpr):  # noqa: N803
-    """Pack a tile ``x`` ``[rows, n]`` FP32 into E2M1 nibble pairs + per-GROUP scales.
+    """Pack FP32 ``x`` ``[rows, n]`` into E2M1 nibbles + per-GROUP scales.
 
-    Returns ``(packed_u8 [rows, n // 2], scales [rows, n // GROUP])`` where ``scales``
-    is ``fp8e4nv`` when ``E4M3=True`` (NVFP4 compressed entries) and ``uint8`` UE8M0
-    exponents when ``E4M3=False`` (MXFP4 index keys). Even channels sit in low nibbles.
+    Returns ``(packed_u8 [rows, n // 2], scales [rows, n // GROUP])`` where
+    ``scales`` is ``fp8e4nv`` when ``E4M3=True`` (NVFP4 compressed entries)
+    and ``uint8`` UE8M0 exponents when ``E4M3=False`` (MXFP4 index keys).
+    Even channels sit in low nibbles.
     """
     rows: tl.constexpr = x.shape[0]
     n: tl.constexpr = x.shape[1]
@@ -168,15 +169,18 @@ def _pack_fp4(x, GROUP: tl.constexpr, E4M3: tl.constexpr):  # noqa: N803
 
 @triton.jit
 def _e2m1_as_e4m3(x, GROUP: tl.constexpr):  # noqa: N803
-    """Quantize ``x`` ``[rows, n]`` FP32 to exact E2M1 codes stored as E4M3 + UE8M0 scales.
+    """Quantize FP32 ``x`` ``[rows, n]`` to E2M1 in E4M3 + UE8M0 scales.
 
     Every E2M1 value (±{0, 0.5, 1, 1.5, 2, 3, 4, 6}) is exact in E4M3, so this
-    produces an exact MXFP4 query operand for ``tl.dot_scaled(..., 'e2m1', ..., 'e4m3')``.
+    produces an exact MXFP4 query operand for
+    ``tl.dot_scaled(..., 'e2m1', ..., 'e4m3')``.
     """
     rows: tl.constexpr = x.shape[0]
     n: tl.constexpr = x.shape[1]
     blocks = tl.reshape(x, (rows, n // GROUP, GROUP))
-    amax = tl.maximum(tl.max(tl.abs(blocks), axis=2), 6.0 * 1.1754943508222875e-38)
+    amax = tl.maximum(
+        tl.max(tl.abs(blocks), axis=2), 6.0 * 1.1754943508222875e-38
+    )
     scale = _pow2_ceil(amax * (1.0 / FP4_MAX))
     codes = _fp4_round(
         tl.clamp(blocks / scale[:, :, None], -FP4_MAX, FP4_MAX)
@@ -1145,7 +1149,7 @@ def rope_heads_index(
     ROPE: tl.constexpr,  # noqa: N803
     YARN: tl.constexpr,  # noqa: N803
 ):
-    """Rotate indexer queries and quantize per 32 to exact E2M1 values in E4M3 + UE8M0."""
+    """Rotate indexer queries and quantize per 32 to E2M1 in E4M3 + UE8M0."""
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     row = x_ptr + (token * heads + head) * DIM
@@ -1189,7 +1193,7 @@ def split_q_kv_norm(
     ROPE: tl.constexpr,  # noqa: N803
     YARN: tl.constexpr,  # noqa: N803
 ):
-    """Fused split, RMSNorm, ``qr`` MXFP8 quant and packed MXFP8 window key preparation."""
+    """Fused split, RMSNorm, ``qr`` MXFP8 quant, and window key prep."""
     token = tl.program_id(0).to(tl.int64)
     pitch: tl.constexpr = Q_DIM + KV_DIM
     row = q_kv_ptr + token * pitch
@@ -1265,13 +1269,17 @@ def _place(
             request = tok_i32
             start = tok_i32
         else:
-            request = _request(offsets_ptr, requests, tok_i32, REQUESTS).to(tl.int32)
+            request = _request(offsets_ptr, requests, tok_i32, REQUESTS).to(
+                tl.int32
+            )
             start = tl.minimum(
                 tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
                 max_tok,
             ).to(tl.int32)
     else:
-        request = _request(offsets_ptr, requests, tok_i32, REQUESTS).to(tl.int32)
+        request = _request(offsets_ptr, requests, tok_i32, REQUESTS).to(
+            tl.int32
+        )
         start = tl.minimum(
             tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
             max_tok,
@@ -1316,7 +1324,7 @@ def commit(
     PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Write packed MXFP8 window key (512 E4M3 + 16 UE8M0 = 528 B) and optional ratio-2 pool."""
+    """Write packed MXFP8 window key (528 B) and optional ratio-2 pool."""
     token = tl.program_id(0)
     request, position, first, writes = _place(
         token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
@@ -1390,7 +1398,7 @@ def compress(
     REQUESTS: tl.constexpr,  # noqa: N803
     YARN: tl.constexpr,  # noqa: N803
 ):
-    """Pool completed groups and write packed NVFP4 entry (288 B) + MXFP4 index key (68 B)."""
+    """Pool completed groups into NVFP4 entry (288 B) + MXFP4 key (68 B)."""
     token = tl.program_id(0)
     request, position, first, writes = _place(
         token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
@@ -1428,20 +1436,11 @@ def compress(
     )
     start = (group * RATIO).to(tl.float32)
 
-    # Compute index key `k_norm(wk · latent)` using shared scratch at `pool_kv_plane`? No,
-    # compute directly in registers by multiplying [INDEX, DIM] in chunks via temporary buffer
-    # at `own` (offset 0..DIM is only pool_kv for ratio>1, wait: own is src_plane where
-    # 0..1024 may hold another source's pool!). Instead, compute dot directly in registers!
-    # Wait: `latent` is [512] BF16; compute `wk · latent` in registers without touching memory!
+    # Compute index key `k_norm(wk · latent)` directly in registers without
+    # scratch memory (offset 0..1024 on `own` may hold another source's pool).
+    # Reshape `latent_f32` [512] to [8, 64] and accumulate across 8 slices.
     rows = tl.arange(0, INDEX)
     latent_f32 = latent.to(tl.float32)
-    # Chunked matvec using masking/reshape — `DIM = 512`, `INDEX = 128`:
-    # Load `wk` [128, 512] directly in 8 blocks of 64 via reshaped `latent` (no scratch writes!).
-    # Wait: Triton allows `tl.sum(w * piece[None, :], axis=1)` when piece is sliced from latent
-    # or stored to `own + entry` (only 144 BF16 = 288 B, not 512 BF16!).
-    # Cleanest zero-scratch solution: `tl.dot` on `[128, 512] @ [512, 16]` or direct loop with
-    # `tl.load(wk_ptr + rows[:, None] * DIM + channels[None, :])`? `[128, 512]` is 64K elems (too big).
-    # Instead, reshape `latent_f32` to `[8, 64]` and sum across 8 slices via `tl.sum`!
     index_key = tl.zeros([INDEX], dtype=tl.float32)
     latent_chunks = tl.reshape(latent_f32, (DIM // BLOCK_C, BLOCK_C))
     chunk_ids = tl.arange(0, DIM // BLOCK_C)
@@ -1499,9 +1498,7 @@ def compress(
     )
     v_packed, v_scales = _pack_fp4(tl.reshape(value, (1, DIM)), 16, True)
     ent_u8 = (own + entry).to(tl.pointer_type(tl.uint8))
-    tl.store(
-        ent_u8 + tl.arange(0, DIM // 2), tl.reshape(v_packed, (DIM // 2,))
-    )
+    tl.store(ent_u8 + tl.arange(0, DIM // 2), tl.reshape(v_packed, (DIM // 2,)))
     ent_sc = (ent_u8 + (DIM // 2)).to(tl.pointer_type(tl.float8e4nv))
     tl.store(
         ent_sc + tl.arange(0, DIM // 16), tl.reshape(v_scales, (DIM // 16,))
@@ -1536,7 +1533,7 @@ def index_score_full(
     PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Score visible packed MXFP4 index keys using native Blackwell MXFP4×MXFP8 dot_scaled."""
+    """Score visible MXFP4 index keys using MXFP4×MXFP8 ``dot_scaled``."""
     local_q = tl.program_id(0)
     split = tl.program_id(1)
     token = q_offset + local_q
@@ -1622,7 +1619,7 @@ def select_topk_full(
     RBLOCK: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Exact 8-pass 4-bit radix top-k over precomputed order-preserving U32 scores."""
+    """Exact 8-pass 4-bit radix top-k over order-preserving U32 scores."""
     local_q = tl.program_id(0)
     token = q_offset + local_q
     request, position, first, writes = _place(
@@ -1698,7 +1695,7 @@ def select_candidate_blocks(
     RBLOCK: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Level-1 candidate block selection: block-max of CBLOCK entries, pin last block, top-K."""
+    """Level-1 candidate blocks: block-max of CBLOCK, pin last block, top-K."""
     local_q = tl.program_id(0)
     token = q_offset + local_q
     request, position, first, writes = _place(
@@ -1722,7 +1719,7 @@ def select_candidate_blocks(
     brow = block_scores_ptr + local_q.to(tl.int64) * max_blocks
     last_blk = num_blocks - 1
     sub = tl.arange(0, CBLOCK)
-    # Reduce max per block of CBLOCK (order-preserving uint32 max == float32 max).
+    # Reduce max per block of CBLOCK (order-preserving uint32 == float32 max).
     for start in range(0, num_blocks, RBLOCK // CBLOCK):
         b_idx = start + tl.arange(0, RBLOCK // CBLOCK)
         e_idx = b_idx[:, None] * CBLOCK + sub[None, :]
@@ -1804,7 +1801,7 @@ def index_score_candidates(
     PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Level-2 indexer scoring: score ONLY entries inside layer-20's candidate blocks."""
+    """Level-2 indexer: score only entries in layer-20 candidate blocks."""
     token = tl.program_id(0)
     split = tl.program_id(1)
     request, position, first, writes = _place(
@@ -1902,7 +1899,7 @@ def select_topk_candidates(
     RBLOCK: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Select top-TOPK from candidate compact scores and restore real entry indices."""
+    """Select top-TOPK from compact candidate scores and restore indices."""
     token = tl.program_id(0)
     request, position, first, writes = _place(
         token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
@@ -1976,8 +1973,16 @@ def _attend_block(q, k, valid, m, total, acc, scale):
 
 
 @triton.jit
-def _load_mxfp8_kv(plane_ptr, held, width, off, valid, BLOCK: tl.constexpr, DIM: tl.constexpr):  # noqa: N803
-    """Load packed MXFP8 keys (512 E4M3 + 16 UE8M0) and decode to [BLOCK, DIM] BF16."""
+def _load_mxfp8_kv(
+    plane_ptr,
+    held,
+    width,
+    off,
+    valid,
+    BLOCK: tl.constexpr,  # noqa: N803
+    DIM: tl.constexpr,  # noqa: N803
+):
+    """Load packed MXFP8 keys (512 E4M3 + 16 UE8M0) as [BLOCK, DIM] BF16."""
     base = (plane_ptr + held * width + off).to(tl.pointer_type(tl.float8e4nv))
     channels = tl.arange(0, DIM)
     codes = tl.load(
@@ -2004,8 +2009,16 @@ def _load_mxfp8_kv(plane_ptr, held, width, off, valid, BLOCK: tl.constexpr, DIM:
 
 
 @triton.jit
-def _load_nvfp4_kv(plane_ptr, held, width, off, valid, BLOCK: tl.constexpr, DIM: tl.constexpr):  # noqa: N803
-    """Load packed NVFP4 entries (256 U8 E2M1 pairs + 32 E4M3 scales) to [BLOCK, DIM] BF16."""
+def _load_nvfp4_kv(
+    plane_ptr,
+    held,
+    width,
+    off,
+    valid,
+    BLOCK: tl.constexpr,  # noqa: N803
+    DIM: tl.constexpr,  # noqa: N803
+):
+    """Load packed NVFP4 entries (256 pairs + 32 E4M3) as [BLOCK, DIM] BF16."""
     base = (plane_ptr + held * width + off).to(tl.pointer_type(tl.uint8))
     pairs = tl.arange(0, DIM // 2)
     packed = tl.load(
@@ -2059,7 +2072,7 @@ def attend(
     PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Attend packed MXFP8 sliding window + packed NVFP4 selected compressed entries."""
+    """Attend packed MXFP8 window + packed NVFP4 compressed entries."""
     token = tl.program_id(0)
     part = tl.program_id(2)
     request, position, first, writes = _place(
@@ -2224,7 +2237,9 @@ def engram_hash(
             request = token
             start = token
         else:
-            request = _request(offsets_ptr, requests, token, REQUESTS).to(tl.int32)
+            request = _request(offsets_ptr, requests, token, REQUESTS).to(
+                tl.int32
+            )
             start = tl.minimum(
                 tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
                 max_tok,
@@ -2429,24 +2444,39 @@ def stream_mean_cat(
     HC: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
 ):
-    """Concatenate mean-across-HC streams of three target layers into [tokens, 3 * dim] BF16."""
+    """Concatenate mean-across-HC streams of three layers into BF16."""
     token = tl.program_id(0).to(tl.int64)
     at = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     lanes = tl.arange(0, HC)
     inv_hc: tl.constexpr = 1.0 / HC
 
-    x0 = tl.sum(
-        tl.load(h0_ptr + token * HC * dim + lanes[:, None] * dim + at[None, :]).to(tl.float32),
-        axis=0,
-    ) * inv_hc
-    x1 = tl.sum(
-        tl.load(h1_ptr + token * HC * dim + lanes[:, None] * dim + at[None, :]).to(tl.float32),
-        axis=0,
-    ) * inv_hc
-    x2 = tl.sum(
-        tl.load(h2_ptr + token * HC * dim + lanes[:, None] * dim + at[None, :]).to(tl.float32),
-        axis=0,
-    ) * inv_hc
+    x0 = (
+        tl.sum(
+            tl.load(
+                h0_ptr + token * HC * dim + lanes[:, None] * dim + at[None, :]
+            ).to(tl.float32),
+            axis=0,
+        )
+        * inv_hc
+    )
+    x1 = (
+        tl.sum(
+            tl.load(
+                h1_ptr + token * HC * dim + lanes[:, None] * dim + at[None, :]
+            ).to(tl.float32),
+            axis=0,
+        )
+        * inv_hc
+    )
+    x2 = (
+        tl.sum(
+            tl.load(
+                h2_ptr + token * HC * dim + lanes[:, None] * dim + at[None, :]
+            ).to(tl.float32),
+            axis=0,
+        )
+        * inv_hc
+    )
     dst = out_ptr + token * (3 * dim)
     tl.store(dst + at, x0.to(tl.bfloat16))
     tl.store(dst + dim + at, x1.to(tl.bfloat16))
@@ -2467,7 +2497,7 @@ def dspark_write_context(
     DIM: tl.constexpr,  # noqa: N803
     ROPE: tl.constexpr,  # noqa: N803
 ):
-    """Norm + RoPE + MXFP8 quantize DSpark context KV and write to draft plane at slot."""
+    """Norm, RoPE, and MXFP8-quantize DSpark context KV into draft plane."""
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + token).to(tl.int32)
     if slot < 0:
@@ -2502,7 +2532,7 @@ def dspark_build_block(
     noise_id,
     D: tl.constexpr,  # noqa: N803
 ):
-    """Build DSpark block inputs [anchor, noise, ..., noise] and positions for each request."""
+    """Build DSpark block inputs [anchor, noise, ...] and positions."""
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
@@ -2539,7 +2569,7 @@ def dspark_attend(
     BLOCK: tl.constexpr,  # noqa: N803
     PAGE: tl.constexpr,  # noqa: N803
 ):
-    """DSpark non-causal block attention over last WINDOW context keys + D block keys."""
+    """DSpark non-causal block attention over WINDOW context + D block keys."""
     tok = tl.program_id(0)
     req = tok // D
     heads = tl.program_id(1) * GROUP + tl.arange(0, GROUP)
@@ -2560,7 +2590,8 @@ def dspark_attend(
     acc = tl.zeros([GROUP, DIM], dtype=tl.float32)
     lanes = tl.arange(0, BLOCK)
 
-    # 1. Context sliding window keys from draft_plane (positions anchor_pos - win_len .. anchor_pos).
+    # 1. Context sliding-window keys from draft_plane
+    #    (positions anchor_pos - win_len .. anchor_pos).
     for block in range(0, win_blocks):
         off = block * BLOCK + lanes
         valid = off < win_len
@@ -2570,10 +2601,10 @@ def dspark_attend(
         )
         m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)
 
-    # 2. Non-causal D block keys (all D tokens of this request attend each other).
+    # 2. Non-causal D block keys (all D request tokens attend each other).
     b_lanes = tl.arange(0, 16)
     b_valid = b_lanes < D
-    b_idx = (req.to(tl.int64) * D + tl.where(b_valid, b_lanes, 0))
+    b_idx = req.to(tl.int64) * D + tl.where(b_valid, b_lanes, 0)
     bc = tl.load(
         block_k_codes_ptr + b_idx[:, None] * DIM + channels[None, :],
         mask=b_valid[:, None],
@@ -2612,7 +2643,7 @@ def dspark_markov_argmax(
     D: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
 ):
-    """Fused argmax_v(base_logits[row, step, v] + markov_logits[row, v]) per request."""
+    """Fused argmax_v(base_logits[row, step, v] + markov_logits[row, v])."""
     row = tl.program_id(0).to(tl.int64)
     base_row = base_logits_ptr + (row * D + step) * vocab
     mk_row = markov_logits_ptr + row * vocab
@@ -2629,9 +2660,7 @@ def dspark_markov_argmax(
         best_val = tl.where(better, v, best_val)
         best_idx = tl.where(better, at.to(tl.int32), best_idx)
     top_val = tl.max(best_val, axis=0)
-    chosen = tl.min(
-        tl.where(best_val == top_val, best_idx, 0x7FFFFFFF), axis=0
-    )
+    chosen = tl.min(tl.where(best_val == top_val, best_idx, 0x7FFFFFFF), axis=0)
     tl.store(out_ptr + row, chosen.to(tl.uint32))
 
 
@@ -2644,7 +2673,7 @@ def dspark_pack_drafts(
     rows,
     hidden_bf16,
 ):
-    """Pack remaining drafts (d1, d2) as U32 words into row `last[r]` of BF16 `carry`."""
+    """Pack remaining drafts (d1, d2) as U32 words into ``carry[last[r]]``."""
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
@@ -2662,7 +2691,7 @@ def dspark_pop_draft(
     rows,
     hidden_bf16,
 ):
-    """Pop next packed draft from `carry_in[r, 0]` and shift `carry_in[r, 1]` to `carry_out[r, 0]`."""
+    """Pop packed draft from ``carry_in[r, 0]`` and shift ``[r, 1]`` down."""
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
@@ -2690,7 +2719,7 @@ def dsv41_accept(
     BASE_ACC: tl.constexpr,  # noqa: N803
     EXTRA_PROB_U16: tl.constexpr,  # noqa: N803
 ):
-    """Speculative verification acceptance: exact lossless or synthetic minimum-variance tau."""
+    """Speculative verification: exact lossless or synthetic min-variance."""
     row = tl.program_id(0)
     if row >= rows:
         return
@@ -2704,14 +2733,18 @@ def dsv41_accept(
     first = tl.load(firsts_ptr + row)
 
     if SYNTHETIC:
-        # Count actual draft tokens present on this row (0 for plain decode, D for verify).
+        # Count draft tokens on this row (0 for plain decode, D for verify).
         has_draft = held & (drafts != NO_TOKEN)
         n_drafts = tl.sum(has_draft.to(tl.int32), axis=0)
-        # Deterministic per-step low-variance hash of (row, chosen[first], chosen[first+1])
-        # matching vLLM/DeepInfer minimum-variance schedule: accept BASE_ACC + Bernoulli(p).
+        # Deterministic low-variance hash of (row, chosen[first], chosen[+1])
+        # matching minimum-variance schedule: accept BASE_ACC + Bernoulli(p).
         c0 = tl.load(chosen_ptr + first)
         c1 = tl.load(chosen_ptr + first + tl.where(n_drafts > 0, 1, 0))
-        h = (row.to(tl.uint32) * 0x9E3779B9) ^ (c0 * 0x85EBCA6B) ^ (c1 * 0xC2B2AE35)
+        h = (
+            (row.to(tl.uint32) * 0x9E3779B9)
+            ^ (c0 * 0x85EBCA6B)
+            ^ (c1 * 0xC2B2AE35)
+        )
         h = (h ^ (h >> 16)) * 0x45D9F3B
         h = h ^ (h >> 16)
         extra = tl.where((h & 0xFFFF) < EXTRA_PROB_U16, 1, 0)

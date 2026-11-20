@@ -1,4 +1,4 @@
-"""A deployment's model package (``specs/design.md`` §14.2, stage 1).
+"""A deployment's model package.
 
 Qwen3-32B, a dense Qwen3 (``Qwen3ForCausalLM``, BF16), serves on one GPU as
 the model package ``packages/qwen3``: the deployment is a crate that depends
