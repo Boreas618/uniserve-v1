@@ -1,0 +1,85 @@
+# Case 2 of specs/design.md §13.2 (artifacts/cases/shape/protocol-2.md): DEP6: six schedulers of one GPU sharing their experts.
+[package]
+name = "shape"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chunk = { path = "../../../../../packages/chunk" }
+pd-schedule = { path = "../../../../../packages/pd-schedule" }
+uniserve = { path = "../../../../../crates/uniserve" }
+
+[package.metadata.uniserve]
+model_dir = "/workspace/models/Qwen3.6-35B-A3B"
+served_model_name = "Qwen3.6-35B-A3B"
+max_model_len = 16384
+mem_fraction_static = 0.85
+max_running_requests = 256
+hosts = ["rank-4", "rank-0"]
+data_parallel_size = 6
+
+[package.metadata.uniserve.admin_config]
+host = "127.0.0.1"
+port = 18790
+join = 29711
+
+[package.metadata.uniserve.kv_cache_config]
+# A decode group that queues a handoff's import past the lease would compute the prompt
+# again; vLLM's NIXL connector waits 480 s for a decode instance to read a prefill's blocks.
+lease = "300s"
+
+[package.metadata.uniserve.storage_config]
+# Each host's own calibration, measured there by tools/cases/shape/serve.sh.
+transfer_calibration = "/var/tmp/cases-shape/transfer-calibration.json"
+# Every input of each host's buffer pool, replayed with its check after the run
+# (tools/verification/buffer-pool/scripts/replay.sh); serve.sh links the path to a directory
+# of the run's own.
+buffer_pool_trace = "/workspace/dev/uniserve-v1/target/agents/cases/shape/trace"
+
+[package.metadata.uniserve.moe_config]
+expert_parallel = true
+
+[[package.metadata.uniserve.worker_groups]]
+id = "model-0"
+ranks = ["rank-4/cuda:0"]
+queue_depth = 2
+
+[package.metadata.uniserve.worker_groups.blocks.model]
+
+[[package.metadata.uniserve.worker_groups]]
+id = "model-1"
+ranks = ["rank-4/cuda:1"]
+queue_depth = 2
+
+[package.metadata.uniserve.worker_groups.blocks.model]
+
+[[package.metadata.uniserve.worker_groups]]
+id = "model-2"
+ranks = ["rank-4/cuda:2"]
+queue_depth = 2
+
+[package.metadata.uniserve.worker_groups.blocks.model]
+
+[[package.metadata.uniserve.worker_groups]]
+id = "model-3"
+ranks = ["rank-4/cuda:3"]
+queue_depth = 2
+
+[package.metadata.uniserve.worker_groups.blocks.model]
+
+[[package.metadata.uniserve.worker_groups]]
+id = "model-4"
+ranks = ["rank-0/cuda:0"]
+queue_depth = 2
+
+[package.metadata.uniserve.worker_groups.blocks.model]
+
+[[package.metadata.uniserve.worker_groups]]
+id = "model-5"
+ranks = ["rank-0/cuda:1"]
+queue_depth = 2
+
+[package.metadata.uniserve.worker_groups.blocks.model]
+
+[workspace]
