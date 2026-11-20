@@ -24,16 +24,19 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-
-use libloading::Library as DynamicLibrary;
+use std::time::{Duration, Instant};
 
 use super::{DataType, ReduceOp, UniqueId};
-use crate::driver::{CuResult, Driver, LIBCUDA, driver, in_context, reserve_addresses};
+use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{
     Device, DeviceAllocation, DeviceAttribute, DeviceId, DeviceRange, Error, Function,
     LaunchConfig, Library, PrimaryContext, Result, Stream, lock, memset_d8, reclaim,
 };
+
+/// Upper bound a rank waits for peers in [`MulticastRank::rendezvous`] before
+/// aborting the multicast fast path and falling back to NCCL.
+const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Embedded Blackwell `sm_100a` PTX compiled from `multicast_sm100.cu`.
 const MULTICAST_PTX: &[u8] = include_bytes!("multicast_sm100.ptx");
@@ -74,7 +77,8 @@ struct CuMulticastObjectProp {
     flags: u64,
 }
 
-/// Optional multicast entry points resolved dynamically from `libcuda.so.1`.
+/// Optional multicast entry points resolved dynamically from `driver.rs`'s
+/// already-loaded `libcuda.so.1` handle.
 struct MulticastApi {
     get_granularity:
         unsafe extern "C" fn(*mut usize, *const CuMulticastObjectProp, u32) -> CuResult,
@@ -82,11 +86,10 @@ struct MulticastApi {
     add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
     bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
     unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
-    // Kept alive for the lifetime of the resolved function pointers.
-    _library: DynamicLibrary,
 }
 
-// SAFETY: driver function pointers are immutable process-wide symbols.
+// SAFETY: driver function pointers are immutable process-wide symbols kept
+// alive by `driver.rs`'s `'static` `Driver` handle.
 unsafe impl Send for MulticastApi {}
 // SAFETY: driver entry points are thread-safe.
 unsafe impl Sync for MulticastApi {}
@@ -95,24 +98,21 @@ impl MulticastApi {
     fn get() -> Option<&'static Self> {
         static API: OnceLock<Option<MulticastApi>> = OnceLock::new();
         API.get_or_init(|| {
-            // Ensure the primary driver table ran `cuInit` and version checks first.
-            let _ = driver().ok()?;
-            // SAFETY: loading `libcuda.so.1` opens the already-loaded system driver.
-            let library = unsafe { DynamicLibrary::new(LIBCUDA) }.ok()?;
+            // Reuse the primary driver table's already-opened `libcuda.so.1` handle.
+            let driver = driver().ok()?;
             // SAFETY: each prototype matches CUDA 13 `<cuda.h>` multicast APIs.
             unsafe {
-                let get_granularity = *library.get(b"cuMulticastGetGranularity\0").ok()?;
-                let create = *library.get(b"cuMulticastCreate\0").ok()?;
-                let add_device = *library.get(b"cuMulticastAddDevice\0").ok()?;
-                let bind_mem = *library.get(b"cuMulticastBindMem\0").ok()?;
-                let unbind = *library.get(b"cuMulticastUnbind\0").ok()?;
+                let get_granularity = driver.optional_symbol(b"cuMulticastGetGranularity\0")?;
+                let create = driver.optional_symbol(b"cuMulticastCreate\0")?;
+                let add_device = driver.optional_symbol(b"cuMulticastAddDevice\0")?;
+                let bind_mem = driver.optional_symbol(b"cuMulticastBindMem\0")?;
+                let unbind = driver.optional_symbol(b"cuMulticastUnbind\0")?;
                 Some(Self {
                     get_granularity,
                     create,
                     add_device,
                     bind_mem,
                     unbind,
-                    _library: library,
                 })
             }
         })
@@ -237,13 +237,17 @@ impl MulticastBuffer {
                 return Err(err);
             }
 
-            let mut slice = DeviceSlice {
+            // Push the bound slice immediately so `Drop` unbinds and releases
+            // `phys_handle` (and any mappings recorded below) if any subsequent
+            // reservation, mapping, or zero-fill step returns an error.
+            let slice_idx = buffer.slices.len();
+            buffer.slices.push(DeviceSlice {
                 context: context.clone(),
                 dev_handle,
                 phys_handle,
                 uc_addr: 0,
                 mc_addr: 0,
-            };
+            });
 
             let access =
                 sys::CUmemAccessDesc::device(dev_handle, sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
@@ -253,26 +257,18 @@ impl MulticastBuffer {
             if let Err(err) = map_and_grant(driver, uc_addr, bytes, phys_handle, &access) {
                 // SAFETY: `uc_addr` was reserved above and is unmapped on failure.
                 let _ = unsafe { (driver.mem_address_free)(uc_addr, bytes) };
-                buffer.slices.push(slice);
                 return Err(err);
             }
-            slice.uc_addr = uc_addr;
+            buffer.slices[slice_idx].uc_addr = uc_addr;
 
             // Map multicast view onto the same device.
-            let mc_addr = match reserve_addresses(driver, bytes, gran) {
-                Ok(addr) => addr,
-                Err(err) => {
-                    buffer.slices.push(slice);
-                    return Err(err);
-                }
-            };
+            let mc_addr = reserve_addresses(driver, bytes, gran)?;
             if let Err(err) = map_and_grant(driver, mc_addr, bytes, buffer.mc_handle, &access) {
                 // SAFETY: `mc_addr` was reserved above and is unmapped on failure.
                 let _ = unsafe { (driver.mem_address_free)(mc_addr, bytes) };
-                buffer.slices.push(slice);
                 return Err(err);
             }
-            slice.mc_addr = mc_addr;
+            buffer.slices[slice_idx].mc_addr = mc_addr;
 
             // Zero backing storage synchronously on this device before publishing the
             // group so hardware barriers start cleanly at zero on every rank.
@@ -280,8 +276,6 @@ impl MulticastBuffer {
             // SAFETY: `uc_addr` is mapped read-write for `bytes` bytes on `device`.
             unsafe { memset_d8(uc_addr, 0, bytes, &stream)? };
             stream.synchronize()?;
-
-            buffer.slices.push(slice);
         }
 
         Ok(buffer)
@@ -370,19 +364,25 @@ struct MulticastGroup {
     flag: MulticastBuffer,
 }
 
+/// Embedded `multicast_sm100.ptx` targets architecture-specific `sm_100a`,
+/// which only JIT-compiles on exact compute capability `(10, 0)`.
+fn is_sm100a(compute_capability: (i32, i32)) -> bool {
+    compute_capability == (10, 0)
+}
+
 impl MulticastGroup {
     fn try_new(devices: &[DeviceId]) -> Option<Arc<Self>> {
         if devices.len() < 2 {
             return None;
         }
-        // Multicast requires distinct physical devices on Blackwell (sm_100+) with
-        // NVSwitch multicast support and full P2P connectivity.
+        // Multicast requires distinct physical devices on Blackwell `sm_100a`
+        // (exact compute capability 10.0) with NVSwitch multicast support and
+        // full P2P connectivity.
         for (i, &dev) in devices.iter().enumerate() {
             if devices[i + 1..].contains(&dev) {
                 return None;
             }
-            let (major, _) = dev.compute_capability().ok()?;
-            if major < 10 {
+            if !is_sm100a(dev.compute_capability().ok()?) {
                 return None;
             }
             if dev.attribute(DeviceAttribute::MulticastSupported).ok()? == 0 {
@@ -416,8 +416,6 @@ pub(super) struct MulticastRank {
     rank: usize,
     nranks: usize,
     ctas: u32,
-    // Kept alive so the four resolved `Function` handles remain valid.
-    _library: Library,
     oneshot_f32: Function,
     oneshot_bf16: Function,
     twoshot_f32: Function,
@@ -435,6 +433,8 @@ impl MulticastRank {
     /// Guarantees all-or-nothing consensus across all `size` local threads:
     /// either every rank receives `Some(Self)` backed by the same
     /// [`MulticastGroup`], or every rank receives `None` and falls back to NCCL.
+    /// Waits are bounded by [`RENDEZVOUS_TIMEOUT`] so a hung or crashed peer
+    /// never wedges the process.
     pub(super) fn rendezvous(
         device: DeviceId,
         size: i32,
@@ -447,56 +447,15 @@ impl MulticastRank {
             return None;
         }
 
-        let slot = rendezvous_slot(id.0, size);
-
-        // Phase 1: gather every rank's `DeviceId`; rank 0 constructs the shared
-        // multicast windows once all ranks have arrived.
-        let group = {
-            let mut state = lock(&slot.state);
-            state.devices[rank] = Some(device);
-            state.arrived += 1;
-            if state.arrived == size {
-                slot.ready.notify_all();
-            } else {
-                while state.arrived < size {
-                    state = wait_condvar(&slot.ready, state);
-                }
-            }
-            if rank == 0 {
-                let devices: Option<Vec<DeviceId>> = state.devices.iter().copied().collect();
-                state.group = devices.and_then(|devs| MulticastGroup::try_new(&devs));
-                state.group_done = true;
-                slot.ready.notify_all();
-            } else {
-                while !state.group_done {
-                    state = wait_condvar(&slot.ready, state);
-                }
-            }
-            state.group.as_ref().map(Arc::clone)
-        };
-
-        // Phase 2: each rank builds its own PTX library + sequence counters in
-        // parallel, then agrees on all-or-nothing activation so no rank can
-        // diverge between `multimem` and `ncclAllReduce`.
-        let built = group.and_then(|group| Self::build(device, rank, size, group).ok());
-        let all_ready = {
-            let mut state = lock(&slot.state);
-            if built.is_none() {
-                state.all_ready = false;
-            }
-            state.finished += 1;
-            if state.finished == size {
-                remove_rendezvous_slot(&id.0);
-                slot.ready.notify_all();
-            } else {
-                while state.finished < size {
-                    state = wait_condvar(&slot.ready, state);
-                }
-            }
-            state.all_ready
-        };
-
-        if all_ready { built } else { None }
+        rendezvous_consensus(
+            id.0,
+            device,
+            size,
+            rank,
+            RENDEZVOUS_TIMEOUT,
+            MulticastGroup::try_new,
+            |group| Self::build(device, rank, size, group).ok(),
+        )
     }
 
     fn build(
@@ -529,7 +488,6 @@ impl MulticastRank {
             rank,
             nranks,
             ctas,
-            _library: library,
             oneshot_f32,
             oneshot_bf16,
             twoshot_f32,
@@ -604,7 +562,10 @@ impl MulticastRank {
             } else {
                 &self.oneshot_f32
             };
-            kernel.launch_ex(stream, &config, &mut params)?;
+            // SAFETY: `params` matches `uniserve_ar_oneshot_{f32,bf16}`'s 11-parameter
+            // signature in `multicast_sm100.cu`, every local outlives this call, and
+            // `send`/`recv` plus this rank's multicast windows outlive execution.
+            unsafe { kernel.launch_ex(stream, &config, &mut params)? };
         } else {
             let mut uc = self.group.buf2.slices[self.rank].uc_addr;
             let mut mc = self.group.buf2.slices[self.rank].mc_addr;
@@ -630,7 +591,10 @@ impl MulticastRank {
             } else {
                 &self.twoshot_f32
             };
-            kernel.launch_ex(stream, &config, &mut params)?;
+            // SAFETY: `params` matches `uniserve_ar_twoshot_{f32,bf16}`'s 10-parameter
+            // signature in `multicast_sm100.cu`, every local outlives this call, and
+            // `send`/`recv` plus this rank's multicast windows outlive execution.
+            unsafe { kernel.launch_ex(stream, &config, &mut params)? };
         }
 
         Ok(true)
@@ -640,8 +604,9 @@ impl MulticastRank {
 struct RendezvousState {
     devices: Vec<Option<DeviceId>>,
     arrived: usize,
+    aborted: bool,
     group_done: bool,
-    group: Option<Arc<MulticastGroup>>,
+    group: Option<Arc<dyn std::any::Any + Send + Sync>>,
     finished: usize,
     all_ready: bool,
 }
@@ -665,6 +630,7 @@ fn rendezvous_slot(key: [u8; 128], size: usize) -> Arc<RendezvousSlot> {
             state: Mutex::new(RendezvousState {
                 devices: vec![None; size],
                 arrived: 0,
+                aborted: false,
                 group_done: false,
                 group: None,
                 finished: 0,
@@ -679,16 +645,183 @@ fn remove_rendezvous_slot(key: &[u8; 128]) {
     lock(rendezvous_table()).remove(key);
 }
 
-fn wait_condvar<'a, T>(
+/// Runs the two-phase all-or-nothing rendezvous with a bounded wait per phase
+/// so a crashed or hung peer cannot wedge the process indefinitely.
+fn rendezvous_consensus<G, R>(
+    key: [u8; 128],
+    device: DeviceId,
+    size: usize,
+    rank: usize,
+    timeout: Duration,
+    make_group: impl FnOnce(&[DeviceId]) -> Option<Arc<G>>,
+    build_rank: impl FnOnce(Arc<G>) -> Option<R>,
+) -> Option<R>
+where
+    G: Send + Sync + 'static,
+{
+    let slot = rendezvous_slot(key, size);
+
+    // Phase 1a: wait for all `size` ranks to arrive and publish their devices.
+    let phase1_devices = {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&slot.state);
+        if state.aborted {
+            drop(state);
+            remove_rendezvous_slot(&key);
+            return None;
+        }
+        state.devices[rank] = Some(device);
+        state.arrived += 1;
+        if state.arrived == size {
+            slot.ready.notify_all();
+        } else {
+            while state.arrived < size && !state.aborted {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    state.aborted = true;
+                    state.all_ready = false;
+                    slot.ready.notify_all();
+                    break;
+                };
+                if remaining.is_zero() {
+                    state.aborted = true;
+                    state.all_ready = false;
+                    slot.ready.notify_all();
+                    break;
+                }
+                let wait_result;
+                (state, wait_result) = wait_condvar_timeout(&slot.ready, state, remaining);
+                if wait_result.timed_out() && state.arrived < size {
+                    state.aborted = true;
+                    state.all_ready = false;
+                    slot.ready.notify_all();
+                    break;
+                }
+            }
+        }
+        if state.aborted {
+            drop(state);
+            remove_rendezvous_slot(&key);
+            return None;
+        }
+        if rank == 0 {
+            state.devices.iter().copied().collect::<Option<Vec<_>>>()
+        } else {
+            None
+        }
+    };
+
+    // Phase 1b: rank 0 builds the shared group WITHOUT holding `slot.state` so
+    // peers waiting on `group_done` still honor their timeout if group setup hangs.
+    let group: Option<Arc<G>> = if rank == 0 {
+        let created = phase1_devices.and_then(|devs| make_group(&devs));
+        let mut state = lock(&slot.state);
+        if state.aborted {
+            drop(state);
+            remove_rendezvous_slot(&key);
+            return None;
+        }
+        state.group = created
+            .as_ref()
+            .map(|g| Arc::clone(g) as Arc<dyn std::any::Any + Send + Sync>);
+        state.group_done = true;
+        slot.ready.notify_all();
+        created
+    } else {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&slot.state);
+        while !state.group_done && !state.aborted {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                state.aborted = true;
+                state.all_ready = false;
+                slot.ready.notify_all();
+                break;
+            };
+            if remaining.is_zero() {
+                state.aborted = true;
+                state.all_ready = false;
+                slot.ready.notify_all();
+                break;
+            }
+            let wait_result;
+            (state, wait_result) = wait_condvar_timeout(&slot.ready, state, remaining);
+            if wait_result.timed_out() && !state.group_done {
+                state.aborted = true;
+                state.all_ready = false;
+                slot.ready.notify_all();
+                break;
+            }
+        }
+        if state.aborted {
+            drop(state);
+            remove_rendezvous_slot(&key);
+            return None;
+        }
+        state
+            .group
+            .as_ref()
+            .and_then(|g| Arc::clone(g).downcast::<G>().ok())
+    };
+
+    // Phase 2: each rank builds its own PTX kernels + sequence counters in
+    // parallel, then agrees on all-or-nothing activation so no rank can diverge
+    // between `multimem` and `ncclAllReduce`.
+    let built = group.and_then(build_rank);
+    let (all_ready, should_remove) = {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&slot.state);
+        if built.is_none() {
+            state.all_ready = false;
+        }
+        state.finished += 1;
+        if state.finished == size {
+            slot.ready.notify_all();
+            (state.all_ready && !state.aborted, true)
+        } else {
+            while state.finished < size && !state.aborted {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    state.aborted = true;
+                    state.all_ready = false;
+                    slot.ready.notify_all();
+                    break;
+                };
+                if remaining.is_zero() {
+                    state.aborted = true;
+                    state.all_ready = false;
+                    slot.ready.notify_all();
+                    break;
+                }
+                let wait_result;
+                (state, wait_result) = wait_condvar_timeout(&slot.ready, state, remaining);
+                if wait_result.timed_out() && state.finished < size {
+                    state.aborted = true;
+                    state.all_ready = false;
+                    slot.ready.notify_all();
+                    break;
+                }
+            }
+            let ready = state.all_ready && !state.aborted && state.finished == size;
+            (ready, !ready)
+        }
+    };
+
+    if should_remove {
+        remove_rendezvous_slot(&key);
+    }
+
+    if all_ready { built } else { None }
+}
+
+fn wait_condvar_timeout<'a, T>(
     condvar: &Condvar,
     guard: std::sync::MutexGuard<'a, T>,
-) -> std::sync::MutexGuard<'a, T> {
+    timeout: Duration,
+) -> (std::sync::MutexGuard<'a, T>, std::sync::WaitTimeoutResult) {
     #[expect(
         clippy::expect_used,
         reason = "a poisoned lock is a holder's panic, which ends the process"
     )]
     condvar
-        .wait(guard)
+        .wait_timeout(guard, timeout)
         .expect("a thread panicked while it held a multicast rendezvous lock")
 }
 
@@ -743,5 +876,128 @@ mod tests {
             16
         );
         assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, flags), 24);
+    }
+
+    #[test]
+    fn sm100a_check_requires_exact_compute_capability_10_0() {
+        assert!(is_sm100a((10, 0)));
+        assert!(!is_sm100a((9, 0)));
+        assert!(!is_sm100a((10, 3)));
+        assert!(!is_sm100a((12, 0)));
+    }
+
+    #[test]
+    fn rendezvous_times_out_when_a_peer_never_arrives() {
+        let key = [0x11; 128];
+        let start = Instant::now();
+        let result: Option<usize> = rendezvous_consensus(
+            key,
+            DeviceId(0),
+            2,
+            0,
+            Duration::from_millis(40),
+            |_| Some(Arc::new(())),
+            |_| Some(1),
+        );
+        assert!(result.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!lock(rendezvous_table()).contains_key(&key));
+    }
+
+    #[test]
+    fn rendezvous_all_or_nothing_consensus_and_timeout_on_build_hang() {
+        // Success path: both ranks receive `Some`.
+        let ok_key = [0x22; 128];
+        let results: Vec<Option<usize>> = std::thread::scope(|scope| {
+            let t0 = scope.spawn(|| {
+                rendezvous_consensus(
+                    ok_key,
+                    DeviceId(0),
+                    2,
+                    0,
+                    Duration::from_secs(2),
+                    |devs| Some(Arc::new(devs.to_vec())),
+                    |group| Some(group.len()),
+                )
+            });
+            let t1 = scope.spawn(|| {
+                rendezvous_consensus(
+                    ok_key,
+                    DeviceId(1),
+                    2,
+                    1,
+                    Duration::from_secs(2),
+                    |devs| Some(Arc::new(devs.to_vec())),
+                    |group| Some(group.len()),
+                )
+            });
+            vec![t0.join().unwrap(), t1.join().unwrap()]
+        });
+        assert_eq!(results, vec![Some(2), Some(2)]);
+        assert!(!lock(rendezvous_table()).contains_key(&ok_key));
+
+        // Partial failure: if rank 1 fails `build_rank`, rank 0 also receives `None`.
+        let fail_key = [0x33; 128];
+        let results: Vec<Option<usize>> = std::thread::scope(|scope| {
+            let t0 = scope.spawn(|| {
+                rendezvous_consensus(
+                    fail_key,
+                    DeviceId(0),
+                    2,
+                    0,
+                    Duration::from_secs(2),
+                    |_| Some(Arc::new(())),
+                    |_| Some(7),
+                )
+            });
+            let t1 = scope.spawn(|| {
+                rendezvous_consensus(
+                    fail_key,
+                    DeviceId(1),
+                    2,
+                    1,
+                    Duration::from_secs(2),
+                    |_| Some(Arc::new(())),
+                    |_| None,
+                )
+            });
+            vec![t0.join().unwrap(), t1.join().unwrap()]
+        });
+        assert_eq!(results, vec![None, None]);
+        assert!(!lock(rendezvous_table()).contains_key(&fail_key));
+
+        // Hang in rank 0's `make_group`: rank 1 times out and aborts, so rank 0
+        // also discards its group and returns `None` instead of split-braining.
+        let hang_key = [0x44; 128];
+        let results: Vec<Option<usize>> = std::thread::scope(|scope| {
+            let t0 = scope.spawn(|| {
+                rendezvous_consensus(
+                    hang_key,
+                    DeviceId(0),
+                    2,
+                    0,
+                    Duration::from_millis(40),
+                    |_| {
+                        std::thread::sleep(Duration::from_millis(120));
+                        Some(Arc::new(()))
+                    },
+                    |_| Some(9),
+                )
+            });
+            let t1 = scope.spawn(|| {
+                rendezvous_consensus(
+                    hang_key,
+                    DeviceId(1),
+                    2,
+                    1,
+                    Duration::from_millis(40),
+                    |_| Some(Arc::new(())),
+                    |_| Some(9),
+                )
+            });
+            vec![t0.join().unwrap(), t1.join().unwrap()]
+        });
+        assert_eq!(results, vec![None, None]);
+        assert!(!lock(rendezvous_table()).contains_key(&hang_key));
     }
 }

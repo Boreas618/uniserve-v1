@@ -28,7 +28,6 @@ mod directory;
 mod error;
 mod memory;
 pub mod mooncake;
-mod programs;
 mod server;
 mod timer;
 pub mod transfer;

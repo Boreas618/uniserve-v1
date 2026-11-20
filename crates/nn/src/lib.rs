@@ -68,7 +68,7 @@
 
 pub mod capability;
 pub mod collective;
-pub mod config;
+mod config;
 pub mod diffusion;
 pub mod error;
 pub mod family;
@@ -80,10 +80,7 @@ pub mod vae;
 pub use load::{adapter, checkpoint, quantization, var_builder, weights};
 
 pub use adapter::{Adapter, Fusion};
-pub use capability::{
-    AudioFormat, Clip, ConditionPiece, ConditionShape, EncoderLayout, ExpertExchange, ImageRows,
-    MediaFormat, NO_SLOT, PatchFormat, PixelNorm, Splice, Step, TokenBatch, VideoRequest,
-};
+pub use capability::{ExpertExchange, ImageRows, NO_SLOT, PatchFormat, PixelNorm, Step, TokenBatch};
 pub use checkpoint::{
     Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,
     TensorLocation,

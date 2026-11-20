@@ -1,6 +1,6 @@
 [package]
 name = "download"
-description = "Subprocess backend for Hugging Face Hub checkpoint downloads and SSRF-checked HTTP fetches"
+description = "Subprocess backend and pluggable checkpoint sources for checkpoint resolution and downloads"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,16 +12,16 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
+async-trait.workspace = true
+clap.workspace = true
 hf-hub.workspace = true
-iprfc.workspace = true
-reqwest.workspace = true
+libc.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+service.workspace = true
 thiserror.workspace = true
 thiserror-ext.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
-url.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

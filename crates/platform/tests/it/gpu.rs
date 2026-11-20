@@ -1081,13 +1081,16 @@ fn libraries_load_a_binary_image_and_launch_its_kernel() {
     let mut out = storage.address();
     let mut value = 2u32;
     let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut value).cast()];
-    add_constant
-        .launch_ex(
+    // SAFETY: `parameters` matches `add_constant(u64, u32)` and `storage`
+    // outlives the synchronization below.
+    unsafe {
+        add_constant.launch_ex(
             &stream,
             &LaunchConfig::new([1, 1, 1], [8, 1, 1]),
             &mut parameters,
         )
-        .unwrap();
+    }
+    .unwrap();
     // SAFETY: the copy reads the allocation into the pinned buffer of the same
     // size.
     unsafe { memcpy_async(host.address(), storage.address(), 32, &stream) }.unwrap();
@@ -1177,11 +1180,10 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
         ..LaunchConfig::default()
     };
     // SAFETY: the allocation holds one seven-word record per block; the
-    // parameter is the kernel's and outlives the launch.
-    unsafe { memset_d8(storage.address(), 0xff, 7 * 4 * blocks as usize, &stream) }.unwrap();
-    report.launch_ex(&stream, &config, &mut parameters).unwrap();
-    // SAFETY: the copy reads the allocation into the pinned buffer.
+    // parameter matches `report(u64)` and outlives the launch and sync.
     unsafe {
+        memset_d8(storage.address(), 0xff, 7 * 4 * blocks as usize, &stream).unwrap();
+        report.launch_ex(&stream, &config, &mut parameters).unwrap();
         memcpy_async(
             host.address(),
             storage.address(),
@@ -1219,11 +1221,13 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
             ..LaunchConfig::default()
         },
     ] {
-        // SAFETY: as above; the record at the allocation's start is inside it.
-        unsafe { memset_d8(storage.address(), 0xff, 28, &stream) }.unwrap();
-        report.launch_ex(&stream, &config, &mut parameters).unwrap();
-        // SAFETY: as above.
-        unsafe { memcpy_async(host.address(), storage.address(), 28, &stream) }.unwrap();
+        // SAFETY: as above; the record at the allocation's start is inside it
+        // and `parameters` matches `report(u64)`.
+        unsafe {
+            memset_d8(storage.address(), 0xff, 28, &stream).unwrap();
+            report.launch_ex(&stream, &config, &mut parameters).unwrap();
+            memcpy_async(host.address(), storage.address(), 28, &stream).unwrap();
+        }
         stream.synchronize().unwrap();
         assert_eq!(words(&host)[..7], [0, 0, 0, 0, 0, 0, 0], "{config:?}");
     }
@@ -1245,13 +1249,15 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
         // and only that many: the pinned buffer still holds the earlier
         // section's records beyond them.
         let records = 4 * 8 * 4;
-        // SAFETY: four records of eight words lie in the allocation.
-        unsafe { memset_d8(storage.address(), 0xff, records, &stream) }.unwrap();
-        cluster
-            .launch_ex(&stream, &config, &mut parameters)
-            .unwrap();
-        // SAFETY: as above.
-        unsafe { memcpy_async(host.address(), storage.address(), records, &stream) }.unwrap();
+        // SAFETY: four records of eight words lie in the allocation and
+        // `parameters` matches `report_cluster(u64)`.
+        unsafe {
+            memset_d8(storage.address(), 0xff, records, &stream).unwrap();
+            cluster
+                .launch_ex(&stream, &config, &mut parameters)
+                .unwrap();
+            memcpy_async(host.address(), storage.address(), records, &stream).unwrap();
+        }
         stream.synchronize().unwrap();
         let observed = words(&host);
         let written = &observed[..records / 4];
@@ -1289,13 +1295,16 @@ fn recapture_builds_an_executable_of_the_new_capture() {
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
     let mut one = 1u32;
     let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut one).cast()];
-    write
-        .launch_ex(
+    // SAFETY: `parameters` matches `write(u64, u32)` and `storage` outlives
+    // every replay of the captured graph.
+    unsafe {
+        write.launch_ex(
             &stream,
             &LaunchConfig::new([1, 1, 1], [8, 1, 1]),
             &mut parameters,
         )
-        .unwrap();
+    }
+    .unwrap();
     let before = capture.end().unwrap();
     let before_exec = before.instantiate().unwrap();
     assert_eq!(before.node_count().unwrap(), 1);
@@ -1305,13 +1314,16 @@ fn recapture_builds_an_executable_of_the_new_capture() {
     let mut three = 3u32;
     for value in [&mut two, &mut three] {
         let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut *value).cast()];
-        write
-            .launch_ex(
+        // SAFETY: `parameters` matches `write(u64, u32)` and `storage` outlives
+        // every replay of the captured graph.
+        unsafe {
+            write.launch_ex(
                 &stream,
                 &LaunchConfig::new([1, 1, 1], [8, 1, 1]),
                 &mut parameters,
             )
-            .unwrap();
+        }
+        .unwrap();
     }
     let after = capture.end().unwrap();
     assert_eq!(after.node_count().unwrap(), 2);
@@ -1347,13 +1359,16 @@ fn an_executable_takes_a_capture_of_its_topology_in_place() {
         let mut value = value;
         let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
         let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut value).cast()];
-        write
-            .launch_ex(
+        // SAFETY: `parameters` matches `write(u64, u32)` and `storage` outlives
+        // every replay of the captured graph.
+        unsafe {
+            write.launch_ex(
                 &stream,
                 &LaunchConfig::new([1, 1, 1], [8, 1, 1]),
                 &mut parameters,
             )
-            .unwrap();
+        }
+        .unwrap();
         capture.end().unwrap()
     };
     let first = captured(5);
@@ -1394,13 +1409,16 @@ fn instantiation_and_update_costs_by_node_count() {
         let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
         for _ in 0..nodes {
             let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut value).cast()];
-            write
-                .launch_ex(
+            // SAFETY: `parameters` matches `write(u64, u32)` and `storage`
+            // outlives every replay of the captured graph.
+            unsafe {
+                write.launch_ex(
                     &stream,
                     &LaunchConfig::new([1, 1, 1], [8, 1, 1]),
                     &mut parameters,
                 )
-                .unwrap();
+            }
+            .unwrap();
         }
         capture.end().unwrap()
     };

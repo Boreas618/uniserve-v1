@@ -10,6 +10,8 @@ CuTe is the CUTLASS headers of the locked FlashInfer distribution, whose data
 tree carries them.
 """
 
+import json
+
 from uniserve_compile import cuda, fetch
 from uniserve_compile.request import Request
 
@@ -37,3 +39,36 @@ def compile(request: Request) -> None:
     )
     # The kernel's tensor maps are encoded through the driver API.
     cuda.native(request, [unit], libraries=["cuda"])
+    metadata = {
+        "name": "uniserve_launch",
+        "signature": {
+            "query": "*u8",
+            "key": "*u8",
+            "value": "*u8",
+            "out": "*u8",
+            "lse": "*fp32",
+            "indices": "*u32",
+            "counts": "*u32",
+            "valid": "*u32",
+            "heads": "i64",
+            "query_rows": "i64",
+            "key_rows": "i64",
+            "q_row_stride": "i64",
+            "q_head_stride": "i64",
+            "o_row_stride": "i64",
+            "o_head_stride": "i64",
+            "k_row_stride": "i64",
+            "k_head_stride": "i64",
+            "v_row_stride": "i64",
+            "v_head_stride": "i64",
+            "selected": "i64",
+            "head_dim": "i64",
+            "dtype": "i64",
+            "output_dtype": "i64",
+            "scale": "fp32",
+        },
+        "error_bytes": 512,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

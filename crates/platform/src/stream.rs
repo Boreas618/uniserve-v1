@@ -102,6 +102,9 @@ impl OwnedStream {
 
 impl Drop for OwnedStream {
     fn drop(&mut self) {
+        if crate::reclaim::discarding() {
+            return;
+        }
         if let Ok(driver) = driver() {
             // SAFETY: the stream was created by this process and is destroyed
             // once. The driver defers physical release until its queued work
@@ -454,6 +457,9 @@ impl EventHandle {
 
 impl Drop for EventHandle {
     fn drop(&mut self) {
+        if crate::reclaim::discarding() {
+            return;
+        }
         if let Ok(driver) = driver() {
             // SAFETY: owned and destroyed once. The driver defers physical
             // destruction while recorded work is pending.

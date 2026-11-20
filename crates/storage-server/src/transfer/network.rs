@@ -74,6 +74,11 @@ use super::mooncake;
 use super::nixl;
 use super::storage::Mapping;
 
+/// Upper bound on cached peer Storage Server slots retained in [`Network::hosts`].
+/// Disconnected idle slots are pruned immediately on failure, and excess idle slots are evicted
+/// in LRU order so ephemeral or disconnected hosts cannot grow memory unboundedly.
+const MAX_HOSTS: usize = 256;
+
 /// The process's NIXL agent and its connections to other hosts' Storage
 /// Servers.
 pub(super) struct Network {
@@ -85,8 +90,109 @@ pub(super) struct Network {
     engine: OnceLock<Result<mooncake::Engine, String>>,
     /// Other hosts' Storage Servers by endpoint, each serialized through a cancel-interruptible
     /// slot so waiting helpers exit immediately when cancelled instead of blocking behind an
-    /// active peer exposure RPC.
-    hosts: Mutex<HashMap<String, Arc<HostSlot>>>,
+    /// active peer exposure RPC. Bounded by `max_hosts` with LRU eviction of idle entries.
+    hosts: Mutex<HostsTable>,
+}
+
+/// Bounded LRU map of peer Storage Server slots.
+struct HostsTable {
+    entries: HashMap<String, HostEntry>,
+    max_hosts: usize,
+    clock: u64,
+}
+
+struct HostEntry {
+    slot: Arc<HostSlot>,
+    last_used: u64,
+}
+
+impl HostsTable {
+    fn new(max_hosts: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_hosts: max_hosts.max(1),
+            clock: 0,
+        }
+    }
+
+    /// Returns the slot for `endpoint`, inserting one if absent and evicting idle LRU entries
+    /// (disconnected slots first) if the table exceeds `max_hosts`. Returns any NIXL peer names
+    /// owned by evicted slots so the caller can forget them outside the table lock.
+    fn get_or_insert(&mut self, endpoint: &str) -> (Arc<HostSlot>, Vec<String>) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some(entry) = self.entries.get_mut(endpoint) {
+            entry.last_used = now;
+            return (Arc::clone(&entry.slot), Vec::new());
+        }
+
+        let slot = Arc::new(HostSlot::default());
+        self.entries.insert(
+            endpoint.to_owned(),
+            HostEntry {
+                slot: Arc::clone(&slot),
+                last_used: now,
+            },
+        );
+
+        let mut forgotten = Vec::new();
+        while self.entries.len() > self.max_hosts {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(key, entry)| {
+                    key.as_str() != endpoint && Arc::strong_count(&entry.slot) == 1
+                })
+                .filter_map(|(key, entry)| {
+                    let state = ::service::lock(&entry.slot.state);
+                    if state.busy {
+                        return None;
+                    }
+                    let connected = state.host.as_ref().is_some_and(|h| h.client.is_some());
+                    // Evict disconnected idle entries before connected ones, then oldest first.
+                    Some(((connected, entry.last_used), key.clone()))
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, key)| key);
+
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                let mut state = ::service::lock(&removed.slot.state);
+                if let Some(peer) = state.host.as_mut().and_then(|host| host.peer.take()) {
+                    forgotten.push(peer);
+                }
+            }
+        }
+        (slot, forgotten)
+    }
+
+    /// Returns an existing slot for `endpoint` without inserting a new entry.
+    fn get(&mut self, endpoint: &str) -> Option<Arc<HostSlot>> {
+        self.clock = self.clock.wrapping_add(1);
+        let entry = self.entries.get_mut(endpoint)?;
+        entry.last_used = self.clock;
+        Some(Arc::clone(&entry.slot))
+    }
+
+    /// Removes `endpoint` if it is idle, has no external references, and holds no open client
+    /// connection, returning its cached NIXL peer name (if any) to be forgotten outside the lock.
+    fn prune_if_disconnected(&mut self, endpoint: &str) -> Option<String> {
+        let removable = self.entries.get(endpoint).is_some_and(|entry| {
+            if Arc::strong_count(&entry.slot) != 1 {
+                return false;
+            }
+            let state = ::service::lock(&entry.slot.state);
+            !state.busy && state.host.as_ref().is_none_or(|h| h.client.is_none())
+        });
+        if !removable {
+            return None;
+        }
+        let removed = self.entries.remove(endpoint)?;
+        let mut state = ::service::lock(&removed.slot.state);
+        state.host.as_mut().and_then(|host| host.peer.take())
+    }
 }
 
 /// Serializes peer RPCs to one remote Storage Server without holding a mutex across network I/O,
@@ -263,11 +369,15 @@ fn copy(message: String) -> (TaskFailure, String) {
 impl Network {
     /// No agent yet; the agent takes `transports` once it starts.
     pub(super) fn new(transports: Transports) -> Self {
+        Self::with_max_hosts(transports, MAX_HOSTS)
+    }
+
+    fn with_max_hosts(transports: Transports, max_hosts: usize) -> Self {
         Self {
             transports,
             agent: OnceLock::new(),
             engine: OnceLock::new(),
-            hosts: Mutex::new(HashMap::new()),
+            hosts: Mutex::new(HostsTable::new(max_hosts)),
         }
     }
 
@@ -442,23 +552,35 @@ impl Network {
     /// exposures when the peer's connection closes.
     pub(super) fn unexpose(&self, leases: Vec<Lease>) {
         for lease in leases {
-            let slot = self.host(&lease.endpoint);
-            let Ok(mut host) = slot.acquire(None) else {
+            let Some(slot) = self.existing_host(&lease.endpoint) else {
                 continue;
             };
-            let Some(client) = &mut host.client else {
-                continue;
+            let disconnected = {
+                let Ok(mut host) = slot.acquire(None) else {
+                    continue;
+                };
+                if let Some(client) = &mut host.client
+                    && let Err(error) = client.unexpose(lease.exposure)
+                {
+                    tracing::warn!(%error, endpoint = lease.endpoint, "ending an exposure failed");
+                    host.client = None;
+                }
+                host.client.is_none()
             };
-            if let Err(error) = client.unexpose(lease.exposure) {
-                tracing::warn!(%error, endpoint = lease.endpoint, "ending an exposure failed");
-                host.client = None;
+            drop(slot);
+            if disconnected {
+                self.prune_disconnected(&lease.endpoint);
             }
         }
     }
 
     /// Wakes every helper queued for a peer exposure so tasks marked cancelled exit immediately.
     pub(super) fn notify_cancel(&self) {
-        let slots: Vec<Arc<HostSlot>> = ::service::lock(&self.hosts).values().cloned().collect();
+        let slots: Vec<Arc<HostSlot>> = ::service::lock(&self.hosts)
+            .entries
+            .values()
+            .map(|entry| Arc::clone(&entry.slot))
+            .collect();
         for slot in slots {
             // Acquire and release the slot mutex briefly so a waiter checking `cancelled` just
             // before entering `wait()` cannot miss the wakeup.
@@ -467,13 +589,40 @@ impl Network {
         }
     }
 
-    /// The host whose Storage Server listens at `endpoint`.
+    /// The host whose Storage Server listens at `endpoint`, evicting idle LRU entries when the
+    /// bounded table exceeds capacity.
     fn host(&self, endpoint: &str) -> Arc<HostSlot> {
-        Arc::clone(
-            ::service::lock(&self.hosts)
-                .entry(endpoint.to_owned())
-                .or_default(),
-        )
+        let (slot, forgotten) = ::service::lock(&self.hosts).get_or_insert(endpoint);
+        self.forget_peers(forgotten);
+        slot
+    }
+
+    /// An existing cached slot for `endpoint`, if present.
+    fn existing_host(&self, endpoint: &str) -> Option<Arc<HostSlot>> {
+        ::service::lock(&self.hosts).get(endpoint)
+    }
+
+    /// Removes a disconnected idle entry for `endpoint` and forgets any NIXL peer it cached.
+    fn prune_disconnected(&self, endpoint: &str) {
+        let peer = ::service::lock(&self.hosts).prune_if_disconnected(endpoint);
+        if let Some(peer) = peer {
+            self.forget_peers(vec![peer]);
+        }
+    }
+
+    /// Forgets evicted or pruned NIXL peers if the NIXL agent is already initialized.
+    fn forget_peers(&self, peers: Vec<String>) {
+        if peers.is_empty() {
+            return;
+        }
+        let Some(Ok(agent)) = self.agent.get() else {
+            return;
+        };
+        for peer in peers {
+            if let Err(error) = agent.forget_peer(&peer) {
+                tracing::warn!(%error, peer, "forgetting an evicted NIXL peer failed");
+            }
+        }
     }
 
     /// Have the Storage Server at `endpoint` expose `regions` of
@@ -496,78 +645,93 @@ impl Network {
             ));
         }
         let slot = self.host(endpoint);
-        let mut host = slot.acquire(Some(cancelled))?;
-        tracing::debug!(
-            endpoint,
-            deployment,
-            regions = regions.len(),
-            "asking another host to expose regions"
-        );
-        let (exposure, metadata, ranges) = host
-            .expose(endpoint, deployment, regions, transport)
-            .map_err(|error| {
-                let failure = match &error {
-                    ::storage::Error::Server { kind, .. } => TaskFailure::Refused { kind: *kind },
-                    ::storage::Error::Io(_) | ::storage::Error::Protocol(_) => {
-                        TaskFailure::Unreachable
-                    }
-                    _ => TaskFailure::Copy,
-                };
-                let message =
-                    format!("{endpoint} did not expose the regions of {deployment}: {error}");
-                (failure, message)
-            })?;
+        let result = (|| {
+            let mut host = slot.acquire(Some(cancelled))?;
+            tracing::debug!(
+                endpoint,
+                deployment,
+                regions = regions.len(),
+                "asking another host to expose regions"
+            );
+            let (exposure, metadata, ranges) = host
+                .expose(endpoint, deployment, regions, transport)
+                .map_err(|error| {
+                    let failure = match &error {
+                        ::storage::Error::Server { kind, .. } => {
+                            TaskFailure::Refused { kind: *kind }
+                        }
+                        ::storage::Error::Io(_) | ::storage::Error::Protocol(_) => {
+                            TaskFailure::Unreachable
+                        }
+                        _ => TaskFailure::Copy,
+                    };
+                    let message =
+                        format!("{endpoint} did not expose the regions of {deployment}: {error}");
+                    (failure, message)
+                })?;
 
-        if transport == Transport::Mooncake {
-            // The metadata is the engine's segment name, opened afresh so that its description
-            // states the regions just registered.
-            let name = String::from_utf8(metadata)
-                .map_err(|_| copy(format!("{endpoint} named its Transfer Engine in no UTF-8")))?;
-            let engine = self.engine().map_err(copy)?;
-            let segment = engine.open(&name).map_err(|error| {
-                copy(format!(
-                    "opening the Transfer Engine segment {name} of {endpoint}: {error}"
-                ))
-            })?;
+            if transport == Transport::Mooncake {
+                // The metadata is the engine's segment name, opened afresh so that its description
+                // states the regions just registered.
+                let name = String::from_utf8(metadata).map_err(|_| {
+                    copy(format!("{endpoint} named its Transfer Engine in no UTF-8"))
+                })?;
+                let engine = self.engine().map_err(copy)?;
+                let segment = engine.open(&name).map_err(|error| {
+                    copy(format!(
+                        "opening the Transfer Engine segment {name} of {endpoint}: {error}"
+                    ))
+                })?;
+                tracing::debug!(
+                    endpoint,
+                    exposure,
+                    segment = name,
+                    regions = ranges.len(),
+                    "another host exposed regions"
+                );
+                return Ok((Peer::Mooncake(segment), exposure, ranges));
+            }
+            let peer = match (&host.peer, &host.peer_metadata) {
+                (Some(peer), Some(cached)) if cached.as_slice() == metadata.as_slice() => {
+                    peer.clone()
+                }
+                _ => {
+                    let agent = self.agent().map_err(copy)?;
+                    let peer = agent.load_peer(&metadata).map_err(|error| {
+                        copy(format!(
+                            "loading the metadata of the NIXL agent of {endpoint}: {error}"
+                        ))
+                    })?;
+                    if let Some(previous) = host.peer.replace(peer.clone())
+                        && previous != peer
+                    {
+                        // The host's Transfer Server restarted, and its previous agent
+                        // ended with it.
+                        if let Err(error) = agent.forget_peer(&previous) {
+                            tracing::warn!(%error, peer = previous, "forgetting an ended NIXL agent failed");
+                        }
+                    }
+                    host.peer_metadata = Some(metadata);
+                    peer
+                }
+            };
             tracing::debug!(
                 endpoint,
                 exposure,
-                segment = name,
+                peer,
                 regions = ranges.len(),
                 "another host exposed regions"
             );
-            return Ok((Peer::Mooncake(segment), exposure, ranges));
+            Ok((Peer::Nixl(peer), exposure, ranges))
+        })();
+
+        // Release `slot` before pruning so `Arc::strong_count` drops to 1 when idle and
+        // disconnected slots (e.g. unreachable or cancelled before connecting) are reclaimed.
+        drop(slot);
+        if result.is_err() {
+            self.prune_disconnected(endpoint);
         }
-        let peer = match (&host.peer, &host.peer_metadata) {
-            (Some(peer), Some(cached)) if cached.as_slice() == metadata.as_slice() => peer.clone(),
-            _ => {
-                let agent = self.agent().map_err(copy)?;
-                let peer = agent.load_peer(&metadata).map_err(|error| {
-                    copy(format!(
-                        "loading the metadata of the NIXL agent of {endpoint}: {error}"
-                    ))
-                })?;
-                if let Some(previous) = host.peer.replace(peer.clone())
-                    && previous != peer
-                {
-                    // The host's Transfer Server restarted, and its previous agent
-                    // ended with it.
-                    if let Err(error) = agent.forget_peer(&previous) {
-                        tracing::warn!(%error, peer = previous, "forgetting an ended NIXL agent failed");
-                    }
-                }
-                host.peer_metadata = Some(metadata);
-                peer
-            }
-        };
-        tracing::debug!(
-            endpoint,
-            exposure,
-            peer,
-            regions = ranges.len(),
-            "another host exposed regions"
-        );
-        Ok((Peer::Nixl(peer), exposure, ranges))
+        result
     }
 }
 
@@ -700,7 +864,7 @@ mod tests {
             &cancelled,
         );
         assert!(result.is_err());
-        assert!(::service::lock(&network.hosts).is_empty());
+        assert!(::service::lock(&network.hosts).entries.is_empty());
     }
 
     /// A task blocked waiting for a busy peer connection wakes and exits immediately upon
@@ -737,5 +901,62 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(1),
             "cancelled waiter must not block until the peer slot is released"
         );
+    }
+
+    /// Dialing an unreachable peer fails and prunes its disconnected slot so ephemeral dead hosts
+    /// never accumulate in `Network::hosts`.
+    #[test]
+    fn disconnected_unreachable_host_is_pruned_from_hosts_table() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let network = Network::new(Transports::Rdma);
+        let cancelled = AtomicBool::new(false);
+        let result = network.expose(&endpoint, "test", Vec::new(), Transport::Nixl, &cancelled);
+        assert!(matches!(result, Err((TaskFailure::Unreachable, _))));
+        assert!(
+            ::service::lock(&network.hosts).entries.is_empty(),
+            "unreachable host entry must be pruned after failed exposure"
+        );
+    }
+
+    /// Inserting beyond `max_hosts` evicts idle LRU entries while preserving active busy slots.
+    #[test]
+    fn hosts_table_evicts_lru_idle_entries_beyond_capacity_while_keeping_busy_slots() {
+        let network = Network::with_max_hosts(Transports::Rdma, 2);
+
+        let slot_a = network.host("host-a:1");
+        drop(slot_a);
+        let slot_b = network.host("host-b:1");
+        drop(slot_b);
+
+        // Touch host-a so host-b becomes the LRU entry.
+        let slot_a = network.host("host-a:1");
+        drop(slot_a);
+
+        // Inserting host-c evicts host-b (oldest idle) and keeps host-a + host-c.
+        let slot_c = network.host("host-c:1");
+        drop(slot_c);
+        {
+            let table = ::service::lock(&network.hosts);
+            assert_eq!(table.entries.len(), 2);
+            assert!(table.entries.contains_key("host-a:1"));
+            assert!(!table.entries.contains_key("host-b:1"));
+            assert!(table.entries.contains_key("host-c:1"));
+        }
+
+        // Pin host-a as busy; inserting host-d must evict idle host-c instead of busy host-a.
+        let pinned_a = network.host("host-a:1");
+        let _guard = pinned_a.acquire(None).unwrap();
+        let slot_d = network.host("host-d:1");
+        drop(slot_d);
+        {
+            let table = ::service::lock(&network.hosts);
+            assert_eq!(table.entries.len(), 2);
+            assert!(table.entries.contains_key("host-a:1"));
+            assert!(!table.entries.contains_key("host-c:1"));
+            assert!(table.entries.contains_key("host-d:1"));
+        }
     }
 }

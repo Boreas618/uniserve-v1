@@ -20,8 +20,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use ::storage::protocol::{Sharing, Key, Location, Region, Role, Scope};
 use serde_json::{Value, json};
@@ -36,9 +36,11 @@ static SERVERS: AtomicU64 = AtomicU64::new(0);
 #[derive(Default)]
 pub(crate) struct Trace {
     out: Option<BufWriter<File>>,
-    /// The name of each worker process by the address of its pidfd: the client that connected
-    /// it, which a holder keeps naming once its connection closed.
-    names: HashMap<usize, String>,
+    /// The name of each worker process keyed by `Arc::as_ptr(pidfd)` and guarded by a
+    /// [`Weak<OwnedFd>`]: keeping the `Weak` prevents allocator address reuse while the entry
+    /// stays in the map (preventing ABA collisions), and dead weak entries are pruned on insert
+    /// so the table cannot leak unboundedly.
+    names: HashMap<usize, (Weak<OwnedFd>, String)>,
     next: u64,
 }
 
@@ -83,10 +85,15 @@ impl Trace {
         self.out.is_some()
     }
 
-    /// Names the process behind `pidfd` after client `id`.
+    /// Names the process behind `pidfd` after client `id`, pruning stale entries whose
+    /// `Arc<OwnedFd>` has already dropped so the cache cannot grow unboundedly.
     pub(crate) fn name(&mut self, pidfd: &Arc<OwnedFd>, id: ClientId) {
         if self.on() {
-            self.names.insert(Arc::as_ptr(pidfd) as usize, client(id));
+            self.names.retain(|_, (weak, _)| weak.strong_count() > 0);
+            self.names.insert(
+                Arc::as_ptr(pidfd) as usize,
+                (Arc::downgrade(pidfd), client(id)),
+            );
         }
     }
 
@@ -95,10 +102,19 @@ impl Trace {
     }
 
     /// The name of the process behind `pidfd`: its client's, or its process id's when its
-    /// client was named before an exec.
+    /// client was named before an exec. Verifies the cached [`Weak`] still upgrades to `pidfd`
+    /// so pointer address reuse cannot return another client's name.
     fn process(&self, pidfd: &Arc<OwnedFd>, id: Option<ClientId>, pid: i32) -> String {
         id.map(client)
-            .or_else(|| self.names.get(&(Arc::as_ptr(pidfd) as usize)).cloned())
+            .or_else(|| {
+                self.names
+                    .get(&(Arc::as_ptr(pidfd) as usize))
+                    .and_then(|(weak, name)| {
+                        weak.upgrade()
+                            .filter(|live| Arc::ptr_eq(live, pidfd))
+                            .map(|_| name.clone())
+                    })
+            })
             .unwrap_or_else(|| format!("p{pid}"))
     }
 
@@ -136,6 +152,7 @@ impl Trace {
         if let Err(error) = written {
             tracing::warn!(%error, "the server's trace stops");
             self.out = None;
+            self.names.clear();
         }
     }
 }
@@ -505,5 +522,42 @@ impl Server {
             return;
         }
         self.traced(|_| json!({ "kind": "shoot_done", "processes": out, "failed": failed }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_pidfd() -> Arc<OwnedFd> {
+        let fd = rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).unwrap();
+        Arc::new(fd)
+    }
+
+    #[test]
+    fn trace_names_prunes_dropped_pidfds_and_prevents_aba_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = Trace::open(Some(dir.path()));
+        assert!(trace.on());
+
+        let first = fake_pidfd();
+        trace.name(&first, 7);
+        assert_eq!(trace.process(&first, None, 100), "c7");
+        assert_eq!(trace.names.len(), 1);
+
+        // Drop `first`; its weak entry remains dead until the next `name()` prunes it, and any
+        // new `Arc<OwnedFd>` allocated meanwhile cannot reuse `first`'s control block address
+        // while `Weak` is held, nor match `Arc::ptr_eq`.
+        drop(first);
+        let second = fake_pidfd();
+        assert_eq!(trace.process(&second, None, 200), "p200");
+
+        trace.name(&second, 9);
+        assert_eq!(
+            trace.names.len(),
+            1,
+            "dropped pidfd entry must be pruned on subsequent insert"
+        );
+        assert_eq!(trace.process(&second, None, 200), "c9");
     }
 }

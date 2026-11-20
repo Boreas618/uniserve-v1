@@ -53,6 +53,8 @@ const LOCAL_BUFFER_BYTES: u64 = 16 << 20;
 struct Mapping {
     /// The address of slot 0.
     base: usize,
+    /// Total mapped byte length (`slots * shape.page_bytes`).
+    bytes: usize,
     slots: u64,
     shape: PageShape,
 }
@@ -71,9 +73,40 @@ impl Mapping {
 
     /// The address of `slot`, which the server named.
     fn slot(&self, slot: u64) -> Option<*mut c_void> {
-        (slot < self.slots)
-            .then(|| (self.base + (slot * self.shape.page_bytes) as usize) as *mut c_void)
+        if slot >= self.slots {
+            return None;
+        }
+        let offset = usize::try_from(slot.checked_mul(self.shape.page_bytes)?).ok()?;
+        let page_bytes = usize::try_from(self.shape.page_bytes).ok()?;
+        let end = offset.checked_add(page_bytes)?;
+        if end > self.bytes {
+            return None;
+        }
+        self.base.checked_add(offset).map(|addr| addr as *mut c_void)
     }
+}
+
+/// Computes the byte length of a pool of `slots` pages of `page_bytes` each,
+/// rejecting zero-sized or overflowing products.
+fn pool_bytes(slots: u64, page_bytes: u64) -> io::Result<usize> {
+    let total = slots.checked_mul(page_bytes).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pool byte size overflows u64: {slots} slots * {page_bytes} bytes"),
+        )
+    })?;
+    if total == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pool byte size must be nonzero: {slots} slots * {page_bytes} bytes"),
+        ));
+    }
+    usize::try_from(total).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pool byte size exceeds address space: {total} bytes"),
+        )
+    })
 }
 
 /// A task for the worker thread.
@@ -138,7 +171,10 @@ pub fn run(channel: service::Connection, settings: &Settings) -> Result<(), Erro
         finished: Mutex::new(Vec::new()),
         wake: wake_writer,
     });
-    let transfers = worker(&shared, "uniserve-l3-transfers")?;
+    // Declare `_cleanup` before `transfers` so Rust drops `transfers` first (draining and joining
+    // the worker thread) and then unregisters and unmaps every remaining pool.
+    let _cleanup = PoolCleanup(Arc::clone(&shared));
+    let transfers = Worker::spawn(&shared, "uniserve-l3-transfers")?;
 
     let mut reports: Vec<u64> = Vec::new();
     loop {
@@ -188,10 +224,10 @@ pub fn run(channel: service::Connection, settings: &Settings) -> Result<(), Erro
                     }
                 }
                 Event::Upload { task, pool, pages } => {
-                    let _ = transfers.send(Job::Upload { task, pool, pages });
+                    transfers.send(Job::Upload { task, pool, pages });
                 }
                 Event::Download { task, pool, pages } => {
-                    let _ = transfers.send(Job::Download { task, pool, pages });
+                    transfers.send(Job::Download { task, pool, pages });
                 }
                 // The events of heads, workers and the Transfer Server.
                 Event::TaskProgress { .. }
@@ -227,20 +263,62 @@ pub fn run(channel: service::Connection, settings: &Settings) -> Result<(), Erro
     }
 }
 
-/// Start a thread that runs the jobs sent to it in order.
-fn worker(shared: &Arc<Shared>, name: &str) -> io::Result<mpsc::Sender<Job>> {
-    let (sender, receiver) = mpsc::channel::<Job>();
-    let shared = Arc::clone(shared);
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(move || {
-            for job in receiver {
-                let (task, results) = shared.execute(job);
-                lock(&shared.finished).push((task, results));
-                let _ = rustix::io::write(&shared.wake, b"x");
-            }
-        })?;
-    Ok(sender)
+/// Owns the connector's worker thread and joins it cleanly on drop after closing its job queue.
+struct Worker {
+    sender: Option<mpsc::Sender<Job>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Start a thread that runs the jobs sent to it in order.
+    fn spawn(shared: &Arc<Shared>, name: &str) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::channel::<Job>();
+        let shared = Arc::clone(shared);
+        let handle = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                for job in receiver {
+                    let (task, results) = shared.execute(job);
+                    lock(&shared.finished).push((task, results));
+                    let _ = rustix::io::write(&shared.wake, b"x");
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            handle: Some(handle),
+        })
+    }
+
+    fn send(&self, job: Job) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(job);
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Closing the channel wakes the worker to exit once pending jobs complete.
+        self.sender.take();
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != std::thread::current().id()
+            && handle.join().is_err()
+        {
+            tracing::warn!("the Mooncake transfer worker thread panicked");
+        }
+    }
+}
+
+/// Unregisters and unmaps any remaining registered pools when `run` exits (dropped after `Worker`).
+struct PoolCleanup(Arc<Shared>);
+
+impl Drop for PoolCleanup {
+    fn drop(&mut self) {
+        let remaining: Vec<Mapping> = lock(&self.0.pools).drain().map(|(_, m)| m).collect();
+        for mapped in remaining {
+            unmap(&self.0.store, mapped);
+        }
+    }
 }
 
 impl Shared {
@@ -327,7 +405,7 @@ fn map(
     shape: PageShape,
     slots: u64,
 ) -> io::Result<Mapping> {
-    let bytes = (slots * shape.page_bytes) as usize;
+    let bytes = pool_bytes(slots, shape.page_bytes)?;
     // SAFETY: a fresh shared mapping of the whole memfd, which the server
     // sized to `slots * page_bytes`.
     let base = unsafe {
@@ -341,14 +419,19 @@ fn map(
         )
     }?;
     // SAFETY: the mapping above, which `unmap` unregisters before it unmaps
-    // it.
-    unsafe { store.register_buffer(base, bytes) }.map_err(|error| {
-        io::Error::other(format!(
+    // it; if registration fails we unmap `base` immediately so no VMA leaks.
+    if let Err(error) = unsafe { store.register_buffer(base, bytes) } {
+        // SAFETY: `base` is the fresh `bytes`-long mapping created above and was not registered.
+        if let Err(unmap_error) = unsafe { rustix::mm::munmap(base, bytes) } {
+            tracing::warn!(%unmap_error, "unmapping pool after failed Mooncake registration failed");
+        }
+        return Err(io::Error::other(format!(
             "registering a pool of pages with Mooncake: {error}"
-        ))
-    })?;
+        )));
+    }
     Ok(Mapping {
         base: base as usize,
+        bytes,
         slots,
         shape,
     })
@@ -361,9 +444,8 @@ fn unmap(store: &MooncakeStore, mapped: Mapping) {
     if let Err(error) = unsafe { store.unregister_buffer(base) } {
         tracing::warn!(%error, "unregistering a released pool from Mooncake failed");
     }
-    let bytes = (mapped.slots * mapped.shape.page_bytes) as usize;
     // SAFETY: the mapping `map` made of the whole pool, which nothing uses.
-    let unmapped = unsafe { rustix::mm::munmap(base, bytes) };
+    let unmapped = unsafe { rustix::mm::munmap(base, mapped.bytes) };
     if let Err(error) = unmapped {
         tracing::warn!(%error, "unmapping a released pool failed");
     }
@@ -381,7 +463,8 @@ mod tests {
 
     fn mapping(layout: u8, kv_head_offset: u32, kv_head_count: u32) -> Mapping {
         Mapping {
-            base: 0,
+            base: 0x1000,
+            bytes: 4 * 4096,
             slots: 4,
             shape: PageShape {
                 layout: Key([layout; 32]),
@@ -406,5 +489,29 @@ mod tests {
         assert_ne!(one, mapping(1, 4, 4).object(&key));
         assert_ne!(one, mapping(1, 0, 8).object(&key));
         assert_ne!(one, mapping(1, 0, 4).object(&Key([8; 32])));
+    }
+
+    #[test]
+    fn pool_bytes_rejects_overflow_and_zero() {
+        assert_eq!(pool_bytes(4, 4096).unwrap(), 16_384);
+        assert!(pool_bytes(0, 4096).is_err());
+        assert!(pool_bytes(4, 0).is_err());
+        assert!(pool_bytes(u64::MAX, 2).is_err());
+        assert!(pool_bytes(1 << 40, 1 << 30).is_err());
+    }
+
+    #[test]
+    fn mapping_slot_checks_bounds_and_overflow() {
+        let mapped = mapping(1, 0, 4);
+        assert_eq!(mapped.slot(0), Some(0x1000 as *mut c_void));
+        assert_eq!(mapped.slot(3), Some((0x1000 + 3 * 4096) as *mut c_void));
+        assert_eq!(mapped.slot(4), None);
+
+        // Overflowing address arithmetic returns None instead of wrapping.
+        let overflowing = Mapping {
+            base: usize::MAX - 1024,
+            ..mapped
+        };
+        assert_eq!(overflowing.slot(1), None);
     }
 }

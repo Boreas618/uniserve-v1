@@ -116,32 +116,52 @@ struct Reaper {
 pub(super) struct Contexts {
     slots: Vec<Arc<Slot>>,
     /// The queue of the release thread, which drops the holds the main thread
-    /// ends.
-    releases: mpsc::Sender<Vec<Hold>>,
+    /// ends. Closed in [`Drop`] before joining `release_thread`.
+    releases: Option<mpsc::Sender<Vec<Hold>>>,
     /// Shared queue of idle GPU sessions awaiting grace-period teardown.
     reaper: Arc<(Mutex<Reaper>, Condvar)>,
+    /// Background thread that drops released holds off the main thread.
+    release_thread: Option<std::thread::JoinHandle<()>>,
+    /// Background thread that reaps idle GPU sessions once their grace period elapses.
+    reaper_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Contexts {
     fn drop(&mut self) {
+        // Close the release channel and wait for pending holds to drop before stopping the reaper,
+        // so any idle sessions scheduled by those drops are drained cleanly.
+        self.releases.take();
+        if let Some(handle) = self.release_thread.take()
+            && handle.thread().id() != std::thread::current().id()
+            && handle.join().is_err()
+        {
+            tracing::warn!("the GPU context release thread panicked");
+        }
+
         let (lock, wake) = &*self.reaper;
         ::service::lock(lock).stopping = true;
         wake.notify_all();
+        if let Some(handle) = self.reaper_thread.take()
+            && handle.thread().id() != std::thread::current().id()
+            && handle.join().is_err()
+        {
+            tracing::warn!("the GPU context reaper thread panicked");
+        }
     }
 }
 
 impl Contexts {
     /// A slot for each of `gpus`, with no context held, reservation through
-    /// `reservations`, and the release thread.
+    /// `reservations`, and the release and reaper threads.
     ///
     /// # Errors
     ///
-    /// Fails when the release thread cannot start.
+    /// Fails when either background thread cannot start (joining any thread already started).
     pub(super) fn new(gpus: Vec<GpuContext>, reservations: Reservations) -> std::io::Result<Self> {
         let reservations = Arc::new(reservations);
         let (releases, released) = mpsc::channel::<Vec<Hold>>();
         // The thread ends when the contexts, and with them the queue's sender, drop.
-        std::thread::Builder::new()
+        let release_thread = std::thread::Builder::new()
             .name("uniserve-transfer-release".into())
             .spawn(move || {
                 for holds in released {
@@ -176,13 +196,23 @@ impl Contexts {
             .collect();
         let reap_state = Arc::clone(&reaper);
         let reap_slots = slots.clone();
-        std::thread::Builder::new()
+        let reaper_thread = match std::thread::Builder::new()
             .name("uniserve-transfer-reap".into())
-            .spawn(move || reap_idle(&reap_state, &reap_slots))?;
+            .spawn(move || reap_idle(&reap_state, &reap_slots))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                drop(releases);
+                let _ = release_thread.join();
+                return Err(error);
+            }
+        };
         Ok(Self {
-            releases,
+            releases: Some(releases),
             slots,
             reaper,
+            release_thread: Some(release_thread),
+            reaper_thread: Some(reaper_thread),
         })
     }
 
@@ -196,10 +226,14 @@ impl Contexts {
     /// context, which waits for the driver, and the thread that ends them
     /// waits for no release.
     pub(super) fn release(&self, holds: Vec<Hold>) {
-        if let Err(mpsc::SendError(holds)) = self.releases.send(holds) {
-            // The release thread ends only with the contexts, which `self`
-            // still holds.
-            drop(holds);
+        match &self.releases {
+            Some(sender) => {
+                if let Err(mpsc::SendError(holds)) = sender.send(holds) {
+                    // The release thread ends only with the contexts, which `self` still holds.
+                    drop(holds);
+                }
+            }
+            None => drop(holds),
         }
     }
 
@@ -703,5 +737,37 @@ impl Session {
     fn close(&self) {
         let live = ::service::lock(&self.live).take();
         drop(live);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contexts_joins_release_and_reaper_threads_cleanly_on_drop() {
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, _receiver) = mpsc::channel();
+        let contexts = Contexts::new(
+            Vec::new(),
+            Reservations {
+                sender,
+                wake: Arc::new(writer),
+            },
+        )
+        .unwrap();
+
+        assert!(contexts.release_thread.is_some());
+        assert!(contexts.reaper_thread.is_some());
+
+        // Exercise the release thread queue before shutdown.
+        contexts.release(Vec::new());
+        // Drop must join both threads promptly without hanging or panicking.
+        let started = Instant::now();
+        drop(contexts);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

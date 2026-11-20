@@ -2,7 +2,8 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use super::capi::{self, Api, BatchId, Handle, SegmentId};
 use super::library;
@@ -56,6 +57,10 @@ fn check(call: &'static str, code: c_int) -> Result<()> {
     }
 }
 
+/// Maximum time [`Drop`] waits for Mooncake to finish freeing a busy batch before abandoning it
+/// rather than spinning forever when RDMA or a peer hangs.
+const DROP_FREE_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl Engine {
     /// Creates an engine that other hosts reach at `host` (an address or a host name of this
     /// host), on a port it picks, whose RDMA transport takes the devices `topology` states.
@@ -69,6 +74,11 @@ impl Engine {
         let api = library::api()?;
         let c_host = CString::new(host).map_err(|_| {
             Error::TransferEngineArgument("a host's name holds no NUL byte".to_owned())
+        })?;
+        // Validate the topology matrix string before allocating an engine handle so a NUL-byte
+        // error cannot leak the C handle.
+        let matrix = CString::new(topology.json()).map_err(|_| {
+            Error::TransferEngineArgument("a device's name holds no NUL byte".to_owned())
         })?;
 
         // SAFETY: the strings outlive the call, which copies them; it returns a new engine, or
@@ -90,9 +100,6 @@ impl Engine {
         }
 
         // The RDMA transport takes the matrix as its first argument.
-        let matrix = CString::new(topology.json()).map_err(|_| {
-            Error::TransferEngineArgument("a device's name holds no NUL byte".to_owned())
-        })?;
         let mut arguments = [
             matrix.as_ptr().cast_mut().cast::<c_void>(),
             std::ptr::null_mut(),
@@ -118,8 +125,16 @@ impl Engine {
             (api.local_name)(handle, buffer.as_mut_ptr(), buffer.len())
         });
         let name = named.and_then(|()| {
-            // SAFETY: the call wrote a NUL-terminated string within the buffer.
-            let name = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+            // SAFETY: `buffer` is a valid initialized byte buffer of `buffer.len()` bytes; scanning
+            // with `from_bytes_until_nul` avoids out-of-bounds reads even if the C API omitted NUL.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len())
+            };
+            let name = CStr::from_bytes_until_nul(bytes).map_err(|_| {
+                Error::TransferEngineArgument(
+                    "the engine's name was not NUL-terminated".to_owned(),
+                )
+            })?;
             name.to_str().map(str::to_owned).map_err(|_| {
                 Error::TransferEngineArgument("the engine's name is not UTF-8".to_owned())
             })
@@ -386,7 +401,7 @@ impl Batch {
 
     /// Waits until every transfer of the batch completed, as the host observes it: until
     /// `expected`, when the batch's bytes are due at its path's rate, and then until its status
-    /// reports it complete.
+    /// reports it complete, bounded by `timeout` past `expected` and interruptible via `cancelled`.
     ///
     /// The C API offers no blocking wait and no descriptor that becomes readable when a batch
     /// completes: its status call ([`Batch::poll`]) is the only observation, so the wait polls
@@ -395,25 +410,52 @@ impl Batch {
     ///
     /// # Errors
     ///
-    /// As [`Batch::poll`].
-    pub(crate) fn wait(mut self, expected: Instant) -> Result<()> {
-        crate::timer::poll_until(expected, || self.poll())
+    /// Returns an error from [`Batch::poll`], [`Error::TransferTimeout`], or
+    /// [`Error::TransferCancelled`].
+    pub(crate) fn wait(
+        mut self,
+        expected: Instant,
+        timeout: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let deadline = Instant::now().max(expected) + timeout;
+        crate::timer::poll_until(expected, deadline, cancelled, || self.poll()).map_err(|err| {
+            match err {
+                crate::timer::PollError::Inner(error) => error,
+                crate::timer::PollError::TimedOut => Error::TransferTimeout { timeout },
+                crate::timer::PollError::Cancelled => Error::TransferCancelled,
+            }
+        })
     }
 }
 
 impl Drop for Batch {
     fn drop(&mut self) {
         let api = self.shared.api;
-        let _ = crate::timer::poll_until(Instant::now(), || -> std::result::Result<bool, ()> {
-            // SAFETY: a live engine and a batch it allocated.
-            let code = unsafe { (api.free_batch)(self.shared.handle, self.id) };
-            if code != capi::ERR_BATCH_BUSY || !self.submitted {
-                return Ok(true);
-            }
-            // A transfer still runs: its status, read until it ends, is what marks it ended for
-            // the engine's free. A failure ends the transfer as well.
-            let _ = self.poll();
-            Ok(false)
-        });
+        let now = Instant::now();
+        let deadline = now + DROP_FREE_TIMEOUT;
+        let freed = crate::timer::poll_until(
+            now,
+            deadline,
+            None,
+            || -> std::result::Result<bool, ()> {
+                // SAFETY: a live engine and a batch it allocated.
+                let code = unsafe { (api.free_batch)(self.shared.handle, self.id) };
+                if code != capi::ERR_BATCH_BUSY || !self.submitted {
+                    return Ok(true);
+                }
+                // A transfer still runs: its status, read until it ends, is what marks it ended for
+                // the engine's free. A failure ends the transfer as well.
+                let _ = self.poll();
+                Ok(false)
+            },
+        );
+        if matches!(freed, Err(crate::timer::PollError::TimedOut)) {
+            tracing::error!(
+                batch = self.id,
+                timeout = ?DROP_FREE_TIMEOUT,
+                "Mooncake Transfer Engine batch remained busy past drop timeout; abandoning handle"
+            );
+        }
     }
 }

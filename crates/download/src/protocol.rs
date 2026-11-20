@@ -1,201 +1,432 @@
-//! JSON-line subprocess IPC protocol for `uniserve-download`.
+//! Typed subprocess IPC protocol for `uniserve-download`.
+//!
+//! The supervisor spawns `uniserve-download` over a dedicated Unix `socketpair` carrying
+//! MessagePack-encoded [`Request`] and [`Response`] frames on [`service::Connection`], paired with
+//! a lifeline pipe (`--lifeline`) and an exit-reason memory file (`service::exit_reason`).
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io;
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
+use service::{Connection, Message};
 
 use crate::error::{Error, Result};
-use crate::fetch::{FetchPolicy, fetch_url};
-use crate::hub::{Hub, HubAsset, HubSettings};
+use crate::hub::HubSettings;
+use crate::source::{CheckpointResolver, CheckpointSource as _, HubSource, ResolvedCheckpoint};
 
-/// One request sent over stdin to `uniserve-download`.
+/// Command-line option naming the inherited Unix socketpair descriptor.
+pub const CHANNEL_OPTION: &str = "--channel";
+
+/// Command-line option naming the inherited lifeline pipe read-end descriptor.
+pub const LIFELINE_OPTION: &str = "--lifeline";
+
+/// Upper bound on one download control frame (paths and file lists only).
+const MAX_MESSAGE_BYTES: usize = 16 << 20;
+
+/// One typed request sent over [`service::Connection`] to `uniserve-download`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     /// Health check verifying the child process is alive.
     Ping,
-    /// Resolves a Hugging Face Hub asset and fetches selected files (or all files when `files` is
-    /// `None`).
-    ResolveHub {
-        asset: String,
+    /// Resolves a checkpoint locator (local path, Hugging Face Hub, or registered source).
+    ResolveCheckpoint {
+        locator: String,
         #[serde(default)]
         files: Option<Vec<String>>,
         #[serde(default)]
         settings: Option<HubSettings>,
-    },
-    /// Fetches an HTTP/HTTPS URL with SSRF checking and size cap.
-    FetchUrl {
-        url: String,
         #[serde(default)]
-        allow_private: bool,
-        #[serde(default = "default_max_bytes")]
-        max_bytes: usize,
-        #[serde(default = "default_timeout_ms")]
-        timeout_ms: u64,
+        cache_only: bool,
     },
 }
 
-fn default_max_bytes() -> usize {
-    64 * 1024 * 1024
-}
-
-fn default_timeout_ms() -> u64 {
-    30_000
-}
-
-/// One response written over stdout by `uniserve-download`.
+/// One typed response sent over [`service::Connection`] by `uniserve-download`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
 pub enum Response {
     Pong,
-    Snapshot {
+    Checkpoint {
         directory: PathBuf,
         files: Vec<String>,
     },
-    Bytes {
-        content_type: Option<String>,
-        data_base64: String,
-    },
+    NotFound,
     Error {
         message: String,
     },
 }
 
-/// Dispatches one protocol request inside the `uniserve-download` child process.
-pub async fn dispatch(request: Request) -> Response {
-    match dispatch_inner(request).await {
-        Ok(response) => response,
-        Err(error) => Response::Error {
-            message: error.to_string(),
-        },
+impl Message for Request {
+    const MAX_BYTES: usize = MAX_MESSAGE_BYTES;
+
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        service::msgpack::encode(self)
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Self> {
+        service::msgpack::decode(payload)
     }
 }
 
-async fn dispatch_inner(request: Request) -> Result<Response> {
-    match request {
-        Request::Ping => Ok(Response::Pong),
-        Request::ResolveHub {
-            asset,
-            files,
-            settings,
-        } => {
-            let asset = HubAsset::parse(&asset)?;
-            let hub = match settings {
-                Some(settings) => Hub::new(settings)?,
-                None => Hub::from_env()?,
-            };
-            let snapshot = hub.snapshot(&asset).await?;
-            match &files {
-                Some(selected) => {
-                    snapshot
-                        .fetch(|file| selected.iter().any(|name| name == file))
-                        .await?;
-                }
-                None => {
-                    snapshot.fetch(|_| true).await?;
-                }
+impl Message for Response {
+    const MAX_BYTES: usize = MAX_MESSAGE_BYTES;
+
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        service::msgpack::encode(self)
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Self> {
+        service::msgpack::decode(payload)
+    }
+}
+
+/// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `uniserve-download`.
+#[derive(Default)]
+pub struct Service {
+    resolver: CheckpointResolver,
+}
+
+impl Service {
+    /// Creates a service with the default checkpoint sources (`local` and `hf`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a service backed by a custom [`CheckpointResolver`].
+    pub fn with_resolver(resolver: CheckpointResolver) -> Self {
+        Self { resolver }
+    }
+
+    /// Dispatches one typed request.
+    pub async fn dispatch(&self, request: Request) -> Response {
+        match self.dispatch_inner(request).await {
+            Ok(response) => response,
+            Err(error) => Response::Error {
+                message: error.to_string(),
+            },
+        }
+    }
+
+    async fn dispatch_inner(&self, request: Request) -> Result<Response> {
+        match request {
+            Request::Ping => Ok(Response::Pong),
+            Request::ResolveCheckpoint {
+                locator,
+                files,
+                settings,
+                cache_only,
+            } => {
+                let resolved = match settings {
+                    Some(settings) => {
+                        let source = HubSource::with_settings(settings);
+                        if cache_only {
+                            source.resolve_cached(&locator)?
+                        } else {
+                            Some(source.resolve(&locator, files.as_deref()).await?)
+                        }
+                    }
+                    None if cache_only => self.resolver.resolve_cached(&locator)?,
+                    None => Some(self.resolver.resolve(&locator, files.as_deref()).await?),
+                };
+                Ok(match resolved {
+                    Some(ResolvedCheckpoint { directory, files }) => {
+                        Response::Checkpoint { directory, files }
+                    }
+                    None => Response::NotFound,
+                })
             }
-            Ok(Response::Snapshot {
-                directory: snapshot.directory().to_path_buf(),
-                files: snapshot.files().to_vec(),
-            })
-        }
-        Request::FetchUrl {
-            url,
-            allow_private,
-            max_bytes,
-            timeout_ms,
-        } => {
-            let fetched = fetch_url(
-                &url,
-                FetchPolicy {
-                    allow_private,
-                    max_bytes,
-                    timeout: Duration::from_millis(timeout_ms.max(1)),
-                },
-            )
-            .await?;
-            Ok(Response::Bytes {
-                content_type: fetched.content_type,
-                data_base64: STANDARD.encode(&fetched.bytes),
-            })
         }
     }
-}
 
-/// Synchronous handle to a spawned `uniserve-download` child process.
-pub struct Client {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl Client {
-    /// Spawns `executable` (`uniserve-download`) with stdin/stdout JSON-line pipes.
+    /// Serves requests on `connection` until the peer closes it or `stop` fires.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] if the child process cannot be spawned.
+    /// Returns any unexpected socket or frame decoding failure.
+    pub fn serve(
+        &self,
+        mut connection: Connection,
+        stop: Option<BorrowedFd<'_>>,
+        runtime: &tokio::runtime::Runtime,
+    ) -> io::Result<()> {
+        loop {
+            let request = match recv_request(&mut connection, stop) {
+                Ok(Some(request)) => request,
+                Ok(None) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let response = runtime.block_on(self.dispatch(request));
+            connection.deliver(&response)?;
+        }
+    }
+}
+
+fn recv_request(
+    connection: &mut Connection,
+    stop: Option<BorrowedFd<'_>>,
+) -> io::Result<Option<Request>> {
+    loop {
+        if let Some(request) = connection.try_recv::<Request>()? {
+            return Ok(Some(request));
+        }
+        match stop {
+            Some(interrupt) => {
+                if connection.wait_or(interrupt, Duration::MAX)? {
+                    return Ok(None);
+                }
+            }
+            None => connection.wait(Duration::MAX)?,
+        }
+    }
+}
+
+/// Marks an inherited descriptor close-on-exec and wraps it as an [`OwnedFd`].
+///
+/// # Errors
+///
+/// Returns `InvalidInput` when `descriptor` is negative or `fcntl` fails.
+pub fn take_inherited_fd(descriptor: RawFd) -> io::Result<OwnedFd> {
+    if descriptor < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("inherited descriptor {descriptor} is negative"),
+        ));
+    }
+    // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` only inspects the integer fd table entry and fails
+    // with EBADF if the descriptor is not open.
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the supervisor passed ownership of this open descriptor to the child process.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+/// Spawns a background watcher thread that terminates this process immediately once `lifeline`
+/// reaches EOF (when the supervising parent closes its write end or dies).
+pub fn follow_lifeline(lifeline: OwnedFd) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("lifeline".to_owned())
+        .spawn(move || {
+            let fd = lifeline.as_raw_fd();
+            let mut byte = [0_u8; 1];
+            loop {
+                // SAFETY: reads one byte from the owned lifeline pipe descriptor into a stack buffer.
+                let read = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+                if read == 0 {
+                    // SAFETY: terminates immediately when the supervisor is gone, matching engine supervision.
+                    unsafe { libc::_exit(1) };
+                }
+                if read < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+        })
+        .map(drop)
+}
+
+/// Pipe pair used to couple a child process lifetime to its supervisor.
+struct Lifeline {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl Lifeline {
+    fn new() -> io::Result<Self> {
+        let mut ends = [0; 2];
+        // SAFETY: `pipe2` initializes both elements of `ends` on success.
+        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe2` created two new descriptors owned exclusively by this struct.
+        Ok(unsafe {
+            Self {
+                read: OwnedFd::from_raw_fd(ends[0]),
+                write: OwnedFd::from_raw_fd(ends[1]),
+            }
+        })
+    }
+}
+
+/// Reusable handle to a supervised `uniserve-download` child process speaking typed MessagePack
+/// frames over a Unix socketpair.
+pub struct Client {
+    child: Child,
+    connection: Connection,
+    lifeline: Option<OwnedFd>,
+    reason: OwnedFd,
+}
+
+impl Client {
+    /// Spawns `executable` (`uniserve-download`) with a Unix socketpair, lifeline pipe, and
+    /// `service::exit_reason` memory file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] if the socketpair, lifeline, exit-reason file, or child
+    /// process cannot be created.
     pub fn spawn(executable: &Path) -> Result<Self> {
-        let mut child = Command::new(executable)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|error| Error::Protocol(format!("spawning {}: {error}", executable.display())))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::Protocol("download child stdin unavailable".to_owned()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::Protocol("download child stdout unavailable".to_owned()))?;
+        let (ours, theirs) = UnixStream::pair()
+            .map_err(|error| Error::Protocol(format!("creating download socketpair: {error}")))?;
+        let lifeline = Lifeline::new()
+            .map_err(|error| Error::Protocol(format!("creating download lifeline: {error}")))?;
+        let reason = service::exit_reason::create().map_err(|error| {
+            Error::Protocol(format!("creating download exit reason file: {error}"))
+        })?;
+
+        let channel_fd = theirs.as_raw_fd();
+        let lifeline_fd = lifeline.read.as_raw_fd();
+
+        let mut command = Command::new(executable);
+        command
+            .arg(CHANNEL_OPTION)
+            .arg(channel_fd.to_string())
+            .arg(LIFELINE_OPTION)
+            .arg(lifeline_fd.to_string())
+            .args(service::logging::arguments())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        service::exit_reason::inherit(&mut command, &reason);
+
+        // SAFETY: runs between fork and exec and only calls async-signal-safe `fcntl` on
+        // descriptors kept alive in the parent across `spawn()`.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in [channel_fd, lifeline_fd] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let child = command.spawn().map_err(|error| {
+            Error::Protocol(format!("spawning {}: {error}", executable.display()))
+        })?;
+        drop(theirs);
+        drop(lifeline.read);
+
+        let connection = Connection::new(ours)
+            .map_err(|error| Error::Protocol(format!("wrapping download connection: {error}")))?;
         Ok(Self {
             child,
-            stdin,
-            stdout: BufReader::new(stdout),
+            connection,
+            lifeline: Some(lifeline.write),
+            reason,
         })
+    }
+
+    /// Process ID of the running `uniserve-download` child.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Exit reason recorded by the child process, if any.
+    pub fn exit_reason(&self) -> String {
+        service::exit_reason::read(&self.reason)
     }
 
     /// Sends one [`Request`] and waits for its [`Response`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] on serialization, I/O, or EOF failure.
+    /// Returns [`Error::Protocol`] on transport or codec failure, enriched with the child's
+    /// `service::exit_reason` when available.
     pub fn call(&mut self, request: &Request) -> Result<Response> {
-        let mut line = serde_json::to_string(request)
-            .map_err(|error| Error::Protocol(format!("encoding request: {error}")))?;
-        line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| self.stdin.flush())
-            .map_err(|error| Error::Protocol(format!("writing request: {error}")))?;
-
-        let mut reply = String::new();
-        let read = self
-            .stdout
-            .read_line(&mut reply)
-            .map_err(|error| Error::Protocol(format!("reading response: {error}")))?;
-        if read == 0 {
-            return Err(Error::Protocol(
-                "download child closed stdout before responding".to_owned(),
-            ));
+        if let Err(error) = self.connection.deliver(request) {
+            return Err(self.transport_error("sending request", error));
         }
-        serde_json::from_str(&reply)
-            .map_err(|error| Error::Protocol(format!("decoding response: {error}")))
+        self.connection
+            .recv_next::<Response>()
+            .map_err(|error| self.transport_error("receiving response", error))
+    }
+
+    /// Sends a health-check ping and verifies the child responds with [`Response::Pong`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] if the child does not reply with [`Response::Pong`].
+    pub fn ping(&mut self) -> Result<()> {
+        match self.call(&Request::Ping)? {
+            Response::Pong => Ok(()),
+            Response::Error { message } => Err(Error::Protocol(message)),
+            other => Err(Error::Protocol(format!("unexpected ping reply: {other:?}"))),
+        }
+    }
+
+    /// Resolves `locator` through the child process's checkpoint sources.
+    ///
+    /// Returns `Ok(None)` when `cache_only` is `true` and the checkpoint is not cached locally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] on transport errors or when the child reports an error.
+    pub fn resolve_checkpoint(
+        &mut self,
+        locator: &str,
+        files: Option<Vec<String>>,
+        settings: Option<HubSettings>,
+        cache_only: bool,
+    ) -> Result<Option<ResolvedCheckpoint>> {
+        match self.call(&Request::ResolveCheckpoint {
+            locator: locator.to_owned(),
+            files,
+            settings,
+            cache_only,
+        })? {
+            Response::Checkpoint { directory, files } => {
+                Ok(Some(ResolvedCheckpoint { directory, files }))
+            }
+            Response::NotFound => Ok(None),
+            Response::Error { message } => Err(Error::Protocol(message)),
+            other => Err(Error::Protocol(format!(
+                "unexpected checkpoint reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Gracefully closes the channel and waits for the child process to exit cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] if waiting on the child fails.
+    pub fn close(mut self) -> Result<ExitStatus> {
+        self.connection.shutdown();
+        let status = self
+            .child
+            .wait()
+            .map_err(|error| Error::Protocol(format!("waiting for download child: {error}")))?;
+        self.lifeline.take();
+        Ok(status)
+    }
+
+    fn transport_error(&mut self, action: &str, error: io::Error) -> Error {
+        let status = self.child.try_wait().ok().flatten();
+        let reason = self.exit_reason();
+        let mut detail = format!("{action} on download channel: {error}");
+        if let Some(status) = status {
+            detail.push_str(&format!(" (child exited with {status})"));
+        }
+        if !reason.is_empty() {
+            detail.push_str(&format!(": {reason}"));
+        }
+        Error::Protocol(detail)
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.connection.shutdown();
+        self.lifeline.take();
+        if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -204,23 +435,83 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn dispatch_handles_ping_and_rejects_invalid_requests() {
-        assert_eq!(dispatch(Request::Ping).await, Response::Pong);
-        let resp = dispatch(Request::ResolveHub {
-            asset: "bad/../asset".to_owned(),
-            files: None,
-            settings: None,
-        })
-        .await;
+    async fn dispatch_handles_ping_local_and_rejects_invalid_locators() {
+        let service = Service::new();
+        assert_eq!(service.dispatch(Request::Ping).await, Response::Pong);
+
+        let dir = tempfile::tempdir().unwrap();
+        let resp = service
+            .dispatch(Request::ResolveCheckpoint {
+                locator: dir.path().display().to_string(),
+                files: None,
+                settings: None,
+                cache_only: false,
+            })
+            .await;
+        assert_eq!(
+            resp,
+            Response::Checkpoint {
+                directory: dir.path().to_path_buf(),
+                files: Vec::new(),
+            }
+        );
+
+        let resp = service
+            .dispatch(Request::ResolveCheckpoint {
+                locator: "bad/../asset".to_owned(),
+                files: None,
+                settings: None,
+                cache_only: false,
+            })
+            .await;
         assert!(matches!(resp, Response::Error { .. }));
 
-        let resp = dispatch(Request::FetchUrl {
-            url: "http://127.0.0.1:9/x".to_owned(),
-            allow_private: false,
-            max_bytes: 1024,
-            timeout_ms: 1000,
-        })
-        .await;
+        let resp = service
+            .dispatch(Request::ResolveCheckpoint {
+                locator: "s3://unregistered-bucket/model".to_owned(),
+                files: None,
+                settings: None,
+                cache_only: false,
+            })
+            .await;
         assert!(matches!(resp, Response::Error { .. }));
+    }
+
+    #[test]
+    fn service_serves_typed_msgpack_frames_over_socketpair() {
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let server_conn = Connection::new(server_sock).unwrap();
+        let mut client_conn = Connection::new(client_sock).unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            Service::new().serve(server_conn, None, &runtime).unwrap();
+        });
+
+        client_conn.deliver(&Request::Ping).unwrap();
+        assert_eq!(client_conn.recv_next::<Response>().unwrap(), Response::Pong);
+
+        let dir = tempfile::tempdir().unwrap();
+        client_conn
+            .deliver(&Request::ResolveCheckpoint {
+                locator: dir.path().display().to_string(),
+                files: None,
+                settings: None,
+                cache_only: true,
+            })
+            .unwrap();
+        assert_eq!(
+            client_conn.recv_next::<Response>().unwrap(),
+            Response::Checkpoint {
+                directory: dir.path().to_path_buf(),
+                files: Vec::new(),
+            }
+        );
+
+        client_conn.shutdown();
+        server_thread.join().unwrap();
     }
 }

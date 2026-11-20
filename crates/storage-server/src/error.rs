@@ -57,6 +57,12 @@ pub enum Error {
     /// An argument the Transfer Engine would reject or misread, refused before any call.
     #[error("{0}")]
     TransferEngineArgument(String),
+    /// A network transfer did not complete before its wait timeout elapsed.
+    #[error("a network transfer timed out after {timeout:?}")]
+    TransferTimeout { timeout: std::time::Duration },
+    /// A network transfer wait was cancelled before completion.
+    #[error("a network transfer was cancelled")]
+    TransferCancelled,
 }
 
 /// The name of a NIXL status, as `nixl_capi_status_t` names it.

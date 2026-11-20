@@ -22,14 +22,14 @@
 //!   fabric handle, as the copy engines of a GPU copy another host's device storage of the
 //!   NVLink fabric; from every other GPU of the host in turn (the GPU itself on a host of one),
 //!   and the slowest of them is the path's cost.
-//! - **READs** (`--reads`): NIXL READs into host storage and into each GPU from host storage
-//!   another agent of this process registered, both agents limited to RDMA
-//!   ([`Transports::Rdma`]), so the bytes cross the host's RDMA ports as a READ from another
-//!   host's does.
+//! - **READs** (`--reads`): NIXL READs into host storage from host storage and into each GPU from
+//!   device storage (selecting a cross-NUMA or distinct peer GPU when present so the path exercises
+//!   GPUDirect RDMA rather than host-DRAM loopback), with both agents limited to RDMA
+//!   ([`Transports::Rdma`]).
 //! - **Transfer Engine READs** (`--mooncake-reads`): Mooncake Transfer Engine READs into host
-//!   storage and into each GPU from host storage another engine of this process registered,
-//!   over the RDMA transport each engine installs, as the Transfer Server's engine READs another
-//!   host's storage.
+//!   storage from host storage and into each GPU from device storage (same peer selection), over
+//!   the RDMA transport each engine installs, as the Transfer Server's engine READs another host's
+//!   storage.
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -48,6 +48,9 @@ use crate::Error;
 use crate::transfer::devices::{Gpu, Gpus};
 use crate::transfer::storage::{HostMap, nixl_key};
 use crate::transfer::{mooncake, nixl};
+
+/// Upper bound on any single calibration RDMA transfer wait so a wedged link fails promptly.
+const CALIBRATION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `storage-server calibrate` command's arguments.
 #[derive(Debug, Clone, clap::Args)]
@@ -88,8 +91,8 @@ pub struct Arguments {
 /// Fails when a path cannot be timed or the record cannot be written.
 pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
     let calibration = calibrate(arguments)?;
-    let document = serde_json::to_vec_pretty(&calibration)?;
-    std::fs::write(&arguments.output, document)
+    calibration
+        .write(&arguments.output)
         .with_context(|| format!("writing {}", arguments.output.display()))?;
     for measured in &calibration.links {
         tracing::info!(
@@ -413,36 +416,61 @@ impl Timing {
         slowest.ok_or_else(|| Error::Calibration("step timed no fabric copy".into()))
     }
 
-    /// The cost of NIXL READs into host storage and into each GPU's scratch, from host storage
-    /// another agent of this process registered; both agents take RDMA alone.
+    /// The cost of NIXL READs into host storage (from host storage) and into each GPU's scratch
+    /// (from a peer GPU's VRAM so GPUDirect RDMA is timed rather than host-DRAM loopback), with
+    /// both agents limited to RDMA.
     fn reads(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<RemoteCost>, Error> {
         let backend = nixl::Backend::of_host(Transports::Rdma)?;
         let source = nixl::Agent::new(&crate::transfer::nixl::agent_name()?, &backend)?;
         let reader = nixl::Agent::new(&crate::transfer::nixl::agent_name()?, &backend)?;
 
-        let source_storage = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
-        let source_region = nixl::Region {
+        let host_source = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
+        let host_source_region = nixl::Region {
             segment: nixl::Segment::Host,
-            address: source_storage.address(),
+            address: host_source.address(),
             len: self.sample,
             key: nixl_key(),
         };
-        // SAFETY: `source_storage` maps the region writable until after the registration drops,
-        // and nothing in this process references its bytes.
-        let _source = unsafe { source.register(source_region, nixl::Access::ReadWrite) }?;
+        // SAFETY: `host_source` and each `scratch[i].source` stay mapped until after
+        // `_source_registrations` drop at the end of this function, and nothing in Rust
+        // references their bytes.
+        let mut source_registrations =
+            vec![unsafe { source.register(host_source_region, nixl::Access::ReadWrite) }?];
+        let mut device_source_regions = Vec::with_capacity(scratch.len());
+        for own in scratch {
+            let region = nixl::Region {
+                segment: nixl::Segment::Device,
+                address: own.source.address(),
+                len: self.sample,
+                key: nixl_key(),
+            };
+            // SAFETY: `own.source` stays mapped until after `source_registrations` drop at the
+            // end of this function, and nothing in Rust references its bytes.
+            let registration = unsafe { source.register(region, nixl::Access::ReadWrite) }?;
+            source_registrations.push(registration);
+            device_source_regions.push(region);
+        }
         let peer = reader.load_peer(&source.metadata()?)?;
 
         let host = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
-        let mut destinations = vec![(LinkEnd::Host, nixl::Segment::Host, host.address())];
-        for (gpu, own) in gpus.iter().zip(scratch) {
+        let numa_nodes: Vec<Option<u32>> = gpus.iter().map(|gpu| gpu.numa_node).collect();
+        let mut destinations = vec![(
+            LinkEnd::Host,
+            nixl::Segment::Host,
+            host.address(),
+            host_source_region,
+        )];
+        for (index, (gpu, own)) in gpus.iter().zip(scratch).enumerate() {
+            let source_index = source_gpu_index(&numa_nodes, index);
             destinations.push((
                 LinkEnd::Device { gpu: gpu.uuid },
                 nixl::Segment::Device,
                 own.destination.address(),
+                device_source_regions[source_index],
             ));
         }
         let mut costs = Vec::with_capacity(destinations.len());
-        for (destination, segment, address) in destinations {
+        for (destination, segment, address, source_region) in destinations {
             let region = nixl::Region {
                 segment,
                 address,
@@ -461,7 +489,9 @@ impl Timing {
                     destination: nixl::Region { len, ..region },
                 };
                 let started = Instant::now();
-                reader.read(&peer, &[span])?.wait(started)?;
+                reader
+                    .read(&peer, &[span])?
+                    .wait(started, CALIBRATION_WAIT_TIMEOUT, None)?;
                 Ok(started.elapsed())
             };
             // The first READ over the connection also sets it up.
@@ -478,43 +508,61 @@ impl Timing {
                 cost: cost(bytes_per_second, overhead),
             });
         }
+        drop(source_registrations);
         Ok(costs)
     }
 
-    /// The rate of the method's timed copies in `seconds`.
-    /// The cost of Transfer Engine READs into host storage and into each GPU's scratch, from
-    /// host storage another engine of this process registered: the reading engine opens the
-    /// source engine's segment by the peer-to-peer handshake, as it opens another host's.
+    /// The cost of Transfer Engine READs into host storage (from host storage) and into each
+    /// GPU's scratch (from a peer GPU's VRAM so GPUDirect RDMA is timed rather than host-DRAM
+    /// loopback): the reading engine opens the source engine's segment by the peer-to-peer
+    /// handshake, as it opens another host's.
     fn engine_reads(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<RemoteCost>, Error> {
         let host = crate::host_name()?;
         let topology = mooncake::Topology::of_host()?;
         let source = mooncake::Engine::new(&host, &topology)?;
         let reader = mooncake::Engine::new(&host, &topology)?;
 
-        let source_storage = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
-        // SAFETY: `source_storage` maps the range writable until after the registration drops,
-        // and nothing in this process references its bytes.
-        let _source = unsafe { source.register(source_storage.address(), self.sample) }?;
+        let host_source = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
+        // SAFETY: `host_source` and each `scratch[i].source` stay mapped writable until after
+        // `source_registrations` drop below, and nothing in Rust references their bytes.
+        let mut source_registrations =
+            vec![unsafe { source.register(host_source.address(), self.sample) }?];
+        for own in scratch {
+            // SAFETY: `own.source` stays mapped writable until after `source_registrations` drop
+            // below, and nothing in Rust references its bytes.
+            let registration = unsafe { source.register(own.source.address(), self.sample) }?;
+            source_registrations.push(registration);
+        }
+        // Open after registering all host and device sources so the segment description contains
+        // every source range.
         let segment = reader.open(source.name())?;
 
         let host_storage = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
-        let mut destinations = vec![(LinkEnd::Host, host_storage.address())];
-        for (gpu, own) in gpus.iter().zip(scratch) {
-            destinations.push((LinkEnd::Device { gpu: gpu.uuid }, own.destination.address()));
+        let numa_nodes: Vec<Option<u32>> = gpus.iter().map(|gpu| gpu.numa_node).collect();
+        let mut destinations = vec![(LinkEnd::Host, host_storage.address(), host_source.address())];
+        for (index, (gpu, own)) in gpus.iter().zip(scratch).enumerate() {
+            let source_index = source_gpu_index(&numa_nodes, index);
+            destinations.push((
+                LinkEnd::Device { gpu: gpu.uuid },
+                own.destination.address(),
+                scratch[source_index].source.address(),
+            ));
         }
         let mut costs = Vec::with_capacity(destinations.len());
-        for (destination, address) in destinations {
+        for (destination, local_address, remote_address) in destinations {
             // SAFETY: the host buffer or the GPU's scratch maps the range writable until after
             // the registration drops, and nothing in this process references its bytes.
-            let _registration = unsafe { reader.register(address, self.sample) }?;
+            let _registration = unsafe { reader.register(local_address, self.sample) }?;
             let read = |len: usize| -> Result<Duration, Error> {
                 let span = mooncake::Span {
-                    local: address,
-                    remote: source_storage.address(),
+                    local: local_address,
+                    remote: remote_address,
                     len: len as u64,
                 };
                 let started = Instant::now();
-                reader.read(segment, &[span])?.wait(started)?;
+                reader
+                    .read(segment, &[span])?
+                    .wait(started, CALIBRATION_WAIT_TIMEOUT, None)?;
                 Ok(started.elapsed())
             };
             // The first READ over the connection also sets it up.
@@ -531,6 +579,7 @@ impl Timing {
                 cost: cost(bytes_per_second, overhead),
             });
         }
+        drop(source_registrations);
         Ok(costs)
     }
 
@@ -553,6 +602,27 @@ fn cost(bytes_per_second: u64, overhead: Duration) -> Cost {
     }
 }
 
+/// Selects the source GPU index for GPU-to-GPU RDMA calibration into `destination_index`.
+/// Prefers a peer GPU on a different NUMA node (matching cross-host PCIe/NIC traversal), then
+/// any distinct GPU on the host, falling back to `destination_index` on single-GPU hosts.
+fn source_gpu_index(numa_nodes: &[Option<u32>], destination_index: usize) -> usize {
+    let dest_numa = numa_nodes.get(destination_index).copied().flatten();
+    if let Some(node) = dest_numa
+        && let Some(peer) = numa_nodes
+            .iter()
+            .enumerate()
+            .find(|&(idx, other)| idx != destination_index && other.is_some_and(|n| n != node))
+            .map(|(idx, _)| idx)
+    {
+        return peer;
+    }
+    if numa_nodes.len() > 1 {
+        (destination_index + 1) % numa_nodes.len()
+    } else {
+        destination_index
+    }
+}
+
 /// A memfd of `bytes`, its pages preferring `numa_node`.
 fn host_buffer(numa_node: Option<u32>, bytes: usize) -> Result<OwnedFd, Error> {
     let descriptor = rustix::fs::memfd_create(
@@ -565,4 +635,29 @@ fn host_buffer(numa_node: Option<u32>, bytes: usize) -> Result<OwnedFd, Error> {
         crate::memory::prefer_node(&descriptor, bytes as u64, node)?;
     }
     Ok(descriptor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_gpu_index_prefers_cross_numa_peer_then_distinct_peer() {
+        // Single GPU falls back to itself.
+        assert_eq!(source_gpu_index(&[Some(0)], 0), 0);
+
+        // Two GPUs on the same NUMA node pick each other.
+        assert_eq!(source_gpu_index(&[Some(0), Some(0)], 0), 1);
+        assert_eq!(source_gpu_index(&[Some(0), Some(0)], 1), 0);
+
+        // Multi-NUMA host picks a peer on a different NUMA node first.
+        let nodes = [Some(0), Some(0), Some(1), Some(1)];
+        assert_eq!(source_gpu_index(&nodes, 0), 2);
+        assert_eq!(source_gpu_index(&nodes, 1), 2);
+        assert_eq!(source_gpu_index(&nodes, 2), 0);
+        assert_eq!(source_gpu_index(&nodes, 3), 0);
+
+        // Unknown NUMA nodes still pick a distinct peer when available.
+        assert_eq!(source_gpu_index(&[None, None], 0), 1);
+    }
 }

@@ -1454,17 +1454,17 @@ name = "download"
 version = "2.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "async-trait",
+ "clap",
  "hf-hub",
- "iprfc",
- "reqwest",
+ "libc",
  "serde",
- "serde_json",
+ "service",
  "tempfile",
  "thiserror 2.0.18",
  "thiserror-ext",
  "tokio",
- "url",
+ "tracing",
 ]
 
 [[package]]
@@ -2561,18 +2561,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 
 [[package]]
-name = "iprfc"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29ab9fb3724c3be005a8bf66c373ed1d6438f770e04008dccd136cbd446dbb8b"
-dependencies = [
- "bitflags",
- "ipnet",
- "pastey",
- "serde",
-]
-
-[[package]]
 name = "is-terminal"
 version = "0.4.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2958,13 +2946,15 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 name = "media"
 version = "2.0.0"
 dependencies = [
- "base64 0.22.1",
  "cc",
+ "clap",
  "image",
+ "libc",
  "num-integer",
  "pkg-config",
+ "proto",
  "serde",
- "serde_json",
+ "service",
  "sha2",
  "tempfile",
  "thiserror 2.0.18",
@@ -3193,7 +3183,6 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 name = "nn"
 version = "2.0.0"
 dependencies = [
- "float8",
  "half",
  "memmap2",
  "nn-testing",
@@ -3535,12 +3524,6 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
-
-[[package]]
-name = "pastey"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pd-schedule"
@@ -4937,7 +4920,6 @@ dependencies = [
  "bitflags",
  "crossbeam-utils",
  "libc",
- "rmp",
  "rmp-serde",
  "rustix",
  "serde",
@@ -4963,7 +4945,6 @@ dependencies = [
  "libloading",
  "mooncake_store",
  "platform",
- "registry",
  "rmp",
  "rmp-serde",
  "rustix",

@@ -1,10 +1,10 @@
 //! User-space speculative acceptance kernel (`Kernel<Accept>`).
 //!
-//! Supports both exact lossless verification (`SYNTHETIC_ACCEPT = false`, matching
-//! `packages/accept`) and deterministic minimum-variance synthetic acceptance
-//! (`SYNTHETIC_ACCEPT = true`, matching DeepInfer `nextn=3, a=0.75 -> tau=3.25` and
-//! vLLM `SpeculativeConfig._acceptance_length_to_rates(3.25, 3) = [1.0, 1.0, 0.25]`).
-//! Toggling between lossless and synthetic modes is a zero-downtime hot update.
+//! Defaults to exact lossless verification (`SYNTHETIC_ACCEPT = false`, leaving the built-in
+//! lossless `Accept` kernel active). Setting `SYNTHETIC_ACCEPT = true` opts into deterministic
+//! minimum-variance synthetic acceptance (matching DeepInfer `nextn=3, a=0.75 -> tau=3.25` and
+//! vLLM `SpeculativeConfig._acceptance_length_to_rates(3.25, 3) = [1.0, 1.0, 0.25]`) for
+//! controlled benchmark studies.
 
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use uniserve::kernel::Kernel;
@@ -12,9 +12,10 @@ use uniserve::speculative::{Accept, AcceptArgs};
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, register};
 
-/// When `true`, enforce synthetic mean acceptance length `SYNTHETIC_TAU` (3.25 for `nextn=3`,
-/// unconditional rates `[1.0, 1.0, 0.25]`). When `false`, perform exact lossless verification.
-pub const SYNTHETIC_ACCEPT: bool = true;
+/// When `false` (production default), perform exact lossless verification and do not override the
+/// global `Accept` kernel with a synthetic benchmark shortcut. When `true`, enforce synthetic mean
+/// acceptance length `SYNTHETIC_TAU` (3.25 for `nextn=3`, unconditional rates `[1.0, 1.0, 0.25]`).
+pub const SYNTHETIC_ACCEPT: bool = false;
 
 /// Target mean committed tokens per verification step (`1 + nextn * a = 1 + 3 * 0.75 = 3.25`).
 /// Minimum-variance schedule: accept `floor(tau - 1) = 2` drafts unconditionally, plus the next
@@ -38,8 +39,12 @@ const U32: Value = Value::Type {
 
 pub struct Dsv41Accept;
 
+/// Registers the synthetic acceptance override only when [`SYNTHETIC_ACCEPT`] is explicitly
+/// enabled; default production builds retain the lossless built-in `Accept` kernel.
 pub fn register() {
-    register::kernel::<Accept>("", Dsv41Accept);
+    if SYNTHETIC_ACCEPT {
+        register::kernel::<Accept>("", Dsv41Accept);
+    }
 }
 
 impl Kernel<Accept> for Dsv41Accept {

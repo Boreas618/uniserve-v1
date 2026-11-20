@@ -1,15 +1,17 @@
-//! Subprocess backend for checkpoint downloads (`hf-hub`) and remote HTTP fetches (`reqwest`).
+//! Subprocess backend and pluggable sources for checkpoint resolution and downloads.
 //!
-//! Per `specs/core.md` §2.3 and §8 (C6), Hugging Face Hub downloads and HTTP media fetching run in
-//! a dedicated child process (`uniserve-download`) so the daemon stays free of `hf-hub` and
-//! `reqwest`.
+//! Per `specs/core.md` §2.3 and §8 (C6), checkpoint resolution and Hugging Face Hub downloads run
+//! in a dedicated child process (`uniserve-download`) over a typed [`service::Connection`]
+//! socketpair so the daemon stays free of `hf-hub` and HTTP clients.
 
 pub mod error;
-pub mod fetch;
 pub mod hub;
 pub mod protocol;
+pub mod source;
 
 pub use error::{Error, Result};
-pub use fetch::{FetchPolicy, Fetched, fetch_url, is_public_address};
 pub use hub::{Hub, HubAsset, HubSettings, Snapshot};
-pub use protocol::{Client, Request, Response};
+pub use protocol::{Client, Request, Response, Service};
+pub use source::{
+    CheckpointResolver, CheckpointSource, HubSource, LocalSource, ResolvedCheckpoint,
+};

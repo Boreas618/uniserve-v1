@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::functional::common::{Fused, compute};
 
 /// The element type of the logits a head returns: the sampler reads FP32.
-pub const LOGITS: DType = DType::F32;
+const LOGITS: DType = DType::F32;
 
 /// The `[rows, vocabulary]` logits, in [`LOGITS`], of `gathered`: the shards of `ranks` ranks as
 /// a collective gather lays them, one `[rows, width]` block per rank in rank order, stated as one

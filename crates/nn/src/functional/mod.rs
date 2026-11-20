@@ -59,25 +59,21 @@ mod sequence;
 mod state;
 
 pub use activation::{
-    Activation, Rounding, act_and_mul, activation1d, gelu, gelu_tanh, silu, snake, swiglu,
-    value_first_swiglu,
+    Activation, act_and_mul, activation1d, gelu, gelu_tanh, silu, snake, swiglu, value_first_swiglu,
 };
 pub use attention::dense::{
-    dense_attention, dense_attention_varlen, kv_write_, paged_attention, zero_arrival_counters_,
+    dense_attention, dense_attention_varlen, kv_write_, paged_attention,
 };
 pub use attention::indexed::{index_scores, indexed_attention};
-pub use attention::rotary::{grid_positions, qk_norm_rope, qk_norm_rope_, rotary, rotary_factors};
+pub use attention::rotary::{qk_norm_rope, qk_norm_rope_, rotary, rotary_factors};
 pub use attention::sparse::sparse_attention;
 pub use attention::vsa::{
-    VSA_BLOCK_ROWS, vsa_add_gated_tiles_, vsa_compose_gated_rows, vsa_compress_pooled,
-    vsa_prepare_tiles_, vsa_scores, vsa_select_tiles, vsa_zero_padding_,
+    vsa_add_gated_tiles_, vsa_compose_gated_rows, vsa_compress_pooled, vsa_prepare_tiles_,
+    vsa_scores, vsa_select_tiles, vsa_zero_padding_,
 };
-pub use embedding::{embedding, vocabulary_shard};
-pub use linear::{
-    WeightOrder, dynamic_scales, linear, linear_as, linear_dequant, linear_fp8, linear_nvfp4,
-    mxfp8_gemm,
-};
-pub use logits::{LOGITS, vocab_unpad};
+pub use embedding::embedding;
+pub use linear::{WeightOrder, dynamic_scales, linear, linear_fp8, linear_nvfp4};
+pub use logits::vocab_unpad;
 pub use moe::{
     EXPANDED_TO_PERMUTED, NUM_NON_EXITING_TILES, PERMUTED_TO_EXPANDED, PERMUTED_TO_TOKEN,
     SORT_MAPS, TILE_TO_EXPERT, TILE_TO_LIMIT, TOTAL_PADDED_TOKENS, expert_combine, expert_dispatch,
@@ -89,13 +85,11 @@ pub use norm::{
     add_rms_norm, gated_rms_norm, layer_norm, modulated_rms_norm, modulated_rms_norm_, rms_norm,
     scaled_residual_layer_norm, scaled_residual_rms_norm_,
 };
-pub use nvfp4::nvfp4_quantize;
 pub use sampling::{
     argmax, greedy_sample, log_softmax, logits_shape, logprob_gather, logprob_score,
     sampling_from_logits, softmax, top_k, top_logprobs,
 };
-pub use sequence::conv::{Padding, ProductPrecision, causal_pad, conv_transpose1d, conv1d, conv3d};
-pub use sequence::frame::frame_norm_pad;
+pub use sequence::conv::{Padding, causal_pad};
 pub use sequence::noise::{philox_normal, philox_normal_like, philox_normal_rows};
 pub use sequence::pool::adaptive_avg_pool2d;
 pub use sequence::recurrent::{StateAxes, causal_conv1d, gated_delta_rule};

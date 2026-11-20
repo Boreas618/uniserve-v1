@@ -11,34 +11,46 @@
 //! [`FunctionAttribute::MaxDynamicSharedMemory`]).
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
+use super::library::LoadedLibrary;
 use crate::driver::{self, Handle};
 use crate::sys::cuda as sys;
 use crate::{Device, Error, Result, Stream};
 
+/// Upper bound on launch attributes emitted by [`build_launch_attributes`]:
+/// cluster dimensions, cluster scheduling preference, PDL, and cooperative launch.
+const MAX_LAUNCH_ATTRIBUTES: usize = 4;
+
 /// A kernel of a loaded [`crate::Library`], resolved in its device's primary
 /// context.
 ///
-/// A `CUfunction` is valid only while the library it belongs to is loaded, so
-/// an owner keeps the library beside every function it launches, as the
-/// design's `Kernel::Cubin` holds both. The handle is the same in every
+/// The function retains a shared reference to the loaded library, so the
+/// underlying `CUfunction` handle remains valid even if the [`crate::Library`]
+/// it was resolved from is dropped first. The handle is the same in every
 /// thread; only the context it was resolved in matters.
 #[derive(Clone)]
 pub struct Function {
     raw: Handle,
     device: Device,
+    // Keeps the owning `CUlibrary` loaded for the lifetime of this handle.
+    _library: Arc<LoadedLibrary>,
 }
 
 // SAFETY: a function handle is a driver object valid in every thread; the
-// context it carries is retained and thread-safe.
+// context and loaded library it retains are thread-safe.
 unsafe impl Send for Function {}
 // SAFETY: as for Send above; a shared reference only passes the immutable
 // handle to driver calls.
 unsafe impl Sync for Function {}
 
 impl Function {
-    pub(crate) fn new(raw: Handle, device: Device) -> Self {
-        Self { raw, device }
+    pub(crate) fn new(raw: Handle, device: Device, library: Arc<LoadedLibrary>) -> Self {
+        Self {
+            raw,
+            device,
+            _library: library,
+        }
     }
 
     /// Whether `other` is this very kernel.
@@ -58,10 +70,14 @@ impl Function {
     ///
     /// # Safety
     ///
-    /// `parameters` matches the kernel's parameter list, and the storage the
-    /// kernel addresses outlives every execution of the launch, including
-    /// every replay of a graph that captured it.
-    pub fn launch_ex(
+    /// - `parameters` must contain valid, non-null pointers to properly aligned
+    ///   values matching the kernel's parameter list in count, order, and type.
+    /// - Every pointer in `parameters` must remain valid for the duration of
+    ///   this call.
+    /// - All device and host storage addressed by the kernel must outlive every
+    ///   execution of the launch, including every replay of a CUDA graph that
+    ///   captured it.
+    pub unsafe fn launch_ex(
         &self,
         stream: &Stream,
         config: &LaunchConfig,
@@ -78,49 +94,7 @@ impl Function {
 
         let driver = driver::driver()?;
         let _context = stream.enter()?;
-        let mut attributes = [sys::CUlaunchAttribute::default(); 3];
-        let mut count = 0;
-        if let Some(cluster) = config.cluster {
-            attributes[count] = attribute(
-                sys::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
-                sys::CUlaunchAttributeValue {
-                    clusterDim: sys::CUlaunchAttributeValue_union__bindgen_ty_1 {
-                        x: cluster.dims[0],
-                        y: cluster.dims[1],
-                        z: cluster.dims[2],
-                    },
-                },
-            );
-            count += 1;
-            // A cluster's scheduling preference only applies with a cluster
-            // dimension, so it is set beside one.
-            if cluster.scheduling != ClusterScheduling::Default {
-                attributes[count] = attribute(
-                    sys::CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
-                    sys::CUlaunchAttributeValue {
-                        clusterSchedulingPolicyPreference: cluster.scheduling
-                            as sys::CUclusterSchedulingPolicy,
-                    },
-                );
-                count += 1;
-            }
-        }
-        if config.pdl {
-            attributes[count] = attribute(
-                sys::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-                sys::CUlaunchAttributeValue {
-                    programmaticStreamSerializationAllowed: 1,
-                },
-            );
-            count += 1;
-        }
-        if config.cooperative {
-            attributes[count] = attribute(
-                sys::CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
-                sys::CUlaunchAttributeValue { cooperative: 1 },
-            );
-            count += 1;
-        }
+        let (mut attributes, count) = build_launch_attributes(config);
 
         let config = sys::CUlaunchConfig {
             gridDimX: config.grid[0],
@@ -136,7 +110,8 @@ impl Function {
         };
         driver.check(
             // SAFETY: forwarded from the caller; the attribute array and the
-            // parameter array outlive the call, and the stream is live.
+            // parameter array outlive the call, the retained library keeps
+            // `self.raw` alive, and the stream is live.
             unsafe {
                 (driver.launch_kernel_ex)(
                     &config,
@@ -340,6 +315,56 @@ pub enum FunctionAttribute {
     NonPortableClusterSizeAllowed = sys::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
 }
 
+/// Builds the `CUlaunchAttribute` array and count for `config`.
+fn build_launch_attributes(
+    config: &LaunchConfig,
+) -> ([sys::CUlaunchAttribute; MAX_LAUNCH_ATTRIBUTES], usize) {
+    let mut attributes = [sys::CUlaunchAttribute::default(); MAX_LAUNCH_ATTRIBUTES];
+    let mut count = 0;
+    if let Some(cluster) = config.cluster {
+        attributes[count] = attribute(
+            sys::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+            sys::CUlaunchAttributeValue {
+                clusterDim: sys::CUlaunchAttributeValue_union__bindgen_ty_1 {
+                    x: cluster.dims[0],
+                    y: cluster.dims[1],
+                    z: cluster.dims[2],
+                },
+            },
+        );
+        count += 1;
+        // A cluster's scheduling preference only applies with a cluster
+        // dimension, so it is set beside one.
+        if cluster.scheduling != ClusterScheduling::Default {
+            attributes[count] = attribute(
+                sys::CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
+                sys::CUlaunchAttributeValue {
+                    clusterSchedulingPolicyPreference: cluster.scheduling
+                        as sys::CUclusterSchedulingPolicy,
+                },
+            );
+            count += 1;
+        }
+    }
+    if config.pdl {
+        attributes[count] = attribute(
+            sys::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            sys::CUlaunchAttributeValue {
+                programmaticStreamSerializationAllowed: 1,
+            },
+        );
+        count += 1;
+    }
+    if config.cooperative {
+        attributes[count] = attribute(
+            sys::CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+            sys::CUlaunchAttributeValue { cooperative: 1 },
+        );
+        count += 1;
+    }
+    (attributes, count)
+}
+
 /// One launch attribute: its id and the member of the value union the id names.
 fn attribute(
     id: sys::CUlaunchAttributeID,
@@ -384,5 +409,62 @@ mod tests {
             ..LaunchConfig::new([2, 4, 1], [128, 1, 1])
         };
         assert!(well_formed.check().is_ok());
+    }
+
+    #[test]
+    fn launch_attributes_support_all_four_simultaneously() {
+        let config = LaunchConfig {
+            grid: [4, 2, 1],
+            block: [128, 1, 1],
+            shared_memory: 4096,
+            cluster: Some(Cluster {
+                dims: [2, 2, 1],
+                scheduling: ClusterScheduling::Spread,
+            }),
+            pdl: true,
+            cooperative: true,
+        };
+        assert!(config.check().is_ok());
+
+        let (attributes, count) = build_launch_attributes(&config);
+        assert_eq!(count, 4);
+
+        assert_eq!(attributes[0].id, sys::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
+        // SAFETY: `attributes[0]` was populated with `clusterDim`.
+        let cluster_dim = unsafe { attributes[0].value.clusterDim };
+        assert_eq!((cluster_dim.x, cluster_dim.y, cluster_dim.z), (2, 2, 1));
+
+        assert_eq!(
+            attributes[1].id,
+            sys::CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE
+        );
+        // SAFETY: `attributes[1]` was populated with `clusterSchedulingPolicyPreference`.
+        let policy = unsafe { attributes[1].value.clusterSchedulingPolicyPreference };
+        assert_eq!(policy, sys::CU_CLUSTER_SCHEDULING_POLICY_SPREAD);
+
+        assert_eq!(
+            attributes[2].id,
+            sys::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+        );
+        // SAFETY: `attributes[2]` was populated with `programmaticStreamSerializationAllowed`.
+        let pdl = unsafe { attributes[2].value.programmaticStreamSerializationAllowed };
+        assert_eq!(pdl, 1);
+
+        assert_eq!(attributes[3].id, sys::CU_LAUNCH_ATTRIBUTE_COOPERATIVE);
+        // SAFETY: `attributes[3]` was populated with `cooperative`.
+        let cooperative = unsafe { attributes[3].value.cooperative };
+        assert_eq!(cooperative, 1);
+
+        // Default cluster scheduling omits the scheduling attribute (3 total).
+        let default_sched = LaunchConfig {
+            cluster: Some(Cluster::new([2, 1, 1])),
+            ..config
+        };
+        let (_, count) = build_launch_attributes(&default_sched);
+        assert_eq!(count, 3);
+
+        // Plain launch emits no attributes.
+        let (_, count) = build_launch_attributes(&LaunchConfig::new([1, 1, 1], [32, 1, 1]));
+        assert_eq!(count, 0);
     }
 }

@@ -2,12 +2,12 @@
 //!
 //! A gated MLP projects one hidden state into two halves and multiplies the activation of one
 //! half by the other. Three operators state that product, and they differ in the FP32 evaluation
-//! order and the points where they round ([`Rounding`]):
+//! order and the points where they round:
 //!
 //! ```text
-//! act_and_mul                out = round(act(gate) · value)                    Rounding::Fused
-//! act_and_mul, stepwise      out = round(round(act(gate)) · value)             Rounding::Stepwise
-//! swiglu, value_first_swiglu out = round((value · gate) / (1 + exp(−gate)))    Rounding::ValueProduct
+//! act_and_mul                out = round(act(gate) · value)                    fused
+//! act_and_mul, stepwise      out = round(round(act(gate)) · value)             stepwise
+//! swiglu, value_first_swiglu out = round((value · gate) / (1 + exp(−gate)))    value-product
 //! ```
 //!
 //! The three orders round differently, so a model keeps the one its reference computes: a
@@ -29,18 +29,6 @@ use tensor::{D, DType, Device, Tensor};
 
 use crate::error::{Error, Result};
 use crate::functional::common::{Fused, as_rows, columns, compute, like_rows, same_rows, vector};
-
-/// The FP32 evaluation order and rounding points of a gated product; see the module table.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Rounding {
-    /// `act(gate) · value` in FP32, rounded once.
-    Fused,
-    /// `act(gate)` rounded to the gate's element type, then the product rounded.
-    Stepwise,
-    /// `(value · gate) / (1 + exp(−gate))` in FP32, rounded once: the SwiGLU kernels' order, SiLU
-    /// only.
-    ValueProduct,
-}
 
 /// The sigmoid linear unit, `x / (1 + exp(−x))`, elementwise.
 ///

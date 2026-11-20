@@ -19,9 +19,6 @@ clap.workspace = true
 platform.workspace = true
 libc.workspace = true
 mooncake_store.workspace = true
-# Optional KV policy host (`kv-programs`); off by default so Storage Server executes zero
-# package code (`specs/core.md` C6).
-registry = { workspace = true, optional = true }
 uniserve.workspace = true
 uniserve-core = { path = "../core" }
 # NIXL's C API library, which the Transfer Server opens at run time (`transfer::nixl`).
@@ -53,8 +50,6 @@ tracing-subscriber.workspace = true
 # The checks of the buffer pool against its design model (`buffer_pool::replay`,
 # `buffer_pool::enumeration`, the `buffer-pool-verify` command): verification, not serving.
 verification = ["uniserve-core/verification"]
-# Optional in-process wasm KV program runner (off by default).
-kv-programs = ["dep:registry"]
 
 # The integration tests' helper executable: the `storage-server` command, which a test's server
 # runs its children and a restart's successor from, and the client processes a test's server

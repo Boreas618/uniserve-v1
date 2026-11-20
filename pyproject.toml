@@ -81,9 +81,11 @@ override-dependencies = [
 # What the root project's executables are built from, so that `uv sync` and
 # `uv run` build them again after any of it changes rather than install the
 # build uv cached: the Cargo workspace's manifests, lockfile and pinned
-# toolchain, the Rust sources and build scripts, and the files those compile
-# in (Protobuf schemas, the media shim, and the templates, schemas, tables and
-# modules embedded with `include_str!` and `include_bytes!`).
+# toolchain, the Rust sources and build scripts (including the built-in Wasm
+# packages under `packages/`), and the files those compile in (Protobuf
+# schemas, the media shim, kernel sources under `crates/kernels/src/`, and the
+# templates, schemas, tables and modules embedded with `include_str!` and
+# `include_bytes!`).
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "Cargo.toml" },
@@ -100,6 +102,12 @@ cache-keys = [
     { file = "crates/**/*.json" },
     { file = "crates/**/*.wat" },
     { file = "crates/**/*.ptx" },
+    { file = "crates/kernels/src/**/*.{py,cu,cpp,h,cuh}" },
+    { file = "crates/kernels/src/**/*.patch" },
+    { file = "packages/**/*.rs" },
+    { file = "packages/**/*.toml" },
+    { file = "packages/**/*.py" },
+    { file = "packages/**/*.cu" },
 ]
 
 [tool.setuptools]
@@ -108,11 +116,11 @@ cache-keys = [
 packages = []
 
 # The one executable of every UniServe process, installed onto PATH as
-# `uniserve`: `serve` (a node's daemon), `compile` (a deployment's read-only
-# module root) and `storage-server` (a host's Storage Server). It is a
-# binary rather than a Python extension module, and serving runs it, so it
-# builds with Cargo's release profile even for an editable install, where
-# setuptools-rust would otherwise choose a debug build.
+# `uniserve`: `serve` (a node's daemon), `stats` (a deployment's probe series)
+# and `storage-server` (a host's Storage Server). It is a binary rather than a
+# Python extension module, and serving runs it, so it builds with Cargo's
+# release profile even for an editable install, where setuptools-rust would
+# otherwise choose a debug build.
 [[tool.setuptools-rust.bins]]
 target = "uniserve"
 path = "Cargo.toml"

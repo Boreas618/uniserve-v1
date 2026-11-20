@@ -128,9 +128,6 @@ struct State {
     /// The processes followed for a session whose engine is gone: each
     /// process's id, its pidfd's index and the GPUs it must leave.
     followed: Vec<(i32, usize, Vec<[u8; 16]>)>,
-    /// Each deployment's KV program as its head set it, whose state the
-    /// server saved before the exec: the server restores it after.
-    programs: Vec<(String, ::storage::protocol::KvProgram)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -425,10 +422,6 @@ impl Server {
             task_totals: self.transfers.task_totals(),
             sessions,
             followed,
-            programs: {
-                self.programs.save_all();
-                self.programs.setups()
-            },
         };
 
         let image = Image {
@@ -632,7 +625,6 @@ impl Server {
             trace: Trace::default(),
             sessions,
             readiness: None,
-            programs: crate::programs::Programs::resume(handoff.programs),
             // The directory is not passed on: every node, this one among them, states its
             // pages again with its next report, on the connections the server goes on with.
             directory: crate::directory::Directory::new(crate::host_name()?, &handoff.settings)?,

@@ -1,29 +1,14 @@
 //! The vocabulary embedding: a masked gather of the vocabulary rows one rank holds.
 //!
-//! The vocabulary is sharded across tensor-parallel ranks by [`vocabulary_shard`]. A token
-//! outside a rank's shard embeds to zeros on that rank, every rank contributes its own rows, and
-//! the sum over the ranks is the token's embedding
-//! (`Embedding` reduces it). The operator is therefore a gather with
-//! a mask, and two implementations of it agree bit for bit.
+//! A token outside a rank's shard embeds to zeros on that rank, every rank contributes its own
+//! rows, and the sum over the ranks is the token's embedding. The operator is therefore a gather
+//! with a mask, and two implementations of it agree bit for bit.
 
 use ops::embedding::{Args, Embedding};
 use tensor::{Device, Tensor};
 
-use crate::collective::Split;
 use crate::error::{Error, Result};
 use crate::functional::common::{Fused, columns, compute};
-
-/// The rows of a `vocabulary`-row table `split`'s rank holds, as `(first id, rows)`.
-///
-/// Every rank holds `ceil(vocabulary / size)` contiguous rows, and the last ones the remainder,
-/// so a rank past the vocabulary's end holds none. The embedding and the vocabulary head shard
-/// by this one rule, so a token's row and its logit column are on the same rank.
-pub fn vocabulary_shard(vocabulary: u32, split: Split) -> (u32, u32) {
-    let per_rank = vocabulary.div_ceil(split.size());
-    let first = split.rank().saturating_mul(per_rank).min(vocabulary);
-
-    (first, per_rank.min(vocabulary - first))
-}
 
 /// The embedding rows of `ids` from `weight`, the `[rows, hidden]` shard of a vocabulary table
 /// that opens at vocabulary id `first`: `[tokens, hidden]` in the table's element type, with
@@ -136,36 +121,5 @@ impl Fused for EmbeddingCall<'_> {
             first,
         })?;
         Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::vocabulary_shard;
-    use crate::collective::Split;
-
-    #[test]
-    fn the_shards_tile_the_vocabulary_in_order() {
-        for (vocabulary, size) in [(151_936_u32, 4_u32), (151_937, 4), (30, 2), (7, 4), (5, 1)] {
-            let mut next = 0;
-            for rank in 0..size {
-                let (first, rows) = vocabulary_shard(vocabulary, Split::new(size, rank).unwrap());
-                assert_eq!(first, next.min(vocabulary), "{vocabulary} over {size}");
-                assert!(rows <= vocabulary.div_ceil(size));
-                next = first + rows;
-            }
-            assert_eq!(
-                next, vocabulary,
-                "{vocabulary} over {size} covers every row"
-            );
-        }
-
-        // The last rank of an uneven vocabulary keeps the remainder.
-        assert_eq!(
-            vocabulary_shard(151_937, Split::new(4, 3).unwrap()),
-            (113_955, 37_982)
-        );
-        // A rank past the end of a small vocabulary holds no row.
-        assert_eq!(vocabulary_shard(5, Split::new(4, 3).unwrap()), (5, 0));
     }
 }

@@ -32,7 +32,7 @@ use service::{Connection, Endpoint, Endpoints, State};
 
 use crate::ClientId;
 use crate::child::{Children, Program};
-use crate::{child, directory, host_name, memory, programs};
+use crate::{child, directory, host_name, memory};
 pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
 pub use serve::{Rendering, Storage, list};
@@ -289,8 +289,6 @@ pub struct Server {
     /// The readiness record the server published, which [`Request::Status`] responds; `None`
     /// until the server serves.
     readiness: Option<::storage::Readiness>,
-    /// The deployments' KV programs ([`programs`]).
-    programs: programs::Programs,
     /// The cluster directory: this node's reports, and on the leader's node every node's
     /// ([`directory`]).
     directory: directory::Directory,
@@ -333,7 +331,6 @@ impl Server {
             exec: None,
             sessions: sessions::Sessions::new(&settings.server)?,
             readiness: None,
-            programs: programs::Programs::default(),
             directory: directory::Directory::new(host_name()?, &settings)?,
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
@@ -501,10 +498,6 @@ impl Server {
         if let Some(timer) = self.shootdowns.timer() {
             fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
         }
-        // The KV programs' periods.
-        for timer in self.programs.timers() {
-            fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
-        }
         // The directory's period and the master's events.
         for descriptor in self.directory.descriptors() {
             fds.push(PollFd::from_borrowed_fd(descriptor, PollFlags::IN));
@@ -557,7 +550,6 @@ impl Server {
         }
         self.start_children();
         self.step_directory();
-        self.step_programs();
         self.take_notices();
         self.settle_lost();
         self.send_events();
@@ -1164,41 +1156,34 @@ impl Server {
                 None,
                 reservations,
             ),
-            (Request::Program { program }, Role::Head { deployment, .. }) => {
-                let start = self
-                    .programs
-                    .set(&deployment, program.clone())
-                    .map_err(|reason| invalid(&reason))?;
-                Ok(Handling::Response(
-                    Response::Programmed { start },
+            (Request::Program { program }, Role::Head { .. }) => match program {
+                None => Ok(Handling::Response(
+                    Response::Programmed { start: None },
                     Vec::new(),
-                ))
-            }
-            (Request::Handoff { handoff }, Role::Head { deployment, .. })
-            | (
-                Request::Handoff { handoff },
-                Role::Worker {
-                    scope: Scope { deployment, .. },
-                    ..
-                },
-            ) => {
-                let handoff = uniserve::kv::Handoff {
-                    transports: self.settings.server.handoff_transports.clone(),
-                    ..handoff.clone()
+                )),
+                Some(_) => Err(invalid(
+                    "Storage Server executes no KV program packages",
+                )),
+            },
+            (Request::Handoff { .. }, Role::Head { .. } | Role::Worker { .. }) => {
+                let Some(&transport) = self.settings.server.handoff_transports.first() else {
+                    return Err(invalid(
+                        "the two sides of the handoff have no transport in common",
+                    ));
                 };
-                let path = self
-                    .programs
-                    .handoff(&deployment, &handoff)
-                    .map_err(|reason| invalid(&reason))?;
-                Ok(Handling::Response(Response::Handoff { path }, Vec::new()))
-            }
-            (Request::ProgramRecords, Role::Head { deployment, .. }) => {
-                let records = self.programs.drain(&deployment);
                 Ok(Handling::Response(
-                    Response::ProgramRecords { records },
+                    Response::Handoff {
+                        path: uniserve::kv::Path::Push(transport),
+                    },
                     Vec::new(),
                 ))
             }
+            (Request::ProgramRecords, Role::Head { .. }) => Ok(Handling::Response(
+                Response::ProgramRecords {
+                    records: Vec::new(),
+                },
+                Vec::new(),
+            )),
             (Request::Spans { since }, Role::Head { .. }) => {
                 let mut spans = service::span::spans(&service::span::records());
                 spans.retain(|span| span.end >= *since);
@@ -1217,7 +1202,8 @@ impl Server {
                 Ok(Handling::Response(Response::Recorded, Vec::new()))
             }
             (Request::Hits { chains }, Role::Head { deployment, .. }) => {
-                let hits = self.directory.hits(&deployment, chains);
+                let shapes = self.sessions.deployment_shapes(&deployment);
+                let hits = self.directory.hits(&deployment, chains, &shapes);
                 Ok(Handling::Response(Response::Hits { hits }, Vec::new()))
             }
             (
@@ -1645,19 +1631,15 @@ impl Server {
         }
     }
 
-    /// Ends the lost tasks whose child process has exited: the pools' tasks, the connector tasks
-    /// of heads of other hosts, and the KV program's lost connector uploads.
+    /// Ends the lost tasks whose child process has exited: the pools' tasks and the connector
+    /// tasks of heads of other hosts.
     fn settle_lost(&mut self) {
         self.sessions
             .settle_lost([self.transfers.process.pid(), self.kv_storage.pid()]);
-        let (clients, programs) = self.kv_storage.take_settled_lost();
-        for (client, task, pages) in clients {
+        for (client, task, pages) in self.kv_storage.take_settled_lost() {
             let results = vec![false; pages];
             let event = Event::PagesMoved { task, results };
             self.events.push((client, event, Vec::new()));
-        }
-        for (holder, pages) in programs {
-            self.program_moved(holder, &pages, &[]);
         }
     }
 
@@ -1791,18 +1773,6 @@ impl Server {
                 };
                 self.events.push((client, event, Vec::new()));
             }
-            kv_storage::Owner::Program { holder } => {
-                let pages: Vec<Key> = task.pages.iter().map(|(key, _)| *key).collect();
-                self.program_moved(holder, &pages, &moved);
-            }
-        }
-    }
-
-    /// A connector task of the KV program's move under `holder` ended: once its last did, the
-    /// pool holds its copies no more.
-    fn program_moved(&mut self, holder: u64, pages: &[Key], moved: &[bool]) {
-        if let Some(deployment) = self.programs.moved(holder, pages, moved) {
-            self.sessions.release_holds(&deployment, holder);
         }
     }
 
@@ -1815,42 +1785,6 @@ impl Server {
         match self.sessions.holdings() {
             Ok(holdings) => self.directory.report(holdings),
             Err(error) => tracing::warn!(%error, "the buffer pools' holdings are not read"),
-        }
-    }
-
-    /// Steps the KV programs whose period came: saves state and uploads locally held host pages
-    /// requested by the tiering hook into Mooncake Store.
-    fn step_programs(&mut self) {
-        for deployment in self.programs.due() {
-            let view = self.directory.view(&deployment);
-            let upload = self.programs.tiering(&deployment, view);
-            if upload.keys.is_empty() {
-                continue;
-            }
-
-            let holder = self.programs.holder();
-            let (uploads, skipped) = self.sessions.prepare_program_upload(
-                &deployment,
-                holder,
-                &upload.keys,
-                self.kv_storage.is_connected(),
-            );
-            for (key, reason) in skipped {
-                self.programs.skipped(&deployment, &key, &reason);
-            }
-            if !uploads.is_empty() {
-                self.offer_parts();
-                let tasks = uploads.len();
-                for (pool, pages) in uploads {
-                    self.assign(Task {
-                        owner: kv_storage::Owner::Program { holder },
-                        pool,
-                        pages,
-                        upload: true,
-                    });
-                }
-                self.programs.moving(&deployment, holder, tasks);
-            }
         }
     }
 
@@ -1867,9 +1801,6 @@ impl Server {
             let results = vec![false; pages];
             let event = Event::PagesMoved { task, results };
             self.events.push((client, event, Vec::new()));
-        }
-        for (holder, pages) in disconnected.programs {
-            self.program_moved(holder, &pages, &[]);
         }
     }
 }

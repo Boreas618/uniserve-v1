@@ -110,6 +110,8 @@ mod tests {
         shared::<Stream>();
         shared::<Event>();
         shared::<GraphExec>();
+        shared::<Library>();
+        shared::<Function>();
         shared::<PrimaryContext>();
         shared::<DeviceAllocation>();
         shared::<PeerMapping>();

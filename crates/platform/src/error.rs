@@ -21,12 +21,12 @@ pub enum Error {
         source: Arc<libloading::Error>,
     },
 
-    /// A loaded library reports a version older than the one this crate requires: the release
-    /// its generated bindings are written for, or the first release whose behaviour the crate
-    /// depends on. The library is opened by its soname from the loader's default search path, so
-    /// the remedy is installing `package` there.
+    /// A loaded library reports a version outside the range this crate supports: older than the
+    /// release its generated bindings or behaviour require, or newer than the ABI series whose
+    /// record layouts this crate understands. The library is opened by its soname from the
+    /// loader's default search path, so the remedy is installing `package` there.
     #[error(
-        "{library} is {found}, older than the {required} this build requires; install {package}"
+        "{library} is {found}, incompatible with the {required} this build requires; install {package}"
     )]
     Version {
         library: &'static str,
@@ -126,6 +126,11 @@ pub enum Error {
     /// Deferred releases failed since the previous [`crate::reclaim::flush`].
     #[error("{failed} deferred CUDA releases failed; first failure: {first}")]
     Reclaim { failed: usize, first: Box<Error> },
+
+    /// The background `cuda-reclaim` thread exited or panicked before
+    /// completing a [`crate::reclaim::flush`].
+    #[error("the cuda-reclaim background thread exited unexpectedly")]
+    ReclaimThreadExited,
 
     /// `atexit` refused the handler of
     /// `PrimaryContext::reset_all_at_exit`.

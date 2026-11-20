@@ -34,8 +34,6 @@ use std::ops::Range;
 
 use tensor::{DType, Device, Tensor};
 
-use crate::capability::Splice;
-
 use crate::error::{Error, Result};
 
 /// One axis of `length` samples split into overlapping tiles of `tile` samples with at least
@@ -340,74 +338,6 @@ pub fn stitch_tiles(
     Ok(Tensor::cat(&strips, strips[0].rank() - 2)?)
 }
 
-/// The temporal clips a long video is decoded in, as a family's frame rule states them: each
-/// clip decodes a window of latent frames, keeps a body, and leaves an overlap tail its
-/// successor fades its first frames against.
-///
-/// A timeline of `n` clips is `body · n + overlap` frames. Clip `k` reads `window()` latent
-/// frames from `k · advance`, decodes them to `window() · temporal` frames of which the leading
-/// surplus over `native()` is cropped, keeps its first `body` frames, skips `padding`, and its
-/// last `overlap` frames are the tail; the last clip keeps its tail.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct TemporalClips {
-    /// Frames a clip keeps before its tail.
-    pub body: u32,
-    /// Frames between the body and the tail that no clip keeps.
-    pub padding: u32,
-    /// Frames of a clip's tail, which its successor fades its first frames against.
-    pub overlap: u32,
-    /// Decoded frames per latent frame.
-    pub temporal: u32,
-    /// Latent frames between one clip's window and the next's.
-    pub advance: u32,
-}
-
-impl TemporalClips {
-    /// The frames of a clip's own decode after the crop: body, padding and tail.
-    pub const fn native(&self) -> u32 {
-        self.body + self.padding + self.overlap
-    }
-
-    /// The latent frames a clip's window reads: `ceil(native / temporal)`.
-    pub fn window(&self) -> u32 {
-        self.native().div_ceil(self.temporal.max(1))
-    }
-
-    /// The first latent frame of clip `clip`'s window.
-    pub const fn start(&self, clip: u32) -> u32 {
-        clip * self.advance
-    }
-
-    /// The frames of a clip's decode its tail occupies.
-    pub const fn tail(&self) -> Range<u32> {
-        self.body + self.padding..self.native()
-    }
-
-    /// The splices a timeline of `count` clips is written in: clip `i` writes from frame
-    /// `body · i`, every clip but the first fades `overlap` frames against its predecessor, and
-    /// the last keeps its tail.
-    ///
-    /// # Errors
-    ///
-    /// A timeline of no clip.
-    pub fn splices(&self, count: u32) -> Result<Vec<Splice>> {
-        if count == 0 {
-            return Err(Error::shape(
-                "TemporalClips",
-                "a timeline holds at least one clip".to_owned(),
-            ));
-        }
-
-        Ok((0..count)
-            .map(|index| Splice {
-                keep: self.body + if index + 1 == count { self.overlap } else { 0 },
-                overlap: if index == 0 { 0 } else { self.overlap },
-                first: index * self.body,
-            })
-            .collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,43 +372,5 @@ mod tests {
         assert_eq!(tiles, [0..512, 384..896, 800..1312]);
         assert_eq!(tiles[0].end - tiles[1].start, 128);
         assert_eq!(tiles[1].end - tiles[2].start, 96);
-    }
-
-    #[test]
-    fn a_timeline_is_body_clips_and_one_kept_tail() {
-        let clips = TemporalClips {
-            body: 96,
-            padding: 9,
-            overlap: 16,
-            temporal: 4,
-            advance: 24,
-        };
-        assert_eq!(clips.native(), 121);
-        assert_eq!(clips.window(), 31);
-        assert_eq!(clips.start(2), 48);
-        assert_eq!(clips.tail(), 105..121);
-
-        let splices = clips.splices(3).unwrap();
-        assert_eq!(
-            splices,
-            [
-                Splice {
-                    keep: 96,
-                    overlap: 0,
-                    first: 0
-                },
-                Splice {
-                    keep: 96,
-                    overlap: 16,
-                    first: 96
-                },
-                Splice {
-                    keep: 112,
-                    overlap: 16,
-                    first: 192
-                },
-            ]
-        );
-        assert!(clips.splices(0).is_err());
     }
 }

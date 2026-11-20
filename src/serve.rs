@@ -21,6 +21,7 @@
 //! A daemon that executes its next image runs it as `serve --exec FD` (`daemon::exec`), which
 //! goes on with the deployment the handoff at that descriptor states.
 
+use std::future::Future;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
@@ -29,6 +30,7 @@ use anyhow::{Context as _, Result};
 use daemon::connections::command::{Report, Submit};
 use daemon::package::Package;
 use daemon::package::revision::{Record, Status};
+use tokio_util::sync::CancellationToken;
 
 use crate::cli::{LogLevels, ServeArgs};
 use service::logging;
@@ -36,13 +38,9 @@ use service::logging;
 /// Runs the `serve` command with `args`, logging under `log`.
 pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
     if let Some(descriptor) = args.exec {
-        logging::init("Daemon", &log.serving(), logging::Output::Stdout);
-        let runtime = crate::runtime()?;
-        runtime.block_on(async move {
-            Box::pin(daemon::exec::resume(descriptor, crate::shutdown_signal())).await
-        })?;
-        return Ok(ExitCode::SUCCESS);
+        return run_daemon(log, |shutdown| daemon::exec::resume(descriptor, shutdown));
     }
+
     let address = args
         .address
         .context("`serve` takes the address of the package")?;
@@ -52,8 +50,8 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
         return update(stream, &package);
     }
 
-    logging::init("Daemon", &log.serving(), logging::Output::Stdout);
-    let runtime = crate::runtime()?;
+    // Inherit the readiness descriptor before `run_daemon` starts the multi-threaded Tokio
+    // runtime, so `FD_CLOEXEC` is set while this process is still single-threaded.
     let ready = args
         .ready_fd
         // SAFETY: the caller passed this descriptor for the readiness record; nothing else in this
@@ -62,15 +60,20 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
         .transpose()
         .context("taking the readiness descriptor")?;
     let deployment = package.name.clone();
-    runtime.block_on(async move {
-        Box::pin(daemon::serve(
-            package,
-            deployment,
-            ready,
-            crate::shutdown_signal(),
-        ))
-        .await
-    })?;
+    run_daemon(log, |shutdown| {
+        daemon::serve(package, deployment, ready, shutdown)
+    })
+}
+
+/// Initializes daemon logging, builds the Tokio runtime, and drives `serve` with the process's
+/// shutdown signal until completion.
+fn run_daemon<F>(log: &LogLevels, serve: impl FnOnce(CancellationToken) -> F) -> Result<ExitCode>
+where
+    F: Future<Output = Result<()>>,
+{
+    logging::init("Daemon", &log.serving(), logging::Output::Stdout);
+    let runtime = crate::runtime()?;
+    runtime.block_on(async move { Box::pin(serve(crate::shutdown_signal())).await })?;
     Ok(ExitCode::SUCCESS)
 }
 

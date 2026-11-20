@@ -5,6 +5,7 @@
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::time::{
@@ -105,7 +106,22 @@ const POLL_SLEEP_INITIAL: Duration = Duration::from_micros(50);
 /// Upper bound on backoff sleeps in [`poll_until`].
 const POLL_SLEEP_MAX: Duration = Duration::from_millis(1);
 
-/// Waits until `expected`, then polls `poll` until it returns `Ok(true)` or fails.
+/// Maximum sleep slice before rechecking cancellation during the pre-`expected` wait.
+const POLL_CANCEL_SLICE: Duration = Duration::from_millis(5);
+
+/// Why [`poll_until`] returned without observing completion.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PollError<E> {
+    /// The underlying poll callback failed.
+    Inner(E),
+    /// `deadline` passed before `poll` reported completion.
+    TimedOut,
+    /// The caller's cancellation flag became set.
+    Cancelled,
+}
+
+/// Waits until `expected` (bounded by `deadline`), then polls `poll` until it returns `Ok(true)`,
+/// fails, hits `deadline`, or observes `cancelled`.
 ///
 /// For backends whose C API exposes no blocking wait or readable descriptor (NIXL, Mooncake
 /// Transfer Engine), polls briefly with `yield_now()` so completions arriving right after
@@ -114,44 +130,141 @@ const POLL_SLEEP_MAX: Duration = Duration::from_millis(1);
 ///
 /// # Errors
 ///
-/// Propagates the first error returned by `poll`.
+/// Returns [`PollError::Inner`] on the first error from `poll`, [`PollError::Cancelled`] when
+/// `cancelled` is set, or [`PollError::TimedOut`] when `deadline` elapses without completion.
 pub(crate) fn poll_until<E>(
     expected: Instant,
+    deadline: Instant,
+    cancelled: Option<&AtomicBool>,
     mut poll: impl FnMut() -> Result<bool, E>,
-) -> Result<(), E> {
-    let remaining = expected.saturating_duration_since(Instant::now());
-    if !remaining.is_zero() {
-        std::thread::sleep(remaining);
+) -> Result<(), PollError<E>> {
+    let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+
+    if is_cancelled() {
+        return Err(PollError::Cancelled);
+    }
+
+    // Never sleep past `deadline`, and wake periodically when cancellation can arrive.
+    let wake_at = expected.min(deadline);
+    loop {
+        let remaining = wake_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let step = if cancelled.is_some() {
+            remaining.min(POLL_CANCEL_SLICE)
+        } else {
+            remaining
+        };
+        std::thread::sleep(step);
+        if is_cancelled() {
+            return Err(PollError::Cancelled);
+        }
     }
 
     let started = Instant::now();
     let mut backoff = POLL_SLEEP_INITIAL;
-    while !poll()? {
+    loop {
+        if is_cancelled() {
+            return Err(PollError::Cancelled);
+        }
+        if poll().map_err(PollError::Inner)? {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(PollError::TimedOut);
+        }
+        let remaining = deadline.saturating_duration_since(now);
         if started.elapsed() < POLL_YIELD_WINDOW {
             std::thread::yield_now();
         } else {
-            std::thread::sleep(backoff);
+            std::thread::sleep(backoff.min(remaining));
             backoff = (backoff * 2).min(POLL_SLEEP_MAX);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
     fn poll_until_returns_once_ready_and_propagates_errors() {
         let mut polls = 0usize;
-        poll_until::<&str>(Instant::now(), || {
+        let now = Instant::now();
+        poll_until::<&str>(now, now + Duration::from_secs(1), None, || {
             polls += 1;
             Ok(polls >= 4)
         })
         .unwrap();
         assert_eq!(polls, 4);
 
-        let err = poll_until(Instant::now(), || Err("transport failed")).unwrap_err();
-        assert_eq!(err, "transport failed");
+        let now = Instant::now();
+        let err =
+            poll_until(now, now + Duration::from_secs(1), None, || Err("transport failed"))
+                .unwrap_err();
+        assert_eq!(err, PollError::Inner("transport failed"));
+    }
+
+    #[test]
+    fn poll_until_times_out_when_deadline_passes() {
+        let now = Instant::now();
+        let err = poll_until::<&str>(now, now + Duration::from_millis(15), None, || Ok(false))
+            .unwrap_err();
+        assert_eq!(err, PollError::TimedOut);
+        assert!(now.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn poll_until_observes_completion_at_deadline_even_when_expected_exceeds_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(5);
+        let expected = now + Duration::from_secs(60);
+        poll_until::<&str>(expected, deadline, None, || Ok(true)).unwrap();
+        assert!(now.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn poll_until_interrupts_pre_expected_sleep_and_active_poll_on_cancellation() {
+        // Cancellation during a long pre-expected sleep wakes promptly.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            flag.store(true, Ordering::Release);
+        });
+        let now = Instant::now();
+        let err = poll_until::<&str>(
+            now + Duration::from_secs(30),
+            now + Duration::from_secs(60),
+            Some(&cancelled),
+            || Ok(false),
+        )
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert_eq!(err, PollError::Cancelled);
+        assert!(now.elapsed() < Duration::from_secs(1));
+
+        // Cancellation during active polling exits promptly too.
+        let active_cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&active_cancelled);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            flag.store(true, Ordering::Release);
+        });
+        let now = Instant::now();
+        let err = poll_until::<&str>(
+            now,
+            now + Duration::from_secs(60),
+            Some(&active_cancelled),
+            || Ok(false),
+        )
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert_eq!(err, PollError::Cancelled);
+        assert!(now.elapsed() < Duration::from_secs(1));
     }
 }

@@ -2,10 +2,9 @@
 //!
 //! One executable runs every UniServe process, each as a command. The public
 //! commands are `serve` (a node's daemon, and on the leader the application),
-//! `compile` (a read-only module root built for a package ahead of serving), `stats` (the time
-//! series of the deployment a package names, read from its daemon) and
-//! `storage-server` (a deployment's Storage Server on a node, whose commands are
-//! its crate's own, `storage_server::command`). `engine` (a node's
+//! `stats` (the time series of the deployment a package names, read from its
+//! daemon) and `storage-server` (a deployment's Storage Server on a node, whose
+//! commands are its crate's own, `storage_server::command`). `engine` (a node's
 //! main process for one epoch, `engine::command`) is started by the daemon from
 //! its own image and hidden from the help. The binary's own options, its log
 //! levels, are global; each command declares its own. `serve` takes the address
@@ -64,12 +63,6 @@ pub(crate) enum Command {
     /// deployment's update: on trial while it runs, committed at its normal end, rolled back
     /// when it is interrupted.
     Serve(Box<ServeArgs>),
-    /// Build ROOT, a read-only module root for the package at ADDRESS: start its deployment on
-    /// this node as `serve` does, with ROOT as the compile cache's only root, and end it once it
-    /// serves. ROOT then holds every module the deployment's start loads and the toolchain
-    /// identity they were compiled with; a release ships it, and a deployment names it in
-    /// `compile_config.read_only_roots`.
-    Compile(Box<CompileArgs>),
     /// Print the time series of the deployment the package at ADDRESS names, read from its daemon
     /// on this node (the leader's): each metric's reading over the last `--last` seconds and in
     /// each interval of `--every` seconds, oldest first; every metric the deployment's probes
@@ -120,17 +113,6 @@ pub(crate) struct StatsArgs {
     /// The length of each interval printed, in seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = 10.0)]
     pub every: f64,
-}
-
-/// `uniserve compile`'s arguments.
-#[derive(Debug, Args)]
-pub(crate) struct CompileArgs {
-    /// The package, addressed as `serve` addresses it.
-    #[arg(value_name = "ADDRESS")]
-    pub address: String,
-    /// The module root to build: created when missing, extended when it holds modules.
-    #[arg(value_name = "ROOT")]
-    pub root: std::path::PathBuf,
 }
 
 #[cfg(test)]
@@ -194,13 +176,11 @@ mod tests {
                 ],
                 "storage-server",
             ),
-            (vec!["uniserve", "compile", "qwen3", "modules"], "compile"),
             (vec!["uniserve", "stats", "qwen3", "--last", "300"], "stats"),
         ] {
             let cli = Cli::try_parse_from(args).expect("parses");
             let name = match cli.command {
                 Command::Serve(_) => "serve",
-                Command::Compile(_) => "compile",
                 Command::Stats(_) => "stats",
                 Command::Engine(_) => "engine",
                 Command::StorageServer(_) => "storage-server",

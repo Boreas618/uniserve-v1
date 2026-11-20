@@ -124,16 +124,6 @@ pub(super) type NamedRun = (String, u32, u32);
 /// it (`storage::runtime::Group::parts`), and the part index.
 pub(super) type HostPart = (String, u32);
 
-/// A host copy the pool holds for a move of the KV program's ([`Pools::hold`]): its key and the
-/// units of the host region `region` that hold it, `count` from `first`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HeldCopy {
-    pub(super) key: Key,
-    pub(super) region: String,
-    pub(super) first: u32,
-    pub(super) count: u32,
-}
-
 /// Memories as a task names them: device memories and main processes'
 /// memories by name, and host parts.
 pub(super) type Memories = (Vec<String>, Vec<HostPart>);
@@ -1085,52 +1075,6 @@ impl Pools {
             hosted.watch.acted(deployment, || Input::Ended(task, ok));
             hosted.dirty = true;
         }
-    }
-
-    /// Holds the host copies of `keys` for `holder`, a move of the KV program's
-    /// ([`BufferPool::hold`]). Returns the copies held, by the name of their region, each with the
-    /// host parts that hold it: none for a copy of groups that state no host parts, which every
-    /// part of its region holds.
-    pub(super) fn hold(
-        &mut self,
-        deployment: &str,
-        holder: u64,
-        keys: &[Key],
-    ) -> Vec<(HeldCopy, Vec<HostPart>)> {
-        let Some(hosted) = self.deployments.get_mut(deployment) else {
-            return Vec::new();
-        };
-        hosted.dirty = true;
-        let held = hosted.pool.hold(holder, keys);
-        let input = || Input::Hold(holder, keys.to_vec());
-        hosted.watch.acted(deployment, input);
-
-        let pool = &hosted.pool;
-        let parts = |key: &Key| -> Vec<HostPart> {
-            let held = pool.held_on(key).into_iter();
-            held.map(|(host, part)| (host.to_owned(), part)).collect()
-        };
-        held.into_iter()
-            .map(|(key, (region, first, count))| {
-                let copy = HeldCopy {
-                    key,
-                    region: pool.region_name(region).to_owned(),
-                    first,
-                    count,
-                };
-                (copy, parts(&key))
-            })
-            .collect()
-    }
-
-    /// Ends the holds of `holder` in `deployment`'s pool ([`BufferPool::release_holds`]).
-    pub(super) fn release_holds(&mut self, deployment: &str, holder: u64) {
-        let Some(hosted) = self.deployments.get_mut(deployment) else {
-            return;
-        };
-        hosted.dirty |= hosted.pool.release_holds(holder);
-        let input = || Input::ReleaseHolds(holder);
-        hosted.watch.acted(deployment, input);
     }
 
     /// The peer's connection closed: its borrows in every pool end.

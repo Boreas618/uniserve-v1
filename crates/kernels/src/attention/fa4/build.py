@@ -9,6 +9,8 @@ the module, and the source's tuning data states the forward pass's
 configuration (:mod:`fa4`).
 """
 
+import json
+
 import cutlass
 import fa4
 from uniserve_compile import cute_dsl as driver
@@ -24,9 +26,47 @@ ENTRY = "entry.cpp"
 OPERAND_ALIGN = 16
 OFFSETS_ALIGN = 4
 
+#: Positional launch ABI matching ``uniserve_dense_attention_call``
+#: (``uniserve_dense_attention.h``).
+METADATA = {
+    "name": "uniserve_launch",
+    "signature": {
+        "out": "*u8",
+        "query": "*u8",
+        "key": "*u8",
+        "value": "*u8",
+        "cu_seq_lens_q": "*i32",
+        "cu_seq_lens_k": "*i32",
+        "batch": "i64",
+        "q_tokens": "i64",
+        "kv_tokens": "i64",
+        "max_q_len": "i64",
+        "q_heads": "i64",
+        "kv_heads": "i64",
+        "head_dim": "i64",
+        "q_stride_tokens": "i64",
+        "q_stride_heads": "i64",
+        "kv_stride_tokens": "i64",
+        "kv_stride_heads": "i64",
+        "o_stride_tokens": "i64",
+        "o_stride_heads": "i64",
+        "scale": "fp64",
+        "window_left": "i64=-1",
+        "causal": "i64",
+        "dtype_query": "i64",
+        "dtype_key_value": "i64",
+        "dtype_output": "i64",
+    },
+    "error_bytes": 512,
+}
+
 
 def spec(request):
     """The compilation of one set of the kernel's constants."""
+    request.output.mkdir(parents=True, exist_ok=True)
+    (request.output / "metadata.json").write_text(
+        json.dumps(METADATA, indent=2)
+    )
     element = fa4.DTYPES[request.field("dtype")]
     # The query, key, value and output are packed `[tokens, heads, head_dim]`
     # with the head width contiguous; the offset tables are `[batch + 1]`.

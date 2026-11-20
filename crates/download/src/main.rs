@@ -1,33 +1,81 @@
-//! `uniserve-download`: dedicated subprocess backend for Hugging Face Hub downloads and
-//! SSRF-checked HTTP fetches.
+//! `uniserve-download`: dedicated subprocess backend for checkpoint resolution and downloads.
 //!
-//! Reads one JSON [`download::Request`] per line on stdin and writes one JSON
-//! [`download::Response`] per line on stdout.
+//! Communicates with its supervisor over an inherited Unix `socketpair` (`--channel FD`) carrying
+//! MessagePack-encoded [`download::Request`] and [`download::Response`] frames via
+//! [`service::Connection`], supervised by a lifeline pipe (`--lifeline FD`) and
+//! [`service::exit_reason`].
 
-use std::io::{self, BufRead as _, Write as _};
+use std::os::fd::{AsFd as _, RawFd};
+use std::os::unix::net::UnixStream;
+use std::process::ExitCode;
 
-use download::protocol::{Request, Response, dispatch};
+use anyhow::Context as _;
+use clap::Parser as _;
+use download::protocol::{Service, follow_lifeline, take_inherited_fd};
+use service::{Connection, exit_reason, logging};
+use tracing::level_filters::LevelFilter;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+#[derive(Debug, clap::Parser)]
+#[command(name = "uniserve-download")]
+struct Args {
+    /// Inherited Unix socketpair descriptor carrying MessagePack frames (`service::Connection`).
+    #[arg(long, value_name = "FD")]
+    channel: RawFd,
+    /// Optional inherited read end of the supervisor's lifeline pipe (`--lifeline`).
+    #[arg(long, value_name = "FD")]
+    lifeline: Option<RawFd>,
+    /// Log level forwarded by the supervisor (`--log-level`).
+    #[arg(long, value_name = "LEVEL")]
+    log_level: Option<LevelFilter>,
+}
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+fn main() -> ExitCode {
+    // Take the exit-reason descriptor before starting any threads or Tokio runtime.
+    exit_reason::take();
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            exit_reason::state(&format!("{error:#}"));
+            eprintln!("uniserve-download: {error:#}");
+            ExitCode::FAILURE
         }
-        let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => dispatch(request).await,
-            Err(error) => Response::Error {
-                message: format!("invalid request JSON: {error}"),
-            },
-        };
-        serde_json::to_writer(&mut out, &response)?;
-        out.write_all(b"\n")?;
-        out.flush()?;
     }
-    Ok(())
+}
+
+fn run() -> anyhow::Result<()> {
+    let args = Args::try_parse().context("parsing uniserve-download arguments")?;
+    let channel = take_inherited_fd(args.channel)
+        .with_context(|| format!("taking inherited channel descriptor {}", args.channel))?;
+    let lifeline = args
+        .lifeline
+        .map(|fd| {
+            take_inherited_fd(fd)
+                .with_context(|| format!("taking inherited lifeline descriptor {fd}"))
+        })
+        .transpose()?;
+
+    if let Some(lifeline) = lifeline {
+        follow_lifeline(lifeline).context("starting lifeline watcher")?;
+    }
+
+    logging::init(
+        "Download",
+        &logging::Levels::new(args.log_level),
+        logging::Output::Stderr,
+    );
+    // Install after logging::init so panics both log and populate the supervisor's exit reason.
+    exit_reason::report_panics();
+
+    let (stop_fd, _stop_flag) =
+        service::stop_signals().context("installing stop signal handlers")?;
+    let connection = Connection::new(UnixStream::from(channel))
+        .context("initializing download socket connection")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building Tokio runtime")?;
+
+    Service::new()
+        .serve(connection, Some(stop_fd.as_fd()), &runtime)
+        .context("serving download requests")
 }

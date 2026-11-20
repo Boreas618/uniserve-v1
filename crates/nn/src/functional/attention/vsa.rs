@@ -28,20 +28,14 @@
 use std::ops::Range;
 
 use ops::vsa::{
-    AddGatedTilesArgs, BLOCK_ROWS, ComposeGatedRowsArgs, CompressPooledArgs, MAX_MEMBERS,
-    PrepareTilesArgs, ScoresArgs, SelectTilesArgs, VsaAddGatedTiles, VsaComposeGatedRows,
-    VsaCompressPooled, VsaPrepareTiles, VsaScores, VsaSelectTiles, VsaZeroPadding, ZeroPaddingArgs,
+    AddGatedTilesArgs, ComposeGatedRowsArgs, CompressPooledArgs, MAX_MEMBERS, PrepareTilesArgs,
+    ScoresArgs, SelectTilesArgs, VsaAddGatedTiles, VsaComposeGatedRows, VsaCompressPooled,
+    VsaPrepareTiles, VsaScores, VsaSelectTiles, VsaZeroPadding, ZeroPaddingArgs,
 };
 use tensor::{D, DType, Device, Tensor};
 
 use crate::error::{Error, Result};
 use crate::functional::common::{Fused, compute};
-
-/// The rows one program of a VSA kernel handles: a tile is whole blocks of them, and on the
-/// device so are each member's rows and the row interval of [`vsa_compose_gated_rows`], so that
-/// a block lies within one tile. A sequence split that returns its rows through the composition
-/// lays out whole blocks for every member.
-pub const VSA_BLOCK_ROWS: u32 = BLOCK_ROWS;
 
 /// The `[rows, heads, width]` extents of tile rows, with their tile count.
 fn tile_rows_of(

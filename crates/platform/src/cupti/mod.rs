@@ -56,6 +56,16 @@ const LIBCUPTI: &str = "libcupti.so.13";
 /// 1,000-kernel graph with its timestamps.
 pub const MINIMUM_VERSION: u32 = 130_401;
 
+/// The newest `CUPTI_API_VERSION` this build accepts: the CUDA 13 ABI series
+/// (`13xxxx`, below CUDA 14.0 at `140000`).
+///
+/// [`activity`] reads fixed-offset prefix fields from CUPTI activity records
+/// (`CUpti_ActivityKernel*`, `CUpti_ActivityMemcpy*`, `CUpti_ActivityMemset*`,
+/// `CUpti_ActivityGraphTrace2`), which remain ABI-compatible within major
+/// version 13 (`libcupti.so.13`). Rejecting newer major versions prevents
+/// silently misinterpreting incompatible future record layouts.
+pub const MAXIMUM_VERSION: u32 = 139_999;
+
 /// What a refused CUPTI is told to install.
 const CUPTI_PACKAGE: &str = "CUPTI 13.4.92 or later (NVIDIA's cuda-cupti package of CUDA 13)";
 
@@ -104,6 +114,7 @@ macro_rules! cupti_table {
 cupti_table! {
     api {
         subscribe = "cuptiSubscribe": fn(*mut *mut c_void, Callback, *mut c_void);
+        unsubscribe = "cuptiUnsubscribe": fn(*mut c_void);
         enable_callback = "cuptiEnableCallback": fn(u32, *mut c_void, u32, u32);
         register_buffers = "cuptiActivityRegisterCallbacks": fn(BufferRequested, BufferCompleted);
         activity_enable = "cuptiActivityEnable": fn(u32);
@@ -148,16 +159,16 @@ pub(crate) fn cupti() -> Result<&'static Cupti> {
         .map_err(Clone::clone)
 }
 
-/// Refuses a CUPTI whose `CUPTI_API_VERSION` is older than
-/// [`MINIMUM_VERSION`].
+/// Refuses a CUPTI whose `CUPTI_API_VERSION` lies outside the supported CUDA 13
+/// ABI range [`MINIMUM_VERSION`]..=[`MAXIMUM_VERSION`].
 fn require_version(version: u32) -> Result<()> {
-    if version >= MINIMUM_VERSION {
+    if (MINIMUM_VERSION..=MAXIMUM_VERSION).contains(&version) {
         return Ok(());
     }
     Err(Error::Version {
         library: LIBCUPTI,
         found: format!("CUPTI API version {version}"),
-        required: format!("CUPTI API version {MINIMUM_VERSION}"),
+        required: format!("CUPTI API version {MINIMUM_VERSION}..={MAXIMUM_VERSION}"),
         package: CUPTI_PACKAGE,
     })
 }
@@ -248,28 +259,33 @@ pub(crate) mod tests {
     /// CUPTI is process-wide: its device tests run one at a time.
     pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
-    /// A CUPTI older than the minimum — CUDA 13.0's own, which faults the
-    /// graph replays it records — is refused by name with the package to
-    /// install; the minimum and later releases are accepted.
+    /// A CUPTI outside `[MINIMUM_VERSION, MAXIMUM_VERSION]` — either older
+    /// CUDA 13.0 releases that fault graph replays or incompatible future major
+    /// ABI versions (`>= 140000`) — is refused by name with the package to
+    /// install; releases within the CUDA 13 ABI range are accepted.
     #[test]
-    fn a_cupti_older_than_the_minimum_is_refused() {
+    fn a_cupti_outside_the_supported_version_range_is_refused() {
         assert!(super::require_version(super::MINIMUM_VERSION).is_ok());
+        assert!(super::require_version(super::MAXIMUM_VERSION).is_ok());
 
-        let error = super::require_version(130_000).expect_err("CUDA 13.0's CUPTI is refused");
-        let text = error.to_string();
-        assert!(
-            matches!(
-                error,
-                crate::Error::Version {
-                    library: super::LIBCUPTI,
-                    ..
-                }
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("130000") && text.contains(super::CUPTI_PACKAGE),
-            "{text}"
-        );
+        for bad in [130_000, super::MAXIMUM_VERSION + 1] {
+            let error = super::require_version(bad)
+                .expect_err("CUPTI outside supported ABI range must be refused");
+            let text = error.to_string();
+            assert!(
+                matches!(
+                    error,
+                    crate::Error::Version {
+                        library: super::LIBCUPTI,
+                        ..
+                    }
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains(&bad.to_string()) && text.contains(super::CUPTI_PACKAGE),
+                "{text}"
+            );
+        }
     }
 }

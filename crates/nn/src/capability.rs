@@ -34,15 +34,11 @@
 //! cache slot, a padding row's request slot), that row holds [`NO_SLOT`]. Rotary positions are
 //! coordinates, not indices, and are `I32`.
 
-use proto::video::Layout;
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
 
-pub use proto::video::{
-    AudioFormat, Clip, ConditionPiece, ConditionShape, EncoderLayout, PixelNorm, Splice, Step,
-    VideoRequest,
-};
+pub use proto::video::{PixelNorm, Step};
 
 /// The entry of a slot column that addresses no slot: a padding token writes no cache row, and a
 /// padding row reads and writes no recurrent state.
@@ -496,34 +492,6 @@ impl ExpertExchange {
     }
 }
 
-/// The rows the tensor a request's packed prefix is gathered from holds, for a request of
-/// `layout`: the prompt's `text_rows` rows, then `condition_rows` condition rows, then one row of
-/// zeros that every generated and padding row of the packed sequence gathers.
-///
-/// Execution allocates and fills that tensor and the denoiser's packing addresses it. The text
-/// and condition rows are capacities a request fills from their start.
-pub const fn prefix_rows(layout: &Layout) -> u32 {
-    layout.text_rows + layout.condition_rows + 1
-}
-
-/// How a model's encoders read the media a request's conditions decode to.
-///
-/// The media reader decodes bytes into RGB frames and PCM, which are the media's own forms.
-/// What an encoder reads is the model's arithmetic: the normalization of its pixels, its vision
-/// tower's patch rows, the channels and padding of a track. The model declares that layout here
-/// and execution performs the conversions on its host threads, so no model holds a thread or a
-/// media byte format.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct MediaFormat {
-    /// The normalization of a condition's pixels, which a condition piece's pixels hold as
-    /// `[3, frames, height, width]` FP32, each byte `(byte / 255 - mean) / std`.
-    pub pixels: PixelNorm,
-    /// The patch rows a vision block presents to the text encoder.
-    pub patches: PatchFormat,
-    /// How the audio encoder reads a condition's track.
-    pub audio: AudioFormat,
-}
-
 /// The patch rows of a vision tower, as the processor lays them out.
 ///
 /// Each row is one channel-major tubelet of `channels × temporal × side × side` values; rows run
@@ -564,7 +532,6 @@ impl PatchFormat {
 
 #[cfg(test)]
 mod tests {
-    use proto::video::LatentShape;
     use tensor::{DType, Device, Tensor};
 
     use super::*;
@@ -652,24 +619,5 @@ mod tests {
         let mut empty = batch(4);
         empty.num_tokens = 0;
         assert!(empty.check().is_err());
-    }
-
-    #[test]
-    fn a_packed_prefix_holds_the_text_the_conditions_and_one_row_of_zeros() {
-        let latent = LatentShape {
-            channels: 16,
-            frames: 13,
-            height: 24,
-            width: 40,
-        };
-        let layout = Layout {
-            video: latent,
-            audio: None,
-            text_rows: 512,
-            condition_rows: 6144,
-            condition_elements: 0,
-        };
-
-        assert_eq!(prefix_rows(&layout), 512 + 6144 + 1);
     }
 }

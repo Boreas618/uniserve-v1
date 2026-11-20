@@ -16,14 +16,33 @@ use super::{Error, Result};
 /// random source.
 pub(crate) fn agent_name() -> std::io::Result<String> {
     let mut identity = [0_u8; 16];
-    let filled = rustix::rand::getrandom(&mut identity, rustix::rand::GetRandomFlags::empty())?;
-    if filled != identity.len() {
-        return Err(std::io::Error::other(
-            "the kernel gave fewer random bytes than asked",
-        ));
-    }
+    fill_random(&mut identity, |buffer| {
+        rustix::rand::getrandom(buffer, rustix::rand::GetRandomFlags::empty())
+    })?;
     let hex: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(format!("uniserve-transfer-{hex}"))
+}
+
+/// Fills all of `target` from `read`, retrying `EINTR` and short reads.
+fn fill_random(
+    target: &mut [u8],
+    mut read: impl FnMut(&mut [u8]) -> std::result::Result<usize, rustix::io::Errno>,
+) -> std::io::Result<()> {
+    let mut offset = 0;
+    while offset < target.len() {
+        match read(&mut target[offset..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the kernel returned zero random bytes",
+                ));
+            }
+            Ok(filled) => offset += filled,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 /// A region registered with an agent's backend. Dropping it deregisters
@@ -184,6 +203,11 @@ impl Agent {
         check("creating an agent", unsafe {
             (api.create_agent)(c_name.as_ptr(), &mut agent)
         })?;
+        if agent.is_null() {
+            return Err(Error::NixlArgument(
+                "NIXL created an agent with a null handle".to_owned(),
+            ));
+        }
 
         // The plugin's default parameters (one worker, and peer error handling, under which a
         // peer's failure fails the transfers with it rather than this process), with the
@@ -222,6 +246,20 @@ impl Agent {
         check("reading the UCX plugin's parameters", unsafe {
             (api.get_plugin_params)(agent, UCX.as_ptr(), &mut storages, &mut parameters)
         })?;
+        if storages.is_null() || parameters.is_null() {
+            // SAFETY: destroy whichever handle NIXL allocated before returning an error.
+            unsafe {
+                if !storages.is_null() {
+                    (api.destroy_mem_list)(storages);
+                }
+                if !parameters.is_null() {
+                    (api.destroy_params)(parameters);
+                }
+            }
+            return Err(Error::NixlArgument(
+                "NIXL returned a null parameter handle for the UCX plugin".to_owned(),
+            ));
+        }
         // SAFETY: the parameters read above and two NUL-terminated strings,
         // which the call copies.
         let configured = check("configuring the UCX backend", unsafe {
@@ -243,7 +281,13 @@ impl Agent {
             (api.destroy_mem_list)(storages);
             (api.destroy_params)(parameters);
         }
-        created.map(|()| backend)
+        created?;
+        if backend.is_null() {
+            return Err(Error::NixlArgument(
+                "NIXL created a UCX backend with a null handle".to_owned(),
+            ));
+        }
+        Ok(backend)
     }
 
     /// Registers `region` with the UCX backend for `access`, so that this
@@ -303,11 +347,24 @@ impl Agent {
         check("exporting agent metadata", unsafe {
             (self.shared.api.get_local_md)(state.agent, &mut data, &mut len)
         })?;
-        // SAFETY: the buffer written above, `len` bytes long, freed once
-        // copied.
-        let metadata = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec();
-        // SAFETY: the C API allocated the buffer with `malloc`.
+        if data.is_null() {
+            return Err(Error::NixlArgument(
+                "NIXL exported agent metadata with a null buffer pointer".to_owned(),
+            ));
+        }
+        let metadata = if len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: `data` is non-null and holds `len` bytes written by NIXL.
+            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec()
+        };
+        // SAFETY: `data` is non-null and allocated by the C API with `malloc`.
         unsafe { capi::free(data) };
+        if metadata.is_empty() {
+            return Err(Error::NixlArgument(
+                "NIXL exported empty agent metadata".to_owned(),
+            ));
+        }
         state.cached_metadata = Some(metadata.clone());
         Ok(metadata)
     }
@@ -336,7 +393,12 @@ impl Agent {
                 &mut name,
             )
         })?;
-        // SAFETY: the name written above, NUL-terminated, freed once copied.
+        if name.is_null() {
+            return Err(Error::NixlArgument(
+                "NIXL loaded peer metadata with a null peer name pointer".to_owned(),
+            ));
+        }
+        // SAFETY: `name` is non-null and NUL-terminated, freed once copied.
         let peer = unsafe { CStr::from_ptr(name) }
             .to_string_lossy()
             .into_owned();
@@ -453,6 +515,11 @@ impl Agent {
                 ptr::null_mut(),
             )
         })?;
+        if request.is_null() {
+            return Err(Error::NixlArgument(
+                "NIXL created a transfer request with a null handle".to_owned(),
+            ));
+        }
         // From here the request is released when the transfer drops.
         let mut transfer = Transfer {
             shared: Arc::clone(&self.shared),
@@ -514,6 +581,11 @@ impl Shared {
         check("creating a registration list", unsafe {
             (api.create_reg_dlist)(region.segment.kind(), &mut list)
         })?;
+        if list.is_null() {
+            return Err(Error::NixlArgument(
+                "NIXL created a registration list with a null handle".to_owned(),
+            ));
+        }
         // SAFETY: the list created above; a device address is a unified
         // address, which NIXL and UCX take as a pointer value and never
         // dereference on the host; the metadata is copied by the call.
@@ -589,6 +661,11 @@ impl Descriptors {
         check("creating a descriptor list", unsafe {
             (api.create_xfer_dlist)(kind, &mut list)
         })?;
+        if list.is_null() {
+            return Err(Error::NixlArgument(
+                "NIXL created a descriptor list with a null handle".to_owned(),
+            ));
+        }
         Ok(Self { api, list })
     }
 
@@ -658,7 +735,8 @@ impl Transfer {
 
     /// Waits until every byte of the transfer has arrived, as the host observes it: until
     /// `expected`, when the transfer's bytes are due at its path's rate, and then until its
-    /// status reports it complete.
+    /// status reports it complete, bounded by `timeout` past `expected` and interruptible via
+    /// `cancelled`.
     ///
     /// NIXL 1.5.1's C API offers no blocking wait for a transfer and no descriptor that becomes
     /// readable when one completes: its status call ([`Transfer::poll`]) is the only observation,
@@ -667,9 +745,22 @@ impl Transfer {
     ///
     /// # Errors
     ///
-    /// As [`Transfer::poll`].
-    pub(crate) fn wait(mut self, expected: std::time::Instant) -> Result<()> {
-        crate::timer::poll_until(expected, || self.poll())
+    /// Returns an error from [`Transfer::poll`], [`Error::TransferTimeout`], or
+    /// [`Error::TransferCancelled`].
+    pub(crate) fn wait(
+        mut self,
+        expected: std::time::Instant,
+        timeout: std::time::Duration,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now().max(expected) + timeout;
+        crate::timer::poll_until(expected, deadline, cancelled, || self.poll()).map_err(|err| {
+            match err {
+                crate::timer::PollError::Inner(error) => error,
+                crate::timer::PollError::TimedOut => Error::TransferTimeout { timeout },
+                crate::timer::PollError::Cancelled => Error::TransferCancelled,
+            }
+        })
     }
 }
 
@@ -682,5 +773,48 @@ impl Drop for Transfer {
             (self.shared.api.release_xfer_req)(state.agent, self.request);
             (self.shared.api.destroy_xfer_req)(self.request);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_random_handles_short_reads_and_eintr() {
+        let mut target = [0u8; 16];
+        let mut step = 0usize;
+        fill_random(&mut target, |buf| {
+            step += 1;
+            match step {
+                1 => {
+                    buf[..3].copy_from_slice(&[1, 2, 3]);
+                    Ok(3)
+                }
+                2 => Err(rustix::io::Errno::INTR),
+                3 => {
+                    buf[..5].copy_from_slice(&[4, 5, 6, 7, 8]);
+                    Ok(5)
+                }
+                _ => {
+                    for (idx, slot) in buf.iter_mut().enumerate() {
+                        *slot = (idx + 9) as u8;
+                    }
+                    Ok(buf.len())
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            target,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+    }
+
+    #[test]
+    fn fill_random_rejects_zero_byte_eof() {
+        let mut target = [0u8; 8];
+        let err = fill_random(&mut target, |_| Ok(0)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

@@ -10,8 +10,31 @@ every combine. The sources come from the FlashInfer distribution the compile
 environment locks: the kernel is NVIDIA's.
 """
 
+import json
+
 from uniserve_compile import trtllm
 
 
 def compile(request):
     trtllm.build(request, trtllm.COMBINE, "entry.cpp")
+    metadata = {
+        "name": "uniserve_launch",
+        "signature": {
+            "routes": "*u8",
+            "out": "*u8",
+            "expanded_to_permuted": "*i32",
+            "scales": "*u8",
+            "tokens": "i64",
+            "top": "i64",
+            "hidden": "i64",
+            "routes_rows": "i64",
+            "input_dtype": "i64",
+            "scales_dtype": "i64",
+            "output_dtype": "i64",
+            "expanded": "i64",
+        },
+        "error_bytes": 512,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )
