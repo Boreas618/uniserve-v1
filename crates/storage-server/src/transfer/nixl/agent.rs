@@ -662,18 +662,14 @@ impl Transfer {
     ///
     /// NIXL 1.5.1's C API offers no blocking wait for a transfer and no descriptor that becomes
     /// readable when one completes: its status call ([`Transfer::poll`]) is the only observation,
-    /// so the wait polls it, yielding the processor between calls, from the moment the bytes are
-    /// due.
+    /// so the wait polls with bounded exponential backoff (`crate::timer::poll_until`) from the
+    /// moment the bytes are due.
     ///
     /// # Errors
     ///
     /// As [`Transfer::poll`].
     pub(crate) fn wait(mut self, expected: std::time::Instant) -> Result<()> {
-        std::thread::sleep(expected.saturating_duration_since(std::time::Instant::now()));
-        while !self.poll()? {
-            std::thread::yield_now();
-        }
-        Ok(())
+        crate::timer::poll_until(expected, || self.poll())
     }
 }
 

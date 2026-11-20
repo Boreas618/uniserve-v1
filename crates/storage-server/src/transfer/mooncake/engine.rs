@@ -390,33 +390,30 @@ impl Batch {
     ///
     /// The C API offers no blocking wait and no descriptor that becomes readable when a batch
     /// completes: its status call ([`Batch::poll`]) is the only observation, so the wait polls
-    /// it, yielding the processor between calls, from the moment the bytes are due.
+    /// with bounded exponential backoff (`crate::timer::poll_until`) from the moment the bytes
+    /// are due.
     ///
     /// # Errors
     ///
     /// As [`Batch::poll`].
     pub(crate) fn wait(mut self, expected: Instant) -> Result<()> {
-        std::thread::sleep(expected.saturating_duration_since(Instant::now()));
-        while !self.poll()? {
-            std::thread::yield_now();
-        }
-        Ok(())
+        crate::timer::poll_until(expected, || self.poll())
     }
 }
 
 impl Drop for Batch {
     fn drop(&mut self) {
         let api = self.shared.api;
-        loop {
+        let _ = crate::timer::poll_until(Instant::now(), || -> std::result::Result<bool, ()> {
             // SAFETY: a live engine and a batch it allocated.
             let code = unsafe { (api.free_batch)(self.shared.handle, self.id) };
             if code != capi::ERR_BATCH_BUSY || !self.submitted {
-                return;
+                return Ok(true);
             }
             // A transfer still runs: its status, read until it ends, is what marks it ended for
             // the engine's free. A failure ends the transfer as well.
             let _ = self.poll();
-            std::thread::yield_now();
-        }
+            Ok(false)
+        });
     }
 }
