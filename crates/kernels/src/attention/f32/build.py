@@ -13,6 +13,8 @@ The constants are the kernel's (`crates/kernels/src/attention/dense.rs`):
   (``UNISERVE_SEQUENCES``); a call without them attends one sequence.
 """
 
+import json
+
 from uniserve_compile import cuda
 from uniserve_compile.request import Request
 
@@ -33,3 +35,37 @@ def compile(request: Request) -> None:
     )
     # The two products are cuBLASLt's.
     cuda.native(request, [unit], libraries=["cublasLt"])
+    metadata = {
+        "name": "uniserve_launch",
+        "signature": {
+            "out": "*u8",
+            "query": "*u8",
+            "key": "*u8",
+            "value": "*u8",
+            "cu_seq_lens_q": "*i32",
+            "cu_seq_lens_k": "*i32",
+            "batch": "i64",
+            "q_tokens": "i64",
+            "kv_tokens": "i64",
+            "max_q_len": "i64",
+            "q_heads": "i64",
+            "kv_heads": "i64",
+            "head_dim": "i64",
+            "q_stride_tokens": "i64",
+            "q_stride_heads": "i64",
+            "kv_stride_tokens": "i64",
+            "kv_stride_heads": "i64",
+            "o_stride_tokens": "i64",
+            "o_stride_heads": "i64",
+            "scale": "fp64",
+            "window_left": "i64=-1",
+            "causal": "i64",
+            "dtype_query": "i64",
+            "dtype_key_value": "i64",
+            "dtype_output": "i64",
+        },
+        "error_bytes": 512,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

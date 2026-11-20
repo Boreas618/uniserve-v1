@@ -45,21 +45,13 @@ pub(super) enum Owner {
     /// A head of another host, which receives the results under the
     /// connector task's number.
     Client(ClientId),
-    /// A move of a deployment's KV program ([`crate::programs`]): the
-    /// pages of host copies its pool holds for `holder` until every task of
-    /// the move ended.
-    Program { holder: u64 },
 }
 
 /// The tasks of a connector that disconnected before its process exited.
 pub(super) struct DisconnectedTasks {
     pub(super) pool: Vec<(u64, Option<u32>)>,
     pub(super) clients: Vec<(ClientId, u64, usize)>,
-    pub(super) programs: Vec<(u64, Vec<Key>)>,
 }
-
-/// Lost client tasks and program moves whose connector process has exited.
-pub(super) type SettledLost = (Vec<(ClientId, u64, usize)>, Vec<(u64, Vec<Key>)>);
 
 /// The connector process and its connection.
 pub(super) struct KvStorage {
@@ -74,10 +66,6 @@ pub(super) struct KvStorage {
     /// that connector's process, the head and the task's pages: each fails
     /// once the process has exited, since until then it may move pages.
     lost: Vec<(u32, ClientId, u64, usize)>,
-    /// The KV program's tasks a connector lost, each with that connector's
-    /// process, the move's holder and the task's pages: each ends once the
-    /// process has exited, since until then it may read the held copies.
-    lost_moves: Vec<(u32, u64, Vec<Key>)>,
 }
 
 impl KvStorage {
@@ -89,7 +77,6 @@ impl KvStorage {
             next: 1,
             offered: BTreeSet::new(),
             lost: Vec::new(),
-            lost_moves: Vec::new(),
         }
     }
 
@@ -212,7 +199,6 @@ impl KvStorage {
         let pid = self.process.pid();
         let mut pool = Vec::new();
         let mut clients = Vec::new();
-        let mut programs = Vec::new();
         for (id, task) in self.tasks.drain() {
             match (task.owner, pid) {
                 (Owner::Pool { number, .. }, _) => pool.push((number, pid)),
@@ -222,44 +208,20 @@ impl KvStorage {
                 (Owner::Client(client), None) => {
                     clients.push((client, id, task.pages.len()));
                 }
-                (Owner::Program { holder }, Some(pid)) => {
-                    let pages = task.pages.iter().map(|(key, _)| *key).collect();
-                    self.lost_moves.push((pid, holder, pages));
-                }
-                (Owner::Program { holder }, None) => {
-                    let pages = task.pages.iter().map(|(key, _)| *key).collect();
-                    programs.push((holder, pages));
-                }
             }
         }
-        DisconnectedTasks {
-            pool,
-            clients,
-            programs,
-        }
+        DisconnectedTasks { pool, clients }
     }
 
-    /// Takes lost client tasks and program moves whose connector process has since exited.
-    pub(super) fn take_settled_lost(&mut self) -> SettledLost {
+    /// Takes lost client tasks whose connector process has since exited.
+    pub(super) fn take_settled_lost(&mut self) -> Vec<(ClientId, u64, usize)> {
         let connector = self.process.pid();
         let (still, out): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lost)
             .into_iter()
             .partition(|(pid, ..)| connector == Some(*pid));
         self.lost = still;
-        let clients = out
-            .into_iter()
+        out.into_iter()
             .map(|(_, client, task, pages)| (client, task, pages))
-            .collect();
-
-        let (still, out): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lost_moves)
-            .into_iter()
-            .partition(|(pid, ..)| connector == Some(*pid));
-        self.lost_moves = still;
-        let programs = out
-            .into_iter()
-            .map(|(_, holder, pages)| (holder, pages))
-            .collect();
-
-        (clients, programs)
+            .collect()
     }
 }

@@ -91,7 +91,9 @@ pub(crate) enum Input {
     Publish(u64),
     RollBack(u64),
     /// A move of the KV program, by its holder number, holds host copies, or lets go of them.
+    #[allow(dead_code, reason = "decoded by buffer pool trace replay and tests")]
     Hold(u64, Vec<Key>),
+    #[allow(dead_code, reason = "decoded by buffer pool trace replay and tests")]
     ReleaseHolds(u64),
     /// A segment of a region, by the region's name, granted with its first
     /// unit and its units, or withdrawn; each with the pool's response, as

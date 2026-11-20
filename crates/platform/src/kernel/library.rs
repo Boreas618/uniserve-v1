@@ -3,17 +3,58 @@
 //!
 //! A [`Library`] is what the design calls a module (4.2): a compiled kernel
 //! package for one descriptor, loaded on its device. Its kernels are
-//! resolved with `cuLibraryGetKernel` and `cuKernelGetFunction`. The library
-//! unloads with `cuLibraryUnload` when its last owner drops it; an owner keeps
-//! it beside every [`Function`] it launches, and a captured graph that calls
-//! its kernels is rebound or destroyed first (design 7.3, release), because CUDA
-//! does not define a captured kernel's behaviour once its library is unloaded.
+//! resolved with `cuLibraryGetKernel` and `cuKernelGetFunction`. Each
+//! [`Function`] retains a shared reference to the loaded library, so
+//! `cuLibraryUnload` runs only when the [`Library`] and every [`Function`]
+//! resolved from it have been dropped; a captured graph that calls its
+//! kernels must still be rebound or destroyed first (design 7.3, release),
+//! because CUDA does not define a captured kernel's behaviour once its
+//! library is unloaded.
 
 use std::ffi::CString;
+use std::sync::Arc;
 
 use super::launch::Function;
 use crate::driver::{self, Handle};
 use crate::{Device, Error, Result, reclaim};
+
+/// Owning driver handle for a loaded `CUlibrary`, shared between a [`Library`]
+/// and every [`Function`] resolved from it so `CUfunction` handles never
+/// dangle after the [`Library`] wrapper drops.
+pub(crate) struct LoadedLibrary {
+    raw: Handle,
+    device: Device,
+}
+
+// SAFETY: a library handle is an immutable driver object usable from any
+// thread with its context; the retained context is thread-safe.
+unsafe impl Send for LoadedLibrary {}
+// SAFETY: as for Send above; shared references only pass the immutable handle
+// to driver calls.
+unsafe impl Sync for LoadedLibrary {}
+
+impl Drop for LoadedLibrary {
+    fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
+        let (device, raw) = (self.device.clone(), self.raw as usize);
+        // The release never blocks the dropping thread (see `reclaim`), and
+        // the owner guarantees no executable graph still calls these kernels.
+        reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
+            let driver = driver::driver()?;
+            let _context = device.enter()?;
+            driver.check(
+                // SAFETY: the library is owned and unloaded once.
+                unsafe { (driver.library_unload)(raw as Handle) },
+                "cuLibraryUnload",
+            )
+        });
+    }
+}
 
 /// A module of one device loaded as a library (`CUlibrary`).
 ///
@@ -22,16 +63,8 @@ use crate::{Device, Error, Result, reclaim};
 /// device. Loading retains the device's primary context, which every kernel
 /// of the library is resolved in.
 pub struct Library {
-    raw: Handle,
-    device: Device,
+    loaded: Arc<LoadedLibrary>,
 }
-
-// SAFETY: a library handle is an immutable driver object usable from any
-// thread with its context; the retained context is thread-safe.
-unsafe impl Send for Library {}
-// SAFETY: as for Send above; shared references only pass the immutable handle
-// to driver calls.
-unsafe impl Sync for Library {}
 
 impl Library {
     /// Loads `image` on `device`.
@@ -75,25 +108,28 @@ impl Library {
         )?;
 
         Ok(Self {
-            raw,
-            device: device.clone(),
+            loaded: Arc::new(LoadedLibrary {
+                raw,
+                device: device.clone(),
+            }),
         })
     }
 
     /// The kernel named `name`, resolved in this device's primary context.
     ///
-    /// The function is valid while this library is loaded.
+    /// The returned [`Function`] retains a reference to the loaded library, so
+    /// it remains valid even if this [`Library`] handle is dropped first.
     pub fn kernel(&self, name: &str) -> Result<Function> {
         let name =
             CString::new(name).map_err(|error| Error::invalid(format!("kernel name: {error}")))?;
         let driver = driver::driver()?;
-        let _context = self.device.enter()?;
+        let _context = self.loaded.device.enter()?;
         let mut kernel: Handle = std::ptr::null_mut();
         let mut function: Handle = std::ptr::null_mut();
         driver.check(
             // SAFETY: the library is loaded; the driver writes the kernel
             // handle to the local `kernel`.
-            unsafe { (driver.library_get_kernel)(&mut kernel, self.raw, name.as_ptr()) },
+            unsafe { (driver.library_get_kernel)(&mut kernel, self.loaded.raw, name.as_ptr()) },
             "cuLibraryGetKernel",
         )?;
         driver.check(
@@ -103,29 +139,10 @@ impl Library {
             unsafe { (driver.kernel_get_function)(&mut function, kernel) },
             "cuKernelGetFunction",
         )?;
-        Ok(Function::new(function, self.device.clone()))
-    }
-}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        if reclaim::discarding() {
-            return;
-        }
-        let (device, raw) = (self.device.clone(), self.raw as usize);
-        // The release never blocks the dropping thread (see `reclaim`), and
-        // the owner guarantees no executable graph still calls these kernels.
-        reclaim::defer(move || {
-            if reclaim::discarding() {
-                return Ok(());
-            }
-            let driver = driver::driver()?;
-            let _context = device.enter()?;
-            driver.check(
-                // SAFETY: the library is owned and unloaded once.
-                unsafe { (driver.library_unload)(raw as Handle) },
-                "cuLibraryUnload",
-            )
-        });
+        Ok(Function::new(
+            function,
+            self.loaded.device.clone(),
+            Arc::clone(&self.loaded),
+        ))
     }
 }

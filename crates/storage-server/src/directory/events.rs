@@ -12,26 +12,20 @@
 //!
 //! The Mooncake connector names a page's object `uniserve_{hex(page key)}_{hex(pool
 //! layout)}_{kv head offset}-{kv head count}` (`crate::mooncake`), one object per page, rank part
-//! and representation. The store holds a page while it holds any object of its key: the
-//! directory counts each object and medium apart, so an object's replica removed from one medium
-//! leaves its key held while another stands. An object whose key is not one of UniServe's is
-//! skipped.
+//! and representation. The directory parses and retains the full `(page key, layout, kv head
+//! offset, kv head count, medium)` identity so different layouts, dtypes, or tensor-parallel
+//! head slices never collide into false cache hits. Malformed keys or objects that are not
+//! UniServe's are skipped.
 //!
-//! The subscription runs on a thread of its own ([`Subscription`]), which connects to the
-//! master, connects again when the connection fails (the master restarts, or starts after the
-//! server), and hands each batch to the server's loop through a channel whose wake the loop
-//! waits on. A batch whose sequence number does not follow the last one is a gap: events were
-//! lost (the master drops its oldest when its queue is full), or the master restarted and lost
-//! its objects with it. What the directory knows of the store may then be wrong until the
-//! events that follow correct it, which costs only reuse; a sequence number below the last one
-//! is a master that restarted, and the directory forgets every key it learned from the one
-//! before.
+//! The subscription runs on a managed joinable thread ([`Subscription`]) with bounded TCP connect,
+//! handshake, read, and write timeouts and an explicit shutdown signal woken on drop.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash as _, Hasher as _};
 use std::io;
+use std::net::{TcpStream, ToSocketAddrs as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use ::storage::protocol::Key;
@@ -41,25 +35,53 @@ use serde::Deserialize;
 /// failed or could not be made.
 const RECONNECT: Duration = Duration::from_secs(1);
 
+/// Timeout for establishing a TCP connection to Mooncake's event publisher.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout for ZMTP handshake frames, mid-message frame reads, and PONG writes.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll interval while idle waiting for the next ZMTP message so shutdown wakes promptly without
+/// closing an idle connection.
+const READ_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// The prefix of the object keys the Mooncake connector writes pages under.
 const PREFIX: &str = "uniserve_";
 
+/// The representation and rank head slice encoded in a Mooncake object key's suffix
+/// (`_{hex(layout)}_{kv_head_offset}-{kv_head_count}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ObjectShape {
+    pub(crate) layout: Key,
+    pub(crate) kv_head_offset: u32,
+    pub(crate) kv_head_count: u32,
+}
+
+/// Full structured identity of one UniServe page object in Mooncake Store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ObjectKey {
+    pub(crate) page: Key,
+    pub(crate) shape: ObjectShape,
+}
+
 /// One object event of the master's, of a page of UniServe's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ObjectEvent {
     /// Whether the object was stored; removed otherwise.
     pub(crate) stored: bool,
-    /// The page's key.
-    pub(crate) key: Key,
-    /// The object and the medium of its replica, which tell apart the objects of one key.
-    pub(crate) object: u64,
+    /// The parsed page key, pool layout, and rank head slice.
+    pub(crate) key: ObjectKey,
+    /// The replica's storage medium (for example `"cpu"`).
+    pub(crate) medium: Option<String>,
 }
 
-/// Which keys Mooncake Store holds, as the master's events stated them.
+/// Which objects Mooncake Store holds, indexed by page key and partitioned by exact
+/// `(ObjectShape, medium)` so cross-TP and cross-dtype objects never cause false cache hits.
 #[derive(Default)]
 pub(crate) struct Store {
-    /// Per key, the objects (and media) of it the store holds.
-    objects: HashMap<Key, HashSet<u64>>,
+    /// Per page key, the exact `(layout, kv_head_offset, kv_head_count)` shapes and replica
+    /// media currently held by the store.
+    objects: HashMap<Key, HashMap<ObjectShape, HashSet<Option<String>>>>,
     /// The sequence number of the last batch applied.
     last: Option<u64>,
 }
@@ -88,21 +110,36 @@ impl Store {
         for event in events {
             if event.stored {
                 self.objects
-                    .entry(event.key)
+                    .entry(event.key.page)
                     .or_default()
-                    .insert(event.object);
+                    .entry(event.key.shape)
+                    .or_default()
+                    .insert(event.medium.clone());
                 continue;
             }
-            if let Some(objects) = self.objects.get_mut(&event.key) {
-                objects.remove(&event.object);
-                if objects.is_empty() {
-                    self.objects.remove(&event.key);
+            if let Some(shapes) = self.objects.get_mut(&event.key.page) {
+                if let Some(media) = shapes.get_mut(&event.key.shape) {
+                    media.remove(&event.medium);
+                    if media.is_empty() {
+                        shapes.remove(&event.key.shape);
+                    }
+                }
+                if shapes.is_empty() {
+                    self.objects.remove(&event.key.page);
                 }
             }
         }
     }
 
-    /// The leading keys of `chain` the store holds.
+    /// Whether the store holds at least one replica of `page` with exact `shape`.
+    pub(crate) fn holds_shape(&self, page: &Key, shape: &ObjectShape) -> bool {
+        self.objects
+            .get(page)
+            .is_some_and(|shapes| shapes.contains_key(shape))
+    }
+
+    /// The leading keys of `chain` for which the store holds any UniServe object (used when the
+    /// directory leader has no local host-region shape metadata for a deployment).
     pub(crate) fn leading(&self, chain: &[Key]) -> u32 {
         let held = chain
             .iter()
@@ -111,9 +148,24 @@ impl Store {
         u32::try_from(held).unwrap_or(u32::MAX)
     }
 
-    /// Every key the store holds, in no order.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &Key> {
-        self.objects.keys()
+    /// The leading keys of `chain` held by the store for a deployment's host-region shape groups.
+    /// Each group in `shape_groups` lists the exact `(layout, kv_head_offset, kv_head_count)`
+    /// parts of one host region; a page hits only if every part in at least one group is present,
+    /// preventing false hits across incompatible TP sharding or dtypes. Falls back to
+    /// [`Self::leading`] when `shape_groups` is empty (a standalone leader with no local parts).
+    pub(crate) fn leading_matching(&self, chain: &[Key], shape_groups: &[Vec<ObjectShape>]) -> u32 {
+        if shape_groups.is_empty() {
+            return self.leading(chain);
+        }
+        let held = chain
+            .iter()
+            .take_while(|key| {
+                shape_groups.iter().any(|group| {
+                    !group.is_empty() && group.iter().all(|shape| self.holds_shape(key, shape))
+                })
+            })
+            .count();
+        u32::try_from(held).unwrap_or(u32::MAX)
     }
 }
 
@@ -131,8 +183,8 @@ struct Wire {
 }
 
 /// The events of UniServe's pages the batch `payload` states: `[timestamp, events, dp_rank]`,
-/// each event a map. An event of another kind, or of an object that is not a page of UniServe's,
-/// is skipped.
+/// each event a map. An event of another kind, or of an object that does not match UniServe's
+/// full key format, is skipped.
 ///
 /// # Errors
 ///
@@ -149,24 +201,22 @@ pub(crate) fn decode(payload: &[u8]) -> Result<Vec<ObjectEvent>, String> {
                 _ => return None,
             };
             let object_key = event.object_key?;
-            let key = page_key(&object_key)?;
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            object_key.hash(&mut hasher);
-            event.medium.hash(&mut hasher);
+            let key = parse_object_key(&object_key)?;
             Some(ObjectEvent {
                 stored,
                 key,
-                object: hasher.finish(),
+                medium: event.medium,
             })
         })
         .collect();
     Ok(decoded)
 }
 
-/// The page key an object key of the Mooncake connector's names: the 64 hexadecimal digits after
-/// [`PREFIX`]; `None` for any other key.
-fn page_key(object: &str) -> Option<Key> {
-    let digits = object.strip_prefix(PREFIX)?.get(..64)?;
+/// Parses a 64-character ASCII hexadecimal string into a 32-byte [`Key`].
+fn parse_hex_key(digits: &str) -> Option<Key> {
+    if digits.len() != 64 || !digits.is_ascii() {
+        return None;
+    }
     let mut key = [0_u8; 32];
     for (index, byte) in key.iter_mut().enumerate() {
         *byte = u8::from_str_radix(digits.get(index * 2..index * 2 + 2)?, 16).ok()?;
@@ -174,16 +224,47 @@ fn page_key(object: &str) -> Option<Key> {
     Some(Key(key))
 }
 
-/// A subscription to the master's events on its own thread.
+/// Parses a full Mooncake connector object key:
+/// `uniserve_{64-hex page}_{64-hex layout}_{kv_head_offset}-{kv_head_count}`.
+/// Rejects truncated, malformed, or zero-head-count keys instead of dropping the suffix.
+fn parse_object_key(object: &str) -> Option<ObjectKey> {
+    let rest = object.strip_prefix(PREFIX)?;
+    let (page_hex, rest) = rest.split_once('_')?;
+    let (layout_hex, heads) = rest.split_once('_')?;
+    let (offset_str, count_str) = heads.split_once('-')?;
+
+    let page = parse_hex_key(page_hex)?;
+    let layout = parse_hex_key(layout_hex)?;
+    let kv_head_offset: u32 = offset_str.parse().ok()?;
+    let kv_head_count: u32 = count_str.parse().ok()?;
+    if kv_head_count == 0 {
+        return None;
+    }
+
+    Some(ObjectKey {
+        page,
+        shape: ObjectShape {
+            layout,
+            kv_head_offset,
+            kv_head_count,
+        },
+    })
+}
+
+/// A subscription to the master's events on a managed, joinable thread.
 pub(crate) struct Subscription {
     batches: mpsc::Receiver<(u64, Vec<ObjectEvent>)>,
     /// The read end of the pipe the thread writes a byte into after each batch.
     wake: OwnedFd,
+    /// Fast atomic check observed inside socket read loops.
+    shutdown_flag: Arc<AtomicBool>,
+    /// Condvar woken on drop so reconnect backoffs exit immediately.
+    shutdown_wait: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Subscription {
-    /// Subscribes to the publisher at `endpoint` (`host:port`) from a thread that runs for the
-    /// server's life.
+    /// Subscribes to the publisher at `endpoint` (`host:port`) on a managed background thread.
     ///
     /// # Errors
     ///
@@ -193,12 +274,19 @@ impl Subscription {
             rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
         )?;
         let (sender, batches) = mpsc::channel();
-        std::thread::Builder::new()
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_wait = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_flag = Arc::clone(&shutdown_flag);
+        let thread_wait = Arc::clone(&shutdown_wait);
+        let thread = std::thread::Builder::new()
             .name("uniserve-mooncake-events".into())
-            .spawn(move || subscribe(&endpoint, &sender, &writer))?;
+            .spawn(move || subscribe(&endpoint, &sender, &writer, &thread_flag, &thread_wait))?;
         Ok(Self {
             batches,
             wake: reader,
+            shutdown_flag,
+            shutdown_wait,
+            thread: Some(thread),
         })
     }
 
@@ -215,8 +303,63 @@ impl Subscription {
     }
 }
 
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        {
+            let (lock, wake) = &*self.shutdown_wait;
+            *::service::lock(lock) = true;
+            wake.notify_all();
+        }
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != std::thread::current().id()
+            && handle.join().is_err()
+        {
+            tracing::warn!("the Mooncake events subscription thread panicked");
+        }
+    }
+}
+
 /// Maximum single ZMTP frame payload accepted from the event stream (64 MiB).
 const MAX_ZMTP_FRAME: usize = 64 * 1024 * 1024;
+
+/// Connects to `address` with a bounded [`CONNECT_TIMEOUT`] per resolved socket address.
+fn connect_with_timeout(
+    address: &str,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> io::Result<TcpStream> {
+    let mut last_err = None;
+    for addr in address.to_socket_addrs()? {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "subscription shutting down",
+            ));
+        }
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_err = Some(error),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no socket addresses resolved for {address}"),
+        )
+    }))
+}
+
+/// Sleeps for `duration` unless `shutdown_wait` is signalled, returning `true` when shutting down.
+fn wait_reconnect(duration: Duration, shutdown_wait: &(Mutex<bool>, Condvar)) -> bool {
+    let (lock, wake) = shutdown_wait;
+    let guard = ::service::lock(lock);
+    if *guard {
+        return true;
+    }
+    let (guard, _) = ::service::wait_timeout(wake, guard, duration);
+    *guard
+}
 
 /// Builds a 64-byte ZMTP 3.0 NULL-mechanism greeting (client role).
 fn zmtp_greeting() -> [u8; 64] {
@@ -240,11 +383,8 @@ fn write_zmtp_frame(stream: &mut impl io::Write, flags: u8, body: &[u8]) -> io::
     stream.write_all(body)
 }
 
-/// Reads one ZMTP 3.0 frame, returning `(flags, body)`.
-fn read_zmtp_frame(stream: &mut impl io::Read) -> io::Result<(u8, Vec<u8>)> {
-    let mut header = [0_u8; 1];
-    stream.read_exact(&mut header)?;
-    let flags = header[0];
+/// Finishes reading one ZMTP 3.0 frame whose leading `flags` byte has already been read.
+fn read_zmtp_frame_rest(stream: &mut impl io::Read, flags: u8) -> io::Result<(u8, Vec<u8>)> {
     let len = if flags & 0x02 != 0 {
         let mut raw = [0_u8; 8];
         stream.read_exact(&mut raw)?;
@@ -266,9 +406,19 @@ fn read_zmtp_frame(stream: &mut impl io::Read) -> io::Result<(u8, Vec<u8>)> {
     Ok((flags, body))
 }
 
+/// Reads one ZMTP 3.0 frame, returning `(flags, body)`.
+fn read_zmtp_frame(stream: &mut impl io::Read) -> io::Result<(u8, Vec<u8>)> {
+    let mut header = [0_u8; 1];
+    stream.read_exact(&mut header)?;
+    read_zmtp_frame_rest(stream, header[0])
+}
+
 /// Completes a ZMTP 3.0 NULL-security SUB handshake and subscribes to the empty topic `""`.
-fn zmtp_sub_handshake(stream: &mut std::net::TcpStream) -> io::Result<()> {
+fn zmtp_sub_handshake(stream: &mut TcpStream) -> io::Result<()> {
     use io::{Read as _, Write as _};
+
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
     stream.write_all(&zmtp_greeting())?;
     let mut peer = [0_u8; 64];
@@ -305,10 +455,53 @@ fn zmtp_sub_handshake(stream: &mut std::net::TcpStream) -> io::Result<()> {
 }
 
 /// Reads the next multipart data message over ZMTP 3.0, replying to PING commands inline.
-fn read_zmtp_message(stream: &mut std::net::TcpStream) -> io::Result<Vec<Vec<u8>>> {
+///
+/// While idle between messages, polls in [`READ_POLL_TIMEOUT`] slices so `shutdown` is observed
+/// promptly without dropping an idle socket; once the first byte of a frame arrives, applies
+/// [`IO_TIMEOUT`] so a stalled or half-sent message fails and reconnects cleanly. Returns
+/// `Ok(None)` when `shutdown` is signalled.
+fn read_zmtp_message(
+    stream: &mut TcpStream,
+    shutdown: &AtomicBool,
+) -> io::Result<Option<Vec<Vec<u8>>>> {
+    use io::Read as _;
+
     let mut frames = Vec::new();
     loop {
-        let (flags, body) = read_zmtp_frame(stream)?;
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let (flags, body) = if frames.is_empty() {
+            stream.set_read_timeout(Some(READ_POLL_TIMEOUT))?;
+            let mut header = [0_u8; 1];
+            match stream.read(&mut header) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "ZMTP peer closed connection",
+                    ));
+                }
+                Ok(_) => {
+                    // Once a frame starts, bound the rest of the frame/message with `IO_TIMEOUT`.
+                    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                    read_zmtp_frame_rest(stream, header[0])?
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            read_zmtp_frame(stream)?
+        };
+
         if flags & 0x04 != 0 {
             if body.first().copied() == Some(4) && body.get(1..5) == Some(b"PING") {
                 let mut pong = Vec::with_capacity(body.len());
@@ -323,36 +516,56 @@ fn read_zmtp_message(stream: &mut std::net::TcpStream) -> io::Result<Vec<Vec<u8>
         }
         frames.push(body);
         if flags & 0x01 == 0 {
-            return Ok(frames);
+            return Ok(Some(frames));
         }
     }
 }
 
 /// The subscription's thread: connects to `endpoint` via pure-Rust ZMTP 3.0 SUB over TCP and
-/// sends each batch until the server's end drops the receiver.
-fn subscribe(endpoint: &str, sender: &mpsc::Sender<(u64, Vec<ObjectEvent>)>, wake: &OwnedFd) {
+/// sends each batch until `shutdown` is signalled or the receiver drops.
+fn subscribe(
+    endpoint: &str,
+    sender: &mpsc::Sender<(u64, Vec<ObjectEvent>)>,
+    wake: &OwnedFd,
+    shutdown: &AtomicBool,
+    shutdown_wait: &(Mutex<bool>, Condvar),
+) {
     let address = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
-    loop {
-        let mut stream = match std::net::TcpStream::connect(address) {
+    while !shutdown.load(Ordering::Acquire) {
+        let mut stream = match connect_with_timeout(address, CONNECT_TIMEOUT, shutdown) {
             Ok(stream) => stream,
             Err(error) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
                 tracing::debug!(%error, endpoint, "Mooncake's master publishes no events yet");
-                std::thread::sleep(RECONNECT);
+                if wait_reconnect(RECONNECT, shutdown_wait) {
+                    return;
+                }
                 continue;
             }
         };
         let _ = stream.set_nodelay(true);
         if let Err(error) = zmtp_sub_handshake(&mut stream) {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
             tracing::debug!(%error, endpoint, "ZMTP handshake with Mooncake's master failed");
-            std::thread::sleep(RECONNECT);
+            if wait_reconnect(RECONNECT, shutdown_wait) {
+                return;
+            }
             continue;
         }
         tracing::info!(endpoint, "subscribed to Mooncake's object events");
 
         loop {
-            let frames = match read_zmtp_message(&mut stream) {
-                Ok(frames) => frames,
+            let frames = match read_zmtp_message(&mut stream, shutdown) {
+                Ok(Some(frames)) => frames,
+                Ok(None) => return,
                 Err(error) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
                     tracing::warn!(%error, endpoint, "the subscription to Mooncake's events failed");
                     break;
                 }
@@ -378,12 +591,17 @@ fn subscribe(endpoint: &str, sender: &mpsc::Sender<(u64, Vec<ObjectEvent>)>, wak
             }
             let _ = rustix::io::write(wake, &[1]);
         }
-        std::thread::sleep(RECONNECT);
+        if wait_reconnect(RECONNECT, shutdown_wait) {
+            return;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::time::Instant;
+
     use super::*;
 
     fn object(key: u8, layout: u8, heads: &str) -> String {
@@ -451,7 +669,106 @@ mod tests {
         assert_eq!(store.leading(&chain), 2);
         store.apply(3, &decode(&batch(&[("removed", &part1, "cpu")])).unwrap());
         assert_eq!(store.leading(&chain), 0);
-        assert_eq!(store.keys().count(), 1);
+        assert_eq!(store.leading(&[Key([2; 32])]), 1);
+    }
+
+    /// `parse_object_key` preserves layout and KV head slice fields and rejects truncated or
+    /// malformed keys so unrelated representations never alias.
+    #[test]
+    fn parse_object_key_validates_full_layout_and_head_suffix() {
+        let valid = object(1, 9, "4-2");
+        assert_eq!(
+            parse_object_key(&valid),
+            Some(ObjectKey {
+                page: Key([1; 32]),
+                shape: ObjectShape {
+                    layout: Key([9; 32]),
+                    kv_head_offset: 4,
+                    kv_head_count: 2,
+                },
+            })
+        );
+
+        let page_hex = Key([1; 32]).hex();
+        let layout_hex = Key([9; 32]).hex();
+        // Missing layout/heads suffix.
+        assert_eq!(parse_object_key(&format!("{PREFIX}{page_hex}")), None);
+        // Truncated layout.
+        assert_eq!(
+            parse_object_key(&format!("{PREFIX}{page_hex}_abcd_0-2")),
+            None
+        );
+        // Zero head count.
+        assert_eq!(
+            parse_object_key(&format!("{PREFIX}{page_hex}_{layout_hex}_0-0")),
+            None
+        );
+        // Trailing garbage.
+        assert_eq!(
+            parse_object_key(&format!("{PREFIX}{page_hex}_{layout_hex}_0-2_extra")),
+            None
+        );
+    }
+
+    /// Queries filtered by deployment shape do not produce false cache hits across different
+    /// dtypes/layouts or tensor-parallel head slices, and require all parts of a region.
+    #[test]
+    fn store_isolates_hits_across_layouts_and_tp_head_slices() {
+        let mut store = Store::default();
+        // Stored by TP=2 with layout 1 (parts 0-2 and 2-2).
+        let tp2_p0 = object(1, 1, "0-2");
+        let tp2_p1 = object(1, 1, "2-2");
+        store.apply(
+            1,
+            &decode(&batch(&[
+                ("stored", &tp2_p0, "cpu"),
+                ("stored", &tp2_p1, "cpu"),
+            ]))
+            .unwrap(),
+        );
+        let chain = [Key([1; 32])];
+
+        // Exact matching TP=2 + layout 1 hits.
+        let tp2_layout1 = vec![vec![
+            ObjectShape {
+                layout: Key([1; 32]),
+                kv_head_offset: 0,
+                kv_head_count: 2,
+            },
+            ObjectShape {
+                layout: Key([1; 32]),
+                kv_head_offset: 2,
+                kv_head_count: 2,
+            },
+        ]];
+        assert_eq!(store.leading_matching(&chain, &tp2_layout1), 1);
+
+        // Different dtype/layout (layout 2) misses.
+        let tp2_layout2 = vec![vec![
+            ObjectShape {
+                layout: Key([2; 32]),
+                kv_head_offset: 0,
+                kv_head_count: 2,
+            },
+            ObjectShape {
+                layout: Key([2; 32]),
+                kv_head_offset: 2,
+                kv_head_count: 2,
+            },
+        ]];
+        assert_eq!(store.leading_matching(&chain, &tp2_layout2), 0);
+
+        // Different TP sharding (TP=1: 0-4) with same layout misses.
+        let tp1_layout1 = vec![vec![ObjectShape {
+            layout: Key([1; 32]),
+            kv_head_offset: 0,
+            kv_head_count: 4,
+        }]];
+        assert_eq!(store.leading_matching(&chain, &tp1_layout1), 0);
+
+        // Removing one TP=2 shard drops the TP=2 match even while the other shard remains.
+        store.apply(2, &decode(&batch(&[("removed", &tp2_p1, "cpu")])).unwrap());
+        assert_eq!(store.leading_matching(&chain, &tp2_layout1), 0);
     }
 
     /// A batch numbered below the last is a master that restarted: what the store held is
@@ -463,5 +780,51 @@ mod tests {
         store.apply(5, &decode(&batch(&[("stored", &first, "cpu")])).unwrap());
         store.apply(1, &[]);
         assert_eq!(store.leading(&[Key([1; 32])]), 0);
+    }
+
+    /// Dropping `Subscription` joins its background thread promptly even while connected to an
+    /// idle ZMTP PUB server that sends no further frames.
+    #[test]
+    fn subscription_shuts_down_and_joins_promptly_against_idle_peer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (connected_tx, connected_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut peer = [0_u8; 64];
+            let _ = stream.read_exact(&mut peer);
+            let _ = stream.write_all(&zmtp_greeting());
+
+            // Read client READY and reply with PUB READY.
+            let _ = read_zmtp_frame(&mut stream);
+            let mut ready = Vec::new();
+            ready.push(5);
+            ready.extend_from_slice(b"READY");
+            ready.push(11);
+            ready.extend_from_slice(b"Socket-Type");
+            ready.extend_from_slice(&3_u32.to_be_bytes());
+            ready.extend_from_slice(b"PUB");
+            let _ = write_zmtp_frame(&mut stream, 0x04, &ready);
+            // Read client subscription frame.
+            let _ = read_zmtp_frame(&mut stream);
+            let _ = connected_tx.send(());
+
+            // Hold socket open silently until peer closes.
+            let mut buf = [0_u8; 16];
+            let _ = stream.read(&mut buf);
+        });
+
+        let subscription = Subscription::start(endpoint).unwrap();
+        connected_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let started = Instant::now();
+        drop(subscription);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Subscription::drop must interrupt idle read and join promptly"
+        );
+        server.join().unwrap();
     }
 }

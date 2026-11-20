@@ -21,7 +21,8 @@ use std::alloc::Layout;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::{check, cupti};
@@ -69,6 +70,86 @@ struct Enabled {
 
 static ENABLED: Mutex<Option<Enabled>> = Mutex::new(None);
 
+/// Stop signal and handle for the background `cupti-flush` thread so process
+/// exit (`PrimaryContext::reset_all`) can join it before destroying contexts.
+static FLUSH_STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static FLUSH_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// RAII rollback guard that invokes `cleanup` (calling `cuptiUnsubscribe`) if
+/// initialization returns early with an error before publishing the
+/// subscription.
+struct UnsubscribeGuard<F: FnOnce()> {
+    cleanup: Option<F>,
+}
+
+impl<F: FnOnce()> UnsubscribeGuard<F> {
+    fn new(cleanup: F) -> Self {
+        Self {
+            cleanup: Some(cleanup),
+        }
+    }
+
+    fn disarm(mut self) {
+        self.cleanup = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for UnsubscribeGuard<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+impl Enabled {
+    fn enable_kind_with(&mut self, kind: u32, enable: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.kinds.get(&kind).copied().unwrap_or(0) == 0 {
+            enable()?;
+        }
+        *self.kinds.entry(kind).or_default() += 1;
+        Ok(())
+    }
+
+    fn disable_kind_with(&mut self, kind: u32, disable: impl FnOnce()) {
+        let Some(count) = self.kinds.get_mut(&kind) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.kinds.remove(&kind);
+            disable();
+        }
+    }
+
+    fn enable_callback_with(
+        &mut self,
+        key: (sys::CUpti_CallbackDomain, u32),
+        enable: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.callbacks.get(&key).copied().unwrap_or(0) == 0 {
+            enable()?;
+        }
+        *self.callbacks.entry(key).or_default() += 1;
+        Ok(())
+    }
+
+    fn disable_callback_with(
+        &mut self,
+        key: (sys::CUpti_CallbackDomain, u32),
+        disable: impl FnOnce(),
+    ) {
+        let Some(count) = self.callbacks.get_mut(&key) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.callbacks.remove(&key);
+            disable();
+        }
+    }
+}
+
 /// Records CUPTI dropped for lack of buffer space since the last take.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -113,7 +194,12 @@ pub fn subscribe() -> Result<()> {
                 unsafe { (cupti.subscribe)(&mut handle, dispatch, std::ptr::null_mut()) },
                 "cuptiSubscribe",
             )?;
-            *lock(&ENABLED) = Some(Enabled::default());
+            let guard = UnsubscribeGuard::new(|| {
+                // SAFETY: `handle` came from `cuptiSubscribe` above and
+                // initialization failed before publishing the subscription;
+                // unsubscribing releases the process-wide CUPTI subscriber slot.
+                let _ = unsafe { (cupti.unsubscribe)(handle) };
+            });
             let subscription = Subscription {
                 handle: handle as usize,
             };
@@ -123,13 +209,24 @@ pub fn subscribe() -> Result<()> {
                 unsafe { (cupti.register_buffers)(on_buffer_requested, on_buffer_completed) },
                 "cuptiActivityRegisterCallbacks",
             )?;
-            // The flush thread lives as long as the subscription, which is the
-            // process's: it only asks CUPTI to deliver what completed.
-            std::thread::Builder::new()
+            // The flush thread lives until process exit (`shutdown`), asking
+            // CUPTI to deliver completed buffers every `FLUSH_PERIOD`.
+            let flush_thread = std::thread::Builder::new()
                 .name("cupti-flush".to_owned())
                 .spawn(|| {
                     loop {
-                        std::thread::sleep(FLUSH_PERIOD);
+                        let stopped = FLUSH_STOP.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *stopped {
+                            break;
+                        }
+                        let (stopped, _) = FLUSH_STOP
+                            .1
+                            .wait_timeout(stopped, FLUSH_PERIOD)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if *stopped {
+                            break;
+                        }
+                        drop(stopped);
                         flush(false);
                     }
                 })
@@ -137,11 +234,32 @@ pub fn subscribe() -> Result<()> {
                     name: "cupti-flush",
                     source: std::sync::Arc::new(error),
                 })?;
+            *lock(&FLUSH_THREAD) = Some(flush_thread);
+            *lock(&ENABLED) = Some(Enabled::default());
+            guard.disarm();
             Ok(subscription)
         })
         .as_ref()
         .map(drop)
         .map_err(Clone::clone)
+}
+
+/// Stops and joins the background `cupti-flush` thread if it was started, so
+/// context destruction (`PrimaryContext::reset_all`) never races with periodic
+/// `cuptiActivityFlushAll` calls at process exit.
+pub(crate) fn shutdown() {
+    let handle = {
+        let mut stopped = FLUSH_STOP.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *stopped = true;
+        FLUSH_STOP.1.notify_all();
+        FLUSH_THREAD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    };
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
 }
 
 /// Whether [`subscribe`] succeeded in this process.
@@ -166,16 +284,13 @@ pub(crate) fn enable_kind(kind: u32) -> Result<()> {
     let enabled = enabled
         .as_mut()
         .ok_or_else(|| Error::InvalidArgument("the process has not subscribed to CUPTI".into()))?;
-    let count = enabled.kinds.entry(kind).or_default();
-    if *count == 0 {
+    enabled.enable_kind_with(kind, || {
         check(
             // SAFETY: the kind is a `CUpti_ActivityKind`.
             unsafe { (cupti.activity_enable)(kind) },
             "cuptiActivityEnable",
-        )?;
-    }
-    *count += 1;
-    Ok(())
+        )
+    })
 }
 
 /// Release one collector's enabling of the activity `kind`; the last
@@ -185,17 +300,13 @@ pub(crate) fn disable_kind(kind: u32) {
         return;
     };
     let mut enabled = lock(&ENABLED);
-    let Some(count) = enabled
-        .as_mut()
-        .and_then(|enabled| enabled.kinds.get_mut(&kind))
-    else {
+    let Some(enabled) = enabled.as_mut() else {
         return;
     };
-    *count = count.saturating_sub(1);
-    if *count == 0 {
+    enabled.disable_kind_with(kind, || {
         // SAFETY: disabling a kind is harmless.
         let _ = unsafe { (cupti.activity_disable)(kind) };
-    }
+    });
 }
 
 /// Enable the callback `cbid` of `domain` for one more collector.
@@ -205,16 +316,13 @@ pub(crate) fn enable_callback(domain: sys::CUpti_CallbackDomain, cbid: u32) -> R
     let enabled = enabled
         .as_mut()
         .ok_or_else(|| Error::InvalidArgument("the process has not subscribed to CUPTI".into()))?;
-    let count = enabled.callbacks.entry((domain, cbid)).or_default();
-    if *count == 0 {
+    enabled.enable_callback_with((domain, cbid), || {
         check(
             // SAFETY: the subscriber is live; the domain and id are CUPTI's.
             unsafe { (cupti.enable_callback)(1, subscriber, domain, cbid) },
             "cuptiEnableCallback",
-        )?;
-    }
-    *count += 1;
-    Ok(())
+        )
+    })
 }
 
 /// Release one collector's enabling of the callback `cbid` of `domain`.
@@ -226,14 +334,10 @@ pub(crate) fn disable_callback(domain: sys::CUpti_CallbackDomain, cbid: u32) {
     let Some(enabled) = enabled.as_mut() else {
         return;
     };
-    let Some(count) = enabled.callbacks.get_mut(&(domain, cbid)) else {
-        return;
-    };
-    *count = count.saturating_sub(1);
-    if *count == 0 {
+    enabled.disable_callback_with((domain, cbid), || {
         // SAFETY: as in `enable_callback`.
         let _ = unsafe { (cupti.enable_callback)(0, subscriber, domain, cbid) };
-    }
+    });
 }
 
 /// Have CUPTI deliver every buffer whose records completed; `forced` also
@@ -326,4 +430,75 @@ unsafe extern "C" fn on_buffer_completed(
     }
     // SAFETY: the buffer came from `on_buffer_requested` with this layout.
     unsafe { std::alloc::dealloc(buffer, BUFFER) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn unsubscribe_guard_runs_on_partial_init_failure_and_skips_when_disarmed() {
+        let unsubscribed = Cell::new(0usize);
+        {
+            let _guard = UnsubscribeGuard::new(|| unsubscribed.set(unsubscribed.get() + 1));
+            // Dropped without disarming (partial initialization failure).
+        }
+        assert_eq!(unsubscribed.get(), 1);
+
+        {
+            let guard = UnsubscribeGuard::new(|| unsubscribed.set(unsubscribed.get() + 1));
+            guard.disarm();
+        }
+        assert_eq!(unsubscribed.get(), 1);
+    }
+
+    #[test]
+    fn failed_enable_leaves_no_dirty_entries_in_enabled_tables() {
+        let mut enabled = Enabled::default();
+        let err = enabled.enable_kind_with(GRAPH_TRACE, || {
+            Err(Error::Cupti {
+                call: "cuptiActivityEnable",
+                code: 1,
+            })
+        });
+        assert!(err.is_err());
+        assert!(enabled.kinds.is_empty());
+
+        let err = enabled.enable_callback_with((DRIVER_DOMAIN, 7), || {
+            Err(Error::Cupti {
+                call: "cuptiEnableCallback",
+                code: 1,
+            })
+        });
+        assert!(err.is_err());
+        assert!(enabled.callbacks.is_empty());
+
+        // Successful enable increments refcount once and final disable removes the entry.
+        let mut enable_calls = 0usize;
+        let mut disable_calls = 0usize;
+        enabled
+            .enable_kind_with(GRAPH_TRACE, || {
+                enable_calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        enabled
+            .enable_kind_with(GRAPH_TRACE, || {
+                enable_calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(enable_calls, 1);
+        assert_eq!(enabled.kinds.get(&GRAPH_TRACE), Some(&2));
+
+        enabled.disable_kind_with(GRAPH_TRACE, || disable_calls += 1);
+        assert_eq!(disable_calls, 0);
+        assert_eq!(enabled.kinds.get(&GRAPH_TRACE), Some(&1));
+
+        enabled.disable_kind_with(GRAPH_TRACE, || disable_calls += 1);
+        assert_eq!(disable_calls, 1);
+        assert!(!enabled.kinds.contains_key(&GRAPH_TRACE));
+    }
 }

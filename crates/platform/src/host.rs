@@ -25,20 +25,56 @@ pub fn available_memory() -> io::Result<u64> {
     Ok(cgroup_room().map_or(available, |room| available.min(room)))
 }
 
-/// What the process's cgroup (v2) lets it allocate beyond what the cgroup
-/// holds: its limit less its usage; `None` without a limit, or without a
-/// unified hierarchy to read one from.
+/// What the process's cgroup (v2) hierarchy lets it allocate beyond current
+/// usage: the smallest `memory.max - memory.current` headroom across the leaf
+/// cgroup and all of its ancestor cgroups up to the cgroup root; `None` when
+/// no level enforces a finite limit or no unified hierarchy is present.
 fn cgroup_room() -> Option<u64> {
     let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = membership
         .lines()
         .find_map(|line| line.strip_prefix("0::"))?
         .trim();
-    let directory = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-    let read = |name: &str| std::fs::read_to_string(directory.join(name)).ok();
+    cgroup_room_under(Path::new("/sys/fs/cgroup"), path)
+}
+
+/// Walks from `root/<relative>` up to `root` inclusive, returning the tightest
+/// effective memory headroom (`memory.max - memory.current`) enforced by any
+/// cgroup directory along the chain.
+fn cgroup_room_under(root: &Path, relative: &str) -> Option<u64> {
+    let mut leaf = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        if let std::path::Component::Normal(part) = component {
+            leaf.push(part);
+        }
+    }
+
+    let mut tightest: Option<u64> = None;
+    let mut current: Option<&Path> = Some(leaf.as_path());
+    while let Some(directory) = current {
+        if let Some(room) = directory_room(directory) {
+            tightest = Some(tightest.map_or(room, |best| best.min(room)));
+        }
+        if directory == root {
+            break;
+        }
+        current = directory.parent().filter(|parent| parent.starts_with(root));
+    }
+    tightest
+}
+
+fn directory_room(directory: &Path) -> Option<u64> {
     // `memory.max` is `max` without a limit, which does not parse as a number.
-    let limit = read("memory.max")?.trim().parse::<u64>().ok()?;
-    let usage = read("memory.current")?.trim().parse::<u64>().ok()?;
+    let limit = std::fs::read_to_string(directory.join("memory.max"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let usage = std::fs::read_to_string(directory.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
     Some(limit.saturating_sub(usage))
 }
 
@@ -110,5 +146,48 @@ mod tests {
     #[test]
     fn the_host_states_its_available_memory() {
         assert!(available_memory().unwrap() > 0);
+    }
+
+    #[test]
+    fn cgroup_room_walks_ancestors_for_tightest_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let slice = root.path().join("kubepods.slice");
+        let pod = slice.join("pod-1");
+        let leaf = pod.join("container-1");
+        std::fs::create_dir_all(&leaf).unwrap();
+
+        // Leaf has no limit (`max`), pod has 600 headroom, slice has 250 headroom.
+        std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        std::fs::write(leaf.join("memory.current"), "100\n").unwrap();
+        std::fs::write(pod.join("memory.max"), "1000\n").unwrap();
+        std::fs::write(pod.join("memory.current"), "400\n").unwrap();
+        std::fs::write(slice.join("memory.max"), "2000\n").unwrap();
+        std::fs::write(slice.join("memory.current"), "1750\n").unwrap();
+
+        assert_eq!(
+            cgroup_room_under(root.path(), "/kubepods.slice/pod-1/container-1"),
+            Some(250)
+        );
+
+        // Tighter leaf limit wins over looser ancestors.
+        std::fs::write(leaf.join("memory.max"), "200\n").unwrap();
+        assert_eq!(
+            cgroup_room_under(root.path(), "/kubepods.slice/pod-1/container-1"),
+            Some(100)
+        );
+
+        // Ancestor usage exceeding max saturates to 0.
+        std::fs::write(pod.join("memory.current"), "1200\n").unwrap();
+        assert_eq!(
+            cgroup_room_under(root.path(), "/kubepods.slice/pod-1/container-1"),
+            Some(0)
+        );
+
+        // No finite limits anywhere in the chain yields `None`.
+        let unlimited = root.path().join("unlimited/leaf");
+        std::fs::create_dir_all(&unlimited).unwrap();
+        std::fs::write(unlimited.join("memory.max"), "max\n").unwrap();
+        std::fs::write(unlimited.join("memory.current"), "42\n").unwrap();
+        assert_eq!(cgroup_room_under(root.path(), "/unlimited/leaf"), None);
     }
 }

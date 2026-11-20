@@ -13,11 +13,11 @@
 //! (`Kernel::Native { library, entry }`): this module only opens the object
 //! and resolves the symbol with the type the caller declares.
 //!
-//! The library's handle is held while anything holds it and closed when the
-//! last owner drops it; the order a generation's release follows (destroy or
-//! rebind the graphs that call it first) is the owner's rule, not this
-//! module's. The library's code stays mapped until the process exits
-//! ([`NativeLibrary::open`]).
+//! The library's handle is held while anything holds it and closed (`dlclose`)
+//! when the last owner drops it so hot-updated generation libraries release
+//! their mappings and resources; the order a generation's release follows
+//! (destroy or rebind the graphs that call it first) is the owner's rule, not
+//! this module's.
 //!
 //! An object's bytes can be asked what it defines
 //! ([`NativeLibrary::defined_functions`]) and what a named section of it holds
@@ -40,13 +40,10 @@ use crate::{Error, Result};
 /// symbols stay out of the process's global namespace: two kernel packages
 /// may export the same entry point without seeing each other's.
 ///
-/// It is never unloaded (`RTLD_NODELETE`): a kernel package's object, or a
-/// library it loads such as cuDNN's, may hold a CUDA runtime of its own, linked
-/// statically, which registers with the driver code of the object to run when
-/// a context it used is destroyed. The driver keeps that code's address, so
-/// unmapping the object before the process's contexts are destroyed makes
-/// the destruction (`cuDevicePrimaryCtxReset`, the orderly close's last step)
-/// jump into memory that is no longer mapped.
+/// Dropping the last owner calls `dlclose` without `RTLD_NODELETE`, allowing
+/// unloaded hot-updated generation libraries to unmap their code and release
+/// resources. Callers must ensure no live graph, stream, or callback still
+/// references symbols from the library before dropping its last owner.
 pub struct NativeLibrary {
     library: Library,
     path: PathBuf,
@@ -62,16 +59,15 @@ unsafe impl Sync for NativeLibrary {}
 
 impl NativeLibrary {
     /// Opens the shared object at `path`, resolving its symbols as they are first called
-    /// (`RTLD_LAZY`), local to this process and never unloaded (`RTLD_NODELETE`, see
-    /// [`NativeLibrary`]): dropping the last owner closes the handle and leaves the object
-    /// mapped, with every library it loaded.
+    /// (`RTLD_LAZY`) and keeping them local to this process (`RTLD_LOCAL`): dropping the last
+    /// owner closes the handle with `dlclose` so the object can be unloaded.
     ///
     /// # Errors
     ///
     /// [`Error::NativeLoad`] when the file cannot be opened.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let flags = unix::RTLD_LAZY | unix::RTLD_LOCAL | libc::RTLD_NODELETE;
+        let flags = unix::RTLD_LAZY | unix::RTLD_LOCAL;
         // SAFETY: `dlopen` runs only the library's own initializers.
         let library = unsafe { unix::Library::open(Some(path), flags) }.map_err(|source| {
             Error::NativeLoad {
@@ -186,11 +182,12 @@ mod tests {
         assert_eq!(library.path(), Path::new("libc.so.6"));
     }
 
-    /// A library stays mapped once its last owner dropped it, as a kernel package's object whose
-    /// CUDA runtime the driver calls back at a context's destruction must. `libutil.so.1` is one
-    /// that nothing else of the test process loads.
+    /// Dropping the last owner of a `NativeLibrary` unloads it via `dlclose`
+    /// (without `RTLD_NODELETE`), releasing its virtual memory mappings.
+    /// `libutil.so.1` is a small system library without `DF_1_NODELETE` that
+    /// nothing else in the test process maps.
     #[test]
-    fn a_dropped_library_stays_mapped() {
+    fn a_dropped_library_is_unmapped() {
         let mapped = || {
             std::fs::read_to_string("/proc/self/maps")
                 .unwrap()
@@ -198,11 +195,14 @@ mod tests {
         };
         assert!(!mapped(), "the test process maps libutil.so.1 already");
 
-        drop(NativeLibrary::open("libutil.so.1").expect("the C library's libutil loads"));
+        let library = NativeLibrary::open("libutil.so.1").expect("the C library's libutil loads");
+        assert!(mapped(), "libutil.so.1 should be mapped while open");
+
+        drop(library);
 
         assert!(
-            mapped(),
-            "libutil.so.1 was unmapped when its library dropped"
+            !mapped(),
+            "libutil.so.1 stayed mapped after its library dropped"
         );
     }
 

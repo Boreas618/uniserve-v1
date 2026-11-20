@@ -132,9 +132,6 @@ pub(super) struct RemoteTransfers(Vec<(String, Vec<(Span, Here)>)>);
 /// One local connector pool's pages and copy indices for a buffer pool task.
 pub(super) type LocalPages = (u64, Vec<(Key, u32)>, Vec<usize>);
 
-/// Local connector uploads and skipped keys with reasons for a KV program tiering step.
-pub(super) type ProgramUploads = (Vec<(u64, Vec<(Key, u32)>)>, Vec<(Key, String)>);
-
 /// Local child-process work a buffer pool notice asks the server's main loop to execute.
 pub(super) enum Dispatch {
     CancelTransfer(u64),
@@ -331,12 +328,29 @@ impl Sessions {
         self.thread.call(|pools| pools.holdings())
     }
 
-    /// Ends the holds of `holder` in `deployment`'s pool.
-    pub(super) fn release_holds(&self, deployment: &str, holder: u64) {
-        let named = deployment.to_owned();
-        self.thread.send(move |pools| {
-            pools.release_holds(&named, holder);
-        });
+    /// The Mooncake object shape groups for `deployment`'s host regions known on this node,
+    /// grouped per host region so directory store-hit queries match only compatible layouts and
+    /// tensor-parallel head slices.
+    pub(super) fn deployment_shapes(
+        &self,
+        deployment: &str,
+    ) -> Vec<Vec<crate::directory::ObjectShape>> {
+        let mut by_region: BTreeMap<&str, Vec<crate::directory::ObjectShape>> = BTreeMap::new();
+        for ((of, region, rank), part) in &self.parts {
+            if of != deployment {
+                continue;
+            }
+            let shape = part_shape(region, *rank, part.bytes);
+            by_region
+                .entry(region.as_str())
+                .or_default()
+                .push(crate::directory::ObjectShape {
+                    layout: shape.layout,
+                    kv_head_offset: shape.kv_head_offset,
+                    kv_head_count: shape.kv_head_count,
+                });
+        }
+        by_region.into_values().collect()
     }
 
     /// A peer connection closed: release all of its borrows across every deployment's pool.
@@ -863,77 +877,6 @@ impl Sessions {
             )));
         }
         Ok(pool)
-    }
-
-    /// Holds `keys` of `deployment` under `holder` in the buffer pool and groups the locally held
-    /// pages per connector pool for a KV program tiering upload. Releases the holds immediately
-    /// when no upload task can start.
-    pub(super) fn prepare_program_upload(
-        &self,
-        deployment: &str,
-        holder: u64,
-        keys: &[Key],
-        connector_connected: bool,
-    ) -> ProgramUploads {
-        let (named, wanted) = (deployment.to_owned(), keys.to_vec());
-        let held = match self
-            .thread
-            .call(move |pools| pools.hold(&named, holder, &wanted))
-        {
-            Ok(held) => held,
-            Err(error) => {
-                tracing::warn!(deployment, %error, "the KV program's copies are not held");
-                Vec::new()
-            }
-        };
-        let mut skipped = Vec::new();
-        for key in keys {
-            if !held.iter().any(|(copy, _)| copy.key == *key) {
-                skipped.push((
-                    *key,
-                    "this node holds no committed host copy of it".to_owned(),
-                ));
-            }
-        }
-        if !connector_connected {
-            let reason = "no Mooncake connector is connected";
-            skipped.extend(
-                held.into_iter()
-                    .map(|(copy, _)| (copy.key, reason.to_owned())),
-            );
-            self.release_holds(deployment, holder);
-            return (Vec::new(), skipped);
-        }
-
-        // Per connector pool (a part of a host region on this host), its pages.
-        let mut pages: BTreeMap<u64, Vec<(Key, u32)>> = BTreeMap::new();
-        for (copy, holding) in held {
-            let (count, hosts) = self.parts_at(deployment, None, &copy.region, &holding);
-            let local: BTreeSet<u32> = hosts
-                .iter()
-                .filter(|(_, host, _)| host.is_none())
-                .map(|(part, ..)| *part)
-                .collect();
-            if count == 0 || (0..count).any(|part| !local.contains(&part)) {
-                let reason = format!("a part of {} lies on another host", copy.region);
-                skipped.push((copy.key, reason));
-                continue;
-            }
-            for part in local {
-                let held_key = (deployment.to_owned(), copy.region.clone(), part);
-                let Some(pool) = self.parts.get(&held_key).map(|held| held.pool) else {
-                    continue;
-                };
-                let of = pages.entry(pool).or_default();
-                of.extend(
-                    (0..copy.count).map(|unit| (unit_key(&copy.key, unit), copy.first + unit)),
-                );
-            }
-        }
-        if pages.is_empty() {
-            self.release_holds(deployment, holder);
-        }
-        (pages.into_iter().collect(), skipped)
     }
 
     /// Returns the pool session id if `engine` is open and was opened by client `id`.

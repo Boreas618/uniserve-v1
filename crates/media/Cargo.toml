@@ -14,12 +14,14 @@ links = "ffmpeg"
 vendored = []
 
 [dependencies]
-base64.workspace = true
+clap.workspace = true
 image.workspace = true
+libc.workspace = true
 # The greatest common divisor a video stream's display aspect is reduced by.
 num-integer.workspace = true
+proto.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+service.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

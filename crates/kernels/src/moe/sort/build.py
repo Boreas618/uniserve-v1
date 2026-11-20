@@ -6,6 +6,8 @@ The kernels read every extent at launch, so the module takes no constant and
 one object serves every sort.
 """
 
+import json
+
 from uniserve_compile import cuda
 
 
@@ -15,3 +17,30 @@ def compile(request):
         for name in ("entry.cpp", "routing.cu")
     ]
     cuda.native(request, units)
+    metadata = {
+        "name": "uniserve_launch",
+        "signature": {
+            "ids": "*i32",
+            "scales": "*u8",
+            "tile_to_expert": "*i32",
+            "tile_to_limit": "*i32",
+            "expanded_to_permuted": "*i32",
+            "permuted_to_expanded": "*i32",
+            "total_padded_tokens": "*i32",
+            "num_non_exiting_tiles": "*i32",
+            "tokens": "i64",
+            "top": "i64",
+            "experts": "i64",
+            "local_experts": "i64",
+            "local_offset": "i64",
+            "tile_tokens": "i64",
+            "scales_dtype": "i64",
+            "error": "char[512]",
+            "live_tokens": "*i32",
+            "permuted_to_token": "*i32",
+        },
+        "error_bytes": 0,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

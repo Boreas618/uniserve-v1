@@ -9,6 +9,8 @@ expressions round as PyTorch's do. The module states no constant: every extent
 and the epsilon travel in the call.
 """
 
+import json
+
 from uniserve_compile import cuda, fetch
 from uniserve_compile.request import Request
 
@@ -25,3 +27,24 @@ def compile(request: Request) -> None:
         host_contraction=False,
     )
     cuda.native(request, [unit])
+    metadata = {
+        "name": "uniserve_launch",
+        "signature": {
+            "values": "*fp32",
+            "values_batch": "i64",
+            "values_channel": "i64",
+            "values_frame": "i64",
+            "values_pixel": "i64",
+            "frames": "i64",
+            "pixels": "i64",
+            "channels_per_group": "i64",
+            "groups": "i64",
+            "epsilon": "fp32",
+            "mean": "*fp32",
+            "rstd": "*fp32",
+        },
+        "error_bytes": 512,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

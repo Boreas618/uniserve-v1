@@ -3,210 +3,22 @@
 //!
 //! A product over a calibrated NVFP4 weight reads its activation in the weight's own
 //! representation: packed E2M1 codes, two a byte, with one E4M3 scale per block of sixteen
-//! elements and one FP32 factor per row. [`nvfp4_quantize`] is that encoding as a function; the
-//! products that encode their own activation ([`linear_nvfp4`](super::linear_nvfp4), the routed
-//! expert products of [`super::gather_gemm_nvfp4`] and [`super::route_gemm_nvfp4`]) make the same
-//! launch over buffers of their own heights.
-//!
-//! ```text
-//! scale[row, block]   = e4m3(amax(block) · global_scale / 6)          round to nearest even
-//! code[row, element]  = e2m1(x / (scale · (1 / global_scale)))        round to nearest even
-//! factor[row]         = 1 / global_scale
-//! x̂[row, element]     = code · scale · factor
-//! ```
-//!
-//! The device's encoder multiplies by the hardware's approximate reciprocals where the formula
-//! divides (`1 / 6`, `1 / global_scale` and `1 / (scale · factor)`), so a code or a scale that
-//! lies on a rounding boundary may differ from the formula's by one step; a device check
-//! compares the two under the consuming product's tolerance.
+//! elements and one FP32 factor per row. The products that encode their own activation
+//! ([`linear_nvfp4`](super::linear_nvfp4), the routed expert products of
+//! [`super::gather_gemm_nvfp4`] and [`super::route_gemm_nvfp4`]) share [`launch_quantize`] and the
+//! CPU encoding/decoding helpers here.
 
-use float8::F8E4M3;
 use ops::fp4::{BLOCK_ELEMENTS, Nvfp4Quantize, QuantizeArgs, ScaleLayout};
 use tensor::{D, DType, Device, Tensor};
 
 use crate::error::{Error, Result};
-use crate::functional::common::{ACCUMULATE, Fused, as_rows, columns, compute};
+use crate::functional::common::ACCUMULATE;
 
 /// The eight magnitudes an E2M1 code states, then the same negated: a code's fourth bit is its
 /// sign.
 const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
-
-/// The largest byte that is a finite E4M3 value, 448; the byte after it is the format's NaN.
-const E4M3_LARGEST: u8 = 0x7e;
-
-/// The NVFP4 encoding of `x`: `(values, scales)`, the packed E2M1 codes and their E4M3 block
-/// scales under `global_scale` (module formula).
-///
-/// `x` is a BF16 or FP16 activation of `[..., k]`, `k` whole sixteen-element blocks, read as its
-/// rows; `global_scale` is the `[1]` FP32 encoder scale, the reciprocal of the activation's
-/// tensor scale. `values` is `[rows, k / 2]` U8, the even element of each pair in the low
-/// nibble; `scales` holds one U8 byte per block, the E4M3 scale's bits, arranged in `layout`
-/// ([`ScaleLayout::shape`]) with the padding of the swizzled table zero. Each row's factor is
-/// `1 / global_scale`, which a product multiplies its block scales by.
-///
-/// On CPU tensors a negative element keeps its sign bit when its magnitude rounds to zero, as
-/// the device's conversion of a negative zero does; both decode to zero.
-///
-/// # Errors
-///
-/// When `x` is not BF16 or FP16 rows of whole blocks, `global_scale` is not one FP32 number, or
-/// the operator refuses its arguments.
-pub fn nvfp4_quantize(
-    x: &Tensor,
-    global_scale: &Tensor,
-    layout: ScaleLayout,
-) -> Result<(Tensor, Tensor)> {
-    const OWNER: &str = Nvfp4QuantizeCall::OWNER;
-    let refuse = |problem: String| Error::shape(OWNER, problem);
-
-    let k = columns(OWNER, x)?;
-    if !k.is_multiple_of(BLOCK_ELEMENTS) {
-        return Err(refuse(format!(
-            "rows of {k} elements are not whole sixteen-element blocks"
-        )));
-    }
-    if !matches!(x.dtype(), DType::BF16 | DType::F16) {
-        return Err(refuse(format!(
-            "{} activations; NVFP4 encodes BF16 or FP16",
-            ops::abi::name(x.dtype())
-        )));
-    }
-    if global_scale.dtype() != DType::F32 || global_scale.elem_count() != 1 {
-        return Err(refuse(format!(
-            "the global scale is {} {:?}, and the encoder reads one FP32 number",
-            ops::abi::name(global_scale.dtype()),
-            global_scale.dims()
-        )));
-    }
-
-    let rows = as_rows(OWNER, x)?;
-    let count = rows.dims()[0];
-    let (packed, blocks) = ((k / 2) as usize, (k / BLOCK_ELEMENTS) as usize);
-    let table = layout.shape(count as u64, u64::from(k));
-    let table = (table[0] as usize, table[1] as usize);
-
-    compute(Nvfp4QuantizeCall {
-        x,
-        rows,
-        global_scale,
-        layout,
-        k,
-        count,
-        packed,
-        blocks,
-        table,
-    })
-}
-
-/// A checked call of [`nvfp4_quantize`]: `rows` is `x` as its rows, and the extents are their encoding's.
-struct Nvfp4QuantizeCall<'t> {
-    x: &'t Tensor,
-    rows: Tensor,
-    global_scale: &'t Tensor,
-    layout: ScaleLayout,
-    k: u32,
-    count: usize,
-    packed: usize,
-    blocks: usize,
-    table: (usize, usize),
-}
-
-impl Nvfp4QuantizeCall<'_> {
-    const OWNER: &'static str = "nvfp4_quantize";
-}
-
-impl Fused for Nvfp4QuantizeCall<'_> {
-    type Output = (Tensor, Tensor);
-
-    fn device(&self) -> &Device {
-        self.x.device()
-    }
-
-    fn cpu(self) -> Result<Self::Output> {
-        let Self {
-            rows,
-            global_scale,
-            layout,
-            k,
-            count,
-            packed,
-            blocks,
-            table,
-            ..
-        } = self;
-        let (codes, scale) = encoded(&rows, global_scale)?;
-
-        // Each element's nibble: the index of its magnitude among the eight, and its sign bit.
-        let magnitude = codes.abs()?.reshape((count, k as usize))?;
-        let negative = rows.to_dtype(ACCUMULATE)?.lt(0.0)?;
-        let mut nibble = negative.to_dtype(ACCUMULATE)?.affine(8.0, 0.0)?;
-        for step in &E2M1[1..8] {
-            nibble = (nibble + magnitude.ge(f64::from(*step))?.to_dtype(ACCUMULATE)?)?;
-        }
-
-        // Two nibbles a byte, the even element low.
-        let pairs = nibble.reshape((count, packed, 2))?;
-        let values = (pairs.narrow(D::Minus1, 0, 1)?
-            + pairs.narrow(D::Minus1, 1, 1)?.affine(16.0, 0.0)?)?
-        .reshape((count, packed))?
-        .to_dtype(DType::U8)?;
-
-        // A scale's byte is its rank among the format's positive values, which ascend with
-        // their bits.
-        let positive: Vec<f32> = (1..=E4M3_LARGEST)
-            .map(|byte| F8E4M3::from_bits(byte).to_f32())
-            .collect();
-        let bytes = scale
-            .unsqueeze(D::Minus1)?
-            .broadcast_ge(&Tensor::new(positive.as_slice(), &Device::Cpu)?)?
-            .to_dtype(ACCUMULATE)?
-            .sum(D::Minus1)?
-            .to_dtype(DType::U8)?;
-
-        let scales = match layout {
-            ScaleLayout::Linear => bytes,
-            ScaleLayout::Swizzled128X4 => {
-                Tensor::zeros(table.0 * table.1, DType::U8, &Device::Cpu)?
-                    .scatter(
-                        &swizzled_offsets(count, blocks, table.1)?,
-                        &bytes.flatten_all()?,
-                        0,
-                    )?
-                    .reshape(table)?
-            }
-        };
-        Ok((values, scales))
-    }
-
-    fn launch(self) -> Result<Self::Output> {
-        let Self {
-            rows,
-            global_scale,
-            layout,
-            count,
-            packed,
-            table,
-            ..
-        } = self;
-        let values = ops::empty((count, packed), DType::U8)?;
-        let scales = ops::empty(table, DType::U8)?;
-        let factor = ops::empty(count, DType::F32)?;
-
-        launch_quantize(
-            &rows,
-            global_scale,
-            layout,
-            (
-                ops::operand(&values)?,
-                ops::operand(&scales)?,
-                ops::operand(&factor)?,
-            ),
-        )?;
-        Ok((values, scales))
-    }
-}
 
 /// The encoder's one launch: `rows`, `[m, k]`, encoded under `global_scale` into `encoded`, the
 /// kernel's three results `(values, scales, factor)`: `[m, k / 2]` packed codes, the block

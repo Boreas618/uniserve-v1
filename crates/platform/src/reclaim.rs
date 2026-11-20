@@ -22,8 +22,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Mutex, OnceLock};
-use std::thread;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
 
 use crate::driver::driver;
 use crate::sys::cuda as sys;
@@ -34,6 +34,7 @@ type Release = Box<dyn FnOnce() -> Result<()> + Send>;
 enum Message {
     Release(Release),
     Flush(SyncSender<()>),
+    Shutdown,
 }
 
 /// Set once the process enters [`crate::PrimaryContext::reset_all`]: no further
@@ -45,53 +46,136 @@ pub(crate) fn discarding() -> bool {
     DISCARDING.load(Ordering::Acquire)
 }
 
-/// Failures since the previous flush: their count and the first one.
+/// Failures recorded outside the worker (for example when the reclaimer thread
+/// could not be started and a release ran inline) or by the worker since the
+/// previous flush: their count and the first one.
 static FAILURES: Mutex<(usize, Option<Error>)> = Mutex::new((0, None));
 
-fn record(error: Error) {
-    let mut failures = lock(&FAILURES);
-    failures.0 += 1;
-    failures.1.get_or_insert(error);
+fn record_in(failures: &Mutex<(usize, Option<Error>)>, error: Error) {
+    let mut guard = lock(failures);
+    guard.0 += 1;
+    guard.1.get_or_insert(error);
 }
 
-fn run(release: Release) {
-    if let Err(error) = release() {
-        record(error);
+fn take_failures(failures: &Mutex<(usize, Option<Error>)>) -> Result<()> {
+    let mut guard = failures.lock().unwrap_or_else(PoisonError::into_inner);
+    let (failed, first) = std::mem::take(&mut *guard);
+    match first {
+        Some(first) => Err(Error::Reclaim {
+            failed,
+            first: Box::new(first),
+        }),
+        None => Ok(()),
     }
 }
 
-fn reclaimer() -> Option<&'static Sender<Message>> {
-    static RECLAIMER: OnceLock<Option<Sender<Message>>> = OnceLock::new();
+fn run_in(failures: &Mutex<(usize, Option<Error>)>, release: Release) {
+    if let Err(error) = release() {
+        record_in(failures, error);
+    }
+}
 
+/// Background reclaimer worker state, factored so unit tests can exercise
+/// thread-exit and discard behavior on an isolated worker without altering the
+/// process-wide singleton.
+struct ReclaimerWorker {
+    sender: Sender<Message>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ReclaimerWorker {
+    fn spawn(
+        name: &str,
+        discarding_flag: impl Fn() -> bool + Send + 'static,
+        record_failure: impl Fn(Error) + Send + 'static,
+        init_thread: impl FnOnce() + Send + 'static,
+    ) -> Option<Self> {
+        let (sender, receiver) = mpsc::channel::<Message>();
+        let handle = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                init_thread();
+                for message in receiver {
+                    match message {
+                        Message::Release(release) => {
+                            if !discarding_flag()
+                                && let Err(error) = release()
+                            {
+                                record_failure(error);
+                            }
+                        }
+                        // Messages are handled in order, so every release
+                        // queued before the flush has completed.
+                        Message::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                        Message::Shutdown => break,
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            sender,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn defer_or_run(&self, release: Release, fallback: impl FnOnce(Release)) {
+        if let Err(mpsc::SendError(Message::Release(release))) =
+            self.sender.send(Message::Release(release))
+        {
+            fallback(release);
+        }
+    }
+
+    /// Waits for all queued releases to finish. Returns
+    /// [`Error::ReclaimThreadExited`] if the background worker thread has
+    /// exited or panicked before acknowledging the flush.
+    fn flush_barrier(&self) -> Result<()> {
+        let (done, completed) = mpsc::sync_channel(1);
+        self.sender
+            .send(Message::Flush(done))
+            .map_err(|_| Error::ReclaimThreadExited)?;
+        completed.recv().map_err(|_| Error::ReclaimThreadExited)
+    }
+
+    /// Signals the background worker to exit after any in-flight release
+    /// finishes and joins its thread so no background driver calls can race
+    /// with context destruction at process exit.
+    fn shutdown_and_join(&self) -> Result<()> {
+        let _ = self.sender.send(Message::Shutdown);
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle
+            && handle.join().is_err()
+        {
+            return Err(Error::ReclaimThreadExited);
+        }
+        Ok(())
+    }
+}
+
+static RECLAIMER: OnceLock<Option<ReclaimerWorker>> = OnceLock::new();
+
+fn reclaimer() -> Option<&'static ReclaimerWorker> {
     RECLAIMER
         .get_or_init(|| {
-            let (sender, receiver) = mpsc::channel::<Message>();
-            thread::Builder::new()
-                .name("cuda-reclaim".into())
-                .spawn(move || {
+            ReclaimerWorker::spawn(
+                "cuda-reclaim",
+                discarding,
+                |error| record_in(&FAILURES, error),
+                || {
                     if let Ok(driver) = driver() {
                         let mut mode = sys::CU_STREAM_CAPTURE_MODE_RELAXED;
                         // SAFETY: sets this thread's capture interaction mode;
                         // the driver writes back the previous mode.
                         let _ = unsafe { (driver.thread_exchange_capture_mode)(&mut mode) };
                     }
-                    for message in receiver {
-                        match message {
-                            Message::Release(release) => {
-                                if !discarding() {
-                                    run(release);
-                                }
-                            }
-                            // Messages are handled in order, so every release
-                            // queued before the flush has completed.
-                            Message::Flush(done) => {
-                                let _ = done.send(());
-                            }
-                        }
-                    }
-                })
-                .ok()
-                .map(|_| sender)
+                },
+            )
         })
         .as_ref()
 }
@@ -130,45 +214,152 @@ pub(crate) fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
     }
     let release: Release = Box::new(release);
     match reclaimer() {
-        Some(sender) => {
-            if let Err(mpsc::SendError(Message::Release(release))) =
-                sender.send(Message::Release(release))
-            {
-                run(release);
-            }
-        }
-        None => run(release),
+        Some(worker) => worker.defer_or_run(release, |r| run_in(&FAILURES, r)),
+        None => run_in(&FAILURES, release),
     }
 }
 
-/// Stops running queued releases and waits for any in-flight release to finish
-/// so [`crate::PrimaryContext::reset_all`] can reset primary contexts without
-/// waiting through tens of thousands of per-segment driver frees right before
-/// process exit.
+/// Stops running queued releases, waits for any in-flight release to finish,
+/// and joins the `cuda-reclaim` background thread (without spawning one if it
+/// was never started) so [`crate::PrimaryContext::reset_all`] can reset primary
+/// contexts without racing with deferred frees at process exit.
 pub(crate) fn discard() -> Result<()> {
     DISCARDING.store(true, Ordering::Release);
-    flush()
+    let stopped = match RECLAIMER.get() {
+        Some(Some(worker)) => worker.shutdown_and_join(),
+        Some(None) | None => Ok(()),
+    };
+    let failures = take_failures(&FAILURES);
+    stopped.and(failures)
 }
 
 /// Waits until every release queued before this call has run.
 ///
-/// Returns [`Error::Reclaim`] if any deferred release failed since the
-/// previous flush; the failed storage remains allocated until process exit.
+/// # Errors
+///
+/// Returns [`Error::ReclaimThreadExited`] if the background `cuda-reclaim`
+/// thread has exited or panicked, or [`Error::Reclaim`] if any deferred
+/// release failed since the previous flush (the failed storage remains
+/// allocated until process exit).
 pub fn flush() -> Result<()> {
-    if let Some(sender) = reclaimer() {
-        let (done, completed) = mpsc::sync_channel(1);
-        if sender.send(Message::Flush(done)).is_ok() {
-            let _ = completed.recv();
-        }
+    let barrier = match RECLAIMER.get() {
+        Some(Some(worker)) => worker.flush_barrier(),
+        Some(None) | None => Ok(()),
+    };
+    let failures = take_failures(&FAILURES);
+    barrier.and(failures)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    #[test]
+    fn flush_succeeds_and_reports_release_failures_on_live_worker() {
+        let failures = Arc::new(Mutex::new((0usize, None)));
+        let failures_cb = Arc::clone(&failures);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let worker = ReclaimerWorker::spawn(
+            "test-reclaim-ok",
+            || false,
+            move |err| record_in(&failures_cb, err),
+            || {},
+        )
+        .unwrap();
+
+        let ran_cb = Arc::clone(&ran);
+        worker.defer_or_run(
+            Box::new(move || {
+                ran_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+            |_| unreachable!(),
+        );
+        worker.flush_barrier().unwrap();
+        assert_eq!(ran.load(Ordering::Acquire), 1);
+        assert!(take_failures(&failures).is_ok());
+
+        worker.defer_or_run(Box::new(|| Err(Error::invalid("boom"))), |_| unreachable!());
+        worker.flush_barrier().unwrap();
+        assert!(matches!(
+            take_failures(&failures),
+            Err(Error::Reclaim { failed: 1, .. })
+        ));
+
+        worker.shutdown_and_join().unwrap();
     }
 
-    let mut failures = lock(&FAILURES);
-    let (failed, first) = std::mem::take(&mut *failures);
-    match first {
-        Some(first) => Err(Error::Reclaim {
-            failed,
-            first: Box::new(first),
-        }),
-        None => Ok(()),
+    #[test]
+    fn flush_returns_explicit_error_when_reclaim_thread_has_exited() {
+        // Case 1: worker already exited before `flush_barrier` sends `Message::Flush`.
+        let worker = ReclaimerWorker::spawn("test-reclaim-dead", || false, |_| {}, || {}).unwrap();
+        worker.shutdown_and_join().unwrap();
+        assert!(matches!(
+            worker.flush_barrier(),
+            Err(Error::ReclaimThreadExited)
+        ));
+
+        // Case 2: receiver accepts `Message::Flush` and drops the reply sender
+        // without replying (simulating a worker exit/panic mid-flush).
+        let (sender, receiver) = mpsc::channel::<Message>();
+        let handle = thread::spawn(move || {
+            let _msg = receiver.recv();
+            // Exit immediately without replying on `done`.
+        });
+        let worker = ReclaimerWorker {
+            sender,
+            handle: Mutex::new(Some(handle)),
+        };
+        assert!(matches!(
+            worker.flush_barrier(),
+            Err(Error::ReclaimThreadExited)
+        ));
+        worker.shutdown_and_join().unwrap();
+    }
+
+    #[test]
+    fn discard_finishes_in_flight_release_skips_queued_and_joins_worker() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_cb = Arc::clone(&flag);
+        let worker = ReclaimerWorker::spawn(
+            "test-reclaim-discard",
+            move || flag_cb.load(Ordering::Acquire),
+            |_| {},
+            || {},
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let skipped = Arc::new(AtomicUsize::new(0));
+        let skipped_cb = Arc::clone(&skipped);
+
+        worker.defer_or_run(
+            Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            }),
+            |_| unreachable!(),
+        );
+        // Wait until the first release is actively in flight.
+        entered_rx.recv().unwrap();
+
+        worker.defer_or_run(
+            Box::new(move || {
+                skipped_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+            |_| unreachable!(),
+        );
+
+        flag.store(true, Ordering::Release);
+        release_tx.send(()).unwrap();
+        worker.shutdown_and_join().unwrap();
+
+        assert_eq!(skipped.load(Ordering::Acquire), 0);
     }
 }

@@ -29,6 +29,17 @@ impl HubAsset {
         Self::parsed(text, false)
     }
 
+    /// Parses either `hf://<owner>/<name>[@<revision>][/<folder>]` or a bare
+    /// `<owner>/<name>[@<revision>][/<folder>]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `text` does not name a valid Hugging Face checkpoint.
+    pub fn parse_locator(text: &str) -> Result<Self> {
+        let stripped = text.strip_prefix("hf://").unwrap_or(text);
+        Self::parsed(stripped, false)
+    }
+
     /// Parses `hf://<owner>/<name>@<revision>[/<folder>]` requiring an explicit revision.
     ///
     /// # Errors
@@ -39,6 +50,21 @@ impl HubAsset {
             Error::invalid(format!("{text:?} is not hf://<owner>/<name>@<revision>"))
         })?;
         Self::parsed(pinned, true)
+    }
+
+    /// The `<owner>/<name>` repository identifier.
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    /// The git reference or commit SHA to resolve.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Optional subdirectory inside the repository snapshot.
+    pub fn subfolder(&self) -> Option<&str> {
+        self.subfolder.as_deref()
     }
 
     fn parsed(text: &str, pinned: bool) -> Result<Self> {
@@ -129,7 +155,13 @@ impl fmt::Display for HubAsset {
 /// `HF_TOKEN`, `HF_HUB_OFFLINE`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubSettings {
+    /// Primary Hugging Face Hub cache directory (`HF_HUB_CACHE`, else `HF_HOME/hub`, else
+    /// `XDG_CACHE_HOME/huggingface/hub`, else `$HOME/.cache/huggingface/hub`).
     pub cache: PathBuf,
+    /// Additional read-only fallback cache directories consulted when looking up cached snapshots
+    /// (for example `$HOME/.cache/huggingface/hub` when `XDG_CACHE_HOME` is redirected per-worker).
+    #[serde(default)]
+    pub fallback_caches: Vec<PathBuf>,
     pub endpoint: Option<String>,
     pub token: Option<String>,
     pub offline: bool,
@@ -172,19 +204,38 @@ impl HubSettings {
                 .join("huggingface")
         });
         let cache = variable("HF_HUB_CACHE").map_or_else(|| home.join("hub"), PathBuf::from);
+        let mut fallback_caches = Vec::new();
+        if let Some(user_home) = variable("HOME") {
+            let default_hub = Path::new(&user_home)
+                .join(".cache")
+                .join("huggingface")
+                .join("hub");
+            if default_hub != cache {
+                fallback_caches.push(default_hub);
+            }
+        }
         Ok(Self {
             cache,
+            fallback_caches,
             endpoint: variable("HF_ENDPOINT"),
             token: variable("HF_TOKEN"),
             offline,
         })
     }
+
+    /// Candidate cache directories in lookup order: primary [`Self::cache`] first, then each entry
+    /// in [`Self::fallback_caches`].
+    pub fn cache_dirs(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.cache.as_path())
+            .chain(self.fallback_caches.iter().map(PathBuf::as_path))
+    }
 }
 
-/// Hugging Face Hub client paired with its local cache directory.
+/// Hugging Face Hub client paired with its local cache directories.
 pub struct Hub {
     api: Api,
     cache: Cache,
+    fallback_caches: Vec<Cache>,
     offline: bool,
 }
 
@@ -196,6 +247,11 @@ impl Hub {
     /// Returns [`Error::Invalid`] when the underlying `hf-hub` client cannot be built.
     pub fn new(settings: HubSettings) -> Result<Self> {
         let cache = Cache::new(settings.cache);
+        let fallback_caches = settings
+            .fallback_caches
+            .into_iter()
+            .map(Cache::new)
+            .collect();
         let mut builder = ApiBuilder::from_cache(cache.clone()).with_progress(false);
         if let Some(endpoint) = settings.endpoint {
             builder = builder.with_endpoint(endpoint);
@@ -212,6 +268,7 @@ impl Hub {
         Ok(Self {
             api,
             cache,
+            fallback_caches,
             offline: settings.offline,
         })
     }
@@ -223,6 +280,57 @@ impl Hub {
     /// As [`HubSettings::from_env`] and [`Hub::new`].
     pub fn from_env() -> Result<Self> {
         Self::new(HubSettings::from_env()?)
+    }
+
+    /// Whether `HF_HUB_OFFLINE` forbids remote Hub network requests.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Looks up a cached snapshot of `asset` across the primary and fallback cache directories
+    /// without performing any network I/O.
+    ///
+    /// Returns `Ok(None)` when no cached snapshot is present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if reading a cache reference file fails with an error other than
+    /// `NotFound`.
+    pub fn try_cached_snapshot(&self, asset: &HubAsset) -> Result<Option<Snapshot>> {
+        for cache in std::iter::once(&self.cache).chain(self.fallback_caches.iter()) {
+            if let Some(snapshot) = lookup_in_cache(cache, asset)? {
+                return Ok(Some(snapshot));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves `asset` from the local cache or fails with [`Error::NotCached`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotCached`] when no cached snapshot exists, or [`Error::Io`] on read error.
+    pub fn cached_snapshot(&self, asset: &HubAsset) -> Result<Snapshot> {
+        if let Some(snapshot) = self.try_cached_snapshot(asset)? {
+            return Ok(snapshot);
+        }
+        let expected = if is_commit(&asset.revision) {
+            asset.within(
+                self.cache
+                    .repo(asset.at(&asset.revision))
+                    .pointer_path(&asset.revision),
+            )
+        } else {
+            self.cache
+                .path()
+                .join(asset.repo().folder_name())
+                .join("refs")
+                .join(&asset.revision)
+        };
+        Err(Error::NotCached {
+            asset: asset.to_string(),
+            path: expected,
+        })
     }
 
     /// Resolves `asset` to its local cache [`Snapshot`].
@@ -280,45 +388,36 @@ impl Hub {
             }),
         })
     }
+}
 
-    fn cached_snapshot(&self, asset: &HubAsset) -> Result<Snapshot> {
-        let commit = if is_commit(&asset.revision) {
-            asset.revision.clone()
-        } else {
-            let reference = self
-                .cache
-                .path()
-                .join(asset.repo().folder_name())
-                .join("refs")
-                .join(&asset.revision);
-            match std::fs::read_to_string(&reference) {
-                Ok(commit) => commit.trim().to_owned(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::NotCached {
-                        asset: asset.to_string(),
-                        path: reference,
-                    });
-                }
-                Err(source) => {
-                    return Err(Error::Io {
-                        path: reference,
-                        source,
-                    });
-                }
+fn lookup_in_cache(cache: &Cache, asset: &HubAsset) -> Result<Option<Snapshot>> {
+    let commit = if is_commit(&asset.revision) {
+        asset.revision.clone()
+    } else {
+        let reference = cache
+            .path()
+            .join(asset.repo().folder_name())
+            .join("refs")
+            .join(&asset.revision);
+        match std::fs::read_to_string(&reference) {
+            Ok(commit) => commit.trim().to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(Error::Io {
+                    path: reference,
+                    source,
+                });
             }
-        };
-        let directory = asset.within(self.cache.repo(asset.at(&commit)).pointer_path(&commit));
-        if !directory.is_dir() {
-            return Err(Error::NotCached {
-                asset: asset.to_string(),
-                path: directory,
-            });
         }
-        Ok(Snapshot {
-            directory,
-            listed: None,
-        })
+    };
+    let directory = asset.within(cache.repo(asset.at(&commit)).pointer_path(&commit));
+    if !directory.is_dir() {
+        return Ok(None);
     }
+    Ok(Some(Snapshot {
+        directory,
+        listed: None,
+    }))
 }
 
 /// Resolved local snapshot directory with optional remote file listing.
@@ -397,29 +496,31 @@ mod tests {
 
     #[test]
     fn hub_settings_follow_standard_env_precedence() {
-        let cache = |variables: &[(&str, &str)]| {
+        let settings = |variables: &[(&str, &str)]| {
             let map: std::collections::BTreeMap<String, String> = variables
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
-            HubSettings::from_variables(|name| map.get(name).cloned())
-                .unwrap()
-                .cache
+            HubSettings::from_variables(|name| map.get(name).cloned()).unwrap()
         };
         assert_eq!(
-            cache(&[("HOME", "/home/u")]),
+            settings(&[("HOME", "/home/u")]).cache,
             Path::new("/home/u/.cache/huggingface/hub")
         );
+        assert!(settings(&[("HOME", "/home/u")]).fallback_caches.is_empty());
+
+        let xdg = settings(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/x")]);
+        assert_eq!(xdg.cache, Path::new("/x/huggingface/hub"));
         assert_eq!(
-            cache(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/x")]),
-            Path::new("/x/huggingface/hub")
+            xdg.fallback_caches,
+            vec![PathBuf::from("/home/u/.cache/huggingface/hub")]
         );
         assert_eq!(
-            cache(&[("HOME", "/home/u"), ("HF_HOME", "/hf")]),
+            settings(&[("HOME", "/home/u"), ("HF_HOME", "/hf")]).cache,
             Path::new("/hf/hub")
         );
         assert_eq!(
-            cache(&[("HF_HOME", "/hf"), ("HF_HUB_CACHE", "/shared/hub")]),
+            settings(&[("HF_HOME", "/hf"), ("HF_HUB_CACHE", "/shared/hub")]).cache,
             Path::new("/shared/hub")
         );
     }
@@ -437,17 +538,48 @@ mod tests {
             "org/adapters@v2/student/dense"
         );
         assert_eq!(
+            HubAsset::parse_locator("hf://org/base@9bfb6693").unwrap(),
+            HubAsset::parse("org/base@9bfb6693").unwrap()
+        );
+        assert_eq!(
             HubAsset::parse_pin("hf://org/base@9bfb6693").unwrap(),
             HubAsset::parse("org/base@9bfb6693").unwrap()
         );
         for refused in [
             "model",
             "/srv/checkpoint",
+            "s3://bucket/prefix",
             "org/model/../other",
             "org/model//extra",
             "org/model@",
         ] {
             assert!(HubAsset::parse(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn cached_snapshot_checks_fallback_cache_dirs_and_commit_shas() {
+        let primary = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let sha = "bcf40ca6f457ed66f8badf13514943e390205fca";
+        let snapshot_dir = fallback
+            .path()
+            .join("models--FastVideo--FastH3")
+            .join("snapshots")
+            .join(sha)
+            .join("vsa-datafree");
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+
+        let hub = Hub::new(HubSettings {
+            cache: primary.path().to_path_buf(),
+            fallback_caches: vec![fallback.path().to_path_buf()],
+            endpoint: None,
+            token: None,
+            offline: true,
+        })
+        .unwrap();
+        let asset = HubAsset::parse(&format!("FastVideo/FastH3@{sha}/vsa-datafree")).unwrap();
+        let found = hub.cached_snapshot(&asset).unwrap();
+        assert_eq!(found.directory(), snapshot_dir);
     }
 }

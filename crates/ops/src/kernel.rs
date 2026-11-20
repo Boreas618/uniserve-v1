@@ -589,7 +589,14 @@ impl Arguments {
                     ),
                 ));
             };
-            let Some(encoded) = reads.encode(word.value) else {
+            let encoded = match (reads, word.value) {
+                // Cubin kernels accept a null pointer (`0`) for optional `*T` parameters (such as
+                // `map`/`live`/`load` in `topk_softmax`). Non-zero integers remain refused so
+                // callers cannot forge device addresses from scalars.
+                (Reads::Address, Value::Integer(0)) => Some(0),
+                _ => reads.encode(word.value),
+            };
+            let Some(encoded) = encoded else {
                 return Err(self.refused(
                     metadata,
                     format!(
@@ -674,24 +681,96 @@ impl NativeMetadata {
     /// Packs positional [`crate::compute::Arg`] values into a C-aligned byte buffer matching
     /// [`Self::signature`] plus trailing [`Self::error_bytes`]. Returns the buffer and optional
     /// `(offset, len)` of the error field.
+    ///
+    /// Two non-argument field forms are also supported in `signature` for C call structures that
+    /// cannot be represented by positional scalar arguments alone:
+    /// - `"char[N]"` reserves `N` zero-initialized bytes inline (alignment 1) and records the
+    ///   error buffer span when the field is named `"error"` (for structures with fields trailing
+    ///   `error`, such as `uniserve_moe_sort_call`).
+    /// - `"<type>=<literal>"` writes a fixed scalar value of `<type>` (for signed sentinel fields
+    ///   such as `window_left: i64=-1` in `uniserve_dense_attention_call`).
     pub(crate) fn pack_positional(
         &self,
         arguments: &[crate::compute::Arg<'_>],
     ) -> Result<PackedNativeCall> {
-        if arguments.len() != self.signature.len() {
+        let expected_args = self
+            .signature
+            .iter()
+            .filter(|parameter| {
+                parse_char_array(&parameter.ty).is_none()
+                    && parse_fixed_field(&parameter.ty).is_none()
+            })
+            .count();
+        if arguments.len() != expected_args {
             return Err(Error::Signature {
                 operator: "launch",
                 kernel: self.name.clone(),
                 problem: format!(
                     "passed {} arguments to native entry taking {} fields",
                     arguments.len(),
-                    self.signature.len()
+                    expected_args
                 ),
             });
         }
+
         let mut buffer = Vec::new();
         let mut max_align = 1usize;
-        for (position, (parameter, arg)) in self.signature.iter().zip(arguments).enumerate() {
+        let mut inline_error_span: Option<(usize, usize)> = None;
+        let mut arg_iter = arguments.iter();
+
+        for (position, parameter) in self.signature.iter().enumerate() {
+            if let Some(len) = parse_char_array(&parameter.ty) {
+                let offset = buffer.len();
+                buffer.resize(offset + len, 0);
+                if parameter.name == "error" {
+                    if inline_error_span.is_some() || self.error_bytes > 0 {
+                        return Err(Error::Metadata(format!(
+                            "native module `{}` declares multiple error buffers",
+                            self.name
+                        )));
+                    }
+                    inline_error_span = Some((offset, len));
+                }
+                continue;
+            }
+
+            if let Some((base_ty, literal)) = parse_fixed_field(&parameter.ty) {
+                let Some(reads) = Reads::of(base_ty) else {
+                    return Err(Error::Metadata(format!(
+                        "native module `{}` field {position} `{}` has unsupported fixed type `{}`",
+                        self.name, parameter.name, base_ty
+                    )));
+                };
+                let Some(value) = parse_fixed_value(reads, literal) else {
+                    return Err(Error::Metadata(format!(
+                        "native module `{}` field {position} `{}` has invalid `{}` literal `{}`",
+                        self.name, parameter.name, base_ty, literal
+                    )));
+                };
+                let Some(word) = reads.encode(value) else {
+                    return Err(Error::Metadata(format!(
+                        "native module `{}` field {position} `{}`: literal `{}` does not fit `{}`",
+                        self.name, parameter.name, literal, base_ty
+                    )));
+                };
+                let (size, align) = field_layout(base_ty);
+                max_align = max_align.max(align);
+                let pad = (align - (buffer.len() % align)) % align;
+                buffer.resize(buffer.len() + pad, 0);
+                buffer.extend_from_slice(&word.to_le_bytes()[..size]);
+                continue;
+            }
+
+            let Some(arg) = arg_iter.next() else {
+                return Err(Error::Signature {
+                    operator: "launch",
+                    kernel: self.name.clone(),
+                    problem: format!(
+                        "missing argument for field {position} `{}`",
+                        parameter.name
+                    ),
+                });
+            };
             let Some(reads) = Reads::of(&parameter.ty) else {
                 return Err(Error::Signature {
                     operator: "launch",
@@ -732,6 +811,9 @@ impl NativeMetadata {
                 // `bias = None` in `gemm`). Non-zero integers remain refused so packages cannot
                 // forge arbitrary device addresses.
                 (Reads::Address, Value::Integer(0)) => Some(0),
+                // WASM launches pass `f32` scalars; widening `f32` into `double` (`fp64`) fields
+                // such as `uniserve_dense_attention_call::scale` is lossless.
+                (Reads::F64, Value::F32(v)) => Some(f64::from(v).to_bits()),
                 _ => reads.encode(value),
             };
             let Some(word) = word else {
@@ -754,11 +836,33 @@ impl NativeMetadata {
             buffer.resize(offset + self.error_bytes, 0);
             Some((offset, self.error_bytes))
         } else {
-            None
+            inline_error_span
         };
         let tail_pad = (max_align - (buffer.len() % max_align)) % max_align;
         buffer.resize(buffer.len() + tail_pad, 0);
         Ok((buffer, error_span))
+    }
+}
+
+/// Parses an inline fixed-size byte array declaration such as `"char[512]"`.
+fn parse_char_array(ty: &str) -> Option<usize> {
+    let inner = ty.strip_prefix("char[")?.strip_suffix(']')?;
+    let len = inner.parse::<usize>().ok()?;
+    (len > 0).then_some(len)
+}
+
+/// Splits a fixed-value field declaration such as `"i64=-1"` into `(type_name, literal)`.
+fn parse_fixed_field(ty: &str) -> Option<(&str, &str)> {
+    ty.split_once('=')
+}
+
+/// Parses a literal string for a fixed scalar field into a typed [`Value`].
+fn parse_fixed_value(reads: Reads, literal: &str) -> Option<Value> {
+    match reads {
+        Reads::Integer { .. } => literal.parse::<i128>().ok().map(Value::Integer),
+        Reads::F32 => literal.parse::<f32>().ok().map(Value::F32),
+        Reads::F64 => literal.parse::<f64>().ok().map(Value::F64),
+        Reads::Address => (literal == "0").then_some(Value::Address(0)),
     }
 }
 
@@ -774,34 +878,6 @@ fn field_layout(ty: &str) -> (usize, usize) {
         "i64" | "u64" | "fp64" => (8, 8),
         _ => (8, 8),
     }
-}
-
-/// Packs positional [`crate::compute::Arg`]s as 8-byte little-endian slots when a native module
-/// carries no `metadata.json`.
-pub(crate) fn pack_native_words(arguments: &[crate::compute::Arg<'_>]) -> Result<Vec<u8>> {
-    let mut buffer = Vec::with_capacity(arguments.len() * 8);
-    for arg in arguments {
-        let word = match arg {
-            crate::compute::Arg::Read(op) | crate::compute::Arg::Write(op) => op.ptr.address(),
-            crate::compute::Arg::Pointer(ptr) => ptr.address(),
-            crate::compute::Arg::I32(v) => i64::from(*v) as u64,
-            crate::compute::Arg::U32(v) => u64::from(*v),
-            crate::compute::Arg::I64(v) => *v as u64,
-            crate::compute::Arg::U64(v) => *v,
-            crate::compute::Arg::F32(v) => u64::from(v.to_bits()),
-            crate::compute::Arg::F64(v) => v.to_bits(),
-            crate::compute::Arg::Native(_) => {
-                return Err(Error::KernelForm {
-                    operator: "launch",
-                    kernel: String::new(),
-                    expected: "positional",
-                    actual: "native",
-                });
-            }
-        };
-        buffer.extend_from_slice(&word.to_le_bytes());
-    }
-    Ok(buffer)
 }
 
 /// A C entry of a loaded native library, with the name the package declares for it.
@@ -1034,8 +1110,10 @@ impl Image {
             pdl: metadata.launch_pdl,
             cooperative: metadata.launch_cooperative_grid,
         };
-        function
-            .launch_ex(stream, &config, parameters)
+        // SAFETY: `arguments.parameters(metadata)` validated every parameter count, name, and
+        // value against the cubin's declared signature and owns the backing word slots whose
+        // pointers are passed in `parameters`; `stream` is live for the duration of the launch.
+        unsafe { function.launch_ex(stream, &config, parameters) }
             .map_err(Error::Platform)
     }
 
@@ -1138,17 +1216,19 @@ impl Image {
             });
         };
 
-        let (mut buffer, error_span) = match metadata {
-            Some(meta) => meta.pack_positional(arguments)?,
-            None => (pack_native_words(arguments)?, None),
-        };
+        let meta = metadata.as_ref().ok_or_else(|| {
+            Error::Metadata(format!(
+                "native module `{}` lacks metadata.json required for positional launch",
+                entry.name()
+            ))
+        })?;
+        let (mut buffer, error_span) = meta.pack_positional(arguments)?;
         let ptr = buffer.as_mut_ptr().cast::<c_void>();
         let status = match stream {
             Some(stream) => stream
                 .with_context(|| {
                     // SAFETY: `ptr` points to a C-aligned buffer matching the module's declared
-                    // `NativeMetadata` signature (or 8-byte word slots) for the duration of this
-                    // synchronous FFI call.
+                    // `NativeMetadata` signature for the duration of this synchronous FFI call.
                     unsafe { (entry.function)(ptr.cast_const(), stream_handle(stream)) }
                 })
                 .map_err(Error::Platform)?,
@@ -2072,6 +2152,137 @@ int32_t uniserve_launch(TestCall* call, void* stream) {
             "unexpected error: {msg}"
         );
 
+        // 3. Missing metadata must return an explicit Metadata error rather than blindly casting
+        // raw 8-byte words into a C struct (UB).
+        let library_no_meta = platform::NativeLibrary::open(&so_path).expect("reopen native so");
+        let image_no_meta =
+            Image::load_native(library_no_meta, "uniserve_launch").expect("load native without meta");
+        let no_meta_err = image_no_meta
+            .native_positional(&args, None)
+            .expect_err("missing metadata must be refused");
+        assert!(
+            matches!(no_meta_err, Error::Metadata(_)),
+            "expected Error::Metadata, got {no_meta_err:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies inline `"char[512]"` error buffers (such as `uniserve_moe_sort_call`), fixed
+    /// signed fields (`"i64=-1"`), and lossless `f32 -> f64` widening (`uniserve_dense_attention_call`).
+    #[test]
+    fn native_metadata_packs_inline_error_fixed_fields_and_f32_to_f64() {
+        let moe_sort_meta: NativeMetadata = serde_json::from_str(
+            r#"{
+                "name": "uniserve_launch",
+                "signature": {
+                    "ids": "*i32",
+                    "scales": "*u8",
+                    "tile_to_expert": "*i32",
+                    "tile_to_limit": "*i32",
+                    "expanded_to_permuted": "*i32",
+                    "permuted_to_expanded": "*i32",
+                    "total_padded_tokens": "*i32",
+                    "num_non_exiting_tiles": "*i32",
+                    "tokens": "i64",
+                    "top": "i64",
+                    "experts": "i64",
+                    "local_experts": "i64",
+                    "local_offset": "i64",
+                    "tile_tokens": "i64",
+                    "scales_dtype": "i64",
+                    "error": "char[512]",
+                    "live_tokens": "*i32",
+                    "permuted_to_token": "*i32"
+                },
+                "error_bytes": 0
+            }"#,
+        )
+        .expect("parse moe_sort metadata");
+
+        let ptr = |addr: u64| Arg::Pointer(DevicePtr::from_address(addr));
+        let (buf, span) = moe_sort_meta
+            .pack_positional(&[
+                ptr(0x1000),
+                ptr(0x2000),
+                ptr(0x3000),
+                ptr(0x4000),
+                ptr(0x5000),
+                ptr(0x6000),
+                ptr(0x7000),
+                ptr(0x8000),
+                Arg::U64(16),
+                Arg::U64(8),
+                Arg::U64(128),
+                Arg::U64(128),
+                Arg::U64(0),
+                Arg::U64(128),
+                Arg::U64(5),
+                Arg::U64(0), // null live_tokens
+                ptr(0x9000),
+            ])
+            .expect("pack moe_sort");
+        assert_eq!(buf.len(), 648);
+        assert_eq!(span, Some((120, 512)));
+        assert_eq!(u64::from_le_bytes(buf[632..640].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(buf[640..648].try_into().unwrap()),
+            0x9000
+        );
+
+        let dense_meta: NativeMetadata = serde_json::from_str(
+            r#"{
+                "name": "uniserve_launch",
+                "signature": {
+                    "out": "*u8",
+                    "scale": "fp64",
+                    "window_left": "i64=-1",
+                    "causal": "i64"
+                },
+                "error_bytes": 512
+            }"#,
+        )
+        .expect("parse dense metadata");
+        let (buf, span) = dense_meta
+            .pack_positional(&[ptr(0x1000), Arg::F32(0.125), Arg::U64(0)])
+            .expect("pack dense");
+        assert_eq!(buf.len(), 32 + 512);
+        assert_eq!(span, Some((32, 512)));
+        assert_eq!(
+            f64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            0.125_f64
+        );
+        assert_eq!(i64::from_le_bytes(buf[16..24].try_into().unwrap()), -1_i64);
+        assert_eq!(i64::from_le_bytes(buf[24..32].try_into().unwrap()), 0_i64);
+    }
+
+    #[test]
+    fn cubin_arguments_accept_zero_as_null_pointer_and_refuse_nonzero_scalar() {
+        let meta = CubinMetadata::parse(
+            serde_json::json!({
+                "name": "_nullable",
+                "num_warps": 4,
+                "shared": 0,
+                "num_ctas": 1,
+                "launch_pdl": false,
+                "launch_cooperative_grid": false,
+                "signature": { "opt": "*i32" },
+                "global_scratch_size": 0,
+                "global_scratch_align": 1,
+                "profile_scratch_size": 0,
+                "profile_scratch_align": 1,
+                "definitions": {}
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("metadata");
+        let mut null_args = Arguments::new("test");
+        null_args.u64("opt", 0);
+        assert!(null_args.parameters(&meta).is_ok());
+
+        let mut bad_args = Arguments::new("test");
+        bad_args.u64("opt", 0x1000);
+        assert!(bad_args.parameters(&meta).is_err());
     }
 }

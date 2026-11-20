@@ -150,7 +150,9 @@ impl DeviceAllocation {
 
         if retainable {
             // Storage Server records account these physical pages. NVML also
-            // attributes them to their creator while this owner stays alive.
+            // attributes them to their creator until `cuMemRelease` runs in
+            // `VirtualRange`'s teardown closure.
+            range.track_created(rounded);
             crate::memory::vmm::count_created(device, rounded, true);
         }
 
@@ -244,20 +246,6 @@ impl DeviceAllocation {
                 let _guard = context.enter()?;
                 range.grant(access, protection)
             }
-        }
-    }
-}
-
-impl Drop for DeviceAllocation {
-    fn drop(&mut self) {
-        if matches!(
-            self.kind,
-            Kind::Exportable {
-                retainable: true,
-                ..
-            }
-        ) {
-            crate::memory::vmm::count_created(self.device, self.bytes, false);
         }
     }
 }

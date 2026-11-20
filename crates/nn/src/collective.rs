@@ -70,14 +70,8 @@ impl Split {
     }
 }
 
-/// This rank's index in the forward's group and the group's member count, or `None` when the
-/// forward is not partitioned or runs on CPU tensors with no context installed.
-pub fn split() -> Option<(u64, u64)> {
-    ops::collective::split()
-}
-
-/// Runs `operation` with the forward's collectives and [`split`] along axis `axis` of its
-/// partition, and the axis addressed before again once it returns.
+/// Runs `operation` with the forward's collectives along axis `axis` of its partition, and the
+/// axis addressed before again once it returns.
 ///
 /// A module partitioned along several axes (a sequence split inside a tensor split) addresses
 /// each collective's axis this way; outside any, the collectives go along the first. Which axis
@@ -111,45 +105,6 @@ pub fn all_reduce(x: &Tensor) -> Result<()> {
 /// elements of the same element type.
 pub fn all_gather(send: &Tensor, recv: &Tensor) -> Result<()> {
     Ok(ops::collective::all_gather(send, recv)?)
-}
-
-/// An unwritten tensor that holds one block of `block`'s shape and element type per rank of the
-/// forward's group, along the first axis: what a gather of every rank's block fills
-/// ([`all_gather`], [`start_gather_rows`]).
-///
-/// It is a block of the context's allocator, so a model that gathers into a tensor of its own
-/// names no allocation: it sets its own block and starts the gather of the rest.
-///
-/// # Errors
-///
-/// When no context is installed or it carries no group, or `block` has no axis.
-pub fn sequence_like(block: &Tensor) -> Result<Tensor> {
-    let Some((_, ranks)) = split() else {
-        return Err(crate::Error::Unsupported(
-            "a gather of every rank's block needs the group it runs over".to_owned(),
-        ));
-    };
-    let Some((rows, rest)) = block.dims().split_first() else {
-        return Err(crate::Error::shape(
-            "sequence_like",
-            "a block of no axis has no rank axis to gather along".to_owned(),
-        ));
-    };
-    let dims = [&[rows * ranks as usize], rest].concat();
-
-    Ok(ops::empty(dims, block.dtype())?)
-}
-
-/// Every rank's `send` in rank order: a new tensor of [`sequence_like`]'s shape, gathered.
-///
-/// # Errors
-///
-/// As [`sequence_like`] and [`all_gather`].
-pub fn gathered(send: &Tensor) -> Result<Tensor> {
-    let recv = sequence_like(send)?;
-
-    all_gather(send, &recv)?;
-    Ok(recv)
 }
 
 /// Exchanges equal blocks with every rank: block `j` of `send` goes to rank `j`, and block `j` of
@@ -217,20 +172,6 @@ pub fn start_gather_rows(
 /// collective returned.
 pub fn finish(started: usize) -> Result<()> {
     Ok(ops::collective::finish(started)?)
-}
-
-/// Waits for what the forward issued so far, when it is not being captured.
-///
-/// A module calls this after a launch that waits on its device for the other ranks of the group
-/// (an expert exchange): an eager forward that went on past such a launch could hold a lock its
-/// peers need to reach the same launch. A captured forward, a meta forward and a forward on CPU
-/// tensors have nothing to wait for.
-///
-/// # Errors
-///
-/// When the stream cannot be waited for.
-pub fn settle() -> Result<()> {
-    Ok(ops::collective::settle()?)
 }
 
 #[cfg(test)]

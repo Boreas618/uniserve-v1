@@ -5,10 +5,8 @@
 //! linear          a dense weight: one `gemm`
 //! linear_fp8      a per-tensor FP8 weight: the activation encoded (`fp8_quantize`) and the
 //!                 product over the two encodings (`fp8_gemm`)
-//! linear_nvfp4    an NVFP4 weight: the activation encoded (`nvfp4_quantize`, the encoding of
-//!                 [`super::nvfp4_quantize`]) and the packed product (`nvfp4_gemm`)
-//! linear_dequant  a weight-only weight (NVFP4 or FP8 blocks): one product that decodes the
-//!                 weight's tiles and reads the activation as it is (`dequant_gemm`)
+//! linear_nvfp4    an NVFP4 weight: the activation encoded (`nvfp4_quantize`) and the packed
+//!                 product (`nvfp4_gemm`)
 //! dynamic_scales  the two factors an encoded product reads, measured from its activation:
 //!                 each row's largest magnitude (`reduce`'s `absmax`) folded with the weight's
 //!                 (`dynamic_scale`)
@@ -22,18 +20,16 @@
 //! Every product accumulates in FP32 and rounds once into its input's element type; a bias
 //! joins the accumulator, except the packed product's, which joins the rounded product.
 
-use ops::dequant::{DequantGemm, DequantGemmArgs, Packing};
 use ops::dynamic_scale::{self, DynamicScale, FLOOR};
 use ops::fp4::{BLOCK_ELEMENTS, GemmArgs, Nvfp4Gemm, PACKED_M_CLASSES};
 use ops::fp8::{E4M3_MAX, Fp8Gemm, Fp8GemmArgs, Fp8Quantize, Fp8QuantizeArgs};
 use ops::gemm::{Args, Gemm};
-use ops::mxfp8::{Mxfp8Gemm, Mxfp8GemmArgs};
 use ops::reduce::{self, Function, Reduce};
 use tensor::{D, DType, Device, Tensor};
 
 use crate::error::{Error, Result};
 use crate::functional::common::{ACCUMULATE, Fused, as_rows, columns, compute, like_rows, vector};
-use crate::functional::nvfp4::{decoded, encoded, launch_quantize, weight_only_decoded};
+use crate::functional::nvfp4::{decoded, encoded, launch_quantize};
 
 pub use ops::gemm::WeightOrder;
 
@@ -57,7 +53,7 @@ pub fn linear(
 }
 
 /// `x · weightᵀ + bias` over a dense weight, rounded directly to `out_dtype`.
-pub fn linear_as(
+fn linear_as(
     x: &Tensor,
     weight: &Tensor,
     bias: Option<&Tensor>,
@@ -169,91 +165,6 @@ impl Fused for LinearCall<'_> {
             order,
         })?;
         like_rows(out, x)
-    }
-}
-
-/// Block-scaled MXFP8 dense matrix product (`E4M3` + `UE8M0` per-32 scales) into `out_dtype`.
-pub fn mxfp8_gemm(
-    codes: &Tensor,
-    a_scale: &Tensor,
-    weight: &Tensor,
-    w_scale: &Tensor,
-    groups: u64,
-    out_dtype: DType,
-) -> Result<Tensor> {
-    const OWNER: &str = "mxfp8_gemm";
-
-    let &[m, total_k] = codes.dims() else {
-        return Err(Error::shape(
-            OWNER,
-            format!("codes must be 2D, got {:?}", codes.dims()),
-        ));
-    };
-    let &[total_n, k] = weight.dims() else {
-        return Err(Error::shape(
-            OWNER,
-            format!("weight must be 2D, got {:?}", weight.dims()),
-        ));
-    };
-    if groups == 0 || total_k != (groups as usize) * k || !total_n.is_multiple_of(groups as usize) {
-        return Err(Error::shape(
-            OWNER,
-            format!(
-                "mismatched grouped shapes: codes [{m}, {total_k}], weight [{total_n}, {k}], groups {groups}"
-            ),
-        ));
-    }
-
-    compute(Mxfp8GemmCall {
-        codes,
-        a_scale,
-        weight,
-        w_scale,
-        m,
-        total_n,
-        groups,
-        out_dtype,
-    })
-}
-
-struct Mxfp8GemmCall<'t> {
-    codes: &'t Tensor,
-    a_scale: &'t Tensor,
-    weight: &'t Tensor,
-    w_scale: &'t Tensor,
-    m: usize,
-    total_n: usize,
-    groups: u64,
-    out_dtype: DType,
-}
-
-impl Fused for Mxfp8GemmCall<'_> {
-    type Output = Tensor;
-
-    fn device(&self) -> &Device {
-        self.codes.device()
-    }
-
-    fn cpu(self) -> Result<Self::Output> {
-        let _ = (self.a_scale, self.weight, self.w_scale, self.groups);
-        Ok(Tensor::zeros(
-            (self.m, self.total_n),
-            self.out_dtype,
-            &Device::Cpu,
-        )?)
-    }
-
-    fn launch(self) -> Result<Self::Output> {
-        let out = ops::empty((self.m, self.total_n), self.out_dtype)?;
-        ops::call::<Mxfp8Gemm>(Mxfp8GemmArgs {
-            codes: ops::operand(self.codes)?,
-            a_scale: ops::operand(self.a_scale)?,
-            weight: ops::operand(self.weight)?,
-            w_scale: ops::operand(self.w_scale)?,
-            out: ops::operand(&out)?,
-            groups: self.groups,
-        })?;
-        Ok(out)
     }
 }
 
@@ -396,152 +307,6 @@ impl Fused for LinearFp8Call<'_> {
             bias: bias.map(ops::operand).transpose()?,
             out: ops::operand(&out)?,
             alpha: ops::operand(alpha)?,
-        })?;
-        like_rows(out, x)
-    }
-}
-
-/// `x · decode(weight)ᵀ (+ bias)` over a weight-only weight: `[..., n]` in `x`'s element type
-/// for `x` of `[..., k]`, BF16 or FP16.
-///
-/// `values` and `scales` are the weight's encoded fields as `packing` states them
-/// (`ops::dequant`): `[n, k / 2]` U8 and `[n, k / 16]` E4M3 for NVFP4, with `tensor_scale` its
-/// `[1]` F32 tensor scale; `[n, k]` E4M3 and the `[cdiv(n, rows), cdiv(k, columns)]` F32 table
-/// for FP8 blocks, with no tensor scale. The product accumulates in FP32, the tensor scale and
-/// the bias join the accumulator, and the result rounds once.
-///
-/// # Errors
-///
-/// When the fields are not of `packing`'s extents and types over rows of `k`, the bias is
-/// another width, the activation is not BF16 or FP16, or the operator refuses its arguments.
-pub fn linear_dequant(
-    x: &Tensor,
-    (values, scales, tensor_scale): (&Tensor, &Tensor, Option<&Tensor>),
-    bias: Option<&Tensor>,
-    packing: Packing,
-) -> Result<Tensor> {
-    const OWNER: &str = LinearDequantCall::OWNER;
-    let refuse = |problem: String| Error::shape(OWNER, problem);
-
-    let k = columns(OWNER, x)?;
-    let &[n, stored] = values.dims() else {
-        return Err(refuse(format!(
-            "an encoded weight is a matrix, not {:?}",
-            values.dims()
-        )));
-    };
-    let (contraction, table) = match packing {
-        Packing::Nvfp4 => (stored * 2, vec![n, stored * 2 / BLOCK_ELEMENTS as usize]),
-        Packing::Fp8Blocks { rows, columns } => (
-            stored,
-            vec![n.div_ceil(rows as usize), stored.div_ceil(columns as usize)],
-        ),
-    };
-    if contraction != k as usize || scales.dims() != table.as_slice() {
-        return Err(refuse(format!(
-            "rows of {k} elements against a {} weight of {:?} with scales of {:?}",
-            packing.as_str(),
-            values.dims(),
-            scales.dims()
-        )));
-    }
-    match (packing, tensor_scale) {
-        (Packing::Nvfp4, Some(scale)) => factor(OWNER, "tensor scale", scale)?,
-        (Packing::Fp8Blocks { .. }, None) => {}
-        _ => {
-            return Err(refuse(format!(
-                "a {} weight {} a tensor scale",
-                packing.as_str(),
-                if tensor_scale.is_some() {
-                    "takes no"
-                } else {
-                    "is multiplied by"
-                }
-            )));
-        }
-    }
-    if !matches!(x.dtype(), DType::BF16 | DType::F16) {
-        return Err(refuse(format!(
-            "{} activations; a weight-only product reads BF16 or FP16",
-            ops::abi::name(x.dtype())
-        )));
-    }
-    let outputs = u32::try_from(n).map_err(|_| refuse(format!("{n} output channels")))?;
-    if let Some(bias) = bias {
-        vector(OWNER, "bias", bias, outputs)?;
-    }
-
-    compute(LinearDequantCall {
-        x,
-        rows: as_rows(OWNER, x)?,
-        fields: (values, scales, tensor_scale),
-        bias,
-        packing,
-        n: outputs,
-    })
-}
-
-/// A checked call of [`linear_dequant`].
-struct LinearDequantCall<'t> {
-    x: &'t Tensor,
-    rows: Tensor,
-    fields: (&'t Tensor, &'t Tensor, Option<&'t Tensor>),
-    bias: Option<&'t Tensor>,
-    packing: Packing,
-    n: u32,
-}
-
-impl LinearDequantCall<'_> {
-    const OWNER: &'static str = "linear_dequant";
-}
-
-impl Fused for LinearDequantCall<'_> {
-    type Output = Tensor;
-
-    fn device(&self) -> &Device {
-        self.x.device()
-    }
-
-    fn cpu(self) -> Result<Self::Output> {
-        let Self {
-            x,
-            rows,
-            fields: (values, scales, tensor_scale),
-            bias,
-            packing,
-            ..
-        } = self;
-
-        let mut weight = weight_only_decoded(values, scales, packing)?;
-        if let Some(scale) = tensor_scale {
-            weight = weight.broadcast_mul(&scale.to_dtype(ACCUMULATE)?.reshape(())?)?;
-        }
-        let mut product = rows.to_dtype(ACCUMULATE)?.matmul(&weight.t()?)?;
-        if let Some(bias) = bias {
-            product = product.broadcast_add(&bias.to_dtype(ACCUMULATE)?)?;
-        }
-        like_rows(product.to_dtype(x.dtype())?, x)
-    }
-
-    fn launch(self) -> Result<Self::Output> {
-        let Self {
-            x,
-            rows,
-            fields: (values, scales, tensor_scale),
-            bias,
-            packing,
-            n,
-        } = self;
-
-        let out = ops::empty((rows.dims()[0], n as usize), x.dtype())?;
-        ops::call::<DequantGemm>(DequantGemmArgs {
-            input: ops::operand(&rows)?,
-            values: ops::operand(values)?,
-            scales: ops::operand(scales)?,
-            tensor_scale: tensor_scale.map(ops::operand).transpose()?,
-            bias: bias.map(ops::operand).transpose()?,
-            out: ops::operand(&out)?,
-            packing,
         })?;
         like_rows(out, x)
     }

@@ -80,10 +80,35 @@ impl HandleType {
     }
 }
 
+/// Whether a CUDA driver status from a fabric-handle probe means the device or
+/// driver permanently lacks fabric handle support (as opposed to a transient
+/// failure such as `CUDA_ERROR_OUT_OF_MEMORY`).
+fn is_fabric_unsupported_status(status: sys::CUresult) -> bool {
+    matches!(
+        status,
+        sys::CUDA_ERROR_NOT_SUPPORTED | sys::CUDA_ERROR_INVALID_VALUE
+    )
+}
+
+fn is_fabric_unsupported_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Driver { code, .. }
+            if u32::try_from(*code).is_ok_and(is_fabric_unsupported_status)
+    )
+}
+
 /// Attempts a fabric-exportable allocation in the current context.
+///
+/// Returns `Ok(false)` only when the driver reports permanent lack of support
+/// (`CUDA_ERROR_NOT_SUPPORTED` / `CUDA_ERROR_INVALID_VALUE`). Transient errors
+/// such as `CUDA_ERROR_OUT_OF_MEMORY` propagate as `Err` so [`HandleType::probe`]
+/// does not permanently cache [`HandleType::Descriptor`] on a fabric-capable GPU.
 fn fabric_usable(device: DeviceId) -> Result<bool> {
-    let Ok(granularity) = HandleType::Fabric.granularity(device) else {
-        return Ok(false);
+    let granularity = match HandleType::Fabric.granularity(device) {
+        Ok(granularity) => granularity,
+        Err(error) if is_fabric_unsupported_error(&error) => return Ok(false),
+        Err(error) => return Err(error),
     };
     let driver = driver()?;
     let properties =
@@ -92,8 +117,11 @@ fn fabric_usable(device: DeviceId) -> Result<bool> {
 
     // SAFETY: the driver reads the properties and writes one handle.
     let status = unsafe { (driver.mem_create)(&mut handle, granularity, &properties, 0) };
-    if driver.check(status, "cuMemCreate").is_err() {
-        return Ok(false);
+    if status != sys::CUDA_SUCCESS {
+        if is_fabric_unsupported_status(status) {
+            return Ok(false);
+        }
+        driver.check(status, "cuMemCreate")?;
     }
     // SAFETY: releases the probe allocation created above; it was never mapped.
     driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease")?;
@@ -217,6 +245,10 @@ pub(crate) struct VirtualRange {
     reserved: usize,
     mapped: Vec<(u64, usize)>,
     handles: Vec<u64>,
+    /// Bytes of [`CREATED`] accounted to `context.device()` whose creating
+    /// handles are owned by this range; decremented in the reclaimer closure
+    /// after `cuMemRelease` runs so [`created_bytes`] stays aligned with NVML.
+    created_bytes: usize,
 }
 
 impl VirtualRange {
@@ -228,6 +260,7 @@ impl VirtualRange {
             reserved: 0,
             mapped: Vec::new(),
             handles: Vec::new(),
+            created_bytes: 0,
         }
     }
 
@@ -258,6 +291,12 @@ impl VirtualRange {
         self.handles.push(handle);
     }
 
+    /// Transfers responsibility for decrementing `bytes` from [`CREATED`] when
+    /// this range releases its handles (does not increment [`CREATED`]).
+    pub(crate) fn track_created(&mut self, bytes: usize) {
+        self.created_bytes = self.created_bytes.saturating_add(bytes);
+    }
+
     pub(crate) fn reserve(&mut self, bytes: usize, alignment: usize) -> Result<()> {
         let address = reserve_addresses(driver()?, bytes, alignment)?;
         self.address = address;
@@ -278,10 +317,13 @@ impl VirtualRange {
         Ok(())
     }
 
-    /// Removes and returns one owned physical allocation handle from this range so the caller can
-    /// fold its release into another teardown batch.
-    pub(crate) fn take_handle(&mut self) -> Option<u64> {
-        self.handles.pop()
+    /// Removes and returns one owned physical allocation handle and its tracked
+    /// [`CREATED`] byte count from this range so the caller can release it
+    /// synchronously or fold it into another teardown batch.
+    pub(crate) fn take_created(&mut self) -> (Option<u64>, usize) {
+        let handle = self.handles.pop();
+        let bytes = std::mem::take(&mut self.created_bytes);
+        (handle, bytes)
     }
 
     /// Records a mapped segment and its backing handle for deferred teardown when this range drops.
@@ -367,10 +409,12 @@ impl VirtualRange {
 impl Drop for VirtualRange {
     fn drop(&mut self) {
         let context = self.context.clone();
+        let device = context.device();
         let (address, reserved) = (self.address, self.reserved);
         let mapped = std::mem::take(&mut self.mapped);
         let handles = std::mem::take(&mut self.handles);
-        if (address == 0 && handles.is_empty()) || reclaim::discarding() {
+        let created_bytes = std::mem::take(&mut self.created_bytes);
+        if (address == 0 && handles.is_empty() && created_bytes == 0) || reclaim::discarding() {
             return;
         }
         reclaim::defer(move || {
@@ -405,6 +449,11 @@ impl Drop for VirtualRange {
                     // SAFETY: each handle is one reference owned by this range.
                     let status = unsafe { (driver.mem_release)(handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
+                }
+                // Decrement `CREATED` only after `cuMemRelease` has executed on
+                // the reclaimer thread, preventing drift against NVML accounting.
+                if created_bytes > 0 {
+                    count_created(device, created_bytes, false);
                 }
                 result
             })
@@ -446,24 +495,20 @@ pub struct SegmentedMapping {
 
 /// A creating handle independent of a virtual mapping. Keeping it alive
 /// preserves the allocation's fabric exports while addresses are remapped.
+///
+/// Its `_handle` ([`VirtualRange`]) owns the deferred `cuMemRelease` and
+/// decrements [`CREATED`] inside the reclaimer closure once release completes.
 pub struct PhysicalAllocation {
-    device: DeviceId,
-    bytes: usize,
     fabric: Option<[u8; 64]>,
     _handle: VirtualRange,
 }
 
 impl PhysicalAllocation {
-    /// Takes the creating handle out of this allocation so the caller can
-    /// release it directly without queueing a separate deferred reclaimer job.
-    fn take_handle(&mut self) -> Option<u64> {
-        self._handle.take_handle()
-    }
-}
-
-impl Drop for PhysicalAllocation {
-    fn drop(&mut self) {
-        count_created(self.device, self.bytes, false);
+    /// Takes the creating handle and its [`CREATED`] byte count out of this
+    /// allocation so the caller can release it synchronously or fold it into a
+    /// batched range teardown without queueing a separate reclaimer job.
+    fn take_created(&mut self) -> (Option<u64>, usize) {
+        self._handle.take_created()
     }
 }
 
@@ -641,9 +686,8 @@ impl SegmentedMapping {
         }
         let mut owner = VirtualRange::new(context.clone());
         owner.adopt(handle);
+        owner.track_created(bytes);
         self.created[index] = Some(Arc::new(PhysicalAllocation {
-            device: self.device,
-            bytes,
             fabric: fabric_handle,
             _handle: owner,
         }));
@@ -807,10 +851,14 @@ impl SegmentedMapping {
                     // Release the creating handle synchronously when this mapping is its
                     // last owner, avoiding a flood of per-segment reclaimer closures.
                     if let Some(mut unique) = Arc::into_inner(created) {
-                        if let Some(creating) = unique.take_handle() {
+                        let (creating, created_bytes) = unique.take_created();
+                        if let Some(creating) = creating {
                             // SAFETY: `unique` was the sole owner of the creating handle.
                             let creating_released = driver
                                 .check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+                            if creating_released.is_ok() && created_bytes > 0 {
+                                count_created(self.device, created_bytes, false);
+                            }
                             result = result.and(creating_released);
                         }
                         drop(unique);
@@ -828,16 +876,16 @@ impl SegmentedMapping {
     ///
     /// Fails when the driver refuses.
     pub fn protect(&mut self, protection: Protection) -> Result<()> {
-        self.protection = protection;
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         for index in 0..self.segments.len() {
-            self.segments[index].3 = protection;
             let (offset, bytes, handle, _) = self.segments[index];
             if handle.is_some() {
                 self.grant(offset, bytes, protection)?;
             }
+            self.segments[index].3 = protection;
         }
+        self.protection = protection;
         Ok(())
     }
 
@@ -863,12 +911,15 @@ impl SegmentedMapping {
     }
 
     /// Changes access protection (`cuMemSetAccess`) over `[offset, offset + bytes)` within this
-    /// mapping. Both `offset` and `bytes` must be multiples of the device's VMM allocation
-    /// granularity (typically 2 MiB) and lie within the mapped extent.
+    /// mapping and keeps per-segment protection metadata synchronized.
+    ///
+    /// Both `offset` and `bytes` must be non-zero multiples of the device's VMM allocation
+    /// granularity (typically 2 MiB), align to mapped segment boundaries, and lie within the
+    /// mapping extent.
     ///
     /// # Errors
     ///
-    /// Fails on unaligned/out-of-bounds ranges or driver refusal.
+    /// Fails on unaligned, partial-segment, unmapped, or out-of-bounds ranges, or driver refusal.
     pub fn protect_range(
         &mut self,
         offset: usize,
@@ -876,20 +927,15 @@ impl SegmentedMapping {
         protection: Protection,
     ) -> Result<()> {
         let granularity = HandleType::Descriptor.granularity(self.device)?;
-        if bytes == 0 || !offset.is_multiple_of(granularity) || !bytes.is_multiple_of(granularity) {
-            return Err(Error::invalid(
-                "protection range offset and length must be non-zero multiples of VMM granularity",
-            ));
-        }
-        let end = offset
-            .checked_add(bytes)
-            .ok_or_else(|| Error::invalid("protection range overflows"))?;
-        if end > self.bytes {
-            return Err(Error::invalid("protection range exceeds mapping extent"));
-        }
+        let covered =
+            resolve_protect_range(&self.segments, self.bytes, granularity, offset, bytes)?;
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
-        self.grant(offset, bytes, protection)
+        self.grant(offset, bytes, protection)?;
+        for segment in &mut self.segments[covered] {
+            segment.3 = protection;
+        }
+        Ok(())
     }
 
     /// Segment `index`'s offset and length, when it is not mapped.
@@ -963,10 +1009,142 @@ impl Drop for SegmentedMapping {
             // An allocation retained by another owner survives this mapping.
             if let Some(created) = self.created[index].take()
                 && let Some(mut unique) = Arc::into_inner(created)
-                && let Some(creating) = unique.take_handle()
             {
-                self.range.adopt(creating);
+                let (creating, created_bytes) = unique.take_created();
+                if let Some(creating) = creating {
+                    self.range.adopt(creating);
+                }
+                if created_bytes > 0 {
+                    self.range.track_created(created_bytes);
+                }
             }
         }
+    }
+}
+
+/// Validates `[offset, offset + bytes)` against `segments` and returns the
+/// contiguous segment index range it covers.
+///
+/// Requires `[offset, end)` to be granularity-aligned, within `total_bytes`,
+/// aligned on segment boundaries (so per-segment `Protection` metadata cannot
+/// desynchronize from `cuMemSetAccess`), and backed by mapped segments.
+fn resolve_protect_range(
+    segments: &[(usize, usize, Option<u64>, Protection)],
+    total_bytes: usize,
+    granularity: usize,
+    offset: usize,
+    bytes: usize,
+) -> Result<std::ops::Range<usize>> {
+    if bytes == 0 || !offset.is_multiple_of(granularity) || !bytes.is_multiple_of(granularity) {
+        return Err(Error::invalid(
+            "protection range offset and length must be non-zero multiples of VMM granularity",
+        ));
+    }
+    let end = offset
+        .checked_add(bytes)
+        .ok_or_else(|| Error::invalid("protection range overflows"))?;
+    if end > total_bytes {
+        return Err(Error::invalid("protection range exceeds mapping extent"));
+    }
+
+    let start_index = segments
+        .iter()
+        .position(|&(seg_offset, _, _, _)| seg_offset == offset)
+        .ok_or_else(|| Error::invalid("protection range start must align to a segment boundary"))?;
+    let end_index = segments[start_index..]
+        .iter()
+        .position(|&(seg_offset, seg_bytes, _, _)| seg_offset + seg_bytes == end)
+        .map(|rel| start_index + rel + 1)
+        .ok_or_else(|| Error::invalid("protection range end must align to a segment boundary"))?;
+
+    for (index, &(_, _, handle, _)) in segments[start_index..end_index].iter().enumerate() {
+        if handle.is_none() {
+            return Err(Error::invalid(format!(
+                "segment {} in protection range is not mapped",
+                start_index + index
+            )));
+        }
+    }
+    Ok(start_index..end_index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fabric_probe_distinguishes_permanent_unsupport_from_transient_oom() {
+        assert!(is_fabric_unsupported_status(sys::CUDA_ERROR_NOT_SUPPORTED));
+        assert!(is_fabric_unsupported_status(sys::CUDA_ERROR_INVALID_VALUE));
+        assert!(!is_fabric_unsupported_status(sys::CUDA_ERROR_OUT_OF_MEMORY));
+        assert!(!is_fabric_unsupported_status(
+            sys::CUDA_ERROR_ILLEGAL_ADDRESS
+        ));
+
+        let oom = Error::Driver {
+            call: "cuMemCreate",
+            code: sys::CUDA_ERROR_OUT_OF_MEMORY as i32,
+            name: "CUDA_ERROR_OUT_OF_MEMORY",
+            message: "out of memory",
+        };
+        assert!(!is_fabric_unsupported_error(&oom));
+
+        let unsupported = Error::Driver {
+            call: "cuMemGetAllocationGranularity",
+            code: sys::CUDA_ERROR_NOT_SUPPORTED as i32,
+            name: "CUDA_ERROR_NOT_SUPPORTED",
+            message: "operation not supported",
+        };
+        assert!(is_fabric_unsupported_error(&unsupported));
+
+        let invalid = Error::Driver {
+            call: "cuMemGetAllocationGranularity",
+            code: sys::CUDA_ERROR_INVALID_VALUE as i32,
+            name: "CUDA_ERROR_INVALID_VALUE",
+            message: "invalid argument",
+        };
+        assert!(is_fabric_unsupported_error(&invalid));
+    }
+
+    #[test]
+    fn protect_range_resolves_aligned_mapped_segments_and_rejects_desync() {
+        let gran = 2 << 20;
+        let mut segments = vec![
+            (0, gran, Some(1), Protection::ReadWrite),
+            (gran, 2 * gran, Some(2), Protection::ReadWrite),
+            (3 * gran, gran, None, Protection::ReadWrite),
+        ];
+        let total = 4 * gran;
+
+        // Covers segments 0..2 cleanly.
+        let range = resolve_protect_range(&segments, total, gran, 0, 3 * gran).unwrap();
+        assert_eq!(range, 0..2);
+        for seg in &mut segments[range] {
+            seg.3 = Protection::ReadOnly;
+        }
+        assert_eq!(segments[0].3, Protection::ReadOnly);
+        assert_eq!(segments[1].3, Protection::ReadOnly);
+        assert_eq!(segments[2].3, Protection::ReadWrite);
+
+        // Partial overlap into the middle of segment 1 is rejected so metadata stays in sync.
+        assert!(matches!(
+            resolve_protect_range(&segments, total, gran, gran, gran),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            resolve_protect_range(&segments, total, gran, 2 * gran, gran),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Covering an unmapped segment is rejected.
+        assert!(matches!(
+            resolve_protect_range(&segments, total, gran, 0, 4 * gran),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Unaligned, empty, and out-of-bounds ranges are rejected.
+        assert!(resolve_protect_range(&segments, total, gran, 0, 0).is_err());
+        assert!(resolve_protect_range(&segments, total, gran, 4096, gran).is_err());
+        assert!(resolve_protect_range(&segments, total, gran, 0, 5 * gran).is_err());
     }
 }

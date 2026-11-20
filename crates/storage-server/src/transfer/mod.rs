@@ -165,31 +165,36 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         },
     )?);
     let network = Arc::new(Network::new(options.transports));
+    let mut warmup_handles = Vec::new();
     // A server that serves other hosts starts its agent now, beside the first tasks, so the first
     // READ from or of this host does not wait for UCX to come up (several seconds) inside a
     // request's bounded wait. Otherwise the agent starts at the first task that needs it, and a
     // host without NIXL never starts one.
     if options.serves_peers {
         let starting = Arc::clone(&network);
-        std::thread::Builder::new()
-            .name("nixl-agent".into())
-            .spawn(move || {
-                if let Err(error) = starting.agent() {
-                    tracing::warn!(%error, "the NIXL agent did not start");
-                }
-            })?;
+        warmup_handles.push(
+            std::thread::Builder::new()
+                .name("nixl-agent".into())
+                .spawn(move || {
+                    if let Err(error) = starting.agent() {
+                        tracing::warn!(%error, "the NIXL agent did not start");
+                    }
+                })?,
+        );
     }
     // The Transfer Engine discovers the host's adapters and starts its handshake listener when
     // it starts: a server that serves other hosts' handoffs over it starts it now as well.
     if options.serves_peers && options.mooncake {
         let starting = Arc::clone(&network);
-        std::thread::Builder::new()
-            .name("mooncake-engine".into())
-            .spawn(move || {
-                if let Err(error) = starting.engine() {
-                    tracing::warn!(%error, "the Transfer Engine did not start");
-                }
-            })?;
+        warmup_handles.push(
+            std::thread::Builder::new()
+                .name("mooncake-engine".into())
+                .spawn(move || {
+                    if let Err(error) = starting.engine() {
+                        tracing::warn!(%error, "the Transfer Engine did not start");
+                    }
+                })?,
+        );
     }
     let (sender, finished) = mpsc::channel();
     let policy = Policy {
@@ -202,7 +207,11 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         calibration: Arc::clone(&calibration),
         contexts: Arc::clone(&contexts),
         allocations: HashMap::new(),
-        helpers: Helpers { sender, wake },
+        helpers: Helpers {
+            sender,
+            wake,
+            handles: warmup_handles,
+        },
         threads: CopyThreads::new(
             wake_writer,
             &policy,
@@ -286,6 +295,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             server.send(&mut client, &copied)?;
         }
         server.collect(&mut client);
+        server.helpers.reap_finished();
     }
 }
 
@@ -347,15 +357,19 @@ enum Done {
 
 /// Runs work that waits on another host, on a GPU's context or on
 /// registering storage, off the main thread, and wakes the main thread with
-/// its result.
+/// its result. Tracks spawned handles so finished threads are reaped and
+/// remaining threads are joined cleanly on shutdown.
 struct Helpers {
     sender: mpsc::Sender<Done>,
     /// The write end of the main thread's wake pipe.
     wake: Arc<OwnedFd>,
+    /// Managed handles of helper and startup warmup threads.
+    handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Helpers {
-    fn spawn(&self, work: impl FnOnce() -> Option<Done> + Send + 'static) {
+    fn spawn(&mut self, work: impl FnOnce() -> Option<Done> + Send + 'static) {
+        self.reap_finished();
         let sender = self.sender.clone();
         let wake = Arc::clone(&self.wake);
         let spawned = std::thread::Builder::new()
@@ -368,9 +382,39 @@ impl Helpers {
                     let _ = rustix::io::write(&*wake, b"x");
                 }
             });
-        if let Err(error) = spawned {
-            threads::fatal("starting a helper thread", &error);
+        match spawned {
+            Ok(handle) => self.handles.push(handle),
+            Err(error) => threads::fatal("starting a helper thread", &error),
         }
+    }
+
+    fn reap_finished(&mut self) {
+        let mut index = 0;
+        while index < self.handles.len() {
+            if self.handles[index].is_finished() {
+                let handle = self.handles.swap_remove(index);
+                if handle.join().is_err() {
+                    tracing::warn!("a Transfer Server helper thread panicked");
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn join_all(&mut self) {
+        let current = std::thread::current().id();
+        for handle in self.handles.drain(..) {
+            if handle.thread().id() != current && handle.join().is_err() {
+                tracing::warn!("a Transfer Server helper thread panicked");
+            }
+        }
+    }
+}
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        self.join_all();
     }
 }
 
@@ -411,6 +455,24 @@ struct TransferServer {
     leases: HashMap<u64, Vec<Lease>>,
     /// Requests sent and not responded yet.
     replies: Vec<u64>,
+}
+
+impl Drop for TransferServer {
+    fn drop(&mut self) {
+        // Cancel any in-progress remote exposures and wake waiting helpers immediately.
+        for cancelled in self.exposing.values() {
+            cancelled.store(true, Ordering::Release);
+        }
+        self.network.notify_cancel();
+        // Drop pending reservation response channels before joining threads so any copy or helper
+        // thread blocked in `Slot::retain` sees the disconnect immediately instead of deadlocking.
+        self.responses.clear();
+        self.threads.shutdown();
+        self.helpers.join_all();
+        // Release GPU holds before `self.contexts` drops.
+        self.exposures.clear();
+        self.sessions.clear();
+    }
 }
 
 impl TransferServer {

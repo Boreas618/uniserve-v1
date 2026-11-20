@@ -5,9 +5,8 @@
 //! reads what its buffer pools hold (`BufferPool::holdings`) and records it in its own directory,
 //! and, on every node but the leader's, also sends it to the leader node's server
 //! (`storage_config.directory`, [`Request::Holdings`]) from a helper thread ([`report`]). The
-//! leader's server so holds the deployment's whole view: the routing program's prefix hits are
-//! read from it ([`Request::Hits`]) and the KV program's tiering hook steps over it
-//! ([`Directory::view`]).
+//! leader's server so holds the deployment's whole view, which routing prefix hits read from
+//! ([`Request::Hits`]).
 //!
 //! A node's report replaces what the directory held of that node, and the directory forgets a
 //! node whose reporting connection closed; nothing is written to disk, and a server that
@@ -38,6 +37,7 @@ use ::storage::runtime::Medium;
 use crate::ClientId;
 use crate::timer::Timer;
 
+pub(crate) use events::ObjectShape;
 use events::Store;
 
 /// The bit of a key's tiers in a node's index: its device caches and its host tier.
@@ -74,15 +74,14 @@ struct View {
 struct Node {
     /// The connection the report came on; `None` for this server's own node.
     from: Option<ClientId>,
-    tiers: Vec<Holding>,
     /// Each key the node holds, with the tiers it holds it on.
     index: HashMap<Key, u8>,
 }
 
 impl Node {
-    fn new(from: Option<ClientId>, tiers: Vec<Holding>) -> Self {
+    fn new(from: Option<ClientId>, tiers: &[Holding]) -> Self {
         let mut index: HashMap<Key, u8> = HashMap::new();
-        for holding in &tiers {
+        for holding in tiers {
             let bit = match holding.tier {
                 Medium::Device => DEVICE,
                 Medium::Host => HOST,
@@ -92,7 +91,7 @@ impl Node {
                 *index.entry(*key).or_default() |= bit;
             }
         }
-        Self { from, tiers, index }
+        Self { from, index }
     }
 
     /// Whether this report arrived on `client`'s connection.
@@ -107,33 +106,6 @@ impl Node {
             .take_while(|key| self.index.get(*key).is_some_and(|tiers| tiers & bit != 0))
             .count();
         u32::try_from(held).unwrap_or(u32::MAX)
-    }
-
-    /// This node's holdings rendered for the KV program's tiering hook.
-    fn to_kv(&self, name: &str) -> uniserve::kv::Node {
-        let tier = |tier: Medium| match tier {
-            Medium::Device => Some(uniserve::kv::Medium::Device),
-            Medium::Host => Some(uniserve::kv::Medium::Host),
-            Medium::Remote => None,
-        };
-        uniserve::kv::Node {
-            name: name.to_owned(),
-            tiers: self
-                .tiers
-                .iter()
-                .filter_map(|holding| {
-                    Some(uniserve::kv::Holding {
-                        tier: tier(holding.tier)?,
-                        keys: holding
-                            .keys
-                            .iter()
-                            .map(|key| uniserve::kv::Key(key.0))
-                            .collect(),
-                        capacity: holding.capacity,
-                    })
-                })
-                .collect(),
-        }
     }
 }
 
@@ -248,7 +220,7 @@ impl Directory {
         tiers: Vec<Holding>,
     ) {
         let view = self.views.entry(deployment.to_owned()).or_default();
-        view.nodes.insert(node, Node::new(from, tiers));
+        view.nodes.insert(node, Node::new(from, &tiers));
     }
 
     /// The connection `client` closed: the nodes it reported are forgotten until they report
@@ -270,8 +242,14 @@ impl Directory {
     }
 
     /// How much of each of `chains` every node of `deployment` holds on each tier, and Mooncake
-    /// Store ([`Request::Hits`](::storage::protocol::Request::Hits)).
-    pub(crate) fn hits(&self, deployment: &str, chains: &[Vec<Key>]) -> Vec<Hits> {
+    /// Store ([`Request::Hits`](::storage::protocol::Request::Hits)), filtering store hits by the
+    /// deployment's host-region `shape_groups` when known so cross-TP/dtype objects never collide.
+    pub(crate) fn hits(
+        &self,
+        deployment: &str,
+        chains: &[Vec<Key>],
+        shape_groups: &[Vec<ObjectShape>],
+    ) -> Vec<Hits> {
         let view = self.views.get(deployment);
         chains
             .iter()
@@ -288,32 +266,9 @@ impl Directory {
                             .collect()
                     })
                     .unwrap_or_default(),
-                store: self.store.leading(chain),
+                store: self.store.leading_matching(chain, shape_groups),
             })
             .collect()
-    }
-
-    /// `deployment`'s directory as the KV program's tiering hook reads it: this server's own
-    /// node first, then every other node that reported, by name, and the keys Mooncake Store
-    /// holds.
-    pub(crate) fn view(&self, deployment: &str) -> uniserve::kv::Directory {
-        let mut nodes = Vec::new();
-        if let Some(view) = self.views.get(deployment) {
-            if let Some((name, node)) = view.nodes.get_key_value(&self.node) {
-                nodes.push(node.to_kv(name));
-            }
-            for (name, node) in view.nodes.iter().filter(|(name, _)| **name != self.node) {
-                nodes.push(node.to_kv(name));
-            }
-        }
-        uniserve::kv::Directory {
-            nodes,
-            store: self
-                .store
-                .keys()
-                .map(|key| uniserve::kv::Key(key.0))
-                .collect(),
-        }
     }
 }
 
@@ -352,7 +307,7 @@ mod tests {
             ],
         );
         let chain: Vec<Key> = [1, 2, 3, 4, 5].into_iter().map(key).collect();
-        let hits = directory.hits("d", &[chain]);
+        let hits = directory.hits("d", &[chain], &[]);
         assert_eq!(
             hits,
             [Hits {
@@ -376,7 +331,7 @@ mod tests {
         directory.report(vec![("d".into(), vec![holding(Medium::Device, &[1])])]);
         let chain = vec![key(1), key(2)];
         let hit = |directory: &Directory| {
-            directory.hits("d", std::slice::from_ref(&chain))[0]
+            directory.hits("d", std::slice::from_ref(&chain), &[])[0]
                 .nodes
                 .iter()
                 .map(|node| (node.node.clone(), node.device, node.host))
@@ -389,10 +344,5 @@ mod tests {
 
         directory.gone(7);
         assert_eq!(hit(&directory), [("leader".to_owned(), 1, 0)]);
-        // The tiering hook reads the server's own node first.
-        directory.record("d", "0".into(), Some(8), Vec::new());
-        let view = directory.view("d");
-        let names: Vec<&str> = view.nodes.iter().map(|node| node.name.as_str()).collect();
-        assert_eq!(names, ["leader", "0"]);
     }
 }

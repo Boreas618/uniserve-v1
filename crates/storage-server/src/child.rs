@@ -29,13 +29,23 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::timer::Timer;
 
 use ::storage::protocol::{Child, ChildListing};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::time::Timespec;
 use serde::{Deserialize, Serialize};
 use service::Connection;
+
+/// How long a connected child must stay alive after its hello before its restart backoff
+/// failure streak resets. A child that crashes right after handshake still backs off exponentially.
+const STABILITY_WINDOW: Duration = Duration::from_secs(30);
+
+/// Maximum time [`Process::stop`] and failed-spawn cleanup poll for a killed child to exit so
+/// an uninterruptible (`D`-state) child cannot block the server's single-threaded event loop.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The option of a child's command line that names its channel's descriptor.
 pub(crate) const CHANNEL_OPTION: &str = "channel";
@@ -171,11 +181,68 @@ impl Program {
                 Err(io::Error::last_os_error())
             });
         }
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let pid = rustix::process::Pid::from_child(&child);
-        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())?;
+        let pidfd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+            Ok(pidfd) => pidfd,
+            Err(error) => {
+                // Reap the spawned child so a failed `pidfd_open` never leaves a zombie/orphan.
+                reap_child(&mut child, None, STOP_WAIT_TIMEOUT);
+                return Err(error.into());
+            }
+        };
         Ok((child, Arc::new(pidfd)))
     }
+}
+
+/// Kills `process` (preferring `pidfd_send_signal` when `pidfd` is present) and polls for exit
+/// up to `timeout` using `poll(2)` + `try_wait()` so an uninterruptible (`D`-state) child cannot
+/// block the caller indefinitely. Returns `true` if the child was reaped before `timeout`.
+fn reap_child(
+    process: &mut std::process::Child,
+    pidfd: Option<&OwnedFd>,
+    timeout: Duration,
+) -> bool {
+    if matches!(process.try_wait(), Ok(Some(_))) {
+        return true;
+    }
+    match pidfd {
+        Some(fd) => {
+            let _ = rustix::process::pidfd_send_signal(fd.as_fd(), rustix::process::Signal::KILL);
+        }
+        None => {
+            let _ = process.kill();
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if matches!(process.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Some(fd) = pidfd {
+            let slice = remaining.min(Duration::from_millis(50));
+            let spec = Timespec::try_from(slice).unwrap_or_default();
+            let mut fds = [PollFd::new(fd, PollFlags::IN)];
+            let _ = poll(&mut fds, Some(&spec));
+        } else {
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+
+    if matches!(process.try_wait(), Ok(Some(_))) {
+        return true;
+    }
+    tracing::error!(
+        pid = process.id(),
+        ?timeout,
+        "child process did not exit within stop timeout; detaching without blocking event loop"
+    );
+    false
 }
 
 /// `path` opened as an executable image, close-on-exec.
@@ -328,10 +395,10 @@ pub(super) struct Process {
     running: Option<(std::process::Child, Arc<OwnedFd>)>,
     /// Fires when a process is to start again, while none runs; armed only then.
     restart: Timer,
-    /// How many processes in a row ended before they connected.
+    /// How many processes in a row ended before running past the stability window.
     failures: u32,
-    /// Whether the running process connected.
-    connected: bool,
+    /// When the running process said hello on its channel, if it has connected.
+    connected_at: Option<Instant>,
     /// How the last process ended.
     ended: Option<String>,
 }
@@ -341,6 +408,8 @@ pub(super) struct Process {
 pub(super) struct Backoff {
     first: Duration,
     longest: Duration,
+    /// How long a connected child must stay alive before its failure streak resets.
+    stability: Duration,
 }
 
 impl Backoff {
@@ -349,11 +418,12 @@ impl Backoff {
         Self {
             first: Duration::from_secs(settings.child_restart_s),
             longest: Duration::from_secs(settings.child_restart_max_s),
+            stability: STABILITY_WINDOW,
         }
     }
 
-    /// The wait after `failures` processes in a row ended before they connected: the first
-    /// wait doubled per failure, at most the longest.
+    /// The wait after `failures` processes in a row ended without surviving the stability window:
+    /// the first wait doubled per failure, at most the longest.
     fn after(self, failures: u32) -> Duration {
         self.first
             .checked_mul(1_u32.checked_shl(failures).unwrap_or(u32::MAX))
@@ -378,7 +448,7 @@ impl Process {
             running: None,
             restart,
             failures: 0,
-            connected: false,
+            connected_at: None,
             ended: None,
         })
     }
@@ -409,30 +479,38 @@ impl Process {
         self.running.as_ref().map(|(_, pidfd)| pidfd)
     }
 
-    /// Ends the running process without waiting for it, as the server does to a Transfer Server
-    /// whose connection closed: what it still copies stops with it, and its end is reaped
-    /// ([`Self::reap`]) like any other, after which the next one starts.
+    /// Ends the running process without waiting for it via its pidfd, as the server does to a
+    /// Transfer Server whose connection closed: what it still copies stops with it, and its end
+    /// is reaped ([`Self::reap`]) like any other, after which the next one starts.
     pub(super) fn kill(&mut self) {
-        if let Some((process, _)) = &mut self.running {
-            let _ = process.kill();
+        if let Some((_, pidfd)) = &self.running {
+            let _ =
+                rustix::process::pidfd_send_signal(pidfd.as_fd(), rustix::process::Signal::KILL);
         }
     }
 
     /// Whether the running process said hello on its channel.
     pub(super) fn has_connected(&self) -> bool {
-        self.connected
+        self.connected_at.is_some()
     }
 
-    /// The running process said hello on its channel: a later end restarts it after the first
-    /// wait.
+    /// Records that the running process said hello on its channel. Its failure streak resets only
+    /// once it stays alive for [`Backoff::stability`], so post-handshake crash loops still back
+    /// off exponentially.
     pub(super) fn connected(&mut self) {
-        self.connected = true;
-        self.failures = 0;
+        self.connected_at = Some(Instant::now());
+    }
+
+    /// Whether the running child has remained connected for at least the stability window at `now`.
+    fn is_stable(&self, now: Instant) -> bool {
+        self.connected_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= self.restart_after.stability)
     }
 
     /// Starts a process of `program` when a start is due, with a new channel; returns the
     /// server's end of the channel, with the launch queued on it. The process is then the
-    /// running one ([`Self::pid`], [`Self::pidfd`]).
+    /// running one ([`Self::pid`], [`Self::pidfd`]). Kills and reaps the spawned child if
+    /// setting up the channel or sending the launch fails.
     pub(super) fn start_due(&mut self, program: &Program) -> Option<Connection> {
         let launch = self.launch.as_ref()?;
         if self.running.is_some() || !self.restart.fired() {
@@ -440,15 +518,23 @@ impl Process {
         }
         let child = launch.child();
         let started = UnixStream::pair().and_then(|(ours, theirs)| {
-            let (process, pidfd) = program.spawn(
+            let (mut process, pidfd) = program.spawn(
                 &child_entry(theirs.as_raw_fd()),
                 &[theirs.as_fd()],
                 Stdio::null(),
             )?;
             drop(theirs);
-            let mut connection = Connection::new(ours)?;
-            connection.send(launch)?;
-            Ok((process, pidfd, connection))
+            let setup = Connection::new(ours).and_then(|mut connection| {
+                connection.send(launch)?;
+                Ok(connection)
+            });
+            match setup {
+                Ok(connection) => Ok((process, pidfd, connection)),
+                Err(error) => {
+                    reap_child(&mut process, Some(&pidfd), STOP_WAIT_TIMEOUT);
+                    Err(error)
+                }
+            }
         });
         match started {
             Ok((process, pidfd, connection)) => {
@@ -457,7 +543,7 @@ impl Process {
                     .get();
                 tracing::info!(pid, "started the {child}");
                 self.running = Some((process, pidfd));
-                self.connected = false;
+                self.connected_at = None;
                 Some(connection)
             }
             Err(error) => {
@@ -480,13 +566,17 @@ impl Process {
         }
     }
 
-    /// A process ended as `how`, or could not be started: the next starts after the wait its
-    /// failures in a row call for.
+    /// A process ended as `how`, or could not be started: resets the failure streak if it stayed
+    /// connected past [`Backoff::stability`], otherwise increments it and schedules the next
+    /// restart with exponential backoff.
     fn note_end(&mut self, how: String) {
-        if !self.connected {
+        let now = Instant::now();
+        if self.is_stable(now) {
+            self.failures = 0;
+        } else {
             self.failures = self.failures.saturating_add(1);
         }
-        self.connected = false;
+        self.connected_at = None;
         let wait = self.restart_after.after(self.failures.saturating_sub(1));
         if let Err(error) = self.restart.arm(wait) {
             tracing::error!(%error, "the next start of a child cannot be scheduled");
@@ -494,14 +584,14 @@ impl Process {
         self.ended = Some(how);
     }
 
-    /// Ends the child and waits for it, as an exec of the process does before its next image
-    /// starts one of its own; none starts here again.
+    /// Ends the child via its pidfd and polls for exit with a bounded timeout
+    /// ([`STOP_WAIT_TIMEOUT`]) so a stuck or `D`-state child cannot hang the server loop; none
+    /// starts here again.
     pub(super) fn stop(&mut self) {
         self.launch = None;
         self.restart.disarm();
-        if let Some((mut process, _)) = self.running.take() {
-            let _ = process.kill();
-            let _ = process.wait();
+        if let Some((mut process, pidfd)) = self.running.take() {
+            reap_child(&mut process, Some(&pidfd), STOP_WAIT_TIMEOUT);
         }
     }
 
@@ -514,10 +604,15 @@ impl Process {
     /// The child in a listing, while the server runs one.
     pub(super) fn listed(&self) -> Option<ChildListing> {
         let launch = self.launch.as_ref()?;
+        let failures = if self.running.is_some() && self.is_stable(Instant::now()) {
+            0
+        } else {
+            self.failures
+        };
         Some(ChildListing {
             child: launch.child(),
             pid: self.pid(),
-            failures: self.failures,
+            failures,
             ended: self.ended.clone(),
             restart_in_ms: self
                 .restart_timer()
@@ -568,17 +663,83 @@ pub(crate) fn run(channel: OwnedFd, levels: &service::logging::Levels) -> anyhow
 mod tests {
     use super::*;
 
+    fn test_launch() -> Launch {
+        Launch::Connector(::storage::connector::Settings {
+            master: "127.0.0.1:1".parse().unwrap(),
+            metadata: ::storage::connector::Metadata::P2pHandshake,
+            transport: ::storage::connector::Transport::Tcp,
+            device: String::new(),
+            segment_gib: 0,
+            events: None,
+        })
+    }
+
     /// The waits double from the first with each failure in a row, up to the longest.
     #[test]
     fn a_child_that_keeps_failing_waits_longer_up_to_the_longest() {
         let backoff = Backoff {
             first: Duration::from_secs(5),
             longest: Duration::from_secs(300),
+            stability: STABILITY_WINDOW,
         };
         let waits: Vec<u64> = (0..8)
             .map(|failures| backoff.after(failures).as_secs())
             .collect();
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
         assert_eq!(backoff.after(u32::MAX), Duration::from_secs(300));
+    }
+
+    /// Post-handshake rapid crashes do not reset backoff; only staying connected across the
+    /// stability window resets the failure counter.
+    #[test]
+    fn post_handshake_crash_loop_still_backs_off_until_stability_window_elapses() {
+        let backoff = Backoff {
+            first: Duration::from_millis(50),
+            longest: Duration::from_secs(10),
+            stability: Duration::from_millis(80),
+        };
+        let mut process = Process::new(Some(test_launch()), backoff).unwrap();
+
+        // Two rapid post-hello crashes keep incrementing failures and doubling wait.
+        process.connected();
+        process.note_end("crash 1".into());
+        assert_eq!(process.failures, 1);
+
+        process.connected();
+        process.note_end("crash 2".into());
+        assert_eq!(process.failures, 2);
+        let remaining = process.restart.remaining().unwrap();
+        assert!(
+            remaining > Duration::from_millis(55),
+            "second rapid post-hello crash must back off beyond first wait, got {remaining:?}"
+        );
+
+        // Staying connected past the stability window resets the failure streak.
+        process.connected();
+        std::thread::sleep(Duration::from_millis(90));
+        process.note_end("late exit".into());
+        assert_eq!(process.failures, 0);
+    }
+
+    /// `stop()` kills and reaps a running child via non-blocking pidfd polling.
+    #[test]
+    fn stop_kills_and_reaps_child_via_pidfd_without_blocking() {
+        let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = rustix::process::Pid::from_child(&child);
+        let pidfd = Arc::new(
+            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap(),
+        );
+        let backoff = Backoff {
+            first: Duration::from_secs(1),
+            longest: Duration::from_secs(10),
+            stability: STABILITY_WINDOW,
+        };
+        let mut process = Process::new(Some(test_launch()), backoff).unwrap();
+        process.running = Some((child, pidfd));
+
+        let started = Instant::now();
+        process.stop();
+        assert!(process.running.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

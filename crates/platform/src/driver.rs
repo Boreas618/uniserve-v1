@@ -350,6 +350,19 @@ pub(crate) fn reserve_addresses(driver: &Driver, bytes: usize, alignment: usize)
 }
 
 impl Driver {
+    /// Resolves an optional entry point from the already-opened `libcuda.so.1`
+    /// handle, avoiding a second `dlopen`.
+    ///
+    /// # Safety
+    ///
+    /// `T` must be the function-pointer type matching `name`'s C prototype in
+    /// `cuda.h`. Because `Driver` lives in a process-wide `OnceLock`, the
+    /// resolved pointer stays valid for the lifetime of the process.
+    pub(crate) unsafe fn optional_symbol<T: Copy>(&'static self, name: &[u8]) -> Option<T> {
+        // SAFETY: forwarded from the caller; `self._library` lives for `'static`.
+        unsafe { self._library.get::<T>(name) }.ok().map(|sym| *sym)
+    }
+
     /// Converts a `CUresult` into a typed error naming the failed call.
     pub(crate) fn check(&self, status: CuResult, call: &'static str) -> Result<()> {
         if status == sys::CUDA_SUCCESS {

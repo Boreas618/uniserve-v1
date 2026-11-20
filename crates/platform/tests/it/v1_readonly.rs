@@ -50,11 +50,15 @@ fn v1_fault_writer_child() {
     let mut poison = 0xDEAD_BEEFu32;
     let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut poison).cast()];
     // Launch may succeed asynchronously; synchronizing the stream must surface the illegal address.
-    let launch_res = write.launch_ex(
-        &stream,
-        &LaunchConfig::new([1, 1, 1], [8, 1, 1]),
-        &mut parameters,
-    );
+    // SAFETY: `parameters` matches `write(u64, u32)`, locals outlive the call,
+    // and `mapping` stays live until the synchronization below completes.
+    let launch_res = unsafe {
+        write.launch_ex(
+            &stream,
+            &LaunchConfig::new([1, 1, 1], [8, 1, 1]),
+            &mut parameters,
+        )
+    };
     let sync_res = launch_res.and_then(|()| stream.synchronize());
     let err = sync_res.expect_err("writing a ReadOnly VMM mapping must fault the CUDA context");
     let msg = err.to_string();

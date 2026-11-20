@@ -52,6 +52,66 @@ use crate::{Error, Result, Stream, lock};
 /// records that arrive out of order, in nanoseconds.
 pub const RETAINED_NS: u64 = 2_000_000_000;
 
+/// Prefix of `CUpti_ActivityKernel10`..`13` through `streamId` (CUPTI 13 C ABI).
+#[repr(C)]
+struct ActivityKernelPrefix {
+    kind: sys::CUpti_ActivityKind,
+    _cache_config: u8,
+    _shared_memory_config: u8,
+    _registers_per_thread: u16,
+    _partitioned_global_cache_requested: u32,
+    _partitioned_global_cache_executed: u32,
+    start: u64,
+    end: u64,
+    _completed: u64,
+    _device_id: u32,
+    context_id: u32,
+    stream_id: u32,
+}
+
+/// Prefix of `CUpti_ActivityMemcpy6`..`7` and `CUpti_ActivityMemcpyPtoP4`
+/// through `streamId` (CUPTI 13 C ABI).
+#[repr(C)]
+struct ActivityMemcpyPrefix {
+    kind: sys::CUpti_ActivityKind,
+    _copy_kind: u8,
+    _src_kind: u8,
+    _dst_kind: u8,
+    _flags: u8,
+    _bytes: u64,
+    start: u64,
+    end: u64,
+    _device_id: u32,
+    context_id: u32,
+    stream_id: u32,
+}
+
+/// Prefix of `CUpti_ActivityMemset4`..`5` through `streamId` (CUPTI 13 C ABI).
+#[repr(C)]
+struct ActivityMemsetPrefix {
+    kind: sys::CUpti_ActivityKind,
+    _value: u32,
+    _bytes: u64,
+    start: u64,
+    end: u64,
+    _device_id: u32,
+    context_id: u32,
+    stream_id: u32,
+}
+
+/// Prefix of `CUpti_ActivityGraphTrace2` through `streamId` (CUPTI 13 C ABI).
+#[repr(C)]
+struct ActivityGraphTracePrefix {
+    kind: sys::CUpti_ActivityKind,
+    _correlation_id: u32,
+    start: u64,
+    end: u64,
+    _device_id: u32,
+    _graph_id: u32,
+    context_id: u32,
+    stream_id: u32,
+}
+
 /// Where a record keeps its interval and its stream, in bytes from the
 /// record's start (the `CUpti_Activity*` structs of the CUPTI headers the
 /// loaded `libcupti.so` ships with).
@@ -94,6 +154,34 @@ const GRAPH: Fields = Fields {
     end: 16,
     context: 32,
     stream: 36,
+};
+
+// Compile-time verification that all hardcoded byte offsets match the CUPTI 13
+// C ABI record layouts.
+const _: () = {
+    assert!(std::mem::offset_of!(ActivityKernelPrefix, kind) == 0);
+    assert!(std::mem::offset_of!(ActivityKernelPrefix, start) == KERNEL.start);
+    assert!(std::mem::offset_of!(ActivityKernelPrefix, end) == KERNEL.end);
+    assert!(std::mem::offset_of!(ActivityKernelPrefix, context_id) == KERNEL.context);
+    assert!(std::mem::offset_of!(ActivityKernelPrefix, stream_id) == KERNEL.stream);
+
+    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, kind) == 0);
+    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, start) == TRANSFER.start);
+    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, end) == TRANSFER.end);
+    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, context_id) == TRANSFER.context);
+    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, stream_id) == TRANSFER.stream);
+
+    assert!(std::mem::offset_of!(ActivityMemsetPrefix, kind) == 0);
+    assert!(std::mem::offset_of!(ActivityMemsetPrefix, start) == TRANSFER.start);
+    assert!(std::mem::offset_of!(ActivityMemsetPrefix, end) == TRANSFER.end);
+    assert!(std::mem::offset_of!(ActivityMemsetPrefix, context_id) == TRANSFER.context);
+    assert!(std::mem::offset_of!(ActivityMemsetPrefix, stream_id) == TRANSFER.stream);
+
+    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, kind) == 0);
+    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, start) == GRAPH.start);
+    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, end) == GRAPH.end);
+    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, context_id) == GRAPH.context);
+    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, stream_id) == GRAPH.stream);
 };
 
 /// The kinds accounted besides [`KINDS`] while another collector enables
@@ -269,8 +357,29 @@ fn delta(total: &AtomicU64, taken: &AtomicU64) -> u64 {
     now.saturating_sub(taken.fetch_max(now, Ordering::AcqRel))
 }
 
-/// Whether the recording holds `GRAPH_TRACE` enabled now.
-static GRAPH_HELD: AtomicBool = AtomicBool::new(false);
+/// Whether the recording holds `GRAPH_TRACE` enabled now, serialized by a mutex
+/// so concurrent callers cannot race and double-enable or double-disable the
+/// kind's reference count in [`subscriber`].
+static GRAPH_HELD: Mutex<bool> = Mutex::new(false);
+
+fn transition_graph_trace(
+    held: &Mutex<bool>,
+    hold: bool,
+    enable: impl FnOnce() -> Result<()>,
+    disable: impl FnOnce(),
+) -> Result<()> {
+    let mut state = lock(held);
+    if *state == hold {
+        return Ok(());
+    }
+    if hold {
+        enable()?;
+    } else {
+        disable();
+    }
+    *state = hold;
+    Ok(())
+}
 
 /// Has the recording hold `GRAPH_TRACE` enabled, or give it up for a collector
 /// that needs a graph's nodes recorded. Executables replayed afterwards are to
@@ -280,16 +389,12 @@ static GRAPH_HELD: AtomicBool = AtomicBool::new(false);
 ///
 /// When CUPTI refuses the kind.
 pub fn hold_graph_trace(hold: bool) -> Result<()> {
-    if GRAPH_HELD.load(Ordering::Acquire) == hold {
-        return Ok(());
-    }
-    if hold {
-        subscriber::enable_kind(GRAPH_TRACE)?;
-    } else {
-        subscriber::disable_kind(GRAPH_TRACE);
-    }
-    GRAPH_HELD.store(hold, Ordering::Release);
-    Ok(())
+    transition_graph_trace(
+        &GRAPH_HELD,
+        hold,
+        || subscriber::enable_kind(GRAPH_TRACE),
+        || subscriber::disable_kind(GRAPH_TRACE),
+    )
 }
 
 /// The process's recording of its registered streams' device activity;
@@ -297,6 +402,8 @@ pub fn hold_graph_trace(hold: bool) -> Result<()> {
 pub struct StreamActivity {
     /// The kinds this recording enabled, which its drop releases.
     enabled: Vec<u32>,
+    /// Whether this recording published its `TIMELINES` / `STREAMS` tables.
+    published: bool,
 }
 
 impl StreamActivity {
@@ -315,9 +422,11 @@ impl StreamActivity {
         if RECORDING.swap(true, Ordering::AcqRel) {
             return Err(Error::ActivityRecorded);
         }
-        // From here the drop releases what was enabled.
+        // From here Drop cleans up any kinds enabled before an early error,
+        // without dirtying `TIMELINES` or `STREAMS` until every step succeeds.
         let mut recording = Self {
             enabled: Vec::new(),
+            published: false,
         };
 
         let mut registered = Vec::new();
@@ -340,8 +449,6 @@ impl StreamActivity {
             timelines.insert((context, id), Timeline::new(Arc::clone(&counters)));
             registered.push((name.to_owned(), counters));
         }
-        *lock(&TIMELINES) = Some(timelines);
-        *lock(&STREAMS) = registered;
         for &(kind, _) in KINDS {
             subscriber::enable_kind(kind)?;
             recording.enabled.push(kind);
@@ -349,6 +456,11 @@ impl StreamActivity {
         if whole_graphs {
             hold_graph_trace(true)?;
         }
+        // Publish tables only after every fallible CUPTI call succeeded so a
+        // partial failure never leaves stale entries in `TIMELINES` or `STREAMS`.
+        *lock(&TIMELINES) = Some(timelines);
+        *lock(&STREAMS) = registered;
+        recording.published = true;
         Ok(recording)
     }
 }
@@ -359,10 +471,14 @@ impl Drop for StreamActivity {
         for &kind in &self.enabled {
             subscriber::disable_kind(kind);
         }
-        // The forced flush delivers the remaining records, merged while the
-        // streams are still registered.
-        subscriber::flush(true);
-        *lock(&TIMELINES) = None;
+        // Only flush and tear down `TIMELINES` if this recording actually
+        // published tables or enabled activity kinds.
+        if self.published || !self.enabled.is_empty() {
+            // The forced flush delivers the remaining records, merged while the
+            // streams are still registered.
+            subscriber::flush(true);
+            *lock(&TIMELINES) = None;
+        }
         RECORDING.store(false, Ordering::Release);
     }
 }
@@ -504,6 +620,59 @@ pub(crate) mod tests {
         // The union retains the time from 6 us on.
         timeline.add(2_000, 8_000);
         assert_eq!((timeline.late_ns, timeline.busy_ns), (4_000, 4_000));
+    }
+
+    #[test]
+    fn hold_graph_trace_serializes_concurrent_transitions() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let held = Arc::new(Mutex::new(false));
+        let enables = Arc::new(AtomicUsize::new(0));
+        let disables = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let held = Arc::clone(&held);
+                let enables = Arc::clone(&enables);
+                let disables = Arc::clone(&disables);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    transition_graph_trace(
+                        &held,
+                        true,
+                        || {
+                            enables.fetch_add(1, Ordering::AcqRel);
+                            Ok(())
+                        },
+                        || {
+                            disables.fetch_add(1, Ordering::AcqRel);
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(enables.load(Ordering::Acquire), 1);
+        assert_eq!(disables.load(Ordering::Acquire), 0);
+
+        // A failed enable leaves state false so a retry can still enable.
+        let held_fail = Mutex::new(false);
+        let res = transition_graph_trace(
+            &held_fail,
+            true,
+            || {
+                Err(Error::Cupti {
+                    call: "cuptiActivityEnable",
+                    code: 1,
+                })
+            },
+            || {},
+        );
+        assert!(res.is_err());
+        assert!(!*lock(&held_fail));
     }
 
     /// The time of the stream registered as `name` that [`take`] reports once

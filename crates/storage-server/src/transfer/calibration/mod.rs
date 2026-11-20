@@ -27,7 +27,9 @@
 
 pub mod measure;
 
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ::storage::protocol::{ContextBytes, Link, LinkBandwidth, LinkEnd};
@@ -121,6 +123,74 @@ impl Calibration {
             ))
         })?;
         Ok(calibration)
+    }
+
+    /// Writes this calibration atomically as JSON to `path` after verifying it holds together
+    /// ([`Calibration::check`]). Writes into a unique temporary file in the same directory,
+    /// syncs it, and renames it over `path` so readers never observe a partial document.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the calibration is invalid or cannot be written or renamed.
+    pub fn write(&self, path: &Path) -> Result<(), crate::Error> {
+        self.check().map_err(|reason| {
+            crate::Error::Calibration(format!(
+                "{} does not hold together: {reason}",
+                path.display()
+            ))
+        })?;
+        let document = serde_json::to_vec_pretty(self).map_err(|error| {
+            crate::Error::Calibration(format!(
+                "serializing {}: {error}",
+                path.display()
+            ))
+        })?;
+
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("calibration");
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let (temp_path, mut temp_file) = loop {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate: PathBuf = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(crate::Error::Calibration(format!(
+                        "creating temporary file for {}: {error}",
+                        path.display()
+                    )));
+                }
+            }
+        };
+
+        let result = (|| -> std::io::Result<()> {
+            temp_file.write_all(&document)?;
+            temp_file.sync_all()?;
+            drop(temp_file);
+            std::fs::rename(&temp_path, path)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(crate::Error::Calibration(format!(
+                "writing {}: {error}",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Whether the record holds together: the method times something, every path has a
@@ -230,6 +300,10 @@ impl Calibration {
     }
 }
 
+/// Maximum number of chunks an asynchronous copy thread keeps in flight so high-latency
+/// links hide overhead without queuing unbounded buffer/descriptor state.
+const MAX_PIPELINE_DEPTH: usize = 64;
+
 /// How a copy thread cuts and pipelines the chunks of its link, from the link's [`Cost`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Sizing {
@@ -242,19 +316,27 @@ pub(crate) struct Sizing {
 }
 
 impl Sizing {
-    /// The sizing of a link of `cost` whose chunks last `chunk`, cut at the host's `page` size.
-    /// A chunk lasts `chunk`, and at least the link's fixed cost of one copy, so that submitting
-    /// a chunk never takes longer than copying it. An `asynchronous` runner (copy engines, READs)
-    /// keeps one chunk copying and as many more in flight as its fixed cost lasts chunks, so the
-    /// copy engine or the adapter never waits for the host to observe a completion and submit the
-    /// next; a synchronous one (the CPU) copies one at a time.
+    /// The sizing of a link of `cost` whose chunks target `chunk` wire time, cut at the host's
+    /// `page` size.
+    ///
+    /// Chunk size tracks the configured `chunk` duration (rounded to whole pages, at least one)
+    /// so copy-engine preemption latency stays bounded by `chunk` rather than growing with link
+    /// round-trip overhead. An `asynchronous` runner (copy engines, RDMA READs/WRITEs) keeps one
+    /// active chunk plus `ceil(overhead_ns / chunk_transfer_ns)` chunks in flight (capped at
+    /// [`MAX_PIPELINE_DEPTH`]) so submission/completion latency is hidden by pipelining; a
+    /// synchronous runner (the CPU) copies one chunk at a time.
     pub(crate) fn of(cost: Cost, chunk: Duration, page: u64, asynchronous: bool) -> Self {
-        let overhead = Duration::from_nanos(cost.overhead_ns);
-        let lasts = chunk.max(overhead).max(Duration::from_nanos(1));
+        let page = page.max(1);
+        let target = chunk.max(Duration::from_nanos(1));
         let bandwidth = cost.bytes_per_second as f64;
-        let bytes = ((bandwidth * lasts.as_secs_f64()) as u64 / page * page).max(page);
+        let bytes = ((bandwidth * target.as_secs_f64()) as u64 / page * page).max(page);
         let depth = if asynchronous {
-            1 + usize::try_from(overhead.as_nanos().div_ceil(lasts.as_nanos())).unwrap_or(1)
+            let transfer_ns = (u128::from(bytes).saturating_mul(1_000_000_000)
+                / u128::from(cost.bytes_per_second.max(1)))
+            .max(1);
+            let in_flight = usize::try_from(u128::from(cost.overhead_ns).div_ceil(transfer_ns))
+                .unwrap_or(MAX_PIPELINE_DEPTH);
+            1usize.saturating_add(in_flight).min(MAX_PIPELINE_DEPTH)
         } else {
             1
         };
@@ -315,15 +397,26 @@ mod tests {
         }
     }
 
-    /// A calibration reads back from the document it writes, and states each path's cost.
+    /// A calibration reads back from the document it writes atomically, and states each path's cost.
     #[test]
     fn a_calibration_reads_back_and_states_each_paths_cost() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("transfer.json");
         let written = calibration();
-        std::fs::write(&path, serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+        written.write(&path).unwrap();
         let read = Calibration::read(&path).unwrap();
         assert_eq!(read, written);
+
+        // Overwriting an existing calibration replaces it atomically without leaving temp files.
+        let mut updated = written.clone();
+        updated.method.samples = 16;
+        updated.write(&path).unwrap();
+        assert_eq!(Calibration::read(&path).unwrap(), updated);
+        let entries: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("transfer.json")]);
 
         let gpu = LinkEnd::Device { gpu: GPU };
         let into_gpu = Link {
@@ -334,6 +427,20 @@ mod tests {
         assert_eq!(read.remote(RemotePath::Read, &gpu), Some(cost(50e9 as u64)));
         assert_eq!(read.remote(RemotePath::Fabric, &gpu), None);
         assert_eq!(read.bandwidths().len(), 4);
+    }
+
+    /// Writing an invalid calibration fails without creating or clobbering the destination file.
+    #[test]
+    fn writing_an_invalid_calibration_leaves_existing_file_intact() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("transfer.json");
+        let valid = calibration();
+        valid.write(&path).unwrap();
+
+        let mut invalid = valid.clone();
+        invalid.method.samples = 0;
+        assert!(invalid.write(&path).is_err());
+        assert_eq!(Calibration::read(&path).unwrap(), valid);
     }
 
     /// A record that leaves out a GPU's link to host storage, names a GPU it did not calibrate,
@@ -365,29 +472,48 @@ mod tests {
         }
     }
 
-    /// A chunk lasts the chunk time at the link's bandwidth, in whole pages; a link whose fixed
-    /// cost exceeds the chunk time cuts chunks lasting the fixed cost; copy engines keep two
-    /// chunks in flight then, the CPU one.
+    /// Chunks track the target chunk time in whole pages, and asynchronous links scale pipeline
+    /// depth above 2 whenever per-copy overhead exceeds chunk wire time.
     #[test]
-    fn a_links_chunks_last_the_chunk_time_and_at_least_its_fixed_cost() {
+    fn sizing_pipelines_past_depth_two_when_overhead_exceeds_chunk_time() {
         let page = 65536;
         let fast = Sizing::of(cost(2e12 as u64), Duration::from_millis(1), page, true);
         assert_eq!(fast.bytes, 2e9 as u64 / page * page);
         assert_eq!(fast.depth, 2);
 
-        let slow = Cost {
+        // 5 ms fixed overhead over ~1 ms chunks requires 1 + ceil(5ms / 0.983ms) = 7 in flight.
+        let high_latency = Cost {
             bytes_per_second: 1e9 as u64,
-            overhead_ns: 2_000_000,
+            overhead_ns: 5_000_000,
         };
-        let sized = Sizing::of(slow, Duration::from_millis(1), page, true);
-        assert_eq!(sized.bytes, 2e6 as u64 / page * page);
-        assert_eq!(sized.depth, 2);
+        let sized = Sizing::of(high_latency, Duration::from_millis(1), page, true);
+        assert_eq!(sized.bytes, 1e6 as u64 / page * page);
+        assert!(
+            sized.depth > 2,
+            "expected pipeline depth > 2 when overhead exceeds chunk time, got {}",
+            sized.depth
+        );
+        assert_eq!(sized.depth, 7);
+
+        // Synchronous runners (CPU) never pipeline.
         assert_eq!(
-            Sizing::of(slow, Duration::from_millis(1), page, false).depth,
+            Sizing::of(high_latency, Duration::from_millis(1), page, false).depth,
             1
         );
 
+        // Extreme latency caps cleanly at MAX_PIPELINE_DEPTH.
+        let extreme = Cost {
+            bytes_per_second: 10e9 as u64,
+            overhead_ns: 200_000_000,
+        };
+        assert_eq!(
+            Sizing::of(extreme, Duration::from_micros(100), page, true).depth,
+            MAX_PIPELINE_DEPTH
+        );
+
+        // Slow links clamp chunk bytes up to one page.
         let crawling = Sizing::of(cost(1000), Duration::from_millis(1), page, true);
         assert_eq!(crawling.bytes, page);
+        assert_eq!(crawling.depth, 2);
     }
 }

@@ -11,7 +11,7 @@
 //! `cargo test -p storage-server --lib transfer::nixl -- --ignored`.
 
 use std::os::fd::AsFd;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ::storage::settings::Transports;
 use platform::{
@@ -260,7 +260,11 @@ fn read_spans(agent: &Agent, peer: &str, source: Region, destination: Region) {
     // Once the READ completes, the destination bytes are readable by the host and by device work
     // launched after it.
     let started = Instant::now();
-    agent.read(peer, &spans).unwrap().wait(started).unwrap();
+    agent
+        .read(peer, &spans)
+        .unwrap()
+        .wait(started, Duration::from_secs(30), None)
+        .unwrap();
 }
 
 /// Asserts that a destination's bytes after the READ are the expected ones.

@@ -6,6 +6,8 @@ so its expressions round as PyTorch's do. The module states no constant: the
 storage order, the normalization branch and every extent travel in the call.
 """
 
+import json
+
 from uniserve_compile import cuda
 from uniserve_compile.request import Request
 
@@ -21,3 +23,40 @@ def compile(request: Request) -> None:
         host_contraction=False,
     )
     cuda.native(request, [unit])
+    metadata = {
+        "name": "uniserve_launch",
+        "signature": {
+            "values": "*fp32",
+            "values_batch": "i64",
+            "values_channel": "i64",
+            "values_frame": "i64",
+            "mean": "*fp32",
+            "rstd": "*fp32",
+            "weight": "*fp32",
+            "bias": "*fp32",
+            "out": "*fp32",
+            "out_batch": "i64",
+            "out_channel": "i64",
+            "out_frame": "i64",
+            "out_height": "i64",
+            "out_width": "i64",
+            "channels": "i64",
+            "frames": "i64",
+            "height": "i64",
+            "width": "i64",
+            "out_frames": "i64",
+            "out_rows": "i64",
+            "out_columns": "i64",
+            "channels_per_group": "i64",
+            "groups": "i64",
+            "top": "i64",
+            "left": "i64",
+            "front": "i64",
+            "reflect": "i32",
+            "normalization": "i32",
+        },
+        "error_bytes": 512,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

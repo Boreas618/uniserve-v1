@@ -8,6 +8,7 @@ order and whether a bias is added.
 """
 
 import json
+
 from uniserve_compile import cuda
 
 
@@ -33,6 +34,8 @@ def compile(request):
             "out_row_stride": "i64",
             "alpha": "fp32",
         },
-        "error_bytes": 256,
+        "error_bytes": 512,
     }
-    (request.output / "metadata.json").write_text(json.dumps(metadata, indent=2))
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

@@ -17,7 +17,7 @@
 //! a reused id is never mistaken for a process that was shot down.
 
 use std::collections::BTreeSet;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,10 @@ use rustix::event::{PollFd, PollFlags, poll};
 use platform::{DeviceUuid, Nvml};
 
 use crate::timer::Timer;
+
+/// Linux 6.9+ flag for `pidfd_send_signal(2)` (`<linux/pidfd.h>`): signal the target's entire
+/// process group atomically through its pidfd without any PID-reuse window.
+const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
 
 /// How long a shoot-down that waits for NVML to stop listing its process waits before it asks
 /// again: NVML states no event when a process leaves a GPU, so the question is asked at this
@@ -107,15 +111,7 @@ impl ShootDowns {
         {
             return;
         }
-        // SAFETY: getpgid has no storage effects.
-        let group = unsafe { libc::getpgid(pid) };
-        if group == pid {
-            // A worker leads its own process group, which holds the children
-            // that may have inherited its device descriptors.
-            // SAFETY: plain signal delivery.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-        } else if let Err(error) =
-            rustix::process::pidfd_send_signal(pidfd.as_fd(), rustix::process::Signal::KILL)
+        if let Err(error) = kill_via_pidfd(pid, pidfd.as_fd())
             && error != rustix::io::Errno::SRCH
         {
             tracing::warn!(pid, %error, "the storage server could not kill a previous writer");
@@ -340,5 +336,70 @@ impl ShootDowns {
     /// Whether the process behind `pidfd` did not leave its GPU in time.
     pub(super) fn failed(&self, pidfd: &Arc<OwnedFd>) -> bool {
         self.failed.iter().any(|other| Arc::ptr_eq(other, pidfd))
+    }
+}
+
+/// Sends `SIGKILL` strictly via `pidfd_send_signal(2)`, eliminating any PID-reuse mis-kill window.
+/// When the target leads a distinct process group, requests `PIDFD_SIGNAL_PROCESS_GROUP` (Linux
+/// 6.9+) and falls back to per-process `pidfd_send_signal` on older kernels (`EINVAL`).
+fn kill_via_pidfd(pid: i32, pidfd: BorrowedFd<'_>) -> Result<(), rustix::io::Errno> {
+    // SAFETY: `getpgrp` reads process-group metadata only.
+    let own_group = unsafe { libc::getpgrp() };
+    // SAFETY: `getpgid` reads process-group metadata only; numeric `pid` is never passed to
+    // `kill(2)`.
+    let target_group = unsafe { libc::getpgid(pid) };
+    if target_group == pid && target_group != own_group {
+        // SAFETY: `pidfd` is a valid open pidfd and `info` is null.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                PIDFD_SIGNAL_PROCESS_GROUP,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = rustix::io::Errno::from_raw_os_error(
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EINVAL),
+        );
+        if err != rustix::io::Errno::INVAL {
+            return Err(err);
+        }
+    }
+    rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::KILL)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn kill_via_pidfd_terminates_live_group_leader_and_handles_exited_pidfd_safely() {
+        // Spawn a child in its own process group.
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60").process_group(0);
+        let mut child = command.spawn().unwrap();
+        let raw_pid = child.id().cast_signed();
+        let pid = rustix::process::Pid::from_child(&child);
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+
+        kill_via_pidfd(raw_pid, pidfd.as_fd()).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        // After the child has been reaped, signalling its stale pidfd must return ESRCH and never
+        // touch any unrelated process.
+        assert_eq!(
+            kill_via_pidfd(raw_pid, pidfd.as_fd()),
+            Err(rustix::io::Errno::SRCH)
+        );
     }
 }
