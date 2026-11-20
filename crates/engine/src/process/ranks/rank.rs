@@ -818,7 +818,7 @@ impl ModelRunner {
         // checkpoint's architecture (`specs/design.md` §3.4), opened at the rank's place in the
         // mesh. A model package serves the checkpoint as its export declares it stored, and no
         // other precision policy.
-        let architecture = crate::package::architecture(&opened)?;
+        let architecture = crate::package::architecture(opened.root())?;
         nn::quantization::own_representation(
             &architecture,
             &self.engine_config().model.quantization,

@@ -262,7 +262,7 @@ impl EncoderRunner {
         grids: &[[u32; 3]],
         pixels: &[Tensor],
     ) -> Result<Tensor> {
-        let layout = self.model.layout(batch, grids);
+        let layout = self.model.layout(batch, grids)?;
         let shape = (layout.rows as usize, self.config.width as usize);
 
         // SAFETY: the encode writes every row of its layout before anything reads them.
@@ -720,12 +720,12 @@ mod tests {
     struct Silent;
 
     impl Encoder for Silent {
-        fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> EncoderLayout {
-            EncoderLayout {
+        fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> nn::Result<EncoderLayout> {
+            Ok(EncoderLayout {
                 rows: batch.num_tokens,
                 tokens: batch.num_tokens,
                 images: images.to_vec(),
-            }
+            })
         }
 
         fn encode(
@@ -942,7 +942,7 @@ mod tests {
     struct Recording(Mutex<Vec<(Vec<[u32; 3]>, usize)>>);
 
     impl Encoder for Recording {
-        fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> EncoderLayout {
+        fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> nn::Result<EncoderLayout> {
             Silent.layout(batch, images)
         }
 

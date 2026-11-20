@@ -72,8 +72,8 @@ impl Decoder for Clips {
         Ok(())
     }
 
-    fn clip_start(&self, clip: u32) -> u32 {
-        clip
+    fn clip_start(&self, clip: u32) -> nn::Result<u32> {
+        Ok(clip)
     }
 
     fn layout_of(&self, clip: Clip) -> nn::Result<Layout> {

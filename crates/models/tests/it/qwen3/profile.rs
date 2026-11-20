@@ -121,7 +121,7 @@ fn the_vl_encoder_profiles_a_prompt_with_an_image() {
                 tokens,
                 tokens.div_ceil(PAGE_TOKENS as usize),
             );
-            let layout = model.layout(&batch, &[grid]);
+            let layout = model.layout(&batch, &[grid]).unwrap();
             assert_eq!((layout.rows, layout.tokens), (tokens as u32, tokens as u32));
 
             let pixels = meta((patches, vision.tubelet() as usize), DType::BF16);

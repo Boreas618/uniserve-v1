@@ -789,8 +789,8 @@ impl Decoder for VideoDecoder {
 
     /// Clip `k` decodes the latent frames from `5k`: five that advance the timeline, and two
     /// the next clip's window also reads.
-    fn clip_start(&self, clip: u32) -> u32 {
-        temporal_clips(&self.config).start(clip)
+    fn clip_start(&self, clip: u32) -> nn::Result<u32> {
+        Ok(temporal_clips(&self.config).start(clip))
     }
 
     /// The raster's extents over the checkpoint's compressions: `temporal_compression` frames

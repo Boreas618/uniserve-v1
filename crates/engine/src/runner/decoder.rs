@@ -622,7 +622,7 @@ impl DecoderRunner {
             let mut before = copies();
 
             // The clip's window: its latent frames of every channel, a trajectory's row apart.
-            let first = self.model.clip_start(unit);
+            let first = self.model.clip_start(unit)?;
             if first + video.frames > trajectory {
                 return Err(refused(format!(
                     "of unit {unit} reads latent frames past the trajectory's {trajectory}"

@@ -350,10 +350,22 @@ pub fn pipeline() -> Pipeline {
         reader,
         extent,
     };
+    // A block computes with the components its stage reads the weights of.
     let block = |stage: Stage, phases: &[Phase], partition| Block {
         name: stage.name().to_owned(),
         phases: phases.to_vec(),
         partition,
+        components: match stage {
+            Stage::TextEncoder => vec![Component::TextEncoder],
+            Stage::Transformer => vec![Component::Transformer],
+            Stage::TransformerRef => vec![Component::TransformerRef],
+            Stage::VideoDecoder | Stage::VideoPostprocessor => vec![Component::Vae],
+            Stage::AudioDecoder => vec![Component::AudioVae],
+            Stage::LatentEncoder => vec![Component::Vae, Component::AudioVae],
+        }
+        .into_iter()
+        .map(|component| component.name().to_owned())
+        .collect(),
     };
     Pipeline {
         phases: vec![
@@ -604,13 +616,6 @@ impl VideoModel for MinimaxH3 {
     fn denoiser(&self) -> Option<Arc<dyn nn::Denoiser + Send + Sync>> {
         self.network()
             .map(|denoiser| Arc::clone(denoiser) as Arc<dyn nn::Denoiser + Send + Sync>)
-    }
-
-    fn denoiser_stage(&self) -> &'static str {
-        match self.denoiser {
-            Some((Stage::TransformerRef, _)) => Stage::TransformerRef.name(),
-            _ => Stage::Transformer.name(),
-        }
     }
 
     fn sample_type(&self) -> DType {

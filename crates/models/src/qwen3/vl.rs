@@ -256,12 +256,12 @@ impl Qwen3VlModel {
 
 impl Encoder for Qwen3VlModel {
     /// One output row per presented token, the images' grids as the batch states them.
-    fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> EncoderLayout {
-        EncoderLayout {
+    fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> nn::Result<EncoderLayout> {
+        Ok(EncoderLayout {
             rows: batch.num_tokens,
             tokens: batch.num_tokens,
             images: images.to_vec(),
-        }
+        })
     }
 
     fn encode(

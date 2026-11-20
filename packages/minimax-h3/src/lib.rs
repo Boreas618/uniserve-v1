@@ -34,6 +34,7 @@ mod config;
 mod encoder;
 mod network;
 mod packing;
+mod precision;
 mod rules;
 mod splice;
 mod text;
@@ -83,20 +84,35 @@ pub struct H3State {
     pub audio: Context,
 }
 
-/// MiniMax-H3 on one rank: the whole pipeline, its network split as the rank's mesh places it
-/// and its text encoder as the text encoder's block places it.
+/// MiniMax-H3 on one rank: the parts of the pipeline whose components the rank computes with,
+/// its network split as the rank's mesh places it and its text encoder as the text encoder's
+/// block places it. A part of a component the rank does not compute with is absent, and a
+/// function that reads it is refused.
 pub struct MinimaxH3 {
+    /// The network's configuration, whose widths the contexts are declared in on every rank.
     config: DenoiserConfig,
     /// The rank's place in the network's partition.
     mesh: DeviceMesh,
-    text_encoder: TextEncoder,
+    text_encoder: Option<TextEncoder>,
+    network: Option<Network>,
+    video_decoder: Option<VideoDecoder>,
+    audio_decoder: Option<AudioDecoder>,
+    video_encoder: Option<VideoEncoder>,
+    audio_encoder: Option<AudioEncoder>,
+}
+
+/// The denoising network: its stack, its prompt refiner and its timestep modulation.
+struct Network {
     transformer: Transformer,
     refiner: Refiner,
     modulation: Modulation,
-    video_decoder: VideoDecoder,
-    audio_decoder: AudioDecoder,
-    video_encoder: VideoEncoder,
-    audio_encoder: AudioEncoder,
+}
+
+/// The part `part` of the pipeline, which the function asking for it reads: refused on a rank
+/// that does not compute with its component.
+fn part<'a, T>(part: &'a Option<T>, name: &str) -> Result<&'a T> {
+    part.as_ref()
+        .ok_or_else(|| Error::new(format!("this rank computes with no {name}")))
 }
 
 /// The field `name` of a request's record, parsed.
@@ -247,6 +263,11 @@ fn layout_rows(layout: &Layout, vsa: Option<&VsaConfig>, mesh: &DeviceMesh) -> u
 }
 
 impl MinimaxH3 {
+    /// The denoising network, which a function of the network reads.
+    fn network(&self) -> Result<&Network> {
+        part(&self.network, "denoising network")
+    }
+
     /// The rows of the largest layout of `capacity` at any resolution the network generates and any
     /// timeline of the frame rule up to the capacity's longest: the bound the attention's kernels
     /// are compiled for, one for every layout of a deployment.
@@ -351,8 +372,11 @@ impl MinimaxH3 {
         let (source, _) = batch.state.text.split();
         let features = source
             .narrow(0, 0, capacity.text_rows as usize)?
-            .to_dtype(self.refiner.dtype())?;
-        let refined = self.refiner.forward(&features, request.text_tokens)?;
+            .to_dtype(self.network()?.refiner.dtype())?;
+        let refined = self
+            .network()?
+            .refiner
+            .forward(&features, request.text_tokens)?;
         drop(features);
 
         let (_, conditioning) = batch.state.conditioning.split();
@@ -409,7 +433,7 @@ impl MinimaxH3 {
         let start: usize = field(Self::request(batch)?, "start")?;
 
         let (pixels, draw) = batch.state.video.split();
-        let latent = self.video_encoder.encode(pixels)?;
+        let latent = part(&self.video_encoder, "video encoder")?.encode(pixels)?;
         let clean = Transformer::patchify(&latent)?;
         let anchor = Transformer::patchify(draw)?;
         drop(latent);
@@ -420,7 +444,7 @@ impl MinimaxH3 {
             t: network::VISUAL_CONDITION_TIME,
             out: &mut anchored,
         })?;
-        let rows = self.transformer.project_video(&anchored)?;
+        let rows = self.network()?.transformer.project_video(&anchored)?;
 
         let (_, conditioning) = batch.state.conditioning.split();
         let dtype = conditioning.dtype();
@@ -436,8 +460,8 @@ impl MinimaxH3 {
         let start: usize = field(Self::request(batch)?, "start")?;
 
         let (samples, _) = batch.state.audio.split();
-        let rows = self.audio_encoder.encode(samples)?;
-        let projected = self.transformer.project_audio(&rows)?;
+        let rows = part(&self.audio_encoder, "audio encoder")?.encode(samples)?;
+        let projected = self.network()?.transformer.project_audio(&rows)?;
         drop(rows);
 
         let (_, conditioning) = batch.state.conditioning.split();
@@ -448,6 +472,7 @@ impl MinimaxH3 {
 
     /// One evaluation of the network on the request's latents, and the solver's step of each.
     fn denoise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
+        let network = self.network()?;
         let record = Self::request(batch)?;
         let step = record.generated() as usize;
         let (request, capacity) = video_request(record)?;
@@ -552,14 +577,14 @@ impl MinimaxH3 {
         // The packed rows: each modality's latent rows projected in FP32 and narrowed once into
         // the stack's type, after the conditioning's rows.
         let stack = conditioning.dtype();
-        let video_hidden = self
+        let video_hidden = network
             .transformer
             .project_video(&Transformer::patchify(video)?)?
             .to_dtype(stack)?;
         let (_, audio) = batch.state.audio.split();
         let audio_shape = audio.shape();
         let audio_latent = audio.reshape(&[audio_rows, transformer.audio_channels as usize])?;
-        let audio_hidden = self
+        let audio_hidden = network
             .transformer
             .project_audio(&audio_latent)?
             .to_dtype(stack)?;
@@ -569,19 +594,22 @@ impl MinimaxH3 {
         drop((audio_hidden, video_hidden));
 
         // The stack, modulated by the step's levels, over the sequence's rotary factors.
-        let (cos, sin) = self.transformer.rotary_factors(&positions)?;
+        let (cos, sin) = network.transformer.rotary_factors(&positions)?;
         let (_, video) = batch.state.video.split();
-        let entries = self.modulation.entries(step, video)?;
-        let hidden = self.transformer.forward(
-            &self.modulation,
+        let entries = network.modulation.entries(step, video)?;
+        let hidden = network.transformer.forward(
+            &network.modulation,
             &entries,
             (hidden, &modulation_rows),
             (&cos, &sin),
             (&tables, max_rows),
         )?;
-        let (video_velocity, audio_velocity) =
-            self.transformer
-                .velocities(&self.modulation, &entries, (&hidden, step), &groups)?;
+        let (video_velocity, audio_velocity) = network.transformer.velocities(
+            &network.modulation,
+            &entries,
+            (&hidden, step),
+            &groups,
+        )?;
         drop(hidden);
 
         // Every rank's velocity rows in sequence order, so every rank advances the same latents:
@@ -694,34 +722,63 @@ impl Model for MinimaxH3 {
             )));
         }
         let config = DenoiserConfig::read(checkpoint)?;
-        let weights = checkpoint.weights().at(config.network);
+        // A component the rank computes with has a place in the deployment's blocks; the rank
+        // reads no weight of any other.
+        let computes = |component: &str| checkpoint.mesh(component).ok();
 
-        // The released network and the students serve keyframes beside the prompt: their
-        // modulation holds the conditions' levels.
-        let levels = levels(&config.schedule, true);
-        let audio_vae = AudioVaeConfig::read(checkpoint)?;
-        Ok(Self {
-            text_encoder: TextEncoder::new(
+        let network = match computes(config.network) {
+            None => None,
+            Some(_) => {
+                let weights = checkpoint.weights().at(config.network);
+                // The released network and the students serve keyframes beside the prompt:
+                // their modulation holds the conditions' levels.
+                let levels = levels(&config.schedule, true);
+                Some(Network {
+                    transformer: Transformer::new(&config, weights.clone(), mesh)?,
+                    refiner: Refiner::new(&config.transformer, &weights)?,
+                    modulation: Modulation::new(&config.transformer, &weights, &levels)?,
+                })
+            }
+        };
+        let text_encoder = computes("text_encoder")
+            .map(|placed| {
+                TextEncoder::new(
+                    (
+                        TextConfig::read(checkpoint)?,
+                        VisionConfig::read(checkpoint, "text_encoder/config.json")?,
+                    ),
+                    &checkpoint.weights().at("text_encoder"),
+                    placed.tensor,
+                )
+            })
+            .transpose()?;
+        let vae = checkpoint.weights().at("vae");
+        let (video_decoder, video_encoder) = match computes("vae") {
+            None => (None, None),
+            Some(_) => (
+                Some(VideoDecoder::new(VideoVaeConfig::read(checkpoint)?, &vae)?),
+                Some(VideoEncoder::new(EncoderConfig::read(checkpoint)?, &vae)?),
+            ),
+        };
+        let audio = checkpoint.weights().at("audio_vae");
+        let (audio_decoder, audio_encoder) = match computes("audio_vae") {
+            None => (None, None),
+            Some(_) => {
+                let audio_vae = AudioVaeConfig::read(checkpoint)?;
                 (
-                    TextConfig::read(checkpoint)?,
-                    VisionConfig::read(checkpoint, "text_encoder/config.json")?,
-                ),
-                &checkpoint.weights().at("text_encoder"),
-                checkpoint.mesh("text_encoder")?.tensor,
-            )?,
-            transformer: Transformer::new(&config, weights.clone(), mesh)?,
-            refiner: Refiner::new(&config.transformer, &weights)?,
-            modulation: Modulation::new(&config.transformer, &weights, &levels)?,
-            video_decoder: VideoDecoder::new(
-                VideoVaeConfig::read(checkpoint)?,
-                &checkpoint.weights().at("vae"),
-            )?,
-            audio_encoder: AudioEncoder::new(&audio_vae, &checkpoint.weights().at("audio_vae"))?,
-            audio_decoder: AudioDecoder::new(audio_vae, &checkpoint.weights().at("audio_vae"))?,
-            video_encoder: VideoEncoder::new(
-                EncoderConfig::read(checkpoint)?,
-                &checkpoint.weights().at("vae"),
-            )?,
+                    Some(AudioDecoder::new(audio_vae.clone(), &audio)?),
+                    Some(AudioEncoder::new(&audio_vae, &audio)?),
+                )
+            }
+        };
+
+        Ok(Self {
+            text_encoder,
+            network,
+            video_decoder,
+            audio_decoder,
+            video_encoder,
+            audio_encoder,
             config,
             mesh: *mesh,
         })
@@ -774,7 +831,7 @@ impl Model for MinimaxH3 {
                     .collect::<Result<_>>()?;
 
                 let (images, features) = batch.state.text.split();
-                self.text_encoder.encode(
+                part(&self.text_encoder, "text encoder")?.encode(
                     (&prompt, batch.ids, batch.offsets),
                     (&grids, images),
                     features,
@@ -782,8 +839,9 @@ impl Model for MinimaxH3 {
                 Ok(Outputs::default())
             }
             "initialize" => {
-                self.modulation.fill()?;
-                self.transformer.fill()?;
+                let network = self.network()?;
+                network.modulation.fill()?;
+                network.transformer.fill()?;
                 Ok(Outputs::default())
             }
             "noise" => self.noise(batch),
@@ -797,13 +855,14 @@ impl Model for MinimaxH3 {
                 let record = Self::request(batch)?;
                 let (clip, first) = (latent_clip(record)?, field(record, "first")?);
                 let (trajectory, block) = batch.state.video.split();
-                self.video_decoder.gather(clip, trajectory, first, block)?;
+                part(&self.video_decoder, "video decoder")?
+                    .gather(clip, trajectory, first, block)?;
                 Ok(Outputs::default())
             }
             "decode_audio" => {
                 let frames = field(Self::request(batch)?, "latent_frames")?;
                 let (latents, waveform) = batch.state.audio.split();
-                self.audio_decoder.decode(frames, latents, waveform)?;
+                part(&self.audio_decoder, "audio decoder")?.decode(frames, latents, waveform)?;
                 Ok(Outputs::default())
             }
             "splice" => {
@@ -824,7 +883,7 @@ impl Model for MinimaxH3 {
             "decode_video" => {
                 let clip = latent_clip(Self::request(batch)?)?;
                 let (latents, raster) = batch.state.video.split();
-                self.video_decoder.decode(clip, latents, raster)?;
+                part(&self.video_decoder, "video decoder")?.decode(clip, latents, raster)?;
                 Ok(Outputs::default())
             }
             other => Err(Error::new(format!(

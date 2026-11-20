@@ -28,6 +28,7 @@
 mod compute;
 mod host;
 mod operators;
+pub(crate) mod pipeline;
 #[cfg(test)]
 mod profile;
 pub(crate) mod video;
@@ -225,7 +226,7 @@ impl Next {
         module: Option<&Module>,
         checkpoint: Arc<nn::Checkpoint>,
     ) -> nn::Result<Option<Self>> {
-        let architecture = architecture(&checkpoint)?;
+        let architecture = architecture(checkpoint.root())?;
         let host = || ShapeHost::new(Arc::clone(&checkpoint));
         let Some(mut instance) = Implementation::of(module, &architecture, host)? else {
             return Ok(None);
@@ -330,7 +331,7 @@ pub(crate) fn loader<'a>(
 ///
 /// A checkpoint that holds none of these files, a file that cannot be read, or one that states
 /// no architecture.
-pub(crate) fn architecture(checkpoint: &nn::Checkpoint) -> nn::Result<String> {
+pub(crate) fn architecture(checkpoint: &Path) -> nn::Result<String> {
     let stated = [
         ("config.json", "/architectures/0"),
         ("model_index.json", "/_class_name"),
@@ -338,10 +339,10 @@ pub(crate) fn architecture(checkpoint: &nn::Checkpoint) -> nn::Result<String> {
     ];
     let (path, pointer) = stated
         .iter()
-        .map(|(file, pointer)| (checkpoint.root().join(file), *pointer))
+        .map(|(file, pointer)| (checkpoint.join(file), *pointer))
         .find(|(path, _)| path.is_file())
         .ok_or_else(|| nn::Error::Checkpoint {
-            path: checkpoint.root().to_path_buf(),
+            path: checkpoint.to_path_buf(),
             problem: "it holds no config.json and no pipeline index".to_owned(),
         })?;
     let text = std::fs::read(&path).map_err(|source| nn::Error::Io {

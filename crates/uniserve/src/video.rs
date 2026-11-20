@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::Checkpoint;
 use crate::interface::{Interface, output, unknown};
+use crate::options::Quantization;
 use crate::tensor::DType;
 use crate::{Error, Result, abi};
 
@@ -64,6 +65,35 @@ pub struct Component {
     pub base: bool,
     /// Whether the deployment's adapter is fused into its weights.
     pub adapted: bool,
+    /// How the base reads its weights' projections.
+    pub precision: Precision,
+}
+
+/// How the base reads a component's projections, which the model's products then compute with:
+/// in the checkpoint's own floating-point representation, encoded from it as the component
+/// loads, or packed and calibrated by the checkpoint's export.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Precision {
+    /// The checkpoint's own representation.
+    Dense,
+    /// The projections of each module pattern (`*` stands for any run of characters, and a
+    /// pattern matches a module's whole name, such as `transformer_blocks.*.ff.net.2`) encoded
+    /// from the checkpoint's values as the component loads; every other weight dense.
+    Converted(Vec<(String, Encoding)>),
+    /// A ModelOpt export's packed NVFP4 projections, each calibrated by the export's manifest
+    /// (`modelopt_manifest.json`): every path the manifest lists for the component, with the
+    /// module the component stores it as.
+    Calibrated(Vec<(String, String)>),
+}
+
+/// The encoding a projection converted at load takes, its products encoding each activation at
+/// a scale measured from it on every call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Encoding {
+    /// Per-tensor E4M3.
+    Fp8,
+    /// E2M1 codes with an E4M3 scale per sixteen elements under one tensor scale.
+    Nvfp4,
 }
 
 /// What a video model states of its pipeline and its requests, beside its
@@ -74,14 +104,15 @@ pub struct Component {
 pub trait Video: Sized + 'static {
     /// The components the deployment's `sources` compose to, each from the one source that
     /// holds it, as the checkpoint's own files (its pipeline index, a student's contract, an
-    /// adapter's) declare it.
+    /// adapter's) declare it, and each read in the precision the deployment's policy
+    /// `quantization` gives it or the checkpoint's export states.
     ///
     /// # Errors
     ///
     /// Sources that do not compose to a checkpoint the model serves: a base the checkpoint does
     /// not continue, a base it continues that the deployment does not state, an adapter the
-    /// checkpoint does not take.
-    fn compose(sources: &Sources) -> Result<Vec<Component>>;
+    /// checkpoint does not take, a policy the model does not serve for the checkpoint.
+    fn compose(sources: &Sources, quantization: &Quantization) -> Result<Vec<Component>>;
 
     /// The rules of the composed `checkpoint`, for a rank that places the blocks `stages` of the
     /// pipeline (`None` places the whole pipeline): its configuration, read once.
@@ -421,14 +452,14 @@ impl<V: Video> Rules for Typed<V> {
 
         match method {
             0 => {
-                let (checkpoint, base, adapter): (u32, Option<u32>, Option<u32>) =
-                    abi::decode(input)?;
+                type Composed = (u32, Option<u32>, Option<u32>, Quantization);
+                let (checkpoint, base, adapter, quantization): Composed = abi::decode(input)?;
                 let sources = Sources {
                     checkpoint: Checkpoint { id: checkpoint },
                     base: base.map(|id| Checkpoint { id }),
                     adapter: adapter.map(|id| Checkpoint { id }),
                 };
-                output(&V::compose(&sources)?)
+                output(&V::compose(&sources, &quantization)?)
             }
             1 => {
                 let (checkpoint, stages): (u32, Option<Vec<String>>) = abi::decode(input)?;
@@ -622,6 +653,9 @@ pub struct Block {
     /// How the block's work divides over its ranks, which states the forms of a deployment's
     /// block the block admits.
     pub partition: Partition,
+    /// The checkpoint's components whose weights the block's ranks compute with: a rank reads
+    /// the weights of the components of the blocks it places, and of no other.
+    pub components: Vec<String>,
 }
 
 /// A media pipeline as its family declares it (module documentation).
@@ -1062,11 +1096,13 @@ mod tests {
                     name: "encoder".to_owned(),
                     phases: vec![Phase::TextEncode],
                     partition: Partition::Group,
+                    components: vec!["text_encoder".to_owned()],
                 },
                 Block {
                     name: "decoder".to_owned(),
                     phases: vec![Phase::VideoDecode],
                     partition: Partition::Units { carries: false },
+                    components: vec!["vae".to_owned()],
                 },
             ],
         }
