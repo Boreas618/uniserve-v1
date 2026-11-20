@@ -1516,6 +1516,183 @@ fn an_import_fills_blocks_of_its_own_from_the_lent_ones_which_it_holds_until_its
     assert_eq!(fixture.free(UNITS), before);
 }
 
+/// An import naming two classes of different block sizes in the same region (such as 1-unit KV
+/// blocks and multi-unit recurrent state blocks) must verify contiguous room for every size and
+/// allocate larger blocks first so small blocks never fragment a multi-unit run or produce empty
+/// runs.
+#[test]
+fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes() {
+    const STATE: u8 = 4;
+    let mut pool = BufferPool::new((1_000, 1_000));
+    for space in 0..8 {
+        pool.grant(space, 0, 1 << 20);
+    }
+    // 10 units total: lender uses 1 KV (1 unit) + 1 state (4 units) = 5 units, leaving 5 free
+    // units for the importer (exact fit: 1 unit + 4 contiguous units).
+    assert_eq!(
+        pool.open_region("units", Tier::Device, 0, (64, 64), 1, 10, 11),
+        UNITS
+    );
+    pool.open_region("prefill rows", Tier::Device, 1, (8, 8), 1, 2, 3);
+    pool.open_region("decode rows", Tier::Device, 2, (8, 8), 1, 2, 3);
+    let mut reserved = Memories::NONE;
+    for memory in [("prefill".to_owned(), None), ("decode".to_owned(), None)] {
+        pool.number_memory(memory, &mut reserved);
+    }
+    let (mut cls, traj) = classes();
+    cls.push(Class {
+        units: 4,
+        host: None,
+        tensors: [STATE + 1; 32],
+        encoding: [0; 32],
+    });
+    let regions = || vec![vec![UNITS], Vec::new(), Vec::new(), Vec::new(), vec![UNITS]];
+    pool.open(
+        SERVING,
+        1,
+        false,
+        (cls, traj),
+        vec![
+            (PREFILL, Group::new(0, 1, regions())),
+            (DECODE, Group::new(1, 2, regions())),
+        ],
+    );
+
+    let mut number = 0_u64;
+    let mut ask = |pool: &mut BufferPool, request| {
+        number += 1;
+        let id = RequestId(number);
+        pool.take(QUEUE, id, request);
+        pool.check().unwrap();
+        let completion = pool
+            .completions()
+            .into_iter()
+            .find(|(queue, done, _)| *queue == QUEUE && *done == id)
+            .map(|(.., completion)| completion);
+        (id, completion)
+    };
+
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Attach {
+                owner: OwnerId(1),
+                group: PREFILL
+            }
+        )
+        .1,
+        Some(Completion::Attached { .. })
+    ));
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Allocate {
+                owner: OwnerId(1),
+                class: KV,
+                at: 0,
+                count: 1,
+                units: 0,
+            }
+        )
+        .1,
+        Some(Completion::Allocated { .. })
+    ));
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Allocate {
+                owner: OwnerId(1),
+                class: STATE,
+                at: 0,
+                count: 1,
+                units: 0,
+            }
+        )
+        .1,
+        Some(Completion::Allocated { .. })
+    ));
+    assert_eq!(
+        ask(
+            &mut pool,
+            Request::Lend {
+                owner: OwnerId(1),
+                lease: 1_000,
+                after: Vec::new(),
+            }
+        )
+        .1,
+        Some(Completion::Done)
+    );
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Attach {
+                owner: OwnerId(2),
+                group: DECODE
+            }
+        )
+        .1,
+        Some(Completion::Attached { .. })
+    ));
+
+    // Import 1-unit KV class FIRST and 4-unit STATE class SECOND into the remaining 5 units.
+    // A naive single-size room check or small-first allocation would fail or emit empty runs.
+    let (id, immediate) = ask(
+        &mut pool,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 1), (STATE, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: SERVING,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: scheduling::kv::Transport::Nixl,
+            trace: 0,
+        },
+    );
+    assert_eq!(immediate, None);
+    assert_eq!(pool.started(), [(QUEUE, id)]);
+    let work = pool.import_work((QUEUE, id)).unwrap();
+    assert_eq!(work.pages.len(), 2);
+    assert_eq!(work.pages[0].0, KV);
+    assert_eq!(work.pages[0].2.len(), 1);
+    assert_eq!(work.pages[0].2[0].2, 1);
+    assert_eq!(work.pages[1].0, STATE);
+    assert_eq!(work.pages[1].2.len(), 1);
+    assert_eq!(work.pages[1].2[0].2, 4);
+
+    // A second import with only 0 free units left returns `Full` rather than emitting empty runs.
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Attach {
+                owner: OwnerId(3),
+                group: DECODE
+            }
+        )
+        .1,
+        Some(Completion::Attached { .. })
+    ));
+    let (_, full) = ask(
+        &mut pool,
+        Request::Import {
+            owner: OwnerId(3),
+            tables: vec![(KV, 0, 1), (STATE, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: SERVING,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: scheduling::kv::Transport::Nixl,
+            trace: 0,
+        },
+    );
+    assert_eq!(full, Some(Completion::Full { region: UNITS }));
+}
+
 /// A handoff's span is its import's task's: it begins as the task starts and ends as it ends,
 /// naming the request's trace id and the bytes the task writes into the importer's memory.
 #[test]

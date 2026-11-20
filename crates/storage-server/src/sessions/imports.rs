@@ -413,11 +413,27 @@ fn unit_spans(
             destination.len()
         ));
     }
+    // Coalesce adjacent `(source, destination)` unit pairs so contiguous state blocks emit one
+    // stretch per segment instead of one span per unit, and index each rank's runs once.
+    let mut pairs: Vec<(u32, u32, u32)> = Vec::new();
+    for (&read, &write) in source.iter().zip(&destination) {
+        match pairs.last_mut() {
+            Some((from_first, to_first, count))
+                if *from_first + *count == read && *to_first + *count == write =>
+            {
+                *count += 1;
+            }
+            _ => pairs.push((read, write, 1)),
+        }
+    }
+
     let mut placed = Vec::new();
     for (part, to_rank) in to {
         let from_rank = &from[part];
-        for (read, write) in source.iter().zip(&destination) {
-            for span in super::spans(&from_rank.runs, &to_rank.runs, (*read, *write), 1)? {
+        let from_runs = handoff::RunIndex::new(&from_rank.runs);
+        let to_runs = handoff::RunIndex::new(&to_rank.runs);
+        for &(read, write, count) in &pairs {
+            for span in super::spans_indexed(&from_runs, &to_runs, (read, write), count)? {
                 placed.push(Span {
                     source: handoff::region_at(
                         from_rank.endpoint.as_deref(),

@@ -134,6 +134,8 @@ struct StorageEntry {
     _descriptor: OwnedFd,
     /// Tensors over the storage; the storage is released with its last.
     tensors: usize,
+    /// Exclusive tensors over the storage: positive iff the Transfer Server maps it writable.
+    exclusive_tensors: usize,
     /// For the host copy of an epoch's weights ([`moves`]): the GPU the
     /// storage left, which a restore returns it to.
     moved_from: Option<[u8; 16]>,
@@ -2014,6 +2016,7 @@ impl Server {
                         record: *record,
                         _descriptor: descriptor,
                         tensors: 0,
+                        exclusive_tensors: 0,
                         moved_from: None,
                         moving: false,
                         part: false,
@@ -2040,6 +2043,7 @@ impl Server {
                 // they map.
                 let storage = ids[tensor.storage as usize];
                 let previous = std::mem::replace(&mut existing.storage, storage);
+                let exclusive = existing.access == Access::Exclusive;
                 existing.publisher = (holder.scope.deployment.clone(), holder.epoch);
                 existing.name.clone_from(&tensor.name);
                 existing.offset = tensor.offset;
@@ -2048,15 +2052,24 @@ impl Server {
                 existing.strides.clone_from(&tensor.strides);
                 if let Some(entry) = self.storages.get_mut(&storage) {
                     entry.tensors += 1;
+                    if exclusive {
+                        entry.exclusive_tensors += 1;
+                    }
                 }
                 if let Some(entry) = self.storages.get_mut(&previous) {
                     entry.tensors -= 1;
+                    if exclusive {
+                        entry.exclusive_tensors -= 1;
+                    }
                 }
                 continue;
             }
             let storage = ids[tensor.storage as usize];
             if let Some(entry) = self.storages.get_mut(&storage) {
                 entry.tensors += 1;
+                if tensor.access == Access::Exclusive {
+                    entry.exclusive_tensors += 1;
+                }
             }
             self.insert_tensor(
                 (tensor.key, location),
@@ -2232,6 +2245,9 @@ impl Server {
         };
         let empty = self.storages.get_mut(&tensor.storage).is_some_and(|entry| {
             entry.tensors -= 1;
+            if tensor.access == Access::Exclusive {
+                entry.exclusive_tensors -= 1;
+            }
             entry.tensors == 0
         });
         if empty {

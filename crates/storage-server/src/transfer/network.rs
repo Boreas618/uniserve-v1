@@ -59,8 +59,10 @@
 //! [`Request::Expose`]: ::storage::protocol::Request::Expose
 //! [`Role::Peer`]: ::storage::protocol::Role::Peer
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ::storage::Client;
 use ::storage::protocol::{FabricExport, Link, LinkEnd, Region, Registration, TaskFailure};
@@ -84,9 +86,85 @@ pub(super) struct Network {
     agent: OnceLock<Result<nixl::Agent, String>>,
     /// The Transfer Engine, or why it could not start, once something needed it.
     engine: OnceLock<Result<mooncake::Engine, String>>,
-    /// Other hosts' Storage Servers by endpoint, each locked by the helper
-    /// thread that exposes a task's regions there.
-    hosts: Mutex<HashMap<String, Arc<Mutex<Host>>>>,
+    /// Other hosts' Storage Servers by endpoint, each serialized through a cancel-interruptible
+    /// slot so waiting helpers exit immediately when cancelled instead of blocking behind an
+    /// active peer exposure RPC.
+    hosts: Mutex<HashMap<String, Arc<HostSlot>>>,
+}
+
+/// Serializes peer RPCs to one remote Storage Server without holding a mutex across network I/O,
+/// allowing cancelled waiters to wake and exit immediately via `available`.
+#[derive(Default)]
+struct HostSlot {
+    state: Mutex<HostState>,
+    available: Condvar,
+}
+
+#[derive(Default)]
+struct HostState {
+    busy: bool,
+    host: Option<Host>,
+}
+
+struct HostGuard<'a> {
+    slot: &'a HostSlot,
+    host: Option<Host>,
+}
+
+impl Deref for HostGuard<'_> {
+    type Target = Host;
+
+    fn deref(&self) -> &Self::Target {
+        #[expect(
+            clippy::expect_used,
+            reason = "HostGuard owns the Host for its entire lifetime until Drop restores it"
+        )]
+        self.host.as_ref().expect("HostGuard holds Host")
+    }
+}
+
+impl DerefMut for HostGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        #[expect(
+            clippy::expect_used,
+            reason = "HostGuard owns the Host for its entire lifetime until Drop restores it"
+        )]
+        self.host.as_mut().expect("HostGuard holds Host")
+    }
+}
+
+impl Drop for HostGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = ::service::lock(&self.slot.state);
+        state.host = self.host.take();
+        state.busy = false;
+        drop(state);
+        self.slot.available.notify_all();
+    }
+}
+
+impl HostSlot {
+    /// Acquires exclusive ownership of this peer's connection, returning immediately with an
+    /// error if `cancelled` becomes set while waiting.
+    fn acquire(&self, cancelled: Option<&AtomicBool>) -> Result<HostGuard<'_>, (TaskFailure, String)> {
+        let mut state = ::service::lock(&self.state);
+        loop {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(copy(
+                    "the task was cancelled while waiting to expose regions".into(),
+                ));
+            }
+            if !state.busy {
+                state.busy = true;
+                let host = state.host.take().unwrap_or_default();
+                return Ok(HostGuard {
+                    slot: self,
+                    host: Some(host),
+                });
+            }
+            state = ::service::wait(&self.available, state);
+        }
+    }
 }
 
 /// Another host's Storage Server, as this process reaches it.
@@ -97,6 +175,9 @@ struct Host {
     /// The agent of that host's Transfer Server whose metadata was loaded
     /// last.
     peer: Option<String>,
+    /// The exact metadata bytes passed to `load_peer` for `peer`, so repeated exposures whose
+    /// remote registrations did not change skip redundant UCX metadata loads.
+    peer_metadata: Option<Vec<u8>>,
 }
 
 /// A region of another host's storage that its Transfer Server registered,
@@ -269,9 +350,10 @@ impl Network {
         &self,
         task: u64,
         moves: Vec<Inbound>,
+        cancelled: &AtomicBool,
     ) -> Result<Sources, (TaskFailure, String)> {
         let mut leases = Vec::new();
-        let pieces = self.expose_moves(task, moves, &mut leases);
+        let pieces = self.expose_moves(task, moves, cancelled, &mut leases);
         match pieces {
             Ok(pieces) => Ok(Sources { pieces, leases }),
             Err(failed) => {
@@ -286,27 +368,37 @@ impl Network {
         &self,
         task: u64,
         moves: Vec<Inbound>,
+        cancelled: &AtomicBool,
         leases: &mut Vec<Lease>,
     ) -> Result<Vec<(ThreadKey, Piece)>, (TaskFailure, String)> {
-        // The regions each host's deployment exposes over each transport.
-        let mut wanted: HashMap<(String, String, Transport), Vec<Region>> = HashMap::new();
+        if cancelled.load(Ordering::Acquire) {
+            return Err(copy("the task was cancelled while exposing regions".into()));
+        }
+        // The regions each host's deployment exposes over each transport, preserving first-seen
+        // order with O(1) deduplication across thousands of spans.
+        type ExposureKey = (String, String, Transport);
+        type RegionSet = (Vec<Region>, HashSet<Region>);
+        let mut wanted: HashMap<ExposureKey, RegionSet> = HashMap::new();
         for copy in &moves {
-            let regions = wanted
+            let (regions, seen) = wanted
                 .entry((
                     copy.endpoint.clone(),
                     copy.deployment.clone(),
                     copy.transport,
                 ))
                 .or_default();
-            if !regions.contains(&copy.region) {
+            if seen.insert(copy.region.clone()) {
                 regions.push(copy.region.clone());
             }
         }
 
         let mut sources: HashMap<(String, String, Transport, Region), Arc<Source>> = HashMap::new();
-        for ((endpoint, deployment, transport), regions) in wanted {
+        for ((endpoint, deployment, transport), (regions, _)) in wanted {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(copy("the task was cancelled while exposing regions".into()));
+            }
             let (peer, exposure, ranges) =
-                self.expose(&endpoint, &deployment, regions.clone(), transport)?;
+                self.expose(&endpoint, &deployment, regions.clone(), transport, cancelled)?;
             leases.push(Lease {
                 endpoint: endpoint.clone(),
                 exposure,
@@ -353,6 +445,11 @@ impl Network {
         // Each fabric handle is imported once per task and GPU.
         let mut imports: HashMap<([u8; 64], DeviceId), Arc<Fabric>> = HashMap::new();
         for copy in moves {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(self::copy(
+                    "the task was cancelled while registering local regions".into(),
+                ));
+            }
             let transport = copy.transport;
             let Some(source) =
                 sources.get(&(copy.endpoint, copy.deployment, transport, copy.region))
@@ -474,8 +571,10 @@ impl Network {
     /// exposures when the peer's connection closes.
     pub(super) fn unexpose(&self, leases: Vec<Lease>) {
         for lease in leases {
-            let host = self.host(&lease.endpoint);
-            let mut host = ::service::lock(&host);
+            let slot = self.host(&lease.endpoint);
+            let Ok(mut host) = slot.acquire(None) else {
+                continue;
+            };
             let Some(client) = &mut host.client else {
                 continue;
             };
@@ -486,8 +585,19 @@ impl Network {
         }
     }
 
+    /// Wakes every helper queued for a peer exposure so tasks marked cancelled exit immediately.
+    pub(super) fn notify_cancel(&self) {
+        let slots: Vec<Arc<HostSlot>> = ::service::lock(&self.hosts).values().cloned().collect();
+        for slot in slots {
+            // Acquire and release the slot mutex briefly so a waiter checking `cancelled` just
+            // before entering `wait()` cannot miss the wakeup.
+            let _guard = ::service::lock(&slot.state);
+            slot.available.notify_all();
+        }
+    }
+
     /// The host whose Storage Server listens at `endpoint`.
-    fn host(&self, endpoint: &str) -> Arc<Mutex<Host>> {
+    fn host(&self, endpoint: &str) -> Arc<HostSlot> {
         Arc::clone(
             ::service::lock(&self.hosts)
                 .entry(endpoint.to_owned())
@@ -507,9 +617,13 @@ impl Network {
         deployment: &str,
         regions: Vec<Region>,
         transport: Transport,
+        cancelled: &AtomicBool,
     ) -> Result<(Peer, u64, Vec<Registration>), (TaskFailure, String)> {
-        let host = self.host(endpoint);
-        let mut host = ::service::lock(&host);
+        if cancelled.load(Ordering::Acquire) {
+            return Err(copy("the task was cancelled before exposing regions".into()));
+        }
+        let slot = self.host(endpoint);
+        let mut host = slot.acquire(Some(cancelled))?;
         tracing::debug!(
             endpoint,
             deployment,
@@ -551,21 +665,28 @@ impl Network {
             );
             return Ok((Peer::Mooncake(segment), exposure, ranges));
         }
-        let agent = self.agent().map_err(copy)?;
-        let peer = agent.load_peer(&metadata).map_err(|error| {
-            copy(format!(
-                "loading the metadata of the NIXL agent of {endpoint}: {error}"
-            ))
-        })?;
-        if let Some(previous) = host.peer.replace(peer.clone())
-            && previous != peer
-        {
-            // The host's Transfer Server restarted, and its previous agent
-            // ended with it.
-            if let Err(error) = agent.forget_peer(&previous) {
-                tracing::warn!(%error, peer = previous, "forgetting an ended NIXL agent failed");
+        let peer = match (&host.peer, &host.peer_metadata) {
+            (Some(peer), Some(cached)) if cached.as_slice() == metadata.as_slice() => peer.clone(),
+            _ => {
+                let agent = self.agent().map_err(copy)?;
+                let peer = agent.load_peer(&metadata).map_err(|error| {
+                    copy(format!(
+                        "loading the metadata of the NIXL agent of {endpoint}: {error}"
+                    ))
+                })?;
+                if let Some(previous) = host.peer.replace(peer.clone())
+                    && previous != peer
+                {
+                    // The host's Transfer Server restarted, and its previous agent
+                    // ended with it.
+                    if let Err(error) = agent.forget_peer(&previous) {
+                        tracing::warn!(%error, peer = previous, "forgetting an ended NIXL agent failed");
+                    }
+                }
+                host.peer_metadata = Some(metadata);
+                peer
             }
-        }
+        };
         tracing::debug!(
             endpoint,
             exposure,
@@ -751,4 +872,62 @@ pub(super) fn agent_name() -> std::io::Result<String> {
     }
     let hex: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(format!("uniserve-transfer-{hex}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A task cancelled while queued to expose remote regions returns immediately without
+    /// dialing the remote endpoint.
+    #[test]
+    fn a_cancelled_exposure_bails_before_contacting_the_peer() {
+        let network = Network::new(Transports::Rdma);
+        let cancelled = AtomicBool::new(true);
+        let result = network.expose(
+            "127.0.0.1:1",
+            "test",
+            Vec::new(),
+            Transport::Nixl,
+            &cancelled,
+        );
+        assert!(result.is_err());
+        assert!(::service::lock(&network.hosts).is_empty());
+    }
+
+    /// A task blocked waiting for a busy peer connection wakes and exits immediately upon
+    /// cancellation, even while another task continues holding the peer slot.
+    #[test]
+    fn a_cancelled_exposure_wakes_immediately_while_peer_is_busy() {
+        let network = Arc::new(Network::new(Transports::Rdma));
+        let slot = network.host("127.0.0.1:1");
+        let _busy = slot.acquire(None).unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let waiter_network = Arc::clone(&network);
+        let waiter_cancelled = Arc::clone(&cancelled);
+        let handle = std::thread::spawn(move || {
+            waiter_network.expose(
+                "127.0.0.1:1",
+                "test",
+                Vec::new(),
+                Transport::Nixl,
+                &waiter_cancelled,
+            )
+        });
+
+        // Wait briefly so the waiter thread enters `HostSlot::acquire`, then cancel while `_busy`
+        // is still held.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cancelled.store(true, Ordering::Release);
+        network.notify_cancel();
+
+        let started = std::time::Instant::now();
+        let result = handle.join().unwrap();
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "cancelled waiter must not block until the peer slot is released"
+        );
+    }
 }

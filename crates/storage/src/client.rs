@@ -84,7 +84,10 @@ impl Client {
         let mut refused = None;
         for candidate in address.to_socket_addrs()? {
             match std::net::TcpStream::connect_timeout(&candidate, RESPONSE) {
-                Ok(stream) => return Self::open(Connection::new(stream)?, role, true),
+                Ok(stream) => {
+                    enable_keepalive(&stream);
+                    return Self::open(Connection::new(stream)?, role, true);
+                }
                 Err(error) => refused = Some(error),
             }
         }
@@ -298,10 +301,11 @@ impl Client {
         mut found: impl FnMut(&mut VecDeque<(Event, Vec<OwnedFd>)>) -> Option<T>,
     ) -> Result<Wait<T>> {
         loop {
-            self.route()?;
+            let routed = self.route();
             if let Some(event) = found(&mut self.events) {
                 return Ok(Wait::Done(event));
             }
+            routed?;
             let remaining = deadline.map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
@@ -1194,6 +1198,28 @@ pub enum Wait<T> {
     Interrupted,
     /// The deadline passed first.
     TimedOut,
+}
+
+/// Enables TCP keepalive on a remote Storage Server connection so a dead or rebooted peer
+/// closes the socket within ~30 s instead of hanging an active transfer wait indefinitely.
+fn enable_keepalive(stream: &std::net::TcpStream) {
+    let fd = stream.as_raw_fd();
+    let set = |level: libc::c_int, name: libc::c_int, value: libc::c_int| {
+        // SAFETY: `fd` is a valid live TCP socket and `&value` points to a `c_int`.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                (&raw const value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
 }
 
 /// The next message from the server, waiting until `deadline` (unbounded for `None`).

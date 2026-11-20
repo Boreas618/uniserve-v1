@@ -175,11 +175,11 @@ use crate::runtime::{Open, Opened};
 pub const VERSIONS: service::Versions = service::Versions::new(33, 34);
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
-/// (a hello, a borrow or return of a lend, a task's submission or cancellation, a connector's
+/// (a hello, a borrow or return of a lend, a task's submission, a connector's
 /// pages): a host whose server does not respond within it is taken as unresponsive, so a transfer
 /// there fails rather than holding its task. Connecting to the host is
 /// bounded alike. A server of this host has no such bound: its end closes the connection.
-pub const RESPONSE: Duration = Duration::from_secs(2);
+pub const RESPONSE: Duration = Duration::from_secs(10);
 
 /// How long a server of another host may take to respond to an exposure ([`Request::Expose`]),
 /// which it responds once its Transfer Server registered the regions with its NIXL agent: pinning
@@ -1794,7 +1794,7 @@ impl Request {
     /// exposure, [`RESPONSE`] for every other request a client of another host makes.
     pub fn remote_deadline(&self) -> Duration {
         match self {
-            Self::Expose { .. } => EXPOSURE,
+            Self::Expose { .. } | Self::Cancel { .. } => EXPOSURE,
             _ => RESPONSE,
         }
     }

@@ -274,15 +274,21 @@ impl BufferPool {
             }
         }
 
-        // All or none: every region has room for its blocks before any is taken.
-        let mut needs: BTreeMap<u8, (u32, u32)> = BTreeMap::new();
+        // All or none: every region has room for all its classes' block sizes simultaneously
+        // before any is taken (a hybrid model's 1-unit KV blocks and multi-unit recurrent state
+        // blocks may share one region).
+        let mut needs: BTreeMap<u8, Vec<(u32, u32)>> = BTreeMap::new();
         for (_, _, count, region, size) in &wanted {
-            let need = needs.entry(*region).or_insert((0, *size));
-            need.0 += count;
+            let entries = needs.entry(*region).or_default();
+            if let Some((blocks, _)) = entries.iter_mut().find(|(_, existing)| *existing == *size) {
+                *blocks += count;
+            } else {
+                entries.push((*count, *size));
+            }
         }
         let mut evictions = Vec::new();
-        for (region, (count, size)) in &needs {
-            match self.room(queue, *region, *count, *size) {
+        for (region, requirements) in &needs {
+            match self.room_for(queue, *region, requirements) {
                 Some(keys) => evictions.push((*region, keys)),
                 None => return Ok(Some(Completion::Full { region: *region })),
             }
@@ -296,16 +302,32 @@ impl BufferPool {
         if let Some(found) = self.owners.get_mut(&(client, owner)) {
             found.moving = true;
         }
+        // Take larger contiguous blocks before smaller ones (matching `room_for`) so 1-unit
+        // blocks cannot fragment a contiguous run needed by a multi-unit block, while keeping
+        // `copies` in `wanted` order so `Completion::Imported` matches `tables`.
+        let mut order: Vec<usize> = (0..wanted.len()).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(wanted[index].4));
+        let mut taken: Vec<Vec<Run>> = (0..wanted.len()).map(|_| Vec::new()).collect();
+        for index in order {
+            let (_, _, count, region, size) = wanted[index];
+            let mut runs = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                if let Some(run) = self.regions[usize::from(region)].take(size) {
+                    runs.push(run);
+                }
+            }
+            taken[index] = runs;
+        }
+
         let deadline = Some(Deadline::At(self.now.saturating_add(self.limits.0)));
         let mut copies = Vec::new();
-        for (class, at, count, region, size) in wanted {
-            for position in at..at + count {
-                let runs = self.regions[usize::from(region)].take(size);
+        for ((class, at, count, _, _), runs) in wanted.into_iter().zip(taken) {
+            for (position, run) in (at..at + count).zip(runs) {
                 // Valid in the owner's group's memory once the task wrote it; the copy that
                 // writes it makes it private until it enters the owner's table.
                 let block = Block::new(
                     Some(class),
-                    runs.into_iter().collect(),
+                    vec![run],
                     Validity::In(memory),
                     0,
                 );

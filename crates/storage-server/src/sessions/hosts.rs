@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use scheduling::kv::Transport;
 use storage::client::Wait;
-use storage::protocol::{Priority, Region, Role, Span, TaskStatus};
+use storage::protocol::{Priority, Region, Request, Role, Span, TaskStatus};
 use storage::{Client, Error, Result};
 
 use super::Pages;
@@ -106,8 +106,10 @@ pub(super) fn transfer_at(
 }
 
 /// Runs a transfer at another host's Storage Server ([`transfer_at`]).
-/// Returns whether it copied every span. Once cancelled, its end is waited
-/// for `limit` again, after which nothing more is heard of that host.
+/// Returns whether it copied every span. Once interrupted or past `limit`, the remote task is
+/// cancelled and waited on until the remote server reports `TaskEnded` or its TCP connection
+/// closes, preserving A5 (blocks are never freed while the remote Transfer Server may still read
+/// or write them).
 fn transfer(
     endpoint: &str,
     (deployment, epoch): (String, u64),
@@ -156,27 +158,54 @@ fn transfer(
         .collect();
     let task = client.copy(spans, Priority::Request, 0)?;
 
-    // The task runs until its end, its stop or `limit`; a cancelled one's end is waited for
-    // `limit` again.
-    let ended = match client.wait_task(task, Some(cancel.as_fd()), Some(Instant::now() + limit))? {
-        Wait::Done(ended) => Some(ended),
-        Wait::Interrupted | Wait::TimedOut => None,
-    };
-    let (_, status) = match ended {
-        Some(ended) => ended,
-        None => {
-            client.cancel(vec![task], None)?;
-            match client.wait_task(task, None, Some(Instant::now() + limit))? {
-                Wait::Done(ended) => ended,
-                Wait::Interrupted | Wait::TimedOut => {
-                    return Err(Error::Protocol(format!(
-                        "{endpoint} reported no end of a cancelled transfer"
-                    )));
+    // Wait for the remote task's `TaskEnded`. On stop (`cancel`) or after `limit`, submit
+    // `Request::Cancel` without blocking on its response bound and keep waiting on the socket
+    // until `TaskEnded` arrives or the remote server disconnects (detected via EOF/reset or TCP
+    // keepalive). Never report the pool task ended while the remote task is still live.
+    let mut cancel_request: Option<u64> = None;
+    loop {
+        let interrupt = cancel_request.is_none().then(|| cancel.as_fd());
+        match client.wait_task(task, interrupt, Some(Instant::now() + limit))? {
+            Wait::Done((_, status)) => {
+                if let Some(id) = cancel_request {
+                    let _ = client.take(id);
+                }
+                return Ok(status == TaskStatus::Complete);
+            }
+            Wait::Interrupted => {
+                if cancel_request.is_none() {
+                    let request = Request::Cancel {
+                        tasks: vec![task],
+                        update: None,
+                    };
+                    cancel_request = Some(client.submit(&request, &[])?);
+                }
+            }
+            Wait::TimedOut => {
+                if let Some(id) = cancel_request {
+                    let _ = client.take(id);
+                    tracing::warn!(
+                        endpoint,
+                        task,
+                        limit_s = limit.as_secs(),
+                        "still waiting for another host to report the end of a cancelled transfer"
+                    );
+                } else {
+                    tracing::warn!(
+                        endpoint,
+                        task,
+                        limit_s = limit.as_secs(),
+                        "transfer on another host passed its limit; cancelling and waiting for its end"
+                    );
+                    let request = Request::Cancel {
+                        tasks: vec![task],
+                        update: None,
+                    };
+                    cancel_request = Some(client.submit(&request, &[])?);
                 }
             }
         }
-    };
-    Ok(status == TaskStatus::Complete)
+    }
 }
 
 /// The pages of a put (`upload`) or a prefetch of the pool task `number` of
@@ -284,4 +313,183 @@ fn pages_there(
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    use storage::protocol::{
+        ClientMessage, Event, Key, Response, ServerMessage, Welcome,
+    };
+
+    use super::*;
+
+    /// A cancelled or timed-out remote transfer must never report the pool task ended before the
+    /// remote Storage Server reports `TaskEnded` (or disconnects), preserving A5 across hosts.
+    #[test]
+    fn a_cancelled_remote_transfer_waits_for_remote_end_past_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (got_cancel_tx, got_cancel_rx) = mpsc::channel();
+        let (release_end_tx, release_end_rx) = mpsc::channel();
+
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = service::Connection::new(stream).unwrap();
+            let hello: ClientMessage = conn.recv(Duration::from_secs(5)).unwrap().unwrap();
+            assert!(matches!(hello, ClientMessage::Hello(_)));
+            conn.send(&ServerMessage::Welcome(Welcome::Accepted))
+                .unwrap();
+
+            let copy_msg: ClientMessage = conn.recv(Duration::from_secs(5)).unwrap().unwrap();
+            let copy_id = match copy_msg {
+                ClientMessage::Request {
+                    id,
+                    request: Request::Submit { .. },
+                } => id,
+                other => panic!("expected Submit, got {other:?}"),
+            };
+            conn.send(&ServerMessage::Response {
+                id: copy_id,
+                response: Response::Submitted { task: 7 },
+            })
+            .unwrap();
+
+            // Receive the Cancel request after `limit` expires, but hold off `TaskEnded` until
+            // the test signals that multiple `limit` periods have elapsed.
+            let cancel_msg: ClientMessage = conn.recv(Duration::from_secs(5)).unwrap().unwrap();
+            let cancel_id = match cancel_msg {
+                ClientMessage::Request {
+                    id,
+                    request: Request::Cancel { tasks, .. },
+                } => {
+                    assert_eq!(tasks, vec![7]);
+                    id
+                }
+                other => panic!("expected Cancel, got {other:?}"),
+            };
+            let _ = got_cancel_tx.send(());
+
+            // Deliberately wait before responding or sending TaskEnded.
+            release_end_rx.recv().unwrap();
+            conn.send(&ServerMessage::Response {
+                id: cancel_id,
+                response: Response::Cancelled { tasks: 1 },
+            })
+            .unwrap();
+            conn.send(&ServerMessage::Event(Event::TaskEnded {
+                task: 7,
+                bytes: 0,
+                status: TaskStatus::Cancelled,
+            }))
+            .unwrap();
+        });
+
+        let (_stop, cancel_fd) = Stop::new().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let endpoint_clone = endpoint.clone();
+        let worker = std::thread::spawn(move || {
+            let span = Span {
+                source: Region::Tensor {
+                    key: Key([1; 32]),
+                    at: None,
+                },
+                source_offset: 0,
+                destination: Region::Tensor {
+                    key: Key([2; 32]),
+                    at: None,
+                },
+                destination_offset: 0,
+                bytes: 64,
+                rows: 1,
+                source_pitch: 64,
+                destination_pitch: 64,
+            };
+            let result = transfer(
+                &endpoint_clone,
+                ("test".into(), 1),
+                vec![(span, Here::Neither)],
+                None,
+                &cancel_fd,
+                Duration::from_millis(80),
+            );
+            let _ = done_tx.send(result);
+        });
+
+        // Wait until `transfer` timed out on the first `limit` and sent `Cancel`.
+        got_cancel_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Wait more than 3x `limit` while the remote task is still live: `transfer` must NOT
+        // return early.
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "transfer returned before remote TaskEnded (A5 violation)"
+        );
+
+        // Once the remote server actually ends the task, `transfer` completes cleanly.
+        release_end_tx.send(()).unwrap();
+        let result = done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!result.unwrap());
+        worker.join().unwrap();
+        peer.join().unwrap();
+    }
+
+    /// When a peer Storage Server disconnects mid-transfer, `transfer` returns an error rather
+    /// than hanging forever.
+    #[test]
+    fn a_remote_transfer_ends_when_the_peer_disconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = service::Connection::new(stream).unwrap();
+            let _hello: ClientMessage = conn.recv(Duration::from_secs(5)).unwrap().unwrap();
+            conn.send(&ServerMessage::Welcome(Welcome::Accepted))
+                .unwrap();
+            let copy_msg: ClientMessage = conn.recv(Duration::from_secs(5)).unwrap().unwrap();
+            let copy_id = match copy_msg {
+                ClientMessage::Request { id, .. } => id,
+                other => panic!("expected Submit, got {other:?}"),
+            };
+            conn.send(&ServerMessage::Response {
+                id: copy_id,
+                response: Response::Submitted { task: 9 },
+            })
+            .unwrap();
+            // Simulate peer server crash/disconnect.
+            drop(conn);
+        });
+
+        let (_stop, cancel_fd) = Stop::new().unwrap();
+        let span = Span {
+            source: Region::Tensor {
+                key: Key([3; 32]),
+                at: None,
+            },
+            source_offset: 0,
+            destination: Region::Tensor {
+                key: Key([4; 32]),
+                at: None,
+            },
+            destination_offset: 0,
+            bytes: 64,
+            rows: 1,
+            source_pitch: 64,
+            destination_pitch: 64,
+        };
+        let result = transfer(
+            &endpoint,
+            ("test".into(), 1),
+            vec![(span, Here::Neither)],
+            None,
+            &cancel_fd,
+            Duration::from_millis(100),
+        );
+        assert!(result.is_err());
+        peer.join().unwrap();
+    }
 }

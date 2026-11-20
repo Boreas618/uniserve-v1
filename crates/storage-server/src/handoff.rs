@@ -18,7 +18,7 @@
 //! scale states two source cells' values); and the layer's index keys, which every rank holds
 //! whole, copied from that same rank.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use scheduling::kv::Transport;
 use storage::protocol::{PageLayout, Region, Span, UnitLayout, UnitRun, planes};
@@ -64,11 +64,42 @@ struct Cell {
     offset: u64,
 }
 
+/// Runs of one rank indexed by field name and sorted by starting unit so multi-thousand-segment
+/// lookups resolve in O(log segments) instead of scanning every run per page.
+pub(crate) struct RunIndex<'a> {
+    by_field: HashMap<&'a str, Vec<&'a UnitRun>>,
+}
+
+impl<'a> RunIndex<'a> {
+    pub(crate) fn new(runs: &'a [UnitRun]) -> Self {
+        let mut by_field: HashMap<&'a str, Vec<&'a UnitRun>> = HashMap::new();
+        for run in runs {
+            by_field.entry(run.field.as_str()).or_default().push(run);
+        }
+        for field_runs in by_field.values_mut() {
+            field_runs.sort_unstable_by_key(|run| run.first);
+        }
+        Self { by_field }
+    }
+
+    pub(crate) fn fields(&self) -> Vec<&'a str> {
+        let mut fields: Vec<&'a str> = self.by_field.keys().copied().collect();
+        fields.sort_unstable();
+        fields
+    }
+
+    pub(crate) fn find(&self, field: &str, unit: u32) -> Option<&'a UnitRun> {
+        let runs = self.by_field.get(field)?;
+        let pos = runs.partition_point(|run| run.first <= unit);
+        let run = runs.get(pos.checked_sub(1)?)?;
+        (unit < run.first + run.count).then_some(*run)
+    }
+}
+
 /// The cell of `field` of unit `unit` in `runs`, which hold `bytes` bytes a cell.
-fn cell(runs: &[UnitRun], field: &str, unit: u32, bytes: u64) -> Result<Cell, String> {
+fn cell(runs: &RunIndex<'_>, field: &str, unit: u32, bytes: u64) -> Result<Cell, String> {
     let run = runs
-        .iter()
-        .find(|run| run.field == field && run.first <= unit && unit < run.first + run.count)
+        .find(field, unit)
         .ok_or_else(|| format!("unit {unit}'s {field} lies in no run of its rank"))?;
     if run.bytes != bytes {
         return Err(format!(
@@ -124,9 +155,23 @@ pub(crate) fn spans(
     pages: &[Page],
     transport: Transport,
 ) -> Result<Vec<Span>, String> {
+    let source_runs: BTreeMap<u32, RunIndex<'_>> = source
+        .iter()
+        .map(|(&part, rank)| (part, RunIndex::new(&rank.runs)))
+        .collect();
+    let indexed_source = IndexedSource {
+        ranks: source,
+        runs: &source_runs,
+    };
     let mut placed = Vec::new();
     let classes: std::collections::BTreeSet<u8> = pages.iter().map(|page| page.class).collect();
     for (part, to) in destination {
+        let to_runs = RunIndex::new(&to.runs);
+        let target = IndexedTarget {
+            part: *part,
+            rank: to,
+            runs: &to_runs,
+        };
         for &class in &classes {
             let wanted = class_of(to, class)
                 .ok_or_else(|| format!("rank {part} lays out no page of class {class}"))?;
@@ -138,7 +183,8 @@ pub(crate) fn spans(
                     for page in pages.iter().filter(|page| page.class == class) {
                         let mut copies = Vec::new();
                         copy_cell(
-                            (source, (*part, to)),
+                            &indexed_source,
+                            &target,
                             (class, layer, plane, values),
                             page,
                             transport,
@@ -157,15 +203,31 @@ pub(crate) fn spans(
     Ok(merge(placed))
 }
 
+/// A lender's ranks paired with their pre-built [`RunIndex`]es.
+struct IndexedSource<'a> {
+    ranks: &'a BTreeMap<u32, Rank>,
+    runs: &'a BTreeMap<u32, RunIndex<'a>>,
+}
+
+/// One destination rank paired with its pre-built [`RunIndex`].
+struct IndexedTarget<'a> {
+    part: u32,
+    rank: &'a Rank,
+    runs: &'a RunIndex<'a>,
+}
+
 /// The spans of one cell of one destination rank: layer `layer`'s plane `plane` (keys or
 /// values, whose storage is `values`) of `page`, and the cell's flag, scale and index keys.
 fn copy_cell(
-    (source, (part, to)): (&BTreeMap<u32, Rank>, (u32, &Rank)),
+    source: &IndexedSource<'_>,
+    target: &IndexedTarget<'_>,
     (class, layer, plane, values): (u8, u32, usize, &str),
     page: &Page,
     transport: Transport,
     placed: &mut Vec<Span>,
 ) -> Result<(), String> {
+    let (source, source_runs) = (source.ranks, source.runs);
+    let (part, to, to_runs) = (target.part, target.rank, target.runs);
     let wanted =
         class_of(to, class).ok_or_else(|| format!("rank {part} holds no class {class}"))?;
     let (unit, column) = layer_at(wanted, columns(to), layer)
@@ -178,21 +240,22 @@ fn copy_cell(
     let row = u64::from(wanted.kv_heads) * u64::from(wanted.head_bytes);
 
     // The source ranks that hold the layer, each with its page layout and where the layer lies.
-    let holders: Vec<(u32, &Rank, &PageLayout, u32, u32)> = source
+    let holders: Vec<(u32, &Rank, &RunIndex<'_>, &PageLayout, u32, u32)> = source
         .iter()
         .filter_map(|(held, rank)| {
             let layout = class_of(rank, class)?;
             let (unit, column) = layer_at(layout, columns(rank), layer)?;
             let source_unit = *page.source.get(unit)?;
-            Some((*held, rank, layout, source_unit, column))
+            let runs = source_runs.get(held)?;
+            Some((*held, rank, runs, layout, source_unit, column))
         })
         .collect();
     let holder = |head: u32| {
-        holders.iter().find(|(_, _, layout, ..)| {
+        holders.iter().find(|(_, _, _, layout, ..)| {
             layout.kv_head_offset <= head && head < layout.kv_head_offset + layout.kv_heads
         })
     };
-    for (_, _, layout, ..) in &holders {
+    for (_, _, _, layout, ..) in &holders {
         let same = layout.block_size == wanted.block_size
             && layout.head_bytes == wanted.head_bytes
             && layout.total_kv_heads == wanted.total_kv_heads
@@ -215,7 +278,7 @@ fn copy_cell(
 
     let destination_field = planes::field(values, column);
     let destination_cell = cell(
-        &to.runs,
+        to_runs,
         &destination_field,
         destination_unit,
         destination_bytes,
@@ -223,13 +286,13 @@ fn copy_cell(
     let end = wanted.kv_head_offset + wanted.kv_heads;
     let mut head = wanted.kv_head_offset;
     while head < end {
-        let (_, from, layout, source_unit, source_column) = holder(head)
+        let (_, from, from_runs, layout, source_unit, source_column) = holder(head)
             .ok_or_else(|| format!("no rank of the lender holds head {head} of layer {layer}"))?;
         let last = end.min(layout.kv_head_offset + layout.kv_heads);
         let heads = u64::from(last - head);
         let source_row = u64::from(layout.kv_heads) * u64::from(layout.head_bytes);
         let source_field = planes::field(values, *source_column);
-        let source_cell = cell(&from.runs, &source_field, *source_unit, plane_bytes(layout))?;
+        let source_cell = cell(from_runs, &source_field, *source_unit, plane_bytes(layout))?;
         let whole = heads == u64::from(layout.kv_heads) && heads == u64::from(wanted.kv_heads);
         let source_offset = source_cell.offset
             + u64::from(head - layout.kv_head_offset) * u64::from(layout.head_bytes);
@@ -267,17 +330,17 @@ fn copy_cell(
     }
 
     // The cell's flag, scale and index keys come from the rank that holds its first head.
-    let (_, from, layout, source_unit, source_column) = holder(wanted.kv_head_offset)
+    let (_, from, from_runs, layout, source_unit, source_column) = holder(wanted.kv_head_offset)
         .ok_or_else(|| format!("no rank of the lender holds layer {layer}"))?;
     let mut whole_cell = |name: &str, bytes: u64, source_bytes: u64| -> Result<(), String> {
         let source_cell = cell(
-            &from.runs,
+            from_runs,
             &planes::field(name, *source_column),
             *source_unit,
             source_bytes,
         )?;
         let destination_cell = cell(
-            &to.runs,
+            to_runs,
             &planes::field(name, column),
             destination_unit,
             bytes,
@@ -472,12 +535,13 @@ mod tests {
         for rank in 0..ranks {
             let (offset, count) = heads(rank, ranks);
             let held = runs(side, rank, ranks, quantized);
+            let indexed = RunIndex::new(&held);
             for (page, unit) in pages.iter().enumerate() {
                 for layer in 0..LAYERS {
                     for plane in 0..2 {
                         let field = planes::field(planes::VALUES[plane], layer);
                         let bytes = u64::from(BLOCK * count * HEAD_BYTES);
-                        let at = cell(&held, &field, *unit, bytes).unwrap();
+                        let at = cell(&indexed, &field, *unit, bytes).unwrap();
                         let storage = memory.get_mut(&at.key).unwrap();
                         for token in 0..BLOCK {
                             for local in 0..count {
@@ -496,11 +560,11 @@ mod tests {
                             }
                         }
                         let flag = planes::field(planes::FLAGS[plane], layer);
-                        let at = cell(&held, &flag, *unit, 1).unwrap();
+                        let at = cell(&indexed, &flag, *unit, 1).unwrap();
                         memory.get_mut(&at.key).unwrap()[at.offset as usize] = 1;
                         if quantized {
                             let scale = planes::field(planes::SCALES[plane], layer);
-                            let at = cell(&held, &scale, *unit, 4).unwrap();
+                            let at = cell(&indexed, &scale, *unit, 4).unwrap();
                             let storage = memory.get_mut(&at.key).unwrap();
                             storage[at.offset as usize] = 9 + page as u8;
                         }

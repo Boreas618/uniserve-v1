@@ -76,6 +76,7 @@ mod threads;
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -397,9 +398,9 @@ struct TransferServer {
     reservations: mpsc::Receiver<Reservation>,
     /// Reservations placed whose respond to a thread waits for, by request.
     responses: HashMap<u64, mpsc::SyncSender<Result<(), String>>>,
-    /// The tasks whose sources other hosts are exposing, and whether the
-    /// server cancelled each meanwhile.
-    exposing: HashMap<u64, bool>,
+    /// The tasks whose sources other hosts are exposing, with an atomic flag flipped on
+    /// cancellation so helpers queued behind `Host` bail immediately without issuing remote RPCs.
+    exposing: HashMap<u64, Arc<AtomicBool>>,
     /// Exposures to other hosts, by the server's register request, with the
     /// holds on the GPUs of their device allocations.
     exposures: HashMap<u64, Vec<Hold>>,
@@ -533,10 +534,13 @@ impl TransferServer {
                     self.sessions.insert(session, holds);
                 }
             }
-            Event::Cancel { task } => match self.exposing.get_mut(&task) {
-                // Its pieces are not queued yet: it ends, cancelled, once
-                // the other hosts responded.
-                Some(cancelled) => *cancelled = true,
+            Event::Cancel { task } => match self.exposing.get(&task) {
+                // Its pieces are not queued yet: flip the cancel flag and wake any helper waiting
+                // on a peer's `HostSlot` so it exits immediately without issuing remote RPCs.
+                Some(cancelled) => {
+                    cancelled.store(true, Ordering::Release);
+                    self.network.notify_cancel();
+                }
                 None => self.threads.cancel(task),
             },
             Event::Throttle {
@@ -685,10 +689,11 @@ impl TransferServer {
             return;
         }
 
-        self.exposing.insert(task, false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.exposing.insert(task, Arc::clone(&cancelled));
         let network = Arc::clone(&self.network);
         self.helpers.spawn(move || {
-            let pieces = network.pieces(task, inbound).map(|mut sources| {
+            let pieces = network.pieces(task, inbound, &cancelled).map(|mut sources| {
                 pieces.append(&mut sources.pieces);
                 Sources {
                     pieces,
@@ -786,7 +791,10 @@ impl TransferServer {
                 priority,
                 pieces,
             } => {
-                let cancelled = self.exposing.remove(&task).unwrap_or(false);
+                let cancelled = self
+                    .exposing
+                    .remove(&task)
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
                 match pieces {
                     Ok(sources) if cancelled => {
                         self.threads.end(task, TaskStatus::Cancelled);

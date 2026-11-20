@@ -55,7 +55,7 @@
 //! connected a submission or an exposure is refused
 //! ([`ErrorKind::Unavailable`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ::storage::protocol::{
     Access, Allocation, ContextBytes, ErrorKind, Event, FabricExport, FabricHandle, Link,
@@ -405,6 +405,7 @@ impl Server {
         }
 
         let mut allocations: Vec<Allocation> = Vec::new();
+        let mut index_by_alloc: HashMap<Allocation, usize> = HashMap::new();
         let mut placed = Vec::with_capacity(regions.len());
         let mut needed = BTreeMap::new();
         for region in regions {
@@ -414,14 +415,13 @@ impl Server {
                 ));
             }
             let (mapping, base) = self.resolve(deployment, region, false)?;
-            let index = match allocations
-                .iter()
-                .position(|known| *known == mapping.allocation)
-            {
-                Some(index) => index,
+            let index = match index_by_alloc.get(&mapping.allocation) {
+                Some(&index) => index,
                 None => {
+                    let index = allocations.len();
                     allocations.push(mapping.allocation.clone());
-                    allocations.len() - 1
+                    index_by_alloc.insert(mapping.allocation.clone(), index);
+                    index
                 }
             };
             placed.push((index, base));
@@ -967,9 +967,9 @@ impl Server {
     /// exclusive tensor. Read-only tensors are immutable, so a storage of
     /// read-only tensors alone is mapped read-only.
     fn writable(&self, storage: StorageId) -> bool {
-        self.tensors
-            .values()
-            .any(|tensor| tensor.storage == storage && tensor.access == Access::Exclusive)
+        self.storages
+            .get(&storage)
+            .is_some_and(|entry| entry.exclusive_tensors > 0)
     }
 
     /// Cancel every task `selected` picks that is not cancelled yet;
