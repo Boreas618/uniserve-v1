@@ -37,8 +37,9 @@
 //! (`Runner::capturer`): graphs **beside** the runner's ([`Graphs::beside`]), whose context
 //! launches on a capture stream with an allocator over the runner's region, so a capture records
 //! the addresses a capture of the runner would; and a **rehearsal**'s ([`Graphs::rehearsal`]),
-//! whose input tensors and allocator region are a device allocation of its own, held while a
-//! generation is rehearsed ([`Graphs::release_rehearsal`]).
+//! whose input tensors and allocator region are, beside a serving generation, a device
+//! allocation of its own, held while a generation is rehearsed ([`Graphs::release_rehearsal`]),
+//! and at warm-up, when nothing replays, the runner's own region.
 //!
 //! ## Memory
 //!
@@ -1187,10 +1188,14 @@ impl Graphs {
     /// work here. Returns once the stream ran the forward. Graphs that hold no device run
     /// nothing.
     ///
-    /// The memory is a region as large as the runner's, allocated at the first rehearsal and
-    /// kept for the next ones until [`Graphs::release_rehearsal`]. It is zeroed before each
-    /// rehearsal, so a value a collective would have written reads as zero, which every index a
-    /// kernel reads keeps within its bounds.
+    /// The memory is a region as large as the runner's. Beside a serving generation (`alone`
+    /// false) it is an allocation of its own, made at the first rehearsal and kept for the next
+    /// ones until [`Graphs::release_rehearsal`], so a rehearsal writes no tensor a replay reads.
+    /// At warm-up (`alone`), when nothing replays on the device, it is the runner's own region:
+    /// the warm-up's growth beside the storage the quota holds is then the graphs' executables and
+    /// the libraries' state alone, and no second region as large as the runner's lies outside the
+    /// quota. It is zeroed before each rehearsal, so a value a collective would have written reads
+    /// as zero, which every index a kernel reads keeps within its bounds.
     ///
     /// # Errors
     ///
@@ -1201,24 +1206,29 @@ impl Graphs {
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
+        alone: bool,
     ) -> Result<()> {
         let Some(cuda) = &self.device else {
             return Ok(());
         };
 
         let bytes = cuda.region.bytes();
-        let memory = {
-            let mut held = cuda.rehearsal.borrow_mut();
-            if held.is_none() {
-                *held = Some(DeviceAllocation::linear(cuda.stream.device(), bytes)?);
+        let memory = match alone {
+            true => cuda.region.ptr().address(),
+            false => {
+                let mut held = cuda.rehearsal.borrow_mut();
+                if held.is_none() {
+                    *held = Some(DeviceAllocation::linear(cuda.stream.device(), bytes)?);
+                }
+                held.as_ref().map(DeviceAllocation::address).unwrap_or(0)
             }
-            held.as_ref().map(DeviceAllocation::address).unwrap_or(0)
         };
         let region = DeviceRange::new(platform::DevicePtr::from_address(memory), bytes);
         let (base, allocator) = split_region(region, self.inputs)?;
         self.inputs_at.set(base);
 
-        // SAFETY: the range is the allocation these graphs hold, which nothing else addresses.
+        // SAFETY: the range is the allocation these graphs hold, which nothing else addresses, or
+        // at warm-up the runner's region, which nothing replays from until the warm-up ends.
         unsafe { platform::memset_d8(memory, 0, bytes, &cuda.stream) }?;
 
         let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;

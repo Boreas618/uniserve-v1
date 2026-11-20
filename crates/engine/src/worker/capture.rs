@@ -251,9 +251,12 @@ fn capture_bucket(
 
     let began = Instant::now();
     if rehearsed_first {
+        // At warm-up nothing serves beside the rehearsal, which then runs in the runner's own
+        // region rather than in a second one outside the quota.
+        let alone = work.serving.is_none();
         rehearsal
             .graphs()
-            .rehearse(rehearsal, bucket, &work.kernels)?;
+            .rehearse(rehearsal, bucket, &work.kernels, alone)?;
     }
     let rehearsed = began.elapsed();
 

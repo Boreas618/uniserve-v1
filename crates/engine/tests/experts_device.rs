@@ -312,7 +312,7 @@ fn replays_and_eager_forwards_count_each_live_route_by_its_logical_expert() -> T
     if rehearse {
         rehearsal
             .graphs()
-            .rehearse(&*rehearsal, &bucket, &serving)?;
+            .rehearse(&*rehearsal, &bucket, &serving, false)?;
         rehearsal.graphs().release_rehearsal();
     }
     let graph = capture.graphs().capture(&*capture, &bucket, &serving)?;

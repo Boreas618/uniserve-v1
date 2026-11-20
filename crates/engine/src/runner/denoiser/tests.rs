@@ -582,7 +582,7 @@ fn a_device_runners_capture_instances_step_over_state_on_the_device() {
     for bucket in runner.buckets() {
         rehearsal
             .graphs()
-            .rehearse(&*rehearsal, &bucket, &kernels)
+            .rehearse(&*rehearsal, &bucket, &kernels, true)
             .unwrap();
         capture
             .graphs()
