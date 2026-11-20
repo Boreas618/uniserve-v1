@@ -699,6 +699,11 @@ impl Kv {
         &mut self.classes
     }
 
+    /// The session's regions, each with its number.
+    pub(crate) fn regions_mut(&mut self) -> &mut Vec<(u8, runtime::Region)> {
+        &mut self.regions
+    }
+
     /// The class of stored trajectories.
     pub(crate) fn trajectory_mut(&mut self) -> &mut u8 {
         &mut self.trajectory

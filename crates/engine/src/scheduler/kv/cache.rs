@@ -591,7 +591,11 @@ impl Kv {
         self.events.changed(key, after.map_or(0, |row| row.tiers));
 
         // A page that became one the host KV cache may take is offered once, in the order pages
-        // did.
+        // did. A page whose host copy left the host tier while its device copy stayed was
+        // offered already: the host tier evicted it as its least recently used page, and storing
+        // it again would evict the next one, itself a device page offered again in turn, for as
+        // long as the device holds more of the class's pages than its host region (a demotion
+        // offers the page to the host tier again when it leaves the device, `Kv::undemoted`).
         let offloadable = |row: Option<Cached>| {
             row.is_some_and(|row| {
                 row.pins == 0
@@ -600,7 +604,14 @@ impl Kv {
                     && self.is_page(row.class)
             })
         };
-        if !self.listing && offloadable(after) && !offloadable(before) && self.offering.insert(id) {
+        let evicted = before.is_some_and(|row| row.tiers & HOST != 0)
+            && after.is_some_and(|row| row.tiers & HOST == 0);
+        if !self.listing
+            && !evicted
+            && offloadable(after)
+            && !offloadable(before)
+            && self.offering.insert(id)
+        {
             self.offers.push_back(id);
         }
     }
@@ -1408,6 +1419,40 @@ mod tests {
         // The first listing's block that the second does not name is gone.
         assert!(alone.kv.class_of(&key(1)).is_none());
         assert_eq!(alone.kv.class_of(&key(3)), Some(KV));
+    }
+
+    /// A block whose host copy the host tier evicted while its device copy stayed is not offered
+    /// to the host again: storing it would evict the next least recently used host copy, itself
+    /// a device block offered again in turn, for as long as the device holds more of the class's
+    /// blocks than its host region (SD §4.4 "The write policy").
+    #[test]
+    fn a_block_the_host_tier_evicted_is_not_offered_again_while_on_the_device() {
+        let mut alone = alone();
+        // The region numbered 6 (index 2) is the host region of class `KV`, its blocks one unit.
+        alone.kv.regions_mut()[2].1.tier = Tier::Host;
+        alone.kv.classes_mut()[usize::from(KV)].host = Some((2, 1));
+        alone.list(&[(key(1), DEVICE | HOST), (key(2), DEVICE)]);
+        assert!(alone.kv.unhosted().is_empty(), "a listing offers nothing");
+
+        // Key 2's store took the host unit of key 1's copy.
+        let store = runtime::Request::Store {
+            group: A,
+            keys: vec![key(2)],
+            tier: Tier::Host,
+        };
+        let copy = Completion::Copy {
+            group: A,
+            keys: vec![key(2)],
+            from: vec![(4, 2, 1)],
+            to: vec![(6, 1, 1)],
+            evicted: vec![key(1)],
+            encodings: None,
+            parts: Vec::new(),
+        };
+        alone.learn(&store, &copy, false);
+
+        assert_eq!(alone.kv.expected_hit(&lookup(1), A), [DEVICE]);
+        assert!(alone.kv.unhosted().is_empty());
     }
 
     /// The remote store's response names the keys it stored, and a prefetch brings the leading
