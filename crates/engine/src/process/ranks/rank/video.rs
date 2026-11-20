@@ -353,6 +353,7 @@ impl ModelRunner {
                 return Ok(crate::package::video::load(
                     &module,
                     (&architecture, &opened, adapter.map(PathBuf::from)),
+                    checkpoint.declarations(),
                     &loader,
                     rules,
                     (placement.capacity, placement.denoiser, placement.tensor),

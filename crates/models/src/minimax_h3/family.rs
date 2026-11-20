@@ -294,6 +294,26 @@ impl VideoCheckpoint for Config {
             .unwrap_or(0))
     }
 
+    /// The text encoder's, the video VAE's and each network's declaration, as their loads
+    /// declare them.
+    fn declarations(&self) -> BTreeMap<String, nn::quantization::Declaration> {
+        let networks = self
+            .denoisers
+            .iter()
+            .map(|(stage, denoiser)| (stage.name(), &denoiser.quantization));
+        [
+            (
+                Component::TextEncoder.name(),
+                &self.text_encoder.quantization,
+            ),
+            (Component::Vae.name(), &self.video_vae.quantization),
+        ]
+        .into_iter()
+        .chain(networks)
+        .map(|(name, declaration)| (name.to_owned(), declaration.clone()))
+        .collect()
+    }
+
     fn load(
         &self,
         checkpoint: &Checkpoint,

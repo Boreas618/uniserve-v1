@@ -43,6 +43,7 @@ use tensor::DType;
 
 use crate::capability::{ConditionShape, Decoder, Denoiser, Encoder, MediaFormat, Splicer};
 use crate::collective::Split;
+use crate::quantization::Declaration;
 use crate::vae::Tiling;
 use crate::{Checkpoint, ConditionRole, Result, Sources, WeightLoader};
 
@@ -252,6 +253,14 @@ pub trait VideoCheckpoint: Send + Sync {
     /// Fails when `stages` places no network the checkpoint holds, or when the whole pipeline
     /// holds two networks a deployment chooses between.
     fn condition_rows(&self, stages: Option<&BTreeSet<String>>) -> Result<u32>;
+
+    /// How each component of the checkpoint reads its weights, by the component's name: the
+    /// declaration its loader is given, the calibration its export states or the projections the
+    /// deployment's precision converts at load ([`crate::quantization`]). A component it names
+    /// not is read in its own dense representation.
+    fn declarations(&self) -> BTreeMap<String, Declaration> {
+        BTreeMap::new()
+    }
 
     /// Loads the pipeline's share of `checkpoint`, the checkpoint [`VideoFamily::open`] read, for
     /// `placement`, its weights reached through `loader`.

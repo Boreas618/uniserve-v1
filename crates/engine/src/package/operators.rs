@@ -162,6 +162,11 @@ impl TensorHost {
             ("cast", [Read(x), Integer(code), Output]) => (|| {
                 let dtype = element(*code)?;
 
+                // A projection the base loaded is read again in the type its rows take.
+                if let Some(projection) = self.projection_slot(*x).cloned() {
+                    return Ok(vec![self.projection_cast(&projection, dtype)?]);
+                }
+
                 // A checkpoint tensor `open` casts is read converted: the model's representation
                 // of a weight is decided at load, as a module's pinned type is.
                 if let Some(name) = self.read_name(*x).cloned() {
@@ -354,6 +359,12 @@ impl TensorHost {
             })(),
 
             ("linear", [Read(x), Read(weight), Read(bias), Output]) => (|| {
+                // A projection the base loaded adds the bias its module states inside its
+                // product, as its representation rounds it.
+                if let Some(projection) = self.projection_of(*weight) {
+                    let made = projection.forward(self.tensor(*x)?).map_err(fail)?;
+                    return Ok(vec![self.made(made)]);
+                }
                 let made = f::linear(
                     self.tensor(*x)?,
                     self.tensor(*weight)?,
