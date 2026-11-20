@@ -304,7 +304,7 @@ fn limits_come_back_from_their_message_unchanged() {
 /// refused.
 #[test]
 fn step_values_come_back_from_their_command() {
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
     use std::time::Duration;
 
     use proto::config::Tuning;
@@ -322,6 +322,7 @@ fn step_values_come_back_from_their_command() {
         report_period: Duration::from_millis(250),
         watchdog_timeout: Duration::from_secs(90),
         compare_timeout: Duration::from_secs(120),
+        compare_tolerance: 1e-3,
         nvtx_ranges: true,
         kv_events: proto::config::KvEventsConfig {
             endpoint: Some("tcp://*:5557".to_owned()),
@@ -329,6 +330,14 @@ fn step_values_come_back_from_their_command() {
             topic: "kv".to_owned(),
             buffer_steps: NonZeroUsize::new(64).unwrap(),
         },
+        starvation_timeout: Duration::from_secs(15),
+        prefetch_min_tokens: 512,
+        schedule_fuel: NonZeroU64::new(25_000_000).unwrap(),
+        prefetch_timeout_base: Duration::from_millis(750),
+        prefetch_timeout_per_ki_token: Duration::from_millis(125),
+        lease: Duration::from_secs(20),
+        boundary_interval: NonZeroU32::new(32).unwrap(),
+        state_interval: NonZeroU32::new(128).unwrap(),
     };
     let unstated = Tuning {
         revision: 1,
@@ -343,8 +352,17 @@ fn step_values_come_back_from_their_command() {
         report_period: Duration::from_secs(1),
         watchdog_timeout: Duration::from_secs(150),
         compare_timeout: Duration::from_secs(300),
+        compare_tolerance: proto::config::DEFAULT_COMPARE_TOLERANCE,
         nvtx_ranges: false,
         kv_events: Default::default(),
+        starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
+        prefetch_min_tokens: proto::config::DEFAULT_PREFETCH_MIN_TOKENS,
+        schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
+        prefetch_timeout_base: proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE,
+        prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
+        lease: proto::config::DEFAULT_LEASE,
+        boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
+        state_interval: proto::config::DEFAULT_STATE_INTERVAL,
     };
     let mut no_depth = stated.command(3);
     no_depth.queue_depths.insert("model".to_owned(), 0);

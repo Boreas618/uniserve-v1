@@ -363,10 +363,9 @@ fn here(binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankR
         RankOperation::UnloadAdapter { slot } => {
             RankReports::Adapters(binding.unload_adapter(*slot))
         }
-        // The step values are no rank's: each process's control thread takes them from its
-        // snapshot, which the scheduler node stores at `Tune` and a peer as it is relayed
+        // The step values and host probes are no rank's: each process takes them directly
         // ([`operate`]).
-        RankOperation::Tune(_) => RankReports::None,
+        RankOperation::Tune(_) | RankOperation::ServeProbes { .. } => RankReports::None,
         RankOperation::ReadSpans { since } => RankReports::Spans(vec![read_spans(*since)]),
     })
 }
@@ -460,7 +459,17 @@ fn operate(
         // The scheduler node's step values become this peer's snapshot, which its control
         // thread takes at its next turn (`MainProcess::retune`).
         Operation::Rank(RankOperation::Tune(values)) => {
+            crate::profiling::ranges::set_enabled(values.nvtx_ranges);
             tuning.store(Arc::new(*values));
+            encoded(&RankReports::None)
+        }
+        Operation::Rank(RankOperation::ServeProbes { package, wasm }) => {
+            if let Some(pkg) = package.as_ref()
+                && !wasm.is_empty()
+            {
+                crate::modules::install_wasm(pkg, &wasm)?;
+            }
+            crate::probes::serve(package.as_ref());
             encoded(&RankReports::None)
         }
         Operation::Rank(operation) => encoded(&here(binding, &operation)?),

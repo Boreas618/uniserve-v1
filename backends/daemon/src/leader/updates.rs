@@ -2,12 +2,15 @@
 //!
 //! One change of the deployment's configuration is compared option by option
 //! ([`proto::reload::changes`]) and executed as its declared effects:
-//! - the daemon's own options: an exec of the daemon, whose next image applies the rest;
+//! - the daemon's own startup-only options: an exec of the daemon, whose next image applies the
+//!   rest;
 //! - an epoch (engines of another build, build configuration, checkpoint) or replaced Storage
 //!   Server: an update in its epoch form, target engines started beside the serving ones;
-//! - the root package's module or graph options: an update in its generation form, inside the
-//!   serving engines;
-//! - step options: in place, at the engines' next step.
+//! - the root package's host-only programs (`Schedule`, `Handler`, `Controller`, `Processor`,
+//!   `KvPolicy`, host-only `Probe`s): swapped in place at the next step boundary (`Effect::Program`);
+//! - the root package's device/graph code (`Model`, `Kernel`, `Runner`, `Tier`, device `Probe`s)
+//!   or graph options: an update in its generation form, inside the serving engines;
+//! - step options: in place, at the engines' next step or immediately in the daemon.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,7 +30,7 @@ use super::prepare::{
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
 use crate::config::{Config, Stated};
-use crate::engine::client::{EngineClient, EngineOp, Room};
+use crate::engine::client::{EngineClient, EngineOp, EngineReply, Room};
 use crate::engine::control::{EngineControl, LaunchNumbers};
 use crate::epoch::{Change, Epoch};
 use crate::updates::UpdateError;
@@ -37,16 +40,22 @@ use crate::updates::observe::{Observer, next_record, span as observe_span};
 use crate::updates::trial::{Baseline, Trial};
 use crate::updates::update::{EpochSwitch, Node, RoomWanted, Update};
 
-/// The options that take effect at a step which the daemon applies itself, rather than the
-/// schedulers reading them from their next step's snapshot.
-const DAEMON_STEPS: [&str; 6] = [
-    "served_model_name",
-    "paused",
-    "asleep",
-    "flush",
-    "adapters",
-    "profiling_config.span_window",
-];
+/// Whether `path` is a step-effect option the daemon applies itself, rather than one the
+/// engines' schedulers read from [`proto::config::Tuning`].
+fn is_daemon_step(path: &str) -> bool {
+    matches!(
+        path,
+        "served_model_name"
+            | "paused"
+            | "asleep"
+            | "flush"
+            | "adapters"
+            | "profiling_config.span_window"
+    ) || matches!(
+        path.split('.').next(),
+        Some("server_config" | "update_config" | "migration_config" | "storage_config")
+    )
+}
 
 /// Whether `changes` change an option a generation takes.
 fn takes_generation(changes: &[proto::reload::Change]) -> bool {
@@ -60,11 +69,22 @@ fn graphs_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
     serving.graph_options() != target.graph_options()
 }
 
+/// Whether `target`'s non-package graph options (buckets, logprobs, draft count) differ from
+/// `serving`'s. Package changes alone may qualify for an in-place [`Effect::Program`] swap when
+/// the module touches no device or graph interfaces.
+fn non_package_graphs_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
+    let mut a = serving.graph_options();
+    let mut b = target.graph_options();
+    a.package = None;
+    b.package = None;
+    a != b
+}
+
 /// Whether `changes` move a step value the schedulers read from their next step's snapshot.
 fn tunes(changes: &[proto::reload::Change]) -> bool {
-    changes.iter().any(|change| {
-        change.effect == Effect::Step && !DAEMON_STEPS.contains(&change.path.as_str())
-    })
+    changes
+        .iter()
+        .any(|change| change.effect == Effect::Step && !is_daemon_step(&change.path))
 }
 
 /// Each of `replicas` as an epoch change sides it ([`Sides::of`]): the launch its engine serves
@@ -199,11 +219,10 @@ impl Leader {
         let Some((serving, record)) = self.epochs.serving() else {
             return self.apply_in_place(target, stated, revision).await;
         };
+        let changes = proto::reload::changes(Some(&current), &target);
         let form = if named == Change::Epoch || record.config.executable != next.engine.executable {
             Effect::Epoch
-        } else if takes_generation(&proto::reload::changes(Some(&current), &target))
-            || graphs_move(&record.config, &next.engine)
-        {
+        } else if takes_generation(&changes) || graphs_move(&record.config, &next.engine) {
             Effect::Generation
         } else {
             return Box::pin(self.apply_in_place(target, stated, revision)).await;
@@ -220,10 +239,147 @@ impl Leader {
         } else {
             let mut lighter = target.clone();
             lighter.take(&current, Effect::Generation);
-            Box::pin(self.apply_in_place(lighter, stated, revision)).await?;
+            if let applied @ Convergence::Daemon { .. } =
+                Box::pin(self.apply_in_place(lighter, stated, revision)).await?
+            {
+                return Ok(applied);
+            }
+            let package_only = !non_package_graphs_move(&record.config, &next.engine)
+                && changes
+                    .iter()
+                    .filter(|change| change.effect == Effect::Generation)
+                    .all(|change| change.path == "package")
+                && record.config.package != next.engine.package;
+            if package_only
+                && self
+                    .try_program_swap(&target, &next, serving, revision)
+                    .await?
+            {
+                return Ok(Convergence::Program);
+            }
             self.generation_update(number, next, serving, &options)
                 .await
         }
+    }
+
+    /// Attempts to swap a package update in place as [`Effect::Program`] when the package only
+    /// changes host programs (`Schedule`, `Handler`, `Controller`, `Processor`, `KvPolicy`, or
+    /// host-only `Probe`s).
+    ///
+    /// Replica 0 compiles and inspects the module once; if the engines confirm no device or graph
+    /// interface is affected, the precompiled `.wasm` bytes are fanned out to sibling replicas
+    /// and parked standbys in parallel so neither sibling replicas nor peers run `cargo build`.
+    /// Returns `Ok(false)` when the module affects device code or captured graphs and must run a
+    /// full generation update instead (with the `.wasm` already cached on disk).
+    async fn try_program_swap(
+        &self,
+        target: &Config,
+        next: &Epoch,
+        serving: crate::epoch::EpochId,
+        revision: u64,
+    ) -> Result<bool, UpdateError> {
+        let replicas = self.replicas();
+        let mut clients = Vec::with_capacity(replicas.len());
+        for replica in replicas {
+            let client = replica.client().ok_or(UpdateError::NoEngine)?;
+            clients.push((replica, client));
+        }
+        let Some((_, first_client)) = clients.first() else {
+            return Err(UpdateError::NoEngine);
+        };
+        let package = next.engine.package.clone();
+        let previous = clients[0]
+            .0
+            .served()
+            .and_then(|served| served.engine_config.package);
+
+        let reply = first_client
+            .operate(EngineOp::ApplyProgram {
+                package: package.clone(),
+                wasm: Vec::new(),
+            })
+            .await
+            .map_err(|error| {
+                UpdateError::Failed(anyhow::anyhow!(
+                    "applying the package's host programs: {error}"
+                ))
+            })?;
+        let (swapped, wasm) = match reply {
+            EngineReply::ProgramApplied { swapped, wasm } => (swapped, wasm),
+            _ => {
+                return Err(UpdateError::Failed(anyhow::anyhow!(
+                    "unexpected reply applying the package's host programs"
+                )));
+            }
+        };
+        if !swapped {
+            return Ok(false);
+        }
+
+        if clients.len() > 1 {
+            let siblings = futures::future::try_join_all(clients[1..].iter().map(|(_, client)| {
+                let package = package.clone();
+                let wasm = wasm.clone();
+                async move {
+                    let reply = client
+                        .operate(EngineOp::ApplyProgram { package, wasm })
+                        .await
+                        .map_err(|error| {
+                            UpdateError::Failed(anyhow::anyhow!(
+                                "applying the package's host programs on a replica: {error}"
+                            ))
+                        })?;
+                    match reply {
+                        EngineReply::ProgramApplied { swapped: true, .. } => Ok(()),
+                        EngineReply::ProgramApplied { swapped: false, .. } => {
+                            Err(UpdateError::Failed(anyhow::anyhow!(
+                                "a replica required a kernel generation after replica 0 \
+                                     swapped host programs"
+                            )))
+                        }
+                        _ => Err(UpdateError::Failed(anyhow::anyhow!(
+                            "unexpected reply applying the package's host programs on a replica"
+                        ))),
+                    }
+                }
+            }))
+            .await;
+            if let Err(error) = siblings {
+                // Roll back every replica to the previous package so replicas never diverge.
+                let _ = futures::future::join_all(clients.iter().map(|(_, client)| {
+                    let previous = previous.clone();
+                    async move {
+                        let _ = client
+                            .operate(EngineOp::ApplyProgram {
+                                package: previous,
+                                wasm: Vec::new(),
+                            })
+                            .await;
+                    }
+                }))
+                .await;
+                return Err(error);
+            }
+        }
+
+        for (replica, _) in &clients {
+            replica.set_config(target.clone());
+            if let Some(mut served) = replica.served() {
+                served.engine_config.package.clone_from(&package);
+                served.revision = revision;
+                replica.set_served(served);
+            }
+            replica
+                .sync_standby_program(package.clone(), wasm.clone())
+                .await;
+        }
+        self.epochs.set_package(serving, package);
+        info!(
+            revision,
+            replicas = clients.len(),
+            "the deployment swapped its host programs at the next step"
+        );
+        Ok(true)
     }
 
     /// Whether the serving epoch's engines run another build than this daemon's image.
@@ -247,9 +403,13 @@ impl Leader {
                 applied @ (Convergence::Daemon { .. } | Convergence::Update(_)) => {
                     return Ok(applied);
                 }
-                Convergence::InPlace => changed = true,
+                Convergence::InPlace | Convergence::Program => changed = true,
                 Convergence::Unchanged => {}
             }
+        }
+        if target.update_config != current.update_config {
+            self.replicas
+                .retain_observer_span(observe_span(&target.update_config));
         }
         let target_name = crate::config::served_model_name(&target);
         if target_name != crate::config::served_model_name(&current) {
@@ -779,6 +939,9 @@ impl Replica {
         }
         if current.flush != target.flush {
             self.flush_cache(&running);
+        }
+        if current.migration_config.max_migrations != target.migration_config.max_migrations {
+            self.set_max_migrations(target.migration_config.max_migrations);
         }
         let shares = |config: &EngineConfig| {
             let groups: BTreeMap<String, f64> = config
@@ -1389,6 +1552,11 @@ mod tests {
                     .adapters
                     .insert("sql".to_owned(), "/adapters/sql".to_owned());
             }),
+            changed(&|target| {
+                target.server_config.request_timeout = Some(Duration::from_secs(45));
+            }),
+            changed(&|target| target.update_config.drain_s = 12.0),
+            changed(&|target| target.migration_config.max_migrations = 8),
         ] {
             assert_eq!(
                 Effects::of(&daemon).heaviest(),
@@ -1397,9 +1565,25 @@ mod tests {
             );
             assert!(!tunes(&daemon), "{daemon:?}");
         }
-        let limits =
-            changed(&|target| target.max_num_batched_tokens = std::num::NonZeroUsize::new(4096));
-        assert!(tunes(&limits));
+        for engine_step in [
+            changed(&|target| target.max_num_batched_tokens = std::num::NonZeroUsize::new(4096)),
+            changed(&|target| {
+                target.scheduler_config.starvation_timeout = Duration::from_secs(45);
+            }),
+            changed(&|target| {
+                target.scheduler_config.schedule_fuel =
+                    std::num::NonZeroU64::new(25_000_000).unwrap();
+            }),
+            changed(&|target| target.kv_cache_config.lease = Duration::from_secs(90)),
+            changed(&|target| target.worker_config.compare_tolerance = 0.05),
+        ] {
+            assert_eq!(
+                Effects::of(&engine_step).heaviest(),
+                Some(Effect::Step),
+                "{engine_step:?}"
+            );
+            assert!(tunes(&engine_step), "{engine_step:?}");
+        }
         let order = changed(&|target| {
             target
                 .moe_config

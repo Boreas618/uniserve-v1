@@ -22,9 +22,10 @@ pub mod copy;
 pub mod revision;
 pub(crate) mod trace;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -101,11 +102,58 @@ impl Package {
         Self::read_in(&cache, address)
     }
 
+    /// Reads the package at `address` and stores the leader's source copy in one pass when the
+    /// package has a module on a multi-node deployment, avoiding a redundant source scan.
+    ///
+    /// # Errors
+    ///
+    /// Fails under the same conditions as [`Self::read`] or when writing the source copy fails.
+    pub fn read_and_keep(address: &str) -> anyhow::Result<Self> {
+        let cache = service::cache_directory()
+            .context("finding the user's cache directory")?
+            .join("uniserve/sources");
+        let (package, source_files) = Self::read_in_with_source(&cache, address)?;
+        copy::keep_source(&package, source_files)
+            .context("keeping the source of the package's module")?;
+        Ok(package)
+    }
+
+    /// Reads only `[package].name` from a local package directory's `Cargo.toml` without running
+    /// `cargo metadata` or hashing source trees.
+    ///
+    /// Used by the CLI to locate a running daemon's socket before delegating package reading to
+    /// that daemon; returns `None` for git addresses or unreadable manifests so the caller falls
+    /// back to [`Self::read`].
+    pub fn peek_local_name(address: &str) -> Option<(String, PathBuf)> {
+        if is_git(address) {
+            return None;
+        }
+        let directory = std::path::absolute(address).ok()?;
+        let text = std::fs::read_to_string(directory.join(MANIFEST)).ok()?;
+        let table: toml::Table = toml::from_str(&text).ok()?;
+        let name = table
+            .get("package")
+            .and_then(toml::Value::as_table)
+            .and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str)?
+            .to_owned();
+        Some((name, directory))
+    }
+
     /// [`Self::read`], with git addresses checked out under `cache`.
     fn read_in(cache: &Path, address: &str) -> anyhow::Result<Self> {
+        Self::read_in_with_source(cache, address).map(|(package, _)| package)
+    }
+
+    /// [`Self::read_in`], also returning the collected module source tree so callers that keep a
+    /// source copy do not resolve the dependency graph a second time.
+    fn read_in_with_source(
+        cache: &Path,
+        address: &str,
+    ) -> anyhow::Result<(Self, BTreeMap<PathBuf, Vec<u8>>)> {
         let (address, directory, commit) = checkout(cache, address)?;
         // Resolving writes the lockfile of a package that has none, which the files then hold.
-        let (digest, _) = source(&directory)
+        let (digest, source_files) = source(&directory)
             .with_context(|| format!("resolving the package in {}", directory.display()))?;
         let mut files = BTreeMap::new();
         collect(&directory, &directory, &mut files)?;
@@ -116,7 +164,8 @@ impl Package {
             commit,
             digest,
         };
-        Self::from_files(files, source)
+        let package = Self::from_files(files, source)?;
+        Ok((package, source_files))
     }
 
     /// The package `files` hold, read from `source`.
@@ -523,15 +572,42 @@ pub(crate) fn cargo() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cargo"))
 }
 
-/// What the module of the package in `directory` is built from, and its digest: the lowercase
-/// hexadecimal SHA-256 over its workspace's lockfile, then, for every path package the root
-/// package depends on transitively (itself included), each file of its directory by its path,
-/// in order, then the manifest of each workspace those packages belong to that is no package of
-/// them, and the toolchain and cargo configuration files cargo and rustup read in the root
-/// package's directory and its parents. The files are returned by their absolute paths, the root
-/// package's under `directory`: a node of the deployment writes them at those paths under its
-/// copy of the source (`service::source_copy`) and builds the module there.
-fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>>)> {
+/// Cached result of `cargo metadata --offline` for a root package directory: its workspace root,
+/// sorted transitive path-package directories, and the content hashes of `Cargo.lock` and every
+/// resolved path package's `Cargo.toml` (root manifest hashed without `[package.metadata.uniserve]`).
+///
+/// While every recorded manifest and `Cargo.lock` keep the same hashes — which holds across all
+/// option edits under `[package.metadata.uniserve]` and all `src/*.rs` edits — the resolved path
+/// dependency graph is unchanged and `cargo metadata --offline` does not need to spawn again.
+struct CachedMetadataGraph {
+    workspace_root: PathBuf,
+    lockfile_hash: [u8; 32],
+    manifests: Vec<(PathBuf, [u8; 32])>,
+    directories: Vec<PathBuf>,
+}
+
+static METADATA_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedMetadataGraph>>> = OnceLock::new();
+
+/// Computes the SHA-256 hash of `bytes`.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// Computes the SHA-256 hash of a file, or of empty bytes when the file does not exist.
+fn file_hash_or_empty(path: &Path) -> [u8; 32] {
+    std::fs::read(path)
+        .map(|bytes| sha256(&bytes))
+        .unwrap_or_else(|_| sha256(&[]))
+}
+
+/// Resolves the workspace root and sorted transitive path-package directories for `directory`,
+/// returning `(workspace_root, directories)`.
+///
+/// Packages that do not depend on the `uniserve` interface crate build no wasm module and skip
+/// `cargo metadata` completely. Packages that depend on `uniserve` validate and reuse the cached
+/// path-dependency graph when `Cargo.lock` and every resolved `Cargo.toml` (ignoring
+/// `[package.metadata.uniserve]` on the root) are unchanged.
+fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
     #[derive(Deserialize)]
     struct Metadata {
         packages: Vec<MetadataPackage>,
@@ -553,6 +629,53 @@ fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>
     struct Node {
         id: String,
         dependencies: Vec<String>,
+    }
+
+    let root_manifest_path = base.join(MANIFEST);
+    let root_manifest_bytes = std::fs::read(&root_manifest_path)
+        .with_context(|| format!("reading {}", root_manifest_path.display()))?;
+    let root_table: toml::Table = std::str::from_utf8(&root_manifest_bytes)
+        .context("the manifest is not UTF-8")?
+        .parse()
+        .context("the manifest is not TOML")?;
+    ensure!(
+        root_table.get("package").is_some_and(toml::Value::is_table),
+        "the manifest is a virtual workspace, not a package"
+    );
+    let depends_on_interface = root_table
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|dependencies| dependencies.contains_key(INTERFACE));
+    if !depends_on_interface {
+        let workspace_root = workspace_manifest(base)
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| base.to_path_buf());
+        return Ok((workspace_root, vec![base.to_path_buf()]));
+    }
+
+    let root_hash = sha256(&without_options(&root_manifest_bytes)?);
+    if let Some(hit) = {
+        let cache = service::lock(METADATA_CACHE.get_or_init(Mutex::default));
+        cache.get(base).and_then(|entry| {
+            let lock_ok =
+                file_hash_or_empty(&entry.workspace_root.join(LOCKFILE)) == entry.lockfile_hash;
+            if !lock_ok {
+                return None;
+            }
+            let manifests_ok = entry.manifests.iter().all(|(path, expected)| {
+                if *path == root_manifest_path {
+                    root_hash == *expected
+                } else {
+                    std::fs::read(path)
+                        .ok()
+                        .and_then(|bytes| without_options(&bytes).ok())
+                        .is_some_and(|stripped| sha256(&stripped) == *expected)
+                }
+            });
+            manifests_ok.then(|| (entry.workspace_root.clone(), entry.directories.clone()))
+        })
+    } {
+        return Ok(hit);
     }
 
     let output = Command::new(cargo())
@@ -598,30 +721,70 @@ fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>
         }
     }
 
+    let mut directories: Vec<PathBuf> = metadata
+        .packages
+        .iter()
+        .filter(|package| package.source.is_none() && reached.contains(package.id.as_str()))
+        .filter_map(|package| package.manifest_path.parent().map(Path::to_path_buf))
+        .collect();
+    directories.sort_unstable();
+    directories.dedup();
+
+    let mut manifests = Vec::with_capacity(directories.len());
+    for dir in &directories {
+        let path = dir.join(MANIFEST);
+        let hash = if path == root_manifest_path {
+            root_hash
+        } else {
+            let bytes =
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            sha256(&without_options(&bytes)?)
+        };
+        manifests.push((path, hash));
+    }
+    let lockfile_hash = file_hash_or_empty(&metadata.workspace_root.join(LOCKFILE));
+    {
+        let mut cache = service::lock(METADATA_CACHE.get_or_init(Mutex::default));
+        cache.insert(
+            base.to_path_buf(),
+            CachedMetadataGraph {
+                workspace_root: metadata.workspace_root.clone(),
+                lockfile_hash,
+                manifests,
+                directories: directories.clone(),
+            },
+        );
+    }
+    Ok((metadata.workspace_root, directories))
+}
+
+/// What the module of the package in `directory` is built from, and its digest: the lowercase
+/// hexadecimal SHA-256 over its workspace's lockfile, then, for every path package the root
+/// package depends on transitively (itself included), each file of its directory by its path,
+/// in order, then the manifest of each workspace those packages belong to that is no package of
+/// them, and the toolchain and cargo configuration files cargo and rustup read in the root
+/// package's directory and its parents. The files are returned by their absolute paths, the root
+/// package's under `directory`: a node of the deployment writes them at those paths under its
+/// copy of the source (`service::source_copy`) and builds the module there.
+fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>>)> {
     // Cargo states canonical manifest paths. The root package's files are named by their place
     // in it, so copies of one source at two places have one digest, and returned under
     // `directory` as the deployment names it; a file outside it by its own path.
     let base = directory
         .canonicalize()
         .unwrap_or_else(|_| directory.to_path_buf());
+    let (workspace_root, directories) = resolve_path_graph(directory, &base)?;
     let placed = |file: &Path| match file.strip_prefix(&base) {
         Ok(inside) => directory.join(inside),
         Err(_) => file.to_path_buf(),
     };
     let mut hasher = sha2::Sha256::new();
     let mut source = BTreeMap::new();
-    let lockfile = metadata.workspace_root.join(LOCKFILE);
+    let lockfile = workspace_root.join(LOCKFILE);
     if let Ok(lock) = std::fs::read(&lockfile) {
         hasher.update(&lock);
         source.insert(placed(&lockfile), lock);
     }
-    let mut directories: Vec<&Path> = metadata
-        .packages
-        .iter()
-        .filter(|package| package.source.is_none() && reached.contains(package.id.as_str()))
-        .filter_map(|package| package.manifest_path.parent())
-        .collect();
-    directories.sort_unstable();
     for root in &directories {
         let mut files = BTreeMap::new();
         collect(root, root, &mut files)?;
@@ -696,13 +859,17 @@ fn workspace_manifest(directory: &Path) -> Option<PathBuf> {
 fn without_options(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
     let text = std::str::from_utf8(manifest).context("the manifest is not UTF-8")?;
     let mut table: toml::Table = toml::from_str(text).context("the manifest is not TOML")?;
-    if let Some(metadata) = table
-        .get_mut("package")
-        .and_then(toml::Value::as_table_mut)
-        .and_then(|package| package.get_mut("metadata"))
-        .and_then(toml::Value::as_table_mut)
-    {
-        metadata.remove(METADATA);
+    if let Some(package) = table.get_mut("package").and_then(toml::Value::as_table_mut) {
+        let empty_metadata = package
+            .get_mut("metadata")
+            .and_then(toml::Value::as_table_mut)
+            .is_some_and(|metadata| {
+                metadata.remove(METADATA);
+                metadata.is_empty()
+            });
+        if empty_metadata {
+            package.remove("metadata");
+        }
     }
     Ok(toml::to_string(&table)
         .context("writing the manifest as TOML")?
@@ -881,6 +1048,28 @@ mod tests {
             Package::read(&address).unwrap().source.digest,
             served.source.digest
         );
+    }
+
+    /// Removing `[package.metadata.uniserve]` also removes an empty `[package.metadata]` table so
+    /// manifests with and without metadata canonicalize identically, and `peek_local_name` reads
+    /// `[package].name` for local directories while deferring git addresses.
+    #[test]
+    fn without_options_prunes_empty_metadata_and_peek_reads_local_name() {
+        let with_meta = b"[package]\nname = \"d\"\nversion = \"0.1.0\"\n\
+                          [package.metadata.uniserve]\nmodel = \"m\"\n";
+        let without_meta = b"[package]\nname = \"d\"\nversion = \"0.1.0\"\n";
+        assert_eq!(
+            without_options(with_meta).unwrap(),
+            without_options(without_meta).unwrap()
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        write_package(directory.path(), "qwen36-live", "model = \"m\"", &[]);
+        let address = directory.path().to_string_lossy().into_owned();
+        let (name, resolved) = Package::peek_local_name(&address).unwrap();
+        assert_eq!(name, "qwen36-live");
+        assert_eq!(resolved, std::path::absolute(&address).unwrap());
+        assert!(Package::peek_local_name("https://example.com/repo.git#main").is_none());
     }
 
     /// A controller's options replace the manifest's metadata and keep the source; the result

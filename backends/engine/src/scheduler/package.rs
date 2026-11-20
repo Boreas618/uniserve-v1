@@ -228,6 +228,16 @@ impl Schedule {
         !self.recovering
     }
 
+    /// Updates the per-call wasmtime instruction fuel budget from the next `pick` / `preempt`
+    /// call onward without re-instantiating the serving schedule (`scheduler_config.schedule_fuel`).
+    pub(crate) fn set_fuel(&mut self, fuel: u64) {
+        if self.fuel == fuel {
+            return;
+        }
+        self.fuel = fuel;
+        self.binding.serving_mut().registry.set_fuel(fuel);
+    }
+
     /// After a fault of the serving schedule:
     /// - On trial: roll back to the kept schedule.
     /// - Committed: call `Registry::unregister("Schedule", "schedule")` so what the faulted

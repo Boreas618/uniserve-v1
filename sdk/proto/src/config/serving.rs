@@ -187,12 +187,12 @@ pub struct KvCacheConfig {
     /// The pages of the largest block size between the aligned boundaries
     /// a long prompt offloads its sliding windows before
     /// ([`DEFAULT_BOUNDARY_INTERVAL`] unless stated).
-    #[reload(epoch)]
+    #[reload(step)]
     pub boundary_interval: NonZeroU32,
     /// The decoded tokens between two checkpoints of the state a model
     /// keeps per request slot, a recurrent state ([`DEFAULT_STATE_INTERVAL`]
     /// unless stated).
-    #[reload(epoch)]
+    #[reload(step)]
     pub state_interval: NonZeroU32,
     /// The time a copy of cached blocks the scheduler asks for may take
     /// whatever its size, before it gives the copy up and the request
@@ -201,20 +201,20 @@ pub struct KvCacheConfig {
     /// host and the device, and a stored trajectory's restore
     /// ([`DEFAULT_PREFETCH_TIMEOUT_BASE`] unless stated).
     #[serde(with = "values::duration")]
-    #[reload(epoch)]
+    #[reload(step)]
     pub prefetch_timeout_base: Duration,
     /// The time such a copy may take beyond `prefetch_timeout_base` for
     /// every 1024 tokens it moves (as SGLang's
     /// `prefetch_timeout_per_ki_token`)
     /// ([`DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN`] unless stated).
     #[serde(with = "values::duration")]
-    #[reload(epoch)]
+    #[reload(step)]
     pub prefetch_timeout_per_ki_token: Duration,
     /// How long a prefill replica keeps the KV of a request it transferred for the decode
     /// replica to import, at most: the decode replica's import returns it earlier
     /// ([`DEFAULT_LEASE`] unless stated).
     #[serde(with = "values::duration")]
-    #[reload(epoch)]
+    #[reload(step)]
     pub lease: Duration,
 }
 

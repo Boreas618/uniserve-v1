@@ -183,6 +183,9 @@ pub enum Message {
     /// (`GraphLimits`): the generation of other graph options that switches, or the one a
     /// rollback serves again. The reply is sent once the scheduler took them.
     SetGraphs(Arc<GraphLimits>, Sender<()>),
+    /// Wake an idle scheduler so it immediately takes a step and applies the latest [`Tuning`]
+    /// snapshot (`report_period`, `kv_events`, `starvation_timeout`, `schedule_fuel`, etc.).
+    Retune,
     /// Evict every cached block the scheduler knows of; the requests it holds keep theirs. The
     /// reply is sent once the evictions are submitted.
     Flush(Sender<()>),

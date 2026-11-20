@@ -486,8 +486,9 @@ pub struct WorkerConfig {
     /// The largest difference an update's changed function may show against the function it
     /// replaces when the two compute the same inputs: each written
     /// tensor's `max |candidate - reference|` over its largest `|reference|`. An update with a
-    /// call beyond it is refused while it prepares.
-    #[reload(epoch)]
+    /// call beyond it is refused while it prepares. A change governs the next preparation
+    /// ([`Tuning`]).
+    #[reload(step)]
     pub compare_tolerance: f32,
     /// Keep a standby beside every worker group: it maps the group's
     /// retained weights and cache, captures its graphs and parks, and

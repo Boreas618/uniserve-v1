@@ -181,7 +181,11 @@ impl Deployment {
     /// The model's cache groups, each with its kind and block size in tokens: full attention,
     /// a sliding window, a recurrent state.
     pub(crate) fn cache(mut self, groups: &[(ContextPolicy, u32)]) -> Self {
-        let draft = self.cache.iter().copied().find(|(kind, _)| kind.is_optional());
+        let draft = self
+            .cache
+            .iter()
+            .copied()
+            .find(|(kind, _)| kind.is_optional());
         self.cache = groups.to_vec();
         self.cache.extend(draft);
         self
@@ -202,7 +206,8 @@ impl Deployment {
             }
         }
         self.cache.retain(|(kind, _)| !kind.is_optional());
-        self.cache.push((ContextPolicy::optional_lookahead(), BLOCK));
+        self.cache
+            .push((ContextPolicy::optional_lookahead(), BLOCK));
         self
     }
 
@@ -707,8 +712,17 @@ impl Deployment {
             report_period: proto::config::DEFAULT_REPORT_PERIOD,
             watchdog_timeout: proto::config::DEFAULT_WATCHDOG_TIMEOUT,
             compare_timeout: proto::config::DEFAULT_COMPARE_TIMEOUT,
+            compare_tolerance: proto::config::DEFAULT_COMPARE_TOLERANCE,
             nvtx_ranges: false,
             kv_events: Default::default(),
+            starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
+            prefetch_min_tokens: proto::config::DEFAULT_PREFETCH_MIN_TOKENS,
+            schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
+            prefetch_timeout_base: proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE,
+            prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
+            lease: proto::config::DEFAULT_LEASE,
+            boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
+            state_interval: proto::config::DEFAULT_STATE_INTERVAL,
         }
     }
 }

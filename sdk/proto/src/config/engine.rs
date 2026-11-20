@@ -7,14 +7,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::device::{
-    CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
-    MoeConfig, Package, WorkerConfig, positive,
+    CompileConfig, CudaGraphConfig, DEFAULT_COMPARE_TOLERANCE, DEFAULT_REPORT_PERIOD, DeviceConfig,
+    DeviceKind, GraphOptions, MoeConfig, Package, WorkerConfig, positive,
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
-    DEFAULT_BLOCK_SIZE, DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE,
-    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig, KvEventsConfig, LoadConfig,
-    ProfilingConfig, SpeculativeConfig,
+    DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE,
+    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, DEFAULT_STATE_INTERVAL, KvCacheConfig, KvEventsConfig,
+    LoadConfig, ProfilingConfig, SpeculativeConfig,
 };
 use super::values;
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
@@ -43,8 +43,9 @@ pub struct SchedulerOptions {
     #[reload(step)]
     pub max_batch: NonZeroUsize,
     /// The fuel (wasmtime's count of executed instructions) of each call into the deployment's
-    /// schedule; a call that runs past it is the package's fault.
-    #[reload(generation)]
+    /// schedule; a call that runs past it is the package's fault. Takes effect at the next step
+    /// ([`Tuning`]).
+    #[reload(step)]
     pub schedule_fuel: NonZeroU64,
     /// How long a running request that waits for no transfer may go without progressing before
     /// the scheduler ends it as starved.
@@ -212,8 +213,9 @@ pub struct SchedulerConfig {
     #[reload(generation)]
     pub draft_tokens: usize,
     /// The fuel (wasmtime's count of executed instructions) of each call into the deployment's
-    /// schedule; a call that runs past it is the package's fault.
-    #[reload(generation)]
+    /// schedule; a call that runs past it is the package's fault. Takes effect at the next step
+    /// ([`Tuning`]).
+    #[reload(step)]
     pub schedule_fuel: NonZeroU64,
     /// How long a running request that waits for no transfer may go without progressing before
     /// the scheduler ends it as starved.
@@ -233,12 +235,12 @@ pub struct SchedulerConfig {
     /// The time a copy may take whatever its size, resolved from
     /// `kv_cache_config.prefetch_timeout_base`.
     #[serde(skip)]
-    #[reload(epoch)]
+    #[reload(step)]
     pub prefetch_timeout_base: Duration,
     /// The time a copy may take for every 1024 tokens it moves, resolved from
     /// `kv_cache_config.prefetch_timeout_per_ki_token`.
     #[serde(skip)]
-    #[reload(epoch)]
+    #[reload(step)]
     pub prefetch_timeout_per_ki_token: Duration,
     /// How often the scheduler reports its statistics, resolved from
     /// `worker_config.report_period`, which each step's snapshot carries ([`Tuning`]).
@@ -247,7 +249,7 @@ pub struct SchedulerConfig {
     pub report_period: Duration,
     /// How long a handoff's lend lasts at most, resolved from `kv_cache_config.lease`.
     #[serde(skip)]
-    #[reload(epoch)]
+    #[reload(step)]
     pub lease: Duration,
     /// The TCP endpoint of the Storage Server of the scheduler's host, which a handoff's lend
     /// names; `None` for a server that listens on none. Resolved from the engine's launch.
@@ -545,7 +547,7 @@ impl EngineConfig {
             watchdog_timeout: _,
             join_timeout: _,
             compare_timeout: _,
-            compare_tolerance,
+            compare_tolerance: _,
             standby,
             standby_storage,
             report_period: _,
@@ -553,6 +555,21 @@ impl EngineConfig {
             host_threads,
             host_queue_depth,
         } = worker;
+        let KvCacheConfig {
+            max_tokens,
+            block_size,
+            dtype,
+            prefix_caching,
+            host_tier,
+            host_ratio,
+            host_gib,
+            mooncake,
+            boundary_interval: _,
+            state_interval: _,
+            prefetch_timeout_base: _,
+            prefetch_timeout_per_ki_token: _,
+            lease: _,
+        } = kv_cache;
         let DeviceConfig {
             device,
             devices,
@@ -576,11 +593,19 @@ impl EngineConfig {
             worker_hosts,
             mem_fraction_static: *mem_fraction_static,
             load,
-            kv_cache,
+            kv_cache: KvCacheBuildPart {
+                max_tokens: *max_tokens,
+                block_size: *block_size,
+                dtype: *dtype,
+                prefix_caching: *prefix_caching,
+                host_tier: *host_tier,
+                host_ratio: *host_ratio,
+                host_gib: *host_gib,
+                mooncake: mooncake.as_ref(),
+            },
             compile,
             expert_parallel: *expert_parallel,
             beside_rows: *beside_rows,
-            compare_tolerance: *compare_tolerance,
             standby: *standby,
             standby_storage: *standby_storage,
             host_threads: *host_threads,
@@ -622,6 +647,22 @@ impl EngineConfig {
     }
 }
 
+/// The subset of [`KvCacheConfig`] that shapes an epoch's KV memory layout or storage allocation.
+/// Step-level KV scheduling policies (`boundary_interval`, `state_interval`,
+/// `prefetch_timeout_*`, `lease`) are excluded so changing them leaves [`BuildPart::identity`]
+/// unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KvCacheBuildPart<'a> {
+    pub max_tokens: Option<NonZeroU64>,
+    pub block_size: Option<NonZeroU32>,
+    pub dtype: Option<PrefixCacheDtype>,
+    pub prefix_caching: bool,
+    pub host_tier: bool,
+    pub host_ratio: f64,
+    pub host_gib: Option<NonZeroU64>,
+    pub mooncake: Option<&'a storage::connector::Settings>,
+}
+
 /// The part of an [`EngineConfig`] that makes an epoch's build ([`EngineConfig::build_part`]),
 /// every field of it entering the build's identity ([`BuildPart::identity`]).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -635,14 +676,12 @@ pub struct BuildPart<'a> {
     pub worker_hosts: &'a [String],
     pub mem_fraction_static: f64,
     pub load: &'a LoadConfig,
-    pub kv_cache: &'a KvCacheConfig,
+    pub kv_cache: KvCacheBuildPart<'a>,
     /// The compile cache's roots and job bounds, which an engine process reads at its start.
     pub compile: &'a CompileConfig,
     pub expert_parallel: bool,
     /// The expert union's middle capture class, which the captured graphs are shaped for.
     pub beside_rows: NonZeroU32,
-    /// Relative tolerance for comparing candidate kernel outputs against the reference.
-    pub compare_tolerance: f32,
     pub standby: bool,
     pub standby_storage: StandbyStorage,
     pub host_threads: Option<NonZeroUsize>,
@@ -901,7 +940,7 @@ impl EngineArgs {
 /// snapshot (the engine command `Tune`), which the scheduler node relays to every peer, and
 /// takes effect at each scheduler's next step and each process's next turn of its control
 /// loop, without a new policy instance or a new process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tuning {
     /// The configuration revision the values are of.
     pub revision: u64,
@@ -932,11 +971,32 @@ pub struct Tuning {
     /// How long a generation update's shadow pass and a peer's own preparation are waited for
     /// (`worker_config.compare_timeout`).
     pub compare_timeout: Duration,
+    /// Relative tolerance for comparing candidate kernel outputs against the reference
+    /// (`worker_config.compare_tolerance`).
+    pub compare_tolerance: f32,
     /// Whether the processes emit their NVTX ranges (`profiling_config.nvtx_ranges`).
     pub nvtx_ranges: bool,
     /// Where and how the schedulers publish their KV events (`kv_events_config`).
     #[serde(default)]
     pub kv_events: KvEventsConfig,
+    /// How long a running request may go without progressing before being ended as starved
+    /// (`scheduler_config.starvation_timeout`).
+    pub starvation_timeout: Duration,
+    /// Smallest prefix-hit deepening worth fetching from another tier
+    /// (`scheduler_config.prefetch_min_tokens`).
+    pub prefetch_min_tokens: u32,
+    /// Wasmtime fuel per call into the deployment's schedule (`scheduler_config.schedule_fuel`).
+    pub schedule_fuel: NonZeroU64,
+    /// Base copy timeout before giving up (`kv_cache_config.prefetch_timeout_base`).
+    pub prefetch_timeout_base: Duration,
+    /// Additional copy timeout per 1024 tokens (`kv_cache_config.prefetch_timeout_per_ki_token`).
+    pub prefetch_timeout_per_ki_token: Duration,
+    /// Maximum prefill-to-decode KV handoff lease (`kv_cache_config.lease`).
+    pub lease: Duration,
+    /// Sliding-window offload alignment interval (`kv_cache_config.boundary_interval`).
+    pub boundary_interval: NonZeroU32,
+    /// Recurrent-state checkpoint stride (`kv_cache_config.state_interval`).
+    pub state_interval: NonZeroU32,
 }
 
 impl Tuning {
@@ -961,8 +1021,17 @@ impl Tuning {
             report_period: config.worker.report_period,
             watchdog_timeout: config.worker.watchdog_timeout,
             compare_timeout: config.worker.compare_timeout,
+            compare_tolerance: config.worker.compare_tolerance,
             nvtx_ranges: config.profiling.nvtx_ranges,
             kv_events: config.kv_events.clone(),
+            starvation_timeout: config.scheduler.starvation_timeout,
+            prefetch_min_tokens: config.scheduler.prefetch_min_tokens,
+            schedule_fuel: config.scheduler.schedule_fuel,
+            prefetch_timeout_base: config.kv_cache.prefetch_timeout_base,
+            prefetch_timeout_per_ki_token: config.kv_cache.prefetch_timeout_per_ki_token,
+            lease: config.kv_cache.lease,
+            boundary_interval: config.kv_cache.boundary_interval,
+            state_interval: config.kv_cache.state_interval,
         }
     }
 
@@ -993,6 +1062,15 @@ impl Tuning {
             kv_events_replay_endpoint: self.kv_events.replay_endpoint.clone(),
             kv_events_topic: self.kv_events.topic.clone(),
             kv_events_buffer_steps: count(self.kv_events.buffer_steps),
+            starvation_timeout_ms: Some(millis(self.starvation_timeout)),
+            prefetch_min_tokens: Some(self.prefetch_min_tokens),
+            schedule_fuel: Some(self.schedule_fuel.get()),
+            prefetch_timeout_base_ms: Some(millis(self.prefetch_timeout_base)),
+            prefetch_timeout_per_ki_token_ms: Some(millis(self.prefetch_timeout_per_ki_token)),
+            lease_ms: Some(millis(self.lease)),
+            boundary_interval: Some(self.boundary_interval.get()),
+            state_interval: Some(self.state_interval.get()),
+            compare_tolerance: Some(self.compare_tolerance),
         }
     }
 
@@ -1005,6 +1083,18 @@ impl Tuning {
             .iter()
             .map(|(group, depth)| Some((group.clone(), count(*depth)?)))
             .collect::<Option<_>>()?;
+        let schedule_fuel = match command.schedule_fuel {
+            Some(fuel) => NonZeroU64::new(fuel)?,
+            None => DEFAULT_SCHEDULE_FUEL,
+        };
+        let boundary_interval = match command.boundary_interval {
+            Some(interval) => NonZeroU32::new(interval)?,
+            None => DEFAULT_BOUNDARY_INTERVAL,
+        };
+        let state_interval = match command.state_interval {
+            Some(interval) => NonZeroU32::new(interval)?,
+            None => DEFAULT_STATE_INTERVAL,
+        };
         Some(Self {
             revision: command.revision,
             chunked_prefill_size: command.chunked_prefill_size.and_then(count),
@@ -1018,6 +1108,9 @@ impl Tuning {
             report_period: Duration::from_millis(command.report_period_ms),
             watchdog_timeout: Duration::from_millis(command.watchdog_timeout_ms),
             compare_timeout: Duration::from_millis(command.compare_timeout_ms),
+            compare_tolerance: command
+                .compare_tolerance
+                .unwrap_or(DEFAULT_COMPARE_TOLERANCE),
             nvtx_ranges: command.nvtx_ranges,
             kv_events: KvEventsConfig {
                 endpoint: command.kv_events_endpoint.clone(),
@@ -1025,6 +1118,24 @@ impl Tuning {
                 topic: command.kv_events_topic.clone(),
                 buffer_steps: count(command.kv_events_buffer_steps)?,
             },
+            starvation_timeout: command
+                .starvation_timeout_ms
+                .map_or(DEFAULT_STARVATION_TIMEOUT, Duration::from_millis),
+            prefetch_min_tokens: command
+                .prefetch_min_tokens
+                .unwrap_or(DEFAULT_PREFETCH_MIN_TOKENS),
+            schedule_fuel,
+            prefetch_timeout_base: command
+                .prefetch_timeout_base_ms
+                .map_or(DEFAULT_PREFETCH_TIMEOUT_BASE, Duration::from_millis),
+            prefetch_timeout_per_ki_token: command
+                .prefetch_timeout_per_ki_token_ms
+                .map_or(DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, Duration::from_millis),
+            lease: command
+                .lease_ms
+                .map_or(DEFAULT_LEASE, Duration::from_millis),
+            boundary_interval,
+            state_interval,
         })
     }
 }
@@ -1112,17 +1223,40 @@ mod tests {
         assert!(!base.requires_epoch(&lower_mem));
         assert!(lower_mem.requires_epoch(&base));
 
-        // Worker group queue depth alone is Step; compare_tolerance is Epoch and enters BuildPart.
+        // Worker group queue depth, compare_tolerance, schedule_fuel, and KV scheduling policies
+        // are all Step values and leave BuildPart unchanged.
         let mut deeper = base.clone();
         deeper.parallel.worker_groups[0].queue_depth = 4;
         assert!(!base.requires_epoch(&deeper));
 
-        let mut tighter = base.clone();
-        tighter.worker.compare_tolerance = 1e-3;
-        assert!(base.requires_epoch(&tighter));
+        let mut step_policies = base.clone();
+        step_policies.worker.compare_tolerance = 1e-3;
+        step_policies.scheduler.schedule_fuel = NonZeroU64::new(50_000_000).unwrap();
+        step_policies.scheduler.starvation_timeout = Duration::from_secs(12);
+        step_policies.scheduler.prefetch_min_tokens = 512;
+        step_policies.kv_cache.prefetch_timeout_base = Duration::from_millis(500);
+        step_policies.kv_cache.prefetch_timeout_per_ki_token = Duration::from_millis(100);
+        step_policies.kv_cache.lease = Duration::from_secs(15);
+        step_policies.kv_cache.boundary_interval = NonZeroU32::new(32).unwrap();
+        step_policies.kv_cache.state_interval = NonZeroU32::new(128).unwrap();
+        assert!(!base.requires_epoch(&step_policies));
+        assert_eq!(
+            base.build_part().identity(),
+            step_policies.build_part().identity()
+        );
+        let step_changes = crate::reload::changes(Some(&base), &step_policies);
+        assert_eq!(
+            crate::reload::Effects::of(&step_changes).heaviest(),
+            Some(crate::reload::Effect::Step)
+        );
+
+        // Epoch-shaping fields (e.g. standby) still require an epoch and change BuildPart.
+        let mut standby = base.clone();
+        standby.worker.standby = true;
+        assert!(base.requires_epoch(&standby));
         assert_ne!(
             base.build_part().identity(),
-            tighter.build_part().identity()
+            standby.build_part().identity()
         );
 
         // Generation options do not require an epoch and leave BuildPart unchanged.

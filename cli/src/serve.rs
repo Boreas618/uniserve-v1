@@ -44,10 +44,24 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
     let address = args
         .address
         .context("`serve` takes the address of the package")?;
+    // Fast path for updating a live local deployment: peek `[package].name` from `Cargo.toml`
+    // and submit directly to the running daemon so `cargo metadata` and source hashing run once
+    // in the daemon rather than once in the CLI and again in the daemon.
+    if let Some((name, directory)) = Package::peek_local_name(&address) {
+        let socket = daemon::connections::command::socket(&name)?;
+        if let Ok(stream) = UnixStream::connect(&socket) {
+            return update(stream, &name, &directory.to_string_lossy(), None);
+        }
+    }
     let package = Package::read(&address)?;
     let socket = daemon::connections::command::socket(&package.name)?;
     if let Ok(stream) = UnixStream::connect(&socket) {
-        return update(stream, &package);
+        return update(
+            stream,
+            &package.name,
+            &package.source.address,
+            Some(&package.source.digest),
+        );
     }
 
     // Inherit the readiness descriptor before `run_daemon` starts the multi-threaded Tokio
@@ -74,9 +88,9 @@ where
     Ok(ExitCode::SUCCESS)
 }
 
-/// Submits `package` to the daemon at `stream` as the deployment's next package and follows the
-/// change to its end: success when it converged.
-fn update(stream: UnixStream, package: &Package) -> Result<ExitCode> {
+/// Submits `address` for deployment `name` to the daemon at `stream` as the deployment's next
+/// package and follows the change to its end: success when it converged.
+fn update(stream: UnixStream, name: &str, address: &str, digest: Option<&str>) -> Result<ExitCode> {
     // The command's end before the change converged is its rollback, so an interrupt ends it
     // however it was started: a shell starts a command in the background with SIGINT ignored.
     for signal in [libc::SIGINT, libc::SIGTERM] {
@@ -86,15 +100,17 @@ fn update(stream: UnixStream, package: &Package) -> Result<ExitCode> {
     }
     let image = std::env::current_exe().context("finding this command's executable")?;
     let submit = Submit::Package {
-        address: package.source.address.clone(),
+        address: address.to_owned(),
         image,
     };
-    println!(
-        "uniserve: updating {} to {} ({})",
-        package.name,
-        package.source.address,
-        &package.source.digest[..package.source.digest.len().min(12)]
-    );
+    if let Some(digest) = digest {
+        println!(
+            "uniserve: updating {name} to {address} ({})",
+            &digest[..digest.len().min(12)]
+        );
+    } else {
+        println!("uniserve: updating {name} to {address}");
+    }
     let ended = exchange(stream, &submit)?;
     Ok(match ended {
         Some(record) if record.result == Status::Converged => ExitCode::SUCCESS,

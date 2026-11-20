@@ -471,25 +471,38 @@ impl MainProcess {
     /// scheduler of this process reads them, so a batch that names their revision reaches no
     /// rank that lacks them: they are relayed to the peers first, on a thread of their own, and
     /// then stored as the snapshot the schedulers share, which a step that runs does not see.
-    /// The control threads take what they read themselves at their next turn
+    /// Every scheduler inbox receives [`Message::Retune`] so even idle schedulers apply the new
+    /// snapshot immediately. The control threads take what they read themselves at their next turn
     /// ([`MainProcess::retune`]).
     pub(super) fn tune(&mut self, front: usize, tune: &proto::request::wire::Tune) {
-        let ((binding, snapshot), tuning) = match (self.engine.as_ref(), Tuning::of_command(tune)) {
-            (None, _) => return self.operated(front, tune.id, Err(starting())),
-            (_, None) => {
-                return self.operated(front, tune.id, Err(anyhow::anyhow!("a step of no call")));
-            }
-            (Some(engine), Some(tuning)) => (
-                (Arc::clone(&engine.binding), Arc::clone(&engine.tuning)),
-                tuning,
-            ),
-        };
+        let ((binding, snapshot, schedulers), tuning) =
+            match (self.engine.as_ref(), Tuning::of_command(tune)) {
+                (None, _) => return self.operated(front, tune.id, Err(starting())),
+                (_, None) => {
+                    return self.operated(
+                        front,
+                        tune.id,
+                        Err(anyhow::anyhow!("a step of no call")),
+                    );
+                }
+                (Some(engine), Some(tuning)) => (
+                    (
+                        Arc::clone(&engine.binding),
+                        Arc::clone(&engine.tuning),
+                        engine.inboxes(),
+                    ),
+                    tuning,
+                ),
+            };
         let id = tune.id;
         self.work(Box::new(move || {
             let relayed = binding
                 .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
                 .map(|_| {
                     snapshot.store(Arc::new(tuning));
+                    for inbox in &schedulers {
+                        let _ = inbox.send(Message::Retune);
+                    }
                     None
                 })
                 .map_err(anyhow::Error::from);
@@ -497,6 +510,111 @@ impl MainProcess {
                 front,
                 id,
                 result: relayed,
+            }
+        }));
+    }
+
+    /// `ApplyProgram`: classifies and, when host-only, swaps the deployment package's CPU-side
+    /// programs (`Schedule`, `Handler`, `Controller`, `Processor`, `KvPolicy`, host-only `Probe`s)
+    /// at the next step boundary (`Effect::Program`) without touching CUDA graphs or KV storage.
+    ///
+    /// If either the currently serving package or `req`'s target package registers any device-side
+    /// or graph-shaping interface (`Model`, `Kernel`, `Runner`, `Tier`) or changes device probe
+    /// attachments, returns `ProgramApplied { swapped: false, wasm }` with no live state mutated
+    /// (and the compiled `.wasm` cached for the `Effect::Generation` that follows).
+    pub(super) fn apply_program(&mut self, front: usize, req: wire::ApplyProgram) {
+        let id = req.id;
+        if let Some(refusal) = self.lifecycle.boundary_refusal() {
+            return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
+        }
+        if self.update != super::lifecycle::Update::Steady {
+            return self.operated(
+                front,
+                id,
+                Err(anyhow::anyhow!(
+                    "a generation update is already in progress"
+                )),
+            );
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return self.operated(front, id, Err(starting()));
+        };
+        let binding = Arc::clone(&engine.binding);
+        let serving = self.options.package.clone();
+        let target = req.directory.map(|directory| proto::config::Package {
+            directory,
+            digest: req.digest,
+        });
+        let incoming_wasm = req.wasm;
+
+        self.work(Box::new(move || {
+            let prepared = (|| -> Result<Option<(Option<registry::Module>, Vec<u8>)>> {
+                let (module, wasm) = match target.as_ref() {
+                    Some(pkg) => {
+                        let loaded = if !incoming_wasm.is_empty() {
+                            crate::modules::install_wasm(pkg, &incoming_wasm)?
+                        } else {
+                            crate::modules::module(pkg)?
+                        };
+                        let bytes = loaded.bytes().to_vec();
+                        (Some(loaded), bytes)
+                    }
+                    None => (None, Vec::new()),
+                };
+                let device_changed = crate::modules::affects_device_graphs(serving.as_ref())?
+                    || crate::modules::affects_device_graphs(target.as_ref())?
+                    || crate::probes::device(target.as_ref())
+                        != crate::probes::device(serving.as_ref());
+                if device_changed {
+                    return Ok(None);
+                }
+                // Validate both Schedule and Handler registration before touching serving state.
+                if let Some(module) = module.as_ref() {
+                    crate::scheduler::Scheduler::check_schedule(module)
+                        .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
+                    super::handlers::HandlerHost::new(
+                        Some(module),
+                        "/",
+                        super::handlers::HandlerContext::default(),
+                    )
+                    .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))?;
+                }
+                binding.on_peers(&RankOperation::ServeProbes {
+                    package: target.clone(),
+                    wasm: wasm.clone(),
+                })?;
+                Ok(Some((module, wasm)))
+            })();
+            match prepared {
+                Ok(Some((module, wasm))) => Completed::InstallProgram {
+                    front,
+                    id,
+                    package: target,
+                    module,
+                    wasm,
+                },
+                Ok(None) => {
+                    let wasm = target
+                        .as_ref()
+                        .and_then(|pkg| crate::modules::module(pkg).ok())
+                        .map(|module| module.bytes().to_vec())
+                        .unwrap_or_default();
+                    Completed::Operated {
+                        front,
+                        id,
+                        result: Ok(Some(wire::operated::Reports::ProgramApplied(
+                            wire::ProgramApplied {
+                                swapped: false,
+                                wasm,
+                            },
+                        ))),
+                    }
+                }
+                Err(error) => Completed::Operated {
+                    front,
+                    id,
+                    result: Err(error),
+                },
             }
         }));
     }
@@ -526,11 +644,6 @@ impl MainProcess {
                 // graph again, with the stamps moved.
                 let recapture = crate::probes::device(stated.package.as_ref())
                     != crate::probes::device(self.options.package.as_ref());
-                if device_graphs_unchanged(&self.options, &stated, recapture)
-                    .map_err(anyhow::Error::msg)?
-                {
-                    return Ok(None);
-                }
                 let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
                 let compared = compared(&self.options, &stated, &self.launch.engine_config)
                     .map_err(anyhow::Error::msg)?;
@@ -810,38 +923,6 @@ pub(super) fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8
             Ok((gpu, device.bytes))
         })
         .collect()
-}
-
-/// Whether `stated` leaves every device-side graph input identical to `serving`: same bucket
-/// sizes, logprobs, draft count, device probe attachments (`!recapture`), and neither package
-/// registers any `Model` or `Kernel` implementation.
-///
-/// When true, a generation update only swaps CPU-side package interfaces (`Schedule`, `Handler`,
-/// or host-only `Probe`s), so the engine keeps its serving model, KV cache, and CUDA graphs intact.
-pub(super) fn device_graphs_unchanged(
-    serving: &proto::config::GraphOptions,
-    stated: &proto::config::GraphOptions,
-    recapture: bool,
-) -> std::result::Result<bool, String> {
-    if recapture {
-        return Ok(false);
-    }
-    let serving_shape = proto::config::GraphOptions {
-        package: None,
-        ..serving.clone()
-    };
-    let stated_shape = proto::config::GraphOptions {
-        package: None,
-        ..stated.clone()
-    };
-    if serving_shape != stated_shape {
-        return Ok(false);
-    }
-    let serving_device = crate::modules::registers_device_code(serving.package.as_ref())
-        .map_err(|error| error.to_string())?;
-    let stated_device = crate::modules::registers_device_code(stated.package.as_ref())
-        .map_err(|error| error.to_string())?;
-    Ok(!serving_device && !stated_device)
 }
 
 /// The functions a generation of the graph options `stated` changes against the serving ones,

@@ -69,6 +69,7 @@
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
@@ -100,8 +101,9 @@ pub struct Target {
 /// engines.
 pub struct Migrator {
     hold: Arc<RequestHold>,
-    /// Migrations caused by losses or failed transfers a request survives.
-    max_migrations: u32,
+    /// Migrations caused by losses or failed transfers a request survives, updated in place when
+    /// `migration_config.max_migrations` changes (`Effect::Step`).
+    max_migrations: AtomicU32,
 }
 
 impl Migrator {
@@ -110,8 +112,13 @@ impl Migrator {
     pub fn new(hold: Arc<RequestHold>, max_migrations: u32) -> Self {
         Self {
             hold,
-            max_migrations,
+            max_migrations: AtomicU32::new(max_migrations),
         }
+    }
+
+    /// Updates the migration limit applied to newly submitted requests from the next request on.
+    pub fn set_max_migrations(&self, max_migrations: u32) {
+        self.max_migrations.store(max_migrations, Ordering::Relaxed);
     }
 
     /// Submits `request` through the hold to the engine's scheduler
@@ -149,7 +156,7 @@ impl Migrator {
             num_computed_tokens: 0,
             hold: Some(Arc::clone(&self.hold)),
             decode,
-            max_migrations: self.max_migrations,
+            max_migrations: self.max_migrations.load(Ordering::Relaxed),
             counted: 0,
             pending: None,
             resumed: false,
@@ -377,7 +384,7 @@ impl Migrator {
             request: record,
             num_computed_tokens,
             decode: None,
-            max_migrations: self.max_migrations,
+            max_migrations: self.max_migrations.load(Ordering::Relaxed),
             counted: 0,
             pending: None,
             resumed: consumed > 0,

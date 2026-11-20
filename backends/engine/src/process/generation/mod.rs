@@ -767,6 +767,45 @@ fn update_bytes(
 /// readiness of this many buckets on every rank, then hands them to every rank as one job.
 const SWITCHED_TOGETHER: usize = 16;
 
+/// Replaces every scheduler's serving schedule at a single step boundary (`Effect::Program`),
+/// rolling back any scheduler that took the new schedule if another refuses it, and committing
+/// immediately once every scheduler accepted it.
+///
+/// # Errors
+///
+/// Any scheduler that refused the schedule or closed its inbox.
+pub(crate) fn swap_schedule(
+    schedulers: &[Sender<Message>],
+    schedule: &Option<registry::Module>,
+) -> Result<()> {
+    if schedulers.is_empty() {
+        return Ok(());
+    }
+    at_boundary(schedulers, || {
+        let replies = ask(schedulers, |reply| {
+            Message::SetSchedule(schedule.clone(), reply)
+        })?;
+        let took: Vec<Sender<Message>> = schedulers
+            .iter()
+            .zip(&replies)
+            .filter(|(_, reply)| reply.is_ok())
+            .map(|(inbox, _)| inbox.clone())
+            .collect();
+        if let Err(failure) = every(replies, "the program's schedule") {
+            let back = ask(&took, Message::RollbackSchedule)
+                .and_then(|replies| every(replies, "the previous schedule"));
+            if let Err(error) = back {
+                tracing::error!(%error, "a scheduler did not restore its previous schedule");
+            }
+            return Err(failure);
+        }
+        for inbox in schedulers {
+            let _ = inbox.send(Message::CommitSchedule);
+        }
+        Ok(())
+    })
+}
+
 /// Switches every scheduler and every worker to generation `generation` (`Switch`).
 ///
 /// At one batch boundary every scheduler serves `schedule`, the generation's module, keeping the

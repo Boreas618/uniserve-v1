@@ -474,6 +474,36 @@ impl Revisions {
         )
     }
 
+    /// Reclassifies the `"package"` change of revision `number` from [`Effect::Generation`] to
+    /// [`Effect::Program`] and recomputes the revision's heaviest effect once the serving engines
+    /// confirmed the package only swapped host programs at the step boundary.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be read or written.
+    pub fn mark_program_effect(&self, number: u64) -> anyhow::Result<()> {
+        let mut record = self.record(number)?;
+        let mut updated = false;
+        for diff in &mut record.changes {
+            if diff.path == "package" && diff.effect == Effect::Generation {
+                diff.effect = Effect::Program;
+                updated = true;
+            }
+        }
+        if updated {
+            let changes: Vec<Change> = record
+                .changes
+                .iter()
+                .map(|diff| Change::new(diff.path.clone(), diff.effect))
+                .collect();
+            if record.effect != Some(Effect::Daemon) {
+                record.effect = Effects::of(&changes).heaviest();
+            }
+            self.write_record(&record)?;
+        }
+        Ok(())
+    }
+
     /// Records that the deployment converged to revision `number` after `seconds`, and makes it
     /// current: a new link is renamed over `current`, so `current` names one revision or the
     /// other at every moment. Prunes the revisions beyond the newest `kept`.
@@ -707,6 +737,43 @@ mod tests {
         assert_eq!(record.effect, Some(Effect::Daemon));
         assert!(record.changes.is_empty());
         assert_eq!(record.uniserve, super::super::uniserve_version());
+    }
+
+    /// Reclassifying a host-only package update promotes `"package"` from `Effect::Generation` to
+    /// `Effect::Program` and updates the revision's heaviest effect accordingly.
+    #[test]
+    fn mark_program_effect_reclassifies_host_only_package_change() {
+        let state = tempfile::tempdir().unwrap();
+        let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
+        let mut first = package("model = \"m\"\n");
+        first.config.package = Some(proto::config::Package {
+            directory: "/srv/qwen3".to_owned(),
+            digest: "1111111111111111".to_owned(),
+        });
+        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        revisions.converged(one, 0.1, KEPT).unwrap();
+
+        let mut second = first.clone();
+        second.config.package = Some(proto::config::Package {
+            directory: "/srv/qwen3".to_owned(),
+            digest: "2222222222222222".to_owned(),
+        });
+        let changes = proto::reload::changes(Some(&first.config), &second.config);
+        let two = revisions
+            .begin(&second, "operator", Some(&first), &changes, false)
+            .unwrap();
+        assert_eq!(
+            revisions.record(two).unwrap().effect,
+            Some(Effect::Generation)
+        );
+
+        revisions.mark_program_effect(two).unwrap();
+        revisions.converged(two, 0.05, KEPT).unwrap();
+        let record = revisions.record(two).unwrap();
+        assert_eq!(record.effect, Some(Effect::Program));
+        assert_eq!(record.changes.len(), 1);
+        assert_eq!(record.changes[0].path, "package");
+        assert_eq!(record.changes[0].effect, Effect::Program);
     }
 
     /// A revision that was converging when its leader ended is recorded abandoned when a leader

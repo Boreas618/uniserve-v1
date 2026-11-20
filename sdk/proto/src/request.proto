@@ -406,6 +406,11 @@ message EngineCommand {
     // Format scheduler events for an in-flight compute request through the
     // engine-hosted wasm `Handler` and `Handler::respond` probes; responded with `FormattedEvents`.
     FormatEvents format_events = 33;
+    // Replace host-only package programs (`Schedule`, `Handler`, `Processor`,
+    // host-only `Probe`s) at the next step boundary when neither the serving
+    // nor target module alters device code (`Model`, `Kernel`, `Runner`, `Tier`,
+    // or device `Probe`s); responded with `ProgramApplied`.
+    ApplyProgram apply_program = 34;
   }
 }
 
@@ -437,6 +442,45 @@ message Tune {
   uint64 kv_events_buffer_steps = 18;
   reserved 19;
   reserved "roles";
+  // Running-request starvation bound (`scheduler_config.starvation_timeout`).
+  optional uint64 starvation_timeout_ms = 20;
+  // Minimum prefix-hit deepening worth fetching (`scheduler_config.prefetch_min_tokens`).
+  optional uint32 prefetch_min_tokens = 21;
+  // Per-call wasmtime instruction fuel (`scheduler_config.schedule_fuel`).
+  optional uint64 schedule_fuel = 22;
+  // Base copy timeout (`kv_cache_config.prefetch_timeout_base`).
+  optional uint64 prefetch_timeout_base_ms = 23;
+  // Per-KiToken copy timeout (`kv_cache_config.prefetch_timeout_per_ki_token`).
+  optional uint64 prefetch_timeout_per_ki_token_ms = 24;
+  // Prefill-to-decode KV handoff lease (`kv_cache_config.lease`).
+  optional uint64 lease_ms = 25;
+  // Sliding-window offload alignment interval (`kv_cache_config.boundary_interval`).
+  optional uint32 boundary_interval = 26;
+  // Recurrent-state checkpoint stride (`kv_cache_config.state_interval`).
+  optional uint32 state_interval = 27;
+  // Relative tolerance for generation shadow comparison (`worker_config.compare_tolerance`).
+  optional float compare_tolerance = 28;
+}
+
+// Replace host-only package programs at the next step boundary (`Effect::Program`).
+message ApplyProgram {
+  uint64 id = 1;
+  // Absent when reverting to built-in packages alone.
+  optional string directory = 2;
+  // Digest of the target package's module source; empty when `directory` is absent.
+  string digest = 3;
+  // Optional precompiled `.wasm` bytes already built by another replica so sibling
+  // replicas and peers skip invoking `cargo build`.
+  bytes wasm = 4;
+}
+
+// Outcome of `ApplyProgram`: either swapped immediately at the step boundary
+// (`swapped = true`) or requiring a full `Effect::Generation` (`swapped = false`)
+// because device code (`Model`, `Kernel`, `Runner`, `Tier`) or device probes changed.
+message ProgramApplied {
+  bool swapped = 1;
+  // Compiled `.wasm` bytecode of the target package (empty when reverting to built-ins).
+  bytes wasm = 2;
 }
 
 message CommitExperts {
@@ -600,6 +644,7 @@ message Operated {
     Spans spans = 11;
     HandledBytes handled_bytes = 13;
     FormattedEvents formatted_events = 14;
+    ProgramApplied program_applied = 15;
   }
 }
 

@@ -308,7 +308,7 @@ pub struct Config {
     /// node of `hosts` through an epoch change; the daemon stays on its node.
     #[reload(epoch)]
     pub engine_host: Option<String>,
-    #[reload(daemon)]
+    #[reload(step)]
     pub server_config: ServerConfig,
     /// The daemon's listeners (`admin_config`): the client API's address and
     /// the admin API's Unix sockets. How the HTTP server responds is
@@ -330,9 +330,9 @@ pub struct Config {
     pub scheduler_config: SchedulerOptions,
     #[reload(fields)]
     pub speculative_config: SpeculativeConfig,
-    #[reload(daemon)]
+    #[reload(step)]
     pub migration_config: MigrationConfig,
-    #[reload(daemon)]
+    #[reload(step)]
     pub update_config: UpdateConfig,
     #[reload(fields)]
     pub device_config: DeviceConfig,
