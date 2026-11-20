@@ -1,17 +1,12 @@
-//! The video routes, the API's errors, and the request's identity and trace.
+//! The API's errors, the request's identity and trace, the job store of background requests
+//! and the body of a job's video download.
 //!
-//! The chat completion and model listing endpoints are handlers of the built-in package
-//! `openai` (`crate::api::handlers`). The video routes build their own router over the served
-//! model and the daemon's connections (`crate::http::state::AppState`): a request is
-//! deserialized into the strict schemas of `crate::api::protocol` (unknown fields are rejected),
-//! lowered through the deployment's processor and submitted, and the route writes the response
-//! from the request's events. Every failure the base responds itself is the error document of
-//! [`ApiError`].
+//! Every endpoint is a handler (`crate::api::handlers`), the OpenAI ones the built-in package
+//! `openai`'s. Every failure the base responds itself is the error document of [`ApiError`].
 
 pub mod error;
 pub mod run;
 pub mod video_jobs;
-pub mod videos;
 
 pub use error::{ApiError, Result};
 

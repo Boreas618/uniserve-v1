@@ -115,7 +115,7 @@ pub fn chat_request(
         body.to_string().into_bytes(),
     );
     processors
-        .accept(path, &http, vec!["model".to_owned()])
+        .accept(path, &http, vec!["model".to_owned()], Vec::new())
         .expect("the endpoint is called")
         .expect("the endpoint accepts the request")
         .accepted()

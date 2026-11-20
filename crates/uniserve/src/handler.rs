@@ -194,6 +194,54 @@ pub enum Output {
     },
     /// The request failed or was refused; nothing follows.
     Failed(Failure),
+    /// The record of a request the base keeps (a background request): when it is created,
+    /// retrieved, listed or cancelled.
+    Job(Box<Job>),
+    /// The request's media, `length` bytes of `content_type`, which the base writes as the
+    /// response's body after the bytes the handler responds with.
+    Media { content_type: String, length: u64 },
+}
+
+/// The record the base keeps of a background request, a video generation: what OpenAI's video
+/// object states of it. Timestamps are Unix seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    /// The served model's name.
+    pub model: String,
+    pub created_at: u64,
+    pub completed_at: Option<u64>,
+    /// Set with `completed_at`, to the base's retention after it.
+    pub expires_at: Option<u64>,
+    /// The duration of the frames generated, `num_frames` at `fps`, as a decimal string.
+    pub seconds: String,
+    pub num_frames: u32,
+    pub fps: u32,
+    /// The generated raster, `WxH` in pixels.
+    pub size: String,
+    pub status: JobStatus,
+    /// The phase of the model's pipeline the engine last reported, while the job runs.
+    pub phase: Option<String>,
+    /// Completed inference steps; `total_steps` once it completed.
+    pub completed_steps: u32,
+    pub total_steps: u32,
+    /// Seconds from its scheduling until it completed.
+    pub inference_time_s: Option<f64>,
+    /// Seconds each phase of its generation lasted, by phase.
+    pub stage_durations: Option<std::collections::BTreeMap<String, f64>>,
+    /// Why it failed, for a failed job.
+    pub error: Option<Failure>,
+}
+
+/// Where a job is: `queued` when it is created, `in_progress` from the engine's first report
+/// on, and `completed` or `failed` once it finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    InProgress,
+    Completed,
+    Failed,
 }
 
 /// One candidate token at a position and its log probability.
@@ -272,6 +320,13 @@ pub trait Processor {
 /// name of each LoRA adapter the workers hold.
 pub fn models() -> Vec<String> {
     crate::base::models()
+}
+
+/// What the base serves a video model with, as JSON: the model's video rules (`video`) and the
+/// retention of background requests (`video_jobs`: `max_retained_bytes`, `retention_seconds`);
+/// empty for a deployment whose model generates no video.
+pub fn capabilities() -> Vec<u8> {
+    crate::base::capabilities()
 }
 
 impl Messages {

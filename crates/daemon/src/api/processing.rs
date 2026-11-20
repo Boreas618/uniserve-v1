@@ -107,15 +107,21 @@ pub struct Processors {
 }
 
 /// What the base answers the calls a handler or a processor makes to it: the names the served
-/// model goes by, which the daemon states before each call.
+/// model goes by and what it serves a video model with, which the daemon states before each
+/// `accept`.
 #[derive(Default)]
 struct Host {
     models: Vec<String>,
+    capabilities: Vec<u8>,
 }
 
 impl uniserve::host::Host for Host {
     fn models(&mut self) -> Vec<String> {
         self.models.clone()
+    }
+
+    fn capabilities(&mut self) -> Vec<u8> {
+        self.capabilities.clone()
     }
 }
 
@@ -270,7 +276,8 @@ impl Processors {
     }
 
     /// What the handler covering `path` makes of `http`: a new request, or the whole response.
-    /// `models` are the names the served model goes by, which the handler may read.
+    /// `models` are the names the served model goes by and `capabilities` what it serves a video
+    /// model with (`uniserve::handler::capabilities`), which the handler may read.
     ///
     /// # Errors
     ///
@@ -280,12 +287,15 @@ impl Processors {
         path: &str,
         http: &uniserve::handler::http::Request,
         models: Vec<String>,
+        capabilities: Vec<u8>,
     ) -> Result<Result<uniserve::request::Request, uniserve::handler::http::Response>, Error> {
         let mut registry = service::lock(&self.registry);
         if let Some(module) = registry.module() {
             module.host_mut().models.clone_from(&models);
+            module.host_mut().capabilities.clone_from(&capabilities);
         }
         registry.host_mut().models = models;
+        registry.host_mut().capabilities = capabilities;
 
         registry
             .call(HANDLER, path, ACCEPT, &(http,))

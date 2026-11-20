@@ -988,6 +988,11 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
         },
     )?;
 
+    linker.func_wrap(M, "capabilities", |mut caller: Caller<'_, State<H>>| {
+        let document = caller.data_mut().host.capabilities();
+        give(&mut caller, &document)
+    })?;
+
     linker.func_wrap(M, "now", |mut caller: Caller<'_, State<H>>| {
         caller.data_mut().host.now()
     })?;
