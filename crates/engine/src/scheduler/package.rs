@@ -21,7 +21,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use proto::request::RequestId;
@@ -36,13 +35,17 @@ use uniserve::time::Instant as Moment;
 use crate::batch::Phase;
 use crate::package::{Next, Waiting};
 
-use super::{Request, RequestStatus, Scheduler, monotonic_nanos};
+use super::{Request, RequestStatus, Scheduler, monotonic_nanos, video};
 
 /// The interface a schedule is registered under, and the key the scheduler calls.
 const INTERFACE: &str = "Schedule";
 const KEY: &str = "schedule";
 
 /// The methods of `Schedule` in their declaration order (`uniserve::schedule`).
+/// The most answers a video request's `next` gives before it ends the request: the functions of
+/// a pipeline are few, and a model that names functions past this is defective.
+const MAX_FUNCTIONS: usize = 64;
+
 const PICK: u32 = 0;
 const PREEMPT: u32 = 1;
 
@@ -157,7 +160,7 @@ pub(crate) struct Schedule {
     fuel: u64,
     /// The checkpoint whose model each registry opens to ask `next` of; `None` for a scheduler
     /// that asks no model.
-    checkpoint: Option<PathBuf>,
+    checkpoint: Option<Arc<nn::Checkpoint>>,
     /// Whether the serving registry was made by [`Schedule::recover`] and has not completed a
     /// `pick` since: a fault of it then ends the scheduler.
     recovering: bool,
@@ -197,7 +200,7 @@ impl Schedule {
     ///
     /// The new registry's fault; the serving schedule is then untouched.
     pub(crate) fn switch(&mut self, module: Option<Module>) -> Result<(), Fault> {
-        let next = served(module, &self.records, self.fuel, self.checkpoint.as_deref())?;
+        let next = served(module, &self.records, self.fuel, self.checkpoint.as_ref())?;
         self.binding.prepare(next);
         self.binding.switch();
         self.recovering = false;
@@ -254,7 +257,7 @@ impl Schedule {
             Some(_) => self.restored = true,
             None => {
                 let module = self.binding.serving().module.clone();
-                let fresh = served(module, &self.records, self.fuel, self.checkpoint.as_deref())?;
+                let fresh = served(module, &self.records, self.fuel, self.checkpoint.as_ref())?;
                 *self.binding.serving_mut() = fresh;
             }
         }
@@ -262,14 +265,14 @@ impl Schedule {
         Ok(())
     }
 
-    /// Asks every registry from here on what a request computes next of the model the
-    /// checkpoint at `checkpoint` is opened as: the serving one now, and each a switch or a
+    /// Asks every registry from here on what a request computes next of the model `checkpoint`
+    /// is opened as: the serving one now, and each a switch or a
     /// recovery makes.
     ///
     /// # Errors
     ///
     /// The model does not open; the serving registry then asks none.
-    pub(crate) fn ask_model(&mut self, checkpoint: PathBuf) -> Result<(), Fault> {
+    pub(crate) fn ask_model(&mut self, checkpoint: Arc<nn::Checkpoint>) -> Result<(), Fault> {
         let module = self.binding.serving().module.clone();
         let model = opened(module.as_ref(), &checkpoint)?;
         self.binding.serving_mut().model = model;
@@ -333,10 +336,13 @@ impl Schedule {
     }
 }
 
-/// The model of `module` for the checkpoint at `checkpoint` as [`Next`] opens it, or the
+/// The model of `module` for `checkpoint` as [`Next`] opens it, or the
 /// built-in package's; `None` when neither registers one.
-fn opened(module: Option<&Module>, checkpoint: &Path) -> Result<Option<Next>, Fault> {
-    Next::open(module, checkpoint).map_err(|error| Fault::Model(error.to_string()))
+fn opened(
+    module: Option<&Module>,
+    checkpoint: &Arc<nn::Checkpoint>,
+) -> Result<Option<Next>, Fault> {
+    Next::open(module, Arc::clone(checkpoint)).map_err(|error| Fault::Model(error.to_string()))
 }
 
 /// The registry of the built-in package `arrival` and `module`, each side responded from
@@ -345,7 +351,7 @@ fn served(
     module: Option<Module>,
     records: &Records,
     fuel: u64,
-    checkpoint: Option<&Path>,
+    checkpoint: Option<&Arc<nn::Checkpoint>>,
 ) -> Result<Served, Fault> {
     let budget = registry::Budget {
         fuel,
@@ -733,16 +739,16 @@ impl Scheduler {
         *time = (*time * 3 + measured) / 4;
     }
 
-    /// Asks the model of the checkpoint at `checkpoint` what each request computes next, from the
-    /// next step on: the model the deployment's module registers for the checkpoint's
+    /// Asks the model of `checkpoint` (as the deployment's family reads it) what each request
+    /// computes next, from the next step on: the model the deployment's module registers for the checkpoint's
     /// architecture, or the built-in package's, which switches with the schedule's module.
     ///
     /// # Errors
     ///
     /// The model does not open on the scheduler's thread.
-    pub fn serve_model(&mut self, checkpoint: &Path) -> Result<(), super::Error> {
+    pub fn serve_model(&mut self, checkpoint: Arc<nn::Checkpoint>) -> Result<(), super::Error> {
         self.schedule
-            .ask_model(checkpoint.to_path_buf())
+            .ask_model(checkpoint)
             .map_err(super::Error::Schedule)
     }
 
@@ -789,8 +795,9 @@ impl Scheduler {
     /// Asks the model the scheduler serves what each request computes next, of every request that
     /// arrived or computed a step since it was last asked (`specs/design.md` §4.3 step 2): a
     /// request's `pending()` is what `next` says waits, within what the base can compute of it
-    /// this step, and a request `next` ends is finished as stopped. A scheduler that asks no model
-    /// leaves its requests unasked.
+    /// this step, and a request `next` ends is finished as stopped. A video request is asked
+    /// once for each function of its chain, which plans its calls ([`Scheduler::plan_videos`]).
+    /// A scheduler that asks no model leaves its requests unasked.
     ///
     /// # Errors
     ///
@@ -798,6 +805,7 @@ impl Scheduler {
     pub(super) fn ask_next(&mut self) -> Result<(), Fault> {
         let requests = &self.requests;
         self.next.retain(|id, _| requests.contains_key(id));
+        self.plan_videos()?;
 
         let unasked: Vec<RequestId> = self
             .running
@@ -846,6 +854,84 @@ impl Scheduler {
         for id in ended {
             let terminal = self.finished(id, proto::request::FinishReason::Stop, None);
             self.finish(id, terminal);
+        }
+        Ok(())
+    }
+
+    /// Asks the model what each video request that has no plan yet computes, function after
+    /// function (design §4.3 step 2): the model names the function the request computes next and
+    /// its calls, the base counts them given and asks again, until the model ends the request.
+    /// A video request's functions follow from its record alone, so the answers are its plan
+    /// ([`Request::plan`]): the calls of each phase the scheduler forms batches of, one batch per
+    /// named function. A scheduler that asks no model plans nothing.
+    ///
+    /// # Errors
+    ///
+    /// A `next` that fails, that names a function no phase computes, or that names functions
+    /// past [`MAX_FUNCTIONS`] answers.
+    fn plan_videos(&mut self) -> Result<(), Fault> {
+        let unplanned: Vec<RequestId> = self
+            .running
+            .iter()
+            .chain(self.waiting.iter())
+            .copied()
+            .filter(|id| {
+                self.requests.get(id).is_some_and(|request| {
+                    request.is_video()
+                        && request.plan.is_none()
+                        && request.status != RequestStatus::Finished
+                })
+            })
+            .collect();
+
+        for id in unplanned {
+            let Some(request) = self.requests.get(&id) else {
+                continue;
+            };
+            let units = request
+                .video()
+                .map_or(0, |video| video.sampling.video_units);
+            let prompt = request.video().map_or(0, |video| {
+                u32::try_from(video.prompt_token_ids.len()).unwrap_or(u32::MAX)
+            });
+
+            let mut plan = [0; Phase::COUNT];
+            for _ in 0..MAX_FUNCTIONS {
+                let (generated, extra) = video::plan_fields(&plan, units);
+                let waiting = Waiting {
+                    prompt,
+                    generated,
+                    uncomputed: 0,
+                    extra,
+                };
+                let Some(next) = self.schedule.next(waiting) else {
+                    return Ok(());
+                };
+                let Some(call) = next? else {
+                    break;
+                };
+                let phase = video::phase_of(call.name()).ok_or_else(|| {
+                    Fault::Model(format!(
+                        "the model's `next` names `{}`, which no phase of a video request \
+                         computes",
+                        call.name()
+                    ))
+                })?;
+                plan[phase.index()] = plan[phase.index()].saturating_add(call.tokens());
+            }
+            let calls: Vec<String> = video::FUNCTIONS
+                .iter()
+                .map(|(phase, function)| format!("{function}:{}", plan[phase.index()]))
+                .collect();
+            tracing::info!(
+                scheduler = self.index,
+                request = id.0,
+                calls = calls.join(","),
+                "the model planned a video request's functions"
+            );
+            if let Some(request) = self.requests.get_mut(&id) {
+                request.plan = Some(plan);
+            }
         }
         Ok(())
     }

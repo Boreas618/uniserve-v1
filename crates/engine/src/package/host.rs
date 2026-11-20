@@ -2632,6 +2632,27 @@ fn read_tensor(
     read_stored(&loader, tensor, pinned).map_err(|error| format!("loading `{name}`: {error}"))
 }
 
+/// The extents and element type of `checkpoint`'s tensor `name` as a read of it states them
+/// ([`read_tensor`]): of its own shards, or of a pipeline component's, the tensor named by its
+/// component (`transformer.proj_in.weight`); a weight-normalized one at its direction's extents,
+/// computed in FP32.
+fn extents(checkpoint: &nn::Checkpoint, name: &str) -> Option<(Vec<usize>, DType)> {
+    let of = |checkpoint: &nn::Checkpoint, name: &str| {
+        if let Some(stored) = checkpoint.tensor(name) {
+            return Some((stored.shape.dims().to_vec(), stored.dtype));
+        }
+        let (direction, gain) = weight_normalized(name);
+        checkpoint.tensor(&gain)?;
+        let direction = checkpoint.tensor(&direction)?;
+        Some((direction.shape.dims().to_vec(), DType::F32))
+    };
+
+    of(checkpoint, name).or_else(|| {
+        let (component, tensor) = name.split_once('.')?;
+        of(checkpoint.stage(component).ok()?, tensor)
+    })
+}
+
 /// Whether `checkpoint`'s own shards hold the tensor `name`, stored or weight-normalized.
 fn holds(checkpoint: &nn::Checkpoint, name: &str) -> bool {
     let (direction, gain) = weight_normalized(name);
@@ -3048,6 +3069,12 @@ impl ShapeHost {
                 let (shape, _) = self.shaped(*x)?;
                 one((shape.clone(), dtype(*code as u32)?))
             }
+            // Each time's embedding of `dim` FP32 features (`uniserve::ops::Sinusoidal`).
+            ("sinusoidal", [Read(times), Integer(dim), Output]) => {
+                let (shape, _) = self.shaped(*times)?;
+                let count = shape.iter().product();
+                one((vec![count, *dim as usize], DType::F32))
+            }
             (
                 "contiguous" | "to_device" | "affine" | "exp" | "silu" | "unary" | "clamp",
                 [Read(x), ..],
@@ -3230,12 +3257,8 @@ impl Host for ShapeHost {
         axis: u32,
         split: Split,
     ) -> Result<u32, String> {
-        let stored = self
-            .checkpoint
-            .tensor(name)
+        let (mut dims, dtype) = extents(&self.checkpoint, name)
             .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-        let mut dims = stored.shape.dims().to_vec();
-        let dtype = stored.dtype;
         if split.parts > 1 {
             let (_, selection) = shard(name, &dims, (axis, split))?;
             for (axis, runs) in selection {
@@ -3286,15 +3309,10 @@ impl Host for ShapeHost {
         parts: &[uniserve::base::Part],
     ) -> Result<u32, String> {
         let (shape, _) = concatenated(parts, |name| {
-            self.checkpoint
-                .tensor(name)
-                .map(|stored| stored.shape.dims().to_vec())
+            extents(&self.checkpoint, name).map(|(dims, _)| dims)
         })?;
         let (first, _) = parts.first().ok_or("a read of no parts")?;
-        let dtype = self
-            .checkpoint
-            .tensor(first)
-            .map(|stored| stored.dtype)
+        let (_, dtype) = extents(&self.checkpoint, first)
             .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
 
         Ok(self.adopt_read((shape, dtype), Some(selected_key(parts))))

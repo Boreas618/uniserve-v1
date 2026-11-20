@@ -282,6 +282,7 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
             .collect(),
         scheduled: [0; crate::batch::Phase::COUNT],
         completed: [0; crate::batch::Phase::COUNT],
+        plan: None,
         early: Vec::new(),
         blocks: vec![Blocks::default(); 2],
         queued: true,

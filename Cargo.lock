@@ -4217,6 +4217,7 @@ dependencies = [
  "qwen3-vl",
  "serde_json",
  "uniserve",
+ "uniserve-testing",
 ]
 
 [[package]]

@@ -486,7 +486,7 @@ impl Scheduler {
         let step = request.scheduled[Phase::Denoise.index()];
         let steps = request.placement[Phase::Denoise.index()]
             .and_then(|group| self.group(group))
-            .map_or(0, |group| group.capacity.denoise_steps);
+            .map_or(0, |group| request.denoise_steps(group));
         let (named, read) = request.results(phase, index, &self.groups);
 
         // A video call's row names no rank: every rank of the decoder group decodes the units of
@@ -1057,6 +1057,7 @@ mod tests {
             attachments: vec![(A, OwnerId(id), slot, true)],
             scheduled: [0; Phase::COUNT],
             completed: [0; Phase::COUNT],
+            plan: None,
             early: Vec::new(),
             blocks: Vec::new(),
             queued: false,

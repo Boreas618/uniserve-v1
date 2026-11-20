@@ -213,18 +213,21 @@ pub(crate) struct Waiting {
 }
 
 impl Next {
-    /// The model `module` registers for the architecture of the checkpoint at `checkpoint`, or the
-    /// built-in package's for it, opened over the checkpoint's extents; `None` when neither
-    /// registers a model for it.
+    /// The model `module` registers for the architecture of `checkpoint`, or the built-in
+    /// package's for it, opened over the checkpoint's extents; `None` when neither registers a
+    /// model for it. `checkpoint` is the checkpoint as the deployment's family reads it: a causal
+    /// model's shards, or a pipeline composed from its sources.
     ///
     /// # Errors
     ///
-    /// A checkpoint whose headers do not read, a module whose instance fails, or an `open` that
-    /// fails.
-    pub(crate) fn open(module: Option<&Module>, checkpoint: &Path) -> nn::Result<Option<Self>> {
-        let opened = Arc::new(nn::Checkpoint::open(checkpoint)?);
-        let architecture = architecture(&opened)?;
-        let host = || ShapeHost::new(Arc::clone(&opened));
+    /// A checkpoint that states no architecture, a module whose instance fails, or an `open`
+    /// that fails.
+    pub(crate) fn open(
+        module: Option<&Module>,
+        checkpoint: Arc<nn::Checkpoint>,
+    ) -> nn::Result<Option<Self>> {
+        let architecture = architecture(&checkpoint)?;
+        let host = || ShapeHost::new(Arc::clone(&checkpoint));
         let Some(mut instance) = Implementation::of(module, &architecture, host)? else {
             return Ok(None);
         };

@@ -1,7 +1,9 @@
 //! Profile runs of the model packages on the meta backend over the released checkpoints'
 //! headers: `packages/qwen3` (Qwen3-32B and Qwen3-30B-A3B), `packages/qwen36` with its vision
 //! tower (`packages/qwen3-vl`), the drafter of `packages/qwen36-mtp` (Qwen3.6-35B-A3B) and
-//! `packages/qwen4-exp` (Qwen3.8 Flash Next), each in every parallel shape it is served in.
+//! `packages/qwen4-exp` (Qwen3.8 Flash Next), each in every parallel shape it is served in; and the
+//! functions `packages/minimax-h3` names a video request (FastH3 8-step), opened over its
+//! pipeline's extents as a video scheduler opens it.
 //!
 //! A package is loaded as a rank loads a deployment's model: built for wasm32 from the root
 //! crate that registers it (`tests/deployments`), or linked into the base as a built-in package,
@@ -942,4 +944,77 @@ fn a_kernel_package_s_calls_name_the_modules_they_reach() {
         assert_eq!(words.len(), 2, "one module per call: {compilation}");
         compile::Key::parse(words[1]).unwrap_or_else(|_| panic!("a module key: {compilation}"));
     }
+}
+
+/// The eight-step FastH3 student (a DMD ladder of eight steps), which the MiniMax-H3 package
+/// serves.
+const FASTH3_8_STEP: Release = Release {
+    repository: "FastVideo/FastVideo-FastH3-8-Step-V2",
+    revision: "3da2ddfe1954d9cda4c05b643dc0f26007a655c5",
+};
+
+/// A video scheduler's model: the MiniMax-H3 package, opened over the pipeline its family
+/// composes from `release`'s sources, as a video deployment's scheduler opens it
+/// (`package::Next`), names a request's functions in turn with their calls, `steps` denoising
+/// steps among them, until it ends the request.
+fn video_functions(release: Release, steps: u32) {
+    let registry = nn::family::Registry::new(models::FAMILIES.iter().copied()).unwrap();
+    let source = release.snapshot();
+    let family = crate::process::family::resolve(&registry, &source).unwrap();
+    let nn::family::Model::Video(video) = family.model else {
+        panic!("{release} is no video pipeline");
+    };
+    let (checkpoint, _) = video
+        .open(&release.sources(), &Default::default())
+        .unwrap_or_else(|error| panic!("{release}: {error}"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/deployments/minimax-h3");
+    let deployment = proto::config::Package {
+        directory: root.to_string_lossy().into_owned(),
+        digest: String::new(),
+    };
+    let module = super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"));
+    let mut next = super::Next::open(Some(&module), Arc::new(checkpoint))
+        .unwrap_or_else(|error| panic!("{release}: {error}"))
+        .expect("the package registers the pipeline's model");
+
+    // A timeline of three media units, each function's calls counted given in turn.
+    let mut given: Vec<(String, u32)> = Vec::new();
+    let mut named = Vec::new();
+    while let Some(call) = {
+        let computed: Vec<String> = given
+            .iter()
+            .map(|(function, calls)| format!("{function}:{calls}"))
+            .collect();
+        let waiting = super::Waiting {
+            extra: std::collections::HashMap::from([
+                ("computed".to_owned(), computed.join(",")),
+                ("video_units".to_owned(), "3".to_owned()),
+            ]),
+            ..super::Waiting::default()
+        };
+        next.next(waiting).unwrap()
+    } {
+        assert!(named.len() < 8, "{release}: functions past {named:?}");
+        named.push((call.name().to_owned(), call.tokens()));
+        given.push((call.name().to_owned(), call.tokens()));
+    }
+
+    let expected = [
+        ("encode", 1),
+        ("condition", 1),
+        ("denoise", steps),
+        ("decode_audio", 1),
+        ("decode_video", 3),
+    ];
+    let expected: Vec<(String, u32)> = expected
+        .iter()
+        .map(|(function, calls)| ((*function).to_owned(), *calls))
+        .collect();
+    assert_eq!(named, expected, "{release}");
+}
+
+#[test]
+#[ignore = "reads the releases and builds tests/deployments/minimax-h3"]
+fn the_minimax_h3_package_names_a_video_request_s_functions() {
+    video_functions(FASTH3_8_STEP, 8);
 }
