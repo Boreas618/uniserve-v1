@@ -1,0 +1,86 @@
+# Property list of Registry (specs/core.md §6.2).
+
+[[property]]
+id = "R1"
+file = "RegistrySafety.tla"
+name = "Valid handle provenance and lifetime"
+kind = "safety"
+statement = """A call reaches an object only through a handle that was lent to that instance \
+for a call not yet returned, or is owned by that instance and not yet released."""
+formulas = ["R1_LentBound", "R1_ReachValid"]
+violated_by = ["NoEndCallClean", "DeriveOwned", "SkipHandleCheck"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/RegistryStep.tla"
+code_proof = "verus/handles.rs"
+configurations = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
+
+[[property]]
+id = "R2"
+file = "RegistrySafety.tla"
+name = "Exclusive and non-aliased write access"
+kind = "safety"
+statement = """An object is written only through a handle carrying Access::Write (never a \
+shared read-only object), at most one active call/instance holds a write handle to it at a \
+time, and no single call aliases a write handle."""
+formulas = ["R2_WriteAccess", "R2_NoAlias", "R2_ExclusiveWriter", "R2_SharedReadOnly"]
+violated_by = ["SkipAccessCheck", "SkipAliasCheck", "DoubleWriteLend", "DeriveEscalate"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/RegistryStep.tla"
+code_proof = "verus/handles.rs"
+configurations = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
+
+[[property]]
+id = "R3"
+file = "RegistrySafety.tla"
+name = "Single registry per step"
+kind = "safety"
+statement = "Every call within a step resolves in the same registry."
+formulas = ["R3_StepSingleRegistry"]
+violated_by = ["MidStepSwitch"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/RegistryStep.tla"
+configurations = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
+
+[[property]]
+id = "R4"
+file = "RegistrySafety.tla"
+name = "No calls reach removed implementations"
+kind = "safety"
+statement = "After a rollback or unregister, no call reaches the removed implementation."
+formulas = ["R4_NoRemovedCall"]
+violated_by = ["MidStepSwitch", "CallRemoved"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/RegistryStep.tla"
+configurations = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
+
+[[property]]
+id = "R5"
+file = "RegistrySafety.tla"
+name = "Unregister fallback preservation"
+kind = "safety"
+statement = """Any key that resolved before unregister still resolves afterward, unless the \
+removed registration covered nothing (no earlier registration at the same path and no \
+registration at a shorter ancestor path)."""
+formulas = ["R5_UnregisterFallback"]
+violated_by = ["UnregisterWipeAll"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/RegistryStep.tla"
+configurations = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
+
+[[property]]
+id = "Liveness"
+file = "RegistryLiveness.tla"
+name = "Call, step, and update finality"
+kind = "liveness"
+statement = """Under weak fairness of EndCall, strong fairness of EndStep, Commit/Rollback, \
+and Switch/AbortPrepare, and QuiescentCalls for multi-instance step boundaries, every call \
+returns, every step reaches a step boundary, and every prepare/trial finishes."""
+formulas = ["CallEnds", "StepEnds", "TrialDecides", "PrepareCompletes"]
+violated_by = []
+status = "checked"
+configurations = ["MC_LivenessHandles", "MC_LivenessHierarchy", "MC_LivenessCombined"]

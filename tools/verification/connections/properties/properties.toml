@@ -1,0 +1,46 @@
+# Property list of Connections (specs/core.md §6.2).
+
+[[property]]
+id = "C1"
+file = "ConnectionsSafety.tla"
+name = "Ordered exactly-once inbound delivery"
+kind = "safety+liveness"
+statement = """Every byte read on a connection is delivered to Handler::accept in order \
+at most once (safety: C1_InboundOrder), and under fairness every received byte on an open \
+connection is eventually delivered unless the connection closes (liveness: C1_Delivered)."""
+formulas = ["C1_InboundOrder", "C1_Delivered"]
+violated_by = ["SkipReadByte", "DuplicateConsume", "ResetRxOffOnLoss", "StaleAcceptCommit"]
+status = "proved_safety_checked_liveness"
+assumes = ["Design", "Sizes"]
+proof = "proof/ConnectionsStep.tla"
+configurations = ["MC_Stream", "MC_Recovery", "MC_MultiRecovery", "MC_LivenessStream"]
+
+[[property]]
+id = "C2"
+file = "ConnectionsSafety.tla"
+name = "Ordered outbound write or close"
+kind = "safety+liveness"
+statement = """Every byte returned by Handler::respond is written out on the socket in order \
+at most once (safety: C2_OutboundOrder), and under fairness every responded byte is eventually \
+written out or else the connection is closed (liveness: C2_WrittenOrClosed)."""
+formulas = ["C2_OutboundOrder", "C2_WrittenOrClosed"]
+violated_by = ["SkipWriteByte", "DuplicateWrite", "SilentWriteDrop", "ResetTxOffOnExec"]
+status = "proved_safety_checked_liveness"
+assumes = ["Design", "Sizes"]
+proof = "proof/ConnectionsStep.tla"
+configurations = ["MC_Stream", "MC_Recovery", "MC_MultiRecovery", "MC_LivenessStream"]
+
+[[property]]
+id = "C3"
+file = "ConnectionsSafety.tla"
+name = "Survival across daemon exec and engine loss"
+kind = "safety+liveness"
+statement = """Daemon exec and engine loss preserve all listeners, all open connections, \
+and all received/queued bytes and offsets (C3_ListenersKept, C3_Survival); under fairness \
+daemon exec finishes and a lost engine restarts (C3_ExecFinishes, C3_EngineRecovers)."""
+formulas = ["C3_ListenersKept", "C3_Survival", "C3_ExecFinishes", "C3_EngineRecovers"]
+violated_by = ["DropConnOnExec", "DropBufOnExec", "ResetTxOffOnExec", "DropBufOnLoss", "ResetRxOffOnLoss"]
+status = "proved_safety_checked_liveness"
+assumes = ["Design", "Sizes"]
+proof = "proof/ConnectionsStep.tla"
+configurations = ["MC_Stream", "MC_Recovery", "MC_MultiRecovery", "MC_LivenessStream"]
