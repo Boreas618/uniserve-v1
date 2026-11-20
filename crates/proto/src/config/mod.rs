@@ -363,13 +363,6 @@ pub struct SchedulerConfig {
     #[serde(skip)]
     #[reload(generation)]
     pub draft_tokens: usize,
-    /// The captured graph sizes the ranks state, in tokens, ascending and without duplicates:
-    /// `Room.graph_tiers`, the bound a scheduled batch must fit. Empty when they state none, and on a
-    /// reconfigure, which carries no graph buckets: a worker then runs its own captured buckets, or
-    /// eagerly, and the tier bound is honest but vacuous.
-    #[serde(skip)]
-    #[reload(generation)]
-    pub graph_tiers: Vec<u32>,
     /// The fuel (wasmtime's count of executed instructions) of each call into the deployment's
     /// schedule (`specs/design.md` §4.4); a call that runs past it is the package's fault.
     #[reload(generation)]
@@ -440,7 +433,6 @@ impl Default for SchedulerConfig {
             max_num_batched_tokens: DEFAULT_MAX_NUM_BATCHED_TOKENS,
             max_running_requests: DEFAULT_MAX_RUNNING_REQUESTS,
             draft_tokens: 0,
-            graph_tiers: Vec::new(),
             schedule_fuel: DEFAULT_SCHEDULE_FUEL,
             starvation_timeout: DEFAULT_STARVATION_TIMEOUT,
             prefetch_min_tokens: DEFAULT_PREFETCH_MIN_TOKENS,
@@ -456,18 +448,12 @@ impl Default for SchedulerConfig {
 
 impl SchedulerConfig {
     /// The limits of a scheduler of `engine` whose ranks' captured buckets bound a step to
-    /// `max_batch` calls and `max_num_batched_tokens` tokens, `graph_tiers` being the buckets'
-    /// sizes in tokens, ascending (§4.4, §4.5).
+    /// `max_batch` calls and `max_num_batched_tokens` tokens (§4.4, §4.5).
     ///
     /// The rest is the configuration's: its running requests, its waiting queue and the prefill
     /// chunk it states (the policy package's own when it states none), the drafter's tokens, the
     /// KV cache's copy timeouts and the workers' report period.
-    pub fn of(
-        engine: &EngineConfig,
-        max_batch: usize,
-        max_num_batched_tokens: usize,
-        graph_tiers: Vec<u32>,
-    ) -> Self {
+    pub fn of(engine: &EngineConfig, max_batch: usize, max_num_batched_tokens: usize) -> Self {
         Self {
             max_queued_requests: engine.scheduler.max_queued_requests,
             chunked_prefill_size: engine.scheduler.chunked_prefill_size,
@@ -475,7 +461,6 @@ impl SchedulerConfig {
             max_num_batched_tokens,
             max_running_requests: engine.max_running_requests.get(),
             draft_tokens: engine.speculative.num_draft_tokens as usize,
-            graph_tiers,
             schedule_fuel: engine.scheduler.schedule_fuel,
             starvation_timeout: engine.scheduler.starvation_timeout,
             prefetch_min_tokens: engine.scheduler.prefetch_min_tokens,

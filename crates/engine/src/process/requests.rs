@@ -696,7 +696,6 @@ mod tests {
             config,
             config.scheduler.max_batch.get(),
             step_budget(config, &ceilings),
-            Vec::new(),
         );
         main.engine = Some(Engine {
             schedulers: vec![SchedulerThread {
