@@ -2662,4 +2662,54 @@ mod tests {
         );
         assert_eq!(progress(&request, Phase::Prefill), None);
     }
+
+    /// A split video layout whose text encoder group precedes its denoiser group exposes only the
+    /// denoiser group to the schedule (preventing `unserved` faults on auxiliary groups) and
+    /// attributes running requests placed across both groups to their denoiser group.
+    #[test]
+    fn split_video_groups_schedule_on_denoiser_only() {
+        let (mut scheduler, _, _) = two_processes();
+        // Put TextEncode alone on group 0 (A) and Denoise on group 1 (B), matching
+        // `fasth3-ulysses4x2-two-host` where `text-*` precedes `flow-*`.
+        scheduler.groups[0].capacity.phases = 1 << Phase::TextEncode.index();
+        scheduler.groups[1].capacity.phases = (1 << Phase::Denoise.index())
+            | (1 << Phase::VideoDecode.index())
+            | (1 << Phase::AudioDecode.index())
+            | (1 << Phase::LatentPrepare.index())
+            | (1 << Phase::VideoEncode.index())
+            | (1 << Phase::AudioEncode.index())
+            | (1 << Phase::Mux.index());
+
+        // A running request placed on group 0 for TextEncode and group 1 for Denoise.
+        let mut running_req = request(video(1, 40, Vec::new()), &on(B));
+        running_req.id = RequestId(1);
+        running_req.placement[Phase::TextEncode.index()] = Some(A);
+        running_req.status = RequestStatus::Running;
+        running_req.queued = false;
+        scheduler.requests.insert(RequestId(1), running_req);
+        scheduler.running.push(RequestId(1));
+
+        // Multiple waiting video requests that Arrival rotates across every group it sees.
+        for id in 2u64..=5 {
+            let mut waiting_req = request(video(1, 40, Vec::new()), &[]);
+            waiting_req.id = RequestId(id);
+            waiting_req.status = RequestStatus::Waiting;
+            waiting_req.queued = true;
+            scheduler.requests.insert(RequestId(id), waiting_req);
+            scheduler.waiting.push_back(RequestId(id));
+        }
+
+        let (queue, _, _) = scheduler.queue();
+        assert_eq!(queue.groups().len(), 1);
+        assert_eq!(queue.groups()[0].running().count(), 1);
+
+        let work = scheduler.pick().unwrap();
+        let admitted: Vec<(RequestId, usize)> = work
+            .iter()
+            .filter(|entry| entry.request != RequestId(1))
+            .map(|entry| (entry.request, entry.group))
+            .collect();
+        assert_eq!(admitted.len(), 4);
+        assert!(admitted.iter().all(|&(_, group)| group == 1));
+    }
 }
