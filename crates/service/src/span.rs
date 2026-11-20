@@ -312,8 +312,14 @@ impl Ring {
         let head = self.head.load(Ordering::Relaxed);
         let slot = 2 * (head % self.capacity() as u64) as usize;
 
-        self.slots[slot].store(record.time, Ordering::Relaxed);
-        self.slots[slot + 1].store(record.word(), Ordering::Relaxed);
+        // Each word is stored with release ordering, after the head that names the record in
+        // progress (`head`, stored by the previous write): a reader that loads either word of
+        // this record has, past its acquire fence, a head of at least `head`, so it leaves out
+        // the record this write overwrites ([`Self::read`]). With relaxed stores the words could
+        // become visible before that head (on a weakly ordered processor such as an Arm one),
+        // and the reader would keep a slot this write had torn.
+        self.slots[slot].store(record.time, Ordering::Release);
+        self.slots[slot + 1].store(record.word(), Ordering::Release);
         // Publishes the slot's words with the record.
         self.head.store(head + 1, Ordering::Release);
     }
@@ -335,7 +341,9 @@ impl Ring {
         }
 
         // The writer at head `now` may be writing record `now`, which overwrites record
-        // `now - capacity`; every record below that one was overwritten before it.
+        // `now - capacity`; every record below that one was overwritten before it. The fence
+        // pairs with the release stores of the slots' words ([`Self::write`]): a word copied
+        // above from a later write makes this load see that write's head.
         std::sync::atomic::fence(Ordering::Acquire);
         let now = self.head.load(Ordering::Relaxed);
         let kept = (now + 1).saturating_sub(capacity);
