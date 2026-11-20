@@ -245,10 +245,11 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
             "[[package.metadata.uniserve.worker_groups]]",
             f'id = "model-{i}"',
             f'ranks = ["{g["ranks"]}"]',
+            "queue_depth = 2",
         ]
+        lines += ["", "[package.metadata.uniserve.worker_groups.blocks.model]"]
         if g["tp"] > 1:
             lines.append(f"tensor_parallel_size = {g['tp']}")
-        lines += ["", "[package.metadata.uniserve.worker_groups.blocks.model]"]
     lines += ["", "[workspace]", ""]
     return "\n".join(lines)
 

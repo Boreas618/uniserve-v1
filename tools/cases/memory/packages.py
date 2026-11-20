@@ -127,6 +127,7 @@ def cargo_toml(
             "[[package.metadata.uniserve.worker_groups]]",
             f'id = "model-{i}"',
             f'ranks = ["{ranks}"]',
+            "queue_depth = 2",
             "",
             "[package.metadata.uniserve.worker_groups.blocks.model]",
         ]

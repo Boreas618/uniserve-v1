@@ -65,15 +65,51 @@ def cargo_toml(name: str, c: dict) -> str:
         "[[package.metadata.uniserve.worker_groups]]",
         'id = "model"',
         f'ranks = ["{c["ranks"]}"]',
+        "queue_depth = 2",
     ]
+    lines += ["", "[package.metadata.uniserve.worker_groups.blocks.model]"]
     if c["tp"] > 1:
         lines.append(f"tensor_parallel_size = {c['tp']}")
-    lines += ["", "[package.metadata.uniserve.worker_groups.blocks.model]"]
     lines += ["", "[workspace]", ""]
     return "\n".join(lines)
 
 
+# Engine (c)'s deployment (tests/deployments/deepseek-v41) with the latency
+# probes attached: each kernel's device time, the queue's length and the
+# requests' latencies, which locate where its step's time goes.
+PROBED = """# Case 4's engine (c) with the latency probes (../../packages.py).
+[package]
+name = "deepseek-v41-flash"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+deepseek-v41 = { path = "ROOT/packages/deepseek-v41" }
+latency = { path = "ROOT/packages/latency" }
+uniserve = { path = "ROOT/crates/uniserve" }
+
+"""
+
+
+def probed() -> None:
+    """Writes packages/dsv41-probes from the tree's engine (c) deployment."""
+    source = HERE.parents[2] / "tests" / "deployments" / "deepseek-v41"
+    toml = (source / "Cargo.toml").read_text()
+    options = toml[toml.index("[package.metadata.uniserve]") :]
+    directory = PACKAGES / "dsv41-probes"
+    if directory.exists():
+        shutil.rmtree(directory)
+    (directory / "src").mkdir(parents=True)
+    head = PROBED.replace("ROOT", ROOT)
+    (directory / "Cargo.toml").write_text(head + options + "\n[workspace]\n")
+    main = (source / "src" / "main.rs").read_text()
+    main = main.replace("fn main() {", "fn main() {\n    latency::register();")
+    (directory / "src" / "main.rs").write_text(main)
+
+
 def main() -> None:
+    probed()
     for name, configuration in CONFIGURATIONS.items():
         directory = PACKAGES / name
         if directory.exists():
