@@ -69,7 +69,9 @@ fn step_and_check(
     input: Input,
     init_listeners: &BTreeSet<ListenerId>,
     conns: &[ConnId],
+    obs_read: &mut BTreeMap<ConnId, Vec<u8>>,
     obs_delivered: &mut BTreeMap<ConnId, Vec<u8>>,
+    obs_responded: &mut BTreeMap<ConnId, Vec<u8>>,
     obs_written: &mut BTreeMap<ConnId, Vec<u8>>,
 ) -> Vec<Output> {
     let pre_execing = m.execing();
@@ -77,8 +79,32 @@ fn step_and_check(
     let pre_listeners = m.listeners();
     let pre_conns = snap_conns(m, conns);
 
+    let read_rec = match &input {
+        Input::Read { connection, bytes } => Some((*connection, bytes.clone())),
+        _ => None,
+    };
+    let resp_rec = match &input {
+        Input::Respond {
+            connection, bytes, ..
+        } => Some((*connection, bytes.clone())),
+        _ => None,
+    };
+
     m.take(input);
     let outs = drain(m);
+    let refused = outs.iter().any(|o| matches!(o, Output::Fault(_)));
+
+    if !refused {
+        if let Some((cid, bytes)) = read_rec {
+            obs_read.entry(cid).or_default().extend_from_slice(&bytes);
+        }
+        if let Some((cid, bytes)) = resp_rec {
+            obs_responded
+                .entry(cid)
+                .or_default()
+                .extend_from_slice(&bytes);
+        }
+    }
 
     for out in &outs {
         match out {
@@ -108,7 +134,7 @@ fn step_and_check(
     }
 
     // C3_Survival (SurvivalAction): exec and engine loss/restart preserve listeners,
-    // connection states, and rx/tx buffers & offsets; rx_buf and tx_buf never shrink.
+    // connection states, and live unread/pending buffers & offsets.
     let recovery_edge = m.execing() != pre_execing || m.engine_alive() != pre_alive;
     if recovery_edge && m.listeners() != pre_listeners {
         fail("C3_Survival", "listeners changed across exec/engine-loss edge");
@@ -116,12 +142,6 @@ fn step_and_check(
     for (cid, pre) in &pre_conns {
         let rx_now = m.rx_buf(*cid);
         let tx_now = m.tx_buf(*cid);
-        if !rx_now.starts_with(&pre.rx_buf) {
-            fail("C3_Survival", "rx_buf shrank or mutated existing prefix");
-        }
-        if !tx_now.starts_with(&pre.tx_buf) {
-            fail("C3_Survival", "tx_buf shrank or mutated existing prefix");
-        }
         if recovery_edge {
             if m.state(*cid) != pre.state {
                 fail("C3_Survival", "connection state changed across exec/engine-loss");
@@ -141,35 +161,39 @@ fn step_and_check(
         }
     }
 
-    // C1_InboundOrder: rx_off <= rx_buf.len() and obs_delivered == rx_buf[..rx_off].
+    // C1_InboundOrder: for open connections, obs_delivered.len() == rx_off and
+    // obs_delivered ++ rx_buf == obs_read.
     for &cid in conns {
-        let rx_buf = m.rx_buf(cid);
-        let rx_off = m.rx_off(cid);
-        if rx_off > rx_buf.len() {
-            fail("C1_InboundOrder", "rx_off exceeded rx_buf.len()");
-        }
-        let del = obs_delivered.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
-        if del.len() != rx_off || del != &rx_buf[..rx_off] {
-            fail(
-                "C1_InboundOrder",
-                "observed delivered stream diverged from rx_buf[..rx_off]",
-            );
+        if m.state(cid) == ConnState::Open {
+            let rx_off = m.rx_off(cid);
+            let del = obs_delivered.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+            let read = obs_read.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+            let mut full = del.to_vec();
+            full.extend_from_slice(m.rx_buf(cid));
+            if del.len() != rx_off || full != read {
+                fail(
+                    "C1_InboundOrder",
+                    "observed delivered stream diverged from rx_off / read stream",
+                );
+            }
         }
     }
 
-    // C2_OutboundOrder: tx_off <= tx_buf.len() and obs_written == tx_buf[..tx_off].
+    // C2_OutboundOrder: for open connections, obs_written.len() == tx_off and
+    // obs_written ++ tx_buf == obs_responded.
     for &cid in conns {
-        let tx_buf = m.tx_buf(cid);
-        let tx_off = m.tx_off(cid);
-        if tx_off > tx_buf.len() {
-            fail("C2_OutboundOrder", "tx_off exceeded tx_buf.len()");
-        }
-        let wr = obs_written.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
-        if wr.len() != tx_off || wr != &tx_buf[..tx_off] {
-            fail(
-                "C2_OutboundOrder",
-                "observed written stream diverged from tx_buf[..tx_off]",
-            );
+        if m.state(cid) == ConnState::Open {
+            let tx_off = m.tx_off(cid);
+            let wr = obs_written.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+            let resp = obs_responded.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+            let mut full = wr.to_vec();
+            full.extend_from_slice(m.tx_buf(cid));
+            if wr.len() != tx_off || full != resp {
+                fail(
+                    "C2_OutboundOrder",
+                    "observed written stream diverged from tx_off / responded stream",
+                );
+            }
         }
     }
 
@@ -184,7 +208,9 @@ fn main() {
     let init_listeners = BTreeSet::from([1u32, 2u32]);
     let conns = [1u64, 2u64];
     let mut m = Connections::new(init_listeners.iter().copied());
+    let mut obs_read: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_delivered: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
+    let mut obs_responded: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
 
     // Accept conn 1 and dial conn 2.
@@ -196,7 +222,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -207,7 +235,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
 
@@ -220,7 +250,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -231,7 +263,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -242,7 +276,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -253,7 +289,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -265,7 +303,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
 
@@ -279,7 +319,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -290,7 +332,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
 
@@ -301,7 +345,9 @@ fn main() {
         Input::DaemonExecStart,
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -309,7 +355,9 @@ fn main() {
         Input::DaemonExecFinish,
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
 
@@ -323,7 +371,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -331,7 +381,9 @@ fn main() {
         Input::LoseEngine,
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -339,7 +391,9 @@ fn main() {
         Input::RestartEngine,
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
 
@@ -353,7 +407,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     let rx_off_before_stale = m.rx_off(1);
@@ -366,7 +422,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     if !matches!(
@@ -394,7 +452,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
 
@@ -409,7 +469,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     let we_outs = step_and_check(
@@ -417,7 +479,9 @@ fn main() {
         Input::WriteError { connection: 2 },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     if we_outs != vec![Output::Close { connection: 2 }] || m.state(2) != ConnState::Closed {
@@ -436,7 +500,9 @@ fn main() {
         },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
     step_and_check(
@@ -444,7 +510,9 @@ fn main() {
         Input::Close { connection: 1 },
         &init_listeners,
         &conns,
+        &mut obs_read,
         &mut obs_delivered,
+        &mut obs_responded,
         &mut obs_written,
     );
 }
@@ -477,8 +545,9 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             mutations=(
                 shared_rust_hazards.Mutation(
                     rel_path="crates/core/src/connections.rs",
-                    old="        entry.1.rx_off = flight.off + consumed;",
-                    new="        let _ = consumed;",
+                    old="""        let chunk = take_prefix(&mut entry.1.rx_buf, consumed);
+        entry.1.rx_off = flight.off + consumed;""",
+                    new="""        let chunk = clone_bytes(vstd::slice::slice_subrange(entry.1.rx_buf.as_slice(), 0, consumed));""",
                 ),
             ),
         ),
@@ -503,8 +572,9 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             mutations=(
                 shared_rust_hazards.Mutation(
                     rel_path="crates/core/src/connections.rs",
-                    old="        entry.1.tx_off = offset + count;",
-                    new="        let _ = count;",
+                    old="""        let chunk = take_prefix(&mut entry.1.tx_buf, count);
+        entry.1.tx_off = offset + count;""",
+                    new="""        let chunk = clone_bytes(vstd::slice::slice_subrange(entry.1.tx_buf.as_slice(), 0, count));""",
                 ),
             ),
         ),
@@ -514,19 +584,30 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             mutations=(
                 shared_rust_hazards.Mutation(
                     rel_path="crates/core/src/connections.rs",
-                    old="""        // C2: never silently drop unwritten outbound bytes; close the connection instead.
-        let ghost old_rec = self.connections@[c_idx as int].1;
-        let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
-        entry.1.state = ConnState::Closed;
-        let ghost new_rec = entry.1;
-        self.connections.set(c_idx, entry);
+                    old="""        // C2: never silently drop unwritten outbound bytes; close and evict the connection instead.
+        proof {
+            self.lemma_inv_conn_at(c_idx as int);
+        }
+        let ghost old_del = self.ghost_rx_delivered@[connection];
+        let ghost old_wr = self.ghost_tx_written@[connection];
+        let (_, _old_rec) = conn_remove_at(&mut self.connections, c_idx);
+        let ghost closed_hist = GhostClosedRecord {
+            rx_buf: old_del + _old_rec.rx_buf@,
+            rx_off: _old_rec.rx_off,
+            tx_buf: old_wr + _old_rec.tx_buf@,
+            tx_off: _old_rec.tx_off,
+        };
+        range_insert(&mut self.closed_ranges, connection);
+        self.ghost_rx_delivered = Ghost(self.ghost_rx_delivered@.remove(connection));
+        self.ghost_tx_written = Ghost(self.ghost_tx_written@.remove(connection));
+        self.ghost_closed = Ghost(self.ghost_closed@.insert(connection, closed_hist));
         flight_remove(&mut self.accept_flight, connection);
         self.outputs.push_back(Output::Close { connection });""",
-                    new="""        // C2: mutated (SilentWriteDrop) — silently advance tx_off instead of closing.
-        let ghost old_rec = self.connections@[c_idx as int].1;
+                    new="""        // C2: mutated (SilentWriteDrop) — silently drop pending tx_buf and advance tx_off instead of closing.
         let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
-        entry.1.tx_off = entry.1.tx_buf.len();
-        let ghost new_rec = entry.1;
+        let dropped = entry.1.tx_buf.len();
+        entry.1.tx_buf.clear();
+        entry.1.tx_off = entry.1.tx_off + dropped;
         self.connections.set(c_idx, entry);
         let _ = connection;""",
                 ),
@@ -541,15 +622,12 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
                     old="""        // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
         self.execing = true;
         self.exec_count = self.exec_count.saturating_add(1);""",
-                    new="""        // C3: mutated (DropConnOnExec) — close open connections on daemon exec.
+                    new="""        // C3: mutated (DropConnOnExec) — evict open connections on daemon exec.
         self.execing = true;
         self.exec_count = self.exec_count.saturating_add(1);
-        let mut i: usize = 0;
-        while i < self.connections.len() {
-            if matches!(self.connections[i].1.state, ConnState::Open) {
-                self.connections[i].1.state = ConnState::Closed;
-            }
-            i += 1;
+        while !self.connections.is_empty() {
+            let (cid, _) = self.connections.remove(0);
+            range_insert(&mut self.closed_ranges, cid);
         }""",
                 ),
             ),
@@ -658,10 +736,6 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             self.fault(ConnectionFault::ConnectionNotOpen(connection));
             return;
         };
-        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
-            return;
-        }
         let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {""",
                     new="""        if false && generation != self.engine_gen {
             self.fault(ConnectionFault::StaleGeneration {
@@ -675,10 +749,6 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             self.fault(ConnectionFault::ConnectionNotOpen(connection));
             return;
         };
-        if !matches!(self.connections[c_idx].1.state, ConnState::Open) {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
-            return;
-        }
         let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {""",
                 ),
             ),

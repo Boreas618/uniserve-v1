@@ -1282,6 +1282,9 @@ fn export_registry_traces() {
 struct ConnectionsDriver {
     conns: Vec<ConnId>,
     machine: Connections,
+    obs_delivered: BTreeMap<ConnId, Vec<u8>>,
+    obs_written: BTreeMap<ConnId, Vec<u8>>,
+    closed_final: BTreeMap<ConnId, (Vec<u8>, usize, Vec<u8>, usize)>,
     lines: Vec<Json>,
     seq: usize,
 }
@@ -1292,6 +1295,9 @@ impl ConnectionsDriver {
         let mut drv = Self {
             conns: conns.clone(),
             machine,
+            obs_delivered: BTreeMap::new(),
+            obs_written: BTreeMap::new(),
+            closed_final: BTreeMap::new(),
             lines: Vec::new(),
             seq: 0,
         };
@@ -1332,16 +1338,37 @@ impl ConnectionsDriver {
 
         for &c in &self.conns {
             let k = c.to_string();
-            let st_s = match self.machine.state(c) {
+            let st = self.machine.state(c);
+            let st_s = match st {
                 ConnState::Unused => "unused",
                 ConnState::Open => "open",
                 ConnState::Closed => "closed",
             };
             cstate.push((k.clone(), Json::str(st_s)));
-            rx_buf.push((k.clone(), bytes_arr(self.machine.rx_buf(c))));
-            rx_off.push((k.clone(), Json::usize(self.machine.rx_off(c))));
-            tx_buf.push((k.clone(), bytes_arr(self.machine.tx_buf(c))));
-            tx_off.push((k.clone(), Json::usize(self.machine.tx_off(c))));
+            let del = self.obs_delivered.get(&c).map(Vec::as_slice).unwrap_or(&[]);
+            let wr = self.obs_written.get(&c).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some((final_rx, final_rx_off, final_tx, final_tx_off)) =
+                self.closed_final.get(&c)
+            {
+                assert_eq!(st, ConnState::Closed);
+                assert!(self.machine.unread(c).is_empty());
+                assert!(self.machine.pending_write(c).is_empty());
+                assert_eq!(self.machine.rx_off(c), 0);
+                assert_eq!(self.machine.tx_off(c), 0);
+                rx_buf.push((k.clone(), bytes_arr(final_rx)));
+                rx_off.push((k.clone(), Json::usize(*final_rx_off)));
+                tx_buf.push((k.clone(), bytes_arr(final_tx)));
+                tx_off.push((k.clone(), Json::usize(*final_tx_off)));
+            } else {
+                let mut rx_hist = del.to_vec();
+                rx_hist.extend_from_slice(self.machine.unread(c));
+                let mut tx_hist = wr.to_vec();
+                tx_hist.extend_from_slice(self.machine.pending_write(c));
+                rx_buf.push((k.clone(), bytes_arr(&rx_hist)));
+                rx_off.push((k.clone(), Json::usize(self.machine.rx_off(c))));
+                tx_buf.push((k.clone(), bytes_arr(&tx_hist)));
+                tx_off.push((k.clone(), Json::usize(self.machine.tx_off(c))));
+            }
             let fl = match self.machine.accept_flight(c) {
                 None => Json::Null,
                 Some(f) => Json::obj(vec![
@@ -1351,8 +1378,8 @@ impl ConnectionsDriver {
                 ]),
             };
             accept_flight.push((k.clone(), fl));
-            delivered.push((k.clone(), bytes_arr(self.machine.delivered(c))));
-            written.push((k, bytes_arr(self.machine.written(c))));
+            delivered.push((k.clone(), bytes_arr(del)));
+            written.push((k, bytes_arr(wr)));
         }
 
         Json::obj(vec![
@@ -1388,6 +1415,28 @@ impl ConnectionsDriver {
                 self.machine.accept_flight(*connection).map_or(0, |f| f.len)
             }
             _ => 0,
+        };
+        let closing_snap = match &input {
+            ConnInput::Close { connection } | ConnInput::WriteError { connection }
+                if self.machine.state(*connection) == ConnState::Open =>
+            {
+                let mut rx_hist = self
+                    .obs_delivered
+                    .get(connection)
+                    .cloned()
+                    .unwrap_or_default();
+                rx_hist.extend_from_slice(self.machine.unread(*connection));
+                let mut tx_hist = self.obs_written.get(connection).cloned().unwrap_or_default();
+                tx_hist.extend_from_slice(self.machine.pending_write(*connection));
+                Some((
+                    *connection,
+                    rx_hist,
+                    self.machine.rx_off(*connection),
+                    tx_hist,
+                    self.machine.tx_off(*connection),
+                ))
+            }
+            _ => None,
         };
         let (action, args) = match &input {
             ConnInput::Accept {
@@ -1481,6 +1530,35 @@ impl ConnectionsDriver {
         let outputs = drain(&mut self.machine);
         assert!(self.machine.invariants_hold());
         let refused = outputs.iter().any(|o| matches!(o, ConnOutput::Fault(_)));
+        for out in &outputs {
+            match out {
+                ConnOutput::Delivered {
+                    connection,
+                    offset,
+                    bytes,
+                } => {
+                    let entry = self.obs_delivered.entry(*connection).or_default();
+                    assert_eq!(*offset, entry.len());
+                    entry.extend_from_slice(bytes);
+                }
+                ConnOutput::Flushed {
+                    connection,
+                    offset,
+                    bytes,
+                } => {
+                    let entry = self.obs_written.entry(*connection).or_default();
+                    assert_eq!(*offset, entry.len());
+                    entry.extend_from_slice(bytes);
+                }
+                _ => {}
+            }
+        }
+        if !refused
+            && let Some((cid, rx_hist, rx_off, tx_hist, tx_off)) = closing_snap
+        {
+            self.closed_final
+                .insert(cid, (rx_hist, rx_off, tx_hist, tx_off));
+        }
         self.seq += 1;
         let state = self.snapshot_state();
         self.lines.push(Json::obj(vec![

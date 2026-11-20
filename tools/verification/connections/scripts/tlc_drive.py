@@ -91,32 +91,40 @@ fn assert_state_matches_tla(
         let exp_rx_buf = parse_bytes(st.get("rxBuf").tla_fn_get(c_str).as_arr(), byte_ids);
         let exp_rx_off = st.get("rxOff").tla_fn_get(c_str).as_usize();
         let exp_delivered = parse_bytes(st.get("delivered").tla_fn_get(c_str).as_arr(), byte_ids);
-        assert_eq!(m.rx_buf(cid), exp_rx_buf.as_slice(), "{ctx}: rx_buf[{c_str}]");
-        assert_eq!(m.rx_off(cid), exp_rx_off, "{ctx}: rx_off[{c_str}]");
-        assert_eq!(m.delivered(cid), exp_delivered.as_slice(), "{ctx}: delivered[{c_str}]");
         assert_eq!(
             obs_delivered.get(&cid).map(Vec::as_slice).unwrap_or(&[]),
             exp_delivered.as_slice(),
             "{ctx}: observed Output::Delivered stream[{c_str}]"
         );
-        assert_eq!(m.unread(cid), &exp_rx_buf[exp_rx_off..], "{ctx}: unread[{c_str}]");
 
         let exp_tx_buf = parse_bytes(st.get("txBuf").tla_fn_get(c_str).as_arr(), byte_ids);
         let exp_tx_off = st.get("txOff").tla_fn_get(c_str).as_usize();
         let exp_written = parse_bytes(st.get("written").tla_fn_get(c_str).as_arr(), byte_ids);
-        assert_eq!(m.tx_buf(cid), exp_tx_buf.as_slice(), "{ctx}: tx_buf[{c_str}]");
-        assert_eq!(m.tx_off(cid), exp_tx_off, "{ctx}: tx_off[{c_str}]");
-        assert_eq!(m.written(cid), exp_written.as_slice(), "{ctx}: written[{c_str}]");
         assert_eq!(
             obs_written.get(&cid).map(Vec::as_slice).unwrap_or(&[]),
             exp_written.as_slice(),
             "{ctx}: observed Output::Flushed stream[{c_str}]"
         );
-        assert_eq!(
-            m.pending_write(cid),
-            &exp_tx_buf[exp_tx_off..],
-            "{ctx}: pending_write[{c_str}]"
-        );
+
+        if exp_state == ConnState::Open {
+            assert_eq!(m.rx_off(cid), exp_rx_off, "{ctx}: rx_off[{c_str}]");
+            assert_eq!(m.rx_buf(cid), &exp_rx_buf[exp_rx_off..], "{ctx}: rx_buf[{c_str}]");
+            assert_eq!(m.unread(cid), &exp_rx_buf[exp_rx_off..], "{ctx}: unread[{c_str}]");
+            assert_eq!(m.tx_off(cid), exp_tx_off, "{ctx}: tx_off[{c_str}]");
+            assert_eq!(m.tx_buf(cid), &exp_tx_buf[exp_tx_off..], "{ctx}: tx_buf[{c_str}]");
+            assert_eq!(
+                m.pending_write(cid),
+                &exp_tx_buf[exp_tx_off..],
+                "{ctx}: pending_write[{c_str}]"
+            );
+        } else {
+            assert_eq!(m.rx_off(cid), 0, "{ctx}: evicted rx_off[{c_str}]");
+            assert!(m.rx_buf(cid).is_empty(), "{ctx}: evicted rx_buf[{c_str}]");
+            assert!(m.unread(cid).is_empty(), "{ctx}: evicted unread[{c_str}]");
+            assert_eq!(m.tx_off(cid), 0, "{ctx}: evicted tx_off[{c_str}]");
+            assert!(m.tx_buf(cid).is_empty(), "{ctx}: evicted tx_buf[{c_str}]");
+            assert!(m.pending_write(cid).is_empty(), "{ctx}: evicted pending_write[{c_str}]");
+        }
 
         let fl_v = st.get("acceptFlight").tla_fn_get(c_str);
         let exp_flight = if fl_v.get("active").as_bool() {
@@ -132,6 +140,7 @@ fn assert_state_matches_tla(
     }
     exp_open.sort();
     assert_eq!(m.open_connections(), exp_open, "{ctx}: open_connections");
+    assert_eq!(m.live_count(), exp_open.len(), "{ctx}: live_count");
 }
 
 fn main() {

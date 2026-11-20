@@ -26502,6 +26502,7 @@ proof fn lemma_spec_pick_content(
     };
 }
 
+#[verifier::spinoff_prover]
 proof fn lemma_spec_pick_retained_priv(
     pre: Contexts,
     post: Contexts,
