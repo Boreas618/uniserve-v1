@@ -1094,15 +1094,6 @@ pub(crate) fn rollback(
 /// Caller invariant: invoked only while every scheduler is paused at a quiescent batch boundary so
 /// zero NCCL collectives are in flight on any rank (local or peer).
 pub(crate) fn reclaim_local(workers: &[Arc<Worker>]) -> Result<()> {
-    let evicted = crate::modules::kernels::compiler()
-        .map_or_else(Default::default, |compiler| compiler.take_unused_images());
-    reclaim_local_with(workers, evicted)
-}
-
-fn reclaim_local_with(
-    workers: &[Arc<Worker>],
-    (evicted_images, evicted_keys): (Vec<Arc<ops::Image>>, Vec<compile::Key>),
-) -> Result<()> {
     let mut drained_buffers = 0_usize;
     for worker in workers {
         drained_buffers += worker.call("reclaiming retired page-locked buffers", |runners| {
@@ -1112,9 +1103,8 @@ fn reclaim_local_with(
                 .sum::<usize>())
         })?;
     }
-    let unloaded_images = evicted_images.len();
-    drop(evicted_images);
-    ops::compute::Module::forget_requests(&evicted_keys);
+    let unloaded_images = crate::modules::kernels::compiler()
+        .map_or(0, |compiler| compiler.reclaim_unused_images(true));
     if drained_buffers > 0 || unloaded_images > 0 {
         platform::reclaim::flush()
             .context("flushing deferred CUDA releases at quiescent generation boundary")?;
@@ -1130,22 +1120,12 @@ fn reclaim_local_with(
 /// Runs [`reclaim_local`] and peer reclamation (`DataOperation::Reclaim`) inside an already-held
 /// quiescent batch boundary.
 fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
-    let evicted = crate::modules::kernels::compiler()
-        .map_or_else(Default::default, |compiler| compiler.take_unused_images());
-    reclaim_inside_boundary_with(workers, binding, evicted)
-}
-
-fn reclaim_inside_boundary_with(
-    workers: &[Arc<Worker>],
-    binding: &WeightBinding,
-    evicted: (Vec<Arc<ops::Image>>, Vec<compile::Key>),
-) -> Result<()> {
     if !binding.has_peers() {
-        return reclaim_local_with(workers, evicted);
+        return reclaim_local(workers);
     }
     std::thread::scope(|scope| {
         let peers = scope.spawn(|| binding.reclaim_peers().map_err(anyhow::Error::from));
-        let local = reclaim_local_with(workers, evicted);
+        let local = reclaim_local(workers);
         let peers = peers
             .join()
             .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;
@@ -1178,14 +1158,12 @@ pub(crate) fn reclaim_at_boundary(
     if schedulers.is_empty() {
         return Ok(());
     }
-    let evicted = crate::modules::kernels::compiler()
-        .map_or_else(Default::default, |compiler| compiler.take_unused_images());
-    if !binding.has_peers() && evicted.0.is_empty() && !has_retired_buffers(workers)? {
+    let has_evictable = crate::modules::kernels::compiler()
+        .is_some_and(|compiler| compiler.reclaim_unused_images(false) > 0);
+    if !binding.has_peers() && !has_evictable && !has_retired_buffers(workers)? {
         return Ok(());
     }
-    at_boundary(schedulers, move || {
-        reclaim_inside_boundary_with(workers, binding, evicted)
-    })
+    at_boundary(schedulers, || reclaim_inside_boundary(workers, binding))
 }
 
 /// Gives back what was prepared of generation `generation`, which never served (a `Rollback`
