@@ -36,9 +36,14 @@
 
 use proto::module::Phase;
 use proto::video::{ConditionRole, LatentShape, Layout};
-use tensor::{DType, Shape, Tensor};
+use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
+
+pub use uniserve::video::{
+    AudioFormat, Clip, ConditionPiece, ConditionShape, EncoderLayout, PixelNorm, Splice, Step,
+    VideoRequest,
+};
 
 /// The entry of a slot column that addresses no slot: a padding token writes no cache row, and a
 /// padding row reads and writes no recurrent state.
@@ -517,87 +522,6 @@ impl ExpertExchange {
     }
 }
 
-/// The shape of one encode: the rows it fills and the image grids it merges.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct EncoderLayout {
-    /// The packed rows the encode fills.
-    pub rows: u32,
-    /// The token rows that feed it.
-    pub tokens: u32,
-    /// The patch grids, `[time, rows, columns]`, of the images it merges, in request order.
-    pub images: Vec<[u32; 3]>,
-}
-
-/// A video request's numerical layout input: what the denoiser must lay out.
-///
-/// Every field is a request fact execution already holds (it decoded the media, encoded the
-/// prompt and knows the resolution): the packed layout needs the resolution, the roles of its
-/// conditions, the prompt's token count and each condition's raster. A deployment also states
-/// one of these per layout it serves, before any request of the
-/// layout arrives ([`crate::family::VideoModel::candidates`]): a capture happens before the
-/// first request of a shape, and the bucket is derived from the request ([`Denoiser::layout`]),
-/// never stated beside it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct VideoRequest {
-    /// The resolution's width in pixels.
-    pub width: u32,
-    /// The resolution's height in pixels.
-    pub height: u32,
-    /// Frames of the request; the model snaps it to a legal count.
-    pub frames: u32,
-    /// Frames per second of the output.
-    pub fps: u32,
-    /// The role of each condition the request states, in request order: what the request
-    /// conditions on, which decides its layout and its schedule. A request a deployment
-    /// captures for states its roles and none of its conditions' rasters; a request that states
-    /// [`Self::conditions`] states their roles here in the same order.
-    pub roles: Vec<ConditionRole>,
-    /// Prompt tokens the request presents, vision tokens included.
-    ///
-    /// The packed sequence's rotary clock starts at the prompt's length, so a layout cannot
-    /// place a row without it.
-    pub text_tokens: u32,
-    /// The encoded condition media, in request order, each of the role [`Self::roles`] states
-    /// at its place.
-    pub conditions: Vec<ConditionShape>,
-    /// Per-image prompt spans, in request order: the prompt rows a reference's own rows replace.
-    ///
-    /// Those rows take the image's rotary coordinates and not the text clock's, so a layout
-    /// that placed them on the prompt's clock would be silently wrong.
-    pub vision_spans: Vec<(u32, u32)>,
-    /// The condition rows the request's layout holds, as one rung of the deployment's ladder;
-    /// `None` is the deployment's whole capacity.
-    ///
-    /// A layout's rows are real rows of every projection, attention and feed-forward of every
-    /// step, so the rung is what a step costs, and the conditions a request states fill it from
-    /// its start. The caller chooses it, because a request a deployment captures for states no
-    /// conditions to count.
-    pub condition_rows: Option<u32>,
-}
-
-impl VideoRequest {
-    /// The conditions of `role` the request states.
-    pub fn count(&self, role: ConditionRole) -> u32 {
-        let counted = self.roles.iter().filter(|stated| **stated == role).count();
-        u32::try_from(counted).unwrap_or(u32::MAX)
-    }
-}
-
-/// One condition's raster, as a layout needs it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ConditionShape {
-    /// How the condition relates to the generated video.
-    pub role: ConditionRole,
-    /// Encoded frames; an image is one frame, and audio alone has none.
-    pub frames: u32,
-    /// Raster rows; zero without pixels.
-    pub height: u32,
-    /// Raster columns; zero without pixels.
-    pub width: u32,
-    /// Samples of the encoded track: a reference's soundtrack, zero without one.
-    pub audio_samples: u32,
-}
-
 /// The rows the tensor a request's packed prefix is gathered from holds, for a request of
 /// `layout`: the prompt's `text_rows` rows, then `condition_rows` condition rows, then one row
 /// of zeros ([`prefix_zero_row`]) that every generated and padding row of the packed sequence
@@ -647,33 +571,6 @@ pub struct MediaInput {
     pub noise: Option<Tensor>,
 }
 
-/// One piece of a request's conditions, as the packed conditioning holds it.
-///
-/// A request states its conditions in its own order; the model packs them in another (keyframes
-/// first), and only the model knows how many rows each takes and where its draw sits in the
-/// request's noise stream. So execution asks for this list ([`Denoiser::condition_pieces`]) and
-/// builds its [`MediaInput`]s in this order.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ConditionPiece {
-    /// The condition's place in the request, which is how the raw media is addressed.
-    pub condition: u32,
-    /// Where the piece anchors.
-    pub role: ConditionRole,
-    /// The packed rows of its visual condition; zero without pixels.
-    pub rows: u32,
-    /// The packed rows of its soundtrack; zero without one.
-    pub audio_rows: u32,
-    /// The shape of its [`MediaInput::pixels`], `None` for a piece with no pixels.
-    pub pixels: Option<Shape>,
-    /// The shape of its [`MediaInput::audio`], `None` for a piece with no soundtrack.
-    pub track: Option<Shape>,
-    /// The shape of its anchoring draw, `None` for a piece with no pixels: an audio reference is
-    /// conditioned at its posterior's mean and draws nothing.
-    pub draw: Option<LatentShape>,
-    /// The first element of the draw in the request's noise stream.
-    pub draw_offset: u64,
-}
-
 /// How a model's encoders read the media a request's conditions decode to.
 ///
 /// The media reader decodes bytes into RGB frames and PCM, which are the media's own forms.
@@ -690,17 +587,6 @@ pub struct MediaFormat {
     pub patches: PatchFormat,
     /// How the audio encoder reads a condition's track.
     pub audio: AudioFormat,
-}
-
-/// How an audio encoder reads a track: [`MediaInput::audio`] holds it as
-/// `[channels, 1, padded]` FP32 channel rows, each right-padded with zeros to a whole number of
-/// latent hops.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct AudioFormat {
-    /// The channels the encoder reads.
-    pub channels: u32,
-    /// Samples of one audio latent frame.
-    pub hop: u64,
 }
 
 /// The patch rows of a vision tower, as the processor lays them out.
@@ -741,20 +627,6 @@ impl PatchFormat {
     }
 }
 
-/// How an RGB raster's values relate to pixel intensities in `[0, 1]`: per channel, red, green,
-/// blue, `value = (intensity - mean) / std`.
-///
-/// One declaration per model serves both directions: an encoder reads condition pixels
-/// normalized by it, and a decoder's raster is de-normalized by it into the bytes a caller
-/// receives. Execution performs both conversions.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct PixelNorm {
-    /// The per-channel means.
-    pub mean: [f32; 3],
-    /// The per-channel standard deviations.
-    pub std: [f32; 3],
-}
-
 /// What a denoiser conditions on at a step: external tensors over the request's conditioning
 /// buffers.
 ///
@@ -784,57 +656,6 @@ pub struct Conditioning {
     pub images: Option<Tensor>,
     /// `[rows, …]` encoded reference audio, when the task has audio references.
     pub audio: Option<Tensor>,
-}
-
-/// One denoising step's schedule values.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Step {
-    /// The zero-based index of the step.
-    pub index: u32,
-    /// How many steps the schedule has.
-    pub count: u32,
-    /// The noise level the step starts from.
-    pub sigma: f32,
-    /// The noise level the step ends at.
-    pub sigma_next: f32,
-}
-
-/// One clip's decoded raster extent, as execution states it.
-///
-/// Frames, rows and columns of the **decoded** media, which is what a bucket of a decode is
-/// keyed by. A decoder's tables are keyed by the latents the raster decodes from, and the ratios
-/// between the two are the checkpoint's, so the map is the decoder's to state
-/// ([`Decoder::layout_of`]).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Clip {
-    /// Frames of the decoded raster.
-    pub frames: u32,
-    /// Rows of one decoded frame.
-    pub height: u32,
-    /// Columns of one decoded frame.
-    pub width: u32,
-}
-
-/// One clip's place on a timeline, as execution states it.
-///
-/// A decoder decodes one clip and stops; the clip's frames become the request's video only once
-/// they are placed, faded where they overlap the clip before them. These three numbers are what
-/// execution knows and the model does not: how many of the clip's frames the timeline keeps, how
-/// many of those fade against the predecessor, and where the first kept frame goes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Splice {
-    /// The frames of the clip's own decode the timeline keeps, counted from the clip's first
-    /// frame.
-    ///
-    /// A clip a successor follows keeps the frames before its tail; the clip that ends the
-    /// timeline keeps its tail too, so this is the larger number for the last clip.
-    pub keep: u32,
-    /// How many of the kept frames fade against the predecessor, counted at the end of `keep`.
-    ///
-    /// Zero for the timeline's first clip, which has nothing to fade against.
-    pub overlap: u32,
-    /// The destination frame index of the clip's first kept frame.
-    pub first: u32,
 }
 
 /// A tower that turns inputs into conditioning (a text encoder, a vision tower, a video

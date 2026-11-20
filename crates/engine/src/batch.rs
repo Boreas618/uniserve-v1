@@ -18,7 +18,7 @@
 //!
 //! [`Capacity`] is what a worker group's workers serve, stated once they are ready, with the cache
 //! groups it names ([`cache`]) and a media group's pipeline, whose products a request's phases
-//! write and read (`nn::pipeline`); [`philox`] holds the counter-based draws a sampled row's
+//! write and read (`uniserve::video`); [`philox`] holds the counter-based draws a sampled row's
 //! random value comes from. A media read's row carries its request's condition media and a
 //! muxing call's output its generated artifact ([`MediaOutput`]), each a sealed memory file the
 //! process shares.

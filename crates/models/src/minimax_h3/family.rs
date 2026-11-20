@@ -45,7 +45,6 @@ use nn::family::{
     ConditionBounds, ConditionMedia, Description, Family, Model, RequestKind, VideoCheckpoint,
     VideoFamily, VideoModel, VideoPlacement, VisionTokens,
 };
-use nn::pipeline::{Block, Extent, Phase, Pipeline, Product, ProductSpec};
 use nn::{
     Adapter, AudioFormat, Checkpoint, ConditionRole, ConditionShape, DType, Decoder, Encoder,
     MediaFormat, PipelineIndex, Result, Source, Sources, Splicer, WeightLoader,
@@ -57,6 +56,7 @@ use processing::minimax_h3::{
 };
 use proto::config::{Partition, Quantization};
 use proto::video::Resolution;
+use uniserve::video::{Block, Extent, Phase, Pipeline, Product, ProductSpec};
 
 use crate::minimax_h3::adapter::FastVideoLora;
 use crate::minimax_h3::audio_vae::{AudioDecoder, AudioEncoder};

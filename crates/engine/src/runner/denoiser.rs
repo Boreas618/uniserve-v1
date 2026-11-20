@@ -77,12 +77,12 @@ use crate::batch::{
 };
 use ::storage::manifest::{Encoding, Field, Logical, Segment, Span, StorageLayout};
 use ::storage::runtime;
-use nn::pipeline::Product;
 use nn::{ConditionPiece, ConditionShape, Conditioning, Denoiser};
 use nn::{LatentShape, MediaInput, Step, VideoRequest};
 use platform::{Event, EventFlags, PitchedBatch, SourceOrder, Stream};
 use proto::video::Layout;
 use tensor::{DType, Tensor};
+use uniserve::video::Product;
 
 use super::decoder::{elements, pitched, voxels};
 use super::{address, element_bytes, performed, settle};
@@ -499,11 +499,11 @@ impl DenoiserRunner {
 
         let read = self.named(tables, row, &row.results, READS)?;
         let pieces = self.model.condition_pieces(&request)?;
-        let total = |extent: fn(&ConditionPiece) -> Option<&nn::Shape>| -> usize {
+        let total = |extent: fn(&ConditionPiece) -> Option<&Vec<usize>>| -> usize {
             pieces
                 .iter()
                 .filter_map(extent)
-                .map(nn::Shape::elem_count)
+                .map(|dims| element_count(dims))
                 .sum()
         };
         let lent = |product: Product, shape: &[usize], dtype: DType| -> Result<Tensor> {
@@ -604,15 +604,17 @@ impl DenoiserRunner {
                 Error::Invalid(format!("a piece of condition {}", piece.condition))
             })?;
             *at = (pixel, sample);
-            pixel += piece.pixels.as_ref().map_or(0, nn::Shape::elem_count);
-            sample += piece.track.as_ref().map_or(0, nn::Shape::elem_count);
+            pixel += piece.pixels.as_deref().map_or(0, element_count);
+            sample += piece.track.as_deref().map_or(0, element_count);
         }
 
-        let view = |source: Option<&Tensor>, at: usize, shape: &nn::Shape| -> Result<Tensor> {
+        let view = |source: Option<&Tensor>, at: usize, dims: &Vec<usize>| -> Result<Tensor> {
             let source = source.ok_or_else(|| {
                 Error::Invalid("a condition piece reads media its row names no block of".into())
             })?;
-            Ok(source.narrow(0, at, shape.elem_count())?.reshape(shape)?)
+            Ok(source
+                .narrow(0, at, element_count(dims))?
+                .reshape(dims.as_slice())?)
         };
         let mut media = Vec::with_capacity(pieces.len());
         for piece in pieces {
@@ -892,11 +894,11 @@ impl Forward for DenoiserRunner {
         );
         for request in requests {
             let pieces = self.model.condition_pieces(&request)?;
-            let placeholder = |extent: fn(&ConditionPiece) -> Option<&nn::Shape>| -> Result<_> {
+            let placeholder = |extent: fn(&ConditionPiece) -> Option<&Vec<usize>>| -> Result<_> {
                 let total: usize = pieces
                     .iter()
                     .filter_map(extent)
-                    .map(nn::Shape::elem_count)
+                    .map(|dims| element_count(dims))
                     .sum();
                 match total {
                     0 => Ok(None),
@@ -1239,6 +1241,11 @@ fn bytes_layout(bytes: u64) -> StorageLayout {
         bytes,
         fields: vec![field],
     }
+}
+
+/// The elements of a tensor of the extents `dims`.
+fn element_count(dims: &[usize]) -> usize {
+    dims.iter().product()
 }
 
 #[cfg(test)]

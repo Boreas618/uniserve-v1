@@ -14,6 +14,9 @@ serde.workspace = true
 # A checkpoint's `config.json`, which a model reads as its own configuration type.
 serde_json.workspace = true
 uniserve-macros.workspace = true
+# The phase and condition vocabulary a video model's pipeline and requests are stated in
+# (`video`), which the base's scheduler and request processing state too.
+scheduling.workspace = true
 
 [lints]
 workspace = true

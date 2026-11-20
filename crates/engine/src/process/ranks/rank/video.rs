@@ -6,7 +6,7 @@
 //! deployment places it on; a device may hold ranks of several groups (a text encoder's and a
 //! denoiser's, as `configs/minimax_h3/fasth3-dp8-text-tp8.toml` places them), each a rank of its
 //! own with its own media memory, graph pool and runners. Its group's blocks name the phases it
-//! serves, as the model family's pipeline declares each of its blocks (`nn::pipeline`) and as
+//! serves, as the model family's pipeline declares each of its blocks (`uniserve::video`) and as
 //! the engine declares its host blocks ([`HostBlock`]): a block's ranks serve its phases, a
 //! block whose work is one unit per request on its first rank, and a block that computes no
 //! phase of its own none ([`served_phases`]). A group that places the whole model
@@ -55,7 +55,6 @@ use crate::runner::{Runner, RunnerId};
 use anyhow::{Context as _, Result, bail};
 use nn::VideoRequest;
 use nn::family::{VideoCheckpoint, VideoModel, VideoPlacement};
-use nn::pipeline::{Pipeline, Product};
 use nn::vae::Tiling;
 use ops::Generation;
 use platform::{DeviceId, Stream};
@@ -65,6 +64,7 @@ use proto::config::{
 use proto::video::Layout;
 use strum::IntoEnumIterator as _;
 use tensor::DType;
+use uniserve::video::{Pipeline, Product};
 
 use super::ModelRunner;
 use super::memory::{Peaks, granularity, unreserved};
@@ -285,7 +285,7 @@ impl ModelRunner {
         self.load_stages(&nn::MetaWeights::new(), true)
     }
 
-    /// The media pipeline the rank's checkpoint serves, as its family declares it (`nn::pipeline`),
+    /// The media pipeline the rank's checkpoint serves, as its family declares it (`uniserve::video`),
     /// which [`ModelRunner::of`](super::ModelRunner::of) read and checked once.
     ///
     /// # Errors
@@ -483,7 +483,7 @@ impl ModelRunner {
 
     /// The collective groups the deployment's media groups form over the process's host group,
     /// whose members are the deployment's ranks, by the blocks the pipeline declares
-    /// (`nn::pipeline::Pipeline::blocks`), in declaration order: a block that runs as one
+    /// (`uniserve::video::Pipeline::blocks`), in declaration order: a block that runs as one
     /// model-parallel group forms one kind per axis of its degrees, in the order
     /// `nn::family::DenoiserSplit` orders them (`nn::family::ULYSSES_AXIS` and after), each a
     /// fiber of the block's places along that degree; a block of units that pass carries forms
@@ -1631,7 +1631,7 @@ pub(crate) fn check_blocks(pipeline: &Pipeline, groups: &[WorkerGroupConfig]) ->
         for (name, block) in &group.blocks {
             let (_, partition) =
                 block_role(pipeline, name).with_context(|| format!("worker group {}", group.id))?;
-            partition.admits(block).map_err(|refusal| {
+            block.admits(partition).map_err(|refusal| {
                 anyhow::anyhow!("block {name} of worker group {}: {refusal}", group.id)
             })?;
         }
@@ -1918,7 +1918,7 @@ pub(crate) fn group_phases(pipeline: &Pipeline, group: &WorkerGroupConfig) -> Re
 
 /// The session's class of each product of a media pipeline: the product classes follow `first`
 /// classes (the cache groups' and the encoder outputs'), one per product in the pipeline's order
-/// (`nn::pipeline::Pipeline::products`).
+/// (`uniserve::video::Pipeline::products`).
 #[derive(Clone, Copy)]
 pub(crate) struct Classes<'a> {
     pipeline: &'a Pipeline,

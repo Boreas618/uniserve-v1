@@ -477,7 +477,7 @@ impl Request {
     /// The phases the request may be given a call of now, in the order its next call is named:
     /// the policy's view of it names the first (SD §5.2). A token request's encodings come before
     /// its prefill; a video request's phases follow the order its pipeline offers them in
-    /// (`nn::pipeline::Pipeline::phases`). A refill is never named: only the policy's `refill`
+    /// (`uniserve::video::Pipeline::phases`). A refill is never named: only the policy's `refill`
     /// asks for one.
     pub(crate) fn ready_phases<'a>(
         &'a self,

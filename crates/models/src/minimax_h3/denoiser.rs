@@ -44,8 +44,8 @@ use nn::diffusion::{add_noise, euler_step, scale_noise};
 use nn::family::{DenoiserSplit, GATHER_AXIS, LayoutCapacity, ULYSSES_AXIS};
 use nn::modules::{TimestepTable, TimestepTableConfig};
 use nn::{
-    ConditionPiece, ConditionRole, Conditioning, DType, Device, MediaInput, Result, Shape, Step,
-    Tensor, VarBuilder, VideoRequest, functional,
+    ConditionPiece, ConditionRole, Conditioning, DType, Device, MediaInput, Result, Step, Tensor,
+    VarBuilder, VideoRequest, functional,
 };
 use proto::video::Layout;
 
@@ -534,7 +534,7 @@ impl nn::Denoiser for Denoiser {
                 };
                 let padded = padded_samples(u64::from(condition.audio_samples), encoder.hop())?;
 
-                Some(Shape::from((AUDIO_CHANNELS as usize, 1, padded as usize)))
+                Some(vec![AUDIO_CHANNELS as usize, 1, padded as usize])
             } else {
                 None
             };
@@ -545,12 +545,12 @@ impl nn::Denoiser for Denoiser {
                 rows: rows as u32,
                 audio_rows: audio_rows as u32,
                 pixels: draw.map(|_| {
-                    Shape::from((
+                    vec![
                         PIXEL_CHANNELS,
                         condition.frames as usize,
                         condition.height as usize,
                         condition.width as usize,
-                    ))
+                    ]
                 }),
                 track,
                 draw,

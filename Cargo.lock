@@ -4254,6 +4254,7 @@ dependencies = [
  "tempfile",
  "tensor",
  "thiserror 2.0.18",
+ "uniserve",
 ]
 
 [[package]]
@@ -4354,6 +4355,7 @@ dependencies = [
  "tempfile",
  "tensor",
  "thiserror 2.0.18",
+ "uniserve",
 ]
 
 [[package]]
@@ -5215,6 +5217,7 @@ dependencies = [
  "strum 0.27.2",
  "thiserror 2.0.18",
  "toml 1.1.3+spec-1.1.0",
+ "uniserve",
 ]
 
 [[package]]
@@ -6582,6 +6585,7 @@ dependencies = [
  "tempfile",
  "toml 1.1.3+spec-1.1.0",
  "tracing-subscriber",
+ "uniserve",
  "uuid",
  "wasmtime",
 ]
@@ -7140,6 +7144,7 @@ name = "uniserve"
 version = "2.0.0"
 dependencies = [
  "postcard",
+ "scheduling",
  "serde",
  "serde_json",
  "uniserve-macros",

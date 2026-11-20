@@ -10,7 +10,8 @@
 //! - the one mechanism of the core, [`interface`]: a trait is an interface, an implementation is
 //!   registered under a key, and every call to it goes through the base;
 //! - the standard interfaces: [`model::Model`], [`schedule::Schedule`], [`runner::Runner`] and
-//!   [`handler::Handler`], which the base's loop calls; [`probe::Probe`] and
+//!   [`handler::Handler`], which the base's loop calls, and [`video::Video`], which a video
+//!   model states its pipeline and the rules of its requests through; [`probe::Probe`] and
 //!   [`controller::Controller`], which the core's two actions on packages call; and
 //!   [`ops::Kernel`] and [`handler::Processor`], which packages call;
 //! - the calls a package makes to the base: [`compute`] and [`stats`];
@@ -42,6 +43,7 @@ pub mod model;
 pub mod nn;
 pub mod ops;
 pub mod options;
+pub mod phase;
 pub mod prelude;
 pub mod probe;
 pub mod register;
@@ -52,6 +54,7 @@ pub mod speculative;
 pub mod stats;
 pub mod tensor;
 pub mod time;
+pub mod video;
 
 pub use error::{Error, Result};
 pub use uniserve_macros::{State, interface};

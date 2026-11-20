@@ -18,6 +18,8 @@ processing.workspace = true
 proto.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# The pipeline a video family declares (`uniserve::video::Pipeline`).
+uniserve.workspace = true
 
 # The integration tests' checkpoints, fixtures, released checkpoints and meta forwards
 # (`crates/nn/testing`), and the temporary directories they write tiny checkpoints into. The

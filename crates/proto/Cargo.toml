@@ -33,6 +33,9 @@ sha2.workspace = true
 storage.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+# The vocabulary a video model states its pipeline and its requests in, which the configuration
+# (`config::Partition`) and the request interface (`video::Layout`) carry.
+uniserve.workspace = true
 
 [build-dependencies]
 prost-build.workspace = true

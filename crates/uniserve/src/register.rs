@@ -198,6 +198,17 @@ pub fn model<M: Model>(architecture: &str) {
     interface::register::<dyn Architecture>(architecture, Box::new(Typed::<M>(PhantomData)));
 }
 
+/// Registers the video model `M` and its rules `V` for checkpoints whose pipeline index states
+/// `architecture`: `M` computes the pipeline's functions, `V` states its pipeline and the rules of
+/// its requests ([`crate::video::Video`]).
+pub fn video<M: Model, V: crate::video::Video>(architecture: &str) {
+    model::<M>(architecture);
+    interface::register::<dyn crate::video::Rules>(
+        architecture,
+        Box::new(crate::video::Typed::<V>(PhantomData)),
+    );
+}
+
 /// Registers `kernel` for the calls of the operator `O` whose key path begins with `path`
 /// (`"prefill"`, `"bf16"`); the empty path covers every call. A lookup prefers the kernel at
 /// the longest matching path.

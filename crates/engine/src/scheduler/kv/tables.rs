@@ -489,7 +489,7 @@ impl Kv {
             proto::request::Request::Diffusion(video) => {
                 let text = video.encoder_inputs.as_ref().map(|inputs| inputs.text);
                 let identity = &self.encoder_identity;
-                let name = nn::pipeline::Product::Conditioning.name();
+                let name = uniserve::video::Product::Conditioning.name();
                 let key = |text: [u8; 32]| Key(encoder_output(name, identity, &text));
                 return text.into_iter().map(|text| (key(text), None)).collect();
             }

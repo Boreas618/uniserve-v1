@@ -18,7 +18,7 @@ use super::{BlockConfig, DeviceKind, RankDevice};
 pub const DEFAULT_BLOCK: &str = "model";
 
 /// A block of the engine's own host work on a media group's ranks, beside the parts of the
-/// pipeline the model family declares (`nn::pipeline::Pipeline::blocks`): the main process
+/// pipeline the model family declares (`uniserve::video::Pipeline::blocks`): the main process
 /// reads a video request's condition media, encodes its decoded media and assembles its
 /// artifact on the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]

@@ -18,7 +18,6 @@
 use std::collections::HashSet;
 
 use engine::batch::{MediaRow, Phase};
-use nn::pipeline::Product;
 use proto::config::{BlockConfig, BlockDistribution, HostBlock};
 use proto::request::{
     ConditionExtent, DiffusionRequest, EncoderInputs, Event, FinishReason, MediaKind,
@@ -27,6 +26,7 @@ use proto::request::{
 use storage::Key;
 use storage::key::encoder_output;
 use storage::runtime::{Completion, Request};
+use uniserve::video::Product;
 
 use crate::harness::{A, B, Deployment, Harness, STEPS, pipeline, token, video};
 

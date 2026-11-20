@@ -140,9 +140,9 @@ pub(crate) struct ModelRunner {
     /// The members of the expert union of this node's ranks, on a deployment whose experts are
     /// split; `None` outside a union.
     union: Option<u32>,
-    /// The media pipeline the checkpoint serves, as its family declares it (`nn::pipeline`),
+    /// The media pipeline the checkpoint serves, as its family declares it (`uniserve::video`),
     /// checked once against the deployment's blocks; `None` for a text deployment.
-    pipeline: Option<Arc<nn::pipeline::Pipeline>>,
+    pipeline: Option<Arc<uniserve::video::Pipeline>>,
     /// The condition rows the denoiser's layouts hold, resolved once against the checkpoint
     /// (`ModelRunner::condition_capacity`); `None` for a text deployment.
     condition_rows: Option<u32>,
