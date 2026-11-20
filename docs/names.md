@@ -28,3 +28,8 @@ A documented option, metric, wire or API name that changed is listed here beside
 | `storage::client::Waited` | `storage::client::Wait` | the storage client's API |
 | `media::Displayed` | `media::DisplaySize` | the media library's API |
 | `ops::profiler::Entered` | `ops::profiler::Range` | the operator library's API |
+| `storage::Access` (`ReadOnly`, `Exclusive`) | `storage::Sharing` (`Shared`, `Private`) | block sharing state in `uniserve-core` and `storage` (`specs/core.md` §11); `Access` (`Read`, `Write`) now names handle access rights only |
+| `storage::runtime::Tier` (enum) | `storage::runtime::Medium` (enum); `uniserve::tier::Tier` (`#[interface]`) | `Tier` now names the off-device storage tier interface (`holds`, `get`, `put`) |
+| `registry::Host` (52-method trait) | Two-sided `#[interface]` base objects (`Tensor`, `Checkpoint`, `Module`, `Graph`, `Queue`, `Request`, `Span`, `Series`, `Connection`, `DeviceMesh`, `Tier`) | `crates/uniserve/src/objects.rs` and `crates/registry` |
+| `load/<dtype>` | `load/<load_format>/<dtype>` | weight-loading operator keys (`load/safetensors/<dtype>`, `load/dummy`) |
+| `Scheduler::fail_starved` | `Fault::Stalled` + `Registry::unregister("Schedule", "schedule")` | starvation watchdog fallback to built-in `arrival` (`specs/core.md` §4.2–§4.3) |
