@@ -1,10 +1,10 @@
-//! The runners: what serves one stage a rank holds, one implementation of [`Runner`] per
-//! capability a model exposes, with what they share: [`graphs`], [`buckets`], the [`sampler`]
-//! and the [`thread_pool`]s of host work.
+//! The runners: what serves one stage a rank holds, with what they share: [`graphs`],
+//! [`buckets`], the [`sampler`] and the [`thread_pool`]s of host work.
 //!
-//! A runner owns its model through a capability trait of `nn::capability`, its input tensors and
-//! its [`Graphs`], which hold the execution context its forwards compute under. It is called
-//! only on its device's worker thread, one job at a time.
+//! A causal runner owns a `TextModel` and a video stage runner owns a `VideoModel`, calling each
+//! function by name (`VideoModel::forward`), with its input tensors and its [`Graphs`], which hold
+//! the execution context its forwards compute under. It is called only on its device's worker
+//! thread, one job at a time.
 //!
 //! There is one implementation per capability. Everything the implementations share (the
 //! profile run, capture, replay, the input buffer, generations and shadow) is [`Graphs`]'s, which
@@ -74,16 +74,16 @@
 //!
 //! ## The runners
 //!
-//! A runner holds its model through a capability trait of `nn` and dispatches on nothing else.
+//! A runner holds its model through `TextModel` or `VideoModel` and dispatches on nothing else.
 //!
-//! | Runner | Capability | Phases |
+//! | Runner | Model | Phases |
 //! | --- | --- | --- |
 //! | [`CausalLmRunner`] | `crate::runner::model::TextModel` | prefill, decode, verification |
-//! | [`EncoderRunner`](encoder::EncoderRunner) | `nn::capability::Encoder` | a video request's text encoding |
-//! | [`VisionRunner`](vision::VisionRunner) | the image rules and the image encode of a `TextModel` (`TextModel::images`, `TextModel::encode_image`) | a token request's image encoding |
+//! | [`EncoderRunner`](encoder::EncoderRunner) | `nn::family::VideoModel` (`encode`) | a video request's text encoding |
+//! | [`VisionRunner`](vision::VisionRunner) | `TextModel::images`, `TextModel::encode_image` | a token request's image encoding |
 //! | [`MediaHost`](media::MediaHost) | none | a video request's host work: reading its condition media, encoding its video and audio, muxing its artifact |
-//! | [`DenoiserRunner`](denoiser::DenoiserRunner) | `nn::Denoiser` | a video request's latent preparation and its denoising steps, over its state in its slot's row |
-//! | [`DecoderRunner`](decoder::DecoderRunner) | `nn::Decoder`, with `nn::Splicer` for a video | a video request's decode of its clips and its audio track, from the latents in the rank's media products |
+//! | [`DenoiserRunner`](denoiser::DenoiserRunner) | `nn::family::VideoModel` (`initialize`, `noise`, `condition*`, `start`, `denoise`) | a video request's latent preparation and its denoising steps, over its state in its slot's row |
+//! | [`DecoderRunner`](decoder::DecoderRunner) | `nn::family::VideoModel` (`gather_video`, `decode_video`, `splice`, `decode_audio`) | a video request's decode of its clips and its audio track, from the latents in the rank's media products |
 //!
 //! A media runner reads and writes a request's products and encoder outputs in the blocks the
 //! rank's device block tables hold (`crate::memory::buffers::BufferMemory`), and issues the copies
@@ -99,6 +99,9 @@ pub(crate) mod conditions;
 pub(crate) mod decoder;
 pub(crate) mod denoiser;
 pub(crate) mod encoder;
+// The video pipeline the runners' tests serve.
+#[cfg(test)]
+pub(crate) mod fake;
 pub mod graphs;
 pub(crate) mod media;
 pub mod model;

@@ -39,9 +39,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use proto::config::Quantization;
-use tensor::DType;
+use proto::module::Phase;
+use proto::video::{LatentShape, Layout};
+use tensor::{DType, Tensor};
 
-use crate::capability::{ConditionShape, Decoder, Denoiser, Encoder, MediaFormat, Splicer};
+use crate::capability::{
+    Clip, ConditionPiece, ConditionShape, EncoderLayout, MediaFormat, PixelNorm, Splice, Step,
+    VideoRequest,
+};
 use crate::collective::Split;
 use crate::quantization::Declaration;
 use crate::{Checkpoint, Result, Sources, WeightLoader};
@@ -394,32 +399,85 @@ pub enum Projection {
     Exchange,
 }
 
-/// A loaded video generation pipeline, as execution sizes and serves it.
+/// The tensors one call of a video model's function is lent of one of the model's contexts: its
+/// earlier half, what the call reads, and its present half, what it writes.
+pub type Halves<'a> = (Option<&'a Tensor>, Option<&'a Tensor>);
+
+/// What execution lends one call of a video model's function ([`VideoModel::forward`]): the
+/// halves of each context the model declares, the batch's index tensors and the record of the
+/// call's request. Every tensor is execution's memory, borrowed for the call alone.
+#[derive(Clone, Copy, Default)]
+pub struct Lend<'a> {
+    /// The prompt's features, as the text encoder writes them.
+    pub text: Halves<'a>,
+    /// The rows the network reads of the request.
+    pub conditioning: Halves<'a>,
+    /// The video latents, or a clip's latents and its raster.
+    pub video: Halves<'a>,
+    /// The audio latents, or the track's latents and its waveform.
+    pub audio: Halves<'a>,
+    /// The batch's token ids, positions, offsets of its sequences, chosen rows and sampling
+    /// parameters, those the function reads.
+    pub inputs: [Option<&'a Tensor>; 5],
+    /// The record of the call's request: the fields execution resolved of it, and the steps it
+    /// computed and those that wait; `None` for a call that computes no request.
+    pub record: Option<&'a Fields>,
+}
+
+/// The record of the request one call computes: named fields of what execution resolved of the
+/// request and the layout it serves it in, and the steps it computed and those that wait.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fields {
+    /// The named fields, each a plain value in its decimal or listed text.
+    pub extra: BTreeMap<String, String>,
+    /// The steps of the request's function it computed.
+    pub generated: u32,
+    /// The steps that wait.
+    pub pending: u32,
+}
+
+impl Fields {
+    /// A record of `fields` and no step.
+    pub fn of(fields: &[(&str, String)]) -> Self {
+        Self {
+            extra: fields
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A loaded video generation pipeline, as execution sizes and serves it: the rules of its
+/// requests and of their media, and its functions, which execution calls by name
+/// ([`VideoModel::forward`]).
 ///
-/// Each stage is absent when this rank does not place it. Execution binds one runner per stage
-/// present and states to its scheduler the calls those runners serve.
+/// A rank serves the stages its blocks place ([`VideoModel::serves`]); execution binds the
+/// runners of those stages and states to its scheduler the calls they serve. Every function a
+/// stage runs is one call of `forward` over the contexts execution lends it.
 pub trait VideoModel: Send + Sync {
-    /// The text encoder: a prompt, and the vision content it presents, to conditioning rows.
-    fn text_encoder(&self) -> Option<Arc<dyn Encoder + Send + Sync>>;
+    /// Whether this rank computes the functions of `phase`: its blocks place that stage.
+    fn serves(&self, phase: Phase) -> bool;
+
+    /// The rows the denoiser's layouts are sized for, as the rank was loaded for them.
+    fn capacity(&self) -> LayoutCapacity;
 
     /// The width of the conditioning rows the text encoder writes.
     fn text_width(&self) -> u32;
 
-    /// The denoiser network this rank places.
-    fn denoiser(&self) -> Option<Arc<dyn Denoiser + Send + Sync>>;
+    /// The width of the conditioning rows the network reads, when it differs from the text
+    /// encoder's: the encoder's rows are then projected by the latent preparation.
+    fn conditioning_width(&self) -> Option<u32>;
 
     /// The element type the denoiser's trajectory and noise are kept in.
     fn sample_type(&self) -> DType;
 
-    /// The video decoder: latent frames to a clip of pixels.
-    fn video_decoder(&self) -> Option<Arc<dyn Decoder + Send + Sync>>;
+    /// The element type of a decoded raster.
+    fn raster_type(&self) -> DType;
 
-    /// The step that splices the video decoder's clips into one timeline; `None` publishes each
-    /// decoded clip as it is.
-    fn splicer(&self) -> Option<Arc<dyn Splicer + Send + Sync>>;
-
-    /// The audio decoder: latent frames to a soundtrack; `None` for a pipeline without sound.
-    fn audio_decoder(&self) -> Option<Arc<dyn Decoder + Send + Sync>>;
+    /// The element type of a decoded waveform.
+    fn waveform_type(&self) -> DType;
 
     /// The soundtrack's sample rate, in samples per second.
     fn audio_rate(&self) -> u32;
@@ -537,6 +595,87 @@ pub trait VideoModel: Send + Sync {
     /// Fails when this rank places no denoiser, or `sizes` states a size the pipeline does not
     /// generate.
     fn description(&self, sizes: &[(u32, u32)]) -> Result<Description>;
+
+    /// The shape an encode of a prompt of `tokens` tokens presenting images of the patch grids
+    /// `images` (`[time, rows, columns]` each) has, which the encoder's runner captures by.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the rules state no shape for those inputs.
+    fn encoder_layout(&self, tokens: u32, images: &[[u32; 3]]) -> Result<EncoderLayout>;
+
+    /// The latent layout `request` is served in.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the request is not one the rank's denoiser serves.
+    fn layout(&self, request: &VideoRequest) -> Result<Layout>;
+
+    /// The denoising steps of `request`, in order.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the rules state no schedule for the request.
+    fn schedule(&self, request: &VideoRequest) -> Result<Vec<Step>>;
+
+    /// The pieces of `request`'s conditions in packed order, each with its rows, its draw and
+    /// the media it reads.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the network takes no condition the request states.
+    fn condition_pieces(&self, request: &VideoRequest) -> Result<Vec<ConditionPiece>>;
+
+    /// The trajectory row of each latent of `layout`'s clip, in the clip's order, as a `U32`
+    /// tensor, when the clip's latents do not lie in the trajectory's own order; `None` when they
+    /// do.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the rules state no rows for the layout.
+    fn latent_rows(&self, layout: &Layout) -> Result<Option<Tensor>>;
+
+    /// The first latent frame of decode clip `clip` in the trajectory.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the rules state no clip of that index.
+    fn clip_start(&self, clip: u32) -> Result<u32>;
+
+    /// The latent layout of a decode clip's raster.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the rules state no layout for the clip.
+    fn layout_of(&self, clip: Clip) -> Result<Layout>;
+
+    /// The waveform a track of latents `audio` decodes to: its samples and its channels.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pipeline writes no waveform.
+    fn pcm_window(&self, audio: &LatentShape) -> Result<(u64, u32)>;
+
+    /// How a decoded raster's values relate to pixel intensities.
+    fn pixel_norm(&self) -> PixelNorm;
+
+    /// The splices of a `frames`-frame timeline: per decode clip, the frames it keeps and the
+    /// frames it fades against its predecessor.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `frames` is no legal timeline.
+    fn splices(&self, frames: u32) -> Result<Vec<Splice>>;
+
+    /// Computes the model's function `function` over what `lend` lends, under the execution
+    /// context installed on the thread: the function writes the present halves it is lent and
+    /// returns the named outputs it states beside them, which execution holds from then on.
+    ///
+    /// # Errors
+    ///
+    /// A function the model does not compute, inputs that do not describe what it reads, or
+    /// what the model refuses.
+    fn forward(&self, function: &str, lend: Lend<'_>) -> Result<Vec<(String, Tensor)>>;
 }
 
 #[cfg(test)]

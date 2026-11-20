@@ -146,7 +146,7 @@ pub(crate) fn check_sizes(model: &dyn VideoModel, sizes: &[(u32, u32)]) -> Resul
 /// longest output admits, prompt capacity and, for a kind that carries conditions, rung of the
 /// condition ladder; a kind without conditions reserves no condition row. A request states its
 /// kind's roles and none of its conditions: a captured graph is keyed by its layout, which the
-/// model derives from the request ([`nn::Denoiser::layout`]).
+/// model derives from the request ([`VideoModel::layout`]).
 ///
 /// A request's opening encodes its own conditions eagerly, outside any captured graph, so the
 /// profile run opens each layout once per set to measure that encode and state its kernels:

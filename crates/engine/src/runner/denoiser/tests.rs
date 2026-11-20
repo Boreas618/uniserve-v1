@@ -1,13 +1,14 @@
 //! `DenoiserRunner` without a device: where a latent preparation and the steps of a request read
 //! and write its slot's row and its product blocks, the save and restore of its trajectory in one
-//! encoding and across two, and the profile run and capture of its buckets, over a denoiser whose
-//! methods launch nothing.
+//! encoding and across two, and the profile run and capture of its buckets, over a pipeline whose
+//! functions launch nothing but a step's operands.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::batch::{Batch, BatchId, Columns, Extent, MediaRow, Phase, Shape, Variant};
-use nn::{Conditioning, Denoiser, LatentShape, Step, VideoRequest};
+use nn::family::Lend;
+use nn::{LatentShape, Step, VideoRequest};
 use proto::request::RequestId;
 use proto::video::Layout;
 use storage::Key;
@@ -18,6 +19,7 @@ use super::{DenoiserConfig, DenoiserRunner};
 use crate::memory::buffers::{BufferMemory, ByteCopy, UNIT_BYTES};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::address;
+use crate::runner::fake::{Fake, Rules};
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
 use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Stream};
@@ -54,7 +56,7 @@ const ROW: u64 = 2048;
 /// a conditioner that widens the encoder's rows to twice their width.
 struct Model;
 
-impl Denoiser for Model {
+impl Rules for Model {
     fn layout(&self, request: &VideoRequest) -> nn::Result<Layout> {
         let shape = |channels, frames, height, width| LatentShape {
             channels,
@@ -81,40 +83,21 @@ impl Denoiser for Model {
         Ok(vec![step(0, 1.0, 0.5), step(1, 0.5, 0.0)])
     }
 
-    fn text_width(&self) -> Option<u32> {
+    fn conditioning_width(&self) -> Option<u32> {
         Some(32)
     }
 
-    fn draw_noise(&self, _: u64, _: &Layout, _: &Tensor, _: Option<&Tensor>) -> nn::Result<()> {
-        Ok(())
-    }
-
-    fn prepare_latents(&self, _: &Conditioning, _: &Tensor, _: Option<&Tensor>) -> nn::Result<()> {
-        Ok(())
-    }
-
-    fn prepare_conditioning(&self, _: &VideoRequest, _: &Conditioning) -> nn::Result<()> {
-        Ok(())
-    }
-
     /// A step takes its latents and conditioning as kernel operands, as a launch of any real
-    /// denoiser's does: under a launching context they must be device tensors.
-    fn forward(
-        &self,
-        _: Step,
-        _: &VideoRequest,
-        video: &Tensor,
-        audio: Option<&Tensor>,
-        cond: &Conditioning,
-    ) -> nn::Result<()> {
-        for tensor in [Some(video), audio, Some(&cond.text)].into_iter().flatten() {
-            ops::operand(tensor)?;
+    /// denoiser's does: under a launching context they must be device tensors. Every other
+    /// function launches nothing.
+    fn forward(&self, function: &str, lend: Lend<'_>) -> nn::Result<Vec<(String, Tensor)>> {
+        if function == "denoise" {
+            let lent = [lend.video.1, lend.audio.1, lend.conditioning.0];
+            for tensor in lent.into_iter().flatten() {
+                ops::operand(tensor)?;
+            }
         }
-        Ok(())
-    }
-
-    fn initialize(&self) -> nn::Result<()> {
-        Ok(())
+        Ok(Vec::new())
     }
 }
 
@@ -154,13 +137,20 @@ fn config(candidates: Vec<VideoRequest>, ranks: u32) -> DenoiserConfig {
 fn runner(config: DenoiserConfig, memory: BufferMemory) -> DenoiserRunner {
     let graphs = Graphs::meta(Arc::new(crate::modules::kernels::generation(0)), 0);
 
-    DenoiserRunner::new(Arc::new(Model), config, graphs, None, Arc::new(memory)).unwrap()
+    DenoiserRunner::new(
+        Arc::new(Fake(Model)),
+        config,
+        graphs,
+        None,
+        Arc::new(memory),
+    )
+    .unwrap()
 }
 
 /// The meta memory of rank `rank` with its product buffer in `products`, three slot rows and,
 /// when it `maps` one, its part of the host latent region.
 fn memory(rank: u32, products: u8, maps: bool) -> BufferMemory {
-    let row = DenoiserRunner::row_bytes(&Model, &config(vec![candidate(8, 8)], 1)).unwrap();
+    let row = DenoiserRunner::row_bytes(&Fake(Model), &config(vec![candidate(8, 8)], 1)).unwrap();
     assert_eq!(row, SOURCE + 288);
 
     let parts: &[(u8, u64, u32)] = if maps { &[(LATENTS, PAGE, 32)] } else { &[] };
@@ -566,7 +556,7 @@ fn a_device_runners_capture_instances_step_over_state_on_the_device() {
     )
     .unwrap();
     let runner = DenoiserRunner::new(
-        Arc::new(Model),
+        Arc::new(Fake(Model)),
         config(candidates, 1),
         graphs,
         Some(stream),

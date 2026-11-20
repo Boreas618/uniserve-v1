@@ -8,21 +8,23 @@
 use std::sync::Arc;
 
 use crate::batch::{Batch, BatchId, Columns, Extent, MediaRow, Phase, Shape, Variant};
+use nn::family::Lend;
 use nn::vae::TemporalClips;
-use nn::{Clip, Decoder, LatentShape, PixelNorm, Splice, Splicer};
+use nn::{Clip, LatentShape, Splice};
 use platform::PitchedBatch;
 use proto::module::operator::{PCM_INTERLEAVE, RGB_BYTES};
 use proto::request::RequestId;
 use proto::video::Layout;
 use storage::Key;
 use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Run};
-use tensor::{DType, Tensor};
+use tensor::{Device, Tensor};
 
 use super::{DecoderConfig, DecoderRunner, RoundConfig, Unit};
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::tables::BlockTables;
 use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
+use crate::runner::fake::{Fake, Rules};
 use crate::runner::graphs::Graphs;
 
 const GROUP: GroupId = GroupId(0);
@@ -49,29 +51,13 @@ const FRAME: u64 = 8 * 8 * 3;
 /// A unit of the product buffer, as an address of a meta memory.
 const UNIT: u64 = UNIT_BYTES;
 
-/// A decoder of four-channel latents, four decoded frames and pixels per latent frame and cell;
-/// its clip `k` reads the latent frames from `k`.
-struct Clips;
+/// A pipeline whose decoders read four-channel latents in FP32 and write FP16, four decoded
+/// frames and pixels per latent frame and cell; its clip `k` reads the latent frames from `k`,
+/// and its every splice places one run: the clip's first frames it keeps, by the timeline's
+/// clips.
+struct Clips(TemporalClips);
 
-impl Decoder for Clips {
-    fn element_type(&self) -> DType {
-        DType::F16
-    }
-
-    fn latent_type(&self) -> DType {
-        DType::F32
-    }
-
-    fn gather_latents(
-        &self,
-        _layout: &Layout,
-        _trajectory: &Tensor,
-        _first: u32,
-        _block: &Tensor,
-    ) -> nn::Result<()> {
-        Ok(())
-    }
-
+impl Rules for Clips {
     fn clip_start(&self, clip: u32) -> nn::Result<u32> {
         Ok(clip)
     }
@@ -92,43 +78,26 @@ impl Decoder for Clips {
         Ok((u64::from(audio.frames) * 4, 2))
     }
 
-    fn decode(
-        &self,
-        _layout: &Layout,
-        _latents: &Tensor,
-        _video: Option<&Tensor>,
-        _audio: Option<&Tensor>,
-    ) -> nn::Result<()> {
-        Ok(())
-    }
-}
-
-/// A splicer whose every splice places one run: the clip's first frames it keeps.
-struct Timeline(TemporalClips);
-
-impl Splicer for Timeline {
-    fn element_type(&self) -> DType {
-        DType::F16
-    }
-
-    fn pixel_norm(&self) -> PixelNorm {
-        PixelNorm {
-            mean: [0.5; 3],
-            std: [0.5; 3],
-        }
-    }
-
     fn splices(&self, frames: u32) -> nn::Result<Vec<Splice>> {
         self.0.splices((frames - self.0.overlap) / self.0.body)
     }
 
-    fn splice(
-        &self,
-        _previous: Option<&Tensor>,
-        clip: &Tensor,
-        splice: Splice,
-    ) -> nn::Result<Vec<(Tensor, u32)>> {
-        Ok(vec![(clip.narrow(1, 0, splice.keep as usize)?, 0)])
+    /// A splice states its one run at frame zero; every other function writes nothing.
+    fn forward(&self, function: &str, lend: Lend<'_>) -> nn::Result<Vec<(String, Tensor)>> {
+        if function != "splice" {
+            return Ok(Vec::new());
+        }
+        let (Some(clip), Some(record)) = (lend.video.1, lend.record) else {
+            return Err(nn::Error::Unsupported("a splice of no clip".to_owned()));
+        };
+        let keep: usize = record.extra["keep"].parse().unwrap();
+        Ok(vec![
+            (
+                "places".to_owned(),
+                Tensor::from_slice(&[0u32], 1, &Device::Cpu)?,
+            ),
+            ("run0".to_owned(), clip.narrow(1, 0, keep)?),
+        ])
     }
 }
 
@@ -154,7 +123,7 @@ fn track() -> Layout {
 }
 
 /// A runner over the meta device of `buckets` alone in its process, placing clips with the
-/// timeline's splicer when `video`.
+/// timeline's splices when `video`.
 fn runner(buckets: Vec<Bucket>, video: bool) -> DecoderRunner {
     let memory = BufferMemory::meta(0, (PRODUCTS, 32), (SLOTS, 4), 0, &[]).unwrap();
     let round = RoundConfig {
@@ -171,7 +140,7 @@ fn runner(buckets: Vec<Bucket>, video: bool) -> DecoderRunner {
 }
 
 /// A runner over the meta device of `buckets` over `memory`, dealing rounds by `round`, for the
-/// timeline `timeline`, placing clips with the timeline's splicer when `video`.
+/// timeline `timeline`, placing clips with the timeline's splices when `video`.
 fn decoder(
     buckets: Vec<Bucket>,
     video: bool,
@@ -185,18 +154,14 @@ fn decoder(
         temporal: 4,
         advance: 1,
     };
-    let splicer: Option<Arc<dyn Splicer + Send + Sync>> = match video {
-        true => Some(Arc::new(Timeline(splicer))),
-        false => None,
-    };
     let phase = match video {
         true => Phase::VideoDecode,
         false => Phase::AudioDecode,
     };
 
     DecoderRunner::new(
-        Arc::new(Clips),
-        splicer,
+        Arc::new(Fake(Clips(splicer))),
+        video,
         DecoderConfig {
             phases: vec![phase],
             buckets: Buckets::new(buckets),
