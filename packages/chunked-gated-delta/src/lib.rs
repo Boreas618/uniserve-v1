@@ -1,0 +1,205 @@
+//! The gated delta rule's prompt steps in chunks (`chunked_gated_delta.py`): a kernel registered
+//! at `gated_delta_rule/prefill`, so a step that computes several tokens of a request launches it
+//! and a decode step keeps the kernel it had.
+//!
+//! The program traverses a request's new tokens in chunks of `chunk` tokens aligned to absolute
+//! positions and solves each chunk at once in its WY representation, the inverse of its unit
+//! lower-triangular matrix by forward substitution, one row from the rows before it. The chunk is
+//! the package's parameter, which the deployment states in its `register` call; the context's
+//! checkpoints fall at chunk ends, so it divides the context's block of positions.
+
+use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use uniserve::context;
+use uniserve::ops::{GatedDeltaRule, GatedDeltaRuleArgs, Kernel, axes};
+use uniserve::tensor::{DType, Tensor};
+use uniserve::{Error, Result, register};
+
+/// The kernel's source: the Triton function `_chunked_gated_delta_kernel` of the module
+/// `chunked_gated_delta`.
+const SOURCE: Source = Source::Triton {
+    files: &[File {
+        path: "chunked_gated_delta.py",
+        text: include_str!("chunked_gated_delta.py"),
+    }],
+    module: "chunked_gated_delta",
+    kernel: "_chunked_gated_delta_kernel",
+};
+
+/// The value columns one program owns of a head's state.
+const BLOCK: usize = 64;
+
+/// The gated delta rule of prompt steps, a request's tokens solved `chunk` at a time.
+pub struct ChunkedGatedDelta {
+    /// Tokens one chunk solves at once: a power of two of at least sixteen, a tensor-core
+    /// product's least extent.
+    pub chunk: usize,
+}
+
+/// Registers [`ChunkedGatedDelta`] for the prompt steps of `gated_delta_rule`, in chunks of
+/// `chunk` tokens.
+///
+/// # Panics
+///
+/// A chunk that is not a power of two of at least sixteen.
+pub fn register(chunk: usize) {
+    assert!(
+        chunk.is_power_of_two() && chunk >= 16,
+        "the gated delta rule is solved in chunks of a power of two of at least sixteen tokens, \
+         not {chunk}"
+    );
+    register::kernel::<GatedDeltaRule>("prefill", ChunkedGatedDelta { chunk });
+}
+
+/// Triton's name of a pointer to elements of `dtype`, aligned: every operand is a contiguous
+/// tensor the base allocated or a weight.
+fn pointer(dtype: DType) -> Result<Value> {
+    let name = match dtype {
+        DType::Bf16 => "*bf16",
+        DType::F16 => "*fp16",
+        DType::F32 => "*fp32",
+        other => {
+            return Err(Error::new(format!(
+                "gated_delta_rule computes no {} rows",
+                other.name()
+            )));
+        }
+    };
+    Ok(Value::Type {
+        name,
+        aligned: true,
+    })
+}
+
+/// The launch type of an integer argument, as the base passes every integer: an `i64`.
+const INTEGER: Value = Value::Type {
+    name: "i64",
+    aligned: false,
+};
+
+impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
+    fn launch(&self, arguments: GatedDeltaRuleArgs<'_>) -> Result<()> {
+        let GatedDeltaRuleArgs {
+            query,
+            key,
+            value,
+            a,
+            b,
+            a_log,
+            dt_bias,
+            axes,
+            present,
+            layer,
+            out,
+            ..
+        } = arguments;
+
+        let (&[_, key_heads, key_dim], &[_, value_heads, value_dim]) =
+            (query.shape().as_slice(), value.shape().as_slice())
+        else {
+            return Err(Error::new(format!(
+                "gated_delta_rule over queries of {:?} and values of {:?}: [tokens, heads, dim] \
+                 expected",
+                query.shape(),
+                value.shape()
+            )));
+        };
+        let block = value_dim.min(BLOCK);
+        if key_heads == 0
+            || !value_heads.is_multiple_of(key_heads)
+            || !value_dim.is_multiple_of(block)
+        {
+            return Err(Error::new(format!(
+                "{value_heads} value heads of {value_dim} over {key_heads} key heads of {key_dim}"
+            )));
+        }
+
+        // The program reads each tensor's rows one after another: the heads of a token are the
+        // convolved row's views, made contiguous, one token `heads · dim` apart.
+        let (query, key, value) = (query.contiguous()?, key.contiguous()?, value.contiguous()?);
+        let (a, b) = (a.contiguous()?, b.contiguous()?);
+        if query.shape() != key.shape() {
+            return Err(Error::new(format!(
+                "queries of {:?} and keys of {:?}",
+                query.shape(),
+                key.shape()
+            )));
+        }
+
+        let field = context::field::<GatedDeltaRule>(present, layer)?;
+        let requests = field.blocks.len();
+        // A block's state starts `frame_elements` elements after the previous block's.
+        let block_stride = field.frames.width();
+
+        let dtype = query.dtype();
+        let element = pointer(dtype)?;
+        let column = Value::Type {
+            name: "*i32",
+            aligned: false,
+        };
+        let constants: [Constant; 27] = [
+            ("query_ptr", element),
+            ("key_ptr", element),
+            ("value_ptr", element),
+            ("a_ptr", pointer(a.dtype())?),
+            ("b_ptr", pointer(b.dtype())?),
+            ("a_log_ptr", pointer(a_log.dtype())?),
+            ("dt_bias_ptr", pointer(dt_bias.dtype())?),
+            ("offsets_ptr", column),
+            ("lengths_ptr", column),
+            ("blocks_ptr", column),
+            ("checkpoints_ptr", column),
+            ("checkpoint_blocks_ptr", column),
+            ("state_ptr", pointer(DType::F32)?),
+            ("out_ptr", element),
+            ("row_stride", INTEGER),
+            ("value_stride", INTEGER),
+            ("gate_stride", INTEGER),
+            ("block_stride", INTEGER),
+            (
+                "scale",
+                Value::Type {
+                    name: "fp32",
+                    aligned: false,
+                },
+            ),
+            ("KEY_HEADS", Value::from(key_heads)),
+            ("VALUE_HEADS", Value::from(value_heads)),
+            ("KEY_DIM", Value::from(key_dim)),
+            ("VALUE_DIM", Value::from(value_dim)),
+            ("BLOCK", Value::from(block)),
+            ("CHUNK", Value::from(self.chunk)),
+            ("VALUE_ROWS", Value::Bool(axes == axes::VALUE_KEY)),
+            ("num_warps", Value::Integer(8)),
+        ];
+        let module = compute::module(SOURCE, &constants)?;
+
+        let mut frames: Tensor = field.frames;
+        compute::launch(
+            &module,
+            Grid {
+                blocks: [value_dim / block, value_heads, requests],
+            },
+            &mut [
+                Arg::Read(&query),
+                Arg::Read(&key),
+                Arg::Read(&value),
+                Arg::Read(&a),
+                Arg::Read(&b),
+                Arg::Read(a_log),
+                Arg::Read(dt_bias),
+                Arg::Read(&field.offsets),
+                Arg::Read(&field.lengths),
+                Arg::Read(&field.blocks),
+                Arg::Read(&field.checkpoints),
+                Arg::Read(&field.checkpoint_blocks),
+                Arg::Write(&mut frames),
+                Arg::Write(out),
+                Arg::Integer(key_heads * key_dim),
+                Arg::Integer(value_heads * value_dim),
+                Arg::Integer(value_heads),
+                Arg::Integer(block_stride),
+                Arg::Float((key_dim as f32).sqrt().recip()),
+            ],
+        )
+    }
+}

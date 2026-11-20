@@ -1,0 +1,15 @@
+[package]
+name = "deployment-qwen36-f16"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The hybrid Qwen3.6 model package with its BF16 weights loaded and multiplied as FP16 by the `f16-weights` package."
+
+[dependencies]
+f16-weights = { path = "../../../packages/f16-weights" }
+qwen36 = { path = "../../../packages/qwen36" }
+uniserve.workspace = true
+
+[lints]
+workspace = true
