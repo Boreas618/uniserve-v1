@@ -8,13 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use registry::{Budget, Host, Instance, Module};
+use registry::{Budget, Instance, Module, Objects};
 use service::lock;
-
-/// An empty host for inspecting a module's registration table without touching checkpoints.
-struct Inspect;
-
-impl Host for Inspect {}
 
 /// The error of a call into the module, as the model library states a refusal.
 fn refused(error: impl std::fmt::Display) -> nn::Error {
@@ -68,7 +63,7 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
         return Ok(BTreeSet::new());
     };
     let module = module(package)?;
-    let instance = Instance::new(&module, Inspect, Budget::MODEL).map_err(refused)?;
+    let instance = Instance::new(&module, Objects::empty(), Budget::MODEL).map_err(refused)?;
     Ok(instance
         .table()
         .all("Kernel")

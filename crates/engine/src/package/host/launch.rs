@@ -1,12 +1,23 @@
 //! Base kernel dispatch, update-comparison reference execution, probe bracketing, and
-//! [`registry::Host`] implementation for [`TensorHost`].
+//! native base-object interface backends for [`TensorHost`].
+
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex};
 
 use nn::TokenBatch;
 use nn::functional::{self as f, Activation, WeightOrder};
 use nn::modules::{Precision, RotaryConfig, Spectrum};
-use registry::{Argument, Host};
+use registry::{
+    Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
+    OperatorBackend, module_extra_borrows, ok_reply, reply, tensor_extra_borrows,
+};
+use service::lock;
 use tensor::{DType, Device, Shape, Tensor};
+use uniserve::interface::Interface;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
+use uniserve::objects::{
+    CheckpointObject, DeviceObject, ModuleObject, RequestStoreObject, TensorObject,
+};
 
 use crate::memory::cache::Blocks;
 
@@ -14,9 +25,14 @@ use super::files::{concatenated, extents, holds, shard, staged};
 use super::weights::{Stacks, exchange_fused, held_experts};
 use super::{
     ExpertStacks, MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Share, Slot,
-    StoredRead, TensorHost, WINDOW, activation, code, dtype, expert_slots, ordered_slots,
-    record_field, ring_lanes, state_axes,
+    StoredRead, TensorHost, WINDOW, activation, adopt_slot, code, derive_slot, dtype, expert_slots,
+    lend_slot, ordered_slots, record_field, ring_lanes, slot_ref, state_axes,
 };
+
+/// Decodes a boundary mesh-axis code into [`Axis`].
+fn axis_of(code: u32) -> Result<Axis, String> {
+    Axis::of(code).ok_or_else(|| format!("no mesh axis has the code {code}"))
+}
 
 /// The batch's count of live tokens as a routed block of a rank at `mesh` reads it: a member of
 /// a sequence split routes every row of its share, which the whole batch's count does not bound.
@@ -312,15 +328,87 @@ impl TensorHost {
         ) || Self::covers_layer(operator)
     }
 
-    fn launch_replaced(&mut self, key: &str, arguments: &[Argument]) -> Result<bool, String> {
+    fn launch_replaced(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+    ) -> Result<bool, String> {
         let Some(replaced) = self.replaced.as_ref().and_then(std::sync::Weak::upgrade) else {
             return Ok(false);
         };
-        replaced.launch_reference(key, arguments, &mut self.tensors, &mut self.launched)
+        replaced.launch_reference(key, arguments, handles, &mut self.launched)
     }
 
     /// The base's kernel at `key` on `arguments`.
-    fn launch(&mut self, key: &str, arguments: &[Argument]) -> Result<Vec<u32>, String> {
+    pub(crate) fn launch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+    ) -> Result<Vec<u32>, String> {
+        LaunchOps {
+            host: self,
+            handles,
+        }
+        .run(key, arguments)
+    }
+}
+
+/// Scopes [`TensorHost`] alongside the active [`Handles`] table for base operator dispatch.
+struct LaunchOps<'a> {
+    host: &'a mut TensorHost,
+    handles: &'a mut Handles<ObjectEntry>,
+}
+
+impl Deref for LaunchOps<'_> {
+    type Target = TensorHost;
+
+    fn deref(&self) -> &Self::Target {
+        self.host
+    }
+}
+
+impl DerefMut for LaunchOps<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.host
+    }
+}
+
+impl LaunchOps<'_> {
+    fn tensor(&self, handle: u32) -> Result<&Tensor, String> {
+        self.host.tensor(self.handles, handle)
+    }
+
+    fn bind(&mut self, handle: u32, tensor: Tensor) -> Result<(), String> {
+        self.host.bind(self.handles, handle, tensor)
+    }
+
+    fn slot_dtype(&self, handle: u32) -> Option<DType> {
+        self.host.slot_dtype(self.handles, handle)
+    }
+
+    fn projection_of(&self, weight: u32) -> Option<&Arc<nn::modules::Linear>> {
+        self.host.projection_of(self.handles, weight)
+    }
+
+    fn brought(&mut self, handle: u32, pinned: Option<DType>) -> Result<Tensor, String> {
+        self.host.brought(self.handles, handle, pinned)
+    }
+
+    fn adopt_read(&mut self, slot: Slot) -> u32 {
+        adopt_slot(self.handles, slot, Access::Read)
+    }
+
+    fn adopt_write(&mut self, slot: Slot) -> u32 {
+        adopt_slot(self.handles, slot, Access::Write)
+    }
+
+    fn launch_layer(&mut self, key: &str, arguments: &[Argument]) -> Option<Result<Vec<u32>, String>> {
+        self.host.launch_layer(self.handles, key, arguments)
+    }
+
+    fn run(&mut self, key: &str, arguments: &[Argument]) -> Result<Vec<u32>, String> {
         self.launched += 1;
         let operator = key.split('/').next().unwrap_or(key);
         let fail = |error: nn::Error| format!("{key}: {error}");
@@ -328,13 +416,13 @@ impl TensorHost {
         match (operator, arguments) {
             ("load", [Argument::Read(stored), Argument::Output]) => {
                 // A projection is on the device as the base loaded it.
-                if let Some(Slot::Projection(projection)) = self.tensors.get(*stored) {
+                if let Some(Slot::Projection(projection)) = slot_ref(self.handles, *stored) {
                     let projection = projection.clone();
-                    return Ok(vec![self.tensors.adopt(Slot::Projection(projection))]);
+                    return Ok(vec![self.adopt_read(Slot::Projection(projection))]);
                 }
                 // The checkpoint's tensor, as its loader reads it onto the device.
                 let tensor = self.brought(*stored, None)?;
-                let handle = self.tensors.adopt(Slot::Bound(tensor));
+                let handle = self.adopt_read(Slot::Bound(tensor));
                 if let Some(name) = self.read.get(stored).cloned() {
                     self.read.insert(handle, name);
                 }
@@ -363,7 +451,7 @@ impl TensorHost {
                         .constant("inv_freq", DType::F32, frequencies.len(), &frequencies)
                         .map_err(fail)
                 })?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(tensor))])
+                Ok(vec![self.adopt_read(Slot::Bound(tensor))])
             }
 
             (
@@ -686,7 +774,7 @@ impl TensorHost {
                     .tensor(*x)?
                     .contiguous()
                     .map_err(|error| format!("{key}: {error}"))?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(laid))])
+                Ok(vec![self.adopt_write(Slot::Bound(laid))])
             }
 
             (
@@ -706,7 +794,7 @@ impl TensorHost {
                     *stepwise != 0,
                 )
                 .map_err(fail)?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(gated))])
+                Ok(vec![self.adopt_write(Slot::Bound(gated))])
             }
 
             (
@@ -844,7 +932,7 @@ impl TensorHost {
                     live_tokens(batch, &self.mesh),
                 )
                 .map_err(fail)?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(maps))])
+                Ok(vec![self.adopt_write(Slot::Bound(maps))])
             }
 
             (
@@ -870,7 +958,7 @@ impl TensorHost {
                         top,
                     )
                     .map_err(fail)?;
-                    return Ok(vec![self.tensors.adopt(Slot::Bound(gated))]);
+                    return Ok(vec![self.adopt_write(Slot::Bound(gated))]);
                 }
                 let gated = match self.packed.get(up_gate) {
                     Some(stack) => {
@@ -892,7 +980,7 @@ impl TensorHost {
                     ),
                 }
                 .map_err(fail)?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(gated))])
+                Ok(vec![self.adopt_write(Slot::Bound(gated))])
             }
 
             (
@@ -914,7 +1002,7 @@ impl TensorHost {
                         (routes[0], routes[1]),
                     )
                     .map_err(fail)?;
-                    return Ok(vec![self.tensors.adopt(Slot::Bound(products))]);
+                    return Ok(vec![self.adopt_write(Slot::Bound(products))]);
                 }
                 let products = match self.packed.get(down) {
                     Some(stack) => {
@@ -936,7 +1024,7 @@ impl TensorHost {
                     ),
                 }
                 .map_err(fail)?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(products))])
+                Ok(vec![self.adopt_write(Slot::Bound(products))])
             }
 
             (
@@ -1069,19 +1157,19 @@ impl TensorHost {
 
                 match stacks {
                     ExpertStacks::Dense(up_gate, down) => Ok(vec![
-                        self.tensors.adopt(Slot::Bound(up_gate)),
-                        self.tensors.adopt(Slot::Bound(down)),
+                        self.adopt_read(Slot::Bound(up_gate)),
+                        self.adopt_read(Slot::Bound(down)),
                     ]),
                     ExpertStacks::WeightOnly(up_gate, down) => {
-                        let gated = self.tensors.adopt(Slot::Bound(up_gate.values.clone()));
-                        let projected = self.tensors.adopt(Slot::Bound(down.values.clone()));
+                        let gated = self.adopt_read(Slot::Bound(up_gate.values.clone()));
+                        let projected = self.adopt_read(Slot::Bound(down.values.clone()));
                         self.weight_only.insert(gated, *up_gate);
                         self.weight_only.insert(projected, *down);
                         Ok(vec![gated, projected])
                     }
                     ExpertStacks::Packed(up_gate, down, fused) => {
-                        let gated = self.tensors.adopt(Slot::Bound(up_gate.values.clone()));
-                        let projected = self.tensors.adopt(Slot::Bound(down.values.clone()));
+                        let gated = self.adopt_read(Slot::Bound(up_gate.values.clone()));
+                        let projected = self.adopt_read(Slot::Bound(down.values.clone()));
                         self.packed.insert(gated, *up_gate);
                         self.packed.insert(projected, *down);
                         if let Some(tables) = fused {
@@ -1133,13 +1221,13 @@ impl TensorHost {
                     .ok_or_else(|| format!("{key}: context layer {layer} holds no index keys"))?;
                 let (tables, slots) = (pages.tables.clone(), batch.slot_mapping.clone());
 
-                let keys_handle = self.tensors.adopt(Slot::Bound(keys));
+                let keys_handle = self.adopt_write(Slot::Bound(keys));
                 self.index_planes
                     .insert(keys_handle, (slots.clone(), (*ratio).max(1) as usize));
                 Ok(vec![
                     keys_handle,
-                    self.tensors.adopt(Slot::Bound(tables)),
-                    self.tensors.adopt(Slot::Bound(slots)),
+                    self.adopt_read(Slot::Bound(tables)),
+                    self.adopt_read(Slot::Bound(slots)),
                 ])
             }
 
@@ -1168,7 +1256,7 @@ impl TensorHost {
                     self.tensor(*visible)?,
                 )
                 .map_err(fail)?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(scores))])
+                Ok(vec![self.adopt_write(Slot::Bound(scores))])
             }
 
             (
@@ -1195,7 +1283,7 @@ impl TensorHost {
                     *scale,
                 )
                 .map_err(fail)?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(attended))])
+                Ok(vec![self.adopt_write(Slot::Bound(attended))])
             }
 
             (
@@ -1235,8 +1323,8 @@ impl TensorHost {
                 let positions = rows(&positions.clone(), ring_lanes(*axes as usize))?;
 
                 Ok(vec![
-                    self.tensors.adopt(Slot::Bound(keys)),
-                    self.tensors.adopt(Slot::Bound(positions)),
+                    self.adopt_write(Slot::Bound(keys)),
+                    self.adopt_write(Slot::Bound(positions)),
                 ])
             }
 
@@ -1246,7 +1334,7 @@ impl TensorHost {
                     .token_history
                     .clone()
                     .ok_or_else(|| format!("{key}: the step lends no ids before its entries"))?;
-                Ok(vec![self.tensors.adopt(Slot::Bound(history))])
+                Ok(vec![self.adopt_read(Slot::Bound(history))])
             }
 
             (
@@ -1260,8 +1348,8 @@ impl TensorHost {
             ) => {
                 let (values, ids) = f::top_k(self.tensor(*scores)?, *k as u32).map_err(fail)?;
                 Ok(vec![
-                    self.tensors.adopt(Slot::Bound(values)),
-                    self.tensors.adopt(Slot::Bound(ids)),
+                    self.adopt_write(Slot::Bound(values)),
+                    self.adopt_write(Slot::Bound(ids)),
                 ])
             }
 
@@ -1293,6 +1381,34 @@ impl TensorHost {
 }
 
 impl TensorHost {
+    /// Wraps this host into a [`registry::Objects`] table registering `Checkpoint`, `Tensor`,
+    /// `Device`, `Module`, `RequestStore`, base operators, and probe brackets. Returns the
+    /// object table, the shared host handle, and the adopted read-only `"Checkpoint"` handle
+    /// passed to `Model::open`.
+    pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>, Handle) {
+        let host = Arc::new(Mutex::new(self));
+        let mut objects = Objects::new();
+        objects.register_backend(CheckpointBackend(Arc::clone(&host)));
+        let checkpoint = objects.adopt_payload(
+            <dyn CheckpointObject as Interface>::NAME,
+            (),
+            Access::Read,
+        );
+        objects.register_backend(TensorBackend(Arc::clone(&host)));
+        objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
+        objects.register_backend(ModuleBackend(Arc::clone(&host)));
+        objects.register_service::<dyn RequestStoreObject>(
+            Box::new(RequestStoreService(Arc::clone(&host))),
+            Access::Read,
+        );
+        objects.set_operators(TensorOperators(Arc::clone(&host)));
+        let probe_host = Arc::clone(&host);
+        objects.set_probe(move |function, exit| {
+            lock(&probe_host).bracket(function, exit);
+        });
+        (objects, host, checkpoint)
+    }
+
     /// A bracketed function of the package entered (`exit` false) or returned, inside a forward:
     /// the context's profiler places its probe point while the forward is captured, which every
     /// replay of the graph then runs (`crate::profiling::markers`). A point the profiler cannot
@@ -1321,19 +1437,14 @@ impl TensorHost {
             tracing::warn!(%error, "a probe point failed");
         }
     }
-}
 
-impl Host for TensorHost {
-    fn probe(&mut self, function: u32, exit: bool) {
-        self.bracket(function, exit);
-    }
-
-    fn checkpoint_file(&mut self, _checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
+    fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
         self.files.read(name)
     }
 
     fn context_field(
         &mut self,
+        handles: &mut Handles<ObjectEntry>,
         present: u32,
         layer: u64,
         operator: &str,
@@ -1368,8 +1479,7 @@ impl Host for TensorHost {
         let lent = [offsets, lengths, blocks, checkpoints, kept, view].map(Tensor::clone);
 
         // A compared call's candidate advances the states the reference advances after it: the
-        // blocks it may write are kept as they are and written back when it ends
-        // ([`Host::restore`]).
+        // blocks it may write are kept as they are and written back when it ends.
         if !self.lent.is_empty() {
             let mut held: Vec<i64> = Vec::new();
             for column in [&lent[2], &lent[4]] {
@@ -1392,10 +1502,20 @@ impl Host for TensorHost {
             self.saved.push((lent[5].clone(), held, snapshot));
         }
 
-        Ok(lent.into_iter().map(|tensor| self.lend(tensor)).collect())
+        // Metadata tables [offsets, lengths, blocks, checkpoints, kept] are read-only; the state
+        // pool view is writable.
+        let [offsets, lengths, blocks, checkpoints, kept, view] = lent;
+        Ok(vec![
+            lend_slot(handles, Slot::Bound(offsets), Access::Read),
+            lend_slot(handles, Slot::Bound(lengths), Access::Read),
+            lend_slot(handles, Slot::Bound(blocks), Access::Read),
+            lend_slot(handles, Slot::Bound(checkpoints), Access::Read),
+            lend_slot(handles, Slot::Bound(kept), Access::Read),
+            lend_slot(handles, Slot::Bound(view), Access::Write),
+        ])
     }
 
-    fn checkpoint_holds(&mut self, _checkpoint: u32, name: &str) -> Result<bool, String> {
+    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
         if let Some(holds) = self.holds.get(name) {
             return Ok(*holds);
         }
@@ -1404,9 +1524,9 @@ impl Host for TensorHost {
         Ok(holds)
     }
 
-    fn checkpoint_tensor(
+    pub(super) fn checkpoint_tensor(
         &mut self,
-        _checkpoint: u32,
+        handles: &mut Handles<ObjectEntry>,
         name: &str,
         axis: u32,
         split: Split,
@@ -1416,13 +1536,13 @@ impl Host for TensorHost {
             _ => Share::Split { axis, split },
         };
         if let Some(projection) = self.projection(name, share)? {
-            return Ok(self.tensors.adopt(Slot::Projection(projection)));
+            return Ok(adopt_slot(handles, Slot::Projection(projection), Access::Read));
         }
         let read = match split.parts {
             1 => StoredRead::Whole(name.to_owned()),
             _ => StoredRead::Shard(name.to_owned(), axis, split),
         };
-        let handle = self.stored(read, |loader| {
+        let handle = self.stored(handles, read, |loader| {
             let (mut dims, dtype) = extents(loader.checkpoint(), name)
                 .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
             if split.parts > 1 {
@@ -1437,31 +1557,26 @@ impl Host for TensorHost {
         Ok(handle)
     }
 
-    fn tensor_host(&mut self, shape: &[u64], element: u32, bytes: &[u8]) -> Result<u32, String> {
+    fn tensor_host(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        shape: &[u64],
+        element: u32,
+        bytes: &[u8],
+    ) -> Result<u32, String> {
         let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
         let made = super::operators::host_tensor(&shape, dtype(element)?, bytes)?;
 
-        Ok(self.tensors.adopt(Slot::Bound(made)))
+        Ok(adopt_slot(handles, Slot::Bound(made), Access::Write))
     }
 
-    fn request_field(&mut self, request: u64, field: u32) -> u64 {
-        record_field(self.requests.get(request as usize), field)
-    }
-
-    fn request_extra(&mut self, request: u64, name: &str) -> Option<String> {
-        self.requests
-            .get(request as usize)?
-            .extra
-            .get(name)
-            .cloned()
-    }
-
-    /// A copy into the context of rows lent to the call keeps the copied rows there for the
-    /// next draft: the runner keeps the step's hidden states, which the forward returns, so the
-    /// copy records which rows it named and moves nothing ([`PackageModel`] checks that they
-    /// are the returned ones).
-    fn copy(&mut self, to: u32, from: u32) -> Result<(), String> {
-        self.tensor(from)?;
+    fn copy(
+        &mut self,
+        handles: &Handles<ObjectEntry>,
+        to: u32,
+        from: u32,
+    ) -> Result<(), String> {
+        self.tensor(handles, from)?;
         match &mut self.rows {
             Some((present, kept)) if *present == to => {
                 *kept = Some(from);
@@ -1473,33 +1588,56 @@ impl Host for TensorHost {
         }
     }
 
-    /// A sum over the ranks of `axis`, in place: the collective of the rank's context, whose
-    /// groups execution set (`nn::collective`).
-    fn all_reduce(&mut self, axis: Axis, tensor: u32) -> Result<(), String> {
-        let x = self.storage(tensor)?;
+    fn all_reduce(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        tensor: u32,
+    ) -> Result<(), String> {
+        let x = self.storage(handles, tensor)?;
         self.along(axis, || nn::collective::all_reduce(&x))
             .map_err(|error| format!("all_reduce: {error}"))
     }
 
-    /// Every rank's `send` into `receive` in rank order, over the ranks of `axis`.
-    fn all_gather(&mut self, axis: Axis, send: u32, receive: u32) -> Result<(), String> {
-        let (send, receive) = (self.tensor(send)?.clone(), self.storage(receive)?);
+    fn all_gather(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        send: u32,
+        receive: u32,
+    ) -> Result<(), String> {
+        let (send, receive) = (
+            self.tensor(handles, send)?.clone(),
+            self.storage(handles, receive)?,
+        );
         self.along(axis, || nn::collective::all_gather(&send, &receive))
             .map_err(|error| format!("all_gather: {error}"))
     }
 
-    /// Equal blocks of `send` exchanged with every rank of `axis` into `receive`.
-    fn all_to_all(&mut self, axis: Axis, send: u32, receive: u32) -> Result<(), String> {
-        let (send, receive) = (self.tensor(send)?.clone(), self.storage(receive)?);
+    fn all_to_all(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        send: u32,
+        receive: u32,
+    ) -> Result<(), String> {
+        let (send, receive) = (
+            self.tensor(handles, send)?.clone(),
+            self.storage(handles, receive)?,
+        );
         self.along(axis, || nn::collective::all_to_all(&send, &receive))
             .map_err(|error| format!("all_to_all: {error}"))
     }
 
-    /// Rank `root`'s tensor on every rank of `axis`: the collective of the rank's context over
-    /// a contiguous copy of `tensor`, `root`'s elements in a tensor of its own on every rank.
-    fn broadcast(&mut self, axis: Axis, tensor: u32, root: u32) -> Result<u32, String> {
+    fn broadcast(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        tensor: u32,
+        root: u32,
+    ) -> Result<u32, String> {
         let x = self
-            .tensor(tensor)?
+            .tensor(handles, tensor)?
             .contiguous()
             .map_err(|error| format!("broadcast: {error}"))?;
         let mut received = None;
@@ -1510,13 +1648,20 @@ impl Host for TensorHost {
         .map_err(|error| format!("broadcast: {error}"))?;
 
         let received = received.ok_or("broadcast: the collective returned nothing")?;
-        Ok(self.tensors.adopt(Slot::Bound(received)))
+        Ok(adopt_slot(handles, Slot::Bound(received), Access::Write))
     }
 
-    /// Starts the exchange of `send` into `receive` along `axis`: the handle is the context's
-    /// number of the collective in flight, which [`Host::wait`] takes back.
-    fn start_all_to_all(&mut self, axis: Axis, send: u32, receive: u32) -> Result<u32, String> {
-        let (send, receive) = (self.tensor(send)?.clone(), self.storage(receive)?);
+    fn start_all_to_all(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        send: u32,
+        receive: u32,
+    ) -> Result<u32, String> {
+        let (send, receive) = (
+            self.tensor(handles, send)?.clone(),
+            self.storage(handles, receive)?,
+        );
         let mut started = 0;
         self.along(axis, || {
             started = nn::collective::start_all_to_all(&send, &receive)?;
@@ -1526,16 +1671,15 @@ impl Host for TensorHost {
         u32::try_from(started).map_err(|_| format!("collective {started} has no handle"))
     }
 
-    /// Starts the delivery of rows of `gathered` along `axis`, as
-    /// [`Host::start_all_to_all`] starts its exchange.
     fn start_gather_rows(
         &mut self,
+        handles: &mut Handles<ObjectEntry>,
         axis: Axis,
         gathered: u32,
         own: u64,
         (first, count): (u64, u64),
     ) -> Result<u32, String> {
-        let gathered = self.storage(gathered)?;
+        let gathered = self.storage(handles, gathered)?;
         let mut started = 0;
         self.along(axis, || {
             started = nn::collective::start_gather_rows(&gathered, own, first, count)?;
@@ -1545,17 +1689,12 @@ impl Host for TensorHost {
         u32::try_from(started).map_err(|_| format!("collective {started} has no handle"))
     }
 
-    /// Orders the forward after the collective `work` started along `axis`.
-    fn wait(&mut self, axis: Axis, work: u32) -> Result<(), String> {
+    fn wait(&self, axis: Axis, work: u32) -> Result<(), String> {
         self.along(axis, || nn::collective::finish(work as usize))
             .map_err(|error| format!("wait: {error}"))
     }
 
-    /// The rank's place in the block of `component`, as the deployment placed it: a component
-    /// of the checkpoint that no block splits is whole on the rank.
-    fn checkpoint_mesh(&mut self, _checkpoint: u32, component: &str) -> Result<DeviceMesh, String> {
-        // A pipeline's rank states every component it computes with; one it states not is
-        // computed by other ranks' blocks.
+    fn checkpoint_mesh(&self, component: &str) -> Result<DeviceMesh, String> {
         if let Some(components) = &self.components {
             return components.get(component).copied().ok_or_else(|| {
                 format!("this rank computes with no `{component}` of the checkpoint")
@@ -1567,16 +1706,15 @@ impl Host for TensorHost {
         }
     }
 
-    fn expert_order(&mut self, block: &str) -> Vec<u32> {
+    fn expert_order(&self, block: &str) -> Vec<u32> {
         self.order.get(block).cloned().unwrap_or_default()
     }
 
     fn checkpoint_select(
         &mut self,
-        _checkpoint: u32,
+        handles: &mut Handles<ObjectEntry>,
         parts: &[uniserve::base::Part],
     ) -> Result<u32, String> {
-        // One run of a projection's rows is its share of the output channels.
         if let [(name, selection)] = parts
             && let [(0, runs)] = selection.as_slice()
             && let [(first, count)] = runs.as_slice()
@@ -1588,9 +1726,9 @@ impl Host for TensorHost {
                 },
             )?
         {
-            return Ok(self.tensors.adopt(Slot::Projection(projection)));
+            return Ok(adopt_slot(handles, Slot::Projection(projection), Access::Read));
         }
-        self.stored(StoredRead::Select(parts.to_vec()), |loader| {
+        self.stored(handles, StoredRead::Select(parts.to_vec()), |loader| {
             let (stage, parts) = staged(loader.checkpoint(), parts)?;
             let (shape, _) = concatenated(&parts, |name| {
                 stage
@@ -1606,8 +1744,12 @@ impl Host for TensorHost {
         })
     }
 
-    fn tensor_shape(&mut self, tensor: u32) -> Result<Vec<u64>, String> {
-        let shape = match self.tensors.get(tensor) {
+    fn tensor_shape(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        tensor: u32,
+    ) -> Result<Vec<u64>, String> {
+        let shape = match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => tensor.dims().to_vec(),
             Some(Slot::Declared { shape, .. } | Slot::Stored { shape, .. }) => shape.clone(),
             Some(Slot::Projection(projection)) => projection.shape.clone(),
@@ -1616,8 +1758,8 @@ impl Host for TensorHost {
         Ok(shape.into_iter().map(|extent| extent as u64).collect())
     }
 
-    fn tensor_dtype(&mut self, tensor: u32) -> Result<u32, String> {
-        match self.tensors.get(tensor) {
+    fn tensor_dtype(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u32, String> {
+        match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => code(tensor.dtype()),
             Some(Slot::Declared { dtype, .. } | Slot::Stored { dtype, .. }) => code(*dtype),
             Some(Slot::Projection(projection)) => code(projection.dtype),
@@ -1625,25 +1767,35 @@ impl Host for TensorHost {
         }
     }
 
-    fn tensor_temporary(&mut self, shape: &[u64], element: u32) -> Result<u32, String> {
-        Ok(self.tensors.adopt(Slot::Declared {
-            shape: shape.iter().map(|extent| *extent as usize).collect(),
-            dtype: dtype(element)?,
-        }))
+    fn tensor_temporary(
+        &self,
+        handles: &mut Handles<ObjectEntry>,
+        shape: &[u64],
+        element: u32,
+    ) -> Result<u32, String> {
+        Ok(adopt_slot(
+            handles,
+            Slot::Declared {
+                shape: shape.iter().map(|extent| *extent as usize).collect(),
+                dtype: dtype(element)?,
+            },
+            Access::Write,
+        ))
     }
 
-    fn tensor_release(&mut self, tensor: u32) {
-        self.tensors.release(tensor);
-    }
-
-    fn tensor_reshape(&mut self, tensor: u32, shape: &[u64]) -> Result<u32, String> {
+    fn tensor_reshape(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        tensor: u32,
+        shape: &[u64],
+    ) -> Result<u32, String> {
         let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
         let viewed = self
-            .tensor(tensor)?
+            .tensor(handles, tensor)?
             .reshape(Shape::from(shape))
             .map_err(|error| format!("reshaping tensor {tensor}: {error}"))?;
 
-        let handle = self.tensors.adopt(Slot::Bound(viewed));
+        let handle = derive_slot(handles, tensor, Slot::Bound(viewed))?;
         if let Some(name) = self.read.get(&tensor).cloned() {
             self.read.insert(handle, name);
         }
@@ -1654,47 +1806,78 @@ impl Host for TensorHost {
     }
 
     fn tensor_narrow(
-        &mut self,
+        &self,
+        handles: &mut Handles<ObjectEntry>,
         tensor: u32,
         axis: u32,
         start: u64,
         len: u64,
     ) -> Result<u32, String> {
         let viewed = self
-            .tensor(tensor)?
+            .tensor(handles, tensor)?
             .narrow(axis as usize, start as usize, len as usize)
             .map_err(|error| format!("narrowing tensor {tensor}: {error}"))?;
 
-        Ok(self.tensors.adopt(Slot::Bound(viewed)))
+        derive_slot(handles, tensor, Slot::Bound(viewed))
     }
 
-    fn call(&mut self, key: &str, arguments: &[Argument]) -> Result<Vec<u32>, String> {
-        self.launch(key, arguments)
+    fn compile_module(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        message: &[u8],
+    ) -> Result<u32, String> {
+        let module = super::super::compute::module(message)?;
+        let key = module.key().to_string();
+        if let Some(&handle) = self.module_handles.get(&key) {
+            handles
+                .replace_object(handle, ObjectEntry::Payload(Box::new(module)))
+                .map_err(|fault| fault.to_string())?;
+            return Ok(handle);
+        }
+        let handle = handles.adopt(
+            Objects::MODULE_INTERFACE,
+            ObjectEntry::Payload(Box::new(module)),
+            Access::Read,
+        );
+        self.module_handles.insert(key, handle);
+        Ok(handle)
     }
 
-    /// A module's kernel is observed as the base's are: a capture of an attached kernel places
-    /// a probe before its launches ([`ops::begin_call`]).
-    fn begin_call(&mut self, key: &str, _path: &str) -> Result<(), String> {
-        ops::begin_call(key).map_err(|error| error.to_string())
+    fn launch_module(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        module: u32,
+        grid: [u64; 3],
+        arguments: &[Argument],
+    ) -> Result<(), String> {
+        self.launched += 1;
+        let held = handles
+            .check(module, Objects::MODULE_INTERFACE, Access::Read)
+            .map_err(|fault| fault.to_string())?
+            .downcast_ref::<ops::compute::Module>()
+            .cloned()
+            .ok_or_else(|| format!("no module is named {module}"))?;
+
+        super::super::compute::launch(&held, grid, arguments, |handle, written| {
+            if written {
+                self.storage(handles, handle)
+            } else {
+                self.tensor(handles, handle).cloned()
+            }
+        })
     }
 
-    /// A launch table names a module's kernel by the path it is registered at and the identity
-    /// [`ops::PACKAGE`]: the modules its launch reached are the ones a generation loads for it.
-    /// The probe its beginning placed gets its stamp behind its launches.
-    fn end_call(&mut self, _key: &str, path: &str) -> Result<(), String> {
-        ops::end_call(path, ops::PACKAGE).map_err(|error| error.to_string())
-    }
-
-    fn compares(&mut self, key: &str) -> bool {
+    pub(crate) fn compares(&self, key: &str) -> bool {
         let active = ops::comparison::current()
             .is_some_and(|(comparison, _)| ops::comparison::lock(&comparison).compares(key));
-        // Only compare operators that have a reference implementation in either the serving
-        // module being replaced or the base engine; brand-new fused package operators run
-        // directly and are verified end-to-end by trial agreement.
         active && (self.has_replaced(key) || Self::covers_base(key))
     }
 
-    fn lend(&mut self, written: &[u32]) -> Result<(), String> {
+    pub(crate) fn lend_compare(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        written: &[u32],
+    ) -> Result<(), String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
         self.saved_planes.clear();
@@ -1703,7 +1886,7 @@ impl Host for TensorHost {
         let mut to_bind: Vec<(usize, u32, Tensor)> = Vec::new();
 
         for (index, &handle) in written.iter().enumerate() {
-            let tensor = self.storage(handle)?;
+            let tensor = self.storage(handles, handle)?;
             if let Some((slots_tensor, ratio)) = self.index_planes.get(&handle).cloned()
                 && tensor.is_contiguous()
                 && let Some(&row_elems) = tensor.dims().last()
@@ -1740,19 +1923,20 @@ impl Host for TensorHost {
                 tensor.device(),
             )
             .map_err(|error| error.to_string())?;
-            self.bind(handle, lent)?;
+            handles
+                .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(lent))))
+                .map_err(|fault| fault.to_string())?;
             self.lent.push((handle, tensor));
         }
         Ok(())
     }
 
-    /// The candidate's outputs are what its kernel left at the written handles: a kernel of the
-    /// base binds tensors of its own there, whose bytes the comparison takes into the shadow
-    /// outputs before the handles name the call's own tensors again.
-    fn restore(&mut self, written: &[u32]) -> Result<(), String> {
+    pub(crate) fn restore_compare(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        written: &[u32],
+    ) -> Result<(), String> {
         let written = &self.outputs(written);
-        // The states the candidate advanced go back to what they were, which the reference
-        // advances.
         for (view, blocks, snapshot) in std::mem::take(&mut self.saved) {
             block_scatter(&view, &blocks, &snapshot).map_err(|error| error.to_string())?;
         }
@@ -1773,7 +1957,7 @@ impl Host for TensorHost {
                     {
                         return ops::operand(cand).map_err(|error| error.to_string());
                     }
-                    self.tensor(handle)
+                    self.tensor(handles, handle)
                         .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -1783,13 +1967,16 @@ impl Host for TensorHost {
         }
         for (handle, tensor) in std::mem::take(&mut self.lent) {
             debug_assert!(written.contains(&handle));
-            self.bind(handle, tensor)?;
+            handles
+                .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(tensor))))
+                .map_err(|fault| fault.to_string())?;
         }
         Ok(())
     }
 
-    fn compare(
+    pub(crate) fn compare_call(
         &mut self,
+        handles: &mut Handles<ObjectEntry>,
         key: &str,
         arguments: &[Argument],
         written: &[u32],
@@ -1798,12 +1985,10 @@ impl Host for TensorHost {
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
         let written = &self.outputs(written);
 
-        // The reference: the replaced model's module's kernel where it registers one covering
-        // the key, the base's otherwise.
-        let reference = if self.launch_replaced(key, arguments)? {
+        let reference = if self.launch_replaced(handles, key, arguments)? {
             "module"
         } else {
-            self.launch(key, arguments)?;
+            self.launch(handles, key, arguments)?;
             "base"
         };
 
@@ -1816,7 +2001,7 @@ impl Host for TensorHost {
                 references.push(ops::operand(&snap).map_err(|error| error.to_string())?);
                 ref_snapshots.push(snap);
             } else {
-                let tensor = self.tensor(handle)?;
+                let tensor = self.tensor(handles, handle)?;
                 references.push(ops::operand(tensor).map_err(|error| error.to_string())?);
             }
         }
@@ -1827,44 +2012,304 @@ impl Host for TensorHost {
         drop(saved_planes);
         result
     }
+}
 
-    fn module(&mut self, message: &[u8]) -> Result<u32, String> {
-        let module = super::super::compute::module(message)?;
-        // A kernel asks for its module at every launch; one handle per key keeps the list to the
-        // modules the package compiles. The module responded now replaces the one held: an
-        // instance that ran a meta forward (a profile run) holds a module of no image, which a
-        // launching context then responds with the one its generation loaded.
-        if let Some(held) = self
-            .modules
-            .iter()
-            .position(|held| held.key() == module.key())
-        {
-            self.modules[held] = module;
-            return Ok(held as u32);
-        }
-        self.modules.push(module);
-        Ok((self.modules.len() - 1) as u32)
+struct CheckpointBackend(Arc<Mutex<TensorHost>>);
+
+impl InterfaceBackend for CheckpointBackend {
+    fn interface(&self) -> &'static str {
+        <dyn CheckpointObject as Interface>::NAME
     }
 
-    fn launch(
-        &mut self,
-        module: u32,
-        grid: [u64; 3],
-        arguments: &[Argument],
-    ) -> Result<(), String> {
-        self.launched += 1;
-        let held = self
-            .modules
-            .get(module as usize)
-            .cloned()
-            .ok_or_else(|| format!("no module is named {module}"))?;
+    fn access(&self, method: u32) -> Access {
+        <dyn CheckpointObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Read)
+    }
 
-        super::super::compute::launch(&held, grid, arguments, |handle, written| {
-            if written {
-                self.storage(handle)
-            } else {
-                self.tensor(handle).cloned()
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        let mut host = lock(&self.0);
+        match method {
+            0 => {
+                let (name,): (String,) = uniserve::abi::decode(input)?;
+                reply(host.checkpoint_file(&name))
             }
-        })
+            1 => {
+                let (name,): (String,) = uniserve::abi::decode(input)?;
+                reply(host.checkpoint_holds(&name))
+            }
+            2 => {
+                let (name, axis, split): (String, u32, Split) = uniserve::abi::decode(input)?;
+                reply(host.checkpoint_tensor(handles, &name, axis, split))
+            }
+            3 => {
+                let (parts,): (Vec<uniserve::base::Part>,) = uniserve::abi::decode(input)?;
+                reply(host.checkpoint_select(handles, &parts))
+            }
+            4 => {
+                let (component,): (String,) = uniserve::abi::decode(input)?;
+                reply(host.checkpoint_mesh(&component))
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct TensorBackend(Arc<Mutex<TensorHost>>);
+
+impl InterfaceBackend for TensorBackend {
+    fn interface(&self) -> &'static str {
+        <dyn TensorObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn TensorObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Write)
+    }
+
+    fn extra_borrows(
+        &self,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
+        tensor_extra_borrows(handle, method, input)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        let mut host = lock(&self.0);
+        match method {
+            0 => reply(host.tensor_shape(handles, handle)),
+            1 => reply(host.tensor_dtype(handles, handle)),
+            2 => {
+                let (shape,): (Vec<u64>,) = uniserve::abi::decode(input)?;
+                reply(host.tensor_reshape(handles, handle, &shape))
+            }
+            3 => {
+                let (axis, start, len): (u32, u64, u64) = uniserve::abi::decode(input)?;
+                reply(host.tensor_narrow(handles, handle, axis, start, len))
+            }
+            4 => {
+                handles.release(handle);
+                ok_reply(&())
+            }
+            5 => {
+                let (from,): (u32,) = uniserve::abi::decode(input)?;
+                reply(host.copy(handles, handle, from))
+            }
+            6 => {
+                let (axis,): (u32,) = uniserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.all_reduce(handles, axis, handle)))
+            }
+            7 => {
+                let (axis, send): (u32, u32) = uniserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle)))
+            }
+            8 => {
+                let (axis, send): (u32, u32) = uniserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle)))
+            }
+            9 => {
+                let (axis, send): (u32, u32) = uniserve::abi::decode(input)?;
+                reply(
+                    axis_of(axis)
+                        .and_then(|axis| host.start_all_to_all(handles, axis, send, handle)),
+                )
+            }
+            10 => {
+                let (axis, own, first, count): (u32, u64, u64, u64) =
+                    uniserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| {
+                    host.start_gather_rows(handles, axis, handle, own, (first, count))
+                }))
+            }
+            11 => {
+                let (axis, root): (u32, u32) = uniserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.broadcast(handles, axis, handle, root)))
+            }
+            12 => {
+                let (layer, operator): (u64, String) = uniserve::abi::decode(input)?;
+                reply(host.context_field(handles, handle, layer, &operator))
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct DeviceBackend(Arc<Mutex<TensorHost>>);
+
+impl InterfaceBackend for DeviceBackend {
+    fn interface(&self) -> &'static str {
+        <dyn DeviceObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn DeviceObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Write)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        let mut host = lock(&self.0);
+        match method {
+            0 | 1 => {
+                let (shape, element): (Vec<u64>, u32) = uniserve::abi::decode(input)?;
+                reply(host.tensor_temporary(handles, &shape, element))
+            }
+            2 => {
+                let (shape, element, bytes): (Vec<u64>, u32, Vec<u8>) =
+                    uniserve::abi::decode(input)?;
+                reply(host.tensor_host(handles, &shape, element, &bytes))
+            }
+            3 => {
+                let (source,): (Vec<u8>,) = uniserve::abi::decode(input)?;
+                reply(host.compile_module(handles, &source))
+            }
+            4 => {
+                let (block,): (String,) = uniserve::abi::decode(input)?;
+                ok_reply(&host.expert_order(&block))
+            }
+            5 => {
+                let (axis, work): (u32, u32) = uniserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.wait(axis, work)))
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct ModuleBackend(Arc<Mutex<TensorHost>>);
+
+impl InterfaceBackend for ModuleBackend {
+    fn interface(&self) -> &'static str {
+        <dyn ModuleObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn ModuleObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Read)
+    }
+
+    fn extra_borrows(
+        &self,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
+        module_extra_borrows(handle, method, input)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        let mut host = lock(&self.0);
+        match method {
+            0 => {
+                let (grid, arguments): ([u64; 3], Vec<Argument>) = uniserve::abi::decode(input)?;
+                reply(host.launch_module(handles, handle, grid, &arguments))
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct RequestStoreService(Arc<Mutex<TensorHost>>);
+
+impl RequestStoreObject for RequestStoreService {
+    fn field(&self, request: u64, field: u32) -> u64 {
+        let host = lock(&self.0);
+        record_field(host.requests.get(request as usize), field)
+    }
+
+    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
+        Vec::new()
+    }
+
+    fn extra(&self, request: u64, name: &str) -> Option<String> {
+        let host = lock(&self.0);
+        host.requests
+            .get(request as usize)?
+            .extra
+            .get(name)
+            .cloned()
+    }
+}
+
+struct TensorOperators(Arc<Mutex<TensorHost>>);
+
+impl OperatorBackend for TensorOperators {
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+    ) -> Result<Vec<u32>, String> {
+        lock(&self.0).launch(handles, key, arguments)
+    }
+
+    fn begin_call(&mut self, key: &str, _path: &str) -> Result<(), String> {
+        ops::begin_call(key).map_err(|error| error.to_string())
+    }
+
+    fn end_call(&mut self, _key: &str, path: &str) -> Result<(), String> {
+        ops::end_call(path, ops::PACKAGE).map_err(|error| error.to_string())
+    }
+
+    fn compares(&mut self, key: &str) -> bool {
+        lock(&self.0).compares(key)
+    }
+
+    fn lend(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        written: &[u32],
+    ) -> Result<(), String> {
+        lock(&self.0).lend_compare(handles, written)
+    }
+
+    fn restore(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        written: &[u32],
+    ) -> Result<(), String> {
+        lock(&self.0).restore_compare(handles, written)
+    }
+
+    fn compare(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+        written: &[u32],
+    ) -> Result<(), String> {
+        lock(&self.0).compare_call(handles, key, arguments, written)
     }
 }

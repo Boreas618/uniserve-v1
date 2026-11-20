@@ -33,12 +33,13 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path as FilePath, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ::storage::protocol::{KvProgram, ProgramEvent, ProgramRecord, ProgramStart};
-use registry::{Budget, Error, Instance, Module};
-use uniserve::host::{Host, Level};
+use registry::{Access, Budget, Error, Instance, Level, Module, Objects};
 use uniserve::kv::{Directory, Handoff, Key, Location, Move, Path, Tier, Tiering, Transport};
+use uniserve::objects::LogObject;
 use uniserve::time::Instant;
 
 use crate::timer::Timer;
@@ -59,24 +60,50 @@ const RESTORE: u32 = 4;
 const BUDGET: Budget = Budget {
     fuel: 200_000_000,
     memory: 256 << 20,
+    deadline_ms: 5_000,
 };
 
 /// The most records a deployment's policy keeps for its head; past it the oldest go.
 const RECORDS: usize = 4096;
 
-/// The embedder of a KV policy: what it logs through `uniserve::base::log`, kept as records.
+/// Native `Log` base object for a KV policy: captures structured log records for its head.
+#[derive(Clone)]
 pub(crate) struct Logs {
     program: String,
-    records: Vec<ProgramRecord>,
+    records: Arc<Mutex<Vec<ProgramRecord>>>,
 }
 
-impl Host for Logs {
-    fn log(&mut self, level: Level, text: &str) {
+impl Logs {
+    fn new(program: String) -> Self {
+        Self {
+            program,
+            records: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn drain(&self) -> Vec<ProgramRecord> {
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *records)
+    }
+}
+
+impl LogObject for Logs {
+    fn log(&mut self, level: u32, text: &str) {
+        let Some(level) = Level::from_wire(level) else {
+            return;
+        };
         let event = ProgramEvent::Log {
             level,
             text: text.to_owned(),
         };
-        self.records.push(record(&self.program, event));
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        records.push(record(&self.program, event));
     }
 }
 
@@ -103,7 +130,9 @@ struct Running {
     /// What its head set.
     setup: KvProgram,
     /// The instance; `None` once it ended, until the head sets a policy again.
-    instance: Option<Instance<Logs>>,
+    instance: Option<Instance>,
+    /// Shared log sink attached as `LogObject` to `instance`.
+    logs: Logs,
     /// Fires every period: the tiering step, and the save of the state.
     timer: Timer,
     /// What the head has not drained yet, oldest first.
@@ -120,11 +149,7 @@ impl Running {
 
     /// Moves what the instance logged into the records.
     fn collect(&mut self) {
-        let logged = self
-            .instance
-            .as_mut()
-            .map(|instance| std::mem::take(&mut instance.host_mut().records))
-            .unwrap_or_default();
+        let logged = self.logs.drain();
         self.keep(logged);
     }
 
@@ -307,12 +332,11 @@ impl Programs {
         // Compile and instantiate before saving or replacing the existing policy so an invalid
         // module leaves the running policy untouched.
         let module = Module::new(&setup.module).map_err(|error| error.to_string())?;
-        let logs = Logs {
-            program: setup.name.clone(),
-            records: Vec::new(),
-        };
+        let logs = Logs::new(setup.name.clone());
+        let mut objects = Objects::new();
+        objects.register_service::<dyn LogObject>(Box::new(logs.clone()), Access::Write);
         let mut instance =
-            Instance::new(&module, logs, BUDGET).map_err(|error| error.to_string())?;
+            Instance::new(&module, objects, BUDGET).map_err(|error| error.to_string())?;
         if instance.table().resolve(KV_POLICY, KV_KEY).is_none() {
             return Err("the module registers no KvPolicy at `kv`".to_owned());
         }
@@ -336,6 +360,7 @@ impl Programs {
             Running {
                 setup,
                 instance: Some(instance),
+                logs,
                 timer,
                 records,
             },
@@ -523,7 +548,7 @@ impl Programs {
 
 /// Initializes `instance` for `setup`: restores from state saved under its arguments when that
 /// state decodes as the policy's state type, and configures it from its arguments otherwise.
-fn initialize(instance: &mut Instance<Logs>, setup: &KvProgram) -> Result<ProgramStart, String> {
+fn initialize(instance: &mut Instance, setup: &KvProgram) -> Result<ProgramStart, String> {
     if let Some(saved) = read_state(setup)? {
         match instance.call::<(&[u8],), Result<(), String>>(
             KV_POLICY,

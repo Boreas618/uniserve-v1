@@ -24,7 +24,7 @@ use nn::family::ExpertOrder;
 use nn::functional::{Activation, StateAxes};
 use nn::quantization::{Declaration, Nvfp4Stack, WeightOnlyStack};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
-use registry::{Argument, Handles};
+use registry::{Access, Argument, Handle, Handles, ObjectEntry, Objects};
 use tensor::{DType, Shape, Tensor};
 use uniserve::abi;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
@@ -35,6 +35,68 @@ use crate::runner::model::StateViews;
 pub(crate) use files::Files;
 pub(crate) use shape::ShapeHost;
 use weights::FusedTables;
+
+/// Looks up a [`Slot`] payload stored in `handles` under `"Tensor"`.
+pub(super) fn slot_ref(handles: &Handles<ObjectEntry>, handle: Handle) -> Option<&Slot> {
+    handles
+        .check(handle, Objects::TENSOR_INTERFACE, Access::Read)
+        .ok()
+        .and_then(ObjectEntry::downcast_ref::<Slot>)
+}
+
+/// Adopts a [`Slot`] payload into `handles` under `"Tensor"` with `access`.
+pub(super) fn adopt_slot(handles: &mut Handles<ObjectEntry>, slot: Slot, access: Access) -> Handle {
+    handles.adopt(
+        Objects::TENSOR_INTERFACE,
+        ObjectEntry::Payload(Box::new(slot)),
+        access,
+    )
+}
+
+/// Lends a [`Slot`] payload into `handles` under `"Tensor"` with `access`.
+pub(super) fn lend_slot(handles: &mut Handles<ObjectEntry>, slot: Slot, access: Access) -> Handle {
+    handles.lend(
+        Objects::TENSOR_INTERFACE,
+        ObjectEntry::Payload(Box::new(slot)),
+        access,
+    )
+}
+
+/// Derives a new [`Slot`] view handle from `source`, inheriting its interface, access, and hold.
+pub(super) fn derive_slot(
+    handles: &mut Handles<ObjectEntry>,
+    source: Handle,
+    slot: Slot,
+) -> Result<Handle, String> {
+    handles
+        .derive(source, ObjectEntry::Payload(Box::new(slot)))
+        .map_err(|fault| fault.to_string())
+}
+
+/// Replaces the [`Slot`] payload at a writable handle `handle`.
+pub(super) fn rebind_slot(
+    handles: &mut Handles<ObjectEntry>,
+    handle: Handle,
+    slot: Slot,
+) -> Result<(), String> {
+    handles
+        .rebind(
+            handle,
+            Objects::TENSOR_INTERFACE,
+            ObjectEntry::Payload(Box::new(slot)),
+        )
+        .map(drop)
+        .map_err(|fault| fault.to_string())
+}
+
+/// Takes a [`Slot`] payload out of `handles`.
+pub(super) fn take_slot(handles: &mut Handles<ObjectEntry>, handle: Handle) -> Result<Slot, String> {
+    handles
+        .take(handle, Objects::TENSOR_INTERFACE)
+        .map_err(|fault| fault.to_string())?
+        .into_payload::<Slot>()
+        .ok_or_else(|| format!("no tensor is named {handle}"))
+}
 
 /// A serving model instance that an update's prepared model runs its compared reference kernels
 /// in (`specs/design.md` §5.4).
@@ -49,7 +111,7 @@ pub(crate) trait Replaced: Send + Sync {
         &self,
         key: &str,
         arguments: &[Argument],
-        tensors: &mut Handles<Slot>,
+        tensors: &mut Handles<ObjectEntry>,
         launched: &mut u64,
     ) -> Result<bool, String>;
 }
@@ -226,7 +288,6 @@ pub(super) struct PlaneSnapshot {
 
 /// The base's side of a model's instance on a rank.
 pub(crate) struct TensorHost {
-    tensors: Handles<Slot>,
     /// The checkpoint's files a model reads.
     files: Files,
     /// The weights a model's `open` reads, lent for that call alone
@@ -291,9 +352,9 @@ pub(crate) struct TensorHost {
     /// context lies in them ([`TensorHost::lend_step`]).
     state: Option<*const StateViews>,
     overwritten: Vec<Overwritten>,
-    /// The modules the package's kernels asked for (`Host::module`), by the handle each was
-    /// responded with: a launch names one of them.
-    modules: Vec<ops::compute::Module>,
+    /// The handles of compiled kernel modules stored in `Handles` under `"Module"`, keyed by the
+    /// module's identity key so repeated requests reuse one handle.
+    module_handles: HashMap<String, Handle>,
     /// The tensors a compared call writes, held while the candidate writes their shadow outputs
     /// through the same handles (`Host::lend`).
     lent: Vec<(u32, Tensor)>,
@@ -493,7 +554,6 @@ impl TensorHost {
     /// The host of a model opened from the checkpoint whose files are `files`.
     pub(crate) fn new(files: Files) -> Self {
         Self {
-            tensors: Handles::new(),
             files,
             loader: None,
             opened: HashMap::new(),
@@ -516,7 +576,7 @@ impl TensorHost {
             requests: Vec::new(),
             state: None,
             overwritten: Vec::new(),
-            modules: Vec::new(),
+            module_handles: HashMap::new(),
             lent: Vec::new(),
             saved: Vec::new(),
             index_planes: HashMap::new(),
@@ -609,8 +669,8 @@ impl TensorHost {
     }
 
     /// Whether `tensor` is a read of the checkpoint `load` has not brought onto the device.
-    pub(super) fn is_stored(&self, tensor: u32) -> bool {
-        matches!(self.tensors.get(tensor), Some(Slot::Stored { .. }))
+    pub(super) fn is_stored(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> bool {
+        matches!(slot_ref(handles, tensor), Some(Slot::Stored { .. }))
     }
 
     pub(super) fn read_name(&self, tensor: u32) -> Option<&String> {
@@ -653,7 +713,7 @@ impl TensorHost {
 
     /// Ends what [`TensorHost::lend_loader`], [`TensorHost::lend_step`] and
     /// [`TensorHost::lend_requests`] lent, and every handle lent for the call that returned.
-    pub(crate) fn end_lending(&mut self) {
+    pub(crate) fn end_lending(&mut self, handles: &mut Handles<ObjectEntry>) {
         self.loader = None;
         self.opening = false;
         self.read.clear();
@@ -668,7 +728,7 @@ impl TensorHost {
         self.index_planes.clear();
         self.saved_planes.clear();
         self.rows = None;
-        self.tensors.end_call();
+        handles.end_call();
     }
 
     pub(super) fn loader(&self) -> Result<&WeightLoader<'static>, String> {
@@ -762,8 +822,12 @@ impl TensorHost {
     }
 
     /// The tensor `handle` names, bound.
-    pub(crate) fn tensor(&self, handle: u32) -> Result<&Tensor, String> {
-        match self.tensors.get(handle) {
+    pub(crate) fn tensor<'a>(
+        &self,
+        handles: &'a Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<&'a Tensor, String> {
+        match slot_ref(handles, handle) {
             Some(Slot::Bound(tensor)) => Ok(tensor),
             Some(Slot::Declared { .. }) => Err(format!(
                 "tensor {handle} is read before any kernel wrote it"
@@ -780,30 +844,37 @@ impl TensorHost {
 
     /// The tensor a kernel writes at `handle`: a tensor the package declared takes its storage
     /// when a kernel writes it first.
-    pub(super) fn storage(&mut self, handle: u32) -> Result<Tensor, String> {
-        if let Some(Slot::Declared { shape, dtype }) = self.tensors.get(handle) {
-            let made = ops::empty(Shape::from(shape.clone()), *dtype)
+    pub(super) fn storage(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<Tensor, String> {
+        if let Some(Slot::Declared { shape, dtype }) = slot_ref(handles, handle) {
+            let (shape, dtype) = (shape.clone(), *dtype);
+            let made = ops::empty(Shape::from(shape), dtype)
                 .map_err(|error| error.to_string())?;
-            self.bind(handle, made)?;
+            self.bind(handles, handle, made)?;
         }
-        self.tensor(handle).cloned()
+        self.tensor(handles, handle).cloned()
     }
 
     /// The declared or bound element type of `handle`, when known.
-    pub(super) fn slot_dtype(&self, handle: u32) -> Option<DType> {
-        match self.tensors.get(handle) {
+    pub(super) fn slot_dtype(&self, handles: &Handles<ObjectEntry>, handle: u32) -> Option<DType> {
+        match slot_ref(handles, handle) {
             Some(Slot::Declared { dtype, .. }) => Some(*dtype),
             Some(Slot::Bound(tensor)) => Some(tensor.dtype()),
             _ => None,
         }
     }
 
-    /// Binds what a kernel computed to the tensor `handle` the package passed for it.
-    pub(super) fn bind(&mut self, handle: u32, tensor: Tensor) -> Result<(), String> {
-        self.tensors
-            .rebind(handle, Slot::Bound(tensor))
-            .map(drop)
-            .ok_or_else(|| format!("no tensor is named {handle}"))
+    /// Binds what a kernel computed to the writable tensor `handle` the package passed for it.
+    pub(super) fn bind(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+        tensor: Tensor,
+    ) -> Result<(), String> {
+        rebind_slot(handles, handle, Slot::Bound(tensor))
     }
 
     /// The tensors of `written` a compared call's sides write as its outputs: every one but the
@@ -822,19 +893,27 @@ impl TensorHost {
             .collect()
     }
 
-    /// Lends `tensor` for the call in progress.
-    pub(crate) fn lend(&mut self, tensor: Tensor) -> u32 {
-        self.tensors.lend(Slot::Bound(tensor))
+    /// Lends `tensor` for the call in progress with `access`.
+    pub(crate) fn lend(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        tensor: Tensor,
+        access: Access,
+    ) -> u32 {
+        lend_slot(handles, Slot::Bound(tensor), access)
     }
 
     /// Takes the tensor `handle` names out of the package's hold.
-    pub(crate) fn take(&mut self, handle: u32) -> Result<Tensor, String> {
-        match self.tensors.take(handle) {
-            Some(Slot::Bound(tensor)) => Ok(tensor),
-            Some(Slot::Declared { .. }) => Err(format!("output {handle} was never written")),
-            Some(Slot::Projection(_)) => Err(format!("output {handle} is a projection")),
-            Some(Slot::Stored { .. }) => Err(format!("output {handle} was never brought")),
-            None => Err(format!("no tensor is named {handle}")),
+    pub(crate) fn take(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<Tensor, String> {
+        match take_slot(handles, handle)? {
+            Slot::Bound(tensor) => Ok(tensor),
+            Slot::Declared { .. } => Err(format!("output {handle} was never written")),
+            Slot::Projection(_) => Err(format!("output {handle} is a projection")),
+            Slot::Stored { .. } => Err(format!("output {handle} was never brought")),
         }
     }
 
@@ -866,16 +945,21 @@ impl TensorHost {
         self.launched
     }
 
-    /// Resets launch accounting and lends hidden states for one `compute_logits` call.
-    pub(crate) fn prepare_logits(&mut self, hidden: &Tensor) -> u32 {
+    /// Resets launch accounting and lends hidden states (read-only) for one `compute_logits` call.
+    pub(crate) fn prepare_logits(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        hidden: &Tensor,
+    ) -> u32 {
         self.launched = 0;
-        self.lend(hidden.clone())
+        self.lend(handles, hidden.clone(), Access::Read)
     }
 
-    /// Resets launch accounting and lends image pixels, output buffer, and grid metadata for
-    /// one image `encode` call.
+    /// Resets launch accounting and lends image pixels (read-only), output buffer (writable),
+    /// and grid metadata for one image `encode` call.
     pub(crate) fn prepare_encode(
         &mut self,
+        handles: &mut Handles<ObjectEntry>,
         backings: &[(String, crate::memory::context::Backing)],
         grid: [u32; 3],
         pixels: &Tensor,
@@ -887,8 +971,8 @@ impl TensorHost {
             .map(|(name, backing)| match backing {
                 crate::memory::context::Backing::Content => (
                     name.clone(),
-                    self.lend(pixels.clone()),
-                    self.lend(out.clone()),
+                    self.lend(handles, pixels.clone(), Access::Read),
+                    self.lend(handles, out.clone(), Access::Write),
                 ),
                 _ => (name.clone(), 0, 0),
             })
@@ -907,23 +991,24 @@ impl TensorHost {
         )
     }
 
-    /// Lends tensor arguments from `caller` into this host for a replaced-module reference call.
+    /// Lends tensor arguments from `caller` into `callee` for a replaced-module reference call.
     pub(super) fn bridge_arguments(
         &mut self,
         arguments: &[Argument],
-        caller: &Handles<Slot>,
+        caller: &Handles<ObjectEntry>,
+        callee: &mut Handles<ObjectEntry>,
     ) -> Result<BridgedArguments, String> {
         let mut lent = Vec::new();
         let mut listed = Vec::with_capacity(arguments.len());
         for argument in arguments {
             listed.push(match argument {
                 Argument::Read(handle) | Argument::Write(handle) => {
-                    let slot = caller
-                        .get(*handle)
+                    let slot = slot_ref(caller, *handle)
                         .cloned()
                         .ok_or_else(|| format!("no tensor is named {handle}"))?;
-                    let there = self.tensors.lend(slot);
                     let written = matches!(argument, Argument::Write(_));
+                    let access = if written { Access::Write } else { Access::Read };
+                    let there = lend_slot(callee, slot, access);
                     lent.push((*handle, there, written));
                     if written {
                         Argument::Write(there)
@@ -944,21 +1029,20 @@ impl TensorHost {
         lent: Vec<(u32, u32, bool)>,
         made: Result<Vec<u32>, String>,
         key: &str,
-        caller: &mut Handles<Slot>,
+        caller: &mut Handles<ObjectEntry>,
+        callee: &mut Handles<ObjectEntry>,
     ) -> Result<(), String> {
         for (handle, there, written) in lent {
-            let slot = self.tensors.take(there);
+            let slot = take_slot(callee, there).ok();
             if written && let Some(slot) = slot {
-                caller
-                    .rebind(handle, slot)
-                    .ok_or_else(|| format!("no tensor is named {handle}"))?;
+                rebind_slot(caller, handle, slot)?;
             }
         }
         let made =
             made.map_err(|error| format!("{key}, as the replaced module computes it: {error}"))?;
         if !made.is_empty() {
             for handle in made {
-                self.tensors.take(handle);
+                let _ = take_slot(callee, handle);
             }
             return Err(format!(
                 "{key}, as the replaced module computes it, made tensors, which a comparison of \
@@ -968,27 +1052,31 @@ impl TensorHost {
         Ok(())
     }
 
-    /// Configures collective axes and lends inputs, named contexts, and optional request fields
-    /// for one video pipeline function call.
+    /// Configures collective axes and lends inputs (read-only), named contexts (`past` read-only,
+    /// `present` writable), and optional request fields for one video pipeline function call.
     pub(crate) fn prepare_video_call(
         &mut self,
+        handles: &mut Handles<ObjectEntry>,
         axes: &[Axis],
         context_names: &[&str; 4],
         lend: nn::family::Lend<'_>,
     ) -> VideoCallInputs {
         self.axes = Some(axes.to_vec());
-        let inputs = lend
-            .inputs
-            .map(|tensor| tensor.map_or(0, |tensor| self.lend(tensor.clone())));
+        let inputs = lend.inputs.map(|tensor| {
+            tensor.map_or(0, |tensor| self.lend(handles, tensor.clone(), Access::Read))
+        });
         let contexts = [lend.text, lend.conditioning, lend.video, lend.audio];
         let lent = context_names
             .iter()
             .zip(contexts)
             .map(|(name, (past, present))| {
-                let mut half =
-                    |tensor: Option<&Tensor>| tensor.map_or(0, |tensor| self.lend(tensor.clone()));
-                let past = half(past);
-                ((*name).to_owned(), past, half(present))
+                let past = past.map_or(0, |tensor| {
+                    self.lend(handles, tensor.clone(), Access::Read)
+                });
+                let present = present.map_or(0, |tensor| {
+                    self.lend(handles, tensor.clone(), Access::Write)
+                });
+                ((*name).to_owned(), past, present)
             })
             .collect();
         let requests = match lend.record {
@@ -1015,7 +1103,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use registry::Host;
+    use registry::Handles;
     use tensor::{DType, Device, Tensor};
     use uniserve::mesh::Split;
 
@@ -1035,14 +1123,25 @@ mod tests {
                 ..Read::default()
             },
         );
+        let mut handles = Handles::new();
 
         let handle = host
-            .checkpoint_tensor(0, "layers.0.mlp.down_proj.weight", 0, Split::WHOLE)
+            .checkpoint_tensor(
+                &mut handles,
+                "layers.0.mlp.down_proj.weight",
+                0,
+                Split::WHOLE,
+            )
             .expect("a weight the first open read");
-        assert_eq!(host.brought(handle, None).unwrap().dims(), [2, 3]);
+        assert_eq!(host.brought(&handles, handle, None).unwrap().dims(), [2, 3]);
 
         // A weight the first open did not read needs the loader a reopened host has none of.
-        let refused = host.checkpoint_tensor(0, "layers.1.mlp.down_proj.weight", 0, Split::WHOLE);
+        let refused = host.checkpoint_tensor(
+            &mut handles,
+            "layers.1.mlp.down_proj.weight",
+            0,
+            Split::WHOLE,
+        );
         assert!(refused.is_err());
     }
 

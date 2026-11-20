@@ -89,14 +89,8 @@ mod tests {
 
     fn runtime() -> Runtime {
         let respond = [Function::new("Handler::respond", false)];
-        Runtime::new(
-            &[super::register],
-            None,
-            &respond,
-            || Box::new(Unread),
-            Budget::MODEL,
-        )
-        .expect("the probes attach")
+        Runtime::new(None, &respond, Box::new(Unread), Budget::MODEL)
+            .expect("the probes attach")
     }
 
     /// A write of `tokens` at `at` ms of a request that arrived at 0, was admitted at 5 ms,

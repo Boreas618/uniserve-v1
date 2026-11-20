@@ -50,6 +50,13 @@ impl Interface for dyn Architecture {
     const NAME: &'static str = "Model";
     const METHODS: &'static [&'static str] =
         &["open", "state", "next", "forward", "compute_logits"];
+    const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
+        interface::Access::Read,
+        interface::Access::Read,
+        interface::Access::Read,
+        interface::Access::Read,
+    ];
 
     fn dispatch(architecture: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {

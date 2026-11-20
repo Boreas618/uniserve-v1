@@ -30,9 +30,9 @@ extern crate self as uniserve;
 
 pub mod abi;
 pub mod base;
-pub mod host;
 pub mod mesh;
 pub mod nn;
+pub mod objects;
 pub mod ops;
 pub mod prelude;
 pub mod register;

@@ -1393,7 +1393,6 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
- "arrival",
  "arrow",
  "async-trait",
  "asynk-strim-attr",
@@ -1421,7 +1420,6 @@ dependencies = [
  "libc",
  "llm-multimodal",
  "media",
- "openai",
  "opentelemetry-proto",
  "platform",
  "png",
@@ -1430,7 +1428,6 @@ dependencies = [
  "prost",
  "proto",
  "registry",
- "request-probes",
  "reqwest",
  "rmp-serde",
  "rustix",
@@ -2538,12 +2535,10 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
- "arrival",
  "bytemuck",
  "clap",
  "compile",
  "crossbeam-channel",
- "graph-runner",
  "half",
  "indexmap 2.14.0",
  "kernels",
@@ -2557,9 +2552,6 @@ dependencies = [
  "platform",
  "processing",
  "proto",
- "qwen3",
- "qwen36-mtp",
- "qwen4-exp",
  "registry",
  "rmp-serde",
  "rustix",
@@ -2569,7 +2561,6 @@ dependencies = [
  "serde_json",
  "service",
  "sha2",
- "step-probes",
  "storage",
  "strum 0.27.2",
  "tempfile",
@@ -5666,9 +5657,11 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uniserve",
+ "uniserve-core",
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]
@@ -7153,7 +7146,23 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "uniserve-core",
  "uniserve-macros",
+]
+
+[[package]]
+name = "uniserve-builtins"
+version = "2.0.0"
+dependencies = [
+ "arrival",
+ "graph-runner",
+ "openai",
+ "qwen3",
+ "qwen36-mtp",
+ "qwen4-exp",
+ "request-probes",
+ "step-probes",
+ "uniserve",
 ]
 
 [[package]]
@@ -7181,6 +7190,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "uniserve-core"
+version = "2.0.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

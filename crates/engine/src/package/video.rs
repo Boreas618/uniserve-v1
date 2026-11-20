@@ -30,7 +30,7 @@ use nn::{
     PixelNorm, Splice, Step, Tensor, VideoRequest, WeightLoader,
 };
 use proto::video::Layout;
-use registry::{Budget, Instance, Module};
+use registry::{Budget, Instance, Module, Objects};
 use service::lock;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
 use uniserve::model::Outputs;
@@ -119,20 +119,21 @@ pub(crate) fn load(
         false => module.probed(bracketed).map_err(refused)?,
     };
     let files = rules.files(checkpoint);
-    let host = TensorHost::new(files)
+    let (objects, host, checkpoint_handle) = TensorHost::new(files)
         .bracketing(bracketed.to_vec())
         .components(components)
-        .declaring(declarations);
-    let mut instance = Instance::new(&served, host, Budget::MODEL).map_err(refused)?;
+        .declaring(declarations)
+        .into_objects();
+    let mut instance = Instance::new(&served, objects, Budget::MODEL).map_err(refused)?;
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
-    unsafe { instance.host_mut().lend_loader(loader) };
-    let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, mesh));
-    instance.host_mut().end_lending();
+    unsafe { lock(&host).lend_loader(loader) };
+    let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(checkpoint_handle, mesh));
+    lock(&host).end_lending(instance.objects_mut().handles_mut());
     let model = model.map_err(refused)?;
 
     let opened = Opened {
-        instance: Mutex::new((instance, model)),
+        instance: Mutex::new((instance, host, model)),
         architecture: architecture.to_owned(),
     };
 
@@ -344,7 +345,7 @@ impl VideoModel for PackageVideo {
 /// A package's model opened on the rank: its instance, whose calls run one at a time, and the
 /// opened model's handle in it.
 struct Opened {
-    instance: Mutex<(Instance<TensorHost>, u64)>,
+    instance: Mutex<(Instance, Arc<Mutex<TensorHost>>, u64)>,
     architecture: String,
 }
 
@@ -358,12 +359,15 @@ impl Opened {
         lend: Lend<'_>,
     ) -> nn::Result<Vec<(String, Tensor)>> {
         let mut loaded = lock(&self.instance);
-        let (instance, model) = &mut *loaded;
+        let (instance, host, model) = &mut *loaded;
         let model = *model;
 
-        let (inputs, lent, requests) = instance
-            .host_mut()
-            .prepare_video_call(axes, &CONTEXTS, lend);
+        let (inputs, lent, requests) = lock(host).prepare_video_call(
+            instance.objects_mut().handles_mut(),
+            axes,
+            &CONTEXTS,
+            lend,
+        );
 
         let outputs: Result<Outputs, _> = instance.call(
             MODEL,
@@ -371,20 +375,26 @@ impl Opened {
             FORWARD,
             &(model, function, 0u32, inputs, lent, requests),
         );
-        let host = instance.host_mut();
         // A refusal names the function it came from: one forward computes every stage.
         let named = outputs
             .map_err(|error| refused(format!("`{function}`: {error}")))
             .and_then(|outputs| {
+                let mut host_guard = lock(host);
+                let handles = instance.objects_mut().handles_mut();
                 outputs
                     .outputs()
                     .map(|(name, tensor)| {
-                        let taken = host.take(tensor.handle()).map_err(refused)?;
+                        let taken = host_guard.take(handles, tensor.handle()).map_err(refused)?;
                         Ok((name.to_owned(), taken))
                     })
                     .collect::<nn::Result<Vec<_>>>()
             });
-        host.end_lending();
+        lock(host).end_lending(instance.objects_mut().handles_mut());
+        if function == "initialize" && named.is_ok() {
+            instance
+                .objects_mut()
+                .downgrade_owned(Objects::TENSOR_INTERFACE);
+        }
         named
     }
 }

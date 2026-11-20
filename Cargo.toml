@@ -8,6 +8,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/core",
     "crates/platform",
     "crates/daemon",
     "crates/engine",
@@ -39,6 +40,7 @@ members = [
     "packages/accept",
     "packages/agreement",
     "packages/arrival",
+    "packages/builtins",
     "packages/graph-runner",
     "packages/cache-aware",
     "packages/chunk",
@@ -152,6 +154,7 @@ license = "Apache-2.0"
 readme = "README.md"
 
 [workspace.dependencies]
+uniserve-core = { path = "crates/core" }
 platform = { path = "crates/platform" }
 tensor = { path = "crates/tensor" }
 daemon = { path = "crates/daemon" }

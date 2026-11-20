@@ -1,140 +1,213 @@
-//! A thread's registry: the built-in packages and the deployment's module, as one table.
+//! A thread's registry: the precompiled `uniserve-builtins` module and the deployment's module,
+//! executing through one unified wasm path over one `uniserve_core::Registry` and one
+//! `uniserve_core::Handles` table (`specs/core.md` §3.5, §4.3).
+
+use std::time::Instant as Clock;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uniserve::abi;
-use uniserve::host::{Host, native};
+use uniserve_core::Registry as CoreRegistry;
+use wasmtime::{Linker, Store};
 
-use crate::instance::{Budget, Instance, Module};
-use crate::table::{Native, Table};
+use crate::instance::{
+    Budget, Entry, Module, Origin, Span, StoreState, arm_budget, classify_trap, exchange,
+    instantiate_and_run_main, link, new_store, observe, respond,
+};
+use crate::objects::Objects;
 use crate::{Error, Result};
 
-/// A built-in package: its `register`, which the base runs natively to register what it
-/// implements, before the deployment registers anything.
-pub type Builtin = fn();
-
-/// The implementations a thread of the base calls: the built-in packages', registered natively
-/// on the thread first, and the deployment module's, registered by its `main` in an instance of
-/// the thread's own.
+/// The unified package registry of one host thread: `uniserve-builtins` layered underneath an
+/// optional deployment module in a single wasmtime `Store`.
 ///
-/// A lookup takes the registration at the most specific path of either table; at one path the
-/// deployment's covers the built-in one, as a later registration covers an earlier one. Built-in
-/// implementations run natively with `host` responding to their calls to the base; the module's run
-/// in its instance under its fuel ([`Instance`]).
-pub struct Registry<H: Host> {
-    builtins: Table<Native>,
-    /// The host built-in implementations call the base through.
-    host: H,
-    module: Option<Instance<H>>,
+/// - Both modules share one [`Objects`] handle table (`uniserve_core::Handles`).
+/// - Both modules register into one `uniserve_core::Registry<Entry>`, sealed immediately after
+///   their `main` functions return (`Fault::Sealed`).
+/// - On a post-commit fault, [`Self::unregister`] removes the faulted registration so the key
+///   immediately resolves to what it covered (typically `uniserve-builtins`). When the removed
+///   registration covered nothing beneath and the deployment instance trapped,
+///   [`Self::reinstantiate_deployment`] reloads a fresh deployment instance in place.
+pub struct Registry {
+    store: Store<StoreState>,
+    linker: Linker<StoreState>,
+    deployment_module: Option<Module>,
+    budget: Budget,
+    deployment_ended: Option<Error>,
 }
 
-impl<H: Host> Registry<H> {
-    /// The registry of `builtins` and of `module`, each side served by its own host made by
-    /// `host`.
+impl Registry {
+    /// Creates a registry with the embedded `uniserve-builtins` module and an optional
+    /// deployment `module`, backed by `objects` and bounded by `budget`.
     ///
     /// # Errors
     ///
-    /// What instantiating the module and running its `main` fails with ([`Instance::new`]).
-    pub fn new(
-        builtins: &[Builtin],
-        module: Option<&Module>,
-        mut host: impl FnMut() -> H,
+    /// [`Error::Load`] if loading `uniserve-builtins` or `module`, linking, or `main` fails.
+    pub fn with_builtins(
+        deployment: Option<&Module>,
+        objects: Objects,
         budget: Budget,
     ) -> Result<Self> {
-        let mut table = Table::new();
-        let mut registrar = |interface: &str, key: &str, entry: usize, dispatch| {
-            table.insert(interface, key, Native { entry, dispatch });
-        };
-        native::registering(&mut registrar, || {
-            for register in builtins {
-                register();
-            }
-        });
+        let builtins = crate::builtins()?;
+        Self::new(Some(builtins), deployment, objects, budget)
+    }
 
-        let module = match module {
-            Some(module) => Some(Instance::new(module, host(), budget)?),
-            None => None,
-        };
+    /// Creates a registry from explicit `builtins` and `deployment` modules (either may be `None`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Load`] if instantiation, linking, or either module's `main` fails.
+    pub fn new(
+        builtins: Option<&Module>,
+        deployment: Option<&Module>,
+        objects: Objects,
+        budget: Budget,
+    ) -> Result<Self> {
+        let engine = crate::engine()?;
+        let mut linker = Linker::new(engine);
+        link(&mut linker).map_err(|error| Error::Load(format!("linking: {error}")))?;
+        let mut store = new_store(objects, budget)?;
+
+        if let Some(builtins) = builtins {
+            instantiate_and_run_main(&mut store, &linker, builtins, Origin::Builtin, budget)?;
+        }
+        if let Some(deployment) = deployment {
+            instantiate_and_run_main(&mut store, &linker, deployment, Origin::Deployment, budget)?;
+        }
+        store.data_mut().table.seal();
+
         Ok(Self {
-            builtins: table,
-            host: host(),
-            module,
+            store,
+            linker,
+            deployment_module: deployment.cloned(),
+            budget,
+            deployment_ended: None,
         })
     }
 
-    /// The host built-in implementations call the base through.
-    pub fn host(&self) -> &H {
-        &self.host
+    /// The sealed registration table (builtins + deployment).
+    pub fn table(&self) -> &CoreRegistry<Entry> {
+        &self.store.data().table
     }
 
-    /// The host built-in implementations call the base through.
-    pub fn host_mut(&mut self) -> &mut H {
-        &mut self.host
+    /// The base objects and handle table shared by both modules.
+    pub fn objects(&self) -> &Objects {
+        &self.store.data().objects
     }
 
-    /// The deployment module's instance, when the deployment has one.
-    pub fn module(&mut self) -> Option<&mut Instance<H>> {
-        self.module.as_mut()
+    /// Mutable access to the base objects and handle table.
+    pub fn objects_mut(&mut self) -> &mut Objects {
+        &mut self.store.data_mut().objects
     }
 
-    /// Calls `f` on every host backing this registry: the built-in host, and the deployment
-    /// module's host when a deployment module is loaded.
-    pub fn each_host_mut(&mut self, mut f: impl FnMut(&mut H)) {
-        f(&mut self.host);
-        if let Some(module) = self.module.as_mut() {
-            f(module.host_mut());
-        }
+    /// Hands every span closed by calls through this registry to `observer`.
+    pub fn observe(&mut self, observer: impl FnMut(&Span) + Send + 'static) {
+        self.store.data_mut().observer = Some(Box::new(observer));
     }
 
     /// Whether an implementation of `interface` covers `key`.
     pub fn resolves(&self, interface: &str, key: &str) -> bool {
-        self.builtins.resolve(interface, key).is_some()
-            || self
-                .module
-                .as_ref()
-                .is_some_and(|module| module.table().resolve(interface, key).is_some())
+        self.store.data().table.resolve(interface, key).is_some()
     }
 
-    /// The key of the implementation of `interface` that covers `key`: the most specific one it is
-    /// registered at, of the built-in ones and the module's.
+    /// The registered path of `interface` that currently covers `key`.
     pub fn covering(&self, interface: &str, key: &str) -> Option<String> {
-        let builtin = self.builtins.resolve(interface, key).map(|(path, _)| path);
-        let module = self
-            .module
-            .as_ref()
-            .and_then(|module| module.table().resolve(interface, key))
-            .map(|(path, _)| path);
-
-        match (builtin, module) {
-            (Some(built), Some(deployed)) if built.len() > deployed.len() => Some(built.to_owned()),
-            (_, Some(deployed)) => Some(deployed.to_owned()),
-            (built, None) => built.map(str::to_owned),
-        }
+        self.store
+            .data()
+            .table
+            .resolve_with_path(interface, key)
+            .map(|(path, _)| path.to_owned())
     }
 
-    /// Every key some implementation of `interface` is registered at, the built-in ones and the
-    /// module's, each once.
+    /// Whether the currently resolving entry for `(interface, key)` belongs to the deployment
+    /// module (as opposed to `uniserve-builtins`).
+    pub fn resolves_in_deployment(&self, interface: &str, key: &str) -> bool {
+        self.store
+            .data()
+            .table
+            .resolve(interface, key)
+            .is_some_and(|entry| entry.origin == Origin::Deployment)
+    }
+
+    /// Whether the deployment module registered any entry for `interface`.
+    pub fn deployment_registers(&self, interface: &str) -> bool {
+        self.store
+            .data()
+            .table
+            .all(interface)
+            .any(|(_, entry)| entry.origin == Origin::Deployment)
+    }
+
+    /// Every currently active key of `interface`, sorted and deduplicated.
     pub fn keys(&self, interface: &str) -> Vec<String> {
-        let mut keys: Vec<String> = self
-            .builtins
+        self.store
+            .data()
+            .table
             .all(interface)
             .map(|(key, _)| key.to_owned())
-            .collect();
-        if let Some(module) = &self.module {
-            keys.extend(module.table().all(interface).map(|(key, _)| key.to_owned()));
-        }
-        keys.sort();
-        keys.dedup();
-        keys
+            .collect()
     }
 
-    /// Calls method `method` of the implementation of `interface` that covers `key` on the
-    /// message `input`, and returns the message of its result's value.
+    /// Why the deployment instance ended, if it trapped.
+    pub fn deployment_ended(&self) -> Option<String> {
+        self.deployment_ended.as_ref().map(ToString::to_string)
+    }
+
+    /// Removes the currently active implementation for `(interface, key)` (`specs/core.md` §4.3).
+    ///
+    /// Returns `true` if another implementation underneath now covers `(interface, key)` (for
+    /// example, `uniserve-builtins`), or `false` if the key is now uncovered.
+    pub fn unregister(&mut self, interface: &str, key: &str) -> bool {
+        self.store.data_mut().table.unregister(interface, key);
+        self.resolves(interface, key)
+    }
+
+    /// Reloads a fresh deployment instance in place when the previous deployment instance trapped
+    /// and its key covered nothing beneath (`specs/design.md` §8.4).
     ///
     /// # Errors
     ///
-    /// As [`Instance::invoke`] for the module's implementation; [`Error::Call`] for an error a
-    /// built-in implementation returned.
+    /// [`Error::Load`] if no deployment module was provided or re-instantiation fails.
+    pub fn reinstantiate_deployment(&mut self) -> Result<()> {
+        let Some(module) = self.deployment_module.clone() else {
+            return Err(Error::Load("no deployment module is loaded".to_owned()));
+        };
+        // Rebuild the deployment layer cleanly in a fresh unsealed table containing the builtins
+        // layer first, then the re-instantiated deployment layer.
+        let mut table = CoreRegistry::new();
+        for interface in self
+            .store
+            .data()
+            .table
+            .interfaces()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        {
+            for (key, entry) in self
+                .store
+                .data()
+                .table
+                .all(&interface)
+                .filter(|(_, entry)| entry.origin == Origin::Builtin)
+                .map(|(key, entry)| (key.to_owned(), *entry))
+                .collect::<Vec<_>>()
+            {
+                let _ = table.register(&interface, &key, entry);
+            }
+        }
+        self.store.data_mut().table = table;
+        instantiate_and_run_main(
+            &mut self.store,
+            &self.linker,
+            &module,
+            Origin::Deployment,
+            self.budget,
+        )?;
+        self.store.data_mut().table.seal();
+        self.deployment_ended = None;
+        Ok(())
+    }
+
+    /// Calls method `method` of the implementation of `interface` covering `key` on `input`.
     pub fn invoke(
         &mut self,
         interface: &str,
@@ -142,43 +215,61 @@ impl<H: Host> Registry<H> {
         method: u32,
         input: &[u8],
     ) -> Result<Vec<u8>> {
-        let builtin = self
-            .builtins
-            .resolve(interface, key)
-            .map(|(path, entry)| (path.len(), entry));
-        let module = self
-            .module
-            .as_ref()
-            .and_then(|module| module.table().resolve(interface, key))
-            .map(|(path, _)| path.len());
-
-        // The most specific path wins; at one path the module's registration is the later.
-        match (builtin, module) {
-            (Some((built, entry)), deployed) if deployed.is_none_or(|path| path < built) => {
-                let message = native::enter(&mut self.host, || {
-                    (entry.dispatch)(entry.entry, method, input)
-                });
-                crate::instance::respond(&message)
-            }
-            (_, Some(_)) => match self.module.as_mut() {
-                Some(module) => module.invoke(interface, key, method, input),
-                None => Err(Error::Unresolved {
-                    interface: interface.to_owned(),
-                    key: key.to_owned(),
-                }),
-            },
-            _ => Err(Error::Unresolved {
+        let (path, entry) = self
+            .store
+            .data()
+            .table
+            .resolve_with_path(interface, key)
+            .map(|(path, entry)| (path.to_owned(), *entry))
+            .ok_or_else(|| Error::Unresolved {
                 interface: interface.to_owned(),
                 key: key.to_owned(),
-            }),
+            })?;
+
+        if entry.origin == Origin::Deployment
+            && let Some(ended) = &self.deployment_ended
+        {
+            return Err(ended.clone());
+        }
+        let exports = self
+            .store
+            .data()
+            .exports(entry.origin)
+            .ok_or_else(|| Error::Unresolved {
+                interface: interface.to_owned(),
+                key: key.to_owned(),
+            })?;
+
+        arm_budget(&mut self.store, self.budget)?;
+        self.store.data_mut().active_origin = entry.origin;
+        self.store.data_mut().fault = None;
+        self.store.data_mut().panic = None;
+
+        let start = Clock::now();
+        let result = exchange(&mut self.store, &exports, entry, method, input);
+        let span = Span {
+            interface: interface.to_owned(),
+            key: path,
+            method,
+            module: entry.origin == Origin::Deployment,
+            start,
+            end: Clock::now(),
+        };
+        observe(self.store.data_mut(), &span);
+
+        match result {
+            Ok(message) => respond(&message),
+            Err(error) => {
+                let classified = classify_trap(self.store.data_mut(), &error);
+                if entry.origin == Origin::Deployment {
+                    self.deployment_ended = Some(classified.clone());
+                }
+                Err(classified)
+            }
         }
     }
 
-    /// [`Self::invoke`] with the arguments `arguments` and a result of type `R`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::invoke`], and [`Error::Call`] for a result that is not an `R`'s message.
+    /// [`Self::invoke`] encoding `arguments` and decoding `R`.
     pub fn call<A: Serialize, R: DeserializeOwned>(
         &mut self,
         interface: &str,
@@ -194,5 +285,15 @@ impl<H: Host> Registry<H> {
                 "{interface}::{method} at `{key}` responded {error}"
             ))
         })
+    }
+
+    /// Ends every handle lent for the completed call.
+    pub fn end_call(&mut self) {
+        self.store.data_mut().objects.end_call();
+    }
+
+    /// Downgrades every owned handle of `interface` to `Access::Read`.
+    pub fn downgrade_owned(&mut self, interface: &'static str) {
+        self.store.data_mut().objects.downgrade_owned(interface);
     }
 }

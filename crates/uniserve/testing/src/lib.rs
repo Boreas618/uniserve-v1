@@ -1,25 +1,22 @@
 //! A base for the unit tests of packages.
 //!
-//! A package's calls to the base (a request's fields, the serving options, the positions a group
-//! holds of a request) reach the [`Host`] the base installed on the thread
-//! ([`uniserve::host::native::enter`]). [`Base`] is such a host over records a test states, and
-//! builds the views a schedule reads from the same records, so a test states each request once.
-//!
-//! ```text
-//! let mut base = Base::default();
-//! base.record(1, Record { pending: 100, ..Record::default() });
-//! let queue = base.queue(&[4096]);
-//! let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-//! assert_eq!(work(&batches), [(0, 1, 100)]);
-//! ```
+//! [`Base`] implements the base-object `#[interface]` traits (`QueueObject`, `RequestStoreObject`,
+//! `StatsObject`, `SeriesObject`, `ClockObject`) directly over in-memory test records, and installs
+//! them safely on the test thread via [`uniserve::base::test_objects`] while a package's method
+//! runs.
 
 use std::collections::BTreeMap;
 
-use uniserve::host::{Host, native};
+use uniserve::base::test_objects::{Dispatcher, scope};
+use uniserve::interface::Interface;
+use uniserve::objects::{
+    ClockObject, QueueObject, RequestStoreObject, SeriesObject, StatsObject,
+};
 use uniserve::options::Options;
 use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Budget, Group, GroupId, Queue, Victim};
 use uniserve::time::Instant;
+use uniserve::{Error, Result};
 
 /// What the base records of one request, as the test states it. Instants are nanoseconds of the
 /// base's clock.
@@ -43,7 +40,7 @@ pub struct Record {
 
 /// The base of a test: request records by identifier, the serving options, each group's hit of
 /// each request, the value each time series reads, and the instant of the step.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Base {
     records: BTreeMap<u64, Record>,
     hits: BTreeMap<(u32, u64), u32>,
@@ -170,9 +167,14 @@ impl Base {
     }
 
     /// Runs `call`, a call of the base into a package, with this base serving the package's
-    /// calls to it.
+    /// base-object calls.
     pub fn run<R>(&mut self, call: impl FnOnce() -> R) -> R {
-        native::enter(self, call)
+        let state = std::sync::Arc::new(std::sync::Mutex::new(self.clone()));
+        let (_, result) = scope(Box::new(SharedBase(std::sync::Arc::clone(&state))), call);
+        if let Ok(updated) = state.lock() {
+            *self = updated.clone();
+        }
+        result
     }
 
     /// The recorded requests' identifiers in arrival order, ties by identifier.
@@ -183,8 +185,60 @@ impl Base {
     }
 }
 
-impl Host for Base {
-    fn request_field(&mut self, request: u64, field: u32) -> u64 {
+struct SharedBase(std::sync::Arc<std::sync::Mutex<Base>>);
+
+impl Dispatcher for SharedBase {
+    fn call(&mut self, handle: u32, interface: &str, method: u32, input: &[u8]) -> Result<Vec<u8>> {
+        let mut base = self
+            .0
+            .lock()
+            .map_err(|_| Error::new("test base mutex poisoned"))?;
+        match interface {
+            "Queue" => <dyn QueueObject as Interface>::dispatch(&mut *base, method, input),
+            "RequestStore" => {
+                <dyn RequestStoreObject as Interface>::dispatch(&mut *base, method, input)
+            }
+            "Stats" => <dyn StatsObject as Interface>::dispatch(&mut *base, method, input),
+            "Series" => {
+                let mut reader = SeriesReader(base.read(handle));
+                <dyn SeriesObject as Interface>::dispatch(&mut reader, method, input)
+            }
+            "Clock" => <dyn ClockObject as Interface>::dispatch(&mut *base, method, input),
+            other => Err(Error::new(format!(
+                "test base holds no handle for `{other}`"
+            ))),
+        }
+    }
+}
+
+struct SeriesReader(f64);
+
+impl SeriesObject for SeriesReader {
+    fn quantile(&self, _window_ns: u64, _quantile: f64) -> f64 {
+        self.0
+    }
+
+    fn rate(&self, _window_ns: u64) -> f64 {
+        self.0
+    }
+}
+
+impl QueueObject for Base {
+    #[expect(
+        clippy::expect_used,
+        reason = "the options are a plain struct, whose encoding cannot fail"
+    )]
+    fn options(&self) -> Vec<u8> {
+        uniserve::abi::encode(&self.options).expect("the options encode")
+    }
+
+    fn group_hit(&self, group: u32, request: u64) -> u32 {
+        self.hits.get(&(group, request)).copied().unwrap_or(0)
+    }
+}
+
+impl RequestStoreObject for Base {
+    fn field(&self, request: u64, field: u32) -> u64 {
         let Some(record) = self.records.get(&request) else {
             return 0;
         };
@@ -202,7 +256,7 @@ impl Host for Base {
         }
     }
 
-    fn request_output(&mut self, request: u64, name: &str) -> Vec<f32> {
+    fn output(&self, request: u64, name: &str) -> Vec<f32> {
         self.records
             .get(&request)
             .and_then(|record| record.outputs.iter().find(|(output, _)| output == name))
@@ -210,7 +264,7 @@ impl Host for Base {
             .unwrap_or_default()
     }
 
-    fn request_extra(&mut self, request: u64, name: &str) -> Option<String> {
+    fn extra(&self, request: u64, name: &str) -> Option<String> {
         self.records
             .get(&request)?
             .extras
@@ -218,19 +272,9 @@ impl Host for Base {
             .find(|(extra, _)| extra == name)
             .map(|(_, value)| value.clone())
     }
+}
 
-    #[expect(
-        clippy::expect_used,
-        reason = "the options are a plain struct, whose encoding cannot fail"
-    )]
-    fn queue_options(&mut self) -> Vec<u8> {
-        uniserve::abi::encode(&self.options).expect("the options encode")
-    }
-
-    fn group_hit(&mut self, group: u32, request: u64) -> u32 {
-        self.hits.get(&(group, request)).copied().unwrap_or(0)
-    }
-
+impl StatsObject for Base {
     fn series(&mut self, name: &str) -> u32 {
         let index = match self.series.iter().position(|(series, _)| series == name) {
             Some(index) => index,
@@ -242,12 +286,12 @@ impl Host for Base {
         u32::try_from(index + 1).unwrap_or(0)
     }
 
-    fn series_quantile(&mut self, series: u32, _window_ns: u64, _quantile: f64) -> f64 {
-        self.read(series)
-    }
+    fn metric(&mut self, _kind: u32, _message: &[u8], _value: f64) {}
+}
 
-    fn series_rate(&mut self, series: u32, _window_ns: u64) -> f64 {
-        self.read(series)
+impl ClockObject for Base {
+    fn now(&self) -> u64 {
+        self.now
     }
 }
 

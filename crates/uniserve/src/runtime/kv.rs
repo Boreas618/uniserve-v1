@@ -18,8 +18,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::abi::Level;
 pub use crate::base::log;
-pub use crate::host::Level;
 use crate::interface;
 use crate::time::Instant;
 

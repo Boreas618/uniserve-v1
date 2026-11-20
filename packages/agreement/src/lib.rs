@@ -66,8 +66,10 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use registry::{Budget, Closed, Kind, Runtime, Sample, Unread};
-    use uniserve::probe::Function;
+    use registry::{Closed, Kind, Sample, close_probe};
+    use uniserve::probe::{Function, Probe};
+
+    use super::Agreement;
 
     fn forward(tokens: Vec<u32>, candidates: Vec<Vec<u32>>) -> Closed {
         let mut closed = Closed::new(Function::new("Model::forward", false), 0, 1, 4);
@@ -85,20 +87,9 @@ mod tests {
         }
     }
 
-    fn judge() -> Runtime {
-        Runtime::new(
-            &[super::register],
-            None,
-            &[Function::new("Model::forward", false)],
-            || Box::new(Unread),
-            Budget::MODEL,
-        )
-        .expect("the judge attaches")
-    }
-
     #[test]
     fn a_paired_call_counts_its_positions_the_ones_chosen_otherwise_and_those_past_a_near_tie() {
-        let mut probes = judge();
+        assert!(Agreement.enabled(&Function::new("Model::forward", false)));
 
         // At position 2 the candidate chose 7 where the reference chose 9, each among the
         // other's most likely tokens: a near tie. At position 3 it chose 8 where the reference
@@ -111,14 +102,12 @@ mod tests {
             vec![5, 6, 9, 4],
             vec![vec![5], vec![6], vec![9, 7], vec![4, 8]],
         )));
-        probes.close(candidate).expect("closes");
+        let mut samples = close_probe(&mut Agreement, candidate);
         // A call no other side computed is not judged.
-        probes
-            .close(forward(vec![1, 2], Vec::new()))
-            .expect("closes");
+        samples.extend(close_probe(&mut Agreement, forward(vec![1, 2], Vec::new())));
 
         assert_eq!(
-            probes.take(),
+            samples,
             [
                 counter("compared_tokens_total", 4.0),
                 counter("differing_tokens_total", 2.0),
@@ -129,14 +118,12 @@ mod tests {
 
     #[test]
     fn a_differing_choice_of_no_stated_candidates_departs() {
-        let mut probes = judge();
-
         let mut candidate = forward(vec![3], Vec::new());
         candidate.reference = Some(Box::new(forward(vec![4], Vec::new())));
-        probes.close(candidate).expect("closes");
+        let samples = close_probe(&mut Agreement, candidate);
 
         assert_eq!(
-            probes.take(),
+            samples,
             [
                 counter("compared_tokens_total", 1.0),
                 counter("differing_tokens_total", 1.0),

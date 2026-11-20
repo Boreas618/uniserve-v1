@@ -34,9 +34,6 @@ use uniserve::probe::Function;
 
 use super::{Instrument, Stats, Window};
 
-/// The built-in packages of the daemon's probe runtime.
-const BUILTINS: &[registry::Builtin] = &[request_probes::register];
-
 /// The most messages waiting for the probe thread: a probe slower than the requests it observes
 /// drops the spans beyond, which the log counts, and never slows a response.
 const QUEUE: usize = 1 << 16;
@@ -348,17 +345,11 @@ fn loaded(package: Option<&proto::config::Package>, stats: &Stats) -> Option<Run
         }
     };
     let functions = functions();
-    let series = || Box::new(StoreSeries(stats.clone())) as Box<dyn registry::Series>;
+    let series = Box::new(StoreSeries(stats.clone())) as Box<dyn registry::Series>;
 
-    Runtime::new(
-        BUILTINS,
-        module.as_ref(),
-        &functions,
-        series,
-        Budget::DAEMON,
-    )
-    .inspect_err(|error| warn!("the daemon's probes do not attach: {error}"))
-    .ok()
+    Runtime::new(module.as_ref(), &functions, series, Budget::DAEMON)
+        .inspect_err(|error| warn!("the daemon's probes do not attach: {error}"))
+        .ok()
 }
 
 /// Every function the daemon knows: the functions of the interfaces it calls.

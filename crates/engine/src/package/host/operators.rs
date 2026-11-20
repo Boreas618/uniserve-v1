@@ -5,11 +5,11 @@
 
 use nn::functional::{self as f, Activation};
 use nn::modules::{Precision, RotaryConfig, Spectrum};
-use registry::Argument;
+use registry::{Access, Argument, Handles, ObjectEntry};
 use tensor::{DType, Device, Shape, Tensor};
 use uniserve::ops::activation;
 
-use super::{Slot, TensorHost, dtype};
+use super::{Projection, Slot, TensorHost, adopt_slot, dtype};
 
 /// The element type of a boundary code passed as an integer argument.
 fn element(code: u64) -> Result<DType, String> {
@@ -216,18 +216,95 @@ impl TensorHost {
         )
     }
 
-    /// Binds `tensor` as a new tensor the package holds.
-    fn made(&mut self, tensor: Tensor) -> u32 {
-        self.tensors.adopt(Slot::Bound(tensor))
-    }
-
     /// The base's kernel at `key` of the layer library's operators, or `None` when `key` names
     /// none of them with arguments of these kinds.
     pub(super) fn launch_layer(
         &mut self,
+        handles: &mut Handles<ObjectEntry>,
         key: &str,
         arguments: &[Argument],
     ) -> Option<Result<Vec<u32>, String>> {
+        LayerOps {
+            host: self,
+            handles,
+        }
+        .run(key, arguments)
+    }
+}
+
+/// Scopes [`TensorHost`] alongside the active [`Handles`] table for layer-library operator
+/// dispatch.
+struct LayerOps<'a> {
+    host: &'a mut TensorHost,
+    handles: &'a mut Handles<ObjectEntry>,
+}
+
+impl LayerOps<'_> {
+    fn tensor(&self, handle: u32) -> Result<&Tensor, String> {
+        self.host.tensor(self.handles, handle)
+    }
+
+    fn storage(&mut self, handle: u32) -> Result<Tensor, String> {
+        self.host.storage(self.handles, handle)
+    }
+
+    fn bind(&mut self, handle: u32, tensor: Tensor) -> Result<(), String> {
+        self.host.bind(self.handles, handle, tensor)
+    }
+
+    fn made(&mut self, tensor: Tensor) -> u32 {
+        adopt_slot(self.handles, Slot::Bound(tensor), Access::Write)
+    }
+
+    fn made_read(&mut self, tensor: Tensor) -> u32 {
+        adopt_slot(self.handles, Slot::Bound(tensor), Access::Read)
+    }
+
+    fn projection_of(&self, weight: u32) -> Option<&std::sync::Arc<nn::modules::Linear>> {
+        self.host.projection_of(self.handles, weight)
+    }
+
+    fn projection_slot(&self, weight: u32) -> Option<&Projection> {
+        self.host.projection_slot(self.handles, weight)
+    }
+
+    fn projection_cast(&mut self, projection: &Projection, dtype: DType) -> Result<u32, String> {
+        self.host.projection_cast(self.handles, projection, dtype)
+    }
+
+    fn is_stored(&self, tensor: u32) -> bool {
+        self.host.is_stored(self.handles, tensor)
+    }
+
+    fn brought(&mut self, handle: u32, pinned: Option<DType>) -> Result<Tensor, String> {
+        self.host.brought(self.handles, handle, pinned)
+    }
+
+    fn read_name(&self, tensor: u32) -> Option<&String> {
+        self.host.read_name(tensor)
+    }
+
+    fn opening(&self) -> bool {
+        self.host.opening()
+    }
+
+    fn opened_as(&mut self, name: &str, dtype: DType) -> Result<Tensor, String> {
+        self.host.opened_as(name, dtype)
+    }
+
+    fn opened_values(&mut self, values: &Tensor) -> Result<Tensor, String> {
+        self.host.opened_values(values)
+    }
+
+    fn opened_table(&mut self, shape: &[usize], dtype: DType) -> Result<Tensor, String> {
+        self.host.opened_table(shape, dtype)
+    }
+
+    fn opened_constant(&mut self, name: String, values: &[f32]) -> Result<Tensor, String> {
+        self.host.opened_constant(name, values)
+    }
+
+    fn run(&mut self, key: &str, arguments: &[Argument]) -> Option<Result<Vec<u32>, String>> {
         use Argument::{Float, Integer, Output, Read, Text, Write};
 
         let operator = key.split('/').next().unwrap_or(key);
@@ -248,7 +325,7 @@ impl TensorHost {
                 // not brought is read in that type alone, the stored one never on the device.
                 if self.is_stored(*x) {
                     let made = self.brought(*x, Some(dtype))?;
-                    return Ok(vec![self.made(made)]);
+                    return Ok(vec![self.made_read(made)]);
                 }
                 if let Some(name) = self.read_name(*x).cloned() {
                     let extents = self.tensor(*x)?.dims().to_vec();
@@ -256,7 +333,7 @@ impl TensorHost {
                         .opened_as(&name, dtype)?
                         .reshape(Shape::from(extents))
                         .map_err(tensor_fail)?;
-                    return Ok(vec![self.made(made)]);
+                    return Ok(vec![self.made_read(made)]);
                 }
 
                 let cast = self.tensor(*x)?.to_dtype(dtype).map_err(tensor_fail)?;
@@ -431,7 +508,7 @@ impl TensorHost {
                 if self.opening() {
                     let values = self.tensor(*x)?.clone();
                     let made = self.opened_values(&values)?;
-                    return Ok(vec![self.made(made)]);
+                    return Ok(vec![self.made_read(made)]);
                 }
 
                 let device = self.tensor(*like)?.device().clone();
@@ -582,7 +659,7 @@ impl TensorHost {
                 let frequencies = config.inverse_frequencies().map_err(fail)?;
                 let name = format!("rope_frequencies/{theta}/{dim}/{axes}");
                 let made = self.opened_constant(name, &frequencies)?;
-                Ok(vec![self.made(made)])
+                Ok(vec![self.made_read(made)])
             })(
             ),
 
@@ -974,7 +1051,7 @@ impl TensorHost {
                 [
                     Read(x),
                     Read(weight),
-                    Read(bias),
+                    bias_arg @ (Read(_) | Integer(0)),
                     Integer(stride),
                     Integer(padding),
                     Integer(dilation),
@@ -982,9 +1059,10 @@ impl TensorHost {
                     Output,
                 ],
             ) => (|| {
-                let bias = match *bias {
-                    0 => None,
-                    bias => Some(self.tensor(bias)?),
+                let bias = match bias_arg {
+                    Integer(0) | Read(0) => None,
+                    Read(bias) => Some(self.tensor(*bias)?),
+                    _ => None,
                 };
                 let convolve = match operator {
                     "conv1d" => f::conv1d,
@@ -1053,7 +1131,7 @@ impl TensorHost {
                 [
                     Read(x),
                     Read(weight),
-                    Read(bias),
+                    bias_arg @ (Read(_) | Integer(0)),
                     Text(config),
                     Integer(groups),
                     Integer(precision),
@@ -1072,9 +1150,10 @@ impl TensorHost {
                 let &[stride, padding, dilation] = axes.as_slice() else {
                     return Err(format!("{key}: convolution config {config}"));
                 };
-                let bias = match *bias {
-                    0 => None,
-                    bias => Some(self.tensor(bias)?),
+                let bias = match bias_arg {
+                    Integer(0) | Read(0) => None,
+                    Read(bias) => Some(self.tensor(*bias)?),
+                    _ => None,
                 };
                 let made = f::conv3d(
                     self.tensor(*x)?,

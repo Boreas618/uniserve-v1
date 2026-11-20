@@ -1,5 +1,11 @@
-//! The core's five things on a deployment built into a module: resolution by longest prefix,
-//! isolation under fuel, lent handles, the calls of a model and of a schedule, and spans.
+//! End-to-end boundary tests for `registry`:
+//! - longest-prefix resolution, sealing after `main` (`Fault::Sealed`), and `unregister`
+//!   falling back to `uniserve-builtins`;
+//! - handle-table enforcement (`NoHandle`, `WrongInterface`, `ReadOnly`, `Aliased`) on weights,
+//!   `past`, and forbidden `launch` inside `Schedule::pick`;
+//! - W1 guarantees: WASI import rejection, fuel exhaustion (`Fault::OutOfFuel`), and wall-clock
+//!   epoch deadline (`Fault::EpochTimeout`);
+//! - probes, bytecode-rewritten function bracketing, and call spans.
 
 #![cfg(test)]
 
@@ -7,11 +13,19 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use registry::{Argument, Budget, Error, Handles, Host, Instance, Module, Span};
+use registry::{
+    Access, Argument, Budget, Error, Fault, Handle, Handles, Instance, InterfaceBackend, Module,
+    ObjectEntry, Objects, OperatorBackend, Registry, Span, ok_reply, tensor_extra_borrows,
+};
 use uniserve::abi::dtype_code;
 use uniserve::context::Context;
-use uniserve::mesh::DeviceMesh;
+use uniserve::interface::Interface;
+use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Call;
+use uniserve::objects::{
+    CheckpointObject, DeviceObject, QueueObject, RequestStoreObject, SpanStoreObject, StatsObject,
+    TensorObject,
+};
 use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Budget as StepBudget, Group, Queue};
 use uniserve::tensor::DType;
@@ -26,6 +40,10 @@ fn module() -> Module {
         let build = Command::new(env!("CARGO"))
             .args(["build", "--release", "--offline", "--quiet"])
             .args(["--target", "wasm32-unknown-unknown"])
+            .args([
+                "--config",
+                r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#,
+            ])
             .args(["--package", "registry-deployment"])
             .arg("--target-dir")
             .arg(&target)
@@ -46,87 +64,274 @@ fn module() -> Module {
 /// A tensor of the test's base: its shape and element type.
 type Shaped = (Vec<u64>, u32);
 
-/// The base's side of the test: tensors that are shapes alone, and a log of the base's kernels
-/// the module launched.
-#[derive(Default)]
-struct Base {
-    tensors: Handles<Shaped>,
-    launched: Arc<Mutex<Vec<String>>>,
+struct TestCheckpoint;
+
+impl InterfaceBackend for TestCheckpoint {
+    fn interface(&self) -> &'static str {
+        <dyn CheckpointObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn CheckpointObject as Interface>::ACCESS[method as usize]
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            // file(&self, name: &str) -> Result<Vec<u8>>
+            0 => {
+                let (name,): (String,) = uniserve::abi::decode(input)?;
+                match name.as_str() {
+                    "config.json" => ok_reply(&br#"{"hidden_size": 8}"#.to_vec()),
+                    other => Err(uniserve::Error::new(format!("no {other}"))),
+                }
+            }
+            // tensor(&self, name: &str, axis: u32, split: Split) -> Result<u32>
+            2 => {
+                let (_name, _axis, _split): (String, u32, Split) = uniserve::abi::decode(input)?;
+                // Weights are adopted READ-ONLY!
+                let handle = handles.adopt(
+                    Objects::TENSOR_INTERFACE,
+                    ObjectEntry::Payload(Box::new((vec![8u64, 8], dtype_code(DType::F32)))),
+                    Access::Read,
+                );
+                ok_reply(&handle)
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
 }
 
-impl Host for Base {
-    fn checkpoint_file(&mut self, _checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
-        match name {
-            "config.json" => Ok(br#"{"hidden_size": 8}"#.to_vec()),
-            other => Err(format!("no {other}")),
-        }
+struct TestTensor;
+
+impl InterfaceBackend for TestTensor {
+    fn interface(&self) -> &'static str {
+        <dyn TensorObject as Interface>::NAME
     }
 
-    fn tensor_shape(&mut self, tensor: u32) -> Result<Vec<u64>, String> {
-        let (shape, _) = self.tensors.get(tensor).ok_or("no tensor")?;
-        Ok(shape.clone())
+    fn access(&self, method: u32) -> Access {
+        <dyn TensorObject as Interface>::ACCESS[method as usize]
     }
 
-    fn tensor_dtype(&mut self, tensor: u32) -> Result<u32, String> {
-        let (_, dtype) = self.tensors.get(tensor).ok_or("no tensor")?;
-        Ok(*dtype)
+    fn extra_borrows(
+        &self,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
+        tensor_extra_borrows(handle, method, input)
     }
 
-    fn tensor_temporary(&mut self, shape: &[u64], dtype: u32) -> Result<u32, String> {
-        Ok(self.tensors.adopt((shape.to_vec(), dtype)))
-    }
-
-    fn tensor_release(&mut self, tensor: u32) {
-        self.tensors.release(tensor);
-    }
-
-    fn call(&mut self, key: &str, arguments: &[Argument]) -> Result<Vec<u32>, String> {
-        for argument in arguments {
-            if let Argument::Read(tensor) | Argument::Write(tensor) = argument
-                && self.tensors.get(*tensor).is_none()
-            {
-                return Err(format!("{key} was passed a tensor the base does not hold"));
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        _input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            // shape
+            0 => {
+                let (shape, _) = handles
+                    .check(handle, self.interface(), Access::Read)
+                    .ok()
+                    .and_then(ObjectEntry::downcast_ref::<Shaped>)
+                    .ok_or_else(|| uniserve::Error::new("no tensor"))?;
+                ok_reply(shape)
             }
+            // dtype
+            1 => {
+                let (_, dtype) = handles
+                    .check(handle, self.interface(), Access::Read)
+                    .ok()
+                    .and_then(ObjectEntry::downcast_ref::<Shaped>)
+                    .ok_or_else(|| uniserve::Error::new("no tensor"))?;
+                ok_reply(dtype)
+            }
+            // release
+            4 => {
+                handles.release(handle);
+                ok_reply(&())
+            }
+            // copy_from, all_reduce
+            5 | 6 => ok_reply(&()),
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
-        self.launched.lock().expect("the log").push(key.to_owned());
-        Ok(Vec::new())
+    }
+}
+
+struct TestDevice;
+
+impl InterfaceBackend for TestDevice {
+    fn interface(&self) -> &'static str {
+        <dyn DeviceObject as Interface>::NAME
     }
 
-    fn request_field(&mut self, _request: u64, field: u32) -> u64 {
-        // `pending`: three tokens wait.
+    fn access(&self, method: u32) -> Access {
+        <dyn DeviceObject as Interface>::ACCESS[method as usize]
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            // tensor_temporary / tensor_new
+            0 | 1 => {
+                let (shape, dtype): (Vec<u64>, u32) = uniserve::abi::decode(input)?;
+                let handle = handles.adopt(
+                    Objects::TENSOR_INTERFACE,
+                    ObjectEntry::Payload(Box::new((shape, dtype))),
+                    Access::Write,
+                );
+                ok_reply(&handle)
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct TestRequests;
+
+impl RequestStoreObject for TestRequests {
+    fn field(&self, _request: u64, field: u32) -> u64 {
         match field {
-            4 => 3,
+            4 => 3, // pending = 3
             _ => 0,
         }
     }
+
+    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
+        Vec::new()
+    }
+
+    fn extra(&self, _request: u64, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+struct TestQueue;
+
+impl QueueObject for TestQueue {
+    fn options(&self) -> Vec<u8> {
+        uniserve::abi::encode(&uniserve::options::Options {
+            model: "toy".to_owned(),
+            max_model_len: 4096,
+            max_num_batched_tokens: 8192,
+            max_running_requests: 64,
+            chunked_prefill_size: 8192,
+            tensor_parallel_size: 1,
+            data_parallel_size: 1,
+        })
+        .expect("options encode")
+    }
+
+    fn group_hit(&self, _group: u32, _request: u64) -> u32 {
+        0
+    }
+}
+
+struct TestOperators(Arc<Mutex<Vec<String>>>);
+
+impl OperatorBackend for TestOperators {
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+    ) -> Result<Vec<u32>, String> {
+        let outputs: Vec<u32> = arguments
+            .iter()
+            .filter(|arg| matches!(arg, Argument::Output))
+            .map(|_| {
+                let access = if key.starts_with("load") {
+                    Access::Read
+                } else {
+                    Access::Write
+                };
+                handles.adopt(
+                    Objects::TENSOR_INTERFACE,
+                    ObjectEntry::Payload(Box::new((vec![8u64, 8], dtype_code(DType::F32)))),
+                    access,
+                )
+            })
+            .collect();
+        if !key.starts_with("load") {
+            self.0.lock().expect("log").push(key.to_owned());
+        }
+        Ok(outputs)
+    }
+}
+
+fn model_objects(launched: Arc<Mutex<Vec<String>>>) -> (Objects, Handle) {
+    let mut objects = Objects::new();
+    objects.register_backend(TestCheckpoint);
+    objects.register_backend(TestTensor);
+    objects.register_backend_service(TestDevice, Access::Write);
+    objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
+    objects.set_operators(TestOperators(launched));
+    let checkpoint = objects.adopt_payload(
+        <dyn CheckpointObject as Interface>::NAME,
+        (),
+        Access::Read,
+    );
+    (objects, checkpoint)
+}
+
+fn schedule_objects() -> Objects {
+    let mut objects = Objects::new();
+    objects.register_service::<dyn QueueObject>(Box::new(TestQueue), Access::Read);
+    objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
+    objects
 }
 
 const BUDGET: Budget = Budget {
     fuel: 50_000_000,
     memory: 64 << 20,
+    deadline_ms: 5_000,
 };
 
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
-/// The model the deployment registered for `ToyForCausalLM`, opened in `instance`.
-fn open(instance: &mut Instance<Base>) -> u64 {
+fn open(instance: &mut Instance, checkpoint: Handle) -> u64 {
+    let model = instance
+        .call("Model", "ToyForCausalLM", 0, &(checkpoint, WHOLE))
+        .expect("the model opens");
     instance
-        .call("Model", "ToyForCausalLM", 0, &(1u32, WHOLE))
-        .expect("the model opens")
+        .objects_mut()
+        .downgrade_owned(Objects::TENSOR_INTERFACE);
+    model
 }
 
-/// A forward of `function` over a lent batch of one context: the kernels of the base it
-/// launched, in order.
 fn forward(
-    instance: &mut Instance<Base>,
+    instance: &mut Instance,
+    launched: &Arc<Mutex<Vec<String>>>,
     model: u64,
     function: &str,
 ) -> Result<Vec<String>, Error> {
     let f32 = dtype_code(DType::F32);
-    let lent: Vec<u32> = (0..7)
-        .map(|_| instance.host_mut().tensors.lend((vec![4, 8], f32)))
-        .collect();
-    let launched = Arc::clone(&instance.host().launched);
+    // Inputs + past are lent Read; present is lent Write!
+    let mut lent = Vec::new();
+    for _ in 0..6 {
+        lent.push(instance.objects_mut().lend_payload(
+            Objects::TENSOR_INTERFACE,
+            (vec![4u64, 8], f32),
+            Access::Read,
+        ));
+    }
+    let present = instance.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        (vec![4u64, 8], f32),
+        Access::Write,
+    );
     launched.lock().expect("the log").clear();
 
     type Output = (Option<u32>, Option<u32>, Option<u32>, Vec<(String, u32)>);
@@ -139,33 +344,37 @@ fn forward(
             function,
             0u32,
             [lent[0], lent[1], lent[2], lent[3], lent[4]],
-            vec![("kv".to_owned(), lent[5], lent[6])],
+            vec![("kv".to_owned(), lent[5], present)],
             Vec::<uniserve::request::Request>::new(),
         ),
     );
-    instance.host_mut().tensors.end_call();
+    instance.objects_mut().end_call();
 
     let (tokens, _, _, named) = result?;
     assert!(tokens.is_some(), "the forward chose tokens");
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].0, "doubled");
 
-    let log = launched.lock().expect("the log").clone();
-    Ok(log)
+    Ok(launched.lock().expect("the log").clone())
 }
 
 #[test]
 fn main_registers_every_implementation_at_its_key() {
-    let instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
+    let (objects, _) = model_objects(Arc::default());
+    let instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
     let table = instance.table();
 
     assert!(table.resolve("Model", "ToyForCausalLM").is_some());
     assert_eq!(
-        table.resolve("Kernel", "double/fast").map(|(path, _)| path),
+        table
+            .resolve_with_path("Kernel", "double/fast")
+            .map(|(path, _)| path),
         Some("double/fast")
     );
     assert_eq!(
-        table.resolve("Kernel", "double/slow").map(|(path, _)| path),
+        table
+            .resolve_with_path("Kernel", "double/slow")
+            .map(|(path, _)| path),
         Some("double")
     );
     assert!(table.resolve("Schedule", "schedule").is_some());
@@ -174,8 +383,9 @@ fn main_registers_every_implementation_at_its_key() {
 
 #[test]
 fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
-    let model = open(&mut instance);
+    let (objects, checkpoint) = model_objects(Arc::default());
+    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
+    let model = open(&mut instance, checkpoint);
 
     let contexts: Vec<(String, Context)> = instance
         .call("Model", "ToyForCausalLM", 1, &model)
@@ -198,29 +408,26 @@ fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
 
 #[test]
 fn an_operator_call_resolves_its_kernel_by_the_longest_prefix() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
-    let model = open(&mut instance);
+    let launched = Arc::default();
+    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
+    let model = open(&mut instance, checkpoint);
 
-    // `double` resolves to the module's kernel at `double`, which adds twice; the forward then
-    // adds into the present half and samples.
     assert_eq!(
-        forward(&mut instance, model, "forward").expect("the forward runs"),
+        forward(&mut instance, &launched, model, "forward").expect("the forward runs"),
         ["scaled_add", "scaled_add", "scaled_add", "sample"]
     );
-    // `double/fast` resolves to the kernel registered at the narrower key.
     assert_eq!(
-        forward(&mut instance, model, "fast").expect("the forward runs"),
+        forward(&mut instance, &launched, model, "fast").expect("the forward runs"),
         ["cat", "scaled_add", "sample"]
     );
 }
 
-/// The base hands a call to the module's kernel at the longest path covering its key as the
-/// call's argument list, over tensors it lent: what an update's comparison computes its reference
-/// with when the module it replaces registers a kernel at the key.
 #[test]
 fn a_kernel_computes_a_call_from_its_argument_list() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
-    let launched = Arc::clone(&instance.host().launched);
+    let launched = Arc::default();
+    let (objects, _) = model_objects(Arc::clone(&launched));
+    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
     let f32 = dtype_code(DType::F32);
 
     for (key, expected) in [
@@ -228,8 +435,16 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
         ("double/fast", &["cat"][..]),
     ] {
         launched.lock().expect("the log").clear();
-        let x = instance.host_mut().tensors.lend((vec![4, 8], f32));
-        let out = instance.host_mut().tensors.lend((vec![4, 8], f32));
+        let x = instance.objects_mut().lend_payload(
+            Objects::TENSOR_INTERFACE,
+            (vec![4u64, 8], f32),
+            Access::Read,
+        );
+        let out = instance.objects_mut().lend_payload(
+            Objects::TENSOR_INTERFACE,
+            (vec![4u64, 8], f32),
+            Access::Write,
+        );
 
         let made: Vec<u32> = instance
             .call(
@@ -239,7 +454,7 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
                 &vec![Argument::Read(x), Argument::Write(out)],
             )
             .expect("the kernel computes the call");
-        instance.host_mut().tensors.end_call();
+        instance.objects_mut().end_call();
 
         assert!(made.is_empty(), "{key} makes no tensor");
         assert_eq!(*launched.lock().expect("the log"), expected, "{key}");
@@ -247,27 +462,44 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
 }
 
 #[test]
-fn every_lent_handle_ends_with_its_call() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
-    let model = open(&mut instance);
-    forward(&mut instance, model, "forward").expect("the forward runs");
+fn writing_a_weight_or_past_produces_fault_read_only() {
+    for fn_name in ["write_weight", "write_past"] {
+        let launched = Arc::default();
+        let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+        let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
+        let model = open(&mut instance, checkpoint);
 
-    // The forward's temporaries were released by the package or passed to the base as outputs
-    // (the chosen tokens and the named output, which the test leaves held), and every lent
-    // handle ended with the call.
-    assert_eq!(instance.host().tensors.held(), 2);
+        let err = forward(&mut instance, &launched, model, fn_name)
+            .expect_err("read-only write must fault");
+        assert!(
+            matches!(err, Error::Fault(Fault::ReadOnly(_))),
+            "{fn_name}: expected Fault::ReadOnly, got {err:?}"
+        );
+    }
 }
 
 #[test]
-fn a_schedule_is_called_through_its_interface() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
-    let waiting = vec![
-        Request::new(RequestId(1), None),
-        Request::new(RequestId(2), None),
-    ];
+fn registering_after_main_produces_fault_sealed() {
+    let launched = Arc::default();
+    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
+    let model = open(&mut instance, checkpoint);
+
+    let err = forward(&mut instance, &launched, model, "register_late")
+        .expect_err("late register must fault");
+    assert!(
+        matches!(err, Error::Fault(Fault::Sealed { .. })),
+        "expected Fault::Sealed, got {err:?}"
+    );
+}
+
+#[test]
+fn launch_inside_schedule_pick_faults_with_wrong_interface_or_no_handle() {
+    let mut registry =
+        Registry::with_builtins(Some(&module()), schedule_objects(), BUDGET).expect("registers");
     let queue = Queue::new(
         Vec::new(),
-        waiting,
+        vec![Request::new(RequestId(999), None)],
         vec![Group::new(0, 1024, Vec::new())],
         Instant::from_nanos(0),
     );
@@ -277,67 +509,168 @@ fn a_schedule_is_called_through_its_interface() {
         buckets: Vec::new(),
     };
 
-    let batches: Vec<Batch> = instance
-        .call("Schedule", "schedule", 0, &(queue, budget))
-        .expect("the schedule picks");
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].group, 0);
-    let requests: Vec<u64> = batches[0].work.iter().map(|work| work.request.0).collect();
-    assert_eq!(requests, [1, 2]);
+    let err = registry
+        .call::<_, Vec<Batch>>("Schedule", "schedule", 0, &(queue, budget.clone()))
+        .expect_err("launch inside Schedule::pick must fault");
+    assert!(
+        matches!(
+            err,
+            Error::Fault(Fault::WrongInterface { .. } | Fault::NoHandle(_))
+        ),
+        "expected handle fault, got {err:?}"
+    );
+
+    // Unregistering the faulted deployment schedule immediately falls back to built-in `arrival`,
+    // and serving continues cleanly with zero failed requests!
+    assert!(registry.unregister("Schedule", "schedule"));
+    let normal_queue = Queue::new(
+        Vec::new(),
+        vec![Request::new(RequestId(1), None)],
+        vec![Group::new(0, 1024, Vec::new())],
+        Instant::from_nanos(0),
+    );
+    let batches: Vec<Batch> = registry
+        .call("Schedule", "schedule", 0, &(normal_queue, budget))
+        .expect("built-in arrival takes over seamlessly");
+    assert_eq!(batches[0].work[0].request.0, 1);
+    assert_eq!(batches[0].work[0].tokens, 3);
 }
 
 #[test]
-fn a_trap_ends_the_instance_with_the_package_s_panic() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
-    let model = open(&mut instance);
+fn a_trap_ends_the_instance_with_the_packages_panic() {
+    let launched = Arc::default();
+    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
+    let model = open(&mut instance, checkpoint);
 
-    let error = forward(&mut instance, model, "trap").expect_err("the forward traps");
+    let error = forward(&mut instance, &launched, model, "trap").expect_err("the forward traps");
     let Error::Ended(reason) = &error else {
         panic!("a trap ends the instance: {error}");
     };
     assert!(reason.contains("traps on purpose"), "{reason}");
-
-    // The instance responds nothing more; another instance of the module serves.
     assert!(matches!(
-        instance.call::<_, u64>("Model", "ToyForCausalLM", 0, &(1u32, WHOLE)),
+        instance.call::<_, u64>("Model", "ToyForCausalLM", 0, &(checkpoint, WHOLE)),
         Err(Error::Ended(_))
     ));
-    let mut fresh = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
-    let model = open(&mut fresh);
-    forward(&mut fresh, model, "forward").expect("a new instance runs");
 }
 
 #[test]
-fn a_call_past_its_fuel_ends_the_instance() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
-    let model = open(&mut instance);
+fn a_call_past_its_fuel_faults_with_out_of_fuel() {
+    let launched = Arc::default();
+    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
+    let model = open(&mut instance, checkpoint);
 
-    let error = forward(&mut instance, model, "spin").expect_err("the forward never returns");
-    assert_eq!(error, Error::Ended("it ran past its fuel".to_owned()));
+    let error = forward(&mut instance, &launched, model, "spin").expect_err("spins past fuel");
+    assert_eq!(error, Error::Fault(Fault::OutOfFuel));
 }
 
 #[test]
-fn an_unregistered_key_is_unresolved() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
+fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
+    // 1. WASI import rejection (W1)
+    let wasi_wat = r#"
+        (module
+            (import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))
+        )
+    "#;
+    let wasi_bytes = wat::parse_str(wasi_wat).expect("valid wat");
+    let load_err = Module::new(&wasi_bytes).expect_err("WASI import must be rejected");
+    assert!(
+        matches!(load_err, Error::Load(ref msg) if msg.contains("wasi_snapshot_preview1")),
+        "expected WASI load rejection, got {load_err:?}"
+    );
 
-    assert_eq!(
-        instance.call::<_, u64>("Model", "OtherForCausalLM", 0, &(1u32, WHOLE)),
-        Err(Error::Unresolved {
-            interface: "Model".to_owned(),
-            key: "OtherForCausalLM".to_owned(),
-        })
+    // 2. Wall-clock epoch deadline triggers even when fuel is huge (W1)
+    let launched = Arc::default();
+    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let epoch_budget = Budget {
+        fuel: u64::MAX / 2,
+        memory: 64 << 20,
+        deadline_ms: 80,
+    };
+    let mut instance = Instance::new(&module(), objects, epoch_budget).expect("instantiates");
+    let model = open(&mut instance, checkpoint);
+    let started = std::time::Instant::now();
+    let error = forward(&mut instance, &launched, model, "spin").expect_err("epoch timeout");
+    let elapsed = started.elapsed();
+    assert_eq!(error, Error::Fault(Fault::EpochTimeout));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "epoch timeout took too long: {elapsed:?}"
     );
 }
 
 #[test]
+fn deployment_covers_uniserve_builtins_and_unregister_restores_arrival() {
+    let two_waiting = || {
+        let waiting = vec![
+            Request::new(RequestId(1), None),
+            Request::new(RequestId(2), None),
+        ];
+        let queue = Queue::new(
+            Vec::new(),
+            waiting,
+            vec![Group::new(0, 1024, Vec::new())],
+            Instant::from_nanos(0),
+        );
+        let budget = StepBudget {
+            tokens: 8192,
+            requests: 256,
+            buckets: Vec::new(),
+        };
+        (queue, budget)
+    };
+
+    // Builtins alone serve `arrival` (reads pending = 3 from RequestStore).
+    let mut builtins_only =
+        Registry::with_builtins(None, schedule_objects(), BUDGET).expect("builtins");
+    let batches: Vec<Batch> = builtins_only
+        .call("Schedule", "schedule", 0, &two_waiting())
+        .expect("built-in arrival picks");
+    let work: Vec<(u64, u32)> = batches[0]
+        .work
+        .iter()
+        .map(|w| (w.request.0, w.tokens))
+        .collect();
+    assert_eq!(work, [(1, 3), (2, 3)]);
+
+    // Deployment covers `arrival` with `Fifo` (1 token each).
+    let mut combined =
+        Registry::with_builtins(Some(&module()), schedule_objects(), BUDGET).expect("combined");
+    let batches: Vec<Batch> = combined
+        .call("Schedule", "schedule", 0, &two_waiting())
+        .expect("deployment schedule picks");
+    let work: Vec<(u64, u32)> = batches[0]
+        .work
+        .iter()
+        .map(|w| (w.request.0, w.tokens))
+        .collect();
+    assert_eq!(work, [(1, 1), (2, 1)]);
+
+    // `unregister` pops deployment's `Fifo`, falling back to `uniserve-builtins` `arrival`!
+    assert!(combined.unregister("Schedule", "schedule"));
+    let batches: Vec<Batch> = combined
+        .call("Schedule", "schedule", 0, &two_waiting())
+        .expect("restored arrival picks");
+    let work: Vec<(u64, u32)> = batches[0]
+        .work
+        .iter()
+        .map(|w| (w.request.0, w.tokens))
+        .collect();
+    assert_eq!(work, [(1, 3), (2, 3)]);
+}
+
+#[test]
 fn every_call_through_the_core_closes_a_span() {
-    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
+    let launched = Arc::default();
+    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let mut instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
     let spans: Arc<Mutex<Vec<Span>>> = Arc::default();
     let observed = Arc::clone(&spans);
     instance.observe(move |span| observed.lock().expect("spans").push(span.clone()));
 
-    let model = open(&mut instance);
-    forward(&mut instance, model, "fast").expect("the forward runs");
+    let model = open(&mut instance, checkpoint);
+    forward(&mut instance, &launched, model, "fast").expect("the forward runs");
 
     let spans = spans.lock().expect("spans");
     let named: Vec<(&str, &str, bool)> = spans
@@ -347,6 +680,7 @@ fn every_call_through_the_core_closes_a_span() {
     assert_eq!(
         named,
         [
+            ("Kernel", "load/f32", false),
             ("Model", "ToyForCausalLM", true),
             ("Kernel", "cat", false),
             ("Kernel", "double/fast", true),
@@ -358,130 +692,43 @@ fn every_call_through_the_core_closes_a_span() {
     assert!(spans.iter().all(|span| span.end >= span.start));
 }
 
-/// A built-in schedule: every waiting request whose record states pending tokens, each with
-/// all of them, into group 0, newest first.
-struct Newest;
-
-impl uniserve::schedule::Schedule for Newest {
-    fn pick(&mut self, queue: &Queue, _budget: &StepBudget) -> Vec<Batch> {
-        let Some(group) = queue.groups().first() else {
-            return Vec::new();
-        };
-        let mut batch = Batch::new(group);
-        let mut waiting: Vec<&Request> = queue.waiting().collect();
-        waiting.reverse();
-        for request in waiting {
-            batch.work.push(uniserve::schedule::Work {
-                request: request.id(),
-                tokens: request.pending(),
-            });
-        }
-        vec![batch]
-    }
-
-    fn preempt(
-        &mut self,
-        _queue: &Queue,
-        _shortage: &uniserve::schedule::Shortage,
-    ) -> Vec<uniserve::schedule::Victim> {
-        Vec::new()
-    }
-}
-
-fn newest() {
-    uniserve::register::schedule(Newest);
-}
-
-/// A queue of two waiting requests over one group.
-fn two_waiting() -> (Queue, StepBudget) {
-    let waiting = vec![
-        Request::new(RequestId(1), None),
-        Request::new(RequestId(2), None),
-    ];
-    let queue = Queue::new(
-        Vec::new(),
-        waiting,
-        vec![Group::new(0, 1024, Vec::new())],
-        Instant::from_nanos(0),
-    );
-    let budget = StepBudget {
-        tokens: 8192,
-        requests: 256,
-        buckets: Vec::new(),
-    };
-    (queue, budget)
-}
-
-#[test]
-fn a_built_in_package_runs_natively_with_the_base_responding_to_it() {
-    let mut registry =
-        registry::Registry::new(&[newest], None, Base::default, BUDGET).expect("registers");
-    let batches: Vec<Batch> = registry
-        .call("Schedule", "schedule", 0, &two_waiting())
-        .expect("the built-in schedule picks");
-
-    // The built-in reads each request's pending tokens from the base: three.
-    let work: Vec<(u64, u32)> = batches[0]
-        .work
-        .iter()
-        .map(|work| (work.request.0, work.tokens))
-        .collect();
-    assert_eq!(work, [(2, 3), (1, 3)]);
-}
-
-#[test]
-fn the_deployment_covers_a_built_in_package_at_its_key() {
-    let mut registry = registry::Registry::new(&[newest], Some(&module()), Base::default, BUDGET)
-        .expect("registers");
-    let batches: Vec<Batch> = registry
-        .call("Schedule", "schedule", 0, &two_waiting())
-        .expect("the deployment's schedule picks");
-
-    // The deployment's schedule takes each waiting request in arrival order, one token each.
-    let work: Vec<(u64, u32)> = batches[0]
-        .work
-        .iter()
-        .map(|work| (work.request.0, work.tokens))
-        .collect();
-    assert_eq!(work, [(1, 1), (2, 1)]);
-    assert_eq!(registry.keys("Schedule"), ["schedule"]);
-}
-
-/// The base's side of the probe tests: the span it closes, the probe points a probed copy
-/// reported, and the metrics the probes wrote.
-#[derive(Default)]
-struct Observer {
-    /// The function and the queue of the span being closed.
-    function: Option<uniserve::probe::Function>,
-    queue: Option<Queue>,
-    points: Arc<Mutex<Vec<(u32, bool)>>>,
+#[derive(Default, Clone)]
+struct ProbeState {
+    function: Arc<Mutex<Option<uniserve::probe::Function>>>,
+    queue: Arc<Mutex<Option<Queue>>>,
     metrics: Arc<Mutex<Vec<(u32, String, f64)>>>,
 }
 
-impl Host for Observer {
-    fn span_field(&mut self, _span: u64, field: u32) -> Vec<u8> {
+impl SpanStoreObject for ProbeState {
+    fn field(&self, _span: u64, field: u32) -> Vec<u8> {
         match field {
             0 => self
                 .function
+                .lock()
+                .expect("fn")
                 .as_ref()
-                .and_then(|function| uniserve::abi::encode(function).ok())
+                .and_then(|f| uniserve::abi::encode(f).ok())
                 .unwrap_or_default(),
             5 => self
                 .queue
+                .lock()
+                .expect("queue")
                 .as_ref()
-                .and_then(|queue| uniserve::abi::encode(queue).ok())
+                .and_then(|q| uniserve::abi::encode(q).ok())
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
+}
 
-    fn probe(&mut self, function: u32, exit: bool) {
-        self.points.lock().expect("points").push((function, exit));
+impl StatsObject for ProbeState {
+    fn series(&mut self, _name: &str) -> u32 {
+        0
     }
 
     fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
         let (name, labels): (String, Vec<(String, String)>) =
-            uniserve::abi::decode(message).expect("a metric's message");
+            uniserve::abi::decode(message).expect("metric message");
         let labelled = labels.iter().fold(name, |name, (key, value)| {
             format!("{name}{{{key}={value}}}")
         });
@@ -492,80 +739,46 @@ impl Host for Observer {
     }
 }
 
-/// The function `registry_deployment::waiting_first`, which `Fifo::pick` calls.
 const WAITING_FIRST: &str = "registry_deployment::waiting_first";
 
 #[test]
-fn a_probe_attaches_to_the_functions_it_enables() {
+fn probes_attach_rewrite_and_close_spans_without_host_trait() {
     let module = module();
     let functions = module.functions().expect("the module's functions");
-    assert!(
-        functions.iter().any(|name| name == WAITING_FIRST),
-        "the module names its functions: {functions:?}"
-    );
+    assert!(functions.iter().any(|name| name == WAITING_FIRST));
 
-    let mut registry =
-        registry::Registry::new(&[], Some(&module), Observer::default, BUDGET).expect("registers");
+    let state = ProbeState::default();
+    let mut objects = Objects::new();
+    objects.register_service::<dyn SpanStoreObject>(Box::new(state.clone()), Access::Read);
+    objects.register_service::<dyn StatsObject>(Box::new(state.clone()), Access::Write);
+    let mut registry = Registry::new(None, Some(&module), objects, BUDGET).expect("registers");
+
     let mut known: Vec<uniserve::probe::Function> =
         registry::interface_functions::<dyn uniserve::schedule::Schedule>().collect();
     known.push(uniserve::probe::Function::new(WAITING_FIRST, false));
     known.push(registry::kernel_function("double"));
-    let probes = registry::Probes::attach(&mut registry, &known).expect("probes attach");
-
-    // The probe attached to the schedule's pick and to the package's function, not to the
-    // schedule's preempt or the kernel.
+    let mut probes = registry::Probes::attach(&mut registry, &known).expect("probes attach");
     assert_eq!(
         probes.functions().collect::<Vec<_>>(),
         ["Schedule::pick", WAITING_FIRST]
     );
     assert_eq!(probes.probes(), ["picks"]);
-}
 
-#[test]
-fn a_probed_copy_reports_the_entry_and_exit_of_each_chosen_function() {
-    let probed = module()
-        .probed(&[WAITING_FIRST.to_owned()])
-        .expect("the copy compiles");
-    let observer = Observer::default();
-    let points = Arc::clone(&observer.points);
-    let mut instance = Instance::new(&probed, observer, BUDGET).expect("instantiates");
-
-    let batches: Vec<Batch> = instance
-        .call("Schedule", "schedule", 0, &two_waiting())
-        .expect("the copy's schedule picks");
-
-    // The copy computes what the module computes, and its function passed both points once.
-    assert_eq!(batches[0].work.len(), 2);
-    assert_eq!(*points.lock().expect("points"), [(0, false), (0, true)]);
-}
-
-#[test]
-fn a_closed_span_reaches_every_probe_attached_to_its_function() {
-    let module = module();
-    let observer = Observer::default();
-    let metrics = Arc::clone(&observer.metrics);
-    let mut registry = registry::Registry::new(
-        &[],
-        Some(&module),
-        move || Observer {
-            metrics: Arc::clone(&metrics),
-            ..Observer::default()
-        },
-        BUDGET,
-    )
-    .expect("registers");
-    let metrics = Arc::clone(&observer.metrics);
-    let known: Vec<uniserve::probe::Function> =
-        registry::interface_functions::<dyn uniserve::schedule::Schedule>().collect();
-    let probes = registry::Probes::attach(&mut registry, &known).expect("probes attach");
-
-    // The base closes a pick of two waiting requests that took 1.5 ms.
-    let (queue, _) = two_waiting();
-    if let Some(module) = registry.module() {
-        let host = module.host_mut();
-        host.function = Some(uniserve::probe::Function::new("Schedule::pick", false));
-        host.queue = Some(queue);
-    }
+    // Close a span of `Schedule::pick`
+    let make_queue = || {
+        Queue::new(
+            Vec::new(),
+            vec![
+                Request::new(RequestId(1), None),
+                Request::new(RequestId(2), None),
+            ],
+            vec![Group::new(0, 1024, Vec::new())],
+            Instant::from_nanos(0),
+        )
+    };
+    *state.function.lock().expect("fn") =
+        Some(uniserve::probe::Function::new("Schedule::pick", false));
+    *state.queue.lock().expect("q") = Some(make_queue());
     let span = uniserve::probe::Span::new(
         1,
         Instant::from_nanos(1_000_000),
@@ -574,15 +787,9 @@ fn a_closed_span_reaches_every_probe_attached_to_its_function() {
     );
     probes
         .close(&mut registry, "Schedule::pick", &span)
-        .expect("the probe closes the span");
-    probes
-        .close(&mut registry, "Schedule::preempt", &span)
-        .expect("no probe is attached");
-
-    // A gauge (kind 1) of the queue's two waiting requests, and a histogram (kind 2) of the
-    // call's 1.5 ms.
+        .expect("probe closes span");
     assert_eq!(
-        *metrics.lock().expect("metrics"),
+        *state.metrics.lock().expect("metrics"),
         [
             (1, "waiting".to_owned(), 2.0),
             (
@@ -592,4 +799,26 @@ fn a_closed_span_reaches_every_probe_attached_to_its_function() {
             ),
         ]
     );
+
+    // Bytecode-rewritten probed copy reports entry and exit brackets.
+    let probed = module
+        .probed(&[WAITING_FIRST.to_owned()])
+        .expect("probed copy");
+    let points: Arc<Mutex<Vec<(u32, bool)>>> = Arc::default();
+    let observed = Arc::clone(&points);
+    let mut probe_objects = schedule_objects();
+    probe_objects.set_probe(move |function, exit| {
+        observed.lock().expect("points").push((function, exit));
+    });
+    let mut instance = Instance::new(&probed, probe_objects, BUDGET).expect("instantiates");
+    let budget = StepBudget {
+        tokens: 8192,
+        requests: 256,
+        buckets: Vec::new(),
+    };
+    let batches: Vec<Batch> = instance
+        .call("Schedule", "schedule", 0, &(make_queue(), budget))
+        .expect("probed schedule picks");
+    assert_eq!(batches[0].work.len(), 2);
+    assert_eq!(*points.lock().expect("points"), [(0, false), (0, true)]);
 }

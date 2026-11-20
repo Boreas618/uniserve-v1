@@ -64,16 +64,9 @@ prost.workspace = true
 processing.workspace = true
 proto.workspace = true
 service.workspace = true
-# The base's side of the one mechanism: the deployment's module, whose controllers, processors and
-# schedule the leader calls.
+# The base's side of the one mechanism: the precompiled `uniserve-builtins` module and the
+# deployment's module, whose controllers, processors, handlers and schedule run in wasmtime.
 registry.workspace = true
-# The built-in schedule the leader's request path routes by where the deployment registers none.
-arrival.workspace = true
-# The built-in request probes the daemon's probe runtime attaches (`probes`).
-request-probes.workspace = true
-# The built-in endpoints of the API, the handlers every path is served by unless the deployment
-# covers it (`api::handlers`).
-openai.workspace = true
 reqwest = { workspace = true, features = ["http2", "rustls-tls"] }
 # The header of a checkpoint's safetensors file, read without its tensors.
 safetensors.workspace = true

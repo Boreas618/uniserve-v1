@@ -103,8 +103,6 @@ struct Inputs {
 struct Host {
     inputs: Arc<Mutex<Inputs>>,
     recorder: Option<Recorder>,
-    /// The series the schedule named, by their handle less one: the handle `0` names none.
-    names: Arc<Mutex<Vec<String>>>,
 }
 
 impl Host {
@@ -112,25 +110,10 @@ impl Host {
     fn set_inputs(&self, inputs: Inputs) {
         *lock(&self.inputs) = inputs;
     }
-
-    /// The window of the series of handle `series` over the last `window_ns`.
-    fn window(&self, series: u32, window_ns: u64) -> Option<crate::observation::Window> {
-        let recorder = self.recorder.as_ref()?;
-        let name = lock(&self.names)
-            .get(series.checked_sub(1)? as usize)?
-            .clone();
-        Some(
-            recorder
-                .store()
-                .stats()
-                .series(&name)
-                .window(std::time::Duration::from_nanos(window_ns)),
-        )
-    }
 }
 
-impl registry::Host for Host {
-    fn request_field(&mut self, request: u64, field: u32) -> u64 {
+impl uniserve::objects::RequestStoreObject for Host {
+    fn field(&self, request: u64, field: u32) -> u64 {
         let inputs = lock(&self.inputs);
         let Some(fields) = inputs.fields.get(&request) else {
             return 0;
@@ -145,63 +128,137 @@ impl registry::Host for Host {
         }
     }
 
-    fn queue_options(&mut self) -> Vec<u8> {
+    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
+        Vec::new()
+    }
+
+    fn extra(&self, _request: u64, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+impl uniserve::objects::QueueObject for Host {
+    fn options(&self) -> Vec<u8> {
         lock(&self.inputs).options.clone()
     }
 
-    fn group_hit(&mut self, group: u32, request: u64) -> u32 {
+    fn group_hit(&self, group: u32, request: u64) -> u32 {
         let inputs = lock(&self.inputs);
         if inputs.request != request {
             return 0;
         }
         inputs.hits.get(group as usize).copied().unwrap_or(0)
     }
+}
 
-    fn series(&mut self, name: &str) -> u32 {
-        let mut names = lock(&self.names);
-        let index = match names.iter().position(|named| named == name) {
-            Some(index) => index,
-            None => {
-                names.push(name.to_owned());
-                names.len() - 1
+struct RouteStats(Host);
+
+impl registry::InterfaceBackend for RouteStats {
+    fn interface(&self) -> &'static str {
+        <dyn uniserve::objects::StatsObject as uniserve::interface::Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> registry::Access {
+        <dyn uniserve::objects::StatsObject as uniserve::interface::Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(registry::Access::Write)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut registry::Handles<registry::ObjectEntry>,
+        _handle: registry::Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            0 => {
+                let (name,): (String,) = uniserve::abi::decode(input)?;
+                let handle = handles.adopt(
+                    <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::NAME,
+                    registry::ObjectEntry::Payload(Box::new(name)),
+                    registry::Access::Read,
+                );
+                registry::ok_reply(&handle)
             }
-        };
-        u32::try_from(index + 1).unwrap_or(0)
+            1 => {
+                let (kind, message, value): (u32, Vec<u8>, f64) = uniserve::abi::decode(input)?;
+                if let Some(recorder) = &self.0.recorder
+                    && let Ok((name, labels)) =
+                        uniserve::abi::decode::<(String, Vec<(String, String)>)>(&message)
+                {
+                    let labels: Labels = labels.into_iter().collect();
+                    let (store, revision) = (recorder.store(), recorder.revision());
+                    let written = match kind {
+                        0 => store.add(&name, &labels, revision, value),
+                        1 => store.set(&name, &labels, revision, value),
+                        _ => store.observe(&name, &labels, revision, value),
+                    };
+                    if let Err(error) = written {
+                        warn!(%error, "a metric of the deployment's schedule is not recorded");
+                    }
+                }
+                registry::ok_reply(&())
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct RouteSeries(Host);
+
+impl registry::InterfaceBackend for RouteSeries {
+    fn interface(&self) -> &'static str {
+        <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::NAME
     }
 
-    fn series_quantile(&mut self, series: u32, window_ns: u64, quantile: f64) -> f64 {
-        // A window of no observation has no quantile: not a number, over no bound.
-        self.window(series, window_ns)
-            .and_then(|window| window.quantile(quantile))
-            .unwrap_or(f64::NAN)
+    fn access(&self, method: u32) -> registry::Access {
+        <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(registry::Access::Read)
     }
 
-    fn series_rate(&mut self, series: u32, window_ns: u64) -> f64 {
-        self.window(series, window_ns)
-            .and_then(|window| window.rate())
-            .unwrap_or(f64::NAN)
-    }
-
-    fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
-        let Some(recorder) = &self.recorder else {
-            return;
+    fn call(
+        &mut self,
+        handles: &mut registry::Handles<registry::ObjectEntry>,
+        handle: registry::Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        let name = handles
+            .check(handle, self.interface(), registry::Access::Read)
+            .ok()
+            .and_then(registry::ObjectEntry::downcast_ref::<String>)
+            .cloned();
+        let window_of = |window_ns: u64| {
+            let recorder = self.0.recorder.as_ref()?;
+            let name = name.as_deref()?;
+            Some(
+                recorder
+                    .store()
+                    .stats()
+                    .series(name)
+                    .window(std::time::Duration::from_nanos(window_ns)),
+            )
         };
-        // A message that is no metric's name and labels, or a value the store refuses (not
-        // finite, a counter's negative delta), is the package's fault: the value is dropped, as
-        // a write the base cannot place.
-        let Ok((name, labels)) = uniserve::abi::decode::<(String, Vec<(String, String)>)>(message)
-        else {
-            return;
-        };
-        let labels: Labels = labels.into_iter().collect();
-        let (store, revision) = (recorder.store(), recorder.revision());
-        let written = match kind {
-            0 => store.add(&name, &labels, revision, value),
-            1 => store.set(&name, &labels, revision, value),
-            _ => store.observe(&name, &labels, revision, value),
-        };
-        if let Err(error) = written {
-            warn!(%error, "a metric of the deployment's schedule is not recorded");
+        match method {
+            0 => {
+                let (window_ns, quantile): (u64, f64) = uniserve::abi::decode(input)?;
+                let value = window_of(window_ns)
+                    .and_then(|window| window.quantile(quantile))
+                    .unwrap_or(f64::NAN);
+                registry::ok_reply(&value)
+            }
+            1 => {
+                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let value = window_of(window_ns)
+                    .and_then(|window| window.rate())
+                    .unwrap_or(f64::NAN);
+                registry::ok_reply(&value)
+            }
+            other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -209,7 +266,7 @@ impl registry::Host for Host {
 /// The registry the leader routes with and the digest of the module it holds.
 struct Served {
     digest: Option<String>,
-    registry: Registry<Host>,
+    registry: Registry,
 }
 
 /// The leader's schedule and its prefix records.
@@ -277,13 +334,19 @@ impl Routes {
             return Ok(());
         }
         let host = self.host.clone();
-        let registry = Registry::new(
-            &[arrival::register],
-            module,
-            move || host.clone(),
-            Fuel::DAEMON,
-        )
-        .map_err(|error| error.to_string())?;
+        let mut objects = registry::Objects::new();
+        objects.register_service::<dyn uniserve::objects::QueueObject>(
+            Box::new(host.clone()),
+            registry::Access::Read,
+        );
+        objects.register_service::<dyn uniserve::objects::RequestStoreObject>(
+            Box::new(host.clone()),
+            registry::Access::Read,
+        );
+        objects.register_backend_service(RouteStats(host.clone()), registry::Access::Write);
+        objects.register_backend(RouteSeries(host));
+        let registry = Registry::with_builtins(module, objects, Fuel::DAEMON)
+            .map_err(|error| error.to_string())?;
         tracing::info!(
             module = digest.as_deref().unwrap_or("none"),
             "the deployment's schedule serves the request path"

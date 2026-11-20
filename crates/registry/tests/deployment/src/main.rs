@@ -86,6 +86,7 @@ struct ToyState {
 
 struct Toy {
     width: usize,
+    weight: Tensor,
 }
 
 impl Model for Toy {
@@ -96,8 +97,9 @@ impl Model for Toy {
         let width = config["hidden_size"]
             .as_u64()
             .ok_or_else(|| Error::new("no hidden_size"))? as usize;
+        let weight = checkpoint.weights().at("w").tensor(Parallel::None)?;
 
-        Ok(Self { width })
+        Ok(Self { width, weight })
     }
 
     fn state(&self) -> ToyState {
@@ -119,6 +121,23 @@ impl Model for Toy {
             "spin" => loop {
                 std::hint::black_box(&batch.ids);
             },
+            "write_weight" => {
+                // Attempt to write a read-only weight handle via `all_reduce`.
+                let _ = uniserve::base::all_reduce(
+                    uniserve::mesh::Axis::Tensor,
+                    self.weight.handle(),
+                )?;
+                unreachable!("writing a weight must fault at the handle boundary");
+            }
+            "write_past" => {
+                let (past, _) = batch.state.kv.split();
+                let _ = uniserve::base::copy(past.handle(), batch.ids.handle())?;
+                unreachable!("writing past must fault at the handle boundary");
+            }
+            "register_late" => {
+                register::schedule(Fifo);
+                unreachable!("registering after main must fault with Sealed");
+            }
             _ => {}
         }
 
@@ -159,6 +178,11 @@ fn waiting_first(queue: &Queue, group: &uniserve::schedule::Group) -> Work {
 
 impl Schedule for Fifo {
     fn pick(&mut self, queue: &Queue, _budget: &Budget) -> Vec<Work> {
+        // Trigger a forbidden kernel launch inside `Schedule::pick` when request 999 is queued.
+        if queue.waiting().any(|request| request.id().0 == 999) {
+            let _ = uniserve::base::launch(1, [1, 1, 1], &[]);
+            return Vec::new();
+        }
         let Some(group) = queue.groups().first() else {
             return Vec::new();
         };

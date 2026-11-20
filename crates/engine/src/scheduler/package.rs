@@ -23,9 +23,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use proto::request::RequestId;
-use registry::{Binding, Module, Registry};
+use registry::{Access, Binding, Module, Objects, Registry};
 use service::lock;
 use uniserve::model::Call;
+use uniserve::objects::{QueueObject, RequestStoreObject};
 use uniserve::options::Options;
 use uniserve::request::{Request as View, RequestId as ViewId};
 use uniserve::schedule::{Batch, Block, BlockId, Bucket, Budget, Group, Queue, Shortage, Victim};
@@ -80,8 +81,8 @@ pub(super) struct Inputs {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Records(Arc<Mutex<Inputs>>);
 
-impl registry::Host for Records {
-    fn request_field(&mut self, request: u64, field: u32) -> u64 {
+impl RequestStoreObject for Records {
+    fn field(&self, request: u64, field: u32) -> u64 {
         let inputs = lock(&self.0);
         let Some(fields) = inputs.fields.get(&request) else {
             return 0;
@@ -97,7 +98,11 @@ impl registry::Host for Records {
         }
     }
 
-    fn request_extra(&mut self, request: u64, name: &str) -> Option<String> {
+    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
+        Vec::new()
+    }
+
+    fn extra(&self, request: u64, name: &str) -> Option<String> {
         let inputs = lock(&self.0);
         let extras = inputs.extras.get(&request)?;
         extras
@@ -105,12 +110,14 @@ impl registry::Host for Records {
             .find(|(field, _)| field == name)
             .map(|(_, value)| value.clone())
     }
+}
 
-    fn queue_options(&mut self) -> Vec<u8> {
+impl QueueObject for Records {
+    fn options(&self) -> Vec<u8> {
         lock(&self.0).options.clone()
     }
 
-    fn group_hit(&mut self, group: u32, request: u64) -> u32 {
+    fn group_hit(&self, group: u32, request: u64) -> u32 {
         lock(&self.0)
             .hits
             .get(&(group, request))
@@ -119,10 +126,10 @@ impl registry::Host for Records {
     }
 }
 
-/// One registry and the module it was made from, which a recovery makes again, with the model
-/// the module serves as the scheduler's thread asks it what a request computes next.
+/// One registry (`uniserve-builtins` + optional deployment module) with the model asked for
+/// `Model::next` on the scheduler thread.
 struct Served {
-    registry: Registry<Records>,
+    registry: Registry,
     module: Option<Module>,
     model: Option<Next>,
 }
@@ -222,19 +229,28 @@ impl Schedule {
         !self.recovering
     }
 
-    /// After a fault of the serving schedule: the one a switch kept serves again, or with none a
-    /// fresh registry of the serving module.
-    ///
-    /// # Errors
-    ///
-    /// The fresh registry's fault; the faulted one then stays, and the scheduler fails.
+    /// After a fault of the serving schedule (`specs/core.md` §4.3):
+    /// - On trial: roll back to the kept schedule.
+    /// - Committed: call `Registry::unregister("Schedule", "schedule")` so what the faulted
+    ///   implementation covered (typically `uniserve-builtins` `arrival`) takes over immediately
+    ///   without failing any in-flight request. If nothing remained underneath, reload a fresh
+    ///   registry instance.
     pub(crate) fn recover(&mut self) -> Result<(), Fault> {
         match self.binding.rollback() {
             Some(_) => self.restored = true,
             None => {
-                let module = self.binding.serving().module.clone();
-                let fresh = served(module, &self.records, self.fuel, self.checkpoint.as_ref())?;
-                *self.binding.serving_mut() = fresh;
+                let serving = self.binding.serving_mut();
+                if serving.registry.resolves_in_deployment(INTERFACE, KEY)
+                    && serving.registry.unregister(INTERFACE, KEY)
+                {
+                    tracing::warn!(
+                        "unregistered faulted schedule; built-in `arrival` takes over seamlessly"
+                    );
+                } else {
+                    let module = serving.module.clone();
+                    let fresh = served(module, &self.records, self.fuel, self.checkpoint.as_ref())?;
+                    *serving = fresh;
+                }
             }
         }
         self.recovering = true;
@@ -332,14 +348,13 @@ fn served(
     let budget = registry::Budget {
         fuel,
         memory: MEMORY,
+        deadline_ms: registry::Budget::SCHEDULE.deadline_ms,
     };
-    let registry = Registry::new(
-        &[arrival::register],
-        module.as_ref(),
-        || records.clone(),
-        budget,
-    )
-    .map_err(Fault::Package)?;
+    let mut objects = Objects::new();
+    objects.register_service::<dyn QueueObject>(Box::new(records.clone()), Access::Read);
+    objects.register_service::<dyn RequestStoreObject>(Box::new(records.clone()), Access::Read);
+    let registry =
+        Registry::with_builtins(module.as_ref(), objects, budget).map_err(Fault::Package)?;
     let model = match checkpoint {
         Some(checkpoint) => opened(module.as_ref(), checkpoint)?,
         None => None,

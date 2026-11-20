@@ -37,9 +37,6 @@ use registry::{Budget, Closed, Probes, Runtime, Sample, Unread};
 use service::lock;
 use uniserve::probe::Function;
 
-/// The built-in packages of the engine's probe runtime.
-const BUILTINS: &[registry::Builtin] = &[step_probes::register];
-
 /// The most spans waiting for the probe thread: a probe slower than the calls it observes drops
 /// the spans beyond, counted in the log, and never slows the loop.
 const QUEUE: usize = 1 << 16;
@@ -173,18 +170,12 @@ fn run(receiver: &Receiver<Message>) {
     }
 }
 
-/// The runtime of the built-in probes alone.
+/// The runtime of the built-in probes alone (`uniserve-builtins`).
 fn builtin() -> Option<Runtime> {
     let functions = functions(None);
-    Runtime::new(
-        BUILTINS,
-        None,
-        &functions,
-        || Box::new(Unread),
-        Budget::MODEL,
-    )
-    .inspect_err(|error| tracing::warn!("the built-in probes do not attach: {error}"))
-    .ok()
+    Runtime::new(None, &functions, Box::new(Unread), Budget::MODEL)
+        .inspect_err(|error| tracing::warn!("the built-in probes do not attach: {error}"))
+        .ok()
 }
 
 /// The runtime of the built-in probes and of `package`'s module.
@@ -193,15 +184,9 @@ fn loaded(package: &Package) -> Option<Runtime> {
         .inspect_err(|error| tracing::warn!("the deployment's probes do not load: {error}"))
         .ok()?;
     let functions = functions(Some(package));
-    Runtime::new(
-        BUILTINS,
-        Some(&module),
-        &functions,
-        || Box::new(Unread),
-        Budget::MODEL,
-    )
-    .inspect_err(|error| tracing::warn!("the deployment's probes do not attach: {error}"))
-    .ok()
+    Runtime::new(Some(&module), &functions, Box::new(Unread), Budget::MODEL)
+        .inspect_err(|error| tracing::warn!("the deployment's probes do not attach: {error}"))
+        .ok()
 }
 
 /// Every function the engine knows: the functions of the interfaces the loop calls, every
