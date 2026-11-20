@@ -129,40 +129,35 @@ def _e4m3_codes(x, GROUP: tl.constexpr):  # noqa: N803
 
 @triton.jit
 def block_linear(
-    x_ptr,
+    codes_ptr,
+    a_scale_ptr,
     w_ptr,
     s_ptr,
     out_ptr,
     rows,
     columns,
     depth,
-    x_pitch,
+    a_pitch,
+    s_pitch,
     out_pitch,
     chunk,
     groups,
     BLOCK_M: tl.constexpr,  # noqa: N803
     BLOCK_N: tl.constexpr,  # noqa: N803
     BLOCK_K: tl.constexpr,  # noqa: N803
-    WEIGHT: tl.constexpr,  # noqa: N803
     SPLIT: tl.constexpr,  # noqa: N803
 ):
-    """A block-scaled product of each group of columns, over a run of the depth.
+    """A block-scaled MXFP8 product of each group of columns over a depth run.
 
-    ``out[:, g] = x[:, g] · w[g]ᵀ`` for each group ``g``: ``x`` is ``[rows,
-    groups · depth]`` with rows ``x_pitch`` apart, ``w`` ``[groups · columns,
-    depth]``, ``out`` ``[rows, groups · columns]`` with rows ``out_pitch``
-    apart, in its own element type. The third grid axis is ``groups`` times
-    the runs of ``chunk`` channels of the depth each program sums; with
-    ``SPLIT`` each run's FP32 sum is written to its own ``[rows, groups ·
-    columns]`` plane of ``out`` (``linear_sum`` adds them in order), else
-    the program's run is the whole depth.
-
-    ``WEIGHT`` 0 reads a 16-bit weight, multiplied by the 16-bit rows; 1 an
-    E4M3 weight with one E8M0 scale a 32 × 32 block (``s`` ``[groups ·
-    columns / 32, depth / 32]``), whose rows' activations are quantized to
-    E4M3 per 32 at a power-of-two scale and multiplied as a block-scaled
-    product (MXFP8 by MXFP8). The weight's rows are the product's first
-    operand, so a decode's few rows are its narrow side.
+    ``out[:, g] = codes[:, g] · w[g]ᵀ`` for each group ``g``: ``codes`` is
+    ``[rows, groups · depth]`` E4M3 with rows ``a_pitch`` apart and per-32
+    E8M0 scales ``a_scale`` ``[rows, groups · depth / 32]`` (pitch
+    ``s_pitch``), ``w`` ``[groups · columns, depth]`` E4M3 with one E8M0
+    scale per 32 × 32 block (``s`` ``[groups · columns / 32, depth / 32]``),
+    ``out`` ``[rows, groups · columns]`` with rows ``out_pitch`` apart. The
+    third grid axis is ``groups`` times the runs of ``chunk`` channels each
+    program sums; with ``SPLIT`` each run writes an FP32 plane of ``out``
+    that ``linear_sum`` adds in order.
     """
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
@@ -172,31 +167,47 @@ def block_linear(
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
+    offs_ks = tl.arange(0, BLOCK_K // 32)
     m_mask = offs_m < rows
     n_mask = offs_n < columns
     w_index = tl.minimum(group * columns + offs_n, groups * columns - 1)
 
-    x_rows = x_ptr + offs_m[:, None].to(tl.int64) * x_pitch + group * depth
+    a_rows = codes_ptr + offs_m[:, None].to(tl.int64) * a_pitch + group * depth
+    as_rows = (
+        a_scale_ptr
+        + offs_m[:, None].to(tl.int64) * s_pitch
+        + group * (depth // 32)
+    )
     w_rows = w_ptr + w_index[:, None].to(tl.int64) * depth
-    s_rows = s_ptr + (w_index // 32 * (depth // 32))[:, None]
+    ws_rows = s_ptr + (w_index // 32 * (depth // 32))[:, None]
 
     start = split * chunk
+    end_k = tl.minimum(start + chunk, depth)
     acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
-    for k in range(start, tl.minimum(start + chunk, depth), BLOCK_K):
+    for k in range(start, end_k, BLOCK_K):
+        k_mask = (k + offs_k) < depth
+        ks_mask = (k // 32 + offs_ks) < (depth // 32)
         a = tl.load(
-            x_rows + k + offs_k[None, :], mask=m_mask[:, None], other=0.0
+            a_rows + k + offs_k[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
         )
-        w = tl.load(w_rows + k + offs_k[None, :])
-        if WEIGHT == 1:
-            codes, a_scale = _e4m3_codes(a.to(tl.float32), 32)
-            w_scale = tl.load(
-                s_rows + k // 32 + tl.arange(0, BLOCK_K // 32)[None, :]
-            )
-            acc = tl.dot_scaled(
-                w, w_scale, "e4m3", tl.trans(codes), a_scale, "e4m3", acc
-            )
-        else:
-            acc = tl.dot(w.to(tl.bfloat16), tl.trans(a.to(tl.bfloat16)), acc)
+        a_scale = tl.load(
+            as_rows + k // 32 + offs_ks[None, :],
+            mask=m_mask[:, None] & ks_mask[None, :],
+            other=127,
+        )
+        w = tl.load(
+            w_rows + k + offs_k[None, :], mask=k_mask[None, :], other=0.0
+        )
+        w_scale = tl.load(
+            ws_rows + k // 32 + offs_ks[None, :],
+            mask=ks_mask[None, :],
+            other=127,
+        )
+        acc = tl.dot_scaled(
+            w, w_scale, "e4m3", tl.trans(a), a_scale, "e4m3", acc
+        )
 
     acc = tl.trans(acc)
     if SPLIT:
@@ -214,6 +225,65 @@ def block_linear(
             + group * columns
             + offs_n[None, :]
         )
+    tl.store(out, acc, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
+def bf16_linear(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    rows,
+    columns,
+    depth,
+    chunk,
+    BLOCK_M: tl.constexpr,  # noqa: N803
+    BLOCK_N: tl.constexpr,  # noqa: N803
+    BLOCK_K: tl.constexpr,  # noqa: N803
+    SPLIT: tl.constexpr,  # noqa: N803
+):
+    """A dense BF16 product accumulated and written in FP32.
+
+    ``out = x · wᵀ`` for BF16 ``x`` ``[rows, depth]`` and BF16 ``w``
+    ``[columns, depth]``, writing FP32 directly without intermediate BF16
+    rounding (used for router logits and compressor projections).
+    """
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    split = tl.program_id(2)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    m_mask = offs_m < rows
+    n_mask = offs_n < columns
+
+    a_rows = x_ptr + offs_m[:, None].to(tl.int64) * depth
+    w_rows = w_ptr + offs_n[:, None].to(tl.int64) * depth
+
+    start = split * chunk
+    end_k = tl.minimum(start + chunk, depth)
+    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+    for k in range(start, end_k, BLOCK_K):
+        k_mask = (k + offs_k) < depth
+        a = tl.load(
+            a_rows + k + offs_k[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        w = tl.load(
+            w_rows + k + offs_k[None, :],
+            mask=n_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(w, tl.trans(a), acc)
+
+    acc = tl.trans(acc)
+    if SPLIT:
+        plane = out_ptr + split.to(tl.int64) * rows * columns
+        out = plane + offs_m[:, None].to(tl.int64) * columns + offs_n[None, :]
+    else:
+        out = out_ptr + offs_m[:, None].to(tl.int64) * columns + offs_n[None, :]
     tl.store(out, acc, mask=m_mask[:, None] & n_mask[None, :])
 
 
@@ -470,26 +540,27 @@ def expert_gemm(
     BLOCK_M: tl.constexpr,  # noqa: N803
     BLOCK_N: tl.constexpr,  # noqa: N803
     BLOCK_K: tl.constexpr,  # noqa: N803
+    SWAP_GRID: tl.constexpr,  # noqa: N803
 ):
     """One tile of routes times its expert's FP4 rows, as an MXFP4 product.
 
-    For each slot of tile ``program_id(1)`` (``aligned``, ``align``'s
-    output), the product of its activations by its expert's rows
-    ``program_id(0) · BLOCK_N ..``: ``w`` the held experts' E2M1 stacks
-    ``[held, width, depth / 2]`` (two codes a byte, the even column's in the
-    low nibble) with one E8M0 scale per 32 (``s`` ``[held, width, depth /
-    32]``), the activations ``codes`` E4M3 with ``scales`` E8M0 per 32
-    (``quantize``'s output) at the slot's token (``BY_TOKEN``, rows
-    ``[tokens, depth]``) or at the slot itself (rows ``[capacity,
-    depth]``). Every product of a code pair is exact and the sums are FP32,
-    as the decoded operands' are. ``out`` BF16: ``[capacity, width]`` at
-    each slot with ``BY_TOKEN``, else ``[routes, width]`` at each slot's
-    route.
+    For each slot of tile ``block`` (``aligned``, ``align``'s output), the
+    product of its activations by its expert's rows ``pid_n · BLOCK_N ..``:
+    ``w`` the held experts' E2M1 stacks ``[held, width, depth / 2]`` (two
+    codes a byte, the even column's in the low nibble) with one E8M0 scale
+    per 32 (``s`` ``[held, width, depth / 32]``), the activations ``codes``
+    E4M3 with ``scales`` E8M0 per 32 at the slot's token (``BY_TOKEN``) or
+    at the slot itself. Weight loads stream with ``evict_first`` so shared
+    activations stay resident in L2.
     """
     order_ptr = aligned_ptr + held
     blocks_ptr = aligned_ptr + held + capacity
-    pid_n = tl.program_id(0)
-    block = tl.program_id(1)
+    if SWAP_GRID:
+        block = tl.program_id(0)
+        pid_n = tl.program_id(1)
+    else:
+        pid_n = tl.program_id(0)
+        block = tl.program_id(1)
     expert = tl.load(blocks_ptr + block)
     if expert < 0:
         return
@@ -508,20 +579,20 @@ def expert_gemm(
     pairs = tl.arange(0, BLOCK_K // 2)
     runs = tl.arange(0, BLOCK_K // 32)
 
+    a_base = codes_ptr + a_rows[:, None] * depth
+    as_base = scales_ptr + a_rows[:, None] * (depth // 32)
+    w_base = w_ptr + w_rows[:, None] * (depth // 2)
+    ws_base = s_ptr + w_rows[:, None] * (depth // 32)
+
     acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
     for k in range(0, depth, BLOCK_K):
-        a = tl.load(codes_ptr + a_rows[:, None] * depth + k + offs_k[None, :])
-        a_scale = tl.load(
-            scales_ptr
-            + a_rows[:, None] * (depth // 32)
-            + k // 32
-            + runs[None, :]
-        )
+        a = tl.load(a_base + k + offs_k[None, :])
+        a_scale = tl.load(as_base + k // 32 + runs[None, :])
         w = tl.load(
-            w_ptr + w_rows[:, None] * (depth // 2) + k // 2 + pairs[None, :]
+            w_base + k // 2 + pairs[None, :], eviction_policy="evict_first"
         )
         w_scale = tl.load(
-            s_ptr + w_rows[:, None] * (depth // 32) + k // 32 + runs[None, :]
+            ws_base + k // 32 + runs[None, :], eviction_policy="evict_first"
         )
         acc = tl.dot_scaled(
             w, w_scale, "e2m1", tl.trans(a), a_scale, "e4m3", acc
@@ -541,11 +612,12 @@ def expert_gemm(
 
 
 @triton.jit
-def expert_act(
+def expert_act_quant(
     x_ptr,
     aligned_ptr,
     routes_ptr,
-    out_ptr,
+    codes_ptr,
+    scales_ptr,
     width,
     limit,
     held,
@@ -554,13 +626,12 @@ def expert_act(
     BLOCK_M: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
 ):
-    """The experts' gated activation of one tile of routes.
+    """The experts' gated activation fused with E4M3 per-32 quantization.
 
-    ``out[slot] = weight · silu(min(g, limit)) · clamp(u, ±limit)`` for each
-    slot of tile ``program_id(1)``, ``g`` and ``u`` its gate and up products
-    ``x`` ``[capacity, 2 · width]`` BF16 (gate columns, then up), the weight
-    its route's (``routes``, ``route``'s output): ``out`` ``[capacity,
-    width]`` BF16.
+    Computes ``h[slot] = bf16(weight · silu(min(g, limit)) · clamp(u, ±limit))``
+    for each live tile and quantizes directly into ``codes`` ``[capacity,
+    width]`` E4M3 and ``scales`` ``[capacity, width / 32]`` U8, skipping
+    empty tiles and avoiding any BF16 round-trip to HBM.
     """
     blocks_ptr = aligned_ptr + held + capacity
     block = tl.program_id(1)
@@ -587,10 +658,26 @@ def expert_act(
         other=0,
     )
     weight = bits.to(tl.float32, bitcast=True)
-    h = gate / (1.0 + tl.exp(-gate)) * up * weight[:, None]
-
-    out = out_ptr + slots[:, None].to(tl.int64) * width + at[None, :]
-    tl.store(out, h, mask=mask[None, :])
+    h = (
+        (gate / (1.0 + tl.exp(-gate)) * up * weight[:, None])
+        .to(tl.bfloat16)
+        .to(tl.float32)
+    )
+    h = tl.where(mask[None, :], h, 0.0)
+    codes, exponent = _e4m3_codes(h, 32)
+    tl.store(
+        codes_ptr + slots[:, None].to(tl.int64) * width + at[None, :],
+        codes,
+        mask=mask[None, :],
+    )
+    runs = tl.program_id(0) * (BLOCK // 32) + tl.arange(0, BLOCK // 32)
+    tl.store(
+        scales_ptr
+        + slots[:, None].to(tl.int64) * (width // 32)
+        + runs[None, :],
+        exponent,
+        mask=runs[None, :] < width // 32,
+    )
 
 
 @triton.jit
@@ -704,20 +791,27 @@ def hc_mix(
 
 
 @triton.jit
-def hc_mix_sum(
+def hc_mix_weights(
     partial_ptr,
+    scale_ptr,
+    base_ptr,
     out_ptr,
     tokens,
     width,
     runs,
+    iterations,
+    norm_eps,
     eps,
+    HC: tl.constexpr,  # noqa: N803
     MIXES: tl.constexpr,  # noqa: N803
     PADDED: tl.constexpr,  # noqa: N803
 ):
-    """A hyper-connection's mixes from ``hc_mix``'s runs.
+    """Fused hyper-connection reduction and Sinkhorn weights from ``hc_mix``.
 
-    ``out[t] = (Σ_r products) · rsqrt(Σ_r squares / width + eps)``, the runs
-    added in order: ``out`` ``[tokens, MIXES]`` FP32. One program a token.
+    Sums ``hc_mix``'s runs in order, scales by ``rsqrt(Σ squares / width +
+    norm_eps)``, and computes ``pre = sigmoid(·) + eps``, ``post = 2 ·
+    sigmoid(·)`` and ``comb`` (Sinkhorn normalization of its softmax) into
+    ``out`` ``[tokens, MIXES]`` FP32 in one pass.
     """
     token = tl.program_id(0).to(tl.int64)
     lanes = tl.arange(0, PADDED)
@@ -727,47 +821,34 @@ def hc_mix_sum(
         row = partial_ptr + (PADDED + 1) * (run * tokens + token)
         acc += tl.load(row + lanes)
         squares += tl.load(row + PADDED + tl.arange(0, 1))
-    rsqrt = 1.0 / tl.sqrt(squares / width + eps)
-    tl.store(out_ptr + token * MIXES + lanes, acc * rsqrt, mask=lanes < MIXES)
-
-
-@triton.jit
-def hc_weights(
-    mixes_ptr,
-    scale_ptr,
-    base_ptr,
-    out_ptr,
-    iterations,
-    eps,
-    HC: tl.constexpr,  # noqa: N803
-):
-    """A hyper-connection's weights from its mixes.
-
-    A hyper-connection's weights from its mixes ``[tokens, (2 + HC) ·
-    HC]``: ``pre = sigmoid(·) + eps``, ``post = 2 · sigmoid(·)`` and ``comb``
-    the Sinkhorn normalization of the softmax of its logits, FP32 ``out``
-    ``[tokens, (2 + HC) · HC]`` in that order, ``comb`` indexed ``[i, j]``.
-    """
-    token = tl.program_id(0).to(tl.int64)
-    width: tl.constexpr = (2 + HC) * HC
-    mixes = mixes_ptr + token * width
-    out = out_ptr + token * width
-    lanes = tl.arange(0, HC)
+    rsqrt = 1.0 / tl.sqrt(squares / width + norm_eps)
+    mix = acc * rsqrt
 
     s0 = tl.load(scale_ptr)
     s1 = tl.load(scale_ptr + 1)
     s2 = tl.load(scale_ptr + 2)
-    pre = (
-        tl.sigmoid(tl.load(mixes + lanes) * s0 + tl.load(base_ptr + lanes))
-        + eps
+    hc_l = tl.arange(0, HC)
+    cells = hc_l[:, None] * HC + hc_l[None, :]
+
+    pre_m = tl.sum(
+        tl.where(lanes[None, :] == hc_l[:, None], mix[None, :], 0.0), axis=1
     )
-    post = 2.0 * tl.sigmoid(
-        tl.load(mixes + HC + lanes) * s1 + tl.load(base_ptr + HC + lanes)
+    post_m = tl.sum(
+        tl.where(lanes[None, :] == (HC + hc_l)[:, None], mix[None, :], 0.0),
+        axis=1,
     )
-    cells = lanes[:, None] * HC + lanes[None, :]
-    comb = tl.load(mixes + 2 * HC + cells) * s2 + tl.load(
-        base_ptr + 2 * HC + cells
+    comb_m = tl.sum(
+        tl.where(
+            lanes[None, None, :] == (2 * HC + cells)[:, :, None],
+            mix[None, None, :],
+            0.0,
+        ),
+        axis=2,
     )
+
+    pre = tl.sigmoid(pre_m * s0 + tl.load(base_ptr + hc_l)) + eps
+    post = 2.0 * tl.sigmoid(post_m * s1 + tl.load(base_ptr + HC + hc_l))
+    comb = comb_m * s2 + tl.load(base_ptr + 2 * HC + cells)
 
     comb = tl.exp(comb - tl.max(comb, axis=1)[:, None])
     comb = comb / tl.sum(comb, axis=1)[:, None] + eps
@@ -776,8 +857,9 @@ def hc_weights(
         comb = comb / (tl.sum(comb, axis=1)[:, None] + eps)
         comb = comb / (tl.sum(comb, axis=0)[None, :] + eps)
 
-    tl.store(out + lanes, pre)
-    tl.store(out + HC + lanes, post)
+    out = out_ptr + token * MIXES
+    tl.store(out + hc_l, pre)
+    tl.store(out + HC + hc_l, post)
     tl.store(out + 2 * HC + cells, comb)
 
 
@@ -967,33 +1049,72 @@ def rope_heads(
 
 
 @triton.jit
-def key_prepare(
-    kv_ptr,
+def split_q_kv_norm(
+    q_kv_ptr,
+    q_norm_ptr,
+    kv_norm_ptr,
     positions_ptr,
     freq_ptr,
+    qr_codes_ptr,
+    qr_scales_ptr,
+    keys_ptr,
+    eps,
     factor,
     low,
     high,
-    DIM: tl.constexpr,  # noqa: N803
+    Q_DIM: tl.constexpr,  # noqa: N803
+    Q_PADDED: tl.constexpr,  # noqa: N803
+    KV_DIM: tl.constexpr,  # noqa: N803
     ROPE: tl.constexpr,  # noqa: N803
     YARN: tl.constexpr,  # noqa: N803
 ):
-    """A token's window key, turned and rounded in place.
+    """Fused split, RMSNorm, ``qr`` quantization and key preparation.
 
-    A token's key in place, ``kv`` ``[tokens, DIM]`` BF16 already
-    normalized: its trailing ``ROPE`` channels turned at its position, then
-    the whole row rounded to E4M3 per 32 channels at a power-of-two scale.
+    Reads ``q_kv`` ``[tokens, Q_DIM + KV_DIM]`` BF16:
+    - ``program_id(1) == 0``: RMS-normalizes the leading ``Q_DIM`` channels
+      with ``q_norm``, rounds to BF16, and quantizes per 32 channels to
+      ``qr_codes`` (E4M3) and ``qr_scales`` (E8M0).
+    - ``program_id(1) == 1``: RMS-normalizes the trailing ``KV_DIM`` channels
+      with ``kv_norm``, rounds to BF16, rotates its trailing ``ROPE``
+      channels at ``positions[token]``, rounds to E4M3 per 32 channels and
+      writes ``keys`` (BF16).
     """
     token = tl.program_id(0).to(tl.int64)
-    row = kv_ptr + token * DIM
-    channels = tl.arange(0, DIM)
-    x = tl.load(row + channels).to(tl.float32)
-    position = tl.load(positions_ptr + token).to(tl.float32)
-    x = _turned(
-        x, position, freq_ptr, factor, low, high, DIM, ROPE, YARN, False
-    )
-    x = tl.reshape(_fp8_dequant(tl.reshape(x, (1, DIM)), 32), (DIM,))
-    tl.store(row + channels, x.to(tl.bfloat16))
+    pitch: tl.constexpr = Q_DIM + KV_DIM
+    row = q_kv_ptr + token * pitch
+
+    if tl.program_id(1) == 0:
+        at = tl.arange(0, Q_PADDED)
+        mask = at < Q_DIM
+        q = tl.load(row + at, mask=mask, other=0.0).to(tl.float32)
+        q_rms = 1.0 / tl.sqrt(tl.sum(q * q, axis=0) / Q_DIM + eps)
+        qw = tl.load(q_norm_ptr + at, mask=mask, other=0.0).to(tl.float32)
+        q = (q * q_rms * qw).to(tl.bfloat16).to(tl.float32)
+        q = tl.where(mask, q, 0.0)
+        codes, exponent = _e4m3_codes(tl.reshape(q, (1, Q_PADDED)), 32)
+        tl.store(
+            qr_codes_ptr + token * Q_DIM + at,
+            tl.reshape(codes, (Q_PADDED,)),
+            mask=mask,
+        )
+        runs = tl.arange(0, Q_PADDED // 32)
+        tl.store(
+            qr_scales_ptr + token * (Q_DIM // 32) + runs,
+            tl.reshape(exponent, (Q_PADDED // 32,)),
+            mask=runs < Q_DIM // 32,
+        )
+    else:
+        channels = tl.arange(0, KV_DIM)
+        x = tl.load(row + Q_DIM + channels).to(tl.float32)
+        kv_rms = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / KV_DIM + eps)
+        kvw = tl.load(kv_norm_ptr + channels).to(tl.float32)
+        x = (x * kv_rms * kvw).to(tl.bfloat16).to(tl.float32)
+        position = tl.load(positions_ptr + token).to(tl.float32)
+        x = _turned(
+            x, position, freq_ptr, factor, low, high, KV_DIM, ROPE, YARN, False
+        )
+        x = tl.reshape(_fp8_dequant(tl.reshape(x, (1, KV_DIM)), 32), (KV_DIM,))
+        tl.store(keys_ptr + token * KV_DIM + channels, x.to(tl.bfloat16))
 
 
 @triton.jit
@@ -1273,20 +1394,16 @@ def select_entries(
     INDEX: tl.constexpr,  # noqa: N803
     TOPK: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
+    RBLOCK: tl.constexpr,  # noqa: N803
     PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
     """The entries a token's attention reads: the indexer's top ``TOPK``.
 
-    A token's score of each entry its position sees (the groups ended at
-    or before it), ``Σ_h relu(q_h · k) · w_h · scale`` over its ``HEADS``
-    index queries ``q`` ``[tokens, HEADS, INDEX]`` BF16 and weights ``w``
-    ``[tokens, HEADS]`` BF16 (rounded to BF16 after ``scale``) against the
-    index keys at element ``key`` of each group's last position's row, in
-    FP32 into the scratch row ``scores`` ``[tokens, capacity]``. ``out``
-    ``[tokens, TOPK]`` I32 lists the ``TOPK`` highest in increasing order,
-    every visible entry while they number no more, the lowest indices first
-    among equal scores; ``-1`` fills the rest.
+    Scores each visible entry and finds the exact ``TOPK`` threshold by an
+    8-pass 4-bit radix selection over order-preserving unsigned keys (4x
+    fewer global passes than bit-by-bit selection), then scatters the top
+    ``TOPK`` entry indices in ascending order into ``out``.
     """
     token = tl.program_id(0)
     request, position, first, writes = _place(
@@ -1295,10 +1412,10 @@ def select_entries(
     visible = tl.where(writes, tl.minimum((position + 1) // RATIO, capacity), 0)
     lanes = tl.arange(0, BLOCK)
     out = out_ptr + token.to(tl.int64) * TOPK
-    for start in range(0, TOPK, BLOCK):
-        at = start + lanes
-        tl.store(out + at, tl.where(at < visible, at, -1), mask=at < TOPK)
     if visible <= TOPK:
+        for start in range(0, TOPK, BLOCK):
+            at = start + lanes
+            tl.store(out + at, tl.where(at < visible, at, -1), mask=at < TOPK)
         return
 
     heads = tl.arange(0, HEADS)
@@ -1326,47 +1443,49 @@ def select_entries(
         )
         s = tl.maximum(tl.dot(q, tl.trans(k)), 0.0)
         score = tl.sum(s * w[:, None], axis=0)
-        tl.store(row + at, score, mask=valid)
+        bits = score.to(tl.uint32, bitcast=True)
+        ordered = tl.where((bits >> 31) != 0, ~bits, bits | 0x80000000)
+        tl.store(row + at, ordered.to(tl.float32, bitcast=True), mask=valid)
     tl.debug_barrier()
 
-    # The TOPK-th highest score's key, a bit at a time from the top, over
-    # each score's order-preserving unsigned key.
-    threshold = tl.zeros([1], dtype=tl.uint32)
-    for step in range(32):
-        candidate = threshold | (tl.full([1], 1, tl.uint32) << (31 - step))
-        count = tl.zeros([1], dtype=tl.int32)
-        for start in range(0, visible, BLOCK):
-            at = start + lanes
-            bits = tl.load(row + at, mask=at < visible, other=0.0).to(
+    # Exact 4-bit radix selection: 8 passes instead of 32.
+    rlanes = tl.arange(0, RBLOCK)
+    bins = tl.arange(0, 16)
+    ge_mask = bins[:, None] <= bins[None, :]
+    prefix = tl.zeros([1], dtype=tl.uint32)
+    need = tl.full([1], TOPK, dtype=tl.int32)
+    for nibble in tl.static_range(8):
+        shift = 28 - 4 * nibble
+        mask_hi = (
+            0 if nibble == 0 else (0xFFFFFFFF ^ ((1 << (32 - 4 * nibble)) - 1))
+        )
+        hist = tl.zeros([16], dtype=tl.int32)
+        for start in range(0, visible, RBLOCK):
+            at = start + rlanes
+            valid = at < visible
+            ordered = tl.load(row + at, mask=valid, other=0.0).to(
                 tl.uint32, bitcast=True
             )
-            ordered = tl.where((bits >> 31) != 0, ~bits, bits | 0x80000000)
-            count += tl.sum(
-                ((ordered >= candidate) & (at < visible)).to(tl.int32), axis=0
-            )
-        threshold = tl.where(count >= TOPK, candidate, threshold)
+            in_prefix = valid & ((ordered & mask_hi) == prefix)
+            digit = ((ordered >> shift) & 0xF).to(tl.int32)
+            match = in_prefix[:, None] & (digit[:, None] == bins[None, :])
+            hist += tl.sum(match.to(tl.int32), axis=0)
+        suffix = tl.sum(tl.where(ge_mask, hist[None, :], 0), axis=1)
+        chosen_d = tl.max(tl.where(suffix >= need, bins, 0), axis=0)
+        above_d = tl.sum(tl.where(bins > chosen_d, hist, 0), axis=0)
+        need = need - above_d
+        prefix = prefix | (chosen_d.to(tl.uint32) << shift)
 
-    above = tl.zeros([1], dtype=tl.int32)
-    for start in range(0, visible, BLOCK):
-        at = start + lanes
-        bits = tl.load(row + at, mask=at < visible, other=0.0).to(
-            tl.uint32, bitcast=True
-        )
-        ordered = tl.where((bits >> 31) != 0, ~bits, bits | 0x80000000)
-        above += tl.sum(
-            ((ordered > threshold) & (at < visible)).to(tl.int32), axis=0
-        )
-    ties = TOPK - above
-
+    threshold = prefix
+    ties = need
     taken = tl.zeros([1], dtype=tl.int32)
     tied = tl.zeros([1], dtype=tl.int32)
-    for start in range(0, visible, BLOCK):
-        at = start + lanes
+    for start in range(0, visible, RBLOCK):
+        at = start + rlanes
         valid = at < visible
-        bits = tl.load(row + at, mask=valid, other=0.0).to(
+        ordered = tl.load(row + at, mask=valid, other=0.0).to(
             tl.uint32, bitcast=True
         )
-        ordered = tl.where((bits >> 31) != 0, ~bits, bits | 0x80000000)
         tie = (ordered == threshold) & valid
         tie_rank = tl.cumsum(tie.to(tl.int32), axis=0) + tied
         chosen = ((ordered > threshold) & valid) | (tie & (tie_rank <= ties))
@@ -1459,18 +1578,30 @@ def attend(
     acc = tl.zeros([GROUP, DIM], dtype=tl.float32)
     lanes = tl.arange(0, BLOCK)
 
-    # The run of key blocks this program folds: the window's blocks first.
-    blocks: tl.constexpr = (WINDOW + TOPK) // BLOCK
-    per_part: tl.constexpr = (blocks + PARTS - 1) // PARTS
+    # Fold only the live window and entry blocks for this token's position,
+    # partitioned evenly across PARTS.
+    win_len = tl.minimum(position + 1, WINDOW)
+    win_start = position + 1 - win_len
+    win_blocks = (win_len + BLOCK - 1) // BLOCK
+    if TOPK > 0:
+        n_entries = tl.where(
+            writes, tl.minimum((position + 1) // RATIO, TOPK), 0
+        )
+        entry_blocks = (n_entries + BLOCK - 1) // BLOCK
+    else:
+        n_entries = 0
+        entry_blocks = 0
+    total_blocks = win_blocks + entry_blocks
+    per_part = (total_blocks + PARTS - 1) // PARTS
+    b_start = part * per_part
+    b_end = tl.minimum(b_start + per_part, total_blocks)
     listed = list_ptr + token.to(tl.int64) * TOPK
-    for block in range(
-        part * per_part, tl.minimum((part + 1) * per_part, blocks)
-    ):
-        at = block * BLOCK + lanes
-        if block * BLOCK < WINDOW:
-            # The window: the last WINDOW positions, this one included.
-            source = position - (WINDOW - 1) + at
-            valid = source >= 0
+
+    for block in range(b_start, b_end):
+        if block < win_blocks:
+            off = block * BLOCK + lanes
+            source = win_start + off
+            valid = off < win_len
             held = _rows(tables_ptr, request, source, valid, pitch, PAGE)
             k = tl.load(
                 rows_ptr + held[:, None] * width + window + channels[None, :],
@@ -1478,9 +1609,10 @@ def attend(
                 other=0.0,
             )
         elif TOPK > 0:
-            # The listed entries, every one already written.
-            group = tl.load(listed + at - WINDOW)
-            valid = (group >= 0) & writes
+            off = (block - win_blocks) * BLOCK + lanes
+            in_bounds = off < n_entries
+            group = tl.load(listed + off, mask=in_bounds, other=-1)
+            valid = in_bounds & (group >= 0) & writes
             held = _rows(
                 tables_ptr,
                 request,
@@ -1495,7 +1627,6 @@ def attend(
                 other=0.0,
             )
         else:
-            # No block past the window exists without entries.
             valid = lanes < 0
             k = tl.zeros([BLOCK, DIM], dtype=rows_ptr.dtype.element_ty)
         m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)

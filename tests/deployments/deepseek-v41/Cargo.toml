@@ -29,4 +29,4 @@ kv_cache_config = { prefix_caching = true, host_tier = true }
 compile_config = { max_jobs = 16 }
 # The host's transfer calibration, which the launcher measures on the host when it holds none.
 storage_config = { transfer_calibration = "/var/tmp/dsv4w/transfer-calibration.json" }
-cuda_graph_config = { prefill_token_sizes = [2048], decode_batch_sizes = [1, 2, 4, 8, 16, 32, 64, 96, 128] }
+cuda_graph_config = { prefill_token_sizes = [512, 2048], decode_batch_sizes = [1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128] }

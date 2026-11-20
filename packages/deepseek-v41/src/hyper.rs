@@ -18,8 +18,7 @@
 use uniserve::prelude::*;
 
 use crate::kernels::{
-    HcExpand, HcExpandArgs, HcMix, HcMixArgs, HcPost, HcPostArgs, HcReduce, HcReduceArgs,
-    HcWeights, HcWeightsArgs,
+    HcExpand, HcExpandArgs, HcPost, HcPostArgs, HcReduce, HcReduceArgs, HcSpread, HcSpreadArgs,
 };
 
 /// The weights of one hyper-connection: its mixing projection, scales and biases.
@@ -78,20 +77,14 @@ impl Streams {
 
     /// The weights `connection` computes from the streams `h` `[tokens, hc, hidden]`.
     pub fn spread(&self, connection: &Connection, h: &Tensor) -> Result<Spread> {
-        let mut mixes = Tensor::temporary(&[h.len(), connection.weight.len()], DType::F32);
-        call::<HcMix>(HcMixArgs {
+        let mut weights = Tensor::temporary(&[h.len(), connection.weight.len()], DType::F32);
+        call::<HcSpread>(HcSpreadArgs {
             x: h,
             weight: &connection.weight,
-            eps: self.norm_eps,
-            out: &mut mixes,
-        })?;
-
-        let mut weights = mixes.like();
-        call::<HcWeights>(HcWeightsArgs {
-            mixes: &mixes,
             scale: &connection.scale,
             base: &connection.base,
             iterations: self.iterations,
+            norm_eps: self.norm_eps,
             eps: self.eps,
             out: &mut weights,
         })?;

@@ -5,7 +5,7 @@
 //! Each operator is declared here with its kernel, registered by [`register`].
 
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use uniserve::ops::{Kernel, Op};
+use uniserve::ops::{Kernel, Op, listed};
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
 
@@ -16,23 +16,23 @@ const TEXT: &str = include_str!("deepseek_v41.py");
 /// the file named for each.
 const PROGRAMS: [&str; 26] = [
     "block_linear",
+    "bf16_linear",
     "linear_sum",
     "swiglu",
     "route",
     "align",
     "quantize",
     "expert_gemm",
-    "expert_act",
+    "expert_act_quant",
     "combine",
     "add_round",
     "hc_mix",
-    "hc_mix_sum",
-    "hc_weights",
+    "hc_mix_weights",
     "hc_reduce",
     "hc_post",
     "hc_expand",
     "rope_heads",
-    "key_prepare",
+    "split_q_kv_norm",
     "compress",
     "select_entries",
     "attend",
@@ -47,6 +47,10 @@ const PROGRAMS: [&str; 26] = [
 const FILES: [File; 26] = [
     File {
         path: "block_linear.py",
+        text: TEXT,
+    },
+    File {
+        path: "bf16_linear.py",
         text: TEXT,
     },
     File {
@@ -74,7 +78,7 @@ const FILES: [File; 26] = [
         text: TEXT,
     },
     File {
-        path: "expert_act.py",
+        path: "expert_act_quant.py",
         text: TEXT,
     },
     File {
@@ -90,11 +94,7 @@ const FILES: [File; 26] = [
         text: TEXT,
     },
     File {
-        path: "hc_mix_sum.py",
-        text: TEXT,
-    },
-    File {
-        path: "hc_weights.py",
+        path: "hc_mix_weights.py",
         text: TEXT,
     },
     File {
@@ -114,7 +114,7 @@ const FILES: [File; 26] = [
         text: TEXT,
     },
     File {
-        path: "key_prepare.py",
+        path: "split_q_kv_norm.py",
         text: TEXT,
     },
     File {
@@ -273,6 +273,13 @@ macro_rules! operator {
             fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<Arg<'a>> {
                 vec![$(operator!(@arg $kind, arguments.$field)),*]
             }
+
+            fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<$args<'a>> {
+                let [$($field),*] = listed(Self::NAME, arguments)?;
+                Ok($args {
+                    $($field: operator!(@from $kind, $field),)*
+                })
+            }
         }
     };
 
@@ -285,19 +292,56 @@ macro_rules! operator {
     (@arg write, $value:expr) => { Arg::Write(&mut *$value) };
     (@arg float, $value:expr) => { Arg::Float($value) };
     (@arg integer, $value:expr) => { Arg::Integer($value) };
+
+    (@from read, $value:ident) => { $value.read()? };
+    (@from write, $value:ident) => { $value.write()? };
+    (@from float, $value:ident) => { $value.float()? };
+    (@from integer, $value:ident) => { $value.integer()? };
 }
 
 operator! {
-    /// `out[:, g] = x[:, g] · weight[g]ᵀ` for each of `groups` groups of `x`'s columns and
-    /// `weight`'s rows: a 16-bit weight, or an E4M3 weight with one E8M0 scale a 32 × 32 block
-    /// (`scale`). With `quantize` 1 each row's activations are quantized to E4M3 per 32 at a
-    /// power-of-two scale first. `out` `[rows, groups · columns]` in its own element type.
-    BlockLinear, BlockLinearArgs = "block_linear" {
+    /// Quantizes `x` `[rows, width]` BF16 per 32 channels to E4M3 `codes` `[rows, width]` and
+    /// E8M0 exponent `scales` `[rows, width / 32]` U8.
+    Quantize, QuantizeArgs = "quantize" {
         x: read,
+        codes: write,
+        scales: write,
+    }
+}
+
+struct QuantizeKernel;
+
+impl Kernel<Quantize> for QuantizeKernel {
+    fn launch(&self, a: QuantizeArgs<'_>) -> Result<()> {
+        let (rows, width) = (a.x.len(), a.x.width());
+        if rows == 0 {
+            return Ok(());
+        }
+
+        launch(
+            "quantize",
+            vec![
+                Param::Read("x_ptr", a.x),
+                Param::Write("codes_ptr", a.codes),
+                Param::Write("scales_ptr", a.scales),
+                Param::Int("rows", rows),
+                Param::Int("width", width),
+            ],
+            &[("BLOCK", Value::Integer(1024)), warps(4)],
+            [rows, width.div_ceil(1024), 1],
+        )
+    }
+}
+
+operator! {
+    /// `out[:, g] = codes[:, g] · weight[g]ᵀ` for each of `groups` groups over pre-quantized
+    /// E4M3 activations `(codes, a_scale)` and E4M3 block-scaled `weight` (`scale` per 32 × 32).
+    BlockLinear, BlockLinearArgs = "block_linear" {
+        codes: read,
+        a_scale: read,
         weight: read,
         scale: read,
         groups: integer,
-        quantize: integer,
         out: write,
     }
 }
@@ -319,53 +363,60 @@ const LINEAR_COLUMNS: usize = 128;
 
 impl Kernel<BlockLinear> for BlockLinearKernel {
     fn launch(&self, a: BlockLinearArgs<'_>) -> Result<()> {
-        let rows = a.x.len();
-        let (columns, depth) = (a.weight.len() / a.groups, a.x.width() / a.groups);
+        let rows = a.codes.len();
+        let (columns, depth) = (a.weight.len() / a.groups, a.codes.width() / a.groups);
         if rows == 0 {
             return Ok(());
         }
-        let blocked = a.weight.dtype() == DType::Fp8;
-        if a.weight.width() != depth
-            || depth % 128 != 0
+        if a.weight.dtype() != DType::Fp8
+            || a.weight.width() != depth
+            || depth % 32 != 0
             || a.out.width() != a.groups * columns
-            || (a.quantize == 1) != blocked
         {
             return Err(Error::new(format!(
-                "block_linear of {:?} over {} groups of {:?} ({:?}, quantize {}) into {:?}",
-                a.x.shape(),
+                "block_linear of {:?} over {} groups of {:?} ({:?}) into {:?}",
+                a.codes.shape(),
                 a.groups,
                 a.weight.shape(),
                 a.weight.dtype(),
-                a.quantize,
                 a.out.shape()
             )));
         }
 
-        // The rows are the product's second operand: a decode's few rows take its narrowest
-        // tile; a prefill's take 64 against 256 weight rows, the fastest of a sweep of tiles,
-        // warps and stages over one rank's projections at 2048 rows on a GB200 (wq_a 124 -> 92
-        // us, the shared expert's up_gate 243 -> 177 us against 128 by 128).
-        let (tile, block_n) = match rows {
-            0..=16 => (16, LINEAR_COLUMNS),
-            17..=32 => (32, LINEAR_COLUMNS),
-            33..=64 => (64, LINEAR_COLUMNS),
-            65..=255 => (128, LINEAR_COLUMNS),
-            _ => (64, 2 * LINEAR_COLUMNS),
+        // Measured GB200 MXFP8 tile, warp and pipeline configurations across decode and prefill.
+        let (tile, block_n, block_k, warp_count, stages) = match rows {
+            0..=16 => (16, LINEAR_COLUMNS, 256, 4, 3),
+            17..=32 => (32, LINEAR_COLUMNS, 256, 4, 3),
+            33..=64 => (64, LINEAR_COLUMNS, 256, 4, 4),
+            65..=255 => {
+                if a.groups > 1 || columns > 8192 {
+                    (128, LINEAR_COLUMNS, 128, 4, 3)
+                } else {
+                    (128, LINEAR_COLUMNS, 256, 8, 4)
+                }
+            }
+            _ => {
+                if columns >= 16384 {
+                    (128, 2 * LINEAR_COLUMNS, 256, 8, 3)
+                } else if depth >= 5120 && columns <= 2048 {
+                    (128, LINEAR_COLUMNS, 256, 8, 4)
+                } else {
+                    (128, LINEAR_COLUMNS, 128, 4, 4)
+                }
+            }
         };
-        // An E4M3 weight is read 128 codes a row at a time, a 16-bit one 64.
-        let block_k = if blocked { 128 } else { 64 };
 
-        // Few output tiles split the depth into runs that fill the device, each run's FP32 sum
-        // a plane of a temporary that `linear_sum` adds in order: the same sum whatever the
-        // schedule, rounded once.
         let programs = columns.div_ceil(block_n) * rows.div_ceil(tile) * a.groups;
         let splits = LINEAR_PROGRAMS
             .div_ceil(programs)
             .clamp(1, (depth / LINEAR_CHUNK).max(1));
-        let chunk = depth.div_ceil(splits).div_ceil(block_k) * block_k;
+        let chunk = match splits {
+            1 => depth,
+            _ => depth.div_ceil(splits).div_ceil(block_k) * block_k,
+        };
         let splits = depth.div_ceil(chunk);
 
-        let (x_pitch, out_pitch) = (a.x.width(), a.out.width());
+        let (a_pitch, s_pitch, out_pitch) = (a.codes.width(), a.a_scale.width(), a.out.width());
         let count = rows * a.groups * columns;
         let mut partial = match splits {
             1 => None,
@@ -378,14 +429,16 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
         launch(
             "block_linear",
             vec![
-                Param::Read("x_ptr", a.x),
+                Param::Read("codes_ptr", a.codes),
+                Param::Read("a_scale_ptr", a.a_scale),
                 Param::Read("w_ptr", a.weight),
                 Param::Read("s_ptr", a.scale),
                 target,
                 Param::Int("rows", rows),
                 Param::Int("columns", columns),
                 Param::Int("depth", depth),
-                Param::Int("x_pitch", x_pitch),
+                Param::Int("a_pitch", a_pitch),
+                Param::Int("s_pitch", s_pitch),
                 Param::Int("out_pitch", out_pitch),
                 Param::Int("chunk", chunk),
                 Param::Int("groups", a.groups),
@@ -394,16 +447,98 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 ("BLOCK_M", Value::from(tile)),
                 ("BLOCK_N", Value::from(block_n)),
                 ("BLOCK_K", Value::from(block_k)),
-                ("WEIGHT", Value::Integer(i64::from(blocked))),
                 ("SPLIT", Value::Bool(splits > 1)),
-                warps(4),
-                ("num_stages", Value::Integer(3)),
+                warps(warp_count),
+                ("num_stages", Value::Integer(stages)),
             ],
             [
                 columns.div_ceil(block_n),
                 rows.div_ceil(tile),
                 a.groups * splits,
             ],
+        )?;
+
+        let Some(partial) = partial else {
+            return Ok(());
+        };
+        launch(
+            "linear_sum",
+            vec![
+                Param::Read("partial_ptr", &partial),
+                Param::Write("out_ptr", a.out),
+                Param::Int("count", count),
+                Param::Int("splits", splits),
+            ],
+            &[("BLOCK", Value::Integer(1024)), warps(4)],
+            [count.div_ceil(1024), 1, 1],
+        )
+    }
+}
+
+operator! {
+    /// Dense BF16 product `out = x · weightᵀ` accumulated and written in FP32 without
+    /// intermediate BF16 rounding (used for `gate`, `compressor`, row-parallel `wo_b`, and `head`).
+    Bf16Linear, Bf16LinearArgs = "bf16_linear" {
+        x: read,
+        weight: read,
+        out: write,
+    }
+}
+
+struct Bf16LinearKernel;
+
+impl Kernel<Bf16Linear> for Bf16LinearKernel {
+    fn launch(&self, a: Bf16LinearArgs<'_>) -> Result<()> {
+        let (rows, columns, depth) = (a.x.len(), a.weight.len(), a.x.width());
+        if rows == 0 {
+            return Ok(());
+        }
+        let block_n = if columns >= 8192 { 128 } else { 64 };
+        let (tile, block_k, warp_count, stages) = match rows {
+            0..=16 => (16, 128, 4, 3),
+            17..=64 => (32, 128, 4, 3),
+            65..=255 => (64, 128, 4, 3),
+            _ => (128, 128, 8, 3),
+        };
+        let programs = columns.div_ceil(block_n) * rows.div_ceil(tile);
+        let splits = LINEAR_PROGRAMS
+            .div_ceil(programs)
+            .clamp(1, (depth / LINEAR_CHUNK).max(1));
+        let chunk = match splits {
+            1 => depth,
+            _ => depth.div_ceil(splits).div_ceil(block_k) * block_k,
+        };
+        let splits = depth.div_ceil(chunk);
+        let count = rows * columns;
+        let mut partial = match splits {
+            1 => None,
+            _ => Some(Tensor::temporary(&[splits, count], DType::F32)),
+        };
+        let target = match partial.as_mut() {
+            Some(partial) => Param::Write("out_ptr", partial),
+            None => Param::Write("out_ptr", &mut *a.out),
+        };
+
+        launch(
+            "bf16_linear",
+            vec![
+                Param::Read("x_ptr", a.x),
+                Param::Read("w_ptr", a.weight),
+                target,
+                Param::Int("rows", rows),
+                Param::Int("columns", columns),
+                Param::Int("depth", depth),
+                Param::Int("chunk", chunk),
+            ],
+            &[
+                ("BLOCK_M", Value::from(tile)),
+                ("BLOCK_N", Value::from(block_n)),
+                ("BLOCK_K", Value::from(block_k)),
+                ("SPLIT", Value::Bool(splits > 1)),
+                warps(warp_count),
+                ("num_stages", Value::Integer(stages)),
+            ],
+            [columns.div_ceil(block_n), rows.div_ceil(tile), splits],
         )?;
 
         let Some(partial) = partial else {
@@ -578,20 +713,20 @@ impl Kernel<Align> for AlignKernel {
 }
 
 operator! {
-    /// The first expert product of every route and its gated activation: `out[slot] = weight ·
-    /// silu(min(g, limit)) · clamp(u, ±limit)`, `g` and `u` the route's expert's gate and up
-    /// products of its token's row of `x` `[tokens, depth]`, quantized to E4M3 per 32, each
-    /// rounded to BF16. `up_gate` `[held, 2 · width, depth / 2]` U8 holds each held expert's FP4
-    /// gate rows, then its up rows, `scale` `[held, 2 · width, depth / 32]` their E8M0 scales;
-    /// `aligned` is [`Align`]'s output and `routes` [`Route`]'s; `out` `[capacity, width]` BF16.
+    /// The first expert product of every route and its fused gated activation + E4M3 quantization:
+    /// reads pre-quantized `(codes, scales)` `[tokens, depth]`, computes `up_gate` FP4 products,
+    /// applies bounded weighted SwiGLU and writes quantized `(h_codes, h_scales)` `[capacity,
+    /// width]` directly for [`ExpertDown`].
     ExpertUp, ExpertUpArgs = "expert_up" {
-        x: read,
+        codes: read,
+        scales: read,
         aligned: read,
         routes: read,
         up_gate: read,
         scale: read,
         limit: float,
-        out: write,
+        h_codes: write,
+        h_scales: write,
     }
 }
 
@@ -600,34 +735,10 @@ operator! {
 const EXPERT_COLUMNS: usize = 128;
 const EXPERT_DEPTH: usize = 256;
 
-/// The activations `x` `[rows, width]` BF16 as a block-scaled product's operand: their E4M3
-/// codes and E8M0 scales per 32 (`quantize`), each a temporary.
-fn quantized(x: &Tensor) -> Result<(Tensor, Tensor)> {
-    let (rows, width) = (x.len(), x.width());
-    let mut codes = Tensor::temporary(&[rows, width], DType::Fp8);
-    let mut scales = Tensor::temporary(&[rows, width / 32], DType::U8);
-
-    launch(
-        "quantize",
-        vec![
-            Param::Read("x_ptr", x),
-            Param::Write("codes_ptr", &mut codes),
-            Param::Write("scales_ptr", &mut scales),
-            Param::Int("rows", rows),
-            Param::Int("width", width),
-        ],
-        &[("BLOCK", Value::Integer(1024)), warps(4)],
-        [rows, width.div_ceil(1024), 1],
-    )?;
-    Ok((codes, scales))
-}
-
-/// The arguments of one launch of `expert_gemm`: the quantized activations, the grouping and
-/// its output, the FP4 stacks and their scales, the output, whether the activations are the
-/// tokens' rows (else the slots'), and the tiles of the depth in flight (measured best: one
-/// for the first product's 5120 channels, two for the second's 2304).
+/// The arguments of one launch of `expert_gemm`.
 struct ExpertGemm<'a> {
-    activations: &'a (Tensor, Tensor),
+    codes: &'a Tensor,
+    scales: &'a Tensor,
     aligned: &'a Tensor,
     grouping: Grouping,
     weight: &'a Tensor,
@@ -636,6 +747,7 @@ struct ExpertGemm<'a> {
     top: usize,
     by_token: bool,
     stages: i64,
+    swap_grid: bool,
 }
 
 /// Launches `expert_gemm` over every column tile of the stacks' rows and every route tile.
@@ -648,12 +760,17 @@ fn expert_gemm(a: ExpertGemm<'_>) -> Result<()> {
             a.weight.shape()
         )));
     }
+    let cols = width / EXPERT_COLUMNS;
+    let grid = match a.swap_grid {
+        true => [a.grouping.tiles, cols, 1],
+        false => [cols, a.grouping.tiles, 1],
+    };
 
     launch(
         "expert_gemm",
         vec![
-            Param::Read("codes_ptr", &a.activations.0),
-            Param::Read("scales_ptr", &a.activations.1),
+            Param::Read("codes_ptr", a.codes),
+            Param::Read("scales_ptr", a.scales),
             Param::Read("aligned_ptr", a.aligned),
             Param::Read("w_ptr", a.weight),
             Param::Read("s_ptr", a.scale),
@@ -669,10 +786,11 @@ fn expert_gemm(a: ExpertGemm<'_>) -> Result<()> {
             ("BLOCK_M", Value::from(a.grouping.tile)),
             ("BLOCK_N", Value::from(EXPERT_COLUMNS)),
             ("BLOCK_K", Value::from(EXPERT_DEPTH)),
+            ("SWAP_GRID", Value::Bool(a.swap_grid)),
             warps(4),
             ("num_stages", Value::Integer(a.stages)),
         ],
-        [width / EXPERT_COLUMNS, a.grouping.tiles, 1],
+        grid,
     )
 }
 
@@ -683,18 +801,18 @@ const ACT_CHANNELS: usize = 256;
 
 impl Kernel<ExpertUp> for ExpertUpKernel {
     fn launch(&self, a: ExpertUpArgs<'_>) -> Result<()> {
-        let (width, top) = (a.out.width(), a.routes.width() / 2);
-        let grouping = Grouping::new(a.x.len() * top, a.up_gate.len());
-        if a.x.is_empty() {
+        let (width, top) = (a.h_codes.width(), a.routes.width() / 2);
+        let routes = a.codes.len() * top;
+        let grouping = Grouping::new(routes, a.up_gate.len());
+        if a.codes.is_empty() {
             return Ok(());
         }
 
-        // The tokens quantized once, their gate and up products as one product of the stacks'
-        // rows (BF16, as the reference rounds them), then the activation of each slot.
-        let activations = quantized(a.x)?;
+        let swap_grid = routes > DECODE_ROUTES;
         let mut products = Tensor::temporary(&[grouping.capacity, 2 * width], DType::Bf16);
         expert_gemm(ExpertGemm {
-            activations: &activations,
+            codes: a.codes,
+            scales: a.scales,
             aligned: a.aligned,
             grouping,
             weight: a.up_gate,
@@ -703,23 +821,22 @@ impl Kernel<ExpertUp> for ExpertUpKernel {
             top,
             by_token: true,
             stages: 1,
+            swap_grid,
         })?;
-        drop(activations);
 
         launch(
-            "expert_act",
+            "expert_act_quant",
             vec![
                 Param::Read("x_ptr", &products),
                 Param::Read("aligned_ptr", a.aligned),
                 Param::Read("routes_ptr", a.routes),
-                Param::Write("out_ptr", a.out),
+                Param::Write("codes_ptr", a.h_codes),
+                Param::Write("scales_ptr", a.h_scales),
                 Param::Int("width", width),
                 Param::Float("limit", a.limit),
                 Param::Int("held", grouping.held),
                 Param::Int("capacity", grouping.capacity),
             ],
-            // Runs of 256 channels: at a prefill's grouping on a GB200, 101.7 us in runs of
-            // 1024 and 50.0 us in runs of 256.
             &[
                 ("TOP", Value::from(top)),
                 ("BLOCK_M", Value::from(grouping.tile)),
@@ -733,11 +850,10 @@ impl Kernel<ExpertUp> for ExpertUpKernel {
 
 operator! {
     /// The second expert product of every route: `out[route] = h[slot] · downᵀ` of the slot's
-    /// expert, `h` `[capacity, depth]` BF16 quantized to E4M3 per 32, `down` `[held, width,
-    /// depth / 2]` U8 FP4 with its scales `scale`, `aligned` [`Align`]'s output; `out`
-    /// `[routes, width]` BF16 at each held route.
+    /// expert, over pre-quantized `(h_codes, h_scales)` `[capacity, depth]` from [`ExpertUp`].
     ExpertDown, ExpertDownArgs = "expert_down" {
-        h: read,
+        h_codes: read,
+        h_scales: read,
         aligned: read,
         down: read,
         scale: read,
@@ -754,10 +870,10 @@ impl Kernel<ExpertDown> for ExpertDownKernel {
         if routes == 0 {
             return Ok(());
         }
-        // The slots' own rows are the activations, so no route's token is looked up.
-        let activations = quantized(a.h)?;
+        let swap_grid = routes > DECODE_ROUTES;
         expert_gemm(ExpertGemm {
-            activations: &activations,
+            codes: a.h_codes,
+            scales: a.h_scales,
             aligned: a.aligned,
             grouping,
             weight: a.down,
@@ -765,7 +881,8 @@ impl Kernel<ExpertDown> for ExpertDownKernel {
             out: a.out,
             top: 1,
             by_token: false,
-            stages: 2,
+            stages: 1,
+            swap_grid,
         })
     }
 }
@@ -841,13 +958,22 @@ impl Kernel<AddRound> for AddRoundKernel {
 }
 
 operator! {
-    /// The mixes of a hyper-connection, `out[t] = (x[t] · fnᵀ) · rsqrt(mean(x[t]²) + eps)` over
-    /// each token's streams flattened: `x` `[tokens, hc, hidden]` BF16, `weight` `[mixes, hc ·
-    /// hidden]` FP32, `out` `[tokens, mixes]` FP32.
-    HcMix, HcMixArgs = "hc_mix" { x: read, weight: read, eps: float, out: write }
+    /// Fused hyper-connection mix and Sinkhorn weights: computes `mixes = (x · weightᵀ) ·
+    /// rsqrt(mean(x²) + norm_eps)` and writes `pre`, `post` and `comb` into `out` `[tokens,
+    /// (2 + hc) · hc]` FP32.
+    HcSpread, HcSpreadArgs = "hc_spread" {
+        x: read,
+        weight: read,
+        scale: read,
+        base: read,
+        iterations: integer,
+        norm_eps: float,
+        eps: float,
+        out: write,
+    }
 }
 
-struct HcMixKernel;
+struct HcSpreadKernel;
 
 /// The channels of the depth one program of `hc_mix` reads at a time.
 const MIX_DEPTH: usize = 32;
@@ -855,18 +981,21 @@ const MIX_DEPTH: usize = 32;
 /// The programs `hc_mix` aims at: twice the device's multiprocessors.
 const MIX_PROGRAMS: usize = 2 * DEVICE_SMS;
 
-impl Kernel<HcMix> for HcMixKernel {
-    fn launch(&self, a: HcMixArgs<'_>) -> Result<()> {
+/// The streams a hyper-connection's weights of `width` columns serve: `(2 + hc) · hc = width`.
+fn streams_of(width: usize) -> usize {
+    (1..=width).find(|hc| (2 + hc) * hc == width).unwrap_or(1)
+}
+
+impl Kernel<HcSpread> for HcSpreadKernel {
+    fn launch(&self, a: HcSpreadArgs<'_>) -> Result<()> {
         let tokens = a.x.len();
         let width = a.x.shape().iter().skip(1).product::<usize>();
         let mixes = a.weight.len();
+        let hc = streams_of(mixes);
         if tokens == 0 {
             return Ok(());
         }
 
-        // The depth in runs that fill the device, each run's products and squares a plane of a
-        // temporary, which `hc_mix_sum` adds in order: the same sums whatever the schedule.
-        // A decode's tokens take tiles of sixteen, a prefill's of 128.
         let (block_t, warp_count) = match tokens {
             0..=256 => (16, 4),
             _ => (128, 8),
@@ -902,60 +1031,20 @@ impl Kernel<HcMix> for HcMixKernel {
             [tiles, runs, 1],
         )?;
         launch(
-            "hc_mix_sum",
+            "hc_mix_weights",
             vec![
                 Param::Read("partial_ptr", &partial),
+                Param::Read("scale_ptr", a.scale),
+                Param::Read("base_ptr", a.base),
                 Param::Write("out_ptr", a.out),
                 Param::Int("tokens", tokens),
                 Param::Int("width", width),
                 Param::Int("runs", runs),
-                Param::Float("eps", a.eps),
-            ],
-            &[shape[0], shape[1], warps(1)],
-            [tokens, 1, 1],
-        )
-    }
-}
-
-/// The streams a hyper-connection's weights of `width` columns serve: `(2 + hc) · hc = width`.
-fn streams_of(width: usize) -> usize {
-    (1..=width).find(|hc| (2 + hc) * hc == width).unwrap_or(1)
-}
-
-operator! {
-    /// A hyper-connection's weights from its `mixes` `[tokens, (2 + hc) · hc]`: `pre =
-    /// sigmoid(·) + eps`, `post = 2 · sigmoid(·)` and `comb` the Sinkhorn normalization
-    /// (`iterations`) of its logits' softmax, FP32 `out` of `mixes`' shape in that order.
-    HcWeights, HcWeightsArgs = "hc_weights" {
-        mixes: read,
-        scale: read,
-        base: read,
-        iterations: integer,
-        eps: float,
-        out: write,
-    }
-}
-
-struct HcWeightsKernel;
-
-impl Kernel<HcWeights> for HcWeightsKernel {
-    fn launch(&self, a: HcWeightsArgs<'_>) -> Result<()> {
-        let (tokens, hc) = (a.mixes.len(), streams_of(a.mixes.width()));
-        if tokens == 0 {
-            return Ok(());
-        }
-
-        launch(
-            "hc_weights",
-            vec![
-                Param::Read("mixes_ptr", a.mixes),
-                Param::Read("scale_ptr", a.scale),
-                Param::Read("base_ptr", a.base),
-                Param::Write("out_ptr", a.out),
                 Param::Int("iterations", a.iterations),
+                Param::Float("norm_eps", a.norm_eps),
                 Param::Float("eps", a.eps),
             ],
-            &[("HC", Value::from(hc)), warps(1)],
+            &[("HC", Value::from(hc)), shape[0], shape[1], warps(1)],
             [tokens, 1, 1],
         )
     }
@@ -1091,6 +1180,28 @@ impl<'a> Rotation<'a> {
             ("YARN", Value::Bool(self.yarn.is_some())),
         ]
     }
+
+    fn arguments(&self) -> [Arg<'a>; 5] {
+        let (factor, low, high) = self.yarn.unwrap_or((1.0, 0.0, 1.0));
+        [
+            Arg::Read(self.freq),
+            Arg::Integer(usize::from(self.yarn.is_some())),
+            Arg::Float(factor),
+            Arg::Float(low),
+            Arg::Float(high),
+        ]
+    }
+
+    fn from_arguments([freq, has_yarn, factor, low, high]: [Arg<'a>; 5]) -> Result<Self> {
+        let yarn = match has_yarn.integer()? {
+            0 => None,
+            _ => Some((factor.float()?, low.float()?, high.float()?)),
+        };
+        Ok(Self {
+            freq: freq.read()?,
+            yarn,
+        })
+    }
 }
 
 /// The arguments of [`RopeHeads`].
@@ -1114,13 +1225,34 @@ impl Op for RopeHeads {
     type Args<'a> = RopeHeadsArgs<'a>;
 
     fn arguments<'a>(a: &'a mut RopeHeadsArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Write(a.x),
-            Arg::Read(a.positions),
-            Arg::Read(a.rotation.freq),
+        let mut arguments = vec![Arg::Write(a.x), Arg::Read(a.positions)];
+        arguments.extend(a.rotation.arguments());
+        arguments.extend([
             Arg::Integer(usize::from(a.quantize)),
             Arg::Integer(usize::from(a.inverse)),
-        ]
+        ]);
+        arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<RopeHeadsArgs<'a>> {
+        let [
+            x,
+            positions,
+            freq,
+            has_yarn,
+            factor,
+            low,
+            high,
+            quantize,
+            inverse,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(RopeHeadsArgs {
+            x: x.write()?,
+            positions: positions.read()?,
+            rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
+            quantize: quantize.integer()? != 0,
+            inverse: inverse.integer()? != 0,
+        })
     }
 }
 
@@ -1158,52 +1290,108 @@ impl Kernel<RopeHeads> for RopeHeadsKernel {
     }
 }
 
-/// The arguments of [`KeyPrepare`].
-pub struct KeyPrepareArgs<'a> {
-    /// `[tokens, dim]` BF16, in place.
-    pub kv: &'a mut Tensor,
+/// The arguments of [`SplitQKvNorm`].
+pub struct SplitQKvNormArgs<'a> {
+    /// `[tokens, q_dim + kv_dim]` BF16: fused `wq_a` + `wkv` output.
+    pub q_kv: &'a Tensor,
+    pub q_norm: &'a Tensor,
+    pub kv_norm: &'a Tensor,
     pub positions: &'a Tensor,
     pub rotation: Rotation<'a>,
+    pub eps: f32,
+    pub qr_codes: &'a mut Tensor,
+    pub qr_scales: &'a mut Tensor,
+    pub keys: &'a mut Tensor,
 }
 
-/// A token's window key in place: its trailing channels turned at its position, then the row
-/// rounded to E4M3 per 32 channels at a power-of-two scale.
-pub struct KeyPrepare;
+/// Fused split, RMSNorm, E4M3 quantization of `qr` and RoPE + FP8 key preparation of `keys`.
+pub struct SplitQKvNorm;
 
-impl Op for KeyPrepare {
-    const NAME: &'static str = "key_prepare";
-    type Args<'a> = KeyPrepareArgs<'a>;
+impl Op for SplitQKvNorm {
+    const NAME: &'static str = "split_q_kv_norm";
+    type Args<'a> = SplitQKvNormArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut KeyPrepareArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Write(a.kv),
+    fn arguments<'a>(a: &'a mut SplitQKvNormArgs<'_>) -> Vec<Arg<'a>> {
+        let mut arguments = vec![
+            Arg::Read(a.q_kv),
+            Arg::Read(a.q_norm),
+            Arg::Read(a.kv_norm),
             Arg::Read(a.positions),
-            Arg::Read(a.rotation.freq),
-        ]
+        ];
+        arguments.extend(a.rotation.arguments());
+        arguments.extend([
+            Arg::Float(a.eps),
+            Arg::Write(a.qr_codes),
+            Arg::Write(a.qr_scales),
+            Arg::Write(a.keys),
+        ]);
+        arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SplitQKvNormArgs<'a>> {
+        let [
+            q_kv,
+            q_norm,
+            kv_norm,
+            positions,
+            freq,
+            has_yarn,
+            factor,
+            low,
+            high,
+            eps,
+            qr_codes,
+            qr_scales,
+            keys,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(SplitQKvNormArgs {
+            q_kv: q_kv.read()?,
+            q_norm: q_norm.read()?,
+            kv_norm: kv_norm.read()?,
+            positions: positions.read()?,
+            rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
+            eps: eps.float()?,
+            qr_codes: qr_codes.write()?,
+            qr_scales: qr_scales.write()?,
+            keys: keys.write()?,
+        })
     }
 }
 
-struct KeyPrepareKernel;
+struct SplitQKvNormKernel;
 
-impl Kernel<KeyPrepare> for KeyPrepareKernel {
-    fn launch(&self, a: KeyPrepareArgs<'_>) -> Result<()> {
-        let (tokens, dim) = (a.kv.len(), a.kv.width());
+impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
+    fn launch(&self, a: SplitQKvNormArgs<'_>) -> Result<()> {
+        let tokens = a.q_kv.len();
         if tokens == 0 {
             return Ok(());
         }
-
+        let (q_dim, kv_dim) = (a.qr_codes.width(), a.keys.width());
         let mut params = vec![
-            Param::Write("kv_ptr", a.kv),
+            Param::Read("q_kv_ptr", a.q_kv),
+            Param::Read("q_norm_ptr", a.q_norm),
+            Param::Read("kv_norm_ptr", a.kv_norm),
             Param::Read("positions_ptr", a.positions),
             Param::Read("freq_ptr", a.rotation.freq),
+            Param::Write("qr_codes_ptr", a.qr_codes),
+            Param::Write("qr_scales_ptr", a.qr_scales),
+            Param::Write("keys_ptr", a.keys),
+            Param::Float("eps", a.eps),
         ];
         params.extend(a.rotation.params());
         let [rope, yarn] = a.rotation.constants();
         launch(
-            "key_prepare",
+            "split_q_kv_norm",
             params,
-            &[("DIM", Value::from(dim)), rope, yarn, warps(4)],
-            [tokens, 1, 1],
+            &[
+                ("Q_DIM", Value::from(q_dim)),
+                ("Q_PADDED", Value::from(q_dim.next_power_of_two())),
+                ("KV_DIM", Value::from(kv_dim)),
+                rope,
+                yarn,
+                warps(4),
+            ],
+            [tokens, 2, 1],
         )
     }
 }
@@ -1224,6 +1412,28 @@ pub struct SourceRows {
     pub pool: usize,
     /// The groups a request's context reaches at most.
     pub capacity: usize,
+}
+
+impl SourceRows {
+    fn arguments(&self) -> [Arg<'static>; 5] {
+        [
+            Arg::Integer(self.ratio),
+            Arg::Integer(self.entry),
+            Arg::Integer(self.key),
+            Arg::Integer(self.pool),
+            Arg::Integer(self.capacity),
+        ]
+    }
+
+    fn from_arguments([ratio, entry, key, pool, capacity]: [Arg<'_>; 5]) -> Result<Self> {
+        Ok(Self {
+            ratio: ratio.integer()?,
+            entry: entry.integer()?,
+            key: key.integer()?,
+            pool: pool.integer()?,
+            capacity: capacity.integer()?,
+        })
+    }
 }
 
 /// What a layer's programs read of the step's place in the context: the rows of every
@@ -1277,6 +1487,15 @@ impl<'a> Place<'a> {
             Arg::Read(self.offsets),
         ]
     }
+
+    fn from_arguments([tables, slots, positions, offsets]: [Arg<'a>; 4]) -> Result<Self> {
+        Ok(Self {
+            tables: tables.read()?,
+            slots: slots.read()?,
+            positions: positions.read()?,
+            offsets: offsets.read()?,
+        })
+    }
 }
 
 /// The arguments of [`Commit`].
@@ -1312,6 +1531,30 @@ impl Op for Commit {
             Arg::Write(a.rows),
         ]);
         arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CommitArgs<'a>> {
+        let [
+            keys,
+            projections,
+            tables,
+            slots,
+            positions,
+            offsets,
+            window,
+            ratio,
+            pool,
+            rows,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(CommitArgs {
+            keys: keys.read()?,
+            projections: projections.read()?,
+            rows: rows.write()?,
+            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            window: window.integer()?,
+            ratio: ratio.integer()?,
+            pool: pool.integer()?,
+        })
     }
 }
 
@@ -1383,11 +1626,48 @@ impl Op for Compress {
             Arg::Read(a.norm),
             Arg::Read(a.wk),
             Arg::Read(a.k_norm),
-            Arg::Read(a.rotation.freq),
         ];
+        arguments.extend(a.rotation.arguments());
         arguments.extend(a.place.arguments());
-        arguments.push(Arg::Write(a.rows));
+        arguments.extend(a.source.arguments());
+        arguments.extend([Arg::Float(a.eps), Arg::Write(a.rows)]);
         arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CompressArgs<'a>> {
+        let [
+            projections,
+            norm,
+            wk,
+            k_norm,
+            freq,
+            has_yarn,
+            factor,
+            low,
+            high,
+            tables,
+            slots,
+            positions,
+            offsets,
+            ratio,
+            entry,
+            key,
+            pool,
+            capacity,
+            eps,
+            rows,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(CompressArgs {
+            projections: projections.read()?,
+            norm: norm.read()?,
+            wk: wk.read()?,
+            k_norm: k_norm.read()?,
+            rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
+            rows: rows.write()?,
+            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            source: SourceRows::from_arguments([ratio, entry, key, pool, capacity])?,
+            eps: eps.float()?,
+        })
     }
 }
 
@@ -1472,8 +1752,39 @@ impl Op for SelectEntries {
     fn arguments<'a>(a: &'a mut SelectEntriesArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![Arg::Read(a.query), Arg::Read(a.weights), Arg::Read(a.rows)];
         arguments.extend(a.place.arguments());
-        arguments.extend([Arg::Write(a.scores), Arg::Write(a.out)]);
+        arguments.extend(a.source.arguments());
+        arguments.extend([Arg::Float(a.scale), Arg::Write(a.scores), Arg::Write(a.out)]);
         arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SelectEntriesArgs<'a>> {
+        let [
+            query,
+            weights,
+            rows,
+            tables,
+            slots,
+            positions,
+            offsets,
+            ratio,
+            entry,
+            key,
+            pool,
+            capacity,
+            scale,
+            scores,
+            out,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(SelectEntriesArgs {
+            query: query.read()?,
+            weights: weights.read()?,
+            rows: rows.read()?,
+            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            source: SourceRows::from_arguments([ratio, entry, key, pool, capacity])?,
+            scale: scale.float()?,
+            scores: scores.write()?,
+            out: out.write()?,
+        })
     }
 }
 
@@ -1514,7 +1825,8 @@ impl Kernel<SelectEntries> for SelectEntriesKernel {
                 ("HEADS", Value::from(heads)),
                 ("INDEX", Value::from(index)),
                 ("TOPK", Value::from(topk)),
-                ("BLOCK", Value::Integer(64)),
+                ("BLOCK", Value::Integer(128)),
+                ("RBLOCK", Value::Integer(256)),
                 page,
                 lanes,
                 warps(4),
@@ -1557,8 +1869,63 @@ impl Op for Attend {
     fn arguments<'a>(a: &'a mut AttendArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![Arg::Read(a.query), Arg::Read(a.list), Arg::Read(a.rows)];
         arguments.extend(a.place.arguments());
-        arguments.extend([Arg::Read(a.sink), Arg::Write(a.out)]);
+        arguments.extend([
+            Arg::Read(a.sink),
+            Arg::Integer(a.window),
+            Arg::Integer(a.positions),
+            Arg::Integer(usize::from(a.source.is_some())),
+        ]);
+        let source = a.source.unwrap_or(SourceRows {
+            ratio: 0,
+            entry: 0,
+            key: 0,
+            pool: 0,
+            capacity: 0,
+        });
+        arguments.extend(source.arguments());
+        arguments.extend([Arg::Float(a.scale), Arg::Write(a.out)]);
         arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AttendArgs<'a>> {
+        let [
+            query,
+            list,
+            rows,
+            tables,
+            slots,
+            positions,
+            offsets,
+            sink,
+            window,
+            window_positions,
+            has_source,
+            ratio,
+            entry,
+            key,
+            pool,
+            capacity,
+            scale,
+            out,
+        ] = listed(Self::NAME, arguments)?;
+        let source = match has_source.integer()? {
+            0 => None,
+            _ => Some(SourceRows::from_arguments([
+                ratio, entry, key, pool, capacity,
+            ])?),
+        };
+        Ok(AttendArgs {
+            query: query.read()?,
+            list: list.read()?,
+            rows: rows.read()?,
+            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            sink: sink.read()?,
+            window: window.integer()?,
+            positions: window_positions.integer()?,
+            source,
+            scale: scale.float()?,
+            out: out.write()?,
+        })
     }
 }
 
@@ -1584,19 +1951,19 @@ impl Kernel<Attend> for AttendKernel {
             None => (0, 1, 0),
         };
 
-        // A program attends sixteen heads of a token: the key rows it reads serve them all. A
-        // step whose programs fill less than half the device cuts each token's keys into runs
-        // of whole blocks, a program each, up to ten runs (a decode of 16 tokens: 68 us whole,
-        // 17 us in ten runs on a GB200), and `attend_sum` merges the runs' softmaxes.
+        // A program attends sixteen heads of a token; decode batches below 128 tokens split keys
+        // into parts so the launch fills the device twice, while 128+ tokens run whole without
+        // the `attend_sum` merge.
         let group = heads.min(16);
         let programs = tokens * (heads / group);
         let blocks = (a.positions + topk) / ATTEND_BLOCK;
-        let parts = match 2 * programs > DEVICE_SMS {
+        let parts = match tokens >= 128 {
             true => 1,
             false => LINEAR_PROGRAMS
                 .div_ceil(programs)
                 .clamp(1, ATTEND_PARTS.min(blocks.max(1))),
         };
+        let stages = if parts == 1 { 3 } else { 2 };
         let mut partial = match parts {
             1 => Tensor::temporary(&[1], DType::F32),
             _ => Tensor::temporary(&[tokens, heads, parts, dim + 2], DType::F32),
@@ -1634,8 +2001,8 @@ impl Kernel<Attend> for AttendKernel {
                 ("PARTS", Value::from(parts)),
                 page,
                 lanes,
-                warps(8),
-                ("num_stages", Value::Integer(2)),
+                warps(4),
+                ("num_stages", Value::Integer(stages)),
             ],
             [tokens, heads / group, parts],
         )?;
@@ -1818,7 +2185,9 @@ impl Kernel<EngramGate> for EngramGateKernel {
 
 /// Registers each operator's kernel, which the model calls with the interface's `call`.
 pub fn register() {
+    register::kernel::<Quantize>("", QuantizeKernel);
     register::kernel::<BlockLinear>("", BlockLinearKernel);
+    register::kernel::<Bf16Linear>("", Bf16LinearKernel);
     register::kernel::<Swiglu>("", SwigluKernel);
     register::kernel::<Route>("", RouteKernel);
     register::kernel::<Align>("", AlignKernel);
@@ -1826,13 +2195,12 @@ pub fn register() {
     register::kernel::<ExpertDown>("", ExpertDownKernel);
     register::kernel::<Combine>("", CombineKernel);
     register::kernel::<AddRound>("", AddRoundKernel);
-    register::kernel::<HcMix>("", HcMixKernel);
-    register::kernel::<HcWeights>("", HcWeightsKernel);
+    register::kernel::<HcSpread>("", HcSpreadKernel);
     register::kernel::<HcReduce>("", HcReduceKernel);
     register::kernel::<HcPost>("", HcPostKernel);
     register::kernel::<HcExpand>("", HcExpandKernel);
     register::kernel::<RopeHeads>("", RopeHeadsKernel);
-    register::kernel::<KeyPrepare>("", KeyPrepareKernel);
+    register::kernel::<SplitQKvNorm>("", SplitQKvNormKernel);
     register::kernel::<Compress>("", CompressKernel);
     register::kernel::<SelectEntries>("", SelectEntriesKernel);
     register::kernel::<Attend>("", AttendKernel);
