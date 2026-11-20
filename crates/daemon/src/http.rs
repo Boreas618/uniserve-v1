@@ -173,8 +173,6 @@ pub async fn serve(
     if !identity.leads() {
         return member(package.config, deployment, identity, ready, shutdown).await;
     }
-    // The other nodes build the deployment's module from the leader's copy of its source.
-    crate::package::copy::keep(&package).context("keeping the source of the package's module")?;
 
     let revisions = crate::package::revision::Revisions::open(
         crate::package::revision::directory(&deployment)?,
@@ -198,6 +196,10 @@ pub async fn serve(
         endpoints.join = join.as_ref().map(|(_, endpoint)| endpoint.clone());
     }
     ready.report(service::State::Listening);
+    // The other nodes build the deployment's module from the leader's copy of its source, which
+    // the leader keeps once its listeners are bound: a node that joins meanwhile waits in the
+    // join listener's backlog.
+    crate::package::copy::keep(&package).context("keeping the source of the package's module")?;
 
     let start = node::Start {
         options: package.config.clone(),
