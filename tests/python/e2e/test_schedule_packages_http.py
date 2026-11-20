@@ -14,9 +14,9 @@ what the HTTP responds and the observation store (``/admin/query``) state:
 - **chunked-prefill.** A request decodes while a prompt of several thousand
   tokens arrives, with a chunk of 256 tokens: the decode keeps generating
   through the prompt's prefill, a token for each of its chunks.
-- **prefill-share.** The same with the chunk unbounded and a step budget of
-  1024 tokens, of which the package gives prompts a quarter: a token of the
-  decode for each quarter of a budget the prompt took.
+- **prefill-share.** The same with a step budget of 1024 tokens and a chunk
+  of the whole budget, of which the package gives prompts a quarter: a token
+  of the decode for each quarter of a budget the prompt took.
 - **cache-aware.** Two data-parallel replicas; a prompt responded once is
   asked again several times, one at a time, and every repetition is routed
   to the replica whose prefix cache holds it, reading it from there.
@@ -27,8 +27,8 @@ what the HTTP responds and the observation store (``/admin/query``) state:
   per verification than the one draft every request starts with.
 - **reclaim.** A KV cache too small for the requests that arrive together:
   the cached blocks of a completed request are given up before any request,
-  and the requests given up are the lowest priority; every response is the
-  greedy response the request gets alone.
+  and the requests given up are the lowest priority; every response agrees
+  with the greedy response the request gets alone by vLLM's near-tie rule.
 
 - **a trap.** A deployment whose schedule is the built-in one wrapped so
   that an instance of its module traps in a step, after its first, that
@@ -361,13 +361,15 @@ def test_chunked_prefill_computes_a_long_prompt_a_chunk_a_step(
 def test_prefill_share_bounds_prompts_to_a_quarter_of_a_step(
     deployments: Deployments, repository: Path, record_property: Record
 ) -> None:
-    """With a step budget of 1024 tokens and no chunk bound, a long prompt
-    prefills a quarter of the budget a step beside a decode.
+    """With a step budget of 1024 tokens and a chunk bound of the whole
+    budget, which binds no prompt, a long prompt prefills a quarter of the
+    budget a step beside a decode.
     """  # noqa: D205
     budget = 1024
     config = deployment(
         max_num_batched_tokens=budget,
-        scheduler_config={"chunked_prefill_size": 16384},
+        # A chunk bound may not pass the largest bucket the budget captures.
+        scheduler_config={"chunked_prefill_size": budget},
     )
     with deployments.serve(
         config, name="prefill-share", **crate(repository, "prefill-share")
@@ -551,13 +553,19 @@ PREEMPTED = "uniserve_scheduler_preempted_requests_total"
 #: The tokens each request of the reclaim case generates.
 OUTPUT_TOKENS = 2048
 
+#: The candidates each response ranks at every position, which the near-tie
+#: rule reads.
+RANKED: dict[str, Any] = {"logprobs": True, "top_logprobs": 5}
+
 
 def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     deployments: Deployments, repository: Path, record_property: Record
 ) -> None:
     """In a KV cache too small for the requests that arrive together, the
     cached blocks of a completed request are given up first and then the
-    lowest-priority request; every response is the one it gets alone.
+    lowest-priority request; every response agrees with the one it gets
+    alone by vLLM's near-tie rule, as a preempted request computes its
+    tokens again in other batches.
     """  # noqa: D205
     # A prompt that shares no page with the four below, which are prefixes
     # of one another's records.
@@ -578,7 +586,9 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
         config, name="reclaim", **crate(repository, "reclaim"), host_gib=None
     ) as server:
         alone = [
-            chat.content(ask(server.base_url, prompt, OUTPUT_TOKENS))
+            chat.ranked_tokens(
+                ask(server.base_url, prompt, OUTPUT_TOKENS, **RANKED)
+            )
             for prompt in prompts
         ]
         # The blocks the responses alone left cached are revoked: the cached
@@ -591,7 +601,7 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
         assert reread["cached_tokens"] > 0, reread
 
         before = admin.counter(server, PREEMPTED)
-        together: dict[int, str] = {}
+        together: dict[int, list[tuple[str, set[str]]]] = {}
         finished: list[int] = []
 
         def send(index: int) -> None:
@@ -600,8 +610,9 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
                 prompts[index],
                 OUTPUT_TOKENS,
                 priority=priorities[index],
+                **RANKED,
             )
-            together[index] = chat.content(response)
+            together[index] = chat.ranked_tokens(response)
             finished.append(index)
 
         threads = [
@@ -631,7 +642,10 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     assert after["cached_tokens"] == 0, after
     assert preempted >= 1, preempted
     assert finished[-1] == priorities.index(9), finished
-    assert [together[index] for index in range(len(prompts))] == alone
+    for index, expected in enumerate(alone):
+        chat.assert_logprobs_close(
+            expected, together[index], f"prompt {index} under preemption"
+        )
 
 
 #: A schedule that serves requests by arrival, each its pending tokens, but
