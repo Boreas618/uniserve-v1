@@ -268,6 +268,7 @@ impl From<&ForwardStats> for wire::ForwardStats {
             spec_verify_rejected_tokens: stats.spec_verify_rejected_tokens,
             spec_verify_committed_tokens: stats.spec_verify_committed_tokens,
             spec_verify_path_counts: counts(&stats.spec_verify_path_counts),
+            module_crossings: stats.module_crossings,
         }
     }
 }
@@ -339,6 +340,7 @@ impl From<wire::ForwardStats> for ForwardStats {
             spec_verify_rejected_tokens: stats.spec_verify_rejected_tokens,
             spec_verify_committed_tokens: stats.spec_verify_committed_tokens,
             spec_verify_path_counts: stats.spec_verify_path_counts.into_iter().collect(),
+            module_crossings: stats.module_crossings,
         }
     }
 }
@@ -383,6 +385,7 @@ mod tests {
             ]
             .into(),
             spec_verify_accepted_tokens: 3,
+            module_crossings: 5,
             ..ForwardStats::default()
         };
         let stats = SchedulerStats {

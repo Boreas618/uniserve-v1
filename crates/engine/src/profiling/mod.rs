@@ -92,6 +92,7 @@ const EAGER: &str = "eager";
 ///   calling worker's since `blocking`, its count when its last result left, which is advanced
 ///   to now, and what other threads added ([`counters::add_blocking`]);
 /// - the device time of the process's observed streams (`stream_us`);
+/// - the crossings of the module boundary the worker's forwards made (`module_crossings`);
 ///
 /// It also reads the device's stamps, whose spans go to the engine's probes.
 ///
@@ -121,6 +122,9 @@ pub(crate) fn forward_stats(
         let mode = if replays > 0 { GRAPH_REPLAY } else { EAGER };
         stats.mode_us.insert(mode.to_owned(), step_us);
     }
+
+    // The forwards ran on this thread, so its crossings since the last result are theirs.
+    stats.module_crossings = registry::take_crossings();
 
     let current = Calls::current();
     counters::add_blocking("device", &current.since(blocking));
