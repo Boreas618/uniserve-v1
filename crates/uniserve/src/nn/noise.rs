@@ -88,7 +88,7 @@ impl Mt19937 {
         }
 
         let mut values: Vec<f32> = (0..count).map(|_| self.uniform()).collect();
-        for group in values.chunks_exact_mut(GROUP) {
+        for group in values.as_chunks_mut::<GROUP>().0 {
             box_muller(group);
         }
 
@@ -140,14 +140,33 @@ mod tests {
     #[test]
     fn draws_are_the_references() {
         let expected: [f32; 20] = [
-            -1.125_839_8, -1.152_360_2, -0.250_578_58, -0.433_878_84, 0.598_839_46, -1.555_095_1,
-            -0.341_360_3, 1.853_006_1, 0.468_096_4, -0.157_712_44, 1.443_660_1, 0.266_049_4,
-            1.389_366_1, 1.586_334_3, 0.946_298_36, -0.843_676_8, 0.931_826_65, 1.259_009_2,
-            2.004_980_6, 0.053_736_9,
+            -1.125_839_8,
+            -1.152_360_2,
+            -0.250_578_58,
+            -0.433_878_84,
+            0.598_839_46,
+            -1.555_095_1,
+            -0.341_360_3,
+            1.853_006_1,
+            0.468_096_4,
+            -0.157_712_44,
+            1.443_660_1,
+            0.266_049_4,
+            1.389_366_1,
+            1.586_334_3,
+            0.946_298_36,
+            -0.843_676_8,
+            0.931_826_65,
+            1.259_009_2,
+            2.004_980_6,
+            0.053_736_9,
         ];
         let draws = Mt19937::new(0).normal(20).unwrap();
         for (draw, expected) in draws.iter().zip(expected) {
-            assert!((draw - expected).abs() <= f32::EPSILON * expected.abs(), "{draw} {expected}");
+            assert!(
+                (draw - expected).abs() <= f32::EPSILON * expected.abs(),
+                "{draw} {expected}"
+            );
         }
     }
 }
