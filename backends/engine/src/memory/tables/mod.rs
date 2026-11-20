@@ -247,7 +247,6 @@ impl BlockTables {
     /// the numbers the response to `Open` gave them: the rank's device reaches them by peer access
     /// (`crate::memory::buffers::BufferMemory::connect`), so the table keeps the runs a block has
     /// there beside the one in the rank's own memory. Called before the table is fed.
-    #[cfg(test)]
     pub(crate) fn with_peers(mut self, peers: &[u8]) -> Self {
         self.peers = peers
             .iter()

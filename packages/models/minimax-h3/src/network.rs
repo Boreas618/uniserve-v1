@@ -1227,7 +1227,7 @@ impl Modulation {
             time: TimestepEmbedding::new(
                 weights.at("time_embedder"),
                 transformer.frequency_dim as usize,
-                time_dim,
+                transformer.time_hidden_dim as usize,
                 time_dim,
                 DType::F32,
             )?,

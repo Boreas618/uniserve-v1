@@ -316,6 +316,18 @@ impl ConnectionManager {
         }
     }
 
+    /// Resolves once connection `id` is closed and removed from the live table.
+    pub(crate) async fn wait_closed(&self, id: ConnId) {
+        let mut rx = {
+            let state = service::lock(&self.state);
+            let Some(conn) = state.live.get(&id) else {
+                return;
+            };
+            conn.commit_tx.subscribe()
+        };
+        while rx.changed().await.is_ok() {}
+    }
+
     /// Runs the accept loop on `listener` under [`CLIENT_LISTENER`] until `accepting` is cancelled.
     #[cfg_attr(
         not(test),

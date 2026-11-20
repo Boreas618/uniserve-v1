@@ -610,6 +610,12 @@ impl EngineClient {
         self.state() == EngineState::Serving
     }
 
+    /// Whether the engine process is still connected and able to service protocol/control
+    /// operations (including while parked/asleep or draining).
+    pub fn is_alive(&self) -> bool {
+        !matches!(self.state(), EngineState::Stopped | EngineState::Failed(_))
+    }
+
     /// The engine's state, observed as it changes.
     pub fn states(&self) -> watch::Receiver<EngineState> {
         self.shared.state.subscribe()

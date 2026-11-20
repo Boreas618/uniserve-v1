@@ -1,17 +1,29 @@
-//! Session layout construction.
+//! Session layout construction and media slot sizing.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
+use platform::DeviceId;
 use proto::config::{EngineArgs, WorkerGroupConfig};
 use storage::runtime::{Class, Group, GroupId, Medium, Open, Region, VERSIONS};
+use uniserve::video::Phase;
 
-use super::load::{Loaded, LoadedRank};
+use super::load::{
+    Loaded, LoadedRank, WHOLE_SAMPLES, largest_block, request_units, reslot, sizing, slot_units,
+};
+use super::memory::buffer_units;
 use super::model::parallel_order;
 use super::text::{encodes, feature_tensors};
+use super::video::{MediaRank, group_phases, held_kinds, product_ranks, slot_pages};
+use crate::batch::Capacity;
+use crate::batch::capacity::served_phases;
 use crate::memory::buffers::UNIT_BYTES;
+use crate::memory::division;
 use crate::memory::encoders;
+use crate::memory::graph_pool::GraphPool;
+use crate::memory::latent;
 use crate::memory::pool::{CacheLayout, GroupLayout, host};
+use crate::process::binding;
 use crate::runner::step::{StepRunner, vision};
 
 /// The session's numbers of the deployment's worker groups `groups` and each scheduler's groups,
@@ -65,6 +77,20 @@ pub(super) fn memory(group: &WorkerGroupConfig) -> String {
         .map(|rank| format!("{}/{}", rank.host, rank.device))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// The memory of the main process of host `host` of the media deployment whose groups are `groups`.
+pub(super) fn media_memory(groups: &[WorkerGroupConfig], host: &str) -> String {
+    let mut devices: Vec<String> = groups
+        .iter()
+        .filter(|group| group.role.serves_requests())
+        .flat_map(|group| group.ranks.iter())
+        .filter(|rank| rank.host == host)
+        .map(|rank| format!("{}/{}", rank.host, rank.device))
+        .collect();
+    devices.sort_unstable();
+    devices.dedup();
+    devices.join(",")
 }
 
 /// The name of the device region of scheduler `scheduler`'s KV units of `layout`, for an epoch of
@@ -156,6 +182,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
                 host,
             )
         }
+        Loaded::Video(_) => media_layout(launch, ranks),
     }
 }
 
@@ -488,6 +515,409 @@ pub fn text_layout(
     })
 }
 
+/// The layout of a media deployment's session ([`layout`]), from `ranks`.
+fn media_layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> {
+    let config = &launch.engine_config;
+    let groups = &config.parallel.worker_groups;
+    let (numbers, schedulers) = group_numbers(groups, config.parallel.data_parallel_size.get())?;
+    let firsts = WorkerGroupConfig::first_ranks(groups);
+
+    let (sizer, sizing) = sizing(ranks)?;
+    let pipeline = sizer.pipeline()?;
+    let (tensors, encoding, pages) = sizing
+        .trajectory
+        .context("a denoising rank states its trajectory class")?;
+    let conditioning = pipeline
+        .kind(uniserve::video::Product::Conditioning)
+        .context("the pipeline holds no conditioning")?;
+    let request_units = request_units(pipeline, sizing);
+
+    let mut listed: Vec<(GroupId, usize)> = Vec::new();
+    for id in schedulers.iter().flatten() {
+        let index = numbers
+            .iter()
+            .position(|number| number == id)
+            .context("a listed group is numbered")?;
+        listed.push((*id, index));
+    }
+    let phases: Vec<Vec<Phase>> = groups
+        .iter()
+        .map(|group| group_phases(pipeline, group))
+        .collect::<Result<_>>()?;
+    let serves = |index: usize, phase: Phase| phases[index].contains(&phase);
+    let slots_of = |index: usize| -> Result<u32> {
+        sizing.group_slots.get(index).copied().with_context(|| {
+            format!(
+                "the ranks agreed no request slots of worker group {}",
+                groups[index].id
+            )
+        })
+    };
+    let serving = |phase: Phase| -> Result<Vec<u32>> {
+        listed
+            .iter()
+            .filter(|(_, index)| serves(*index, phase))
+            .map(|(_, index)| slots_of(*index))
+            .collect()
+    };
+
+    let mut regions: Vec<Region> = Vec::new();
+    let region_index = |regions: &Vec<Region>| -> Result<u8> {
+        u8::try_from(regions.len()).context("more regions than a session numbers")
+    };
+    let host_region = |name: String, part_bytes: u64, units: u64| -> Result<Region> {
+        let units = u32::try_from(units.max(1)).context("a host region of more units than u32")?;
+        Ok(Region {
+            space: name.clone(),
+            name,
+            tier: Medium::Host,
+            unit_bytes: part_bytes,
+            part_bytes,
+            reserved: 0,
+            units,
+            limit: units,
+            segments: Vec::new(),
+            memory: String::new(),
+        })
+    };
+    let conditioning_digests = sizer.conditioning_digests(sizing.model.as_ref());
+
+    let encoding_slots = serving(Phase::TextEncode)?;
+    let encoders_region = if encoding_slots.is_empty() {
+        None
+    } else {
+        let largest = largest_block(sizing, conditioning);
+        let units = encoding_slots
+            .iter()
+            .map(|slots| encoders::pool_pages(&[largest], *slots as usize))
+            .fold(0, u64::saturating_add);
+        let index = region_index(&regions)?;
+        regions.push(host_encoders(&conditioning_digests.0, units)?);
+        Some(index)
+    };
+
+    let denoising_slots = serving(Phase::Denoise)?;
+    let latents_region = if denoising_slots.is_empty() {
+        None
+    } else {
+        let units = denoising_slots
+            .iter()
+            .map(|slots| latent::host::pool_pages(slot_pages(pages, *slots)))
+            .fold(0, u64::saturating_add);
+        let mut digest = storage::key::Digest::new(b"uniserve.host-latents");
+        digest.bytes(&tensors);
+        digest.bytes(&latent::host::share(&pages, WHOLE_SAMPLES));
+        digest.number(units);
+        let name = format!("host latents {}", short(&digest.finish()));
+        let index = region_index(&regions)?;
+        regions.push(host_region(name, pages.page_bytes()?, units)?);
+        Some(index)
+    };
+
+    let places = product_ranks(pipeline, groups, config.parallel.data_parallel_size.get())?;
+
+    let mut buffers: Vec<Vec<u8>> = vec![Vec::new(); groups.len()];
+    let mut slot_regions: Vec<u8> = Vec::with_capacity(listed.len());
+    for &(id, index) in &listed {
+        let group = &groups[index];
+        let slots = slots_of(index)?;
+        for (position, rank) in group.ranks.iter().enumerate() {
+            let held = held_kinds(&places, (index, position));
+            let per_slot = slot_units(&request_units, &held, sizing.granularity);
+            let units = buffer_units(per_slot, slots)?;
+
+            let name = products_region(session_engine(launch), firsts[index] + position);
+            buffers[index].push(region_index(&regions)?);
+            regions.push(Region {
+                space: name.clone(),
+                name,
+                tier: Medium::Device,
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 0,
+                units,
+                limit: units,
+                segments: Vec::new(),
+                memory: media_memory(groups, &rank.host),
+            });
+        }
+
+        let mut holders = 0_u64;
+        for position in 0..group.ranks.len() {
+            if served_phases(pipeline, group, position)?.contains(&Phase::Denoise) {
+                holders += 1;
+            }
+        }
+        let row = if holders > 0 { sizing.row } else { 0 };
+        let row = row.next_multiple_of(UNIT_BYTES).max(1);
+        let name = format!("slots {} {}", session_engine(launch), id.0);
+        slot_regions.push(region_index(&regions)?);
+        regions.push(Region {
+            space: name.clone(),
+            name,
+            tier: Medium::Device,
+            unit_bytes: row * holders.max(1),
+            part_bytes: row,
+            reserved: 1,
+            units: slots,
+            limit: slots + 1,
+            segments: Vec::new(),
+            memory: String::new(),
+        });
+    }
+
+    let mut classes: Vec<Class> = Vec::with_capacity(pipeline.products.len() + 1);
+    for kind in 0..pipeline.products.len() {
+        let stated = (kind == conditioning)
+            .then_some(conditioning_digests)
+            .zip(encoders_region);
+        classes.push(Class {
+            units: 0,
+            host: stated.map(|(_, region)| (region, 0)),
+            tensors: stated.map_or([0; 32], |((tensors, _), _)| tensors),
+            encoding: stated.map_or([0; 32], |((_, encoding), _)| encoding),
+        });
+    }
+    classes.push(Class {
+        units: 0,
+        host: latents_region.map(|region| (region, 0)),
+        tensors,
+        encoding,
+    });
+    let trajectory =
+        u8::try_from(classes.len() - 1).context("more classes than a session numbers")?;
+
+    let region_of = |(index, position): MediaRank| buffers[index][position];
+    let mut stated: Vec<Group> = Vec::with_capacity(listed.len());
+    for (&(id, index), slot_region) in listed.iter().zip(&slot_regions) {
+        let group = &groups[index];
+        let host = |position: usize| group.ranks[position].host.clone();
+        let mut encoder = None;
+        for at in 0..group.ranks.len() {
+            if served_phases(pipeline, group, at)?.contains(&Phase::TextEncode) {
+                encoder = Some(at);
+                break;
+            }
+        }
+
+        let first = encoder.unwrap_or(0);
+        if first >= group.ranks.len() {
+            bail!("worker group {} holds no rank", group.id);
+        }
+
+        let mut per_class: Vec<Vec<u8>> = Vec::with_capacity(classes.len());
+        let mut receives: Vec<Vec<u8>> = Vec::with_capacity(classes.len());
+        for (lies, received) in &places[index] {
+            per_class.push(lies.iter().copied().map(region_of).collect());
+            receives.push(received.iter().copied().map(region_of).collect());
+        }
+        per_class.push(Vec::new());
+        receives.push(Vec::new());
+
+        let mut parts: Vec<Vec<(String, u32)>> = vec![Vec::new(); classes.len()];
+        if encoders_region.is_some() {
+            parts[conditioning].extend(encoder.map(|at| (host(at), 0)));
+        }
+        if latents_region.is_some() {
+            for position in 0..group.ranks.len() {
+                let part = (host(position), 0);
+                let denoises = served_phases(pipeline, group, position)?.contains(&Phase::Denoise);
+                if denoises && !parts[usize::from(trajectory)].contains(&part) {
+                    parts[usize::from(trajectory)].push(part);
+                }
+            }
+        }
+
+        stated.push(Group {
+            id,
+            memory: media_memory(groups, &host(first)),
+            slots: *slot_region,
+            regions: per_class,
+            receives,
+            parts,
+        });
+    }
+
+    Ok(Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: launch.epoch,
+        trial: false,
+        regions,
+        classes,
+        trajectory,
+        groups: stated,
+        schedulers,
+    })
+}
+
+/// The graph and scratch pools of every rank of `ranks` on `device`, paired with the bytes of
+/// their process-owned writable tables (matching `WeightBinding::device_pools`).
+fn pools_on(ranks: &[LoadedRank], device: DeviceId) -> Result<(Vec<Arc<Mutex<GraphPool>>>, u64)> {
+    let mut pools = Vec::new();
+    let mut unattributed: u64 = 0;
+    for rank in ranks {
+        if rank.device()? != device {
+            continue;
+        }
+        if let Some(pool) = &rank.pool {
+            pools.push(Arc::clone(pool));
+        }
+        if let Some(store) = &rank.store {
+            unattributed = unattributed.saturating_add(store.table_bytes());
+        }
+    }
+    Ok((pools, unattributed))
+}
+
+/// Keeps, once the media ranks of `ranks` are warm, the request slots of each of their groups
+/// whose storages fit beside its ranks' warm processes, and gives the storages of the rest back.
+pub(crate) fn keep_warm_slots(ranks: &mut [LoadedRank]) -> Result<()> {
+    let mut groups: Vec<String> = Vec::new();
+    for rank in ranks.iter() {
+        let group = rank.model_runner.group();
+        if rank.video().is_ok() && rank.pool.is_some() && !groups.iter().any(|held| held == group) {
+            groups.push(group.to_owned());
+        }
+    }
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let nvml = platform::Nvml::init().context("opening NVML")?;
+
+    for group in groups {
+        let members: Vec<usize> = ranks
+            .iter()
+            .enumerate()
+            .filter(|(_, rank)| rank.model_runner.group() == group)
+            .map(|(index, _)| index)
+            .collect();
+
+        let mut kept = u32::MAX;
+        let mut slots = 0;
+        for &index in &members {
+            let rank = &ranks[index];
+            let (Some(client), Some(_)) = (&rank.client, &rank.pool) else {
+                continue;
+            };
+            let device = rank.device()?;
+            let memory = rank
+                .video()?
+                .media
+                .as_ref()
+                .context("a warm media rank holds its media memory")?;
+            let (pools, unattributed) = pools_on(ranks, device)?;
+            let process = binding::measure(&nvml, device, &pools, unattributed)?;
+            let (quota, _) = client.usage(device)?;
+            let over = division::excess(&quota, client.epoch(), process)?;
+
+            slots = memory.held_slots();
+            let slot = memory.slot_bytes();
+            let given = match (over, slot) {
+                (0, _) => 0,
+                (_, 0) => u64::from(slots),
+                (over, slot) => over.div_ceil(slot),
+            };
+            let fits = u64::from(slots).saturating_sub(given);
+            if fits == 0 {
+                bail!(
+                    "rank {}'s warm process of {process} bytes leaves its GPU's quota no request \
+                     slot: the quota's reservations with it pass its limit by {over} bytes, and \
+                     one slot's storages take {slot}",
+                    rank.model_runner.rank()
+                );
+            }
+            tracing::info!(
+                rank = rank.model_runner.rank(),
+                group = %group,
+                process,
+                over,
+                slot,
+                slots,
+                fits,
+                "the warm media rank's quota holds its request slots beside its process"
+            );
+            kept = kept.min(u32::try_from(fits).unwrap_or(u32::MAX));
+        }
+        if kept >= slots {
+            continue;
+        }
+
+        for &index in &members {
+            let rank = &mut ranks[index];
+            if let (Some(pool), Some(memory)) = (&rank.pool, &rank.video()?.media) {
+                let client = rank.client.as_deref();
+                let released = memory.give_back(&mut *service::lock(pool), client, kept)?;
+                tracing::info!(
+                    rank = rank.model_runner.rank(),
+                    kept,
+                    released,
+                    "the warm media rank gave back the storages of the slots it does not keep"
+                );
+            }
+            reslot(rank, kept)?;
+        }
+    }
+    Ok(())
+}
+
+/// The regions of the session `layout` of a media deployment that its schedulers resize to the
+/// request slots a group keeps once warm ([`keep_warm_slots`]).
+pub(crate) fn kept_regions(
+    launch: &EngineArgs,
+    ranks: &[LoadedRank],
+    layout: &Open,
+    stated: &[(GroupId, Capacity)],
+) -> Result<Vec<(usize, u32)>> {
+    if !ranks.iter().any(|rank| rank.video().is_ok()) {
+        return Ok(Vec::new());
+    }
+    let config = &launch.engine_config;
+    let groups = &config.parallel.worker_groups;
+    let (numbers, _) = group_numbers(groups, config.parallel.data_parallel_size.get())?;
+    let firsts = WorkerGroupConfig::first_ranks(groups);
+    let (sizer, sizing) = sizing(ranks)?;
+    let pipeline = sizer.pipeline()?;
+    let request_units = request_units(pipeline, sizing);
+    let places = product_ranks(pipeline, groups, config.parallel.data_parallel_size.get())?;
+    let region_of = |name: &str| -> Result<usize> {
+        layout
+            .regions
+            .iter()
+            .position(|region| region.name == name)
+            .with_context(|| format!("the session states no region {name}"))
+    };
+
+    let mut kept = Vec::new();
+    for (id, capacity) in stated {
+        let Some(session) = layout.groups.iter().find(|group| group.id == *id) else {
+            continue;
+        };
+        let slot_region = usize::from(session.slots);
+        let held = layout
+            .regions
+            .get(slot_region)
+            .map_or(0, |region| region.units);
+        if capacity.slots >= held {
+            continue;
+        }
+        let index = numbers
+            .iter()
+            .position(|number| number == id)
+            .with_context(|| format!("the deployment numbers no group {}", id.0))?;
+        let group = &groups[index];
+
+        kept.push((slot_region, capacity.slots));
+        for position in 0..group.ranks.len() {
+            let name = products_region(session_engine(launch), firsts[index] + position);
+            let held = held_kinds(&places, (index, position));
+            let per_slot = slot_units(&request_units, &held, sizing.granularity);
+            kept.push((region_of(&name)?, buffer_units(per_slot, capacity.slots)?));
+        }
+    }
+    Ok(kept)
+}
+
 /// The host region of encoder outputs of `units` units whose class's tensors `tensors` digests
 /// (`storage::runtime::Class::tensors`): the deployment's on the host, its unit one part of
 /// `crate::memory::encoders::PAGE_BYTES`, since an output lies whole in one rank's memory and
@@ -530,4 +960,22 @@ pub(super) fn session_engine(launch: &EngineArgs) -> u64 {
         .world
         .as_ref()
         .map_or(launch.engine, |world| world.scheduler)
+}
+
+/// The name of the product buffer of the deployment's rank `rank` in the engine of launch
+/// `generation` ([`session_engine`]).
+pub(super) fn products_region(generation: u64, rank: usize) -> String {
+    format!("products {generation} {rank}")
+}
+
+/// The index in the session `layout` of the product buffer of `rank`, a media rank.
+pub(super) fn product_buffer(layout: &Open, rank: &LoadedRank) -> Result<u8> {
+    let runner = &rank.model_runner;
+    let name = products_region(runner.session_engine(), runner.rank() as usize);
+    let index = layout
+        .regions
+        .iter()
+        .position(|region| region.name == name)
+        .with_context(|| format!("the session states no region {name}"))?;
+    u8::try_from(index).context("more regions than a session numbers")
 }

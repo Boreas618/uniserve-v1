@@ -252,7 +252,9 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     measured.epoch = 3;
     let mut others = loaded(&measured);
     {
-        let Loaded::Text(text) = &mut others[0].loaded;
+        let Loaded::Text(text) = &mut others[0].loaded else {
+            panic!("expected a text rank");
+        };
         text.units = 2 * units;
         text.first = 2 * units;
     }
@@ -293,7 +295,9 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
 
 /// The text rank of `ranks`, the one rank of a text start, to set what its division decided.
 fn text_rank(ranks: &mut [LoadedRank]) -> &mut TextRank {
-    let Loaded::Text(text) = &mut ranks[0].loaded;
+    let Loaded::Text(text) = &mut ranks[0].loaded else {
+        panic!("expected a text rank");
+    };
     text
 }
 

@@ -947,7 +947,7 @@ impl Node {
                 Box::pin(async move {
                     let Some(client) = bridge_leader
                         .any_client()
-                        .filter(|candidate| candidate.is_serving())
+                        .filter(|candidate| candidate.is_alive())
                     else {
                         return crate::connections::ByteDecision::NeedMore;
                     };
@@ -1079,8 +1079,34 @@ impl Node {
                     };
 
                     let mut active_client = client;
-                    let (mut slot_coords, mut reply) =
-                        run_once(Arc::clone(&active_client), bytes).await;
+                    let mut status_changes = bridge_leader.status_changes();
+                    let watched_client = Arc::clone(&active_client);
+                    let watched_leader = Arc::clone(&bridge_leader);
+                    let wait_replacement = async move {
+                        loop {
+                            if let Some(replacement) = watched_leader
+                                .any_client()
+                                .filter(|c| c.is_alive() && !Arc::ptr_eq(c, &watched_client))
+                            {
+                                return replacement;
+                            }
+                            status_changes.changed().await;
+                        }
+                    };
+                    let (mut slot_coords, mut reply) = tokio::select! {
+                        res = run_once(Arc::clone(&active_client), bytes) => res,
+                        replacement = wait_replacement => {
+                            let Some(retry_bytes) = conns_opt
+                                .as_ref()
+                                .map(|conns| conns.unread_bytes(conn_id))
+                                .filter(|buf| !buf.is_empty())
+                            else {
+                                return crate::connections::ByteDecision::NeedMore;
+                            };
+                            active_client = replacement;
+                            run_once(Arc::clone(&active_client), retry_bytes).await
+                        }
+                    };
 
                     // If the engine died or switched mid-call and a replacement is already live,
                     // re-read the still-uncommitted bytes from `ConnectionManager` and retry once
@@ -1088,7 +1114,7 @@ impl Node {
                     if let Ok(Err(_)) = &reply
                         && let Some(replacement) = bridge_leader
                             .any_client()
-                            .filter(|c| c.is_serving() && !Arc::ptr_eq(c, &active_client))
+                            .filter(|c| c.is_alive() && !Arc::ptr_eq(c, &active_client))
                         && let Some(retry_bytes) = conns_opt
                             .as_ref()
                             .map(|conns| conns.unread_bytes(conn_id))
@@ -1234,10 +1260,10 @@ impl Node {
                         }
                         Err(error) => {
                             warn!(%error, conn_id, "engine HandleBytes failed");
-                            let engine_lost = !client.is_serving()
+                            let engine_lost = !client.is_alive()
                                 || !bridge_leader
                                     .any_client()
-                                    .filter(|current| current.is_serving())
+                                    .filter(|current| current.is_alive())
                                     .is_some_and(|current| Arc::ptr_eq(&current, &client));
                             if engine_lost {
                                 crate::connections::ByteDecision::NeedMore
@@ -1286,15 +1312,15 @@ impl Node {
             let weak_leader = Arc::downgrade(&leader);
             let weak_connections = Arc::downgrade(&self.connections);
             let token = token.clone();
-            let serving_clients = |l: &Leader| -> Vec<std::sync::Weak<crate::engine::client::EngineClient>> {
+            let live_clients = |l: &Leader| -> Vec<std::sync::Weak<crate::engine::client::EngineClient>> {
                 l.replicas()
                     .into_iter()
                     .filter_map(|replica| replica.client())
-                    .filter(|client| client.is_serving())
+                    .filter(|client| client.is_alive())
                     .map(|client| Arc::downgrade(&client))
                     .collect()
             };
-            let mut previous = serving_clients(&leader);
+            let mut previous = live_clients(&leader);
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1306,7 +1332,7 @@ impl Node {
                     else {
                         break;
                     };
-                    let current = serving_clients(&leader);
+                    let current = live_clients(&leader);
                     let had_serving = !previous.is_empty();
                     let has_new_serving = current
                         .iter()
@@ -2160,12 +2186,14 @@ impl VideoJobs {
         cancel
     }
 
-    fn update_progress(&self, id: &str, phase: String, completed_steps: u32) {
+    fn update_progress(&self, id: &str, phase: String, completed_steps: Option<u32>) {
         let mut entries = service::lock(&self.entries);
         if let Some(entry) = entries.get_mut(id) {
             entry.job.status = VideoJobStatus::InProgress;
             entry.job.phase = Some(phase);
-            entry.job.completed_steps = completed_steps;
+            if let Some(steps) = completed_steps {
+                entry.job.completed_steps = steps;
+            }
         }
     }
 
@@ -2562,6 +2590,68 @@ async fn stream_media_response(
     }
 }
 
+/// Phase name recorded from scheduling until the engine reports the first pipeline phase.
+const SCHEDULED_PHASE: &str = "scheduled";
+
+/// Times one video generation's wall clock and per-phase durations from runtime events.
+///
+/// Scheduling opens [`SCHEDULED_PHASE`]; each subsequent `MediaProgress` phase opens a new
+/// segment. `finish` closes the final segment and returns `(inference_time_s, stage_durations)`
+/// whose values tile `inference_time_s`.
+#[derive(Default)]
+struct StageClock {
+    scheduled: Option<Instant>,
+    phases: Vec<(String, Instant)>,
+}
+
+impl StageClock {
+    /// Records one event and returns `(phase, completed_steps)` for job-status updates.
+    ///
+    /// A re-scheduled migrated request preserves its previously recorded completed steps by
+    /// returning `None` for `completed_steps`.
+    fn observe<'a>(&mut self, event: &'a proto::request::Event) -> Option<(&'a str, Option<u32>)> {
+        let now = Instant::now();
+        match event {
+            proto::request::Event::Scheduled { .. } => {
+                if self.scheduled.is_none() {
+                    self.scheduled = Some(now);
+                    self.phases.push((SCHEDULED_PHASE.to_owned(), now));
+                    Some((SCHEDULED_PHASE, Some(0)))
+                } else {
+                    Some((SCHEDULED_PHASE, None))
+                }
+            }
+            proto::request::Event::MediaProgress {
+                phase,
+                completed_steps,
+            } => {
+                if self.scheduled.is_some()
+                    && self
+                        .phases
+                        .last()
+                        .is_some_and(|(current, _)| current != phase)
+                {
+                    self.phases.push((phase.clone(), now));
+                }
+                Some((phase.as_str(), Some(*completed_steps)))
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(&self) -> Option<(f64, BTreeMap<String, f64>)> {
+        let scheduled = self.scheduled?;
+        let end = Instant::now();
+        let mut stage_durations = BTreeMap::new();
+        for (index, (phase, start)) in self.phases.iter().enumerate() {
+            let stop = self.phases.get(index + 1).map_or(end, |(_, next)| *next);
+            *stage_durations.entry(phase.clone()).or_insert(0.0) +=
+                stop.duration_since(*start).as_secs_f64();
+        }
+        Some((end.duration_since(scheduled).as_secs_f64(), stage_durations))
+    }
+}
+
 async fn drive_background_video_job(
     job_id: String,
     cancel: CancellationToken,
@@ -2571,7 +2661,12 @@ async fn drive_background_video_job(
 ) {
     use proto::request::{Event, FinishReason, RejectionKind};
 
-    let mut events = match leader.submit_routed(request, None, None).await {
+    let submitted = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        res = leader.submit_routed(request, None, None) => res,
+    };
+    let mut events = match submitted {
         Ok((events, _)) => events,
         Err(error) => {
             video_jobs.fail(&job_id, 503, "server_overloaded", error.to_string());
@@ -2581,9 +2676,7 @@ async fn drive_background_video_job(
     };
 
     let started = Instant::now();
-    let mut stage_started = started;
-    let mut current_phase: Option<String> = None;
-    let mut stage_durations: BTreeMap<String, f64> = BTreeMap::new();
+    let mut clock = StageClock::default();
     let mut artifact: Option<(String, Arc<dyn proto::request::ArtifactMedia>)> = None;
 
     loop {
@@ -2598,28 +2691,18 @@ async fn drive_background_video_job(
         let Some(ev) = next else {
             break;
         };
+        if let Some((phase, completed_steps)) = clock.observe(&ev) {
+            video_jobs.update_progress(&job_id, phase.to_owned(), completed_steps);
+            continue;
+        }
         match ev {
-            Event::MediaProgress {
-                phase,
-                completed_steps,
-            } => {
-                if current_phase.as_deref() != Some(phase.as_str()) {
-                    if let Some(prev) = current_phase.replace(phase.clone()) {
-                        *stage_durations.entry(prev).or_insert(0.0) +=
-                            stage_started.elapsed().as_secs_f64();
-                    }
-                    stage_started = Instant::now();
-                }
-                video_jobs.update_progress(&job_id, phase, completed_steps);
-            }
             Event::Artifact(ev) => {
                 artifact = Some((ev.content_type, ev.media));
             }
             Event::Finished { reason, .. } => {
-                if let Some(prev) = current_phase.take() {
-                    *stage_durations.entry(prev).or_insert(0.0) +=
-                        stage_started.elapsed().as_secs_f64();
-                }
+                let (elapsed_s, stage_durations) = clock
+                    .finish()
+                    .unwrap_or_else(|| (started.elapsed().as_secs_f64(), BTreeMap::new()));
                 if reason == FinishReason::Error {
                     video_jobs.fail(
                         &job_id,
@@ -2633,7 +2716,7 @@ async fn drive_background_video_job(
                         &job_id,
                         content_type,
                         media,
-                        started.elapsed().as_secs_f64(),
+                        elapsed_s,
                         stage_durations,
                     );
                     crate::observation::record::REQUESTS.record_completed(false);
@@ -2692,27 +2775,38 @@ async fn drive_sync_video_request(
     use proto::request::{Event, FinishReason, RejectionKind};
 
     conns.wait_commit_after(conn_id, commit_seq).await;
+    if !conns.is_live(conn_id) {
+        return;
+    }
     let deadline = request_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let submit_fut = leader.submit_routed(request, None, None);
     let submitted = match deadline {
-        Some(dl) => match tokio::time::timeout_at(dl, submit_fut).await {
-            Ok(res) => res,
-            Err(_) => {
-                let response = http_error_response(
-                    504,
-                    "Gateway Timeout",
-                    "request_timeout",
-                    "Video request timed out before response head was sent",
-                    None,
-                    true,
-                );
-                conns.send_response_current(conn_id, response);
-                conns.close_connection(conn_id);
-                crate::observation::record::REQUESTS.record_completed(true);
-                return;
-            }
+        Some(dl) => tokio::select! {
+            biased;
+            () = conns.wait_closed(conn_id) => return,
+            res = tokio::time::timeout_at(dl, submit_fut) => match res {
+                Ok(res) => res,
+                Err(_) => {
+                    let response = http_error_response(
+                        504,
+                        "Gateway Timeout",
+                        "request_timeout",
+                        "Video request timed out before response head was sent",
+                        None,
+                        true,
+                    );
+                    conns.send_response_current(conn_id, response);
+                    conns.close_connection(conn_id);
+                    crate::observation::record::REQUESTS.record_completed(true);
+                    return;
+                }
+            },
         },
-        None => submit_fut.await,
+        None => tokio::select! {
+            biased;
+            () = conns.wait_closed(conn_id) => return,
+            res = submit_fut => res,
+        },
     };
 
     let mut events = match submitted {
@@ -2738,9 +2832,7 @@ async fn drive_sync_video_request(
     };
 
     let started = Instant::now();
-    let mut stage_started = started;
-    let mut current_phase: Option<String> = None;
-    let mut stage_durations: BTreeMap<String, f64> = BTreeMap::new();
+    let mut clock = StageClock::default();
     let mut artifact: Option<(String, Arc<dyn proto::request::ArtifactMedia>)> = None;
 
     loop {
@@ -2749,51 +2841,57 @@ async fn drive_sync_video_request(
             return;
         }
         let next = match deadline {
-            Some(dl) => match tokio::time::timeout_at(dl, events.recv()).await {
-                Ok(ev) => ev,
-                Err(_) => {
+            Some(dl) => tokio::select! {
+                biased;
+                () = conns.wait_closed(conn_id) => {
                     events.cancel();
-                    let response = http_error_response(
-                        504,
-                        "Gateway Timeout",
-                        "request_timeout",
-                        "Video request timed out before completion",
-                        None,
-                        true,
-                    );
-                    conns.send_response_current(conn_id, response);
-                    conns.close_connection(conn_id);
-                    crate::observation::record::REQUESTS.record_completed(true);
                     return;
                 }
+                res = tokio::time::timeout_at(dl, events.recv()) => match res {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        events.cancel();
+                        let response = http_error_response(
+                            504,
+                            "Gateway Timeout",
+                            "request_timeout",
+                            "Video request timed out before completion",
+                            None,
+                            true,
+                        );
+                        conns.send_response_current(conn_id, response);
+                        conns.close_connection(conn_id);
+                        crate::observation::record::REQUESTS.record_completed(true);
+                        return;
+                    }
+                },
             },
-            None => events.recv().await,
+            None => tokio::select! {
+                biased;
+                () = conns.wait_closed(conn_id) => {
+                    events.cancel();
+                    return;
+                }
+                ev = events.recv() => ev,
+            },
         };
         let Some(ev) = next else {
             break;
         };
+        if clock.observe(&ev).is_some() {
+            continue;
+        }
         match ev {
-            Event::MediaProgress { phase, .. } => {
-                if current_phase.as_deref() != Some(phase.as_str()) {
-                    if let Some(prev) = current_phase.replace(phase) {
-                        *stage_durations.entry(prev).or_insert(0.0) +=
-                            stage_started.elapsed().as_secs_f64();
-                    }
-                    stage_started = Instant::now();
-                }
-            }
             Event::Artifact(ev) => {
                 artifact = Some((ev.content_type, ev.media));
             }
             Event::Finished { reason, .. } => {
-                if let Some(prev) = current_phase.take() {
-                    *stage_durations.entry(prev).or_insert(0.0) +=
-                        stage_started.elapsed().as_secs_f64();
-                }
                 if reason != FinishReason::Error
                     && let Some((content_type, media)) = artifact.take()
                 {
-                    let elapsed_s = started.elapsed().as_secs_f64();
+                    let (elapsed_s, stage_durations) = clock
+                        .finish()
+                        .unwrap_or_else(|| (started.elapsed().as_secs_f64(), BTreeMap::new()));
                     let stage_hdr = if stage_durations.is_empty() {
                         String::new()
                     } else {

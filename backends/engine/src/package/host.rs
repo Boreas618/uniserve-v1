@@ -10,6 +10,7 @@
 
 mod files;
 mod launch;
+mod projection;
 mod shape;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Weak};
 
 use nn::family::ExpertOrder;
 use nn::functional::{self as f, Activation, StateAxes};
-use nn::quantization::{Nvfp4Share, Nvfp4Stack, Scheme, StackShare, WeightOnlyStack};
+use nn::quantization::{Declaration, Nvfp4Share, Nvfp4Stack, Scheme, StackShare, WeightOnlyStack};
 use nn::weights::{PartBlock, WeightLayout, WeightSource};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use ops::moe::ExpertExchange as ExchangeOp;
@@ -29,10 +30,19 @@ use uniserve::abi;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
 
 use crate::memory::pool::Blocks;
+use crate::package::video_api::Lend;
 use crate::runner::model::StateViews;
 
 pub(crate) use files::Files;
+pub(super) use projection::{Projection, Share};
 pub(crate) use shape::ShapeHost;
+
+/// The inputs, lent context handles, and request records prepared for one video pipeline call.
+pub(crate) type VideoCallInputs = (
+    [u32; 5],
+    Vec<(String, u32, u32)>,
+    Vec<uniserve::request::Request>,
+);
 
 /// Looks up a [`Slot`] payload stored in `handles` under `"Tensor"`.
 pub(super) fn slot_ref(handles: &Handles<ObjectEntry>, handle: Handle) -> Option<&Slot> {
@@ -201,6 +211,12 @@ fn visit_step_tensors_borrows(
                 if *bias != 0 {
                     record(*bias, Access::Read)?;
                 }
+                record(*out, Access::Write)?;
+            }
+        }
+        "cast" => {
+            if let [x, _, out] = args {
+                record(*x, Access::Read)?;
                 record(*out, Access::Write)?;
             }
         }
@@ -518,17 +534,55 @@ pub(super) fn exchange_fused(
     )
 }
 
+/// What a package's deferred checkpoint read names ([`Slot::Stored`]).
+#[derive(Clone, Debug)]
+pub(super) enum StoredRead {
+    /// A whole tensor, by name.
+    Whole(String),
+    /// The part `split` of axis `axis` of a tensor.
+    Shard(String, u32, Split),
+    /// The selected entries of tensors, concatenated along their first axis.
+    Select(Vec<uniserve::base::Part>),
+}
+
+impl StoredRead {
+    /// Cache key for this read in [`TensorHost::opened`] and [`TensorHost::extents`], with
+    /// optional converted target dtype `pinned`.
+    pub(super) fn key(&self, pinned: Option<DType>) -> String {
+        let base = match self {
+            Self::Whole(name) => name.clone(),
+            Self::Shard(name, axis, split) => opened_key(name, *axis, *split),
+            Self::Select(parts) => selected_key(parts),
+        };
+        match pinned {
+            Some(dtype) => format!("{base} as {dtype:?}"),
+            None => base,
+        }
+    }
+}
+
 /// What a handle of a [`TensorHost`] names: a bound tensor, a declared temporary whose storage
-/// is allocated on first write, or an encoded expert weight stack.
+/// is allocated on first write, a deferred checkpoint read materialized on cast or at the end
+/// of `Model::open`, or an encoded expert/projection weight.
 #[derive(Clone, Debug)]
 pub(super) enum Slot {
     Declared { shape: Vec<usize>, dtype: DType },
     Bound(Tensor),
+    /// A checkpoint tensor read during `Model::open` that has not yet been loaded onto the
+    /// device: a cast of it loads the target dtype directly into retained storage without
+    /// loading the unconverted dtype or allocating a process-private writable table; surviving
+    /// uncast handles materialize before `Model::open` ends.
+    Stored {
+        shape: Vec<usize>,
+        dtype: DType,
+        read: StoredRead,
+    },
     Packed {
         stack: Box<Nvfp4Stack>,
         fused: Option<Box<FusedTables>>,
     },
     WeightOnly(Box<WeightOnlyStack>),
+    Projection(Projection),
 }
 
 /// The view of field `name` (at `index`) in `layer` of the overwritten contexts.
@@ -602,7 +656,9 @@ pub(super) struct Read {
     pub(super) tensors: HashMap<String, Tensor>,
     pub(super) stacks: HashMap<String, Nvfp4Stack>,
     pub(super) weight_only: HashMap<String, WeightOnlyStack>,
+    pub(super) projections: HashMap<String, Projection>,
     pub(super) holds: HashMap<String, bool>,
+    pub(super) extents: HashMap<String, (Vec<usize>, DType)>,
 }
 
 /// Joined step key for a per-expert stack.
@@ -710,10 +766,15 @@ pub(crate) struct TensorHost {
     opened: HashMap<String, Tensor>,
     opened_stacks: HashMap<String, Nvfp4Stack>,
     opened_weight_only: HashMap<String, WeightOnlyStack>,
+    opened_projections: HashMap<String, Projection>,
+    declarations: BTreeMap<String, Declaration>,
     holds: HashMap<String, bool>,
+    extents: HashMap<String, (Vec<usize>, DType)>,
     opening: bool,
     open_tensors: u32,
     open_tensor_handles: HashMap<u32, String>,
+    stored_handles: HashMap<Handle, u64>,
+    next_stored_seq: u64,
     launched: u64,
     batch: Option<*const TokenBatch>,
     pages: Option<(u32, *const Blocks)>,
@@ -750,10 +811,15 @@ impl TensorHost {
             opened: HashMap::new(),
             opened_stacks: HashMap::new(),
             opened_weight_only: HashMap::new(),
+            opened_projections: HashMap::new(),
+            declarations: BTreeMap::new(),
             holds: HashMap::new(),
+            extents: HashMap::new(),
             opening: false,
             open_tensors: 0,
             open_tensor_handles: HashMap::new(),
+            stored_handles: HashMap::new(),
+            next_stored_seq: 0,
             launched: 0,
             batch: None,
             pages: None,
@@ -789,6 +855,18 @@ impl TensorHost {
         self
     }
 
+    /// Binds the rank's place in each pipeline component's group.
+    pub(crate) fn components(mut self, components: BTreeMap<String, DeviceMesh>) -> Self {
+        self.components = Some(components);
+        self
+    }
+
+    /// Binds per-component quantization declarations used to load encoded projections.
+    pub(crate) fn declaring(mut self, declarations: BTreeMap<String, Declaration>) -> Self {
+        self.declarations = declarations;
+        self
+    }
+
     /// Lends `loader` for `Model::open`.
     ///
     /// # Safety
@@ -809,7 +887,9 @@ impl TensorHost {
             opened: read.tensors,
             opened_stacks: read.stacks,
             opened_weight_only: read.weight_only,
+            opened_projections: read.projections,
             holds: read.holds,
+            extents: read.extents,
             opening: true,
             ..Self::new(files)
         }
@@ -820,8 +900,93 @@ impl TensorHost {
             tensors: std::mem::take(&mut self.opened),
             stacks: std::mem::take(&mut self.opened_stacks),
             weight_only: std::mem::take(&mut self.opened_weight_only),
+            projections: std::mem::take(&mut self.opened_projections),
             holds: std::mem::take(&mut self.holds),
+            extents: std::mem::take(&mut self.extents),
         }
+    }
+
+    /// Loads `name` as an encoded [`Projection`] when its component's (or checkpoint's)
+    /// quantization declaration specifies a non-dense scheme; returns `Ok(None)` for dense weights.
+    pub(super) fn projection(
+        &mut self,
+        name: &str,
+        share: Share,
+        pinned: Option<DType>,
+    ) -> Result<Option<Projection>, String> {
+        let key = format!("projection {name} {share:?} {pinned:?}");
+        if let Some(projection) = self.opened_projections.get(&key) {
+            return Ok(Some(projection.clone()));
+        }
+        if self.loader.is_none() && self.opening {
+            return Ok(None);
+        }
+        let Some(module) = name.strip_suffix(".weight") else {
+            return Ok(None);
+        };
+
+        let loader = self.loader()?;
+        let checkpoint = loader.checkpoint();
+        let component = name
+            .split_once('.')
+            .filter(|(component, _)| self.declarations.contains_key(*component));
+        let (stage, reader, module) = match component {
+            Some((component, weight)) => {
+                let stage = checkpoint
+                    .stage(component)
+                    .map_err(|_| format!("the checkpoint holds no component `{component}`"))?;
+                let mut reader = loader
+                    .reborrow(stage)
+                    .map_err(|error| format!("reading `{name}`: {error}"))?;
+                reader
+                    .declare(&self.declarations[component])
+                    .map_err(|error| format!("declaring `{component}`: {error}"))?;
+                let module = weight.strip_suffix(".weight").unwrap_or(weight);
+                (stage, reader, module)
+            }
+            None => {
+                let reader = loader
+                    .reborrow(checkpoint)
+                    .map_err(|error| format!("reading `{name}`: {error}"))?;
+                (checkpoint, reader, module)
+            }
+        };
+        let weight = format!("{module}.weight");
+        let scheme = reader.scheme(&weight);
+        if scheme == Scheme::Dense {
+            return Ok(None);
+        }
+
+        let stored = stage
+            .tensor(&weight)
+            .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+        let &[outputs, columns] = stored.shape.dims() else {
+            return Err(format!(
+                "`{name}` is a projection's weight, not {:?}",
+                stored.shape
+            ));
+        };
+        let inputs = match scheme {
+            Scheme::Nvfp4 | Scheme::Nvfp4WeightOnly => 2 * columns,
+            _ => columns,
+        };
+        let dense_fallback = stage
+            .stored_types()
+            .into_iter()
+            .map(|(dtype, _)| dtype)
+            .find(|dtype| matches!(dtype, DType::BF16 | DType::F16))
+            .unwrap_or(DType::BF16);
+        let projection = Projection::load(
+            name,
+            share,
+            (inputs as u64, outputs as u64),
+            scheme,
+            files::pin(reader.root(), pinned).pp(module),
+            pinned,
+            dense_fallback,
+        )?;
+        self.opened_projections.insert(key, projection.clone());
+        Ok(Some(projection))
     }
 
     pub(super) fn opened(
@@ -923,6 +1088,7 @@ impl TensorHost {
                 }
             }
         }
+        self.stored_handles.clear();
         self.loader = None;
         self.opening = false;
         self.batch = None;
@@ -1025,11 +1191,96 @@ impl TensorHost {
             Some(Slot::Declared { .. }) => Err(format!(
                 "tensor {handle} is read before any kernel wrote it"
             )),
+            Some(Slot::Stored { .. }) => Err(format!(
+                "tensor {handle} is a deferred checkpoint read that has not been materialized"
+            )),
             Some(Slot::Packed { .. } | Slot::WeightOnly(_)) => Err(format!(
                 "tensor {handle} is an encoded expert stack and cannot be read as a dense tensor"
             )),
+            Some(Slot::Projection(_)) => Err(format!(
+                "tensor {handle} is an encoded projection weight and cannot be read as a dense tensor"
+            )),
             None => Err(format!("no tensor is named {handle}")),
         }
+    }
+
+    /// Loads `read` through the weight loader (or cached `opened` map), converted to `pinned`
+    /// when stated, and reshapes to `shape` when the handle recorded a deferred reshape.
+    pub(super) fn load_stored(
+        &mut self,
+        read: &StoredRead,
+        shape: &[usize],
+        pinned: Option<DType>,
+    ) -> Result<Tensor, String> {
+        let key = read.key(pinned);
+        let tensor = self.opened(key, |loader| match read {
+            StoredRead::Whole(name) => files::read_tensor(loader, name, pinned),
+            StoredRead::Shard(name, axis, split) => {
+                files::read_shard(loader, name, (*axis, *split), pinned)
+            }
+            StoredRead::Select(parts) => files::read_select(loader, parts, pinned),
+        })?;
+        if tensor.dims() != shape {
+            tensor
+                .reshape(Shape::from(shape.to_vec()))
+                .map_err(|error| format!("reshaping loaded tensor to {shape:?}: {error}"))
+        } else {
+            Ok(tensor)
+        }
+    }
+
+    /// Returns the bound `Tensor` for `handle`, materializing a deferred [`Slot::Stored`] read
+    /// in place on demand.
+    pub(super) fn resolve_tensor(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<Tensor, String> {
+        if let Some(Slot::Stored { shape, read, .. }) = slot_ref(handles, handle).cloned() {
+            let tensor = self.load_stored(&read, &shape, None)?;
+            self.stored_handles.remove(&handle);
+            handles
+                .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(tensor.clone()))))
+                .map_err(|fault| fault.to_string())?;
+            return Ok(tensor);
+        }
+        self.tensor(handles, handle).cloned()
+    }
+
+    /// Records a newly adopted or derived [`Slot::Stored`] handle in deterministic creation order.
+    pub(super) fn track_stored(&mut self, handle: Handle) {
+        let seq = self.next_stored_seq;
+        self.next_stored_seq += 1;
+        self.stored_handles.insert(handle, seq);
+    }
+
+    /// Removes `handle` from deferred stored tracking when released.
+    pub(super) fn release_stored(&mut self, handle: Handle) {
+        self.stored_handles.remove(&handle);
+    }
+
+    /// Materializes every surviving uncast [`Slot::Stored`] handle in exact creation order
+    /// before `Model::open`'s weight loader lending ends. Handles already dropped after a cast
+    /// are no longer tracked and are never loaded.
+    pub(crate) fn materialize_stored(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+    ) -> Result<(), String> {
+        let mut pending: Vec<(u64, Handle)> = self
+            .stored_handles
+            .drain()
+            .map(|(handle, seq)| (seq, handle))
+            .collect();
+        pending.sort_unstable_by_key(|(seq, _)| *seq);
+        for (_, handle) in pending {
+            if let Some(Slot::Stored { shape, read, .. }) = slot_ref(handles, handle).cloned() {
+                let tensor = self.load_stored(&read, &shape, None)?;
+                handles
+                    .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(tensor))))
+                    .map_err(|fault| fault.to_string())?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn storage(
@@ -1098,13 +1349,62 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         handle: u32,
     ) -> Result<Tensor, String> {
+        self.stored_handles.remove(&handle);
         match take_slot(handles, handle)? {
             Slot::Bound(tensor) => Ok(tensor),
+            Slot::Stored { shape, read, .. } => self.load_stored(&read, &shape, None),
             Slot::Declared { .. } => Err(format!("output {handle} was never written")),
             Slot::Packed { .. } | Slot::WeightOnly(_) => {
                 Err(format!("output {handle} is an encoded expert stack"))
             }
+            Slot::Projection(_) => Err(format!("output {handle} is an encoded projection")),
         }
+    }
+
+    /// Configures collective axes and lends inputs (read-only), named contexts (`past` read-only,
+    /// `present` writable), and optional request fields for one video pipeline function call.
+    pub(crate) fn prepare_video_call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axes: &[Axis],
+        context_names: &[&str; 4],
+        lend: Lend<'_>,
+    ) -> VideoCallInputs {
+        self.launched = 0;
+        self.axes = Some(axes.to_vec());
+        let inputs = lend.inputs.map(|tensor| {
+            tensor.map_or(0, |tensor| self.lend(handles, tensor.clone(), Access::Read))
+        });
+        let contexts = [lend.text, lend.conditioning, lend.video, lend.audio];
+        let lent = context_names
+            .iter()
+            .zip(contexts)
+            .map(|(name, (past, present))| {
+                let past = past.map_or(0, |tensor| {
+                    self.lend(handles, tensor.clone(), Access::Read)
+                });
+                let present = present.map_or(0, |tensor| {
+                    self.lend(handles, tensor.clone(), Access::Write)
+                });
+                ((*name).to_owned(), past, present)
+            })
+            .collect();
+        let requests = match lend.record {
+            Some(fields) => {
+                self.requests = vec![Record {
+                    extra: fields.extra.clone().into_iter().collect(),
+                    generated: u64::from(fields.generated),
+                    pending: u64::from(fields.pending),
+                    ..Record::default()
+                }];
+                vec![uniserve::request::Request::new(
+                    uniserve::request::RequestId(0),
+                    None,
+                )]
+            }
+            None => Vec::new(),
+        };
+        (inputs, lent, requests)
     }
 
     pub(crate) fn replace(&mut self, serving: Option<&Arc<dyn Replaced>>) {
@@ -1678,5 +1978,223 @@ mod tests {
             Split::WHOLE,
         );
         assert!(refused.is_err());
+    }
+
+    /// Casting a deferred checkpoint weight during `open` loads the converted dtype directly
+    /// through the weight store (without loading the unconverted dtype or allocating a writable
+    /// table), including across a `reshape`, while surviving uncast reads materialize on open end.
+    #[test]
+    fn deferred_checkpoint_cast_loads_converted_dtype_without_writable_tables() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        use nn::{Checkpoint, RetainedWeights, Shape, WeightKey, WeightLoader};
+        use safetensors::tensor::{Dtype as SafeDtype, TensorView};
+        use uniserve::abi;
+
+        #[derive(Default)]
+        struct RecordingStore {
+            published: Mutex<Vec<(String, DType, Vec<usize>)>>,
+            writable: Mutex<Vec<String>>,
+        }
+
+        impl RetainedWeights for RecordingStore {
+            fn retained(&self, _key: &WeightKey, _shape: &Shape) -> nn::Result<Option<Tensor>> {
+                Ok(None)
+            }
+
+            fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+                self.published.lock().unwrap().push((
+                    key.tensors.join(","),
+                    key.dtype,
+                    shape.dims().to_vec(),
+                ));
+                let tensor = match key.dtype {
+                    DType::F32 => {
+                        let vals: Vec<f32> = bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(f32::from_le_bytes)
+                            .collect();
+                        Tensor::from_vec(vals, shape.clone(), &Device::Cpu)?
+                    }
+                    DType::F16 => {
+                        let vals: Vec<half::f16> = bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(half::f16::from_le_bytes)
+                            .collect();
+                        Tensor::from_vec(vals, shape.clone(), &Device::Cpu)?
+                    }
+                    other => panic!("unexpected dtype {other:?}"),
+                };
+                Ok(tensor)
+            }
+
+            fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+                self.writable
+                    .lock()
+                    .unwrap()
+                    .push(key.tensors.join(","));
+                Ok(Tensor::zeros(shape.clone(), key.dtype, &Device::Cpu)?)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let f32_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let keep_bytes: Vec<u8> = [5.0f32, 6.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let tensors = BTreeMap::from([
+            (
+                "cast.weight".to_owned(),
+                TensorView::new(SafeDtype::F32, vec![2, 2], &f32_bytes).unwrap(),
+            ),
+            (
+                "reshaped.weight".to_owned(),
+                TensorView::new(SafeDtype::F32, vec![2, 2, 1], &f32_bytes).unwrap(),
+            ),
+            (
+                "keep.weight".to_owned(),
+                TensorView::new(SafeDtype::F32, vec![2], &keep_bytes).unwrap(),
+            ),
+        ]);
+        let shard = dir.path().join("model.safetensors");
+        safetensors::serialize_to_file(&tensors, None, &shard).unwrap();
+
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let store = Arc::new(RecordingStore::default());
+        let loader = WeightLoader::new(&checkpoint, store.as_ref(), None);
+        let mut host = TensorHost::new(Files::at(dir.path().to_path_buf()));
+        let mut handles = Handles::new();
+
+        // SAFETY: `loader` outlives all calls before `end_lending`.
+        unsafe { host.lend_loader(&loader) };
+
+        let cast_src = host
+            .checkpoint_tensor(&mut handles, "cast.weight", 0, Split::WHOLE)
+            .unwrap();
+        let cast_out = host
+            .tensor_temporary(&mut handles, &[2, 2], abi::dtype_code(uniserve::tensor::DType::F16))
+            .unwrap();
+        let handled = host
+            .step_tensors(
+                &mut handles,
+                "cast",
+                &[
+                    u64::from(cast_src),
+                    u64::from(abi::dtype_code(uniserve::tensor::DType::F16)),
+                    u64::from(cast_out),
+                ],
+            )
+            .unwrap();
+        assert_eq!(handled, vec![1]);
+        host.release_stored(cast_src);
+        handles.release(cast_src);
+
+        let reshaped_raw = host
+            .checkpoint_tensor(&mut handles, "reshaped.weight", 0, Split::WHOLE)
+            .unwrap();
+        let reshaped = host
+            .tensor_reshape(&mut handles, reshaped_raw, &[2, 2])
+            .unwrap();
+        host.release_stored(reshaped_raw);
+        handles.release(reshaped_raw);
+        let reshaped_out = host
+            .tensor_temporary(&mut handles, &[2, 2], abi::dtype_code(uniserve::tensor::DType::F16))
+            .unwrap();
+        let handled = host
+            .step_tensors(
+                &mut handles,
+                "cast",
+                &[
+                    u64::from(reshaped),
+                    u64::from(abi::dtype_code(uniserve::tensor::DType::F16)),
+                    u64::from(reshaped_out),
+                ],
+            )
+            .unwrap();
+        assert_eq!(handled, vec![1]);
+        host.release_stored(reshaped);
+        handles.release(reshaped);
+
+        let keep = host
+            .checkpoint_tensor(&mut handles, "keep.weight", 0, Split::WHOLE)
+            .unwrap();
+
+        host.materialize_stored(&mut handles).unwrap();
+        host.end_lending(&mut handles);
+
+        assert_eq!(host.tensor(&handles, cast_out).unwrap().dtype(), DType::F16);
+        assert_eq!(host.tensor(&handles, reshaped_out).unwrap().dims(), [2, 2]);
+        assert_eq!(host.tensor(&handles, reshaped_out).unwrap().dtype(), DType::F16);
+        assert_eq!(host.tensor(&handles, keep).unwrap().dtype(), DType::F32);
+
+        // Zero process-private writable tables allocated, and only converted F16 weights
+        // (never unused F32 source copies) were published for the cast tensors.
+        assert!(store.writable.lock().unwrap().is_empty());
+        let published = store.published.lock().unwrap().clone();
+        assert_eq!(
+            published,
+            vec![
+                ("cast.weight".to_owned(), DType::F16, vec![2, 2]),
+                ("reshaped.weight".to_owned(), DType::F16, vec![2, 2, 1]),
+                ("keep.weight".to_owned(), DType::F32, vec![2]),
+            ]
+        );
+
+        // Reopen without a loader replays cast and uncast reads from cached extents + opened map.
+        let mut reopened = TensorHost::reopened(
+            Files::at(PathBuf::from("/nonexistent")),
+            host.take_opened(),
+        );
+        let mut reopen_handles = Handles::new();
+        let r_src = reopened
+            .checkpoint_tensor(&mut reopen_handles, "cast.weight", 0, Split::WHOLE)
+            .unwrap();
+        let r_out = reopened
+            .tensor_temporary(
+                &mut reopen_handles,
+                &[2, 2],
+                abi::dtype_code(uniserve::tensor::DType::F16),
+            )
+            .unwrap();
+        assert_eq!(
+            reopened
+                .step_tensors(
+                    &mut reopen_handles,
+                    "cast",
+                    &[
+                        u64::from(r_src),
+                        u64::from(abi::dtype_code(uniserve::tensor::DType::F16)),
+                        u64::from(r_out),
+                    ],
+                )
+                .unwrap(),
+            vec![1]
+        );
+        reopened.release_stored(r_src);
+        reopen_handles.release(r_src);
+        let r_keep = reopened
+            .checkpoint_tensor(&mut reopen_handles, "keep.weight", 0, Split::WHOLE)
+            .unwrap();
+        reopened.materialize_stored(&mut reopen_handles).unwrap();
+        reopened.end_lending(&mut reopen_handles);
+        assert_eq!(
+            reopened.tensor(&reopen_handles, r_out).unwrap().dtype(),
+            DType::F16
+        );
+        assert_eq!(
+            reopened.tensor(&reopen_handles, r_keep).unwrap().dtype(),
+            DType::F32
+        );
     }
 }

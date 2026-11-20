@@ -12,20 +12,17 @@
 //! dropping the open connection or losing buffered bytes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use base64::Engine as _;
-use proto::request::{
-    DiffusionRequest, DiffusionSamplingParams, Request as EngineRequest, RequestId, Trajectory,
-    wire,
-};
+use proto::request::{Request as EngineRequest, wire};
 use registry::{Access, Budget, Error as RegistryError, Module, Objects, Registry};
 use serde::{Deserialize, Serialize};
 use uniserve::handler::{Completion, Failure, Job, JobStatus, Messages, Output};
 use uniserve::objects::{HandlerHostObject, ObservationObject};
 use uniserve::request::{Action, Request};
+
+use crate::process::video::{self, VideoEngine};
 
 /// Interface name of byte-stream protocol handlers.
 const INTERFACE: &str = "Handler";
@@ -45,8 +42,8 @@ const PROCESSOR_PARSE: u32 = 1;
 /// HTTP/1.1 wire bytes returned by `HandleBytes`.
 pub(crate) const VIDEO_DISPATCH_MAGIC: &[u8] = b"\0UNISERVE_VIDEO_OP\0";
 
-/// Monotonic generator for video job IDs and default seeds.
-static VIDEO_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Optional checkpoint-bound video processor shared lock-free with [`HandlerHost`].
+type VideoEngineSlot = Option<Result<Arc<VideoEngine>, String>>;
 
 /// Shared metadata served to wasm `Handler` packages via `HandlerHostObject` and
 /// `ObservationObject`.
@@ -60,22 +57,26 @@ pub struct HandlerContext {
 
 /// Lock-free snapshot container shared between [`HandlerHost`] and its wasm host objects.
 #[derive(Clone)]
-struct SharedContext(Arc<ArcSwap<HandlerContext>>);
+struct SharedContext {
+    context: Arc<ArcSwap<HandlerContext>>,
+    video: Arc<ArcSwap<VideoEngineSlot>>,
+}
 
 impl HandlerHostObject for SharedContext {
     fn models(&self) -> Vec<String> {
-        self.0.load().models.clone()
+        self.context.load().models.clone()
     }
 
     fn capabilities(&self) -> Vec<u8> {
-        let ctx = self.0.load();
-        effective_capabilities_bytes(&ctx.capabilities)
+        let ctx = self.context.load();
+        let video = self.video.load();
+        effective_capabilities_bytes(&ctx.capabilities, video.as_ref().as_ref())
     }
 }
 
 impl ObservationObject for SharedContext {
     fn stats_snapshot(&self, names: &[String]) -> uniserve::Result<Vec<u8>> {
-        let ctx = self.0.load();
+        let ctx = self.context.load();
         if ctx.stats_json.is_empty() {
             return Ok(b"[]".to_vec());
         }
@@ -91,7 +92,7 @@ impl ObservationObject for SharedContext {
         after_id: u64,
         limit: u32,
     ) -> uniserve::Result<Vec<u8>> {
-        let ctx = self.0.load();
+        let ctx = self.context.load();
         if ctx.events_json.is_empty() {
             return Ok(b"[]".to_vec());
         }
@@ -169,7 +170,10 @@ enum VideoDispatch {
 ///   responds with 404 on chat deployments.
 /// - When `video_bridge.serves_video == true`, populates `"video"` from the denoiser description
 ///   (if present) or serving config alongside `"video_jobs"`.
-fn effective_capabilities_bytes(raw: &[u8]) -> Vec<u8> {
+fn effective_capabilities_bytes(
+    raw: &[u8],
+    video: Option<&Result<Arc<VideoEngine>, String>>,
+) -> Vec<u8> {
     if raw.is_empty() {
         return Vec::new();
     }
@@ -189,50 +193,32 @@ fn effective_capabilities_bytes(raw: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     if !obj.contains_key("video") {
-        obj.insert("video".to_owned(), build_video_capabilities(&bridge));
+        let video_caps = match video {
+            Some(Ok(engine)) => engine.capabilities(),
+            _ => build_video_capabilities(&bridge),
+        };
+        obj.insert("video".to_owned(), video_caps);
     }
     serde_json::to_vec(&doc).unwrap_or_default()
 }
 
-fn build_video_capabilities(bridge: &VideoBridgeContext) -> serde_json::Value {
-    let denoiser = bridge
+fn decode_bridge_denoiser(bridge: &VideoBridgeContext) -> Option<processing::minimax_h3::DenoiserInfo> {
+    bridge
         .video_denoiser_b64
         .as_deref()
         .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-        .and_then(|bytes| processing::minimax_h3::DenoiserInfo::decode(&bytes).ok());
+        .and_then(|bytes| processing::minimax_h3::DenoiserInfo::decode(&bytes).ok())
+}
 
-    let sizes: Vec<String> = if let Some(info) = &denoiser {
-        info.resolutions
-            .iter()
-            .map(|r| format!("{}x{}", r.resolution.width, r.resolution.height))
-            .collect()
-    } else if !bridge.sizes.is_empty() {
-        bridge.sizes.clone()
-    } else {
-        vec!["1344x768".to_owned(), "768x1344".to_owned()]
-    };
-    let tasks: Vec<&str> = match &denoiser {
-        Some(info) => info.tasks.iter().map(|t| t.as_str()).collect(),
-        None => vec!["t2va"],
-    };
-    let max_seconds = bridge
-        .max_seconds
-        .unwrap_or(processing::minimax_h3::MAX_SECONDS);
-    let fps = bridge.fps.unwrap_or(processing::minimax_h3::FPS);
-    let denoise_steps = denoiser
-        .as_ref()
-        .map(processing::minimax_h3::DenoiserInfo::denoise_steps)
-        .or(bridge.denoise_steps)
-        .unwrap_or(8);
-
-    serde_json::json!({
-        "tasks": tasks,
-        "sizes": sizes,
-        "fps": fps,
-        "min_seconds": processing::minimax_h3::MIN_SECONDS,
-        "max_seconds": max_seconds,
-        "num_inference_steps": denoise_steps,
-    })
+fn build_video_capabilities(bridge: &VideoBridgeContext) -> serde_json::Value {
+    let denoiser = decode_bridge_denoiser(bridge);
+    video::fallback_capabilities(
+        denoiser.as_ref(),
+        &bridge.sizes,
+        bridge.max_seconds,
+        bridge.fps,
+        bridge.denoise_steps,
+    )
 }
 
 fn extract_video_bridge(raw: &[u8]) -> Option<VideoBridgeContext> {
@@ -663,6 +649,7 @@ fn extract_http_path(bytes: &[u8]) -> Option<&str> {
 pub struct HandlerHost {
     registry: Registry,
     context: Arc<ArcSwap<HandlerContext>>,
+    video: Arc<ArcSwap<VideoEngineSlot>>,
     key: String,
     has_root_deployment_override: bool,
     unregistered: usize,
@@ -681,20 +668,20 @@ impl HandlerHost {
         context: HandlerContext,
     ) -> registry::Result<Self> {
         let shared = Arc::new(ArcSwap::from_pointee(context));
+        let video = Arc::new(ArcSwap::from_pointee(None));
+        let host_obj = SharedContext {
+            context: Arc::clone(&shared),
+            video: Arc::clone(&video),
+        };
         let mut objects = Objects::new();
-        objects.register_service::<dyn HandlerHostObject>(
-            Box::new(SharedContext(Arc::clone(&shared))),
-            Access::Read,
-        );
-        objects.register_service::<dyn ObservationObject>(
-            Box::new(SharedContext(Arc::clone(&shared))),
-            Access::Read,
-        );
+        objects.register_service::<dyn HandlerHostObject>(Box::new(host_obj.clone()), Access::Read);
+        objects.register_service::<dyn ObservationObject>(Box::new(host_obj), Access::Read);
         let registry = Registry::with_builtins(module, objects, Budget::MODEL)?;
         let has_root_deployment_override = registry.resolves_in_deployment(INTERFACE, "/");
         Ok(Self {
             registry,
             context: shared,
+            video,
             key: key.into(),
             has_root_deployment_override,
             unregistered: 0,
@@ -705,6 +692,12 @@ impl HandlerHost {
     /// without acquiring any lock on the host-object read path.
     pub fn set_context(&self, context: HandlerContext) {
         self.context.store(Arc::new(context));
+    }
+
+    /// Updates the checkpoint-bound video request processor visible to `/v1/videos*` and
+    /// `/v1/capabilities`.
+    pub(crate) fn set_video_engine(&self, video: VideoEngineSlot) {
+        self.video.store(Arc::new(video));
     }
 
     /// Number of times a faulting deployment handler or processor was unregistered back to
@@ -1258,7 +1251,30 @@ impl HandlerHost {
                 })
             }
             Some(Action::Video { content_type, body }) => {
-                match lower_video_request(content_type, body, bridge) {
+                let video_slot = self.video.load();
+                let lowered = match video_slot.as_ref() {
+                    Some(Ok(engine)) => engine.lower_request(content_type, body, &bridge.model),
+                    Some(Err(err)) => Err(Failure {
+                        status: 500,
+                        code: "server_error".to_owned(),
+                        message: format!("video request processor failed to initialize: {err}"),
+                        param: None,
+                    }),
+                    None => {
+                        let denoiser = decode_bridge_denoiser(bridge);
+                        video::lower_video_request_fallback(
+                            content_type,
+                            body,
+                            denoiser.as_ref(),
+                            &bridge.sizes,
+                            bridge.max_seconds,
+                            bridge.fps,
+                            bridge.denoise_steps,
+                            &bridge.model,
+                        )
+                    }
+                };
+                match lowered {
                     Ok((job, diffusion)) => {
                         let accepted_req = request.clone().accepted();
                         let queued_response = if request.is_background() {
@@ -1392,310 +1408,10 @@ impl HandlerHost {
     }
 }
 
-/// Parses a JSON or `multipart/form-data` `/v1/videos*` body, validates its parameters against
-/// the deployment's video configuration/denoiser rules, and lowers it to a [`DiffusionRequest`]
-/// plus its initial OpenAI [`Job`] record.
-fn lower_video_request(
-    content_type: &str,
-    body: &[u8],
-    bridge: &VideoBridgeContext,
-) -> Result<(Job, DiffusionRequest), Failure> {
-    let invalid = |param: Option<&str>, message: String| Failure {
-        status: 400,
-        code: "invalid_request_error".to_owned(),
-        message,
-        param: param.map(str::to_owned),
-    };
-
-    let doc: serde_json::Value = if content_type
-        .to_ascii_lowercase()
-        .starts_with("multipart/form-data")
-    {
-        parse_multipart_video_form(content_type, body)
-            .map_err(|msg| invalid(None, msg))?
-    } else {
-        serde_json::from_slice(body)
-            .map_err(|err| invalid(None, format!("invalid JSON video request body: {err}")))?
-    };
-    let obj = doc
-        .as_object()
-        .ok_or_else(|| invalid(None, "video request body must be a JSON object".to_owned()))?;
-
-    let prompt = obj
-        .get("prompt")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| invalid(Some("prompt"), "prompt must be a non-empty string".to_owned()))?;
-
-    if obj.get("negative_prompt").is_some_and(|v| !v.is_null()) {
-        return Err(invalid(
-            Some("negative_prompt"),
-            "negative_prompt is not supported on this distilled schedule".to_owned(),
-        ));
-    }
-    if obj.get("guidance_scale").is_some_and(|v| !v.is_null()) {
-        return Err(invalid(
-            Some("guidance_scale"),
-            "guidance_scale is not supported on this distilled schedule".to_owned(),
-        ));
-    }
-
-    let denoiser = bridge
-        .video_denoiser_b64
-        .as_deref()
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-        .and_then(|bytes| processing::minimax_h3::DenoiserInfo::decode(&bytes).ok());
-
-    let served_sizes: Vec<(u32, u32)> = if let Some(info) = &denoiser {
-        info.resolutions
-            .iter()
-            .map(|r| (r.resolution.width, r.resolution.height))
-            .collect()
-    } else {
-        bridge
-            .sizes
-            .iter()
-            .filter_map(|s| parse_size_str(s))
-            .collect()
-    };
-
-    let (width, height) = match obj.get("size").and_then(serde_json::Value::as_str) {
-        Some(raw_size) => {
-            let parsed = parse_size_str(raw_size).ok_or_else(|| {
-                invalid(
-                    Some("size"),
-                    format!("size must be WxH positive integers, got {raw_size:?}"),
-                )
-            })?;
-            if !served_sizes.is_empty() && !served_sizes.contains(&parsed) {
-                let allowed: Vec<String> = served_sizes
-                    .iter()
-                    .map(|(w, h)| format!("{w}x{h}"))
-                    .collect();
-                return Err(invalid(
-                    Some("size"),
-                    format!(
-                        "{raw_size} is not served; this deployment serves {}",
-                        allowed.join(", ")
-                    ),
-                ));
-            }
-            parsed
-        }
-        None => served_sizes.first().copied().unwrap_or((1344, 768)),
-    };
-
-    let default_fps = bridge.fps.unwrap_or(processing::minimax_h3::FPS);
-    let fps = match obj.get("fps").and_then(json_as_u32) {
-        Some(value) if value != default_fps => {
-            return Err(invalid(
-                Some("fps"),
-                format!("this deployment generates {default_fps} frames per second"),
-            ));
-        }
-        Some(value) => value,
-        None => default_fps,
-    };
-
-    let max_seconds = bridge
-        .max_seconds
-        .unwrap_or(processing::minimax_h3::MAX_SECONDS);
-    let total_steps = denoiser
-        .as_ref()
-        .map(processing::minimax_h3::DenoiserInfo::denoise_steps)
-        .or(bridge.denoise_steps)
-        .unwrap_or(8);
-
-    if let Some(steps) = obj.get("num_inference_steps").and_then(json_as_u32)
-        && steps != total_steps
-    {
-        return Err(invalid(
-            Some("num_inference_steps"),
-            format!("this deployment's schedule runs {total_steps} denoiser evaluations"),
-        ));
-    }
-
-    let num_frames = if let Some(frames) = obj.get("num_frames").and_then(json_as_u32) {
-        if !processing::minimax_h3::FRAMES.is_legal(frames) {
-            return Err(invalid(
-                Some("num_frames"),
-                format!("{frames} is not a legal frame count (must satisfy 17n + 5 >= 22)"),
-            ));
-        }
-        let max_frames =
-            processing::minimax_h3::FRAMES.align_up(processing::requested_frames(max_seconds, fps));
-        if frames > max_frames {
-            return Err(invalid(
-                Some("num_frames"),
-                format!("num_frames {frames} exceeds maximum {max_frames} for {max_seconds}s"),
-            ));
-        }
-        frames
-    } else {
-        let seconds = obj
-            .get("seconds")
-            .and_then(json_as_f64)
-            .unwrap_or_else(|| processing::minimax_h3::MIN_SECONDS.min(max_seconds));
-        if !seconds.is_finite() || seconds <= 0.0 || seconds > max_seconds {
-            return Err(invalid(
-                Some("seconds"),
-                format!("seconds must be positive and at most {max_seconds}, got {seconds}"),
-            ));
-        }
-        processing::minimax_h3::FRAMES.align_up(processing::requested_frames(seconds, fps))
-    };
-
-    let seed = obj
-        .get("seed")
-        .and_then(json_as_u64)
-        .unwrap_or_else(next_video_seed);
-    let prompt_token_ids: Vec<u32> = prompt
-        .bytes()
-        .map(|byte| u32::from(byte).saturating_add(1))
-        .collect();
-    let conditioning = proto::video::Conditions {
-        conditions: Vec::new(),
-        prompt_tokens: u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX),
-        vision_spans: Vec::new(),
-    }
-    .encode();
-    let video_units = processing::minimax_h3::FRAMES.units(num_frames).max(1);
-
-    let diffusion = DiffusionRequest {
-        request_id: RequestId(0),
-        trace: 0,
-        prompt_token_ids,
-        conditioning,
-        conditions: Vec::new(),
-        media: Vec::new(),
-        priority: 0,
-        sampling: DiffusionSamplingParams {
-            num_frames,
-            video_units,
-            seed,
-            width,
-            height,
-            condition_rows: 0,
-        },
-        trajectory: Trajectory::default(),
-        encoder_inputs: None,
-    };
-    diffusion
-        .validate()
-        .map_err(|err| invalid(None, err.to_string()))?;
-
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let seq = VIDEO_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let model = obj
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .filter(|m| !m.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| bridge.model.clone());
-    let job = Job {
-        id: format!("video_{now_secs}_{seq:04x}"),
-        model,
-        created_at: now_secs,
-        completed_at: None,
-        expires_at: None,
-        seconds: format!("{:.2}", f64::from(num_frames) / f64::from(fps)),
-        num_frames,
-        fps,
-        size: format!("{width}x{height}"),
-        status: JobStatus::Queued,
-        phase: Some("queued".to_owned()),
-        completed_steps: 0,
-        total_steps,
-        inference_time_s: None,
-        stage_durations: None,
-        error: None,
-    };
-    Ok((job, diffusion))
-}
-
-fn parse_size_str(raw: &str) -> Option<(u32, u32)> {
-    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
-    let width: u32 = w.trim().parse().ok()?;
-    let height: u32 = h.trim().parse().ok()?;
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-fn json_as_u32(val: &serde_json::Value) -> Option<u32> {
-    val.as_u64()
-        .and_then(|v| u32::try_from(v).ok())
-        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
-}
-
-fn json_as_u64(val: &serde_json::Value) -> Option<u64> {
-    val.as_u64()
-        .or_else(|| val.as_i64().and_then(|v| u64::try_from(v).ok()))
-        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-}
-
-fn json_as_f64(val: &serde_json::Value) -> Option<f64> {
-    val.as_f64()
-        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-}
-
-fn next_video_seed() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let seq = VIDEO_COUNTER.fetch_add(1, Ordering::Relaxed);
-    nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
-fn parse_multipart_video_form(
-    content_type: &str,
-    body: &[u8],
-) -> Result<serde_json::Value, String> {
-    let boundary = content_type
-        .split(';')
-        .skip(1)
-        .find_map(|param| {
-            let (k, v) = param.trim().split_once('=')?;
-            k.trim()
-                .eq_ignore_ascii_case("boundary")
-                .then(|| v.trim().trim_matches('"'))
-        })
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| "multipart/form-data request is missing boundary".to_owned())?;
-
-    let delimiter = format!("--{boundary}");
-    let text = std::str::from_utf8(body)
-        .map_err(|err| format!("multipart/form-data body is not UTF-8: {err}"))?;
-    let mut map = serde_json::Map::new();
-    for part in text.split(&delimiter).skip(1) {
-        let part = part.strip_prefix("\r\n").unwrap_or(part);
-        if part.starts_with("--") || part.is_empty() {
-            continue;
-        }
-        let Some((headers, value)) = part.split_once("\r\n\r\n") else {
-            continue;
-        };
-        let value = value.strip_suffix("\r\n").unwrap_or(value);
-        let name = headers.split("\r\n").find_map(|line| {
-            let (hname, hval) = line.split_once(':')?;
-            if !hname.trim().eq_ignore_ascii_case("content-disposition") {
-                return None;
-            }
-            hval.split(';').find_map(|item| {
-                let (k, v) = item.trim().split_once('=')?;
-                (k.trim() == "name").then(|| v.trim().trim_matches('"').to_owned())
-            })
-        });
-        if let Some(name) = name {
-            map.insert(name, serde_json::Value::String(value.to_owned()));
-        }
-    }
-    Ok(serde_json::Value::Object(map))
-}
-
 #[cfg(test)]
 mod tests {
+    use proto::request::{DiffusionRequest, DiffusionSamplingParams, RequestId, Trajectory};
+
     use super::*;
 
     #[test]
@@ -2255,15 +1971,17 @@ mod tests {
             .bytes()
             .map(|byte| u32::from(byte) + 1)
             .collect();
+        let expected_conditions = proto::video::Conditions {
+            conditions: Vec::new(),
+            prompt_tokens: u32::try_from(expected_tokens.len()).unwrap(),
+            vision_spans: Vec::new(),
+        };
+        let expected_enc =
+            video::encoder_inputs(&expected_conditions, &expected_tokens, &[]).unwrap();
         let expected_wire = EngineRequest::Diffusion(Box::new(DiffusionRequest {
             request_id: RequestId(0),
             trace: 0,
-            conditioning: proto::video::Conditions {
-                conditions: Vec::new(),
-                prompt_tokens: u32::try_from(expected_tokens.len()).unwrap(),
-                vision_spans: Vec::new(),
-            }
-            .encode(),
+            conditioning: expected_conditions.encode(),
             prompt_token_ids: expected_tokens,
             conditions: Vec::new(),
             media: Vec::new(),
@@ -2277,7 +1995,7 @@ mod tests {
                 condition_rows: 0,
             },
             trajectory: Trajectory::default(),
-            encoder_inputs: None,
+            encoder_inputs: Some(Box::new(expected_enc)),
         }))
         .encode_wire();
         for (path, expect_bg) in [("/v1/videos", true), ("/v1/videos/sync", false)] {

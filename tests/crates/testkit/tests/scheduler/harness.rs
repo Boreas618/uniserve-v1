@@ -646,6 +646,7 @@ impl Deployment {
                 String::new()
             },
             call_window: 2,
+            ..Capacity::default()
         }
     }
 

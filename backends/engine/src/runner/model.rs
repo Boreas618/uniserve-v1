@@ -1,8 +1,4 @@
-//! Model context views and image processor sizing for `PackageModel`.
-//!
-//! All 7 legacy capability traits (`CausalLm`, `Drafter`, `TextModel`, `VideoFamily`,
-//! `VideoCheckpoint`, `VideoModel`, and modality `Model` enums) are deleted; every model
-//! architecture is served uniformly through [`crate::package::PackageModel`].
+//! Model context views, image processor sizing, and the text/video model enum.
 
 use std::sync::Arc;
 
@@ -10,8 +6,46 @@ use nn::{PatchFormat, PixelNorm, Result, Tensor};
 use processing::ImageProcessor;
 use tensor::DType;
 
-/// The single loaded model type served by execution (`crate::package::PackageModel`).
-pub type Model = Arc<crate::package::PackageModel>;
+/// A loaded model served by execution: a text model package or a video pipeline package.
+#[derive(Clone)]
+pub struct Model(ModelKind);
+
+#[derive(Clone)]
+enum ModelKind {
+    /// A causal language model package (`crate::package::PackageModel`).
+    Text(Arc<crate::package::PackageModel>),
+    /// A video generation pipeline package (`crate::package::video_api::VideoModel`).
+    Video(Arc<dyn crate::package::video_api::VideoModel>),
+}
+
+impl Model {
+    /// Wraps a loaded text model package.
+    pub(crate) fn from_text(model: Arc<crate::package::PackageModel>) -> Self {
+        Self(ModelKind::Text(model))
+    }
+
+    /// Wraps a loaded video generation pipeline package.
+    pub(crate) fn from_video(model: Arc<dyn crate::package::video_api::VideoModel>) -> Self {
+        Self(ModelKind::Video(model))
+    }
+
+    /// The underlying text model package, when this model is a text model.
+    pub(crate) fn text(&self) -> Option<&Arc<crate::package::PackageModel>> {
+        match &self.0 {
+            ModelKind::Text(model) => Some(model),
+            ModelKind::Video(_) => None,
+        }
+    }
+
+    /// The underlying video pipeline model, when this model is a video pipeline.
+    #[cfg_attr(not(test), allow(dead_code, reason = "symmetry accessor for video models"))]
+    pub(crate) fn video(&self) -> Option<&Arc<dyn crate::package::video_api::VideoModel>> {
+        match &self.0 {
+            ModelKind::Video(model) => Some(model),
+            ModelKind::Text(_) => None,
+        }
+    }
+}
 
 /// The fields of a model's overwritten contexts as a step is lent them, one entry per layer of
 /// every overwritten context (the first context's first), each the layer's fields as views of

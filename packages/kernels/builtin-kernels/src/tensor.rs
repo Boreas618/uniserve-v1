@@ -260,6 +260,14 @@ impl Kernel<Cast> for BuiltinCast {
         let target = dtype_of(a.dtype)?;
         let shape = a.x.shape();
         let mut out = Tensor::temporary(&shape, target);
+        let handled = base::device_step_tensors(
+            "cast",
+            &[a.x.handle() as u64, a.dtype as u64, out.handle() as u64],
+        )?;
+        if !handled.is_empty() {
+            *a.out = out;
+            return Ok(());
+        }
         let count = numel(&shape);
         if count > 0 {
             let input = a.x.dtype();

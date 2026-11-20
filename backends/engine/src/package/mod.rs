@@ -27,8 +27,12 @@
 mod c5_tests;
 mod compute;
 mod host;
+pub(crate) mod pipeline;
 #[cfg(test)]
 mod profile;
+mod rules;
+mod video;
+pub(crate) mod video_api;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -473,12 +477,19 @@ pub(crate) fn load_with_format(
                 .collect()
         })
         .unwrap_or_default();
+    // Materialize surviving uncast checkpoint weights before lending ends, then hold expert maps.
+    let materialized = if model.is_ok() {
+        lock(&tensor_host).materialize_stored(registry.objects_mut().handles_mut())
+    } else {
+        Ok(())
+    };
     // Each routed block's experts are held in the slots its order states, the checkpoint's order
     // when the deployment states none.
     let held = lock(&tensor_host).hold_experts(&experts);
     lock(&tensor_host).end_lending(registry.objects_mut().handles_mut());
     // Every tensor created during `open` is published read-only from here on.
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
+    materialized.map_err(refused)?;
     held.map_err(refused)?;
 
     let model = model.map_err(refused)?;
@@ -1087,8 +1098,14 @@ impl PackageModel {
             .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
             .map_err(refused);
         drop(open_guard);
+        let materialized = if model.is_ok() {
+            lock(&host).materialize_stored(registry.objects_mut().handles_mut())
+        } else {
+            Ok(())
+        };
         lock(&host).end_lending(registry.objects_mut().handles_mut());
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
+        materialized.map_err(refused)?;
         let model = model?;
         *loaded = LoadedState {
             registry,

@@ -4,8 +4,236 @@ use anyhow::{Context as _, Result, bail};
 use nn::Split;
 use nn::family::{Projection, SequenceSplit};
 use proto::config::{BlockConfig, HeadProjection, SequenceParallel, WorkerGroupConfig};
+use uniserve::video::Phase;
 
 use super::model::{Collective, ModelRunner, parallel_order};
+use crate::package::video_api::{
+    DenoiserSplit, GATHER_AXIS, LAYER_AXIS, TENSOR_AXIS, ULYSSES_AXIS,
+};
+
+impl ModelRunner {
+    /// The denoiser's partition and the text encoder's tensor split of this rank, as the
+    /// deployment page states them for the blocks of the checkpoint's pipeline that denoise and
+    /// that encode prompts: its own group's, at its position there.
+    pub(crate) fn video_split(&self) -> Result<(DenoiserSplit, Split)> {
+        let pipeline = self.pipeline()?;
+        let denoisers: Vec<&str> = pipeline
+            .serving(Phase::Denoise)
+            .map(|block| block.name.as_str())
+            .collect();
+        let text_encoder = pipeline
+            .serving(Phase::TextEncode)
+            .next()
+            .map(|block| block.name.as_str())
+            .context("the pipeline declares no block that encodes prompts")?;
+        video_split(
+            self.capability_groups(),
+            &self.group,
+            u32::try_from(self.position()?).context("a rank past what the protocol numbers")?,
+            Split::new(self.mapping.tensor_parallel, self.mapping.tensor_rank)?,
+            self.world_size,
+            &denoisers,
+            text_encoder,
+        )
+    }
+
+    /// The epoch's worker groups when they partition the model by capability, that is when some
+    /// group places a block other than the whole model ([`proto::config::DEFAULT_BLOCK`]).
+    pub(super) fn capability_groups(&self) -> Option<&[WorkerGroupConfig]> {
+        let groups = &self.engine_config().parallel.worker_groups;
+        groups
+            .iter()
+            .any(|group| {
+                group
+                    .blocks
+                    .keys()
+                    .any(|name| name != proto::config::DEFAULT_BLOCK)
+            })
+            .then_some(groups.as_slice())
+    }
+}
+
+/// This rank's place in the denoiser's partition and the text encoder's tensor split, as the
+/// deployment page states them.
+pub(super) fn video_split(
+    groups: Option<&[WorkerGroupConfig]>,
+    group: &str,
+    rank: u32,
+    tensor: Split,
+    world_size: usize,
+    denoisers: &[&str],
+    text_encoder: &str,
+) -> Result<(DenoiserSplit, Split)> {
+    let tensor_parallel = tensor.size() as usize;
+    let tensor_rank = tensor.rank() as usize;
+    let rank = usize::try_from(rank).context("a rank number the process addresses")?;
+    let split = |size: usize, rank: usize| -> Result<Split> {
+        Ok(Split::new(
+            u32::try_from(size).context("a split wider than the protocol addresses")?,
+            u32::try_from(rank).context("a split rank the protocol addresses")?,
+        )?)
+    };
+    let denoiser = denoisers.first().copied().unwrap_or_default();
+    let Some(groups) = groups else {
+        if world_size == 1 {
+            return Ok((DenoiserSplit::WHOLE, Split::WHOLE));
+        }
+        bail!(
+            "this deployment places the whole model on its groups and serves {world_size} ranks, so \
+             no sequence degree is stated for them: a deployment file that places the {denoiser:?} \
+             block states a rank's group and its split"
+        );
+    };
+    let named = groups.iter().find(|candidate| candidate.id.0 == group);
+    let placing: Vec<&WorkerGroupConfig> = groups
+        .iter()
+        .filter(|candidate| {
+            denoisers
+                .iter()
+                .any(|block| candidate.blocks.contains_key(*block))
+        })
+        .collect();
+    let placed = match (named, placing.as_slice()) {
+        (Some(named), _) => named,
+        (None, [only]) => *only,
+        (None, []) => {
+            bail!(
+                "the launch file states worker group {group:?} and the deployment page places \
+                 neither it nor a group that places {denoiser:?}: the page places {}",
+                groups
+                    .iter()
+                    .map(|group| format!("{:?}", group.id.0))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+        (None, many) => {
+            bail!(
+                "this rank serves worker group {group:?}, which the deployment does not place, \
+                 and {} groups place {denoiser:?} ({}): one partition needs one of them",
+                many.len(),
+                many.iter()
+                    .map(|group| format!("{:?}", group.id.0))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
+    let (tensor_parallel, tensor_rank) = match placed.blocks.get(text_encoder) {
+        Some(text) if text.tensor_parallel_size > 1 => {
+            let position = if text.ranks.is_empty() {
+                Some(rank)
+            } else {
+                text.ranks.iter().position(|member| *member == rank)
+            };
+            match position {
+                Some(position) => (text.tensor_parallel_size, position),
+                None => (1, 0),
+            }
+        }
+        _ => (tensor_parallel, tensor_rank),
+    };
+    let text = split(tensor_parallel, tensor_rank)?;
+
+    let network = placed
+        .blocks
+        .iter()
+        .find(|(name, _)| denoisers.contains(&name.as_str()));
+    let local = |block: &proto::config::BlockConfig| {
+        matches!(
+            block.sequence_parallel,
+            proto::config::SequenceParallel::Local
+        )
+    };
+    if let Some((other, _)) = placed
+        .blocks
+        .iter()
+        .find(|(name, block)| !local(block) && network.is_none_or(|(network, _)| network != *name))
+    {
+        bail!(
+            "worker group {group:?} states a sequence split on block {other:?}, and only the \
+             denoiser's block ({}) splits its sequence",
+            network.map_or(denoiser, |(name, _)| name.as_str())
+        );
+    }
+    let Some((name, block)) = network else {
+        return Ok((DenoiserSplit::WHOLE, text));
+    };
+
+    let place = if block.ranks.is_empty() {
+        Some(rank)
+    } else {
+        block.ranks.iter().position(|member| *member == rank)
+    };
+    let Some(place) = place else {
+        return Ok((DenoiserSplit::WHOLE, text));
+    };
+
+    let (degrees, strides) = denoiser_axes(block);
+    let [ulysses, gather, tensor, layers] = degrees;
+    let projection = match &block.sequence_parallel {
+        proto::config::SequenceParallel::Ulysses { projection, .. } => head_projection(*projection),
+        proto::config::SequenceParallel::Hybrid { .. } => Projection::Gather,
+        proto::config::SequenceParallel::Local
+        | proto::config::SequenceParallel::Allgather { .. } => Projection::Exchange,
+    };
+    let width = [ulysses, gather, tensor, layers]
+        .iter()
+        .try_fold(1_usize, |product, degree| product.checked_mul(*degree))
+        .filter(|width| *width > 0)
+        .context("the denoiser's degrees multiply past what a block numbers")?;
+    let members = if block.ranks.is_empty() {
+        placed.ranks.len()
+    } else {
+        block.ranks.len()
+    };
+    if members != width || place >= width {
+        bail!(
+            "block {name:?} of worker group {group:?} holds {members} ranks, and its degrees \
+             (Ulysses {ulysses}, all-gather {gather}, tensor {tensor}, layers {layers}) number \
+             {width}"
+        );
+    }
+
+    let coordinate = |axis: usize| (place / strides[axis]) % degrees[axis];
+    Ok((
+        DenoiserSplit {
+            ulysses: SequenceSplit {
+                split: split(ulysses, coordinate(ULYSSES_AXIS))?,
+                projection,
+            },
+            gather: split(gather, coordinate(GATHER_AXIS))?,
+            tensor: split(tensor, coordinate(TENSOR_AXIS))?,
+            layers: split(layers, coordinate(LAYER_AXIS))?,
+        },
+        text,
+    ))
+}
+
+/// A denoiser block's degree along each axis of its partition, in the order the denoiser
+/// addresses them (Ulysses, all-gather, tensor, layers), and the stride between consecutive
+/// coordinates of each.
+pub(super) fn denoiser_axes(block: &BlockConfig) -> ([usize; 4], [usize; 4]) {
+    let (ulysses, gather) = match block.sequence_parallel {
+        proto::config::SequenceParallel::Local => (1, 1),
+        proto::config::SequenceParallel::Ulysses { ulysses_degree, .. } => (ulysses_degree, 1),
+        proto::config::SequenceParallel::Allgather { allgather_degree } => (1, allgather_degree),
+        proto::config::SequenceParallel::Hybrid {
+            ulysses_degree,
+            allgather_degree,
+        } => (ulysses_degree, allgather_degree),
+    };
+    let tensor = block.tensor_parallel_size;
+
+    let degrees = [ulysses, gather, tensor, block.pipeline_parallel_size];
+    let strides = [
+        1,
+        ulysses.saturating_mul(tensor),
+        ulysses,
+        ulysses.saturating_mul(tensor).saturating_mul(gather),
+    ];
+    (degrees, strides)
+}
 
 /// The head projection a deployment states for a Ulysses split, as a model takes it.
 pub(super) fn head_projection(stated: HeadProjection) -> Projection {
@@ -207,7 +435,7 @@ impl ModelRunner {
     ///
     /// As [`Self::placed`] fails for this rank.
     pub(crate) fn parallel_groups(&self) -> Result<Option<Collective>> {
-        if self.union.is_some() {
+        if self.is_video() || self.union.is_some() {
             return Ok(None);
         }
         let groups = &self.engine_config().parallel.worker_groups;

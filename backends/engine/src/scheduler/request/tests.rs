@@ -89,6 +89,7 @@ fn group(id: u8, functions: &[&str], window: u32, chunk: u32) -> WorkerGroup {
         call_window: window,
         cache_groups: Vec::new(),
         seeds: Vec::new(),
+        ..Capacity::default()
     };
     let layout = runtime::Group {
         id: GroupId(id),

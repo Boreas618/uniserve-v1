@@ -550,6 +550,39 @@ impl MainProcess {
         }))
     }
 
+    /// Lazily binds and caches the checkpoint's [`super::video::VideoEngine`] once the engine has
+    /// started a video model and reported its denoiser description.
+    pub(super) fn video_engine(&mut self) -> Option<Result<Arc<super::video::VideoEngine>, String>> {
+        let denoiser = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.video.as_slice())
+            .filter(|bytes| !bytes.is_empty())?;
+        let model = &self.launch.engine_config.model;
+        let max_seconds = self
+            .launch
+            .engine_config
+            .video
+            .max_seconds
+            .unwrap_or(processing::minimax_h3::MAX_SECONDS);
+        let loaded = self.video.get_or_insert_with(|| {
+            match super::video::VideoEngine::load(
+                std::path::Path::new(&model.model),
+                denoiser,
+                max_seconds,
+                model.max_model_len,
+                &serde_json::Map::new(),
+            ) {
+                Ok(engine) => Ok(Arc::new(engine)),
+                Err(error) => {
+                    tracing::error!(%error, "binding video request processor failed");
+                    Err(error)
+                }
+            }
+        });
+        Some(loaded.clone())
+    }
+
     /// Ends one request before any scheduler took it, with the refusal that says why: the
     /// daemon learns of it no other way.
     pub(super) fn reject(&mut self, front: usize, id: u64, kind: RejectionKind, message: String) {

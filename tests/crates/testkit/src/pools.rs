@@ -205,5 +205,6 @@ pub fn capacity(launch: &EngineArgs, cache: &CacheLayout) -> Capacity {
         feature_bytes: 0,
         encoder_identity: String::new(),
         call_window: u32::try_from(window).unwrap_or(u32::MAX),
+        ..Capacity::default()
     }
 }

@@ -4,9 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
-use crate::batch::Capacity;
+use crate::batch::capacity::HostBlock;
+use crate::batch::{Capacity, Extent, Shape};
 use proto::config::{SchedulerConfig, WorkerGroupConfig, WorkerGroupRole};
+use proto::request::{ConditionExtent, DiffusionRequest};
 use storage::runtime::{self, GroupId};
+use uniserve::video::{Phase, Pipeline, ProductSpec};
 
 use super::types::{Error, ceilings};
 
@@ -123,6 +126,8 @@ pub(crate) struct WorkerGroup {
     pub capacity: Capacity,
     /// The group as the epoch's session with the buffer pool states it.
     pub layout: runtime::Group,
+    /// Per position of the group's ranks, the phases the blocks the deployment places there serve.
+    pub positions: Vec<Vec<Phase>>,
     /// Mutable stage occupancy, in-flight batch count, and placed request count.
     pub occupancy: Occupancy,
 }
@@ -134,10 +139,20 @@ impl WorkerGroup {
         capacity: Capacity,
         layout: runtime::Group,
     ) -> Result<Self, Error> {
+        let positions = match &capacity.pipeline {
+            Some(pipeline) => (0..config.ranks.len())
+                .map(|position| crate::batch::capacity::served_phases(pipeline, &config, position))
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map_err(|error| {
+                    Error::InvalidRequest(format!("worker group {}: {error:#}", config.id))
+                })?,
+            None => Vec::new(),
+        };
         Ok(Self {
             config,
             capacity,
             layout,
+            positions,
             occupancy: Occupancy::default(),
         })
     }
@@ -162,10 +177,138 @@ impl WorkerGroup {
         self.config.role == WorkerGroupRole::Model && self.capacity.serves(function)
     }
 
+    /// The stage whose occupancy a call of `function` counts in: a latent preparation opens the
+    /// request's trajectory in the denoiser it runs on, so it counts as the denoiser's.
+    pub(crate) fn stage<'a>(&self, function: &'a str) -> &'a str {
+        if function == "latent_prepare" && self.capacity.serves("denoise") {
+            "denoise"
+        } else {
+            function
+        }
+    }
+
     /// Counts a request placed on the group.
     pub(crate) fn join(&mut self) {
         self.occupancy.join();
     }
+}
+
+/// The media pipeline the groups serve parts of, as their ranks state it (`Capacity::pipeline`).
+/// `None` for a text deployment.
+pub(super) fn pipeline(groups: &[WorkerGroup]) -> Option<&Pipeline> {
+    groups
+        .iter()
+        .find_map(|group| group.capacity.pipeline.as_ref())
+}
+
+/// The products of the groups' pipeline, in the order of their classes; none for a text
+/// deployment.
+pub(super) fn products(groups: &[WorkerGroup]) -> &[ProductSpec] {
+    pipeline(groups).map_or(&[], |pipeline| pipeline.products.as_slice())
+}
+
+/// Whether every rank of `group` that runs calls of `phase` runs calls of `before` too, by the
+/// blocks the deployment places on its ranks (`WorkerGroup::positions`).
+pub(super) fn ordered(group: &WorkerGroup, before: Phase, phase: Phase) -> bool {
+    group
+        .positions
+        .iter()
+        .all(|phases| !phases.contains(&phase) || phases.contains(&before))
+}
+
+/// The block of `config` whose ranks serve video decodes, by the pipeline's declaration
+/// ([`pipeline`]); `None` for a group that places none.
+pub(super) fn decoder_block<'a>(
+    groups: &[WorkerGroup],
+    config: &'a proto::config::WorkerGroupConfig,
+) -> Option<&'a proto::config::BlockConfig> {
+    pipeline(groups)?
+        .serving(Phase::VideoDecode)
+        .find_map(|block| config.blocks.get(&block.name))
+}
+
+/// A sum over a video request's conditions.
+pub(super) fn total(video: &DiffusionRequest, extent: impl Fn(&ConditionExtent) -> u64) -> u64 {
+    video
+        .conditions
+        .iter()
+        .map(extent)
+        .fold(0, u64::saturating_add)
+}
+
+/// The smallest of `group`'s captured shapes that holds a video request and states the bytes of
+/// every product kind, with its trajectory's and products' bytes.
+pub(super) fn captured<'a>(
+    group: &'a WorkerGroup,
+    video: &DiffusionRequest,
+) -> Option<&'a (Shape, u64, Vec<u64>)> {
+    group
+        .capacity
+        .media_bytes
+        .iter()
+        .filter(|(shape, _, bytes)| {
+            let declared = group
+                .capacity
+                .pipeline
+                .as_ref()
+                .map(|pipeline| pipeline.products.len());
+            Some(bytes.len()) == declared && holds(shape, video)
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+}
+
+/// Whether a captured denoising shape holds a video request.
+fn holds(shape: &Shape, video: &DiffusionRequest) -> bool {
+    let sampling = &video.sampling;
+    let text = u32::try_from(video.prompt_token_ids.len()).unwrap_or(u32::MAX);
+    let condition = sampling.condition_rows;
+    let rows = |text_rows: u32, condition_rows: u32| {
+        text_rows >= text && condition_rows >= condition && (condition_rows > 0) == (condition > 0)
+    };
+    match shape.extent {
+        Extent::Request {
+            frames,
+            width,
+            height,
+            text_rows,
+            condition_rows,
+        } => {
+            (frames, width, height) == (sampling.num_frames, sampling.width, sampling.height)
+                && rows(text_rows, condition_rows)
+        }
+        Extent::Latents(layout) => rows(layout.text_rows, layout.condition_rows),
+        Extent::None | Extent::Clip { .. } => false,
+    }
+}
+
+/// Whether the video codec of `encoder` encodes every unit the video decoder of `decoder`
+/// decodes on the host that decoded it, where the encoder reads the decoded unit in place.
+pub(super) fn encodes_on_host(
+    groups: &[WorkerGroup],
+    decoder: &WorkerGroupConfig,
+    encoder: &WorkerGroupConfig,
+) -> bool {
+    let (Some(decoding), Some(encoding)) = (
+        decoder_block(groups, decoder),
+        encoder.blocks.get(HostBlock::VideoCodec.name()),
+    ) else {
+        return true;
+    };
+    let per_decoder = decoding.rank_units();
+    let per_encoder = encoding.rank_units();
+    let round = decoding.ranks.len() * per_decoder;
+    if encoding.ranks.len() * per_encoder < round {
+        return false;
+    }
+
+    fn host<'a>(group: &'a WorkerGroupConfig, rank: Option<&usize>) -> Option<&'a str> {
+        let rank = group.ranks.get(*rank?)?;
+        Some(rank.host.as_str())
+    }
+    (0..round).all(|position| {
+        host(decoder, decoding.ranks.get(position / per_decoder))
+            == host(encoder, encoding.ranks.get(position / per_encoder))
+    })
 }
 
 /// `config` with its limits lowered to what `groups`' workers hold, once the deployment passes
@@ -197,6 +340,29 @@ pub(super) fn resolved(
         return Err(Error::InvalidRequest(format!(
             "worker group {} runs token sequences and states no longest sequence",
             group.config.id.0
+        )));
+    }
+
+    // A decoded video unit is a host product its encoder reads in place, so a decoder whose units
+    // no encoder can read on their hosts could never finish a request.
+    let encoders: Vec<&WorkerGroup> = groups
+        .iter()
+        .filter(|group| group.serves("video_encode"))
+        .collect();
+    let stranded = groups
+        .iter()
+        .filter(|group| group.serves("video_decode"))
+        .find(|decoder| {
+            !encoders.is_empty()
+                && !encoders
+                    .iter()
+                    .any(|encoder| encodes_on_host(groups, &decoder.config, &encoder.config))
+        });
+    if let Some(decoder) = stranded {
+        return Err(Error::InvalidRequest(format!(
+            "worker group {} decodes video units that no video encoding group encodes on the \
+             hosts that decoded them",
+            decoder.config.id.0
         )));
     }
 
@@ -309,6 +475,7 @@ mod tests {
             feature_bytes: 0,
             encoder_identity: String::new(),
             call_window: 2,
+            ..Capacity::default()
         }
     }
 
@@ -423,6 +590,7 @@ mod tests {
             attachments: Vec::new(),
             scheduled: BTreeMap::new(),
             completed: BTreeMap::new(),
+            plan: None,
             early: Vec::new(),
             blocks: vec![Blocks::default()],
             queued: false,
@@ -441,6 +609,7 @@ mod tests {
             num_encoded_inputs: 0,
             encodings: Vec::new(),
             unpinned: Vec::new(),
+            crossings: Vec::new(),
             num_acknowledged_tokens: 0,
             terminal: None,
             event_credit: 64,

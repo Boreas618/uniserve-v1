@@ -35,12 +35,15 @@ use std::sync::Arc;
 use crate::batch::ValidationResult;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
-    Batch, DraftWork, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode, VisionRows,
-    is_token_function,
+    Batch, Columns, DraftWork, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode,
+    VisionRows, is_token_function,
 };
 use proto::module::commit::{self, COMMIT_FIELDS};
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE};
-use proto::request::{GenerationRequest, ImageEncoder, RequestId, SamplingParams};
+use proto::request::{
+    DiffusionRequest, GenerationRequest, ImageEncoder, RequestId, SamplingParams,
+};
+use uniserve::video::Phase;
 
 use super::kv::{kept_for, restored};
 use super::{Capacity, Request, Scheduler};
@@ -422,15 +425,78 @@ impl Scheduler {
 
         let row = match &request.input {
             proto::request::Request::Generation(input) => image_row(request, input, function, slot),
-            proto::request::Request::Diffusion(_) => None,
+            proto::request::Request::Diffusion(input) => {
+                self.video_row(request, input, function, slot)
+            }
         };
         let Some(row) = row else {
             return false;
         };
 
+        // A text encoding reads its prompt as one row of token columns.
+        if let ("text_encoding", proto::request::Request::Diffusion(input)) =
+            (function, &request.input)
+            && push_prompt(&mut batch.columns, &input.prompt_token_ids).is_none()
+        {
+            return false;
+        }
         batch.requests.push(id);
         batch.media.push(row);
         true
+    }
+
+    /// The media row of a video request's next call of `function` on slot `slot`.
+    fn video_row(
+        &self,
+        request: &Request,
+        input: &DiffusionRequest,
+        function: &str,
+        slot: u32,
+    ) -> Option<MediaRow> {
+        let phase = Phase::named(function)?;
+        if matches!(
+            phase,
+            Phase::Prefill | Phase::Decode | Phase::Verify | Phase::Refill
+        ) {
+            return None;
+        }
+        let index = request.scheduled.get(function).copied().unwrap_or(0);
+        let step = request.scheduled.get("denoise").copied().unwrap_or(0);
+        let steps = request
+            .placement
+            .get("denoise")
+            .copied()
+            .and_then(|group| self.group(group))
+            .map_or(0, |group| request.denoise_steps(group));
+        let (named, read) = request.results(phase, index, &self.groups);
+        let unit = request.round_units(phase, index, &self.groups).start;
+        let mux_rounds = u32::from(
+            phase == Phase::Mux
+                && request.completed.get("video_encode").copied().unwrap_or(0) > index,
+        );
+
+        Some(MediaRow {
+            request: request.id,
+            slot,
+            conditioning: input.conditioning.clone(),
+            media: if phase == Phase::MediaRead {
+                input.media.clone()
+            } else {
+                Vec::new()
+            },
+            step,
+            steps,
+            seed: input.sampling.seed,
+            width: input.sampling.width,
+            height: input.sampling.height,
+            frames: input.sampling.num_frames,
+            rounds: mux_rounds,
+            unit,
+            rank: None,
+            image: None,
+            results: named,
+            reads: read,
+        })
     }
 
     /// Completes a batch the step formed: stamps the generation it is assembled for, orders its
@@ -538,10 +604,35 @@ impl Scheduler {
             "verify" if greedy_rows => (Cow::Borrowed("verify"), StepMode::VERIFY_GREEDY),
             "verify" => (Cow::Borrowed("verify"), StepMode::VERIFY_SAMPLED),
             "encode_image" | "encode_latent" => (Cow::Borrowed("encode_image"), StepMode::HOST),
+            "text_encoding" => (Cow::Borrowed("text_encoding"), StepMode::DEFAULT),
+            "condition_encoding" => (Cow::Borrowed("condition_encoding"), StepMode::HOST),
+            "latent_prepare" => (Cow::Borrowed("latent_prepare"), StepMode::DEFAULT),
+            "denoise" => (Cow::Borrowed("denoise"), StepMode::DEFAULT),
+            "video_decode" => (Cow::Borrowed("video_decode"), StepMode::DEFAULT),
+            "audio_decode" => (Cow::Borrowed("audio_decode"), StepMode::DEFAULT),
+            "media_read" => (Cow::Borrowed("media_read"), StepMode::HOST),
+            "video_encode" => (Cow::Borrowed("video_encode"), StepMode::HOST_DEALT),
+            "audio_encode" => (Cow::Borrowed("audio_encode"), StepMode::HOST),
+            "mux" => (Cow::Borrowed("mux"), StepMode::HOST),
             _ => return None,
         };
 
+        let first = batch
+            .requests
+            .first()
+            .and_then(|id| self.requests.get(id))
+            .map(|request| &request.input);
         let is_media = !is_token_function(&function);
+        let extent = match first {
+            Some(proto::request::Request::Diffusion(input)) if is_media => Extent::Request {
+                frames: input.sampling.num_frames,
+                width: input.sampling.width,
+                height: input.sampling.height,
+                text_rows: u32::try_from(input.prompt_token_ids.len()).ok()?,
+                condition_rows: input.sampling.condition_rows,
+            },
+            _ => Extent::None,
+        };
         let rows = if is_media {
             batch.media.len()
         } else {
@@ -552,7 +643,7 @@ impl Scheduler {
             mode,
             rows: u32::try_from(rows).ok()?,
             tokens: u32::try_from(columns.tokens()).ok()?,
-            extent: Extent::None,
+            extent,
         })
     }
 }
@@ -766,6 +857,28 @@ fn image_row(
     })
 }
 
+/// Appends a text encoding's prompt to `columns`: one row of its tokens from rotary position 0,
+/// whose last token's hidden state is read. `None`, appending nothing, for a prompt the columns
+/// cannot count.
+fn push_prompt(columns: &mut Columns, prompt: &[u32]) -> Option<()> {
+    let ids = prompt
+        .iter()
+        .map(|token| i32::try_from(*token).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let length = i32::try_from(prompt.len()).ok()?;
+    let end = i32::try_from(columns.input_ids.len() + prompt.len()).ok()?;
+
+    if columns.rows.query_offsets.is_empty() {
+        columns.rows.query_offsets.push(0);
+    }
+    columns.input_ids.extend(ids);
+    columns.rows.positions.extend(0..length);
+    columns.rows.seq_lens.push(length);
+    columns.rows.query_offsets.push(end);
+    columns.rows.logits_rows.push(end - 1);
+    Some(())
+}
+
 /// Borrows static storage for canonical function names to keep hot-path batch assembly allocation-free.
 fn static_function(function: &str) -> Cow<'static, str> {
     match function {
@@ -775,6 +888,16 @@ fn static_function(function: &str) -> Cow<'static, str> {
         "refill" => Cow::Borrowed("refill"),
         "encode_image" => Cow::Borrowed("encode_image"),
         "encode_latent" => Cow::Borrowed("encode_latent"),
+        "text_encoding" => Cow::Borrowed("text_encoding"),
+        "condition_encoding" => Cow::Borrowed("condition_encoding"),
+        "latent_prepare" => Cow::Borrowed("latent_prepare"),
+        "denoise" => Cow::Borrowed("denoise"),
+        "video_decode" => Cow::Borrowed("video_decode"),
+        "audio_decode" => Cow::Borrowed("audio_decode"),
+        "media_read" => Cow::Borrowed("media_read"),
+        "video_encode" => Cow::Borrowed("video_encode"),
+        "audio_encode" => Cow::Borrowed("audio_encode"),
+        "mux" => Cow::Borrowed("mux"),
         "draft" => Cow::Borrowed("draft"),
         "expert_join" => Cow::Borrowed("expert_join"),
         other => Cow::Owned(other.to_owned()),

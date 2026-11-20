@@ -450,6 +450,9 @@ pub(crate) trait PoolAllocator {
         bytes: usize,
         parts: usize,
     ) -> Result<Vec<platform::Buffer>>;
+
+    /// Releases a buffer previously allocated from this pool.
+    fn release(&mut self, buffer: platform::Buffer) -> Result<()>;
 }
 
 impl PoolAllocator for platform::Allocator {
@@ -470,5 +473,9 @@ impl PoolAllocator for platform::Allocator {
         Ok(platform::Allocator::allocate_parts(
             self, pool, bytes, parts,
         )?)
+    }
+
+    fn release(&mut self, buffer: platform::Buffer) -> Result<()> {
+        Ok(platform::Allocator::release(self, buffer)?)
     }
 }

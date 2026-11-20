@@ -305,7 +305,6 @@ impl<C, T: Clone, E: ?Sized> Completion<C, T, E> {
 
     /// Cancels an unresolved completion, returning whether it is now cancelled and the callbacks
     /// to run. This does not stop its producer.
-    #[cfg(test)]
     pub(crate) fn cancel(&self) -> (bool, Vec<C>) {
         let mut state = self.state();
         match state.status {
@@ -321,7 +320,6 @@ impl<C, T: Clone, E: ?Sized> Completion<C, T, E> {
     }
 }
 
-#[cfg(test)]
 impl<C, T: Clone, E> Completion<C, T, E> {
     /// Records the operation's result, as [`Completion::settle`] does.
     ///
