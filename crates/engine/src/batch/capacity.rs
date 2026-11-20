@@ -6,8 +6,11 @@
 //! group has ranks on another host: the peer's response to the session the scheduler node relays
 //! carries what its ranks state (`MainProcessResponse::Placed`).
 
-use proto::config::KvCacheConfig;
+use anyhow::Context as _;
+use proto::config::{DEFAULT_BLOCK, HostBlock, KvCacheConfig, Partition, WorkerGroupConfig};
 use serde::{Deserialize, Serialize};
+use strum::IntoEnumIterator as _;
+use uniserve::video::Pipeline;
 
 use super::cache::CacheGroupKind;
 use super::{Batch, Phase, Shape, Variant};
@@ -132,4 +135,57 @@ pub fn variants(phase: Phase) -> &'static [Variant] {
         Phase::Mux => &[Variant::Mux],
         Phase::LatentPrepare => &[Variant::LatentPrepare],
     }
+}
+
+/// The phases and the partition of the block a deployment names `name` in a media group: the
+/// whole pipeline for the shorthand's block ([`DEFAULT_BLOCK`]), as a group; a host block's,
+/// as the engine declares it ([`HostBlock`]); a block of the pipeline's, as its family declares
+/// it.
+fn block_role<'a>(pipeline: &'a Pipeline, name: &str) -> anyhow::Result<(&'a [Phase], Partition)> {
+    if name == DEFAULT_BLOCK {
+        return Ok((&pipeline.phases, Partition::Group));
+    }
+    if let Some(host) = HostBlock::of(name) {
+        return Ok((host.phases(), host.partition()));
+    }
+    let block = pipeline.block(name).with_context(|| {
+        let declared: Vec<&str> = pipeline
+            .blocks
+            .iter()
+            .map(|block| block.name.as_str())
+            .chain(HostBlock::iter().map(|host| -> &str { host.name() }))
+            .collect();
+        format!(
+            "block {name} is no part of the pipeline the model family declares (blocks {})",
+            declared.join(", ")
+        )
+    })?;
+    Ok((&block.phases, block.partition))
+}
+
+/// The phases position `position` of `group` serves: each block whose ranks hold the position
+/// names its phases (its role in `pipeline`, [`block_role`]); a block whose work is one unit per
+/// request deals it to its first rank, and a block of no phase names none.
+pub(crate) fn served_phases(
+    pipeline: &Pipeline,
+    group: &WorkerGroupConfig,
+    position: usize,
+) -> anyhow::Result<Vec<Phase>> {
+    let mut phases: Vec<Phase> = Vec::new();
+    for (name, block) in &group.blocks {
+        let (named, partition) = block_role(pipeline, name)?;
+        let holds = match partition {
+            Partition::First => block.ranks.first() == Some(&position),
+            _ => block.ranks.contains(&position),
+        };
+        if holds {
+            for phase in named {
+                if !phases.contains(phase) {
+                    phases.push(*phase);
+                }
+            }
+        }
+    }
+    phases.sort_by_key(|phase| phase.index());
+    Ok(phases)
 }

@@ -1,56 +1,32 @@
 //! The worker groups a scheduler places requests on (`specs/scheduler-design.md` §2.1
 //! `WorkerGroup` and `Capacity`).
-//!
-//! A worker group is the ranks that run the same blocks under one queue depth. Its
-//! [`WorkerGroup`] row holds what the deployment configures for it, what its workers stated
-//! when they were ready ([`Capacity`]), how the epoch's session with the buffer pool states it
-//! (its [`GroupId`], memory, slot region and per class its device regions), and the occupancy the
-//! scheduler counts. A scheduler's groups are its own: the data-parallel replicas of a configured
-//! group under it and its media stages. A group of the `Experts`
-//! role serves no phase and is never a placement.
-//!
-//! The rules here are SD §3.4 and §3.5:
-//!
-//! - **Phases and roles.** A group serves a phase when its workers stated it and its role
-//!   allows it: an `Experts` group serves none.
-//! - **Occupancy.** The stage that serves a phase holds at most `Capacity::rows` requests at once.
-//!   A request holds the stage while a call of the phase is in flight, so its further calls (a
-//!   pipelined decode, the next denoising step) run beside it; the denoiser is held from the
-//!   request's latent preparation to its last applied step, since its trajectory lives there
-//!   across the gaps between its calls (SD §7.3).
-//! - **Buckets.** A batch is formed only while it fits a bucket the workers captured.
 
-use crate::batch::cache::CacheGroupKind;
+use std::num::NonZeroUsize;
+
 pub(super) use crate::batch::capacity::variants;
-use crate::batch::{Batch, Capacity, Extent, Phase, Shape};
-use proto::config::{BlockConfig, HostBlock, KvCacheConfig, WorkerGroupConfig, WorkerGroupRole};
-use proto::request::{DiffusionRequest, GenerationFeatures};
-use storage::Key;
+use crate::batch::{Capacity, Extent, Phase, Shape};
+use proto::config::{HostBlock, SchedulerConfig, WorkerGroupConfig, WorkerGroupRole};
+use proto::request::{ConditionExtent, DiffusionRequest};
 use storage::runtime::{self, GroupId};
 use uniserve::video::{Pipeline, ProductSpec};
 
-use super::Error;
+use super::types::{Error, ceilings};
 
-/// One worker group of a scheduler.
+/// The decoded tokens between two recurrent-state checkpoints of a group that holds a cache: its
+/// deployment's `kv_cache_config.state_interval`.
+pub(super) fn state_interval(capacity: &Capacity) -> Option<u32> {
+    capacity
+        .kv_cache
+        .as_ref()
+        .map(|config| config.state_interval.get())
+}
+
+/// Encapsulated per-group occupancy and batch queue counters.
 ///
 /// Invariants: `in_flight <= config.queue_depth` and `occupied[p] <= capacity.rows[p]` for every
 /// phase index `p`.
-#[derive(Clone, Debug)]
-pub(crate) struct WorkerGroup {
-    /// The group as the deployment configures it: its role, ranks and queue depth.
-    config: WorkerGroupConfig,
-    /// What the group's workers serve, as they stated it once they were ready.
-    capacity: Capacity,
-    /// The group as the epoch's session with the buffer pool states it: the [`GroupId`] batches,
-    /// requests and stamps name it by, the device memory its ranks address, its slot region, and
-    /// per class the device regions its owners' blocks are taken from, as indices into the
-    /// session's regions (one per class, one per backing rank of a product, none for a class the
-    /// group lacks).
-    layout: runtime::Group,
-    /// Per position of the group's ranks, the phases the blocks the deployment places there serve
-    /// (`crate::process::ranks::rank::video::served_phases`), resolved once against the media
-    /// pipeline the group states; empty for a group of a text deployment.
-    positions: Vec<Vec<Phase>>,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Occupancy {
     /// Per phase, by [`Phase::index`], the requests the stage serving it holds now.
     occupied: [u32; Phase::COUNT],
     /// Batches submitted to the group whose output has not been applied.
@@ -59,13 +35,100 @@ pub(crate) struct WorkerGroup {
     num_requests: u32,
 }
 
+impl Occupancy {
+    /// Whether `stage` can accept another request given its `rows` capacity and whether the
+    /// request is already holding that stage.
+    pub(crate) fn has_room(&self, stage: Phase, rows: &[u32; Phase::COUNT], holding: bool) -> bool {
+        match (self.occupied.get(stage.index()), rows.get(stage.index())) {
+            (Some(occupied), Some(limit)) => holding || occupied < limit,
+            _ => false,
+        }
+    }
+
+    /// Counts a request acquiring `stage` when `takes` is true.
+    pub(crate) fn occupy(&mut self, stage: Phase, takes: bool) {
+        if takes && let Some(occupied) = self.occupied.get_mut(stage.index()) {
+            *occupied += 1;
+        }
+    }
+
+    /// Releases `stage` when `gives_up` is true.
+    pub(crate) fn vacate(&mut self, stage: Phase, gives_up: bool) {
+        if gives_up {
+            self.release(stage);
+        }
+    }
+
+    /// Releases one hold on `stage`.
+    pub(crate) fn release(&mut self, stage: Phase) {
+        if let Some(occupied) = self.occupied.get_mut(stage.index()) {
+            *occupied = occupied.saturating_sub(1);
+        }
+    }
+
+    /// Counts a request placed on the group.
+    pub(crate) fn join(&mut self) {
+        self.num_requests += 1;
+    }
+
+    /// Takes a request off the group and releases every stage flagged in `held`.
+    pub(crate) fn leave(&mut self, held: &[bool; Phase::COUNT]) {
+        self.num_requests = self.num_requests.saturating_sub(1);
+        for phase in Phase::ALL {
+            if held[phase.index()] {
+                self.release(phase);
+            }
+        }
+    }
+
+    /// Records a batch submitted to this group.
+    pub(crate) fn submit_batch(&mut self) {
+        self.in_flight += 1;
+    }
+
+    /// Records a batch whose output has been applied.
+    pub(crate) fn finish_batch(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    /// Batches currently in flight on this group.
+    pub(crate) fn in_flight(&self) -> u32 {
+        self.in_flight
+    }
+
+    /// Requests currently placed on this group.
+    pub(crate) fn requests(&self) -> u32 {
+        self.num_requests
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_in_flight(&mut self, count: u32) {
+        self.in_flight = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_requests(&mut self, count: u32) {
+        self.num_requests = count;
+    }
+}
+
+/// One worker group of a scheduler.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkerGroup {
+    /// The group as the deployment configures it: its role, ranks and queue depth.
+    pub config: WorkerGroupConfig,
+    /// What the group's workers serve, as they stated it once they were ready.
+    pub capacity: Capacity,
+    /// The group as the epoch's session with the buffer pool states it.
+    pub layout: runtime::Group,
+    /// Per position of the group's ranks, the phases the blocks the deployment places there serve.
+    pub positions: Vec<Vec<Phase>>,
+    /// Mutable stage occupancy, in-flight batch count, and placed request count.
+    pub occupancy: Occupancy,
+}
+
 impl WorkerGroup {
     /// A group with nothing placed on it and nothing in flight.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidRequest`] for a media group whose configuration places a block the
-    /// pipeline it states declares no part of, or a block of a form its owner does not admit.
     pub(crate) fn new(
         config: WorkerGroupConfig,
         capacity: Capacity,
@@ -73,9 +136,7 @@ impl WorkerGroup {
     ) -> Result<Self, Error> {
         let positions = match &capacity.pipeline {
             Some(pipeline) => (0..config.ranks.len())
-                .map(|position| {
-                    crate::process::ranks::rank::video::served_phases(pipeline, &config, position)
-                })
+                .map(|position| crate::batch::capacity::served_phases(pipeline, &config, position))
                 .collect::<anyhow::Result<Vec<_>>>()
                 .map_err(|error| {
                     Error::InvalidRequest(format!("worker group {}: {error:#}", config.id))
@@ -87,30 +148,13 @@ impl WorkerGroup {
             capacity,
             layout,
             positions,
-            occupied: [0; Phase::COUNT],
-            in_flight: 0,
-            num_requests: 0,
+            occupancy: Occupancy::default(),
         })
     }
 
     /// The number the session gives the group.
     pub(crate) fn id(&self) -> GroupId {
         self.layout.id
-    }
-
-    /// The configured identifier of the group.
-    pub(crate) fn name(&self) -> &str {
-        self.config.id.0.as_str()
-    }
-
-    /// How many worker ranks back the group.
-    pub(crate) fn rank_count(&self) -> usize {
-        self.config.ranks.len()
-    }
-
-    /// The index of the session's slot region for this group.
-    pub(crate) fn slot_region(&self) -> usize {
-        usize::from(self.layout.slots)
     }
 
     /// The device regions the group's owners take blocks of `class` from, as indices into the
@@ -122,258 +166,10 @@ impl WorkerGroup {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The regions the group receives crossed blocks of `class` into, as indices into the
-    /// session's regions; empty for a class the group does not receive.
-    pub(crate) fn receiving_regions(&self, class: u8) -> &[u8] {
-        self.layout
-            .receives
-            .get(usize::from(class))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// Whether the group states any receiving region for `class`.
-    pub(crate) fn has_receiving_regions(&self, class: u8) -> bool {
-        !self.receiving_regions(class).is_empty()
-    }
-
-    /// Whether `self` and `other` share a device region for `class`, or at least one states none.
-    pub(crate) fn passes_class_with(&self, other: &Self, class: u8, crossing: bool) -> bool {
-        let ours = self.regions(class);
-        let theirs = other.regions(class);
-        ours.is_empty()
-            || theirs.is_empty()
-            || ours.iter().any(|region| theirs.contains(region))
-            || (crossing
-                && (self.has_receiving_regions(class) || other.has_receiving_regions(class)))
-    }
-
-    /// Whether `self` reads blocks of `class` from `writer` (either sharing a region or
-    /// receiving the class via a crossing).
-    pub(crate) fn reads_class_from(&self, writer: &Self, class: u8) -> bool {
-        self.regions(class)
-            .iter()
-            .any(|region| writer.regions(class).contains(region))
-            || self.has_receiving_regions(class)
-    }
-
     /// Whether the group runs calls of `phase`: its workers stated the phase, and its role
-    /// allows it. An `Experts` group serves the deployment's schedulers and runs no phase of a
-    /// request; a model group runs every phase its workers serve, whatever the replica's role,
-    /// which decides which requests the scheduler takes (`super::handoff`).
+    /// allows it.
     pub(crate) fn serves(&self, phase: Phase) -> bool {
         self.config.role == WorkerGroupRole::Model && self.capacity.serves(phase)
-    }
-
-    /// Whether the group's workers stated at least one phase.
-    pub(crate) fn serves_any_phase(&self) -> bool {
-        self.capacity.phases != 0
-    }
-
-    /// How many requests are currently placed on this group.
-    pub(crate) fn num_requests(&self) -> u32 {
-        self.num_requests
-    }
-
-    /// How many submitted batches of this group have not had their output applied yet.
-    pub(crate) fn in_flight(&self) -> u32 {
-        self.in_flight
-    }
-
-    /// Whether the group's submission queue can take another batch right now.
-    pub(crate) fn has_queue_room(&self) -> bool {
-        (self.in_flight as usize) < self.config.queue_depth
-    }
-
-    /// Whether the group's queue holds one more batch beyond `formed` already assembled in this step.
-    pub(crate) fn can_queue(&self, formed: usize) -> bool {
-        (self.in_flight as usize).saturating_add(formed) < self.config.queue_depth
-    }
-
-    /// Counts a batch submitted to this group.
-    pub(crate) fn submit_batch(&mut self) {
-        self.in_flight = self.in_flight.saturating_add(1);
-    }
-
-    /// Counts a submitted batch whose output has been applied.
-    pub(crate) fn complete_batch(&mut self) {
-        self.in_flight = self.in_flight.saturating_sub(1);
-    }
-
-    /// Updates the group's queue depth and recomputes its call window accordingly.
-    pub(crate) fn retune_queue_depth(&mut self, depth: usize) {
-        if self.config.queue_depth == depth {
-            return;
-        }
-        self.config.queue_depth = depth;
-        self.refresh_call_window();
-    }
-
-    /// Applies updated kernel-generation phases and captured buckets, refreshing the call window
-    /// when buckets change.
-    pub(crate) fn update_graphs(&mut self, phases: Option<u32>, buckets: Option<&[Shape]>) {
-        if let Some(phases) = phases {
-            self.capacity.phases = phases;
-        }
-        if let Some(buckets) = buckets
-            && self.capacity.buckets != buckets
-        {
-            self.capacity.buckets = buckets.to_vec();
-            self.refresh_call_window();
-        }
-    }
-
-    fn refresh_call_window(&mut self) {
-        let calls = self.capacity.buckets.iter().map(|shape| shape.rows).max();
-        let window = crate::memory::division::call_window(
-            self.config.queue_depth,
-            calls.unwrap_or(1).max(1) as usize,
-        );
-        if let Ok(window) = window {
-            self.capacity.call_window = u32::try_from(window).unwrap_or(u32::MAX);
-        }
-    }
-
-    /// Request slots the group's workers hold.
-    pub(crate) fn slots(&self) -> u32 {
-        self.capacity.slots
-    }
-
-    /// Longest token sequence the group's page tables are laid out for.
-    pub(crate) fn max_model_len(&self) -> u32 {
-        self.capacity.max_model_len
-    }
-
-    /// Maximum unresolved calls per request allowed on this group (at least 1).
-    pub(crate) fn call_window(&self) -> u32 {
-        self.capacity.call_window.max(1)
-    }
-
-    /// Default denoising steps stated by the group's workers.
-    pub(crate) fn denoise_steps(&self) -> u32 {
-        self.capacity.denoise_steps
-    }
-
-    /// Beginning-of-sequence token id stated by the group's workers.
-    pub(crate) fn bos_token_id(&self) -> u32 {
-        self.capacity.bos_token_id
-    }
-
-    /// Token history window required by the model on new slots.
-    pub(crate) fn token_history(&self) -> u32 {
-        self.capacity.token_history
-    }
-
-    /// Feature bytes per vision token stated by the group's encoder workers.
-    pub(crate) fn feature_bytes(&self) -> u32 {
-        self.capacity.feature_bytes
-    }
-
-    /// End-of-sequence token ids stated by the group's workers.
-    pub(crate) fn eos_token_ids(&self) -> &[u32] {
-        self.capacity.eos_token_ids.as_slice()
-    }
-
-    /// Cache group kinds and block sizes (in class order).
-    pub(crate) fn cache_groups(&self) -> &[(CacheGroupKind, u32)] {
-        self.capacity.cache_groups.as_slice()
-    }
-
-    /// Whether the group holds a KV cache.
-    pub(crate) fn has_kv_cache(&self) -> bool {
-        self.capacity.kv_cache.is_some()
-    }
-
-    /// KV cache configuration of this group, if it holds one.
-    pub(crate) fn kv_cache(&self) -> Option<&KvCacheConfig> {
-        self.capacity.kv_cache.as_ref()
-    }
-
-    /// Decoded tokens between recurrent-state checkpoints on this group, if it holds a KV cache.
-    pub(crate) fn state_interval(&self) -> Option<u32> {
-        self.capacity
-            .kv_cache
-            .as_ref()
-            .map(|config| config.state_interval.get())
-    }
-
-    /// Block size of the group's recurrent-state cache group, when present and positive.
-    pub(crate) fn state_block(&self) -> Option<u32> {
-        self.capacity
-            .cache_groups
-            .iter()
-            .find(|(kind, _)| kind.is_state())
-            .map(|&(_, block)| block)
-            .filter(|block| *block > 0)
-    }
-
-    /// KV page size in tokens stated in a token batch: the first required cache group's block
-    /// size, else the first cache group's; 0 without a cache.
-    pub(crate) fn page_size(&self) -> u32 {
-        let groups = &self.capacity.cache_groups;
-        groups
-            .iter()
-            .find(|(kind, _)| kind.required_rows())
-            .or(groups.first())
-            .map_or(0, |&(_, block)| block)
-    }
-
-    /// Whether the group's buckets and slot limit hold one more call of `phase` in `batch`.
-    pub(crate) fn holds_batch(&self, batch: &Batch, phase: Phase) -> bool {
-        self.capacity.holds(batch, phase)
-    }
-
-    /// Shapes captured by this group's workers.
-    pub(crate) fn buckets(&self) -> &[Shape] {
-        self.capacity.buckets.as_slice()
-    }
-
-    /// Most tokens a prefill chunk on this group holds: its widest captured prefill bucket's;
-    /// unbounded when it captured none.
-    pub(crate) fn widest_prefill(&self) -> u32 {
-        self.capacity
-            .buckets
-            .iter()
-            .filter(|shape| variants(Phase::Prefill).contains(&shape.variant))
-            .map(|shape| shape.tokens)
-            .max()
-            .unwrap_or(u32::MAX)
-    }
-
-    /// Whether every rank of this group that runs calls of `phase` runs calls of `before` too,
-    /// so each such rank's worker executes `before` ahead of `phase` in submission order.
-    pub(crate) fn orders_phases(&self, before: Phase, phase: Phase) -> bool {
-        self.positions
-            .iter()
-            .all(|phases| !phases.contains(&phase) || phases.contains(&before))
-    }
-
-    /// First rank index in this group that serves `phase`, if any.
-    pub(crate) fn first_rank_serving(&self, phase: Phase) -> Option<usize> {
-        (0..self.config.ranks.len()).find(|&position| {
-            self.positions
-                .get(position)
-                .is_some_and(|phases| phases.contains(&phase))
-        })
-    }
-
-    /// Smallest of this group's captured media shapes that holds `video` and states the bytes of
-    /// every product kind, with its trajectory's and products' bytes.
-    pub(crate) fn captured_media(
-        &self,
-        video: &DiffusionRequest,
-    ) -> Option<&(Shape, u64, Vec<u64>)> {
-        let declared = self
-            .capacity
-            .pipeline
-            .as_ref()
-            .map(|pipeline| pipeline.products.len());
-        self.capacity
-            .media_bytes
-            .iter()
-            .filter(|(shape, _, bytes)| {
-                Some(bytes.len()) == declared && shape_holds_video(shape, video)
-            })
-            .min_by_key(|(shape, _, _)| *shape)
     }
 
     /// The stage whose occupancy a call of `phase` counts in: a latent preparation opens the
@@ -386,152 +182,89 @@ impl WorkerGroup {
         }
     }
 
-    /// Whether the stage that serves `phase` can take the next call of a request: the request
-    /// holds the stage already (`already_holding`), or the stage holds fewer requests than its
-    /// rows.
-    pub(crate) fn has_room(&self, phase: Phase, already_holding: bool) -> bool {
-        let stage = self.stage(phase).index();
-        match (self.occupied.get(stage), self.capacity.rows.get(stage)) {
-            (Some(occupied), Some(rows)) => already_holding || occupied < rows,
-            _ => false,
-        }
-    }
-
-    /// Counts a scheduled call of `phase` of a request, whose `in_flight_after` already counts
-    /// this call: the request takes the stage when the call is its only one of the phase in
-    /// flight, or, on the denoiser, when the call is its latent preparation.
-    pub(crate) fn occupy(&mut self, phase: Phase, in_flight_after: u32) {
-        let stage = self.stage(phase);
-        let takes = match stage {
-            Phase::Denoise => phase == Phase::LatentPrepare,
-            _ => in_flight_after == 1,
-        };
-        if takes && let Some(occupied) = self.occupied.get_mut(stage.index()) {
-            *occupied += 1;
-        }
-    }
-
-    /// Counts the applied output of a call of `phase` of a request, whose `in_flight_after` and
-    /// `denoising_done` already reflect this completion: the request gives the stage up when no
-    /// call of the phase remains in flight, or, on the denoiser, when the output is its last step.
-    pub(crate) fn vacate(&mut self, phase: Phase, in_flight_after: u32, denoising_done: bool) {
-        let stage = self.stage(phase);
-        let gives_up = match stage {
-            Phase::Denoise => phase == Phase::Denoise && denoising_done,
-            _ => in_flight_after == 0,
-        };
-        if gives_up {
-            self.release(stage);
-        }
-    }
-
-    /// Counts a request placed on the group; [`WorkerGroup::leave`] takes it out again.
+    /// Counts a request placed on the group.
     pub(crate) fn join(&mut self) {
-        self.num_requests += 1;
-    }
-
-    /// Takes a request off the group, once for each [`WorkerGroup::join`], releasing every stage
-    /// in `held_stages` that the request still occupied on this group.
-    pub(crate) fn leave(&mut self, held_stages: &[Phase]) {
-        self.num_requests = self.num_requests.saturating_sub(1);
-        for &phase in held_stages {
-            // Each stage once: a latent preparation's hold is the denoiser's.
-            if self.stage(phase) == phase {
-                self.release(phase);
-            }
-        }
-    }
-
-    fn release(&mut self, stage: Phase) {
-        if let Some(occupied) = self.occupied.get_mut(stage.index()) {
-            *occupied = occupied.saturating_sub(1);
-        }
-    }
-
-    /// The block of this group whose ranks serve video decodes, by the pipeline of `groups`.
-    pub(crate) fn decoder_block<'a>(&'a self, groups: &[Self]) -> Option<&'a BlockConfig> {
-        pipeline(groups)?
-            .serving(Phase::VideoDecode)
-            .find_map(|block| self.config.blocks.get(&block.name))
-    }
-
-    /// Whether `self`'s video codec encodes every unit decoded by `decoder` on the host that
-    /// decoded it (`S/worker/codecs.rs:25`).
-    pub(crate) fn encodes_on_host_of(&self, decoder: &Self, groups: &[Self]) -> bool {
-        let (Some(decoding), Some(encoding)) = (
-            decoder.decoder_block(groups),
-            self.config.blocks.get(HostBlock::VideoCodec.name()),
-        ) else {
-            return true;
-        };
-        let per_decoder = decoding.rank_units();
-        let per_encoder = encoding.rank_units();
-        let round = decoding.ranks.len() * per_decoder;
-        if encoding.ranks.len() * per_encoder < round {
-            return false;
-        }
-
-        fn host<'a>(group: &'a WorkerGroupConfig, rank: Option<&usize>) -> Option<&'a str> {
-            let rank = group.ranks.get(*rank?)?;
-            Some(rank.host.as_str())
-        }
-        (0..round).all(|position| {
-            host(&decoder.config, decoding.ranks.get(position / per_decoder))
-                == host(&self.config, encoding.ranks.get(position / per_encoder))
-        })
-    }
-
-    /// Agreed page seeds across `groups`, or `None` if two groups disagree.
-    pub(super) fn agreed_seeds(groups: &[Self]) -> Option<Vec<Key>> {
-        agreed(groups.iter().map(|group| &group.capacity.seeds))
-    }
-
-    /// Agreed encoder weight identity across `groups`, or `None` if two groups disagree.
-    pub(super) fn agreed_encoder_identity(groups: &[Self]) -> Option<String> {
-        agreed(groups.iter().map(|group| &group.capacity.encoder_identity))
-    }
-
-    /// Agreed latent seed across `groups`, or `None` if two groups disagree.
-    pub(super) fn agreed_latent_seed(groups: &[Self]) -> Option<u64> {
-        agreed(groups.iter().map(|group| &group.capacity.latent_seed))
-    }
-
-    /// Agreed media pipeline across `groups`, or `None` if two groups disagree.
-    pub(super) fn agreed_pipeline(groups: &[Self]) -> Option<Option<Pipeline>> {
-        agreed(groups.iter().map(|group| &group.capacity.pipeline))
-    }
-
-    /// The ceilings derived from the capacities of `groups`.
-    pub(super) fn ceilings_of(groups: &[Self]) -> Ceilings {
-        ceilings(groups.iter().map(|group| &group.capacity))
+        self.occupancy.join();
     }
 }
 
-/// The media pipeline the groups serve parts of (`Capacity::pipeline`); `None` for text.
+/// The media pipeline the groups serve parts of, as their ranks state it
+/// (`Capacity::pipeline`; every group of a media deployment states the same, which the scheduler
+/// checks as it starts): the phases a video request offers, its products in the order of their
+/// classes and the blocks the deployment places. `None` for a text deployment.
 pub(super) fn pipeline(groups: &[WorkerGroup]) -> Option<&Pipeline> {
     groups
         .iter()
         .find_map(|group| group.capacity.pipeline.as_ref())
 }
 
-/// The products of the groups' pipeline, in the order of their classes; empty for text.
+/// The products of the groups' pipeline, in the order of their classes; none for a text
+/// deployment.
 pub(super) fn products(groups: &[WorkerGroup]) -> &[ProductSpec] {
     pipeline(groups).map_or(&[], |pipeline| pipeline.products.as_slice())
 }
 
-/// The one value of `stated` that every group stating a non-default value agrees on.
-fn agreed<'a, T>(stated: impl IntoIterator<Item = &'a T>) -> Option<T>
-where
-    T: Clone + Default + PartialEq + 'a,
-{
-    let empty = T::default();
-    let mut stated = stated.into_iter().filter(|value| **value != empty);
-    let first = stated.next().cloned().unwrap_or_default();
-    stated.all(|other| *other == first).then_some(first)
+/// Whether every rank of `group` that runs calls of `phase` runs calls of `before` too, by the
+/// blocks the deployment places on its ranks (`WorkerGroup::positions`), so that each such rank's
+/// worker
+/// runs a call of `before` ahead of the call of `phase` submitted after it: a decoder rank that
+/// denoises reads the latents its own last step wrote into its run. A rank that does not run
+/// `before` passes its batch, and nothing orders its call of `phase` after the writes of `before`
+/// on other ranks. A group whose configuration places no block runs every phase it serves on
+/// every rank.
+pub(super) fn ordered(group: &WorkerGroup, before: Phase, phase: Phase) -> bool {
+    group
+        .positions
+        .iter()
+        .all(|phases| !phases.contains(&phase) || phases.contains(&before))
 }
 
-/// Whether a captured denoising shape holds a video request (`crate::runner::buckets`).
-pub(super) fn shape_holds_video(shape: &Shape, video: &DiffusionRequest) -> bool {
+/// The block of `config` whose ranks serve video decodes, by the pipeline's declaration
+/// ([`pipeline`]); `None` for a group that places none.
+pub(super) fn decoder_block<'a>(
+    groups: &[WorkerGroup],
+    config: &'a proto::config::WorkerGroupConfig,
+) -> Option<&'a proto::config::BlockConfig> {
+    pipeline(groups)?
+        .serving(Phase::VideoDecode)
+        .find_map(|block| config.blocks.get(&block.name))
+}
+
+/// A sum over a video request's conditions.
+pub(super) fn total(video: &DiffusionRequest, extent: impl Fn(&ConditionExtent) -> u64) -> u64 {
+    video
+        .conditions
+        .iter()
+        .map(extent)
+        .fold(0, u64::saturating_add)
+}
+
+/// The smallest of `group`'s captured shapes that holds a video request and states the bytes of
+/// every product kind, with its trajectory's and products' bytes.
+pub(super) fn captured<'a>(
+    group: &'a WorkerGroup,
+    video: &DiffusionRequest,
+) -> Option<&'a (Shape, u64, Vec<u64>)> {
+    group
+        .capacity
+        .media_bytes
+        .iter()
+        .filter(|(shape, _, bytes)| {
+            let declared = group
+                .capacity
+                .pipeline
+                .as_ref()
+                .map(|pipeline| pipeline.products.len());
+            Some(bytes.len()) == declared && holds(shape, video)
+        })
+        .min_by_key(|(shape, _, _)| *shape)
+}
+
+/// Whether a captured denoising shape holds a video request (`crate::runner::buckets`, the rule a
+/// bucket serves a request by): the request's frames and raster when the shape states them, and
+/// its prompt and condition rows within the shape's, which has condition rows exactly when the
+/// request has conditions.
+fn holds(shape: &Shape, video: &DiffusionRequest) -> bool {
     let sampling = &video.sampling;
     let text = u32::try_from(video.prompt_token_ids.len()).unwrap_or(u32::MAX);
     let condition = sampling.condition_rows;
@@ -554,107 +287,181 @@ pub(super) fn shape_holds_video(shape: &Shape, video: &DiffusionRequest) -> bool
     }
 }
 
-/// The generation features `groups` serve (SD §7.2).
-pub(super) fn served_features(groups: &[WorkerGroup]) -> GenerationFeatures {
-    let serves = |phase: Phase| groups.iter().any(|group| group.serves(phase));
-    let mut features = GenerationFeatures::empty();
-    if serves(Phase::Prefill) && (serves(Phase::Decode) || serves(Phase::Verify)) {
-        features |= GenerationFeatures::UNDERSTANDING;
+/// Whether the video codec of `encoder` encodes every unit the video decoder of `decoder`
+/// decodes on the host that decoded it, where the encoder reads the decoded unit in place
+/// (`S/worker/codecs.rs:25`). The decoder is the block of `decoder` that serves video decodes by
+/// the pipeline of `groups`, the codec the host block [`HostBlock::VideoCodec`]. A round deals
+/// its units to each block's ranks in order, the consecutive positions each rank takes
+/// (`BlockConfig::rank_units`, by which the decoder's round width is counted too): position `p`
+/// is decoded by the decoder's rank `p / per_decoder` and encoded by the encoder's rank
+/// `p / per_encoder`. The pairing holds when the codec covers a whole round and those two ranks
+/// share a host at every position. Groups that state neither block run the two in one place, and
+/// pair.
+pub(super) fn encodes_on_host(
+    groups: &[WorkerGroup],
+    decoder: &WorkerGroupConfig,
+    encoder: &WorkerGroupConfig,
+) -> bool {
+    let (Some(decoding), Some(encoding)) = (
+        decoder_block(groups, decoder),
+        encoder.blocks.get(HostBlock::VideoCodec.name()),
+    ) else {
+        return true;
+    };
+    let per_decoder = decoding.rank_units();
+    let per_encoder = encoding.rank_units();
+    let round = decoding.ranks.len() * per_decoder;
+    if encoding.ranks.len() * per_encoder < round {
+        return false;
     }
-    if serves(Phase::VisionEncode) {
-        features |= GenerationFeatures::VISION_ENCODE;
+
+    // The host of a block's rank, by its index into the group's ranks.
+    fn host<'a>(group: &'a WorkerGroupConfig, rank: Option<&usize>) -> Option<&'a str> {
+        let rank = group.ranks.get(*rank?)?;
+        Some(rank.host.as_str())
     }
-    if serves(Phase::LatentEncode) {
-        features |= GenerationFeatures::LATENT_ENCODE;
-    }
-    features
+    (0..round).all(|position| {
+        host(decoder, decoding.ranks.get(position / per_decoder))
+            == host(encoder, encoding.ranks.get(position / per_encoder))
+    })
 }
 
-/// What a scheduler's groups bound its steps to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ceilings {
-    /// Tokens of one step, and of one prefill chunk: the widest prefill bucket the workers
-    /// captured; `u32::MAX` when they captured none, and nothing binds.
-    pub tokens: u32,
-    /// Calls of one step: the largest bucket's rows; `usize::MAX` when none binds.
-    pub rows: usize,
-}
+/// `config` with its limits lowered to what `groups`' workers hold, once the deployment passes
+/// the startup checks (SD §7.1; `S/core.rs:185-236`, `S/submission.rs:93-105`,
+/// `S/run.rs:108-162`, `S/worker/codecs.rs`).
+///
+/// The checks: at least one group; every group that runs calls of a token sequence states its
+/// longest sequence; and, when a group encodes video, every group that decodes video has one that
+/// encodes its units on the hosts that decoded them ([`encodes_on_host`]). The limits:
+/// `max_running_requests` within `1..=` the slots ([`slots`]), which give each running request
+/// the slot its state lives in, `max_num_batched_tokens` within `1..=` the widest prefill bucket's tokens, and
+/// `max_batch` at most the largest bucket's rows ([`ceilings`]); a bound no group states binds
+/// nothing.
+///
+/// # Errors
+///
+/// [`Error::InvalidRequest`] naming the first check the deployment fails.
+pub(super) fn resolved(
+    mut config: SchedulerConfig,
+    groups: &[WorkerGroup],
+) -> Result<SchedulerConfig, Error> {
+    if groups.is_empty() {
+        return Err(Error::InvalidRequest(
+            "the workers state no worker group to schedule on".into(),
+        ));
+    }
 
-/// The ceilings of a scheduler whose workers captured the buckets of `capacities`: the step's
-/// tokens and a prefill chunk at most the widest prefill bucket's tokens, its calls at most the
-/// largest bucket's rows. A bound no captured bucket states (no group captured a prefill, or any,
-/// bucket: no such batch is formed) does not bind.
-pub fn ceilings<'a>(capacities: impl IntoIterator<Item = &'a Capacity>) -> Ceilings {
-    let buckets: Vec<&crate::batch::Shape> = capacities
-        .into_iter()
-        .flat_map(|capacity| &capacity.buckets)
+    let sequences = |group: &&WorkerGroup| {
+        super::types::SEQUENCE_PHASES
+            .iter()
+            .any(|&phase| group.serves(phase))
+    };
+    if let Some(group) = groups
+        .iter()
+        .filter(sequences)
+        .find(|group| group.capacity.max_model_len == 0)
+    {
+        return Err(Error::InvalidRequest(format!(
+            "worker group {} runs token sequences and states no longest sequence",
+            group.config.id.0
+        )));
+    }
+
+    // A decoded video unit is a host product its encoder reads in place, so a decoder whose units
+    // no encoder can read on their hosts could never finish a request.
+    let encoders: Vec<&WorkerGroup> = groups
+        .iter()
+        .filter(|group| group.serves(Phase::VideoEncode))
         .collect();
-
-    let tokens = buckets
+    let stranded = groups
         .iter()
-        .filter(|shape| shape.variant.stage() == crate::batch::Stage::Prefill)
-        .map(|shape| shape.tokens)
-        .max()
-        .unwrap_or(u32::MAX);
-    let rows = buckets
-        .iter()
-        .map(|shape| shape.rows as usize)
-        .max()
-        .unwrap_or(usize::MAX);
+        .filter(|group| group.serves(Phase::VideoDecode))
+        .find(|decoder| {
+            !encoders.is_empty()
+                && !encoders
+                    .iter()
+                    .any(|encoder| encodes_on_host(groups, &decoder.config, &encoder.config))
+        });
+    if let Some(decoder) = stranded {
+        return Err(Error::InvalidRequest(format!(
+            "worker group {} decodes video units that no video encoding group encodes on the \
+             hosts that decoded them",
+            decoder.config.id.0
+        )));
+    }
 
-    Ceilings { tokens, rows }
+    // Every running request holds a slot of a group of each phase it runs, whose state (a KV
+    // cache's pages, a trajectory) lives in it: the groups' slots bound the running requests, and
+    // a rank holds fewer slots than the deployment states when its share of its GPU holds no
+    // more (`specs/engine-worker-port.md` §1, `request_slots`).
+    if let Some(slots) = slots(groups) {
+        let slots = usize::try_from(slots).unwrap_or(usize::MAX);
+        config.max_running_requests = config.max_running_requests.min(slots).max(1);
+    }
+
+    let ceilings = ceilings(groups.iter().map(|group| &group.capacity));
+    let tokens = usize::try_from(ceilings.tokens).unwrap_or(usize::MAX);
+    config.max_num_batched_tokens = config.max_num_batched_tokens.clamp(1, tokens.max(1));
+    if let Some(rows) = NonZeroUsize::new(ceilings.rows) {
+        config.max_batch = config.max_batch.min(rows);
+    }
+    Ok(config)
 }
 
-#[cfg(test)]
-impl WorkerGroup {
-    pub(crate) fn capacity_for_test(&self) -> &Capacity {
-        &self.capacity
-    }
-
-    pub(crate) fn capacity_mut(&mut self) -> &mut Capacity {
-        &mut self.capacity
-    }
-
-    pub(crate) fn config_for_test(&self) -> &WorkerGroupConfig {
-        &self.config
-    }
-
-    pub(crate) fn config_mut(&mut self) -> &mut WorkerGroupConfig {
-        &mut self.config
-    }
-
-    pub(crate) fn layout_for_test(&self) -> &runtime::Group {
-        &self.layout
-    }
-
-    pub(crate) fn layout_mut(&mut self) -> &mut runtime::Group {
-        &mut self.layout
-    }
-
-    pub(crate) fn set_num_requests_for_test(&mut self, count: u32) {
-        self.num_requests = count;
-    }
-
-    pub(crate) fn set_in_flight_for_test(&mut self, calls: u32) {
-        self.in_flight = calls;
-    }
-
-    pub(crate) fn add_in_flight_for_test(&mut self, calls: u32) {
-        self.in_flight += calls;
-    }
+/// The requests `groups` hold slots for at once: per phase some group serves, the slots of the
+/// groups that serve it together (replicas of a stage each hold their own), and the least of
+/// those over the phases, since a request holds a slot in a group of every phase it runs. `None`
+/// when no group serves a phase.
+pub(super) fn slots(groups: &[WorkerGroup]) -> Option<u32> {
+    Phase::ALL
+        .into_iter()
+        .filter_map(|phase| {
+            groups
+                .iter()
+                .filter(|group| group.serves(phase))
+                .map(|group| group.capacity.slots)
+                .reduce(u32::saturating_add)
+        })
+        .min()
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Instant;
 
     use crate::batch::{Batch, BatchId, Columns, Extent, Phase, Shape, Variant};
-    use proto::config::{WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank};
-    use storage::runtime::{self, GroupId};
+    use proto::config::{
+        BlockConfig, BlockDistribution, HostBlock, SchedulerConfig, WorkerGroupConfig,
+        WorkerGroupId, WorkerGroupRole, WorkerRank,
+    };
+    use proto::request::{GenerationRequest, RequestId};
+    use storage::QueuePair;
+    use storage::runtime::{self, Completion, GroupId, Region, Tier};
 
-    use super::super::Request;
+    use super::super::{Blocks, Executor, Request, RequestStatus, Scheduler};
     use super::{Capacity, WorkerGroup};
 
+    struct Idle;
+
+    impl Executor for Idle {
+        fn submit(&self, _: Batch) {}
+
+        fn map(
+            &self,
+            _: GroupId,
+            _: u32,
+            _: runtime::RequestId,
+            _: runtime::Request,
+            _: Completion,
+        ) {
+        }
+
+        fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
+    }
+
+    /// A group of `role` named `id` whose ranks lie on `hosts`, one per rank.
     fn config(id: &str, role: WorkerGroupRole, hosts: &[&str]) -> WorkerGroupConfig {
         WorkerGroupConfig {
             id: WorkerGroupId(id.to_owned()),
@@ -673,10 +480,13 @@ mod tests {
         }
     }
 
+    /// The media pipeline of the video groups of the cases.
     fn pipeline() -> uniserve::video::Pipeline {
         testkit::layouts::pipeline()
     }
 
+    /// Workers that state `phases`, each served by a stage of `rows` requests, over 8 slots; a
+    /// group that serves a phase of the media pipeline states the pipeline.
     fn capacity(phases: &[Phase], rows: u32) -> Capacity {
         let pipeline = pipeline();
         let media = phases.iter().any(|phase| pipeline.phases.contains(phase));
@@ -719,24 +529,150 @@ mod tests {
         WorkerGroup::new(config, capacity, layout).unwrap()
     }
 
+    /// A scheduler over `groups`, numbered from 0 in order, each with a slot region of its own
+    /// whose available units are `free`.
+    fn scheduler(groups: Vec<(WorkerGroupConfig, Capacity)>, free: &[u32]) -> Scheduler {
+        let ids: Vec<GroupId> = (0..groups.len())
+            .map(|index| GroupId(u8::try_from(index).unwrap()))
+            .collect();
+        let layout = runtime::Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: ids
+                .iter()
+                .map(|id| Region {
+                    name: format!("slots-{}", id.0),
+                    tier: Tier::Device,
+                    space: format!("slots-{}", id.0),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 9,
+                    limit: 9,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                })
+                .collect(),
+            classes: Vec::new(),
+            trajectory: 0,
+            groups: ids
+                .iter()
+                .map(|id| runtime::Group {
+                    id: *id,
+                    memory: format!("memory-{}", id.0),
+                    slots: id.0,
+                    regions: Vec::new(),
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                })
+                .collect(),
+            schedulers: vec![ids.clone()],
+        };
+        let opened = runtime::Opened {
+            regions: ids.iter().map(|id| (id.0 + 1, 9)).collect(),
+            segments: Vec::new(),
+            limits: Vec::new(),
+            registers: vec![runtime::Registers {
+                completed: Vec::new(),
+                capacity: Vec::new(),
+            }],
+            session: 0,
+            version: None,
+        };
+
+        let (output, _) = crossbeam_channel::unbounded();
+        let mut scheduler = Scheduler::new(
+            SchedulerConfig::default(),
+            proto::request::GenerationLimits::default(),
+            &layout,
+            &opened,
+            0,
+            QueuePair::create(4096, 1).unwrap(),
+            groups,
+            None,
+            Box::new(Idle),
+            output,
+            Arc::new(crate::batch::Generations::default()),
+            crate::scheduler::tests::tuned(),
+        )
+        .unwrap();
+        *scheduler.kv.available_mut() = free.to_vec();
+        scheduler
+    }
+
     fn request(id: u64) -> Request {
-        Request::for_test(id)
+        let input = GenerationRequest {
+            trace: 0,
+            request_id: RequestId(id),
+            prompt_token_ids: vec![1, 2, 3],
+            multimodal_inputs: Default::default(),
+            sampling: Default::default(),
+            max_und_tokens: 4,
+            stop_strings: Vec::new(),
+            stop_token_ids: Vec::new(),
+            priority: 0,
+            cache: Default::default(),
+            include_stop_token: false,
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        };
+        let now = Instant::now();
+        Request {
+            id: RequestId(id),
+            input: input.into(),
+            arrival: now,
+            status: RequestStatus::Running,
+            placement: [None; Phase::COUNT],
+            attachments: Vec::new(),
+            scheduled: [0; Phase::COUNT],
+            completed: [0; Phase::COUNT],
+            plan: None,
+            early: Vec::new(),
+            blocks: vec![Blocks::default()],
+            queued: false,
+            pending: 0,
+            token_ids: vec![1, 2, 3],
+            num_prompt_tokens: 3,
+            num_computed_tokens: 0,
+            num_cached_tokens: 0,
+            num_host_tokens: 0,
+            listing: 0,
+            keys: Vec::new(),
+            spec_token_ids: Vec::new(),
+            num_draft_tokens: 0,
+            live: 0,
+            live_asked: 0,
+            num_encoded_inputs: 0,
+            encodings: Vec::new(),
+            unpinned: Vec::new(),
+            crossings: Vec::new(),
+            num_acknowledged_tokens: 0,
+            terminal: None,
+            event_credit: 64,
+            event_window: 64,
+            draft_limit: 0,
+            last_progress: now,
+            callable: true,
+            path: None,
+        }
     }
 
+    /// The scheduler's side of one call of `phase`: counted when scheduled, as the stage counts
+    /// it.
     fn schedule(group: &mut WorkerGroup, request: &mut Request, phase: Phase) {
-        assert!(group.has_room(phase, request.holds_stage(phase, group)));
-        request.record_scheduled_call(phase, 0);
-        group.occupy(phase, request.in_flight(phase));
+        assert!(request.group_has_room(phase, group));
+        request.scheduled[phase.index()] += 1;
+        request.occupy_group(phase, group);
     }
 
+    /// The scheduler's side of the output of a call of `phase`, applied in order.
     fn complete(group: &mut WorkerGroup, request: &mut Request, phase: Phase) {
-        let index = request.completed_count(phase);
-        request.complete(phase, index);
-        group.vacate(
-            phase,
-            request.in_flight(phase),
-            request.finished_denoising(group),
-        );
+        request.completed[phase.index()] += 1;
+        request.vacate_group(phase, group);
     }
 
     fn batch(phase: Phase, calls: u64) -> Batch {
@@ -749,7 +685,7 @@ mod tests {
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::decode(0, Variant::DecodeGreedy),
-            requests: (0..calls).map(proto::request::RequestId).collect(),
+            requests: (0..calls).map(RequestId).collect(),
             columns: Columns::default(),
             media: Vec::new(),
             new_slots: Vec::new(),
@@ -791,12 +727,12 @@ mod tests {
         // The first request's pipelined decodes run beside each other; the second waits for both.
         schedule(&mut group, &mut first, Phase::Decode);
         schedule(&mut group, &mut first, Phase::Decode);
-        assert!(!group.has_room(Phase::Decode, second.holds_stage(Phase::Decode, &group)));
+        assert!(!second.group_has_room(Phase::Decode, &group));
 
         complete(&mut group, &mut first, Phase::Decode);
-        assert!(!group.has_room(Phase::Decode, second.holds_stage(Phase::Decode, &group)));
+        assert!(!second.group_has_room(Phase::Decode, &group));
         complete(&mut group, &mut first, Phase::Decode);
-        assert!(group.has_room(Phase::Decode, second.holds_stage(Phase::Decode, &group)));
+        assert!(second.group_has_room(Phase::Decode, &group));
     }
 
     #[test]
@@ -810,27 +746,14 @@ mod tests {
         schedule(&mut group, &mut first, Phase::VideoEncode);
 
         // The second round returns first: it waits in `early` and counts once the first returns.
-        first.complete(Phase::VideoEncode, 1);
-        group.vacate(
-            Phase::VideoEncode,
-            first.in_flight(Phase::VideoEncode),
-            first.finished_denoising(&group),
-        );
-        assert!(!group.has_room(
-            Phase::VideoEncode,
-            second.holds_stage(Phase::VideoEncode, &group)
-        ));
+        first.early.push((Phase::VideoEncode, 1));
+        first.vacate_group(Phase::VideoEncode, &mut group);
+        assert!(!second.group_has_room(Phase::VideoEncode, &group));
 
-        first.complete(Phase::VideoEncode, 0);
-        group.vacate(
-            Phase::VideoEncode,
-            first.in_flight(Phase::VideoEncode),
-            first.finished_denoising(&group),
-        );
-        assert!(group.has_room(
-            Phase::VideoEncode,
-            second.holds_stage(Phase::VideoEncode, &group)
-        ));
+        first.early.clear();
+        first.completed[Phase::VideoEncode.index()] = 2;
+        first.vacate_group(Phase::VideoEncode, &mut group);
+        assert!(second.group_has_room(Phase::VideoEncode, &group));
     }
 
     #[test]
@@ -842,26 +765,17 @@ mod tests {
         let (mut first, second) = (request(1), request(2));
 
         schedule(&mut group, &mut first, Phase::LatentPrepare);
-        assert!(!group.has_room(
-            Phase::LatentPrepare,
-            second.holds_stage(Phase::LatentPrepare, &group)
-        ));
+        assert!(!second.group_has_room(Phase::LatentPrepare, &group));
 
         // Between its calls nothing of the first request is in flight, and it keeps the denoiser.
         complete(&mut group, &mut first, Phase::LatentPrepare);
         schedule(&mut group, &mut first, Phase::Denoise);
         complete(&mut group, &mut first, Phase::Denoise);
-        assert!(!group.has_room(
-            Phase::LatentPrepare,
-            second.holds_stage(Phase::LatentPrepare, &group)
-        ));
+        assert!(!second.group_has_room(Phase::LatentPrepare, &group));
 
         schedule(&mut group, &mut first, Phase::Denoise);
         complete(&mut group, &mut first, Phase::Denoise);
-        assert!(group.has_room(
-            Phase::LatentPrepare,
-            second.holds_stage(Phase::LatentPrepare, &group)
-        ));
+        assert!(second.group_has_room(Phase::LatentPrepare, &group));
     }
 
     #[test]
@@ -871,27 +785,20 @@ mod tests {
             capacity(&[Phase::LatentPrepare, Phase::Denoise], 1),
         );
         let (mut first, second) = (request(1), request(2));
-        first.assign_phase(Phase::LatentPrepare, group.id());
-        first.assign_phase(Phase::Denoise, group.id());
+        first.placement[Phase::LatentPrepare.index()] = Some(group.id());
+        first.placement[Phase::Denoise.index()] = Some(group.id());
         group.join();
 
         schedule(&mut group, &mut first, Phase::LatentPrepare);
         complete(&mut group, &mut first, Phase::LatentPrepare);
         schedule(&mut group, &mut first, Phase::Denoise);
         complete(&mut group, &mut first, Phase::Denoise);
-        first.set_status_for_test(super::super::RequestStatus::Finished);
-        assert!(!group.has_room(
-            Phase::LatentPrepare,
-            second.holds_stage(Phase::LatentPrepare, &group)
-        ));
+        first.status = RequestStatus::Finished;
+        assert!(!second.group_has_room(Phase::LatentPrepare, &group));
 
-        let held = first.held_stages_on(&group);
-        group.leave(&held);
-        assert!(group.has_room(
-            Phase::LatentPrepare,
-            second.holds_stage(Phase::LatentPrepare, &group)
-        ));
-        assert_eq!(group.num_requests(), 0);
+        first.leave_group(&mut group);
+        assert!(second.group_has_room(Phase::LatentPrepare, &group));
+        assert_eq!(group.occupancy.requests(), 0);
     }
 
     #[test]
@@ -916,5 +823,242 @@ mod tests {
         assert!(capacity.holds(&batch(Phase::Verify, 0), Phase::Verify));
         assert!(!capacity.holds(&batch(Phase::Verify, 1), Phase::Verify));
         assert!(capacity.holds(&batch(Phase::Mux, 5), Phase::Mux));
+    }
+
+    #[test]
+    fn a_request_stays_on_the_group_it_runs_on() {
+        let model = || {
+            (
+                config("model", WorkerGroupRole::Model, &["a"]),
+                capacity(&[Phase::Prefill, Phase::Decode], 1),
+            )
+        };
+        let mut scheduler = scheduler(vec![model(), model()], &[4, 4]);
+        scheduler.groups[1].occupancy.set_requests(3);
+        let mut placed = request(1);
+        placed.placement[Phase::Prefill.index()] = Some(GroupId(1));
+
+        // Neither the load nor the policy moves it.
+        let candidates = scheduler.candidates(&placed, Phase::Decode);
+        assert_eq!(candidates, [GroupId(0), GroupId(1)]);
+        assert_eq!(
+            scheduler.choose(&placed, &candidates, Some(0)),
+            Some(GroupId(1))
+        );
+
+        // Placed on both, by an earlier phase on the later configured, it stays on the first
+        // configured.
+        placed.placement[Phase::TextEncode.index()] = Some(GroupId(1));
+        placed.placement[Phase::Prefill.index()] = Some(GroupId(0));
+        let candidates = scheduler.candidates(&placed, Phase::Decode);
+        assert_eq!(candidates, [GroupId(0), GroupId(1)]);
+        assert_eq!(
+            scheduler.choose(&placed, &candidates, None),
+            Some(GroupId(0))
+        );
+    }
+
+    #[test]
+    fn a_new_request_goes_where_the_policy_names_or_to_the_least_loaded_group() {
+        let model = || {
+            (
+                config("model", WorkerGroupRole::Model, &["a"]),
+                capacity(&[Phase::Prefill], 1),
+            )
+        };
+        let mut scheduler = scheduler(vec![model(), model(), model()], &[5, 3, 4]);
+        scheduler.groups[0].occupancy.set_requests(2);
+        scheduler.groups[1].occupancy.set_requests(1);
+        scheduler.groups[2].occupancy.set_requests(1);
+        let fresh = request(1);
+        let candidates = scheduler.candidates(&fresh, Phase::Prefill);
+
+        assert_eq!(
+            scheduler.choose(&fresh, &candidates, Some(0)),
+            Some(GroupId(0))
+        );
+        // An index that names no candidate is passed over: the fewest placed requests, then the
+        // most free slots.
+        assert_eq!(
+            scheduler.choose(&fresh, &candidates, Some(3)),
+            Some(GroupId(2))
+        );
+
+        // Equal load and free slots go to the first configured.
+        *scheduler.kv.available_mut() = vec![4, 4, 4];
+        assert_eq!(
+            scheduler.choose(&fresh, &candidates, None),
+            Some(GroupId(1))
+        );
+    }
+
+    #[test]
+    fn a_group_without_a_free_slot_takes_only_the_requests_it_holds() {
+        let model = || {
+            (
+                config("model", WorkerGroupRole::Model, &["a"]),
+                capacity(&[Phase::Prefill, Phase::Decode], 1),
+            )
+        };
+        let scheduler = scheduler(vec![model(), model()], &[0, 2]);
+        let mut held = request(1);
+
+        assert_eq!(scheduler.candidates(&held, Phase::Prefill), [GroupId(1)]);
+        held.placement[Phase::Prefill.index()] = Some(GroupId(0));
+        assert_eq!(
+            scheduler.candidates(&held, Phase::Decode),
+            [GroupId(0), GroupId(1)]
+        );
+    }
+
+    #[test]
+    fn a_video_unit_is_encoded_on_the_host_that_decoded_it() {
+        // Two decoding ranks, one unit each, on hosts `a` and `b`.
+        let block = |ranks: Vec<usize>| BlockConfig {
+            distribution: Some(BlockDistribution::TemporalUnits),
+            ..BlockConfig::parallel(ranks)
+        };
+        let with = |mut config: WorkerGroupConfig, name: &str, ranks: Vec<usize>| {
+            config.blocks.insert(name.to_owned(), block(ranks));
+            config
+        };
+        let decoder = with(
+            config("decoder", WorkerGroupRole::Model, &["a", "b"]),
+            "video_decoder",
+            vec![0, 1],
+        );
+        // The codec on the decoder's hosts in order; in the other order; on one rank only.
+        let beside = with(
+            config("beside", WorkerGroupRole::Model, &["a", "b"]),
+            HostBlock::VideoCodec.name(),
+            vec![0, 1],
+        );
+        let crossed = with(
+            config("crossed", WorkerGroupRole::Model, &["b", "a"]),
+            HostBlock::VideoCodec.name(),
+            vec![0, 1],
+        );
+        let narrow = with(
+            config("narrow", WorkerGroupRole::Model, &["a"]),
+            HostBlock::VideoCodec.name(),
+            vec![0],
+        );
+
+        let scheduler = scheduler(
+            vec![
+                (decoder, capacity(&[Phase::VideoDecode], 1)),
+                (crossed, capacity(&[Phase::VideoEncode], 1)),
+                (beside, capacity(&[Phase::VideoEncode], 1)),
+                (narrow, capacity(&[Phase::VideoEncode], 1)),
+            ],
+            &[4, 4, 4, 4],
+        );
+        let mut video = request(1);
+        video.placement[Phase::VideoDecode.index()] = Some(GroupId(0));
+
+        assert_eq!(
+            scheduler.candidates(&video, Phase::VideoEncode),
+            [GroupId(2)]
+        );
+    }
+
+    #[test]
+    fn a_phase_is_placed_on_a_group_whose_products_reach_the_groups_the_request_is_on() {
+        // Two replicas of a text encoder and of a denoiser, replica `i` on host `i`: the session
+        // states the product classes before the class of stored trajectories, and each denoiser
+        // reading the conditioning its own host's encoder writes, in region 10 on `a` and 11 on
+        // `b`.
+        let text = |id: &str, host: &str| {
+            (
+                config(id, WorkerGroupRole::Model, &[host]),
+                capacity(&[Phase::TextEncode], 1),
+            )
+        };
+        let flow = |id: &str, host: &str| {
+            (
+                config(id, WorkerGroupRole::Model, &[host]),
+                capacity(&[Phase::LatentPrepare, Phase::Denoise], 1),
+            )
+        };
+        let mut scheduler = scheduler(
+            vec![
+                text("text-0", "a"),
+                text("text-1", "b"),
+                flow("flow-0", "a"),
+                flow("flow-1", "b"),
+            ],
+            &[4, 4, 4, 4],
+        );
+        let products = pipeline().products.len();
+        *scheduler.kv.trajectory_mut() = u8::try_from(products).unwrap();
+        let conditioning = pipeline()
+            .kind(uniserve::video::Product::Conditioning)
+            .unwrap();
+        for (index, region) in [(0, 10), (1, 11), (2, 10), (3, 11)] {
+            let mut regions = vec![Vec::new(); products + 1];
+            regions[conditioning] = vec![region];
+            scheduler.groups[index].layout.regions = regions;
+        }
+
+        // Placed nowhere, a request may encode on either; placed on a denoiser, only on the
+        // encoder whose conditioning that denoiser reads.
+        let mut video = request(1);
+        assert_eq!(
+            scheduler.candidates(&video, Phase::TextEncode),
+            [GroupId(0), GroupId(1)]
+        );
+        video.placement[Phase::Denoise.index()] = Some(GroupId(3));
+        assert_eq!(
+            scheduler.candidates(&video, Phase::TextEncode),
+            [GroupId(1)]
+        );
+        video.placement[Phase::Denoise.index()] = Some(GroupId(2));
+        assert_eq!(
+            scheduler.candidates(&video, Phase::TextEncode),
+            [GroupId(0)]
+        );
+    }
+
+    #[test]
+    fn a_phase_is_placed_where_its_products_pass_in_place_before_where_a_crossing_brings_them() {
+        // A text encoder on host `a` writes the conditioning in region 10; one denoiser reads it
+        // there, another on host `b` reads its own host's in region 11 and receives others' in
+        // region 12, where a crossing brings them.
+        let text = (
+            config("text", WorkerGroupRole::Model, &["a"]),
+            capacity(&[Phase::TextEncode], 1),
+        );
+        let flow = |id: &str, host: &str| {
+            (
+                config(id, WorkerGroupRole::Model, &[host]),
+                capacity(&[Phase::LatentPrepare, Phase::Denoise], 1),
+            )
+        };
+        let mut scheduler = scheduler(
+            vec![text, flow("flow-a", "a"), flow("flow-b", "b")],
+            &[4, 4, 4],
+        );
+        let products = pipeline().products.len();
+        *scheduler.kv.trajectory_mut() = u8::try_from(products).unwrap();
+        let conditioning = pipeline()
+            .kind(uniserve::video::Product::Conditioning)
+            .unwrap();
+        for (index, region, received) in [(0, 10, None), (1, 10, None), (2, 11, Some(12))] {
+            let mut regions = vec![Vec::new(); products + 1];
+            regions[conditioning] = vec![region];
+            let mut receives = vec![Vec::new(); products + 1];
+            receives[conditioning].extend(received);
+            let layout = &mut scheduler.groups[index].layout;
+            layout.regions = regions;
+            layout.receives = receives;
+        }
+
+        // Encoded on `a`, the request denoises where it reads the conditioning in place; with no
+        // slot there, where a crossing brings it.
+        let mut video = request(1);
+        video.placement[Phase::TextEncode.index()] = Some(GroupId(0));
+        assert_eq!(scheduler.candidates(&video, Phase::Denoise), [GroupId(1)]);
+        scheduler.kv.available_mut()[1] = 0;
+        assert_eq!(scheduler.candidates(&video, Phase::Denoise), [GroupId(2)]);
     }
 }

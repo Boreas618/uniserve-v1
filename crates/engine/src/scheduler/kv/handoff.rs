@@ -2,6 +2,24 @@
 //! of a lend's pages, which the KV program's handoff hook decides over ([`Handoff`]), and the
 //! import the path it chose calls for. The scheduler's `handoff.rs` owns the roles, the lend and
 //! the exchange with the engine; this file owns the pages.
+//!
+//! A push or a read imports every page of the lend into blocks of the importing request's own
+//! (`Import`), whose full pages are committed under their keys once filled, and it runs from the
+//! lend's tokens; a pull reads the full pages from the tier as any admission reads a prefix, ends
+//! the lend with an import of no page and computes the tokens past its hit, the prompt's partial
+//! last page among them. An import that fails leaves the request to an admission of its own,
+//! which computes its prompt.
+//!
+//! A model that keeps a recurrent state (an `overwrite` context, `specs/design.md` §6.2) hands
+//! its state off as it does its pages: a prefill that transfers keeps the state at the prompt's
+//! end in the chunk that ends the prompt (`tables::kept_for`), the push or the read imports that
+//! checkpoint beside the attention pages, and the request runs from the lend's tokens, computing
+//! none of the prompt again. A state at a block boundary is committed under the block's key as
+//! any checkpoint; one inside a block is the request's own, never committed. Another
+//! migration's lend holds checkpoints at block boundaries only: its import brings the one at the
+//! last boundary of the lend's tokens, and the request computes the tokens after it. Its tiers never hold
+//! the state a pull would need, so the hook is shown no page a pull could read and takes a push
+//! or a read.
 
 use proto::request::Lend;
 use scheduling::kv::{Found, Handoff, Path, Tier, Transport};
@@ -26,7 +44,7 @@ impl Kv {
         let Some(class) = attention_class(request, groups) else {
             return 0;
         };
-        let keys = request.class_keys(class);
+        let keys = request.keys.get(class).map_or(&[][..], Vec::as_slice);
         let group = kv_group(request, groups).unwrap_or(runtime::GroupId(0));
         let leading = self
             .expected_hit(keys, group)
@@ -38,7 +56,10 @@ impl Kv {
 
     /// The handoff of `request`'s `lend` as this replica's tiers hold its pages by `cache`, the
     /// input of the KV program's handoff hook; `local` when the lend lies in this host's buffer
-    /// pool.
+    /// pool. A model that keeps a recurrent state is shown no page on the host tier or the
+    /// store: the snapshot it continues from is imported with the pages, never pulled. `None`
+    /// when the request imports nothing and its path is a pull of what the tiers hold: its model
+    /// has no class every request reads.
     pub(crate) fn handoff(
         &self,
         request: &Request,
@@ -53,7 +74,7 @@ impl Kv {
             .get(class)
             .map_or(1, |&(_, block)| block.max(1));
         let pages = lend.tokens / block;
-        let keys = request.class_keys(class);
+        let keys = request.keys.get(class).map_or(&[][..], Vec::as_slice);
         let keys = keys.get(..pages as usize).unwrap_or(keys);
         let tiers = self.expected_hit(keys, group);
         let leading = |bit: u8| {
@@ -91,7 +112,11 @@ impl Kv {
     }
 
     /// The first round of the admission of `request`, which imports a lend from `lender` once
-    /// its path is known.
+    /// its path is known: for a push or a read, the import of every lent page of each class every
+    /// request reads and, for a model that keeps a recurrent state, of the checkpoint of the
+    /// state at the prompt's end; for a pull, the admission's own round and an import of no
+    /// page, which ends the lend. A request with no lend, no path or no owner yet asks its
+    /// admission's own round.
     pub(crate) fn handoff_requests(
         &self,
         request: &mut Request,
@@ -100,14 +125,14 @@ impl Kv {
     ) -> Vec<runtime::Request> {
         let (Some(lend), Some(path), Some(owner), Some(lender)) = (
             request.generation().and_then(|input| input.lend.clone()),
-            request.path(),
+            request.path,
             kv_owner(request),
             lender,
         ) else {
             return self.admission_requests(request, step);
         };
         // The Storage Server's span of the handoff names the request.
-        let trace = request.trace();
+        let trace = request.input.trace();
         let (push, transport) = match path {
             Path::Push(transport) => (true, transport),
             Path::Read(transport) => (false, transport),
@@ -143,7 +168,10 @@ impl Kv {
                 state_shape(request, step.groups),
             ))
             .collect();
-        request.reset_for_handoff_import(shapes.len());
+        request.blocks = vec![Blocks::default(); shapes.len()];
+        (request.live, request.live_asked) = (0, 0);
+        request.num_cached_tokens = 0;
+        request.num_host_tokens = 0;
         vec![runtime::Request::Import {
             owner,
             tables,
@@ -155,7 +183,13 @@ impl Kv {
     }
 
     /// Applies the response to `request`'s `Import` of `tables` for `owner` and returns the
-    /// requests it calls for.
+    /// requests it calls for. Blocks imported for a lend of `tokens` tokens hold its prompt up to
+    /// them: each class's full pages are committed under their keys, read-only from now on, its
+    /// partial last page is the request's to write on, and the blocks of its first chunk and the
+    /// low watermark follow, so that it runs from the lend's tokens. A recurrent state's
+    /// checkpoint imported is the table's base, committed under its key when the lend's tokens
+    /// end a block and the request's own otherwise. A failed import leaves the request to the admission's own round, which computes what no
+    /// tier holds. An import of no page holds nothing.
     pub(super) fn imported(
         &self,
         request: &mut Request,
@@ -188,21 +222,23 @@ impl Kv {
             _ => tokens,
         };
         let mut follow = Vec::new();
-        let mut blocks = request.snapshot_blocks();
         for &(class, at, pages) in tables {
             let Some(&(kind, block)) = shapes.get(usize::from(class)) else {
                 continue;
             };
-            let keys = request.class_keys(usize::from(class));
+            let keys = request.keys.get(usize::from(class));
             if kind.is_state() {
+                // The checkpoint is the table's base. At a block boundary it is committed under
+                // its key as a checkpoint the request computed itself would be; inside a block it
+                // holds the state of the lend's tokens, which no block's key names.
                 let key = keys
-                    .get(at as usize)
+                    .and_then(|keys| keys.get(at as usize))
                     .filter(|_| reached.is_multiple_of(block.max(1)));
                 if let Some(key) = key {
                     let tokens = u16::try_from(block).unwrap_or(u16::MAX);
                     follow.push(commit(owner, class, at, *key, tokens));
                 }
-                if let Some(table) = blocks.get_mut(usize::from(class)) {
+                if let Some(table) = request.blocks.get_mut(usize::from(class)) {
                     *table = Blocks {
                         first: at,
                         shared: at + u32::from(key.is_some()),
@@ -214,13 +250,13 @@ impl Kv {
             }
             let full = reached / block.max(1);
             for at in 0..full {
-                let Some(key) = keys.get(at as usize) else {
+                let Some(key) = keys.and_then(|keys| keys.get(at as usize)) else {
                     continue;
                 };
                 let tokens = u16::try_from(block).unwrap_or(u16::MAX);
                 follow.push(commit(owner, class, at, *key, tokens));
             }
-            if let Some(table) = blocks.get_mut(usize::from(class)) {
+            if let Some(table) = request.blocks.get_mut(usize::from(class)) {
                 *table = Blocks {
                     first: 0,
                     shared: full,
@@ -229,18 +265,22 @@ impl Kv {
                 };
             }
         }
-        request.apply_handoff_imported(reached, blocks);
+        request.num_cached_tokens = reached;
 
         // The first chunk's blocks, from where the request continues.
-        let mut blocks = request.snapshot_blocks();
+        let mut blocks = request.blocks.clone();
         self.first_call_asks(request, (owner, reached), (&mut blocks, &mut follow), step);
-        request.commit_block_tables(blocks);
+        request.blocks = blocks;
         follow
     }
 }
 
 /// The state table's entry a handoff of `tokens` lent tokens imports for a model that keeps a
-/// recurrent state of `state` (its class, block and interval), as `(class, position, 1)`.
+/// recurrent state of `state` (its class, block and interval), as `(class, position, 1)`: for a
+/// `whole` prompt the checkpoint of the state after the tokens, which the prefill kept when its
+/// last chunk ended the prompt; otherwise the checkpoint at the last block boundary of the tokens.
+/// `None` without a state, without tokens, or short of a block's tokens outside a whole prompt,
+/// where the request computes its prompt from its start.
 fn snapshot(tokens: u32, whole: bool, state: Option<(usize, u32, u32)>) -> Option<(u8, u32, u32)> {
     let (class, block, _) = state?;
     let position = match whole {

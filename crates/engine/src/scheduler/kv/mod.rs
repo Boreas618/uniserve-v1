@@ -18,45 +18,46 @@
 //! decision is a function of the state below and of what the call states, so a [`Kv`] is built
 //! and tested without a scheduler ([`Kv::new`]).
 //!
-//! - `events.rs`: ZMQ KV event publishing for committed pages.
 //! - `cache.rs`: the [`Cached`] row of every cached block the scheduler knows of, the eviction
 //!   order of each region, the write policy's refusals, and what each completion states of them.
-//! - `tables.rs`: keying, sizing, lookup, and admission request rounds.
+//! - `tables.rs`: a request's tables, from its keys and the hit its admission rounds find to
+//!   the blocks its calls need, commit and give up.
 //! - `handoff.rs`: the pages of a handoff's import as the decode side's tiers hold them.
-//! - `completions.rs`: completion table updates, commits, releases, write policy, and draft drops.
-//! - `running.rs`: running-request block coverage, lookahead allocations, and drain/reserve sizing.
 //! - this file: the session's classes and regions, and each region's units.
 
 mod cache;
-mod completions;
+mod commits;
 mod events;
 mod handoff;
-mod running;
 mod tables;
 #[cfg(test)]
-pub(super) mod tests;
+mod tests;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ops::Range;
 
-use proto::config::{KvEventsConfig, SchedulerConfig};
+use proto::config::SchedulerConfig;
 use storage::Key;
-use storage::runtime::{self, Completion, OwnerId, Tier};
+use storage::runtime::{self, Completion, Tier};
 
-use super::{Budget, ENCODER_IDENTITIES, Error, WorkerGroup, differ};
+use super::group::{pipeline, products};
+use super::request::Request;
+use super::{Budget, ENCODER_IDENTITIES, Error, WorkerGroup, agreed, differ};
+use crate::batch::Phase;
+use events::Events;
+use proto::config::KvEventsConfig;
+use uniserve::video::Product;
 
 pub(crate) use cache::{Cached, covered, stamped_groups};
-use events::Events;
-pub(super) use running::{
-    ahead, count_asked, draft_class, draft_order, draft_tokens, fit_chunk, holds_blocks_for,
-    next_call, settled,
-};
-pub(super) use tables::{kept_for, kv_owner, restored, state_shape};
 
 /// The tier bits of [`Cached::tiers`], as a `Listing` states them.
-pub(super) const DEVICE: u8 = 1;
-pub(super) const HOST: u8 = 2;
-pub(super) const REMOTE: u8 = 4;
+pub(crate) const DEVICE: u8 = 1;
+pub(crate) const HOST: u8 = 2;
+pub(crate) const REMOTE: u8 = 4;
+pub(super) use commits::{draft_order, draft_tokens, settled};
+pub(super) use tables::{
+    ahead, count_asked, draft_class, fit_chunk, holds_blocks_for, kept_for, kv_owner, next_call,
+    restored, state_shape,
+};
 
 /// What the scheduler states of itself to a KV decision that prepares a request's calls, borrowed
 /// for the call: the worker groups the request may run on, the scheduler's resolved
@@ -101,7 +102,7 @@ pub(crate) struct Kv {
     /// Per region, its units, from the response to `Open` and from `Resized`.
     capacity: Vec<u32>,
     /// Per region, the units the engine last resized it to, which bound what it holds from then
-    /// on (`drain.rs`): while a shrink has stopped short of them, the scheduler installs the
+    /// on (`resize.rs`): while a shrink has stopped short of them, the scheduler installs the
     /// whole of the region's eviction order, takes none of the units past them for its own
     /// allocations, and shrinks the region again as units come free; they are the units a
     /// request's admission is judged against ([`Kv::declared`]). `None` before the engine
@@ -113,13 +114,13 @@ pub(crate) struct Kv {
     /// pool's ([`Kv::read_capacity`]).
     available: Vec<u32>,
     /// Per region, whether its view is stale: a request the scheduler asked within the region's
-    /// `available` was responded to with `Full`, so `order` holds blocks the buffer pool cannot
-    /// evict for this queue pair (blocks another queue pair evicted or pins, which no response to
-    /// this one names). From then on, for the rest of the session, `available` is the buffer
-    /// pool's word alone and the whole order is installed, as far as a record holds it, so the
-    /// word counts every block of `order` the buffer pool can evict for it and none it cannot
-    /// (SD §4.5 "A stale view"). No response shows such a block gone: an `Allocated` the free
-    /// units served says nothing of them.
+    /// `available` was responded to with `Full`, so `order` holds blocks the buffer pool cannot evict for
+    /// this queue pair (blocks another queue pair evicted or pins, which no response to this one
+    /// names). From then on, for the rest of the session, `available` is the buffer pool's word
+    /// alone and the whole order is installed, as far as a record holds it, so the word counts
+    /// every block of `order` the buffer pool can evict for it and none it cannot (SD §4.5 "A
+    /// stale view"). No response shows such a block gone: an `Allocated` the free units served
+    /// says nothing of them.
     stale: Vec<bool>,
     /// Per region, the `Full` responds read in the step: what the step's trace states of the
     /// stale view ([`Kv::observed`]).
@@ -153,9 +154,9 @@ pub(crate) struct Kv {
     /// The `Commit`s the scheduler submitted whose responses it has not read, by [`Cached::id`] of
     /// their keys, with how many of them name each.
     committing: HashMap<u64, u32>,
-    /// Per region, the `Store`s to the host into it that stored a block (responded to with
-    /// `Stored` after their copy ran): a block whose own `Store` stored nothing waits for this
-    /// count, among others, to move before it is offered to the host again (`Cached::refused`).
+    /// Per region, the `Store`s to the host into it that stored a block (responded to with `Stored` after
+    /// their copy ran): a block whose own `Store` stored nothing waits for this count, among
+    /// others, to move before it is offered to the host again (`Cached::refused`).
     stores: Vec<u64>,
     /// The blocks, by [`Cached::id`], whose last `Store` to the host stored nothing: each step's
     /// `offload` offers each again once something that could change that response has happened. A
@@ -170,8 +171,8 @@ pub(crate) struct Kv {
     offering: HashSet<u64>,
     /// Whether a `Listing` is being applied, whose pages are not offered.
     listing: bool,
-    /// The `List`s submitted, and those responded to, which the buffer pool responds to in the
-    /// order it takes them: a resumed request waits for one asked after it arrived.
+    /// The `List`s submitted, and those responded to, which the buffer pool responds to in the order it
+    /// takes them: a resumed request waits for one asked after it arrived.
     lists_asked: u64,
     lists_responded: u64,
 
@@ -211,11 +212,12 @@ impl Kv {
         groups: &[WorkerGroup],
         rank: u32,
     ) -> Result<Self, Error> {
-        let seeds = WorkerGroup::agreed_seeds(groups)
+        let stated = || groups.iter().map(|group| &group.capacity);
+        let seeds = agreed(stated().map(|capacity| &capacity.seeds))
             .ok_or_else(|| differ("page seeds for their cache groups"))?;
-        let encoder_identity = WorkerGroup::agreed_encoder_identity(groups)
+        let encoder_identity = agreed(stated().map(|capacity| &capacity.encoder_identity))
             .ok_or_else(|| differ(ENCODER_IDENTITIES))?;
-        let latent_seed = WorkerGroup::agreed_latent_seed(groups)
+        let latent_seed = agreed(stated().map(|capacity| &capacity.latent_seed))
             .ok_or_else(|| differ("latent seeds for their stored trajectories"))?;
 
         let regions: Vec<(u8, runtime::Region)> = opened
@@ -297,12 +299,12 @@ impl Kv {
         self.lists_asked
     }
 
-    /// Numbers the scheduler's KV event publisher `ordinal` across the deployment.
-    pub(crate) fn set_event_ordinal(&mut self, ordinal: u32) {
-        self.events.number(ordinal);
+    /// Numbers the scheduler's KV event stream before the publisher starts.
+    pub(crate) fn set_ordinal(&mut self, ordinal: u32) {
+        self.events = Events::new(ordinal);
     }
 
-    /// Applies the step's KV event publishing configuration.
+    /// Applies updated KV event publisher settings.
     pub(crate) fn configure_events(&mut self, settings: &KvEventsConfig) {
         self.events.configure(settings);
     }
@@ -315,9 +317,19 @@ impl Kv {
 
 /// The session's classes and regions (`Open::classes`, `Open::regions`).
 impl Kv {
-    /// How many classes the session declares (saturated to `u8::MAX`).
-    pub(crate) fn class_count(&self) -> u8 {
-        u8::try_from(self.classes.len()).unwrap_or(u8::MAX)
+    /// Number of classes in the session.
+    pub(crate) fn class_count(&self) -> usize {
+        self.classes.len()
+    }
+
+    /// Class indices with a fixed block unit count (KV cache groups and state groups).
+    pub(crate) fn fixed_unit_classes(&self) -> Vec<u8> {
+        self.classes
+            .iter()
+            .zip(0u8..)
+            .filter(|(class, _)| class.units > 0)
+            .map(|(_, class)| class)
+            .collect()
     }
 
     /// The class of stored trajectories.
@@ -330,50 +342,12 @@ impl Kv {
         self.latent_seed
     }
 
-    /// How many regions the session declares.
+    /// Number of regions in the session.
     pub(crate) fn region_count(&self) -> usize {
         self.regions.len()
     }
 
-    /// The buffer pool's number for the region at session index `index`.
-    pub(crate) fn region_number(&self, index: usize) -> Option<u8> {
-        self.regions.get(index).map(|&(number, _)| number)
-    }
-
-    /// The memory region `index` lies in (a rank's product buffer's main process); `None` when
-    /// the region's units exist in every memory that maps it.
-    pub(crate) fn region_memory(&self, index: u8) -> Option<&str> {
-        let (_, stated) = self.regions.get(usize::from(index))?;
-        (!stated.memory.is_empty()).then_some(stated.memory.as_str())
-    }
-
-    /// Bytes per unit in region `index` (at least 1).
-    pub(crate) fn region_unit_bytes(&self, index: u8) -> u64 {
-        self.regions
-            .get(usize::from(index))
-            .map_or(1, |(_, stated)| stated.unit_bytes.max(1))
-    }
-
-    /// The device regions of the KV cache, each once, as indices into the session's regions:
-    /// those of classes with a fixed block size.
-    pub(crate) fn kv_regions(&self, groups: &[WorkerGroup]) -> Vec<usize> {
-        let mut regions: Vec<usize> = self
-            .classes
-            .iter()
-            .zip(0u8..)
-            .filter(|(class, _)| class.units > 0)
-            .flat_map(|(_, class)| {
-                groups
-                    .iter()
-                    .flat_map(move |group| group.regions(class).iter().map(|&region| region.into()))
-            })
-            .collect();
-        regions.sort_unstable();
-        regions.dedup();
-        regions
-    }
-
-    /// The host regions of the session, as indices into its regions.
+    /// Host-tier region indices in the session.
     pub(crate) fn host_regions(&self) -> Vec<usize> {
         self.regions
             .iter()
@@ -383,25 +357,29 @@ impl Kv {
             .collect()
     }
 
-    /// The device regions this queue pair uses: each one's session index and buffer-pool number.
-    pub(crate) fn device_regions(&self) -> Vec<(usize, u8)> {
-        self.used
-            .iter()
-            .filter(|&&(_, index)| self.on_tier(index, Tier::Device))
-            .map(|&(number, index)| (index, number))
-            .collect()
+    /// Protocol number of region `index`.
+    pub(crate) fn region_number(&self, index: u8) -> Option<u8> {
+        self.regions
+            .get(usize::from(index))
+            .map(|&(number, _)| number)
     }
 
-    /// Regions of this queue pair that currently hold more units than their bound: each as
-    /// `(number, index, bound)`.
-    pub(crate) fn bounded_excess(&self) -> Vec<(u8, usize, u32)> {
-        self.used
-            .iter()
-            .filter_map(|&(number, index)| {
-                let bound = self.bound_of(index)?;
-                (self.excess(index) > 0).then_some((number, index, bound))
-            })
-            .collect()
+    /// Memory name of region `index`, when its units live in a specific process memory.
+    pub(crate) fn region_memory(&self, index: u8) -> Option<&str> {
+        let (_, stated) = self.regions.get(usize::from(index))?;
+        (!stated.memory.is_empty()).then_some(stated.memory.as_str())
+    }
+
+    /// Unit size in bytes of region `index` (clamped to at least 1).
+    pub(crate) fn region_unit_bytes(&self, index: u8) -> u64 {
+        self.regions
+            .get(usize::from(index))
+            .map_or(1, |(_, stated)| stated.unit_bytes.max(1))
+    }
+
+    /// The regions the queue pair has capacity words of: each one's number and index.
+    pub(crate) fn used(&self) -> &[(u8, usize)] {
+        &self.used
     }
 
     /// The index of the region the buffer pool numbers `number`.
@@ -503,7 +481,7 @@ impl Kv {
     }
 }
 
-/// Each region's units (SD §4.1, §4.5; `drain.rs`).
+/// Each region's units (SD §4.1, §4.5; `resize.rs`).
 impl Kv {
     /// The units region `region` (an index) holds, as the session's `Open` and its last
     /// `Resized` stated them.
@@ -568,8 +546,8 @@ impl Kv {
     /// the buffer pool may evict once a later `Victims` names them, lowered by the units of the
     /// installed head that `order` no longer holds ([`Kv::left_head`]), and lowered by the units
     /// past the region's bound (its shrink's to take, so no allocation holds units past the bound)
-    /// and by `asked`, per region the units the scheduler's requests not yet responded to take,
-    /// which the buffer pool's word may not show yet.
+    /// and by `asked`, per region the units the scheduler's requests not yet responded to take, which
+    /// the buffer pool's word may not show yet.
     pub(crate) fn read_capacity(&mut self, asked: &[(usize, u32)]) {
         for at in 0..self.used.len() {
             let (_, region) = self.used[at];
@@ -639,7 +617,7 @@ impl Kv {
     }
 
     /// The step's view of each region it has capacity words of, as its trace states it
-    /// (`super::STEPS`): `index:available/word/stale/fulls` per region, where `available` is
+    /// (`schedule::STEPS`): `index:available/word/stale/fulls` per region, where `available` is
     /// what the step's allocations could take, `word` the buffer pool's `available` word as
     /// read, `stale` 1 while the view is stale and `fulls` the `Full` responds read in the step.
     /// Resets the count of `Full` responds for the next step.
@@ -663,7 +641,12 @@ impl Kv {
 
     /// The units of the head installed in region `region` (an index) that `order` no longer
     /// holds: blocks a request of this scheduler pinned since, or that left `cache` (a response
-    /// named them evicted, a `Listing` did not state them).
+    /// named them evicted, a `Listing` did not state them). The buffer pool's word counts those
+    /// it can still evict, such as a block another queue pair cached again under an evicted key,
+    /// and a `Victims` written ahead of the step's requests takes them out of the head. The head
+    /// the buffer pool holds is the last `Victims` it took: the one last submitted, or, while that
+    /// one is without a response, the last responded; both are counted. A block that left `cache` is
+    /// counted as one unit.
     pub(crate) fn left_head(&self, region: usize) -> u32 {
         let (Some(order), Some(installed), Some(responded)) = (
             self.order.get(region),
@@ -683,8 +666,8 @@ impl Kv {
             .fold(0, u32::saturating_add)
     }
 
-    /// The buffer pool responded to a `Victims` of region `number` naming `keys`: the head it
-    /// holds until it takes a later one.
+    /// The buffer pool responded to a `Victims` of region `number` naming `keys`: the head it holds
+    /// until it takes a later one.
     pub(crate) fn victims_responded(&mut self, number: u8, keys: &[Key]) {
         if let Some(region) = self.region_index(number)
             && let Some(responded) = self.responded.get_mut(region)
@@ -713,6 +696,13 @@ impl Kv {
     /// The units region `region` (an index) is declared to hold: the units the engine last
     /// resized it to, or, before any resize and from a drain on, the units its last `Resized`
     /// (or the session's `Open`) stated. A request is too large for the region only beyond these.
+    ///
+    /// The region's current units may lie on either side of them for a while: a shrink that
+    /// stopped short holds more until the units held past the bound come free, and a grow that
+    /// stopped short holds fewer until the memory it waits for is granted to the region's space,
+    /// after which the engine resizes the region again. A request that fits the declared units
+    /// waits through either; refusing it against the current units would refuse a request the
+    /// region holds once its resize completes.
     pub(crate) fn declared(&self, region: usize) -> u32 {
         self.bound_of(region)
             .unwrap_or_else(|| self.capacity(region))
@@ -754,89 +744,121 @@ impl Kv {
     }
 }
 
-/// The entries a buffer-pool request names: its owner, the class (`None` for every class) and
-/// the positions. A `Lend` and a `Detach` name every entry of their owner.
-pub(super) fn span(request: &runtime::Request) -> Option<(OwnerId, Option<u8>, Range<u32>)> {
-    let positions = |at: u32, count: usize| {
-        let count = u32::try_from(count).unwrap_or(u32::MAX);
-        at..at.saturating_add(count)
-    };
-    match request {
-        runtime::Request::Allocate {
-            owner,
-            class,
-            at,
-            count,
-            ..
+/// The state a scheduler's test sets up directly, where its case starts from a cache or regions
+/// no sequence of completions on its bench reaches as briefly.
+/// Where a video request's products lie in the session's classes (SD §4.4 "Classes",
+/// "Products"): the KV decisions size its blocks and find its conditioning by these.
+impl Kv {
+    /// Per declared result of a video request, in position order: the phase whose call writes
+    /// it, its product class, and the units of its block, rounded up from the bytes the group
+    /// that denoises states for the request's captured shape to the unit of the class's region on
+    /// the writing group (SD §4.4 "Classes", "Products"), among `groups`. The request's admission
+    /// asks for each result by an `Allocate` at its position for its owner on the writing group,
+    /// with these units. `None` when a block cannot be sized: no captured shape holds the
+    /// request, or the writing group states no region of the class.
+    pub(super) fn declared_results(
+        &self,
+        request: &Request,
+        groups: &[WorkerGroup],
+    ) -> Option<Vec<(Phase, u8, u32)>> {
+        let (_, _, bytes) = request.media_shape(groups)?;
+        request
+            .declared(groups)
+            .into_iter()
+            .map(|(phase, kind)| {
+                let class = self.product_class(kind, groups)?;
+                let group = request.serving(phase, groups)?;
+                let region = *group.regions(class).first()?;
+                let units = self.units_in(region, *bytes.get(kind)?)?;
+                Some((phase, class, units))
+            })
+            .collect()
+    }
+
+    /// A video request's trajectory's size in units of the host latent region, the host region
+    /// of the class of stored trajectories: the trajectory bytes of the request's captured shape,
+    /// rounded up, or the class's fixed host block size when it states one (SD §3.8, §4.4).
+    /// `None` when no captured shape holds the request or the class has no host region.
+    pub(super) fn trajectory_units(
+        &self,
+        request: &Request,
+        groups: &[WorkerGroup],
+    ) -> Option<u32> {
+        let (_, bytes, _) = request.media_shape(groups)?;
+        let (region, units) = self.classes.get(usize::from(self.trajectory))?.host?;
+        if units > 0 {
+            return Some(units);
         }
-        | runtime::Request::Release {
-            owner,
-            class,
-            at,
-            count,
-            ..
-        } => Some((*owner, Some(*class), positions(*at, *count as usize))),
-        runtime::Request::Pin {
-            owner,
-            class,
-            at,
-            keys,
-        }
-        | runtime::Request::Load {
-            owner,
-            class,
-            at,
-            keys,
-        } => Some((*owner, Some(*class), positions(*at, keys.len()))),
-        runtime::Request::Commit {
-            owner, class, at, ..
-        }
-        | runtime::Request::Clone {
-            owner, class, at, ..
-        }
-        | runtime::Request::Replicate {
-            owner, class, at, ..
-        } => Some((*owner, Some(*class), positions(*at, 1))),
-        runtime::Request::Lend { owner, .. } | runtime::Request::Detach { owner, .. } => {
-            Some((*owner, None, 0..u32::MAX))
-        }
-        _ => None,
+        self.units_in(region, *bytes)
+    }
+
+    /// The class of a video request's conditioning, the product class of its kind.
+    pub(super) fn conditioning_class(&self, groups: &[WorkerGroup]) -> Option<u8> {
+        let kind = pipeline(groups)?.kind(Product::Conditioning)?;
+        self.product_class(kind, groups)
+    }
+
+    /// The class of product kind `kind`: the `kind`-th of the classes just before the class of
+    /// stored trajectories, one per product of the pipeline `groups` serve.
+    pub(super) fn product_class(&self, kind: usize, groups: &[WorkerGroup]) -> Option<u8> {
+        let first = usize::from(self.trajectory()).checked_sub(products(groups).len())?;
+        u8::try_from(first.checked_add(kind)?).ok()
     }
 }
 
-/// The state a scheduler's test sets up directly, where its case starts from a cache or regions
-/// no sequence of completions on its bench reaches as briefly.
 #[cfg(test)]
 impl Kv {
+    /// Every region's units available to allocations.
     pub(crate) fn available_mut(&mut self) -> &mut Vec<u32> {
         &mut self.available
     }
 
+    /// Every region's retiring units.
     pub(crate) fn retiring_mut(&mut self) -> &mut Vec<u32> {
         &mut self.retiring
     }
 
+    /// The session's classes.
     pub(crate) fn classes_mut(&mut self) -> &mut Vec<runtime::Class> {
         &mut self.classes
     }
 
+    /// The session's regions, each with its number.
     pub(crate) fn regions_mut(&mut self) -> &mut Vec<(u8, runtime::Region)> {
         &mut self.regions
     }
 
+    /// The class of stored trajectories.
     pub(crate) fn trajectory_mut(&mut self) -> &mut u8 {
         &mut self.trajectory
     }
 
+    /// Every region's count of `Store`s to the host that stored a block.
     pub(crate) fn stores_mut(&mut self) -> &mut Vec<u64> {
         &mut self.stores
     }
 
+    /// `row` as a row of `cache`, in no eviction order.
     pub(crate) fn insert(&mut self, row: Cached) {
         self.cache.insert(Cached::id(&row.key), row);
     }
+}
 
-    pub(crate) fn conditioning_class_for_test(&self, groups: &[WorkerGroup]) -> Option<u8> {
-        self.conditioning_class(groups)
+#[cfg(test)]
+pub(super) mod fixture {
+    //! A [`Kv`] built alone, over the session of `scheduler::tests::bench`: group A's blocks of
+    //! class `KV` lie in the region numbered 4, group B's in region 5, the product class in
+    //! region 6 and the slot rows in region 7.
+
+    use super::Kv;
+    use crate::scheduler::WorkerGroup;
+    use crate::scheduler::tests::session;
+
+    /// The KV decisions of the bench's session and its groups, with records of `record` bytes.
+    pub(crate) fn kv(record: usize) -> (Kv, Vec<WorkerGroup>) {
+        let (layout, opened, groups) = session();
+        let registers = &opened.registers[0];
+        let kv = Kv::new(&layout, &opened, registers, record, &groups, 0).unwrap();
+        (kv, groups)
     }
 }

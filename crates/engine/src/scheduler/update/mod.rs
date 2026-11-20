@@ -1,10 +1,40 @@
-//! What returns to the scheduler (`specs/scheduler-design.md` §3.5, §3.7, §7.2, §7.3): a batch's
-//! output (`update`, vLLM's `update_from_output`), the buffer pool's completions (`responded`,
-//! including cross-process video replication responses), and external progress messages
-//! (`acknowledge`, `consumed`).
-
-#[cfg(test)]
-mod tests;
+//! What returns to the scheduler, and how a request ends (`specs/scheduler-design.md` §3.5,
+//! §3.7, §7.2, §7.3): a batch's output (`update`, vLLM's `update_from_output`), the buffer pool's
+//! completions (`responded`), the end of a request (`finish`, `release`, `free`), and the messages
+//! that end or advance a request from outside its batches (`cancel`, `acknowledge`, `consumed`).
+//!
+//! # A batch's output
+//!
+//! Each call's output is applied to its request in row order. A request that finished while the
+//! call ran has its output dropped (vLLM's rule) and is released once its last call returns. A
+//! failed call follows the error rules of SD §7.2; a token call's committed tokens are appended,
+//! sent and checked against the stop conditions; a video call reports its progress, and the final
+//! muxing call its artifact. `num_computed_tokens` advanced when the call was scheduled, so only a
+//! verification's rejected drafts are taken back.
+//!
+//! # The buffer pool's completions
+//!
+//! `next_completion` (`mod.rs`) has matched each completion to its request, passed what gives
+//! entries to the executor, and applied what it states of the cache (`learn`); `responded` applies
+//! the rest to the request the owner is for. What a response holds of the request's tables, and
+//! the requests it calls for, are the KV decisions' (`Kv::filled`, `kv/tables.rs`); `responded` keeps the
+//! request's slots, its admission's count of responses and its transfer.
+//!
+//! An admission (a request in `WaitingForRemoteKvs` that is still queued) counts its responses in
+//! `pending`: every completion of one of its requests but a `Copy`, whose `Finish`'s response is the
+//! request's last, and each request a response calls for joins it. When the last response arrives
+//! the request is admitted if its entries hold its first call and low watermark (`settled`);
+//! otherwise the next step's `admit` asks for the rest in one more round, which makes the hit
+//! final. A `Full` returns the request to the waiting queue, detached.
+//!
+//! # Ending a request
+//!
+//! `finish` decides a request's end and `release` delivers it: the terminal event is sent as soon
+//! as it may be (a `Migratable` once no call of the request is in flight, a `Finished` under stop
+//! strings once the daemon's decoder passed every output token), a preempted video request saves
+//! its trajectory first, and once nothing of the request is in flight and its terminal is sent,
+//! `free` gives up its blocks (each owner's `Detach`, through the executor) and the request is
+//! forgotten.
 
 use std::fmt;
 use std::ops::Range;
@@ -17,18 +47,19 @@ use proto::request::{
     ArtifactEvent, Event, FinishReason, MediaKind, MigrationCause, PositionLogprobs, RejectionKind,
     RequestId, TokenLogprob,
 };
-use storage::runtime::{self, Cause, Completion, OwnerId};
+use storage::runtime::{self, Cause, Completion, GroupId, OwnerId};
 
 use super::kv;
-use super::lifecycle::migratable;
-use super::{Error, Output, Request, RequestStatus, Scheduler, WorkerGroup};
+use super::types::{Error, Output, migratable};
+use super::{Request, RequestStatus, Scheduler, WorkerGroup};
 
 /// Why a request fails once its execution began (SD §7.2 "A call's failure"): the message of its
 /// `Error` event is this failure's statement.
 #[derive(Debug, Clone, PartialEq)]
 enum Failure {
     /// Call `row` of batch `batch`, of `phase`, failed on its rank with `code` and the rank's
-    /// `message`, for a reason that leaves the rank serving and the request's inputs valid.
+    /// `message`, for a reason that leaves the rank serving and the request's inputs valid (a
+    /// numerical fault included); a video call the rank refused without a reason too.
     Call {
         batch: BatchId,
         row: usize,
@@ -82,8 +113,19 @@ impl fmt::Display for Failure {
 
 /// A batch's output (SD §3.7).
 impl Scheduler {
-    /// Applies a batch's output, once, as it arrives (vLLM's `update_from_output`).
+    /// Applies a batch's output, once, as it arrives: the group has room for one more batch, and
+    /// each call's output is applied to its request in row order. The executor that failed the
+    /// batch, or responded to it with other calls than it was given, stops the scheduler: the requests
+    /// of the epoch end as migratable with the cause `Loss` (SD §7.6), and the error the engine is
+    /// told names the batch. A call that computed non-finite logits fails its request, and the
+    /// batch and those requests are reported as `Output::NumericalFault`.
+    ///
+    /// The events the output produces leave together once every call is applied, as one
+    /// `Output::Events` (vLLM's `EngineCoreOutputs`), so the engine writes a step's events to
+    /// their daemon at once: the streams one step advances or ends are written together, rather
+    /// than each a call's bookkeeping after the one before.
     pub(super) fn update(&mut self, batch: Batch, output: Result<BatchOutput, Error>) {
+        // A timeline lines the events a batch's output produces up with the batch.
         let _range =
             crate::profiling::ranges::range(c"uniserve.scheduler.update", Some(batch.id.0));
         // Two events a call at most in the common case: a token and the request's end.
@@ -99,7 +141,8 @@ impl Scheduler {
     fn apply_calls(&mut self, batch: Batch, output: Result<BatchOutput, Error>) {
         let group = self.group_index(batch.group);
         if let Some(group) = group {
-            self.groups[group].complete_batch();
+            let group = &mut self.groups[group];
+            group.occupancy.finish_batch();
         }
 
         let output = match output {
@@ -110,6 +153,7 @@ impl Scheduler {
                     batch.id.0
                 )));
             }
+            // The executor states what the device said; the scheduler adds which batch it ended.
             Err(error) => {
                 let said = match error {
                     Error::Executor(message) => message,
@@ -134,19 +178,20 @@ impl Scheduler {
             // The call is counted in index order, and the stage it held is given up once no
             // call of its phase remains in flight. A video call's output is judged on the counts
             // before it.
-            let before = request.completed_count(batch.phase);
+            let before = request
+                .completed
+                .get(batch.phase.index())
+                .copied()
+                .unwrap_or(0);
             let valid = media_valid(request, batch.phase, before, &call, &self.groups);
             let index = call_index(request, &batch, row, &self.groups);
-            request.complete(batch.phase, index);
-            let in_flight = request.in_flight(batch.phase);
-            let status = request.status();
+            complete(request, batch.phase, index);
             if let Some(group) = group {
-                let finished_denoising = request.finished_denoising(&self.groups[group]);
-                self.groups[group].vacate(batch.phase, in_flight, finished_denoising);
+                request.vacate_group(batch.phase, &mut self.groups[group]);
             }
 
             // Cancelled, preempted or finished while the call ran: its output is dropped.
-            if status == RequestStatus::Finished {
+            if request.status == RequestStatus::Finished {
                 self.release(id);
                 continue;
             }
@@ -155,6 +200,7 @@ impl Scheduler {
                     faulted.push(id);
                 }
                 self.call_failed(id, &batch, row, &call);
+                // A rank that can no longer serve stopped the scheduler: nothing more applies.
                 if self.stopped {
                     return;
                 }
@@ -170,7 +216,7 @@ impl Scheduler {
                 continue;
             }
 
-            request.touch_progress(Instant::now());
+            request.last_progress = Instant::now();
 
             match batch.phase {
                 Phase::Prefill | Phase::Refill => self.update_prefill(id, &batch, row, call),
@@ -184,7 +230,11 @@ impl Scheduler {
         }
     }
 
-    /// A prefill or refill chunk's output.
+    /// A prefill or refill chunk's output. A refill wrote the draft cache alone. A prefill chunk's
+    /// complete blocks are committed and the blocks no later call reads are given up (SD §4.4);
+    /// its prompt scores go to a request that asked for them; the chunk that ends the prompt
+    /// samples the first token, and a request that transfers then lends its KV once nothing of it
+    /// is in flight (`super::handoff`).
     fn update_prefill(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
         if batch.phase == Phase::Refill {
             self.record_refill(id, batch, row);
@@ -193,10 +243,12 @@ impl Scheduler {
         }
 
         self.record_drafts(id, batch, row, call.tokens.len(), !call.tokens.is_empty());
+        // The chunk that samples the prompt's first token asked the drafter for proposals after
+        // it, which the first verification carries (SD §7.2 "Speculation").
         if !call.tokens.is_empty()
             && let Some(request) = self.requests.get_mut(&id)
         {
-            request.update_draft_proposals(&call.draft_token_ids);
+            request.spec_token_ids.clone_from(&call.draft_token_ids);
         }
         self.commit_filled(id, batch, row);
         self.give_up_behind(id, batch, row);
@@ -204,6 +256,9 @@ impl Scheduler {
             return;
         }
 
+        // A chunk that samples nothing states the position it committed, which the daemon keeps
+        // in the request's record: the cache position of its last token, plus one. A chunk that
+        // samples states its position by its token.
         if call.tokens.is_empty()
             && let Some(&last) = token_span(batch, row)
                 .last()
@@ -227,7 +282,11 @@ impl Scheduler {
         }
     }
 
-    /// A decode's or a verification's output.
+    /// A decode's or a verification's output: what it did not commit of the tokens it wrote was
+    /// not computed (vLLM: `num_computed_tokens -= num_rejected`), its drafter's proposals are the
+    /// next verification's, and its committed tokens are appended; then the blocks they filled are
+    /// committed and those no later call reads given up. A call that committed no token resolves
+    /// as the first end-of-sequence token (`S/output.rs:260`).
     fn update_decode(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
         let eos = self.eos_on(batch.group);
         let tokens = match (call.tokens.is_empty(), eos.first()) {
@@ -239,7 +298,8 @@ impl Scheduler {
             return;
         };
         let rejected = tokens_of(batch, row).saturating_sub(len32(tokens.len()));
-        request.apply_decode_outcome(rejected, &call.draft_token_ids);
+        request.num_computed_tokens = request.num_computed_tokens.saturating_sub(rejected);
+        request.spec_token_ids.clone_from(&call.draft_token_ids);
         self.count_speculation(batch, row, &call);
         self.record_drafts(id, batch, row, tokens.len(), true);
 
@@ -250,7 +310,11 @@ impl Scheduler {
         }
     }
 
-    /// A media call's output.
+    /// A media call's output. A token request's image encoding holds the encoder output it
+    /// computed, which is committed under its key (SD §4.3), and so does a video request's text
+    /// encoding, whose output is its conditioning. A video request reports its progress after
+    /// every applied call, and its final muxing call sends the artifact, then the request's end
+    /// (SD §7.3 "Progress and artifact").
     fn update_media(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
         let Some(request) = self.requests.get(&id) else {
             return;
@@ -258,8 +322,9 @@ impl Scheduler {
         if !request.is_video() {
             if matches!(batch.phase, Phase::VisionEncode | Phase::LatentEncode) {
                 self.commit_encoding(id, batch, row);
+                // The request holds the output now; its next encoding is of the next it lacks.
                 if let Some(request) = self.requests.get_mut(&id) {
-                    request.skip_held_encodings();
+                    skip_held_encodings(request);
                 }
             }
             return;
@@ -273,7 +338,7 @@ impl Scheduler {
         };
         let progress = request.progress(batch.phase, &self.groups);
         let last = batch.phase == Phase::Mux
-            && request.completed_count(Phase::Mux) == request.needed(Phase::Mux, &self.groups);
+            && request.completed[Phase::Mux.index()] == request.needed(Phase::Mux, &self.groups);
         if let Some(event) = progress {
             self.send(id, event);
         }
@@ -288,6 +353,7 @@ impl Scheduler {
             };
             return self.fail_request(id, &unpublished);
         };
+        // The media host's sealed memory file is the artifact: the daemon maps the same file.
         let artifact = ArtifactEvent {
             media_kind: MediaKind::Video,
             content_type: "video/mp4".to_owned(),
@@ -297,7 +363,11 @@ impl Scheduler {
         self.finish(id, self.finished(id, FinishReason::Completed, None));
     }
 
-    /// Appends the tokens a call committed, in order, and sends each one the request publishes.
+    /// Appends the tokens a call committed, in order, and sends each one the request publishes;
+    /// the first that ends the request finishes it, and the call's later tokens are dropped
+    /// (SD §7.2 "Stop conditions", `S/output.rs:794-893`). A token's scores are sent when the
+    /// request asks for them, cut to the token and the candidates it asks for. `eos` are the
+    /// deployment's end-of-sequence tokens.
     fn append_tokens(&mut self, id: RequestId, tokens: &[u32], call: &CallOutput, eos: &[u32]) {
         let Some(request) = self.requests.get(&id) else {
             return;
@@ -311,9 +381,10 @@ impl Scheduler {
             let Some(request) = self.requests.get_mut(&id) else {
                 return;
             };
-            let (stop, publish) = request.commit_token(token, eos);
+            request.token_ids.push(token);
+            let stop = request.check_stop(token, eos);
 
-            if publish {
+            if request.publishes(token, stop.as_ref(), eos) {
                 let candidates = scored.and_then(|count| {
                     let mut entries = call.token_logprobs.get(at)?.clone();
                     requested_candidates(&mut entries, count);
@@ -341,7 +412,10 @@ impl Scheduler {
         }
     }
 
-    /// Handles a failed call (SD §7.2 "A call's failure").
+    /// A call that failed (SD §7.2 "A call's failure", `S/execution/failure.rs:16-114`): a rank
+    /// that can no longer serve, or whose control-plane invariant broke, stops the scheduler; an
+    /// input the rank refused rejects the request as invalid; anything else, a numerical fault
+    /// included, fails the request with a message naming the call.
     fn call_failed(&mut self, id: RequestId, batch: &Batch, row: usize, call: &CallOutput) {
         if let Some(code) = call.error_code.filter(|code| code.fatal()) {
             let message = call.error_message.as_deref().unwrap_or("no message");
@@ -361,6 +435,7 @@ impl Scheduler {
             message: call.error_message.clone(),
         };
         if call.error_code == Some(ErrorCode::InputError) {
+            // A video request whose rank states no reason fails as any other failed call does.
             let message = match (&call.error_message, video) {
                 (Some(message), _) => message.clone(),
                 (None, false) => "the worker refused the request's inputs".to_owned(),
@@ -375,7 +450,9 @@ impl Scheduler {
         self.fail_request(id, &failure);
     }
 
-    /// Fails a request for `failure`.
+    /// Fails a request for `failure`, which its `Error` event states: a token request is sent
+    /// `Error` at once and ends with `Finished { Error }`, a video request ends with the `Error`
+    /// (`S/output.rs:976`, the old scheduler's `Terminal::Failed`).
     fn fail_request(&mut self, id: RequestId, failure: &Failure) {
         let message = failure.to_string();
         if self.requests.get(&id).is_some_and(Request::is_video) {
@@ -385,7 +462,11 @@ impl Scheduler {
         self.finish(id, self.finished(id, FinishReason::Error, None));
     }
 
-    /// Sends the prompt scores a prefill chunk returned, to a request that asked for them.
+    /// Sends the prompt scores a prefill chunk returned, to a request that asked for them, each
+    /// position cut to its token and the candidates asked for (SD §7.2 "Prompt logprobs"). A chunk
+    /// scores each of its tokens whose row names a target, so a prompt is scored at every
+    /// position but its first; a chunk that returned another count fails the request
+    /// (`S/output.rs:399-411`). False when it ended the request.
     fn prompt_scores(
         &mut self,
         id: RequestId,
@@ -430,7 +511,13 @@ impl Scheduler {
         true
     }
 
-    /// Advances a speculating request's draft cache over the entries call `row` of `batch` wrote.
+    /// Advances a speculating request's draft cache over the entries call `row` of `batch` wrote
+    /// (`S/speculation.rs:282-315`). An entry is the drafter's evaluation of the target's hidden
+    /// state at a position with the token after it, so a call writes those of its positions whose
+    /// next token it knows: a prefill chunk without image rows its tokens, but its last when it
+    /// neither samples nor knows the token after it; a decode or a verification one per token it
+    /// committed. The draft cache counts entries from its start, so a write past a gap, or past
+    /// the draft blocks the request holds, counts nothing.
     fn record_drafts(
         &mut self,
         id: RequestId,
@@ -479,7 +566,8 @@ impl Scheduler {
         self.extend_drafts(id, start, start.saturating_add(written));
     }
 
-    /// Advances a request's draft cache over the entries a refill chunk wrote.
+    /// Advances a request's draft cache over the entries a refill chunk wrote: its tokens from the
+    /// position it started at (`DraftWork::refill`).
     fn record_refill(&mut self, id: RequestId, batch: &Batch, row: usize) {
         let Some(request) = self.requests.get(&id) else {
             return;
@@ -489,48 +577,41 @@ impl Scheduler {
             .drafts
             .get(row)
             .and_then(|draft| draft.refill)
-            .unwrap_or_else(|| request.num_draft_tokens());
+            .unwrap_or(request.num_draft_tokens);
         self.extend_drafts(id, start, start.saturating_add(tokens_of(batch, row)));
     }
 
-    /// The draft cache's entries `[start, end)` are valid when the cache reached `start` and
-    /// holds draft blocks up to `end`.
+    /// The draft cache's entries `[start, end)` are valid: it reaches `end` when it reached
+    /// `start`, and the request holds draft blocks up to `end`.
     fn extend_drafts(&mut self, id: RequestId, start: u32, end: u32) {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
         let held = kv::draft_class(request, &self.groups).is_none_or(|(class, tokens)| {
             request
-                .block_table(class)
+                .blocks
+                .get(class)
                 .is_some_and(|blocks| blocks.end.saturating_mul(tokens) >= end)
         });
-        if held && let Some(request) = self.requests.get_mut(&id) {
-            request.extend_draft_cache(start, end);
-        }
-    }
-
-    /// The output tokens of a request the daemon's decoder has passed.
-    pub(super) fn acknowledge(&mut self, id: RequestId, tokens: u32) {
-        let finished = self
-            .requests
-            .get_mut(&id)
-            .is_some_and(|request| request.acknowledge_tokens(tokens));
-        if finished {
-            self.release(id);
-        }
-    }
-
-    /// Events of a request its consumer took: their credit returns, up to the consumer's window.
-    pub(super) fn consumed(&mut self, id: RequestId, events: u32) {
-        if let Some(request) = self.requests.get_mut(&id) {
-            request.return_event_credit(events);
+        if let Some(request) = self.requests.get_mut(&id)
+            && held
+            && request.num_draft_tokens >= start
+        {
+            request.num_draft_tokens = request.num_draft_tokens.max(end);
         }
     }
 }
 
 /// The buffer pool's completions (SD §3.5 `responded`, §4.1).
 impl Scheduler {
-    /// Applies one completion, as `next_completion` returned it.
+    /// Applies one completion, as `next_completion` returned it: the number of the request it
+    /// responds, the owner that request acts for, the request and the completion. A refusal that
+    /// is no miss names something the scheduler chose from its own counts, which is its defect:
+    /// the scheduler stops. A block committed, or stored on the host, is stored on as the write
+    /// policy says (`write_policy`), whether or not its owner is still live, and the response to a
+    /// handoff's `Import` is counted in the statistics (SD §7.5). Completions of requests that act for no
+    /// owner change the scheduler's regions and its admissions' prefetches; the rest apply to the
+    /// request the owner is for, as an admission's, a lend's or a running request's response.
     pub(super) fn responded(
         &mut self,
         _: runtime::RequestId,
@@ -546,6 +627,8 @@ impl Scheduler {
             )));
         }
 
+        // What the response shows of the view the scheduler asked it from (SD §4.5 "A stale view"),
+        // and the head the buffer pool holds once it took a `Victims`.
         self.kv.judge_view((&request, &completion));
         if let (runtime::Request::Victims { region, keys }, Completion::Done) =
             (&request, &completion)
@@ -573,6 +656,8 @@ impl Scheduler {
             (runtime::Request::Prefetch { .. }, Completion::Prefetched { .. }) => {
                 return self.prefetched(&request, &completion);
             }
+            // Every handoff's import is counted by its response, also the import of a request
+            // cancelled meanwhile.
             (runtime::Request::Import { tables, .. }, _) if !tables.is_empty() => {
                 self.count_import(&completion);
             }
@@ -586,9 +671,11 @@ impl Scheduler {
             return;
         };
         self.fill(id, owner, &request, &completion);
+        // What the response holds of the request's tables, and the requests it calls for (§4.4).
+        // An encoder output a `Pin` found is held, and the next encoding is of one it lacks.
         let follow = self.filled(id, &request, &completion);
         if let (runtime::Request::Pin { .. }, Some(row)) = (&request, self.requests.get_mut(&id)) {
-            row.skip_held_encodings();
+            skip_held_encodings(row);
         }
 
         // A crossing's response is the reading calls' to wait for, whatever the request is doing.
@@ -599,8 +686,8 @@ impl Scheduler {
         let Some(row) = self.requests.get(&id) else {
             return;
         };
-        match row.status() {
-            RequestStatus::WaitingForRemoteKvs if row.is_queued() => {
+        match row.status {
+            RequestStatus::WaitingForRemoteKvs if row.queued => {
                 self.admission_responded(id, owner, &request, &completion, follow);
             }
             RequestStatus::WaitingForRemoteKvs => {
@@ -617,7 +704,225 @@ impl Scheduler {
         }
     }
 
-    /// Applies the response to a crossing of request `id` (SD §3.5, §3.6, BP §9 R8).
+    /// What a response states of the request beyond its tables, whatever the request is doing:
+    /// the slot of an owner's `Attach`, the step a `Restore` brought back (SD §3.8), and the keys
+    /// of the blocks a `Commit` or a `Load` left private to the request, responded to with `Duplicate`,
+    /// which `cache` does not count it a holder of (BP §9, R4).
+    fn fill(
+        &mut self,
+        id: RequestId,
+        owner: OwnerId,
+        request: &runtime::Request,
+        completion: &Completion,
+    ) {
+        let Some(row) = self.requests.get_mut(&id) else {
+            return;
+        };
+        match (request, completion) {
+            (runtime::Request::Attach { .. }, Completion::Attached { slot }) => {
+                for attachment in &mut row.attachments {
+                    if attachment.1 == owner {
+                        attachment.2 = *slot;
+                    }
+                }
+            }
+            (runtime::Request::Commit { key, .. }, Completion::Duplicate) => {
+                row.unpinned.push(*key);
+            }
+            (runtime::Request::Load { keys, .. }, Completion::Duplicate) => {
+                row.unpinned.extend_from_slice(keys);
+            }
+            // The slot holds the stored trajectory: denoising continues at its step.
+            (runtime::Request::Restore { .. }, Completion::Restored) => {
+                let steps = row
+                    .video()
+                    .map_or(0, |video| video.trajectory.denoised_steps);
+                row.scheduled[Phase::Denoise.index()] = steps;
+                row.completed[Phase::Denoise.index()] = steps;
+            }
+            _ => {}
+        }
+    }
+
+    /// A response to a request of an admission (SD §3.5): a `Full` returns the request to the
+    /// waiting queue, an allocation's after the cached blocks that make room for it are given up
+    /// ([`Scheduler::make_room`]); the requests the response calls for (`follow`, from `filled`)
+    /// join the admission; and the last response settles it.
+    fn admission_responded(
+        &mut self,
+        id: RequestId,
+        owner: OwnerId,
+        request: &runtime::Request,
+        completion: &Completion,
+        follow: Vec<runtime::Request>,
+    ) {
+        // Draft blocks are outside admission and take only the units the regions have free (SD
+        // §3.6): a `Full` to them leaves the draft cache short, which a refill fills later.
+        if let (runtime::Request::Allocate { class, .. }, Completion::Full { .. }) =
+            (request, completion)
+        {
+            let drafts = self
+                .requests
+                .get(&id)
+                .and_then(|row| kv::draft_class(row, &self.groups))
+                .is_some_and(|(draft, _)| draft == usize::from(*class));
+            if drafts {
+                if let Some(blocks) = self
+                    .requests
+                    .get_mut(&id)
+                    .and_then(|row| row.blocks.get_mut(usize::from(*class)))
+                {
+                    blocks.asked = blocks.end;
+                }
+                return self.response_arrived(id);
+            }
+        }
+        if let Completion::Full { region } = completion {
+            // An owner whose `Attach` found no room was never created, and takes no `Detach`.
+            if let runtime::Request::Attach { .. } = request {
+                if let Some(row) = self.requests.get_mut(&id) {
+                    row.attachments.retain(|attachment| attachment.1 != owner);
+                }
+                self.owners.remove(&owner);
+                self.drop_unmapped(owner);
+            }
+            // An allocation the counted units did not hold gives up cached blocks for the
+            // admission's next round.
+            if let runtime::Request::Allocate { .. } = request {
+                self.make_room(id, *region);
+            }
+            return self.requeue(id);
+        }
+
+        for ask in follow {
+            self.ask(id, ask);
+        }
+        // A copy's last response is the response to its `Finish`.
+        if !matches!(completion, Completion::Copy { .. }) {
+            self.response_arrived(id);
+        }
+    }
+
+    /// A response to a running or finished request: a running request's `Allocate` that found no
+    /// room leaves its class short, and the request preempts (SD §3.6); a `Save` ends its
+    /// request.
+    fn running_responded(
+        &mut self,
+        id: RequestId,
+        request: &runtime::Request,
+        completion: &Completion,
+    ) {
+        use runtime::Request as R;
+
+        match (request, completion) {
+            (R::Allocate { class, .. }, Completion::Full { region }) => {
+                let running = self.runs(id);
+                if let Some(blocks) = self
+                    .requests
+                    .get_mut(&id)
+                    .and_then(|row| row.blocks.get_mut(usize::from(*class)))
+                {
+                    blocks.asked = blocks.end;
+                }
+                let index = self
+                    .kv
+                    .region_index(*region)
+                    .and_then(|index| u8::try_from(index).ok());
+                if let (true, Some(index)) = (running, index) {
+                    self.preempt(id, index);
+                }
+            }
+            (R::Allocate { .. }, Completion::Allocated { .. }) => {}
+            (R::Save { .. }, Completion::Saved) => self.saved(id, true),
+            (R::Save { .. }, Completion::Done | Completion::Full { .. }) => self.saved(id, false),
+            _ => {}
+        }
+    }
+
+    /// A `Prefetch` ended (SD §3.5): the found keys are on the host (`learn` recorded them). It
+    /// is the response of the admission that asked it (`prefetches`), which loads what it found,
+    /// now or in its next round, while it still waits for it. Another admission waiting for keys
+    /// of the same prefix is not responded to: the positions this response names are not the
+    /// ones it reads, and a load of them would name positions its own reads fill.
+    fn prefetched(&mut self, request: &runtime::Request, completion: &Completion) {
+        let Some(asked) = self
+            .prefetches
+            .iter()
+            .position(|(_, prefetch)| prefetch == request)
+        else {
+            return;
+        };
+        let (id, _) = self.prefetches.remove(asked);
+        let waits = self
+            .requests
+            .get(&id)
+            .is_some_and(|row| row.status == RequestStatus::WaitingForRemoteKvs && row.pending > 0);
+        if !waits {
+            return;
+        }
+
+        for ask in self.filled(id, request, completion) {
+            self.ask(id, ask);
+        }
+        self.response_arrived(id);
+    }
+
+    /// A region's units after a `Resize` (SD §3.8): the reply owed to a `Message::Resize` for the
+    /// region, which states them; nothing for the scheduler's own shrink toward the region's
+    /// bound or for a `Message::Bound`, whose reply waits until the region reached its bound
+    /// (`resize.rs`); or, for the shrink of a drain, `Output::Shrunk`, which the engine divides
+    /// among the target epoch's schedulers.
+    fn resized(&mut self, region: u8, units: u32) {
+        if let Some(index) = self.kv.region_index(region) {
+            self.kv.resized(index, units);
+        }
+        match self.resizing.iter().position(|(owed, _)| *owed == region) {
+            Some(at) => {
+                let (_, reply) = self.resizing.remove(at);
+                // A requester that stopped waiting needs no reply.
+                if let Some(reply) = reply {
+                    let _ = reply.send(units);
+                }
+            }
+            None => self.emit(Output::Shrunk(region, units)),
+        }
+        self.respond_to_bounds(region);
+    }
+}
+
+/// Helpers of a request's token calls.
+impl Scheduler {
+    /// Whether the request is `Running`: admitted, and in no transfer.
+    fn runs(&self, id: RequestId) -> bool {
+        self.requests
+            .get(&id)
+            .is_some_and(|request| request.status == RequestStatus::Running)
+    }
+
+    /// Whether the deployment speculates: a group verifies drafts.
+    fn speculates(&self) -> bool {
+        self.groups.iter().any(|group| group.serves(Phase::Verify))
+    }
+
+    /// The end-of-sequence tokens the workers of `group` state.
+    fn eos_on(&self, group: GroupId) -> Vec<u32> {
+        self.group(group)
+            .map(|group| group.capacity.eos_token_ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// The end-of-sequence tokens of the group that decodes `request`, or that prefilled it.
+    pub(super) fn eos_of(&self, request: &Request) -> Vec<u32> {
+        let placed =
+            request.placement[Phase::Decode.index()].or(request.placement[Phase::Prefill.index()]);
+        match placed {
+            Some(group) => self.eos_on(group),
+            None => Vec::new(),
+        }
+    }
+}
+
+impl Scheduler {
     pub(super) fn crossing_responded(
         &mut self,
         id: RequestId,
@@ -635,8 +940,13 @@ impl Scheduler {
             return;
         };
         let replicated = matches!(completion, Completion::Replicated { .. });
-        if let Some(row) = self.requests.get_mut(&id) {
-            row.mark_crossing_responded(at, group, replicated);
+        let crossing = self.requests.get_mut(&id).and_then(|row| {
+            row.crossings
+                .iter_mut()
+                .find(|(position, into, ..)| *position == at && *into == group)
+        });
+        if let Some(crossing) = crossing {
+            crossing.3 = replicated.then_some(true);
         }
 
         match completion {
@@ -656,8 +966,10 @@ impl Scheduler {
         }
     }
 
-    /// Gives up request `id`'s cached conditioning and allocates a private block to re-encode it
-    /// (BP §9, R8).
+    /// Gives up request `id`'s cached conditioning, which `owner` holds at position `at` of
+    /// `class`, by a `Release` through the executors, and asks for a block of its own at that
+    /// position, which waits behind the `Release`: its text encoding computes it and its crossing
+    /// then copies it from its text encoder rank's run (BP §9, R8).
     fn encode_again(&mut self, id: RequestId, owner: OwnerId, class: u8, at: u32) {
         let Some(request) = self.requests.get(&id) else {
             return;
@@ -667,19 +979,28 @@ impl Scheduler {
             .get(at as usize)
             .map(|&(_, kind)| kind);
         let from = kind.and_then(|kind| self.writer_region(request, at, kind));
-        let number = from.and_then(|from| self.kv.region_number(usize::from(from)));
+        let from = from.and_then(|from| self.kv.region_number(from));
         let results = self
             .kv
             .declared_results(request, &self.groups)
             .unwrap_or_default();
-        let (Some(number), Some(&(_, _, units)), Some((key, _))) =
-            (number, results.get(at as usize), request.encoding_entry(0))
+        let (Some(number), Some(&(_, _, units)), Some(&(key, _))) =
+            (from, results.get(at as usize), request.encodings.first())
         else {
             return;
         };
 
         if let Some(row) = self.requests.get_mut(&id) {
-            row.reset_conditioning_crossing(at, number);
+            if let Some(encoding) = row.encodings.first_mut() {
+                encoding.1 = None;
+            }
+            let crossing = row
+                .crossings
+                .iter_mut()
+                .find(|(position, ..)| *position == at);
+            if let Some(crossing) = crossing {
+                crossing.2 = number;
+            }
         }
         self.unpin(id, &[key]);
         self.submit(runtime::Request::Release {
@@ -697,169 +1018,41 @@ impl Scheduler {
             units,
         });
     }
+}
 
-    /// What a response states of the request beyond its tables: attached slot, restored trajectory
-    /// step, or unpinned duplicate keys.
-    fn fill(
-        &mut self,
-        id: RequestId,
-        owner: OwnerId,
-        request: &runtime::Request,
-        completion: &Completion,
-    ) {
-        let Some(row) = self.requests.get_mut(&id) else {
-            return;
-        };
-        match (request, completion) {
-            (runtime::Request::Attach { .. }, Completion::Attached { slot }) => {
-                row.set_owner_slot(owner, *slot);
-            }
-            (runtime::Request::Commit { key, .. }, Completion::Duplicate) => {
-                row.mark_unpinned(&[*key]);
-            }
-            (runtime::Request::Load { keys, .. }, Completion::Duplicate) => {
-                row.mark_unpinned(keys);
-            }
-            // The slot holds the stored trajectory: denoising continues at its step.
-            (runtime::Request::Restore { .. }, Completion::Restored) => {
-                row.restore_denoised_steps();
-            }
-            _ => {}
+/// Counts the applied output of call `index` of `phase` (SD §3.3): `completed` counts calls in
+/// index order, so an output ahead of the next uncounted call waits in `early` until every call
+/// before it is counted. An index already counted changes nothing.
+pub(super) fn complete(request: &mut Request, phase: Phase, index: u32) {
+    let Some(completed) = request.completed.get_mut(phase.index()) else {
+        return;
+    };
+    if index > *completed {
+        if !request.early.contains(&(phase, index)) {
+            request.early.push((phase, index));
         }
+        return;
+    }
+    if index < *completed {
+        return;
     }
 
-    /// A response to a request of an admission (SD §3.5).
-    fn admission_responded(
-        &mut self,
-        id: RequestId,
-        owner: OwnerId,
-        request: &runtime::Request,
-        completion: &Completion,
-        follow: Vec<runtime::Request>,
-    ) {
-        // Draft blocks are outside admission and take only the units the regions have free.
-        if let (runtime::Request::Allocate { class, .. }, Completion::Full { .. }) =
-            (request, completion)
-        {
-            let drafts = self
-                .requests
-                .get(&id)
-                .and_then(|row| kv::draft_class(row, &self.groups))
-                .is_some_and(|(draft, _)| draft == usize::from(*class));
-            if drafts {
-                if let Some(row) = self.requests.get_mut(&id) {
-                    row.rewind_asked_to_end(usize::from(*class));
-                }
-                return self.response_arrived(id);
-            }
-        }
-        if let Completion::Full { region } = completion {
-            // An owner whose `Attach` found no room was never created, and takes no `Detach`.
-            if let runtime::Request::Attach { .. } = request {
-                if let Some(row) = self.requests.get_mut(&id) {
-                    row.detach_owner(owner);
-                }
-                self.owners.remove(&owner);
-                self.drop_unmapped(owner);
-            }
-            if let runtime::Request::Allocate { .. } = request {
-                self.make_room(id, *region);
-            }
-            return self.requeue(id);
-        }
-
-        for ask in follow {
-            self.ask(id, ask);
-        }
-        if !matches!(completion, Completion::Copy { .. }) {
-            self.response_arrived(id);
-        }
-    }
-
-    /// A response to a running or finished request.
-    fn running_responded(
-        &mut self,
-        id: RequestId,
-        request: &runtime::Request,
-        completion: &Completion,
-    ) {
-        use runtime::Request as R;
-
-        match (request, completion) {
-            (R::Allocate { class, .. }, Completion::Full { region }) => {
-                let running = self.runs(id);
-                if let Some(row) = self.requests.get_mut(&id) {
-                    row.rewind_asked_to_end(usize::from(*class));
-                }
-                let index = self
-                    .kv
-                    .region_index(*region)
-                    .and_then(|index| u8::try_from(index).ok());
-                if let (true, Some(index)) = (running, index) {
-                    self.preempt(id, index);
-                }
-            }
-            (R::Allocate { .. }, Completion::Allocated { .. }) => {}
-            (R::Save { .. }, Completion::Saved) => self.saved(id, true),
-            (R::Save { .. }, Completion::Done | Completion::Full { .. }) => self.saved(id, false),
-            _ => {}
-        }
-    }
-
-    /// A `Prefetch` ended (SD §3.5).
-    fn prefetched(&mut self, request: &runtime::Request, completion: &Completion) {
-        let Some(asked) = self
-            .prefetches
-            .iter()
-            .position(|(_, prefetch)| prefetch == request)
-        else {
-            return;
-        };
-        let (id, _) = self.prefetches.remove(asked);
-        let waits = self.requests.get(&id).is_some_and(|row| {
-            row.status() == RequestStatus::WaitingForRemoteKvs && row.pending() > 0
-        });
-        if !waits {
-            return;
-        }
-
-        for ask in self.filled(id, request, completion) {
-            self.ask(id, ask);
-        }
-        self.response_arrived(id);
-    }
-
-    /// A region's units after a `Resize` (SD §3.8).
-    fn resized(&mut self, region: u8, units: u32) {
-        if let Some(index) = self.kv.region_index(region) {
-            self.kv.resized(index, units);
-        }
-        match self.resizing.iter().position(|(owed, _)| *owed == region) {
-            Some(at) => {
-                let (_, reply) = self.resizing.remove(at);
-                if let Some(reply) = reply {
-                    let _ = reply.send(units);
-                }
-            }
-            None => self.emit(Output::Shrunk(region, units)),
-        }
-        self.respond_to_bounds(region);
-    }
-
-    /// Whether the request is `Running`: admitted, and in no transfer.
-    fn runs(&self, id: RequestId) -> bool {
-        self.requests
-            .get(&id)
-            .is_some_and(|request| request.status() == RequestStatus::Running)
-    }
-
-    /// Whether the deployment speculates: a group verifies drafts.
-    fn speculates(&self) -> bool {
-        self.groups.iter().any(|group| group.serves(Phase::Verify))
+    *completed += 1;
+    while let Some(at) = request
+        .early
+        .iter()
+        .position(|&(early, call)| early == phase && call == *completed)
+    {
+        request.early.swap_remove(at);
+        *completed += 1;
     }
 }
 
-/// Whether a refusal is a miss the request goes on from (SD §3.5 `Refused`).
+/// Whether a refusal is a miss the request goes on from (SD §3.5 `Refused`): a key `cache`
+/// believed held that the buffer pool does not hold, for a `Clone` or a `Restore`; a cached block
+/// an epoch on trial may not copy into another memory, for a `Replicate` (BP §9, R8); a host copy
+/// of another layout, for a `Load` or a `Restore`; and a `List` whose listing exceeds what one
+/// completion holds, after which the scheduler knows the cache as it did.
 fn refusal_is_miss(request: &runtime::Request, cause: Cause) -> bool {
     matches!(
         (request, cause),
@@ -871,18 +1064,35 @@ fn refusal_is_miss(request: &runtime::Request, cause: Cause) -> bool {
     )
 }
 
-/// The index of call `row` of `batch` among its request's calls of the batch's phase.
+/// Moves a token request's next encoding to the first encoder input whose output it lacks.
+fn skip_held_encodings(request: &mut Request) {
+    let next = request
+        .encodings
+        .iter()
+        .position(|(_, position)| position.is_none())
+        .unwrap_or(request.encodings.len());
+    request.num_encoded_inputs = len32(next);
+}
+
+/// The index of call `row` of `batch` among its request's calls of the batch's phase: a video
+/// decode or encode round and a denoising step state their own (the round's first unit
+/// `MediaRow::unit`, `step`); every other call returns in the order it was scheduled, after the
+/// ones counted.
 fn call_index(request: &Request, batch: &Batch, row: usize, groups: &[WorkerGroup]) -> u32 {
     match (batch.phase, batch.media.get(row)) {
         (Phase::VideoDecode | Phase::VideoEncode, Some(media)) => {
             request.round_of(media.unit, groups)
         }
         (Phase::Denoise, Some(media)) => media.step,
-        (phase, _) => request.completed_count(phase),
+        (phase, _) => request.completed.get(phase.index()).copied().unwrap_or(0),
     }
 }
 
-/// Whether the output of a video request's call of `phase` is valid at `completed` (SD §7.3).
+/// Whether the output of a video request's call of `phase` is one its call can return (SD §7.3
+/// "Denoising", `S/execution/results.rs:120-143`), judged on `completed`, the calls of the phase
+/// counted before it: only the final muxing call carries the artifact, a denoising step advances
+/// the trajectory past the steps completed, and a latent preparation opens it at the step its
+/// admission restored (0 from noise). Every call of a token request is.
 fn media_valid(
     request: &Request,
     phase: Phase,
@@ -900,12 +1110,13 @@ fn media_valid(
     }
     match phase {
         Phase::Denoise => call.step_index > completed,
-        Phase::LatentPrepare => call.step_index == request.completed_count(Phase::Denoise),
+        Phase::LatentPrepare => call.step_index == request.completed[Phase::Denoise.index()],
         _ => true,
     }
 }
 
-/// The token rows of call `row` of a token batch, as indices into its token columns.
+/// The token rows of call `row` of a token batch, as indices into its token columns: from the
+/// query offset of its first row to that of the row after its last. Empty for a media call.
 fn token_span(batch: &Batch, row: usize) -> Range<usize> {
     let rows = &batch.columns.rows;
     let offset = |index: u32| {
@@ -924,7 +1135,10 @@ fn tokens_of(batch: &Batch, row: usize) -> u32 {
     len32(token_span(batch, row).len())
 }
 
-/// Keeps of one scored position the candidates its request asks for (`{token} ∪ top-count`).
+/// Keeps of one scored position the candidates its request asks for (`S/completion.rs:232-244`):
+/// the position's own token, then the first `count` of the position's most likely tokens without
+/// the token itself, which is vLLM's set (`{token} ∪ top-count`, the token first). A rank reports
+/// the deployment's `max_logprobs` candidates whatever the request asked.
 fn requested_candidates(entries: &mut Vec<TokenLogprob>, count: u32) {
     let Some(own) = entries.first().map(|entry| entry.token_id) else {
         return;
@@ -943,3 +1157,6 @@ fn requested_candidates(entries: &mut Vec<TokenLogprob>, count: u32) {
 fn len32(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
+
+#[cfg(test)]
+mod tests;

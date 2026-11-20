@@ -1,20 +1,21 @@
-//! What a scheduler reports (`specs/scheduler-design.md` §7.5) and observes (`specs/design.md`
-//! §9): counting into [`proto::report::SchedulerStats`] as it works, `publish_stats` which sends
-//! the report as [`Output::Stats`] once a report period has passed, and the probe spans of
-//! `Schedule::pick` and `Runner::run`.
+//! What a scheduler reports (`specs/scheduler-design.md` §7.5): counting into
+//! [`proto::report::SchedulerStats`] as it works, and `publish_stats`, which sends the report as
+//! [`Output::Stats`] once a report period (`worker_config.report_period`) has passed.
 //!
 //! The report message is the accumulator. Counters add into it where the scheduler acts: a batch
 //! submitted, a batch's output applied, a verification's drafts, an admission's queue wait and
 //! hit, a call left out of a step because its blocks had not arrived, a transfer's response.
-//! Publishing takes the report and starts the next interval from an empty one that keeps the
-//! lifetime values (the batches submitted, the longest queue wait, each domain's credits in
-//! flight and their peak); the gauges (requests running and waiting, the cache's usage) and the
-//! lifetime counts other parts of the scheduler keep (its steps, its schedule's calls) are read
-//! as the report leaves.
+//! Publishing takes the report
+//! and starts the next interval from an empty one that keeps the lifetime values (the batches
+//! submitted, the longest queue wait, each domain's credits in flight and their peak); the gauges
+//! (requests running and waiting, the cache's usage) and the lifetime counts other parts of the
+//! scheduler keep (its steps, its schedule's calls) are read as the report leaves.
 //!
-//! A probe span is recorded only while a probe attached to its function
-//! (`crate::probes::attached`), and passed to the probe thread, so the step never waits for a
-//! probe.
+//! A call is counted in the domain of its batch's phase: `prefill` for context ingestion
+//! (prefills, refills, encodes), `decode` for decodes and verifications, `flow` for media work and
+//! latent preparation. A batch's times are its workers' measurements (`BatchOutput::timing`),
+//! once per batch in its one domain: the wait in the worker's queue, the device time, and the
+//! copy and host time.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -23,20 +24,9 @@ use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Phase}
 use proto::phase::PhaseClass;
 use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats};
 use proto::request::RequestId;
-use registry::{Closed, Record};
 use storage::runtime::Completion;
-use uniserve::probe::Function;
-use uniserve::request::{Request as View, RequestId as ViewId};
-use uniserve::schedule::{Batch as Computed, Group, Queue, Work};
-use uniserve::time::Instant as At;
 
-use super::{Output, Request, Scheduler};
-
-/// The function of the step's decision (`Schedule::pick`).
-const PICK: &str = "Schedule::pick";
-
-/// The function of a batch's execution (`Runner::run`).
-const RUN: &str = "Runner::run";
+use super::{Output, Scheduler};
 
 /// The domain a call is counted in: the class of its batch's phase, with media work and the work
 /// of no phase of its own (a latent preparation) counted together as a media request's flow.
@@ -224,18 +214,18 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
-        let waited = micros(at.saturating_duration_since(request.arrival()));
+        let waited = micros(at.saturating_duration_since(request.arrival));
 
         let stats = &mut self.stats;
         add(&mut stats.num_admitted_reqs, 1);
         add(&mut stats.queue_wait_us_total, waited);
         stats.max_queue_wait_us = stats.max_queue_wait_us.max(waited);
 
-        if request.generation().is_none() {
+        if !matches!(request.input, proto::request::Request::Generation(_)) {
             return;
         }
-        let hits = u64::from(request.num_cached_tokens());
-        let host = u64::from(request.num_host_tokens()).min(hits);
+        let hits = u64::from(request.num_cached_tokens);
+        let host = u64::from(request.num_host_tokens).min(hits);
 
         // A continuation's record states the positions its previous life reached; what of them
         // the hit did not find is computed again here.
@@ -246,7 +236,7 @@ impl Scheduler {
         let prefix = &mut stats.prefix_cache_stats;
         add(
             &mut prefix.base.queries,
-            u64::from(request.num_prompt_tokens().saturating_sub(1)),
+            u64::from(request.num_prompt_tokens.saturating_sub(1)),
         );
         add(&mut prefix.base.hits, hits);
         add(&mut prefix.host_hits, host);
@@ -324,7 +314,7 @@ impl Scheduler {
         report.steps = self.step;
         // The interval ran under the step values the scheduler last read.
         report.revision = self.budget.revision;
-        report.schedule_calls = self.schedule_calls();
+        report.schedule_calls = self.schedule.calls;
         // What the engine's probes wrote leaves with the first scheduler's report after it.
         report.samples = crate::probes::take()
             .into_iter()
@@ -349,19 +339,36 @@ impl Scheduler {
         self.emit(Output::Stats(report));
     }
 
-    /// The device regions of the KV cache, each once, as indices into the session's regions.
+    /// The device regions of the KV cache, each once, as indices into the session's regions: the
+    /// regions the groups take the blocks of the cache groups' classes from, the state group's
+    /// among them. Those are the classes of a fixed block size; encoder outputs, products and
+    /// trajectories are sized per request (SD §4.4).
     pub(super) fn kv_regions(&self) -> Vec<usize> {
-        self.kv.kv_regions(&self.groups)
+        let mut regions: Vec<usize> = self
+            .kv
+            .fixed_unit_classes()
+            .into_iter()
+            .flat_map(|class| {
+                self.groups
+                    .iter()
+                    .flat_map(move |group| group.regions(class).iter().map(|&region| region.into()))
+            })
+            .collect();
+        regions.sort_unstable();
+        regions.dedup();
+        regions
     }
 
+    /// The fraction of the KV cache's units that an allocation cannot take now, over its device
+    /// regions: 1 less the regions' `available` over their capacity; 0 without a KV cache.
     /// The prompt tokens no call has computed yet, over the waiting and the running requests.
     fn queued_tokens(&self) -> u64 {
         let owed = |id: &RequestId| {
             self.requests.get(id).map_or(0, |request| {
                 u64::from(
                     request
-                        .num_prompt_tokens()
-                        .saturating_sub(request.num_computed_tokens()),
+                        .num_prompt_tokens
+                        .saturating_sub(request.num_computed_tokens),
                 )
             })
         };
@@ -386,8 +393,6 @@ impl Scheduler {
         pages
     }
 
-    /// The fraction of the KV cache's units that an allocation cannot take now, over its device
-    /// regions: 1 less the regions' `available` over their capacity; 0 without a KV cache.
     fn cache_usage(&self) -> f64 {
         let (mut units, mut free) = (0_u64, 0_u64);
         for region in self.kv_regions() {
@@ -400,124 +405,6 @@ impl Scheduler {
             return 0.0;
         }
         1.0 - free as f64 / units as f64
-    }
-
-    /// Whether a probe attached to `Schedule::pick`: the step then records its decision's span.
-    pub(super) fn picks_observed() -> bool {
-        crate::probes::attached(PICK)
-    }
-
-    /// Closes the span of the step's decision, which began at `start` (nanoseconds since the
-    /// UNIX epoch): the queue it decided over, every running and waiting request with its
-    /// record, and the groups.
-    pub(super) fn close_pick(&self, start: u64) {
-        let end = crate::probes::now();
-        let view = |id: &RequestId| {
-            let request = self.requests.get(id)?;
-            let group = request.first_placed_group().map(|group| group.0);
-            Some((
-                View::new(ViewId(id.0), group.map(usize::from)),
-                record(request),
-            ))
-        };
-        let running: Vec<(View, Record)> = self.running.iter().filter_map(view).collect();
-        let waiting: Vec<(View, Record)> = self.waiting.iter().filter_map(view).collect();
-        let groups = self
-            .groups
-            .iter()
-            .map(|group| Group::new(usize::from(group.id().0), 0, Vec::new()))
-            .collect();
-
-        let mut closed = Closed::new(Function::new(PICK, false), start, end, self.step);
-        closed.records = running
-            .iter()
-            .chain(&waiting)
-            .map(|(_, record)| *record)
-            .collect();
-        closed.queue = Some(Queue::new(
-            running.into_iter().map(|(view, _)| view).collect(),
-            waiting.into_iter().map(|(view, _)| view).collect(),
-            groups,
-            At::from_nanos(start),
-        ));
-        crate::probes::close(closed);
-    }
-
-    /// Closes the span of `batch`'s execution, which `output` ended now: from its submission, its
-    /// output's roundtrip before now, to now, with the batch's work.
-    pub(super) fn close_run(&self, batch: &Batch, output: &BatchOutput) {
-        if !crate::probes::attached(RUN) {
-            return;
-        }
-        let timing = output.timing;
-        let roundtrip_us = [timing.device_us, timing.copy_us, timing.host_us]
-            .into_iter()
-            .fold(timing.queued_us, u64::saturating_add);
-        let end = crate::probes::now();
-        let start = end.saturating_sub(roundtrip_us.saturating_mul(1_000));
-
-        // Each request's tokens are its call's rows of a token batch, one row of a media batch.
-        let rows = &batch.columns.rows;
-        let offset = |row: u32| rows.query_offsets.get(row as usize).copied().unwrap_or(0);
-        let mut prefill = 0;
-        let work: Vec<Work> = batch
-            .requests
-            .iter()
-            .enumerate()
-            .map(|(index, id)| {
-                let tokens = rows.calls.get(index).map_or(1, |call| {
-                    u32::try_from(offset(call.rows.end) - offset(call.rows.start)).unwrap_or(0)
-                });
-                if self
-                    .requests
-                    .get(id)
-                    .is_some_and(|request| request.generated() == 0)
-                {
-                    prefill += tokens;
-                }
-                Work {
-                    request: ViewId(id.0),
-                    tokens,
-                }
-            })
-            .collect();
-
-        let mut closed = Closed::new(Function::new(RUN, false), start, end, batch.id.0);
-        closed.records = batch
-            .requests
-            .iter()
-            .filter_map(|id| self.requests.get(id))
-            .map(record)
-            .collect();
-        closed.batch = Some(Computed::computed(
-            usize::from(batch.group.0),
-            work,
-            prefill,
-        ));
-        crate::probes::close(closed);
-    }
-}
-
-/// What the base records of `request`, as a probe reads it.
-fn record(request: &Request) -> Record {
-    let arrived = crate::probes::unix(request.arrival());
-    let priority = request
-        .generation()
-        .map_or(0, |generation| generation.priority);
-    let pending = request
-        .num_prompt_tokens()
-        .saturating_sub(request.num_computed_tokens())
-        .max(u32::from(!request.has_terminal()));
-
-    Record {
-        id: request.id().0,
-        priority,
-        arrived_at: arrived,
-        admitted_at: arrived,
-        emitted_at: arrived,
-        prompt: request.num_prompt_tokens(),
-        generated: request.generated(),
-        pending,
     }
 }
 
@@ -728,7 +615,7 @@ mod tests {
         let scheduler = &mut bench.scheduler;
         let start = scheduler.published;
         let id = RequestId(1);
-        let arrival = scheduler.requests[&id].arrival();
+        let arrival = scheduler.requests[&id].arrival;
 
         let batch = token_batch(Phase::Decode, &[&[7]]);
         scheduler.count_submitted(&batch, start);
@@ -829,10 +716,10 @@ mod tests {
         // A prompt of 300 tokens with a hit of 256: 64 pinned on the device, 192 loaded from the
         // host.
         let request = scheduler.requests.get_mut(&id).unwrap();
-        request.set_prompt_tokens_for_test(300);
-        request.set_cached_tokens_for_test(256);
-        request.set_host_tokens_for_test(192);
-        let arrival = request.arrival();
+        request.num_prompt_tokens = 300;
+        request.num_cached_tokens = 256;
+        request.num_host_tokens = 192;
+        let arrival = request.arrival;
         scheduler.count_admitted(id, arrival);
         scheduler.publish_stats(start + Duration::from_secs(1));
 
@@ -856,16 +743,16 @@ mod tests {
 
         // Its previous life reached position 290; the buffer pool holds 288 of them.
         let request = scheduler.requests.get_mut(&id).unwrap();
-        request.set_prompt_tokens_for_test(291);
-        request.set_cached_tokens_for_test(288);
-        if let proto::request::Request::Generation(input) = request.input_mut_for_test() {
+        request.num_prompt_tokens = 291;
+        request.num_cached_tokens = 288;
+        if let proto::request::Request::Generation(input) = &mut request.input {
             input.cache.resume = Some(proto::request::CacheResume {
                 epoch: 1,
                 request_id: 4,
                 num_computed_tokens: 290,
             });
         }
-        let arrival = request.arrival();
+        let arrival = request.arrival;
         scheduler.count_admitted(id, arrival);
         scheduler.publish_stats(start + Duration::from_secs(1));
 
@@ -874,7 +761,7 @@ mod tests {
         assert_eq!(report.recomputed_tokens, 2);
 
         let request = scheduler.requests.get_mut(&id).unwrap();
-        if let proto::request::Request::Generation(input) = request.input_mut_for_test() {
+        if let proto::request::Request::Generation(input) = &mut request.input {
             input.cache.resume = None;
         }
         let start = scheduler.published;
@@ -899,10 +786,10 @@ mod tests {
         // Request 1 runs with 200 of its 300 prompt tokens to compute; the bench holds no
         // request 2 or 3.
         let request = scheduler.requests.get_mut(&RequestId(1)).unwrap();
-        request.set_prompt_tokens_for_test(300);
-        request.set_computed_tokens_for_test(100);
+        request.num_prompt_tokens = 300;
+        request.num_computed_tokens = 100;
         scheduler.step = 17;
-        scheduler.schedule.set_calls_for_test(34);
+        scheduler.schedule.calls = 34;
         scheduler.publish_stats(start + Duration::from_secs(1));
 
         let [report] = reports(&outputs).try_into().unwrap();

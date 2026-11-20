@@ -1,27 +1,47 @@
-//! The scheduler's end of its buffer-pool queue pair, doorbell relay, and KV decision bridges
-//! (`specs/scheduler-design.md` §3.1, §3.5, §4.1; BP §9, §11).
+//! Buffer-pool queue pair submission, completion matching, copy timeouts, eviction-order
+//! installation, and KV request helpers on [`Scheduler`].
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use crate::batch::Batch;
-use crossbeam_channel::Receiver;
 use proto::request::RequestId;
+use storage::Key;
 use storage::runtime::{self, Cause, Completion, GroupId, OwnerId, Tier};
-use storage::{Key, QueuePair};
 
-use super::kv::{self, Kv, Step, span};
-use super::{Error, Request, Scheduler, WorkerGroup};
+use crate::batch::Batch;
 
-/// The bytes of a record's length word in a ring of a queue pair (`storage::queue`): a ring of
-/// `max_record()` bytes of record holds that many more.
-const LENGTH_WORD: usize = 8;
+use super::kv::{self, Kv, Step};
+use super::types::{Error, overlap, owner_of, stamps_of, storage_error};
+use super::{LENGTH_WORD, Request, RequestStatus, Scheduler, WorkerGroup};
 
-/// The scheduler's end of its queue pair (SD §3.1, §3.5 `responded`, §4.1).
 impl Scheduler {
     /// Takes a request for the buffer pool; a later [`Scheduler::post`] writes it into the
     /// submission queue. Nothing here touches the queue pair or waits.
+    ///
+    /// - An `Allocate` of blocks of the class's size that continues a held `Allocate` of the same
+    ///   owner and class at the position after it raises that one's count instead. A sized block
+    ///   (a declared result, an encoder output) is asked by an `Allocate` of its own, whose response
+    ///   goes to the groups that read it where its writer writes it (`Scheduler::mapped`).
+    /// - A `Release`, a `Commit`, a `Detach`, a `Lend` or a `Replicate` is passed to
+    ///   `Executor::stamp` of every group whose device block tables may hold the entries it
+    ///   names: the group of the owner's attachment, and every other group the request is
+    ///   attached to that reads the class (one that states a region of the class that the
+    ///   owner's group states too), and for a `Replicate` the group it copies into. The
+    ///   groups are found from the request's `attachments`, so an owner's `Detach` is submitted
+    ///   before its attachment is cleared. A `Finish { ok: false }` that gives a copy
+    ///   up is passed to the copy's group. A request with no group to stamp it is held at once
+    ///   with no stamp. A `Detach` takes its owner out of `owners`, and the completions waiting
+    ///   for that owner's slot, or acting for it, are dropped with it.
+    /// - An `Allocate`, a `Pin`, a `Load` or a `Clone` at positions a `Release` being stamped
+    ///   frees waits behind that `Release`, so that the buffer pool takes it after the positions
+    ///   are free.
+    /// - Every other request is held, in order.
+    ///
+    /// True when the request is to be written as a record of its own, which one completion
+    /// responds; false when it raised a held `Allocate`, whose completion responds to both. The caller
+    /// submits no `Allocate` of an owner and class whose `Allocate` is outstanding: that need is
+    /// asked again after its completion.
     pub(super) fn submit(&mut self, request: runtime::Request) -> bool {
         if self.merge(&request) {
             return false;
@@ -31,6 +51,8 @@ impl Scheduler {
         let groups = match &request {
             runtime::Request::Release { owner, class, .. }
             | runtime::Request::Commit { owner, class, .. } => self.holders(*owner, Some(*class)),
+            // A crossing reads its block once no batch of a group that may write it is in flight
+            // (BP §9, A2): the groups that hold the entry, and the group it copies into.
             runtime::Request::Replicate {
                 owner,
                 class,
@@ -75,7 +97,8 @@ impl Scheduler {
         true
     }
 
-    /// Drops the completions `unmapped` holds that `owner` leaving concerns.
+    /// Drops the completions `unmapped` holds that `owner` leaving concerns: those waiting for
+    /// its slot, and those of requests acting for it, whose entries its `Detach` takes back.
     pub(super) fn drop_unmapped(&mut self, owner: OwnerId) {
         self.unmapped.remove(&owner);
         for waiting in self.unmapped.values_mut() {
@@ -84,7 +107,8 @@ impl Scheduler {
         self.unmapped.retain(|_, waiting| !waiting.is_empty());
     }
 
-    /// Hands `request` to the executor for the stamps of `groups` and keeps it in `stamping`.
+    /// Hands `request` to the executor for the stamps of the workers of `groups` and keeps it in
+    /// `stamping` until each has returned it; with no group it is held at once, with no stamp.
     fn hand(&mut self, request: runtime::Request, groups: Vec<GroupId>) {
         if groups.is_empty() {
             self.held.push(request);
@@ -100,7 +124,9 @@ impl Scheduler {
         self.stamping.insert(key, (request, count, Vec::new()));
     }
 
-    /// Raises the count of a held or waiting `Allocate` that `request` continues.
+    /// Raises the count of a held or waiting `Allocate` that `request` continues: the same
+    /// owner and class, blocks of the class's size, at the position after its last. True when it
+    /// did.
     fn merge(&mut self, request: &runtime::Request) -> bool {
         let runtime::Request::Allocate {
             owner,
@@ -112,6 +138,8 @@ impl Scheduler {
         else {
             return false;
         };
+        // A sized block is a declared result or an encoder output, whose response may go to other
+        // groups than its neighbour's: it keeps an `Allocate` of its own.
         if units > 0 {
             return false;
         }
@@ -148,7 +176,8 @@ impl Scheduler {
         }
     }
 
-    /// The key of the latest `Release` being stamped that frees positions `request` names.
+    /// The key of the latest `Release` being stamped that frees positions `request` names, for an
+    /// `Allocate`, a `Pin`, a `Load` or a `Clone`.
     fn release_ahead(&self, request: &runtime::Request) -> Option<u64> {
         if !matches!(
             request,
@@ -169,13 +198,18 @@ impl Scheduler {
             .max()
     }
 
-    /// Takes the requests the executor returns ([`super::Message::Submit`]).
+    /// Takes the requests the executor returns ([`Message::Submit`]). A request passed for stamps
+    /// gathers the stamp each returned copy carries, and once every group has returned it, it is
+    /// held, followed by the requests that waited behind it. A request no executor was passed
+    /// for stamps (the `Finish` of a copy a worker ran) is held as it is, and its copy leaves
+    /// `copies`.
     pub(super) fn stamped(&mut self, requests: Vec<runtime::Request>) {
         for mut request in requests {
             let stamps = stamps_of(&mut request)
                 .map(std::mem::take)
                 .unwrap_or_default();
 
+            // The earliest adopted request it is, which no group of these stamps has returned yet.
             let key = self
                 .stamping
                 .iter()
@@ -192,6 +226,7 @@ impl Scheduler {
                 .map(|(key, _)| *key)
                 .min();
 
+            // The `Finish` of a copy the executor ran: the executor holds the copy no more.
             let Some(key) = key else {
                 if let runtime::Request::Finish { copy, .. } = &request {
                     self.copies.remove(&copy.0);
@@ -218,7 +253,25 @@ impl Scheduler {
         }
     }
 
-    /// Writes the held requests into the submission queue, in order, while both queues have room.
+    /// Writes the held requests into the submission queue, in order, each under the next number,
+    /// while the submission queue has room and the completion queue has room for a completion of
+    /// every request outstanding and of the one being written (SD §3.1). Each request's bound is
+    /// taken as it is written and kept with it in `outstanding` until its response is read. What is
+    /// not written stays held for the next pass, in order; nothing waits.
+    ///
+    /// A request the completion queue has no room for stays held, and every request behind it
+    /// with it, but a `Finish`, which is written as soon as the submission queue takes it: it
+    /// takes no room of its own, since its response is paid for by its copy's request
+    /// (`response_bytes`). The room is made by the responses outstanding, and a response may wait for
+    /// a copy to end: a request responded to with `Copy` owes until the response to its `Finish`, and an
+    /// import until its task ends. A `Finish` held
+    /// behind a request that waits for room (a `List`, which owes the whole ring, waits for every
+    /// response), or beside a copy whose request owes the whole ring, would hold back the very
+    /// responses that make it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when a request's record exceeds a ring or the queue pair is corrupt.
     pub(super) fn post(&mut self) -> Result<(), Error> {
         let ring = self.queue.max_record() + LENGTH_WORD;
         let mut owed: usize = self
@@ -234,6 +287,9 @@ impl Scheduler {
         for request in requests.by_ref() {
             let bytes = self.response_bytes(&request);
             let finish = matches!(request, runtime::Request::Finish { .. });
+            // `List` is read-only and owes the full completion ring; keeping it held when
+            // long-running requests (such as cross-host `Import`s) occupy ring credit must not
+            // head-of-line block running requests' `Allocate`/`Release`/`Commit`/`Detach` calls.
             let list = matches!(request, runtime::Request::List);
             if owed.saturating_add(bytes) > ring {
                 if !list {
@@ -252,6 +308,7 @@ impl Scheduler {
             request.encode(runtime::RequestId(number), &mut record);
             match self.queue.submit(&record) {
                 Ok(true) => {}
+                // The submission queue is full: this request and every one after it wait.
                 Ok(false) => {
                     self.held.push(request);
                     break;
@@ -271,7 +328,35 @@ impl Scheduler {
         posted
     }
 
-    /// Reads the next completion the scheduler applies from the completion queue.
+    /// Reads the next completion the scheduler applies: its request's number, the owner the
+    /// request acts for, the request, and the completion. `None` when the completion queue has no
+    /// more.
+    ///
+    /// The response to a `Finish` is returned as the result of its copy: under the number and with
+    /// the request of the copy (the `Load`, `Clone`, `Store`, `Save` or `Restore` responded
+    /// `Copy`), which leaves `outstanding` with it.
+    ///
+    /// A completion is dropped, and the next one read, when the owner its request acts for has
+    /// left `owners` (what it gave goes with that owner's `Detach`), but a `Committed`, whose
+    /// block a `Detach` does not take back (BP §9, R6) and which the write policy may store; and
+    /// a completion that gives entries when a `Release` or a `Commit` naming them
+    /// was passed to the executor after its request was submitted (BP §9, obligation 1). A
+    /// dropped `Copy` is given up at once with `Finish { ok: false }` through its group's
+    /// executor; any other enters `copies` until it ends. A `Refused` with the cause `copy`
+    /// responds to a `Finish` for a copy another `Finish` ended, and is dropped.
+    ///
+    /// Before it is returned, a completion that gives entries is passed to `Executor::map`, with
+    /// the request as it was written: to the group an `Attach` names, to a copy's
+    /// group, and otherwise to the owner's group and every other group that reads the class, each
+    /// with the slot of the request's own owner there. Where that owner's `Attached` has not been
+    /// read yet, the slot is not known and the completion waits in `unmapped` for it
+    /// ([`Scheduler::give`]): it is passed on as that `Attached` is, whatever order the buffer
+    /// pool responds in.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when a record is not a completion of this version, or responds to no
+    /// outstanding request.
     #[expect(
         clippy::type_complexity,
         reason = "a completion is applied with the number, owner and request it responds, which \
@@ -301,9 +386,12 @@ impl Scheduler {
                     id.0
                 ))
             })?;
+            // What it states of the cache holds whether or not the completion is dropped.
             self.learn(&request, &completion);
+            // The capacity words read with the response of a request that gives units back may not
+            // show what it gave.
             if Self::gives_back(&request) {
-                for (region, _) in self.kv.device_regions() {
+                for (region, _) in self.device_regions() {
                     self.released[region] = true;
                 }
             }
@@ -314,6 +402,9 @@ impl Scheduler {
                 }
                 continue;
             }
+            // A copy's request is applied, and kept for the response to its `Finish`, as the keys
+            // its copy covers, for which that response speaks; the executor is passed it as it
+            // was written, which the completion responds.
             let applied = kv::covered(&request, &completion);
             if self.matched(id, owner, &request, &applied, &completion, bytes) {
                 return Ok(Some((id, owner, applied, completion)));
@@ -322,6 +413,12 @@ impl Scheduler {
         Ok(None)
     }
 
+    /// Matches the completion of a request other than a `Finish`, as
+    /// [`Scheduler::next_completion`] states: false when it is dropped, true when it was passed
+    /// to the executor that takes it, or waits for the slot it is passed under, and is to be
+    /// applied. `request` is the request as it was written, which the executor is passed,
+    /// and `applied` the request as it is applied ([`kv::covered`]); `bytes` is what it owed
+    /// the completion queue.
     fn matched(
         &mut self,
         id: runtime::RequestId,
@@ -331,6 +428,7 @@ impl Scheduler {
         completion: &Completion,
         bytes: usize,
     ) -> bool {
+        // A request responded to with `Copy` waits for the response to its `Finish`, owing what it owed.
         if matches!(completion, Completion::Copy { .. }) {
             self.outstanding
                 .insert(id.0, (owner, applied.clone(), bytes));
@@ -344,6 +442,8 @@ impl Scheduler {
                 | Completion::Copy { .. }
                 | Completion::Replicated { .. }
         );
+        // A commit outlives its owner's `Detach` (BP §9, R6): its block is shared under its key
+        // all the same, and the write policy may store it.
         let outlives = matches!(completion, Completion::Committed);
         if (self.forgotten(owner) && !outlives) || (gives && self.superseded(id.0, owner, request))
         {
@@ -357,6 +457,8 @@ impl Scheduler {
             self.give(group, slot, id, request.clone(), completion.clone());
         }
 
+        // The slot of the owner's attachment, on the one group it is attached to, is known now:
+        // the completions read before it are passed on under it, in the order they were read.
         if let (runtime::Request::Attach { owner, .. }, Completion::Attached { slot }) =
             (request, completion)
         {
@@ -367,6 +469,11 @@ impl Scheduler {
         true
     }
 
+    /// Hands a completion that gives entries to the executor, for `group`, under `slot` (SD §2.1
+    /// `Executor::map`); a `Copy` it hands over is the workers' to run from then on, and enters
+    /// `copies` with its bound (SD §4.4). With `Err(owner)`, the slot is that of `owner`'s
+    /// attachment to `group`, whose `Attached` has not been read: the completion waits in
+    /// `unmapped` until it is.
     fn give(
         &mut self,
         group: GroupId,
@@ -396,6 +503,10 @@ impl Scheduler {
         self.executor.map(group, slot, id, request, completion);
     }
 
+    /// Gives up the copy that responded to request `copy` with `Finish { copy, ok: false }`, stamped
+    /// by its group's workers, which drop it if it has not started (SD §3.1, §4.4). The
+    /// destination is released only once the copy has ended; the response to the `Finish` is the
+    /// copy's result.
     fn give_up_copy(&mut self, copy: runtime::RequestId, group: GroupId) {
         self.copies.remove(&copy.0);
         let give_up = runtime::Request::Finish {
@@ -406,7 +517,8 @@ impl Scheduler {
         self.hand(give_up, vec![group]);
     }
 
-    /// Gives up every copy that has not finished by its bound (SD §4.4).
+    /// Gives up every copy that has not finished by its bound (SD §4.4 "The bound of a copy"):
+    /// the request then computes those tokens, starts from noise, or leaves with no stored step.
     pub(super) fn give_up_late_copies(&mut self, now: Instant) {
         let late: Vec<(u64, GroupId)> = self
             .copies
@@ -419,8 +531,11 @@ impl Scheduler {
         }
     }
 
+    /// The tokens a copy of `request` that covers `keys` moves, by which its bound is set (SD
+    /// §4.4): a block's tokens for each key of a cache group's class, as `group` states the class
+    /// (class `c` is cache group `c`); none for a trajectory, a product or an encoder output.
     fn copy_tokens(&self, request: &runtime::Request, keys: &[Key], group: GroupId) -> u32 {
-        let Some(shapes) = self.group(group).map(WorkerGroup::cache_groups) else {
+        let Some(shapes) = self.group(group).map(|group| &group.capacity.cache_groups) else {
             return 0;
         };
         let class_of = |key: &Key| match request {
@@ -437,6 +552,9 @@ impl Scheduler {
             .fold(0, u32::saturating_add)
     }
 
+    /// Matches the response to the `Finish` numbered `id` of the copy `copy`, as
+    /// [`Scheduler::next_completion`] states: the owner and the request of the copy, whose result
+    /// it is, or `None` when it is dropped.
     fn matched_finish(
         &mut self,
         id: runtime::RequestId,
@@ -444,6 +562,7 @@ impl Scheduler {
         finish: runtime::Request,
         completion: &Completion,
     ) -> Option<(Option<OwnerId>, runtime::Request)> {
+        // Another `Finish` ended the copy; the copy's request waits for that one's response.
         if *completion == (Completion::Refused { cause: Cause::Copy }) {
             return None;
         }
@@ -452,6 +571,7 @@ impl Scheduler {
             return None;
         }
 
+        // The entries of a `Load` or a `Clone` appear with the response to its `Finish`.
         let fills = matches!(
             completion,
             Completion::Loaded | Completion::Cloned | Completion::Duplicate
@@ -468,7 +588,8 @@ impl Scheduler {
         Some((owner, copied))
     }
 
-    /// Reads the capacity words of every region this queue pair uses into [`Kv`].
+    /// Reads the capacity words of every region this queue pair uses into the KV decisions
+    /// ([`Kv::set_words`]).
     fn read_words(&mut self) {
         let words: Vec<(usize, [u32; 3])> = self
             .registers
@@ -486,7 +607,13 @@ impl Scheduler {
         }
     }
 
-    /// Reads capacity words and updates each region's available units in [`Kv`].
+    /// Reads the capacity words of every region this queue pair uses and sets what each region
+    /// has available to the scheduler's allocations ([`Kv::read_capacity`]): the buffer pool's
+    /// word, lowered by the units of the scheduler's `Allocate`s, `Load`s and `Clone`s held,
+    /// being stamped or outstanding, which the buffer pool's word may not show yet (a `Load` or a
+    /// `Clone` responded to with `Copy` took its blocks then, and the word shows them), and by what it
+    /// counts as evictable of the blocks its `Pin`s held, being stamped or outstanding name
+    /// (`Kv::evictable`), which no allocation can evict once the buffer pool has taken them.
     pub(super) fn read_capacity(&mut self) {
         self.read_words();
         let copying = self.copying();
@@ -509,6 +636,11 @@ impl Scheduler {
         self.kv.read_capacity(&asked);
     }
 
+    /// Tells the KV decisions what the completion of `request` states of the cache
+    /// ([`Kv::learn`]), with the request of the owner it acts for, and counts the blocks it
+    /// evicted. The response to a `Finish` is the result of its copy's request, which
+    /// `outstanding` keeps, with the copy's group as its stamp; one whose copy is not outstanding
+    /// states nothing.
     pub(super) fn learn(&mut self, request: &runtime::Request, completion: &Completion) {
         self.read_words();
         let copied;
@@ -531,9 +663,14 @@ impl Scheduler {
         self.count_evicted(evicted);
     }
 
-    /// Installs the head of each region's eviction order ahead of unwritten requests.
+    /// Installs the head of each region's eviction order the step's requests may take, ahead of
+    /// every request not yet written, whatever step held it ([`Kv::victims`]): each `Victims`
+    /// replaces one of its region not yet written, which would replace it in turn. Then asks for
+    /// the `List` the KV decisions find due.
     pub(super) fn install_victims(&mut self) {
         self.read_words();
+        // Per region, the units the requests not yet written take: those held and those waiting
+        // behind a `Release` being stamped.
         let mut taking = vec![0u32; self.kv.region_count()];
         let waiting = self
             .stamping
@@ -546,6 +683,9 @@ impl Scheduler {
                 }
             }
         }
+        // The blocks the requests outstanding may have made shared and unpinned before their
+        // responses are read: a `Commit`'s block, a `Store`'s and a `Prefetch`'s keys. The
+        // scheduler's own requests thus never make it `List`.
         let pending = self
             .outstanding
             .values()
@@ -585,6 +725,8 @@ impl Scheduler {
         }
     }
 
+    /// The numbers of the requests responded to with `Copy` whose copy has not been responded to yet: the
+    /// copies the workers hold, and those whose `Finish` is held, being stamped or outstanding.
     fn copying(&self) -> HashSet<u64> {
         let stamped = self
             .stamping
@@ -602,15 +744,24 @@ impl Scheduler {
         self.copies.keys().copied().chain(finishes).collect()
     }
 
+    /// The register at `index` as a count of units.
     fn word(&self, index: usize) -> u32 {
         let value = self.queue.register(index).load(Ordering::Acquire);
         u32::try_from(value).unwrap_or(u32::MAX)
     }
 
+    /// The index in `groups` of the group the session numbers `id`.
+    pub(super) fn group_index(&self, id: GroupId) -> Option<usize> {
+        self.groups.iter().position(|group| group.id() == id)
+    }
+
+    /// Whether the owner a request acts for has left `owners`.
     fn forgotten(&self, owner: Option<OwnerId>) -> bool {
         owner.is_some_and(|owner| !self.owners.contains_key(&owner))
     }
 
+    /// The owner a request acts for: the one it names, or for a `Finish` the one its copy's
+    /// request names.
     fn acting_owner(&self, request: &runtime::Request) -> Option<OwnerId> {
         match request {
             runtime::Request::Finish { copy, .. } => {
@@ -620,13 +771,30 @@ impl Scheduler {
         }
     }
 
+    /// The slot row of the request `owner` is for on `group`, which its attachment there states
+    /// once that attachment's `Attached` is read (slot rows start at 1); before then, `Err` with
+    /// the attachment's owner. 0, a row no owner holds, when the request has no attachment there
+    /// (a `Store`'s copy acts for no owner).
     fn slot_of(&self, owner: Option<OwnerId>, group: GroupId) -> Result<u32, OwnerId> {
-        owner
+        let attached = owner
             .and_then(|owner| self.request_of(owner))
-            .and_then(|request| request.slot_or_pending_owner(group))
-            .unwrap_or(Ok(0))
+            .and_then(|request| {
+                let attachments = request.attachments.iter();
+                attachments
+                    .into_iter()
+                    .find(|attachment| attachment.0 == group)
+            });
+        match attached {
+            Some(&(_, attached, 0, _)) => Err(attached),
+            Some(&(_, _, slot, _)) => Ok(slot),
+            None => Ok(0),
+        }
     }
 
+    /// The groups whose device block tables may hold entries of `owner`, of `class` or of any
+    /// class: the group of the owner's attachment, and every other group its request is attached
+    /// to that states a region of the class that the owner's group states too, or receives the
+    /// class, holding the entries a crossing brought it.
     fn holders(&self, owner: OwnerId, class: Option<u8>) -> Vec<GroupId> {
         let Some(request) = self.request_of(owner) else {
             return Vec::new();
@@ -641,25 +809,32 @@ impl Scheduler {
 
         let classes = match class {
             Some(class) => class..class.saturating_add(1),
-            None => 0..self.kv.class_count(),
+            None => 0..u8::try_from(self.kv.class_count()).unwrap_or(u8::MAX),
         };
-        for (group, other) in request.attached_groups() {
+        for &(group, other, _, _) in &request.attachments {
             if other == owner || groups.contains(&group) {
                 continue;
             }
             let Some(reader) = self.group(group) else {
                 continue;
             };
-            if classes
-                .clone()
-                .any(|class| reader.reads_class_from(writer, class))
-            {
+            let reads = classes.clone().any(|class| {
+                let receives = reader.layout.receives.get(usize::from(class));
+                reader
+                    .regions(class)
+                    .iter()
+                    .any(|region| writer.regions(class).contains(region))
+                    || receives.is_some_and(|regions| !regions.is_empty())
+            });
+            if reads {
                 groups.push(group);
             }
         }
         groups
     }
 
+    /// The group whose workers run the copies of `request`: the group a `Store` names, and the
+    /// owner's group of a `Load`, a `Clone`, a `Save` or a `Restore`.
     fn copy_group(&self, request: &runtime::Request) -> Option<GroupId> {
         match request {
             runtime::Request::Store { group, .. } => Some(*group),
@@ -674,6 +849,11 @@ impl Scheduler {
         }
     }
 
+    /// The groups, each with its slot as [`Scheduler::slot_of`] states it, that a completion of
+    /// `request` is passed to by `map`: none for a completion that gives no entries. A block's
+    /// allocation or pin goes to the groups that may hold its entry and read it in a memory its
+    /// writer writes it in, and a crossing's `Replicated` to the group it copied into, which
+    /// reads it in the memories the crossing made it valid in (BP §9, obligation 1).
     fn mapped(
         &self,
         owner: Option<OwnerId>,
@@ -711,6 +891,10 @@ impl Scheduler {
         }
     }
 
+    /// Whether a `Release`, a `Commit` or a `Replicate` naming entries `request`
+    /// gives was passed to the executor after `request`, numbered `number`, was submitted: it is
+    /// being stamped, held, or outstanding under a later number. A request submitted after such
+    /// a `Release` waited behind it, so it was written after it.
     fn superseded(&self, number: u64, owner: Option<OwnerId>, request: &runtime::Request) -> bool {
         if owner.is_none() {
             return false;
@@ -732,7 +916,13 @@ impl Scheduler {
                 .any(|(later, (_, other, _))| *later > number && names(other))
     }
 
-    /// Per region (by index), the units `request` takes from its target regions.
+    /// Per region (by index), the units a request takes from the device regions of a class in
+    /// its owner's group: an `Allocate` its blocks, a `Load` a block per key, which the copy
+    /// from the host fills (of an encoder output, its size as its request computes it), and a
+    /// `Clone` the one block it copies into; a `Pin` what `available` counts as evictable of the
+    /// blocks it names until its `Pinned` is read (`evictable`); a `Replicate` the runs it takes
+    /// in the receiving regions of the group it copies into; and from its class's host region, a
+    /// `Prefetch` a host block per key, which it brings the key into.
     pub(super) fn taken(&self, request: &runtime::Request) -> Vec<(usize, u32)> {
         if let runtime::Request::Replicate {
             owner,
@@ -747,6 +937,7 @@ impl Scheduler {
                 .map(|row| self.receiving(row, (at, group, from)))
                 .unwrap_or_default();
         }
+        // An import takes the blocks of every table it names.
         if let runtime::Request::Import { owner, tables, .. } = request {
             let mut taken = Vec::new();
             for (class, _, count) in tables {
@@ -783,6 +974,7 @@ impl Scheduler {
                 at,
                 keys,
             } => {
+                // A sized block takes its size, which its request computes (SD §4.4 "Classes").
                 let size = self.request_of(*owner).and_then(|row| {
                     let (group, _) = row.attachment(*owner)?;
                     self.kv
@@ -836,19 +1028,32 @@ impl Scheduler {
         self.group(group)
     }
 
-    /// The regions, as indices, owner `owner`'s blocks of `class` are taken from.
+    /// The regions, as indices, owner `owner`'s blocks of `class` are taken from: those of the
+    /// class in the group of the owner's attachment. `None` when the owner is unknown.
     pub(super) fn class_regions(&self, owner: OwnerId, class: u8) -> Option<Vec<usize>> {
         Some(Kv::class_regions(self.owner_group(owner)?, class))
     }
 
-    /// The most bytes the completion of `request` takes in the completion queue (BP §11).
+    /// The most bytes the completion of `request` takes in the completion queue: the largest
+    /// record any of its responses can have (BP §11), padded, with its length word, and at most a
+    /// whole ring. A response's lists are bounded by what the request names: a run per block and
+    /// region, and an evicted key per unit the request takes, since every evicted block frees at
+    /// least one. A `Listing`, and a response whose lists the scheduler cannot bound, may take the
+    /// whole ring. A `Finish` takes nothing beyond what its copy's request owes: that request
+    /// stays outstanding, owing its bound, until the response to the `Finish` is read, and its
+    /// bound is at least that response (a `Copy` record is larger than any response to a `Finish`).
     fn response_bytes(&self, request: &runtime::Request) -> usize {
+        // A `Finish` must fit whatever its copy's request owes, even the whole ring (a request
+        // of an owner detached before it was written, whose response has no bound): its response is
+        // what releases that debt, so reserving room beside it would hold the `Finish`, and
+        // every request behind it, for good.
         if let runtime::Request::Finish { copy, .. } = request
             && self.outstanding.contains_key(&copy.0)
         {
             return 0;
         }
 
+        // The fields of the records (`storage::runtime`): a key, a run, a list's length.
         const KEY: usize = 32;
         const RUN: usize = 9;
         const LIST: usize = 4;
@@ -872,6 +1077,7 @@ impl Scheduler {
             | runtime::Request::Commit { .. }
             | runtime::Request::Victims { .. } => Some(0),
             runtime::Request::Attach { .. } => Some(4),
+            // Its count, and an evicted key per host unit the blocks of its keys take.
             runtime::Request::Prefetch {
                 class, units, keys, ..
             } => {
@@ -881,6 +1087,7 @@ impl Scheduler {
                     .map_or(0, |(_, each)| each);
                 Some(4 + LIST + KEY.saturating_mul(keys.len().saturating_mul(each as usize)))
             }
+            // The responses to a `Finish`: the largest is a `Stored` with its empty list.
             runtime::Request::Finish { .. } => Some(LIST),
             runtime::Request::Allocate {
                 owner,
@@ -900,6 +1107,7 @@ impl Scheduler {
                 .map(|(runs, _)| LIST + RUN.saturating_mul(runs.saturating_mul(keys.len())) + 4),
             runtime::Request::Clone { owner, class, .. } => shape(*owner, *class, 0)
                 .map(|(runs, units)| copy(1, runs, runs, runs.saturating_mul(units))),
+            // One host run per key read, and the device blocks it fills.
             runtime::Request::Load {
                 owner, class, keys, ..
             } => shape(*owner, *class, 0).map(|(runs, units)| {
@@ -916,8 +1124,10 @@ impl Scheduler {
             runtime::Request::Store { group, keys, .. } => self
                 .group(*group)
                 .and_then(|group| self.kv.store_bytes(group, keys, &copy)),
+            // From the slot's row to one host block of `units`.
             runtime::Request::Save { units, .. } => Some(copy(1, 1, 1, *units as usize)),
             runtime::Request::Restore { .. } => Some(copy(1, 1, 1, 0)),
+            // A run per block of its tables, and an evicted key per unit they take.
             runtime::Request::Import { owner, tables, .. } => {
                 tables
                     .iter()
@@ -932,11 +1142,14 @@ impl Scheduler {
                     })
             }
             runtime::Request::Lend { .. } => Some(0),
+            // A shrink evicts the blocks in the region's tail, at most one a unit there.
             runtime::Request::Resize { region, units } => self
                 .kv
                 .region_index(*region)
                 .map(|index| self.kv.tail_units(index, *units))
                 .map(|tail| 4 + LIST + KEY * tail as usize),
+            // The block's runs in the group's regions and receiving regions of the class, and a
+            // key evicted per unit its receiving runs take.
             runtime::Request::Replicate {
                 owner,
                 class,
@@ -953,9 +1166,11 @@ impl Scheduler {
                     let evicted = receiving.iter().map(|(_, units)| *units as usize).sum();
                     LIST + RUN.saturating_mul(runs) + LIST + KEY.saturating_mul(evicted)
                 }),
+            // Every cached block in the region's tail, which other queue pairs' blocks share.
             runtime::Request::List | runtime::Request::Tail { .. } => None,
         };
 
+        // The number, the variant, and at least the one byte of a `Refused` or a `Full`.
         let ring = self.queue.max_record() + LENGTH_WORD;
         fields.map_or(ring, |fields| {
             let record = 8usize.saturating_add(1).saturating_add(fields.max(1));
@@ -964,103 +1179,11 @@ impl Scheduler {
                 .map_or(ring, |padded| (padded + LENGTH_WORD).min(ring))
         })
     }
-
-    /// Whether the end of `request` may give units of the scheduler's regions back.
-    pub(super) fn gives_back(request: &runtime::Request) -> bool {
-        match request {
-            runtime::Request::Detach { .. }
-            | runtime::Request::Release { .. }
-            | runtime::Request::Evict { .. }
-            | runtime::Request::Commit { .. }
-            | runtime::Request::Lend { .. }
-            | runtime::Request::Import { .. }
-            | runtime::Request::Load { .. }
-            | runtime::Request::Clone { .. }
-            | runtime::Request::Save { .. }
-            | runtime::Request::Restore { .. }
-            | runtime::Request::Finish { .. }
-            | runtime::Request::Replicate { .. } => true,
-            runtime::Request::Store { tier, .. } => *tier == Tier::Host,
-            runtime::Request::Attach { .. }
-            | runtime::Request::Allocate { .. }
-            | runtime::Request::Pin { .. }
-            | runtime::Request::Victims { .. }
-            | runtime::Request::Prefetch { .. }
-            | runtime::Request::List
-            | runtime::Request::Tail { .. }
-            | runtime::Request::Resize { .. } => false,
-        }
-    }
-
-    /// Whether a request that gives units back or a `Resize` is still pending or outstanding.
-    pub(super) fn giving_back(&self) -> bool {
-        let pending = |request: &runtime::Request| {
-            Self::gives_back(request) || matches!(request, runtime::Request::Resize { .. })
-        };
-        let stamping = self
-            .stamping
-            .values()
-            .any(|(request, _, following)| pending(request) || following.iter().any(pending));
-        stamping
-            || self.held.iter().any(pending)
-            || self
-                .outstanding
-                .values()
-                .any(|(_, request, _)| pending(request))
-    }
-
-    /// Whether a `Resize` of region `number` is held or outstanding: one at a time per region.
-    pub(super) fn resizing_region(&self, number: u8) -> bool {
-        let of = |request: &runtime::Request| match request {
-            runtime::Request::Resize { region, .. } => *region == number,
-            _ => false,
-        };
-        self.held.iter().any(of) || self.outstanding.values().any(|(_, request, _)| of(request))
-    }
-
-    /// Whether a `Save` for the owner `save` names is held or outstanding: one `Save` per request.
-    pub(super) fn saving(&self, save: &runtime::Request) -> bool {
-        let runtime::Request::Save { owner, .. } = save else {
-            return false;
-        };
-        let of = |request: &runtime::Request| match request {
-            runtime::Request::Save { owner: other, .. } => other == owner,
-            _ => false,
-        };
-        self.held.iter().any(of) || self.outstanding.values().any(|(_, request, _)| of(request))
-    }
-
-    /// The keys a `Store` to the host held or outstanding names.
-    pub(super) fn host_stores(&self) -> HashSet<Key> {
-        self.held
-            .iter()
-            .chain(self.outstanding.values().map(|(_, request, _)| request))
-            .filter_map(|request| match request {
-                runtime::Request::Store {
-                    keys,
-                    tier: Tier::Host,
-                    ..
-                } => Some(keys),
-                _ => None,
-            })
-            .flatten()
-            .copied()
-            .collect()
-    }
-
-    /// Offloads device pages to the host tier when enabled.
-    pub(super) fn offload(&mut self, pages: &[u64]) {
-        if !self.budget.host_tier {
-            return;
-        }
-        let storing = self.host_stores();
-        for store in self.kv.offload(pages, &storing, &self.groups) {
-            self.submit(store);
-        }
-    }
 }
 
-/// The scheduler's side of its KV decisions (`kv`).
+/// The scheduler's side of its KV decisions (`kv`): each call resolves the request a decision
+/// is for, states the scheduler's step ([`Step`]) and the policy's event sink, and submits what
+/// the decision asks of the buffer pool. The decisions themselves are [`Kv`]'s.
 impl Scheduler {
     /// What the scheduler states of itself to a KV decision at this step.
     pub(super) fn kv_step(&self) -> Step<'_> {
@@ -1072,7 +1195,8 @@ impl Scheduler {
         }
     }
 
-    /// The first round of request `id`'s admission ([`Kv::admission_requests`]).
+    /// The first round of request `id`'s admission ([`Kv::admission_requests`]); a video
+    /// request's crossings follow its placement.
     pub(super) fn admission_requests(&mut self, id: RequestId) -> Vec<runtime::Request> {
         let crossings = match self.requests.get(&id) {
             Some(request) if request.is_video() => Some(self.crossings_of(request)),
@@ -1089,7 +1213,7 @@ impl Scheduler {
             return Vec::new();
         };
         if let Some(crossings) = crossings {
-            request.install_crossings(crossings);
+            request.crossings = crossings;
         }
         self.kv.admission_requests(request, &step)
     }
@@ -1108,7 +1232,8 @@ impl Scheduler {
         self.kv.missing_requests(request, &step)
     }
 
-    /// What the response `completion` to `asked` states of request `id`'s tables ([`Kv::filled`]).
+    /// What the response `completion` to `asked`, one of request `id`'s memory requests, states of
+    /// its tables, and the requests it calls for ([`Kv::filled`]).
     pub(super) fn filled(
         &mut self,
         id: RequestId,
@@ -1127,7 +1252,8 @@ impl Scheduler {
         self.kv.filled(request, (asked, completion), &step)
     }
 
-    /// Whether the admission of request `id` waits for a `List`, asking one when due.
+    /// Whether the admission of request `id`, whose hit `cache` expects to be `expected` tokens,
+    /// waits for a `List` ([`Kv::awaits_listing`]), which is asked here when it is due.
     pub(super) fn awaits_listing(&mut self, id: RequestId, expected: u32) -> bool {
         let Some(request) = self.requests.get(&id) else {
             return false;
@@ -1141,14 +1267,15 @@ impl Scheduler {
         waits
     }
 
-    /// Per region, the units the running requests still need to reach their next call and
-    /// watermark, plus unasked video crossings.
+    /// Per region, the units the running requests still need to reach their next call and the
+    /// low watermark ([`Kv::admission_reserve`]), and the runs a video request's crossings not
+    /// asked yet take in their receiving regions.
     pub(super) fn admission_reserve(&self) -> Vec<u32> {
         let running = || self.running.iter().filter_map(|id| self.requests.get(id));
         let mut reserve = self.kv.admission_reserve(running(), &self.kv_step());
         for request in running() {
-            for (at, group, from) in request.unasked_crossings() {
-                if !request.reads_result(at, &self.groups) {
+            for &(at, group, from, state) in &request.crossings {
+                if state.is_some() || !request.reads_result(at, &self.groups) {
                     continue;
                 }
                 for (region, units) in self.receiving(request, (at, group, from)) {
@@ -1161,7 +1288,8 @@ impl Scheduler {
         reserve
     }
 
-    /// Per region, the units the admission of `request` with a prefix hit of `hit` allocates.
+    /// Per region, the units the admission of `request` with a prefix hit of `hit` tokens
+    /// allocates ([`Kv::units_needed`]), and for a video request the runs its crossings take.
     pub(super) fn units_needed(&self, request: &Request, hit: u32) -> Vec<u32> {
         let units = self
             .kv
@@ -1169,12 +1297,15 @@ impl Scheduler {
         self.with_crossings(request, units)
     }
 
-    /// Per region, the units `request`'s admission holds alone.
+    /// Per region, the units `request`'s admission holds when no other request holds any
+    /// ([`Kv::units_alone`]), and for a video request the runs its crossings take.
     pub(super) fn units_alone(&self, request: &Request) -> Vec<u32> {
         let units = self.kv.units_alone(request, &self.groups, &self.budget);
         self.with_crossings(request, units)
     }
 
+    /// `units` with the runs a video request's crossings take, each in every memory its reading
+    /// group reads its result in where the block has none.
     fn with_crossings(&self, request: &Request, mut units: Vec<u32>) -> Vec<u32> {
         if !request.is_video() {
             return units;
@@ -1189,7 +1320,8 @@ impl Scheduler {
         units
     }
 
-    /// Submits the `Commit`s of blocks filled by `batch`'s row `row`.
+    /// Submits the `Commit`s of the blocks the output of request `id`'s call in `batch`'s row
+    /// `row` showed full ([`Kv::commit_filled`]).
     pub(super) fn commit_filled(&mut self, id: RequestId, batch: &Batch, row: usize) {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
@@ -1202,7 +1334,8 @@ impl Scheduler {
         }
     }
 
-    /// Submits the `Commit`s of tails as a migratable request leaves.
+    /// Submits the `Commit`s of what request `id` holds and its continuation reads as it leaves
+    /// as migratable ([`Kv::commit_tails`]).
     pub(super) fn commit_tails(&mut self, id: RequestId) {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
@@ -1213,7 +1346,8 @@ impl Scheduler {
         }
     }
 
-    /// Submits the `Commit` of an encoder output computed in `batch`'s row `row`.
+    /// Submits the `Commit` of the encoder output the call in `batch`'s row `row` computed for
+    /// request `id`, which holds it from now on ([`Kv::commit_encoding`]).
     pub(super) fn commit_encoding(&mut self, id: RequestId, batch: &Batch, row: usize) {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
@@ -1223,7 +1357,8 @@ impl Scheduler {
         }
     }
 
-    /// Submits the `Release`s of blocks behind `batch`'s row `row`.
+    /// Submits the `Release`s of what no later call of request `id` reads after its call in
+    /// `batch`'s row `row` ([`Kv::give_up_behind`]).
     pub(super) fn give_up_behind(&mut self, id: RequestId, batch: &Batch, row: usize) {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
@@ -1235,7 +1370,8 @@ impl Scheduler {
         }
     }
 
-    /// Gives up request `id`'s whole draft table and returns freed units per region.
+    /// Gives up request `id`'s whole draft table ([`Kv::give_up_draft`]) and returns, per region,
+    /// the units the release frees once the buffer pool reclaims them.
     pub(super) fn give_up_draft(&mut self, id: RequestId) -> Vec<u32> {
         let none = vec![0; self.kv.region_count()];
         let Some(request) = self.requests.get_mut(&id) else {
@@ -1258,124 +1394,265 @@ impl Scheduler {
     }
 }
 
-/// The owner a request names.
-pub(super) fn owner_of(request: &runtime::Request) -> Option<OwnerId> {
-    match request {
-        runtime::Request::Attach { owner, .. }
-        | runtime::Request::Detach { owner, .. }
-        | runtime::Request::Allocate { owner, .. }
-        | runtime::Request::Pin { owner, .. }
-        | runtime::Request::Release { owner, .. }
-        | runtime::Request::Commit { owner, .. }
-        | runtime::Request::Clone { owner, .. }
-        | runtime::Request::Lend { owner, .. }
-        | runtime::Request::Import { owner, .. }
-        | runtime::Request::Load { owner, .. }
-        | runtime::Request::Save { owner, .. }
-        | runtime::Request::Restore { owner, .. }
-        | runtime::Request::Replicate { owner, .. } => Some(*owner),
-        _ => None,
+impl Scheduler {
+    /// The device regions this queue pair uses: each one's index in the session's regions and
+    /// the number the buffer pool names it by.
+    pub(super) fn device_regions(&self) -> Vec<(usize, u8)> {
+        let used = self.kv.used().iter();
+        used.filter(|&&(_, index)| self.kv.on_tier(index, Tier::Device))
+            .map(|&(number, index)| (index, number))
+            .collect()
     }
-}
 
-/// Whether two requests name a common entry of one owner's tables.
-fn overlap(one: &runtime::Request, other: &runtime::Request) -> bool {
-    let (Some(one), Some(other)) = (span(one), span(other)) else {
-        return false;
-    };
-    one.0 == other.0
-        && one
-            .1
-            .zip(other.1)
-            .is_none_or(|(class, other)| class == other)
-        && one.2.start < other.2.end
-        && other.2.start < one.2.end
-}
-
-/// The stamps of a request that carries them.
-fn stamps_of(request: &mut runtime::Request) -> Option<&mut runtime::Stamps> {
-    match request {
-        runtime::Request::Detach { after, .. }
-        | runtime::Request::Release { after, .. }
-        | runtime::Request::Commit { after, .. }
-        | runtime::Request::Lend { after, .. }
-        | runtime::Request::Finish { after, .. }
-        | runtime::Request::Replicate { after, .. } => Some(after),
-        _ => None,
-    }
-}
-
-fn storage_error(error: storage::Error) -> Error {
-    Error::Storage(error.to_string())
-}
-
-/// Forwards the rings of a scheduler's doorbell to its loop ([`Scheduler::run`]).
-pub(super) struct Relay {
-    /// One message per ring the loop has not taken yet, at most one.
-    pub(super) rings: Receiver<()>,
-    /// Closing it ends the thread.
-    stop: std::os::unix::net::UnixStream,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Relay {
-    /// Starts the relay of `queue`'s doorbell.
-    pub(super) fn start(queue: &QueuePair) -> std::io::Result<Self> {
-        use std::os::fd::AsRawFd as _;
-
-        let doorbell = queue.doorbell().try_clone_to_owned()?;
-        let (stop, stopped) = std::os::unix::net::UnixStream::pair()?;
-        let (ring, rings) = crossbeam_channel::bounded(1);
-        let thread = std::thread::Builder::new()
-            .name("scheduler-doorbell".into())
-            .spawn(move || {
-                let mut count = [0_u8; 8];
-                loop {
-                    let mut descriptors = [
-                        libc::pollfd {
-                            fd: doorbell.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                        libc::pollfd {
-                            fd: stopped.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                    ];
-                    // SAFETY: poll borrows this live array only for the call.
-                    let polled = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) };
-                    if polled < 0 {
-                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                        {
-                            continue;
-                        }
-                        return;
-                    }
-                    if descriptors[1].revents != 0 {
-                        return;
-                    }
-                    if descriptors[0].revents & libc::POLLIN != 0 {
-                        // SAFETY: an eventfd read of its eight-byte counter into a live buffer,
-                        // which resets it; the descriptor is non-blocking.
-                        unsafe { libc::read(doorbell.as_raw_fd(), count.as_mut_ptr().cast(), 8) };
-                        let _ = ring.try_send(());
-                    }
-                }
-            })?;
-        Ok(Self {
-            rings,
-            stop,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        let _ = self.stop.shutdown(std::net::Shutdown::Both);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+    /// Whether `request` gives units of `region` (an index) back: a `Release` of a class, or a
+    /// `Detach` of an owner, whose blocks lie there, or an `Evict` of a key of a class some group
+    /// takes from there. One whose owner the scheduler no longer knows may give back anywhere.
+    pub(super) fn gives_back_to(&self, request: &runtime::Request, region: usize) -> bool {
+        match request {
+            runtime::Request::Release { owner, class, .. } => self
+                .class_regions(*owner, *class)
+                .is_none_or(|regions| regions.contains(&region)),
+            runtime::Request::Detach { owner, .. } => {
+                self.owner_group(*owner).is_none_or(|group| {
+                    (0..self.kv.class_count())
+                        .filter_map(|class| u8::try_from(class).ok())
+                        .any(|class| kv::Kv::class_regions(group, class).contains(&region))
+                })
+            }
+            runtime::Request::Evict { keys } => keys.iter().any(|key| {
+                self.kv.class_of(key).is_none_or(|class| {
+                    self.groups
+                        .iter()
+                        .any(|group| kv::Kv::class_regions(group, class).contains(&region))
+                })
+            }),
+            _ => false,
         }
+    }
+
+    /// The keys a `Store` to the host held or outstanding names: until its response, `cache` does
+    /// not show them on the host.
+    pub(super) fn host_stores(&self) -> HashSet<Key> {
+        self.held
+            .iter()
+            .chain(self.outstanding.values().map(|(_, request, _)| request))
+            .filter_map(|request| match request {
+                runtime::Request::Store {
+                    keys,
+                    tier: Tier::Host,
+                    ..
+                } => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// The policy's `offload` (SD §3.4): one `Store` to the host per group whose memory holds
+    /// the device copies of the blocks it names, with their keys in its order. A `BlockId` that is
+    /// not in `cache`, not on the device, already on the host or being stored there (a block is
+    /// offered to the host once, SD §4.4), whose last `Store` stored nothing while nothing that
+    /// could change that has happened since (`Kv::store_refused`), or of a class without
+    /// a host region is skipped.
+    ///
+    /// A block whose last `Store` to the host stored nothing is offered again, after `pages` and
+    /// least recently used first,
+    /// once something that could change that response has happened, while no request holds it and
+    /// it has a device copy and no host copy (SD §4.4 "The write policy"). A step whose values
+    /// switch the host tier off offloads nothing (`kv_cache_config.host_tier`).
+    pub(super) fn offload(&mut self, pages: &[u64]) {
+        if !self.budget.host_tier {
+            return;
+        }
+        let storing = self.host_stores();
+        for store in self.kv.offload(pages, &storing, &self.groups) {
+            self.submit(store);
+        }
+    }
+
+    /// Submits one admission request for `id`, counting it in the request's awaited responses
+    /// unless it raised the count of a held `Allocate` of the same owner and class (SD §3.1),
+    /// whose one response the admission already waits for. The round that made it counted what it
+    /// asks in the request's tables. The units it takes leave the regions' `available`, as
+    /// `allocate_ahead`'s do, so that the step's later admissions are compared with what is left
+    /// (SD §3.5).
+    pub(super) fn ask(&mut self, id: RequestId, request: runtime::Request) {
+        for (region, units) in self.taken(&request) {
+            self.kv.take(region, units);
+        }
+        // A prefetch names no owner: which admission its response is for is kept here.
+        if let runtime::Request::Prefetch { .. } = request {
+            self.prefetches.push((id, request.clone()));
+        }
+        if self.submit(request)
+            && let Some(row) = self.requests.get_mut(&id)
+        {
+            row.pending += 1;
+        }
+    }
+}
+
+impl Scheduler {
+    /// Asks for each crossing of a running video request whose product its writer's call wrote
+    /// and which is not asked yet ([`Request::written`]), once per pass of the loop: a `Replicate`
+    /// for the result's owner on its writing group, read from the run its writer wrote, into the
+    /// group that reads it (SD §4.1). It is stamped by the executors of the groups that may hold
+    /// the result's entry (`Scheduler::submit`), after the `Commit` of a conditioning its text
+    /// encoding computed, which its output's application submitted. A request waiting for units
+    /// since a shortage asks once they show (`allocate_ahead`).
+    pub(super) fn cross(&mut self) {
+        let mut asks = Vec::new();
+        for id in &self.running {
+            let Some(request) = self.requests.get(id) else {
+                continue;
+            };
+            if request.status != RequestStatus::Running || self.short.contains_key(id) {
+                continue;
+            }
+            for (index, &(at, group, from, state)) in request.crossings.iter().enumerate() {
+                let due =
+                    request.reads_result(at, &self.groups) && request.written(at, &self.groups);
+                if state.is_some() || !due {
+                    continue;
+                }
+                let Some(&(phase, kind)) = request.declared(&self.groups).get(at as usize) else {
+                    continue;
+                };
+                let (Some(owner), Some(class)) = (
+                    request.owner_on(phase),
+                    self.kv.product_class(kind, &self.groups),
+                ) else {
+                    continue;
+                };
+                let replicate = runtime::Request::Replicate {
+                    owner,
+                    class,
+                    at,
+                    from,
+                    group,
+                    after: Vec::new(),
+                };
+                asks.push((*id, index, replicate));
+            }
+        }
+
+        for (id, index, replicate) in asks {
+            // The runs it takes are not available to the step's later requests.
+            for (region, units) in self.taken(&replicate) {
+                self.kv.take(region, units);
+            }
+            let crossing = self
+                .requests
+                .get_mut(&id)
+                .and_then(|row| row.crossings.get_mut(index));
+            if let Some(crossing) = crossing {
+                crossing.3 = Some(false);
+            }
+            self.submit(replicate);
+        }
+    }
+
+    /// Whether what was on its way back to `region` (an index) at a request's shortage,
+    /// `awaited` ([`Self::given_back`] then), is still on its way: a `Release`, a `Detach` or an
+    /// `Evict` of the region not yet responded to, or a finished request that still holds units
+    /// there. What was given back since, or to another region, does not count.
+    pub(super) fn returning(&self, region: usize, awaited: &[runtime::Request]) -> bool {
+        if awaited.is_empty() {
+            return false;
+        }
+        let now = self.given_back(region);
+        awaited.iter().any(|request| now.contains(request))
+    }
+
+    /// What is on its way back to `region` (an index) now: every `Release`, `Detach` and `Evict`
+    /// whose units lie there, held, being stamped, waiting behind a request being stamped or
+    /// outstanding, and for each finished request that still holds units there the `Detach` of
+    /// its owners that gives them back. Each is stated without its stamps, which gather while it
+    /// is stamped, so that one request is the same through its way to the buffer pool.
+    pub(super) fn given_back(&self, region: usize) -> Vec<runtime::Request> {
+        let unstamped = |request: &runtime::Request| match request {
+            runtime::Request::Release {
+                owner,
+                class,
+                at,
+                count,
+                ..
+            } => Some(runtime::Request::Release {
+                owner: *owner,
+                class: *class,
+                at: *at,
+                count: *count,
+                after: Vec::new(),
+            }),
+            runtime::Request::Detach { owner, .. } => Some(runtime::Request::Detach {
+                owner: *owner,
+                after: Vec::new(),
+            }),
+            runtime::Request::Evict { keys } => {
+                Some(runtime::Request::Evict { keys: keys.clone() })
+            }
+            _ => None,
+        };
+        let following = self
+            .stamping
+            .values()
+            .flat_map(|(request, _, following)| std::iter::once(request).chain(following));
+        let pending = self
+            .held
+            .iter()
+            .chain(following)
+            .chain(self.outstanding.values().map(|(_, request, _)| request));
+        let mut given: Vec<runtime::Request> = pending
+            .filter(|request| self.gives_back_to(request, region))
+            .filter_map(unstamped)
+            .collect();
+
+        // A finished request gives its units back by its owners' `Detach`, which it may not
+        // have written yet.
+        let finished = self.requests.values().filter(|request| {
+            request.status == RequestStatus::Finished && self.units_held(request, region) > 0
+        });
+        for request in finished {
+            for &(_, owner, ..) in &request.attachments {
+                let detach = runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                };
+                if !given.contains(&detach) {
+                    given.push(detach);
+                }
+            }
+        }
+        given
+    }
+
+    /// The units of `region` (an index) the entries of `request`'s tables of fixed-size blocks
+    /// hold there.
+    pub(super) fn units_held(&self, request: &Request, region: usize) -> u32 {
+        let mut held = 0u32;
+        for (class, blocks) in (0u8..).zip(&request.blocks) {
+            let owners = request.attachments.iter().map(|attached| attached.1);
+            let there = owners
+                .filter_map(|owner| self.class_regions(owner, class))
+                .any(|regions| regions.contains(&region));
+            if there {
+                let each = self.kv.block_units(class, 0).unwrap_or(0);
+                let entries = blocks.end.saturating_sub(blocks.first);
+                held = held.saturating_add(entries.saturating_mul(each));
+                // The state group's live block and a verification's lie apart from its table's
+                // counted positions.
+                if self.state_class(request) == Some(class) {
+                    held = held.saturating_add(request.live.saturating_mul(each));
+                }
+            }
+        }
+        held
+    }
+
+    /// The class of the state group of `request`'s model, when it keeps a recurrent state.
+    pub(super) fn state_class(&self, request: &Request) -> Option<u8> {
+        let (class, _, _) = kv::state_shape(request, &self.groups)?;
+        u8::try_from(class).ok()
     }
 }

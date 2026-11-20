@@ -1519,67 +1519,7 @@ impl ModelRunner {
     }
 }
 
-/// The phases and the partition of the block a deployment names `name` in a media group: the
-/// whole pipeline for the shorthand's block ([`DEFAULT_BLOCK`]), as a group; a host block's,
-/// as the engine declares it ([`HostBlock`]); a block of the pipeline's, as its family declares
-/// it.
-///
-/// # Errors
-///
-/// A name that is none of these: a deployment places no block execution does not know.
-fn block_role<'a>(pipeline: &'a Pipeline, name: &str) -> Result<(&'a [Phase], Partition)> {
-    if name == DEFAULT_BLOCK {
-        return Ok((&pipeline.phases, Partition::Group));
-    }
-    if let Some(host) = HostBlock::of(name) {
-        return Ok((host.phases(), host.partition()));
-    }
-    let block = pipeline.block(name).with_context(|| {
-        let declared: Vec<&str> = pipeline
-            .blocks
-            .iter()
-            .map(|block| block.name.as_str())
-            .chain(HostBlock::iter().map(|host| -> &str { host.name() }))
-            .collect();
-        format!(
-            "block {name} is no part of the pipeline the model family declares (blocks {})",
-            declared.join(", ")
-        )
-    })?;
-    Ok((&block.phases, block.partition))
-}
-
-/// The phases position `position` of `group` serves (module documentation): each block whose
-/// ranks hold the position names its phases (its role in `pipeline`, [`block_role`]); a block
-/// whose work is one unit per request deals it to its first rank, and a block of no phase (a
-/// condition encoder, whose work the latent preparation computes) names none.
-///
-/// # Errors
-///
-/// A block the pipeline and the host blocks do not declare.
-pub(crate) fn served_phases(
-    pipeline: &Pipeline,
-    group: &WorkerGroupConfig,
-    position: usize,
-) -> Result<Vec<Phase>> {
-    let mut phases: Vec<Phase> = Vec::new();
-    for (name, block) in &group.blocks {
-        let (named, partition) = block_role(pipeline, name)?;
-        let holds = match partition {
-            Partition::First => block.ranks.first() == Some(&position),
-            _ => block.ranks.contains(&position),
-        };
-        if holds {
-            for phase in named {
-                if !phases.contains(phase) {
-                    phases.push(*phase);
-                }
-            }
-        }
-    }
-    phases.sort_by_key(|phase| phase.index());
-    Ok(phases)
-}
+pub(crate) use crate::batch::capacity::served_phases;
 
 /// Checks the blocks every media group of `groups` places against their owners' declarations,
 /// since the owner of a block states the forms it admits: each block is the whole model, a host
@@ -1592,8 +1532,29 @@ pub(crate) fn served_phases(
 pub(crate) fn check_blocks(pipeline: &Pipeline, groups: &[WorkerGroupConfig]) -> Result<()> {
     for group in groups {
         for (name, block) in &group.blocks {
-            let (_, partition) =
-                block_role(pipeline, name).with_context(|| format!("worker group {}", group.id))?;
+            let partition = if name == DEFAULT_BLOCK {
+                Partition::Group
+            } else if let Some(host) = HostBlock::of(name) {
+                host.partition()
+            } else {
+                pipeline
+                    .block(name)
+                    .with_context(|| {
+                        let declared: Vec<&str> = pipeline
+                            .blocks
+                            .iter()
+                            .map(|block| block.name.as_str())
+                            .chain(HostBlock::iter().map(|host| -> &str { host.name() }))
+                            .collect();
+                        format!(
+                            "worker group {}: block {name} is no part of the pipeline the model \
+                             family declares (blocks {})",
+                            group.id,
+                            declared.join(", ")
+                        )
+                    })?
+                    .partition
+            };
             block.admits(partition).map_err(|refusal| {
                 anyhow::anyhow!("block {name} of worker group {}: {refusal}", group.id)
             })?;
