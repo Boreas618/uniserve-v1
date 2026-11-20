@@ -122,10 +122,11 @@ type Axes = Vec<(Option<Arc<Group>>, u64, u64)>;
 pub struct Costs {
     /// The host time of the capture: the forward run on the capturing stream.
     pub capture: Duration,
-    /// The host time of the instantiation of the captured segments.
+    /// The host time of the instantiation of the captured segments, at the graph's first
+    /// replay; zero before it.
     pub instantiate: Duration,
-    /// The device bytes the instantiation took, as the device's free memory fell across it;
-    /// zero for graphs that hold no device.
+    /// The device bytes the instantiation took, as the device's free memory fell across it at
+    /// the graph's first replay; zero before it and for graphs that hold no device.
     pub bytes: u64,
     /// The segments of the graph: one more than its graph breaks.
     pub segments: usize,
@@ -1003,10 +1004,23 @@ impl Graphs {
         let (Some(executable), Some(buffer)) = (graph.executable.as_mut(), buffer.as_mut()) else {
             return Err(Error::State("the graph holds no executable to replay"));
         };
-        // An executable the process declared stale since its instantiation (a remapping of the
-        // storage it addresses, a change of how CUPTI traces graphs) is instantiated again before
-        // this launch, and no other bucket's with it.
-        executable.refresh()?;
+        // A graph is instantiated at its first replay, and an executable the process declared
+        // stale since its instantiation (a remapping of the storage it addresses, a change of
+        // how CUPTI traces graphs) again before this launch, and no other bucket's with it. The
+        // first instantiation states the costs: its host time, and the device memory a graph
+        // takes beside its region, what two generations' graphs of a bucket hold together until
+        // the commit.
+        let first = executable.renewed().is_none();
+        let device = cuda.stream.device();
+        let free = match first {
+            true => device.memory_info()?.free,
+            false => 0,
+        };
+        let began = Instant::now();
+        if executable.refresh()? && first {
+            graph.costs.instantiate = began.elapsed();
+            graph.costs.bytes = free.saturating_sub(device.memory_info()?.free);
+        }
 
         buffer.issue(
             slot,
@@ -1353,19 +1367,13 @@ impl Graphs {
             )));
         }
 
-        // The instantiation is the device memory a graph takes beside its region: what two
-        // generations' graphs of a bucket hold together until the commit.
-        let device = cuda.stream.device();
-        let free = device.memory_info()?.free;
-        let began = Instant::now();
-        let executable = Executable::instantiate(recording, kernels_of(kernels, &table)?)?;
-        let instantiate = began.elapsed();
-        let bytes = free.saturating_sub(device.memory_info()?.free);
-
+        // The recording is instantiated at the bucket's first replay ([`Graphs::replay`]), which
+        // states the instantiation's costs.
+        let executable = Executable::new(recording, kernels_of(kernels, &table)?);
         let costs = Costs {
             capture,
-            instantiate,
-            bytes,
+            instantiate: Duration::ZERO,
+            bytes: 0,
             segments: executable.segments(),
             kernel_nodes: executable.kernel_nodes(),
         };
@@ -1878,9 +1886,10 @@ impl Graphs {
     }
 
     /// The device bytes one graph of these graphs' instantiations takes, at the mean of the
-    /// serving graphs' (`Costs::bytes`): what a generation that captures the buckets of another
-    /// shape of the runner counts for each of them beside the serving graphs until it commits.
-    /// Zero for graphs that hold no device or no graph.
+    /// serving graphs' that were instantiated, at their first replay (`Costs::bytes`): what a
+    /// generation that captures the buckets of another shape of the runner counts for each of
+    /// them beside the serving graphs until it commits. Zero for graphs that hold no device, no
+    /// graph or none replayed yet.
     pub(crate) fn graph_bytes(&self) -> u64 {
         let state = self.state.borrow();
         let serving = state.serving.number();
@@ -1888,7 +1897,11 @@ impl Graphs {
         let (mut bytes, mut graphs) = (0_u64, 0_u64);
         for ((bucket, generation), graph) in &state.graphs {
             let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
-            if served == Some(*generation) {
+            let instantiated = graph
+                .executable
+                .as_ref()
+                .is_some_and(|executable| executable.renewed().is_some());
+            if served == Some(*generation) && instantiated {
                 bytes += graph.costs.bytes;
                 graphs += 1;
             }

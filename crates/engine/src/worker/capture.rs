@@ -12,7 +12,7 @@
 //! 2. rehearses it when it does: its forward runs once over idle inputs on a stream of its own,
 //!    in memory of its own, so the kernel's first use happens outside any capture
 //!    ([`Graphs::rehearse`]);
-//! 3. captures it on the capture stream and instantiates the graph ([`Graphs::capture`]);
+//! 3. captures it on the capture stream ([`Graphs::capture`]);
 //! 4. hands the result to its worker as a job (`Job::Captured`), which installs it in the
 //!    runner's graphs between two batches ([`Graphs::install`]) and states the bucket ready
 //!    ([`Readiness`]).
@@ -265,6 +265,7 @@ fn capture_bucket(
     registry::take_crossings();
     let graph = capture.graphs().capture(capture, bucket, &work.kernels)?;
     let crossings = registry::take_crossings();
+    // The graph is instantiated at its first replay, whose costs are its own (`Graphs::replay`).
     let costs = graph.costs();
     tracing::info!(
         device = ?device,
@@ -274,8 +275,6 @@ fn capture_bucket(
         examine_ms = examined.as_secs_f64() * 1e3,
         rehearse_ms = rehearsed.as_secs_f64() * 1e3,
         capture_ms = costs.capture.as_secs_f64() * 1e3,
-        instantiate_ms = costs.instantiate.as_secs_f64() * 1e3,
-        graph_bytes = costs.bytes,
         segments = costs.segments,
         kernel_nodes = costs.kernel_nodes,
         crossings,

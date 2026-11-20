@@ -57,8 +57,13 @@ pub(crate) fn capture<T>(
     }
 }
 
-/// One bucket's captured forward on the device, instantiated: the recording and the kernels it
-/// calls.
+/// One bucket's captured forward on the device: the recording and the kernels it calls.
+///
+/// The recording is instantiated at its first replay ([`Executable::refresh`]), not when it is
+/// captured: a driver executable takes about three times its template's host memory (about
+/// 6.2 KiB a kernel node against 1.9 KiB on GB200 with driver 580.82.07), and a runner captures
+/// every bucket of its ladder while a workload replays few of them, so a bucket that never runs
+/// holds its template alone. The template stays, since a renewal instantiates it again.
 ///
 /// The recording is released before the kernels, so a kernel stays loaded while a graph that
 /// calls it can still be launched; the driver releases an executable still in flight once it
@@ -68,32 +73,20 @@ pub(crate) struct Executable {
     /// Every kernel the recording calls, held so none is unloaded while it can be launched.
     _kernels: Vec<Arc<Image>>,
     /// The process's count of graph renewals ([`crate::profiling::graph_renewals`]) read before
-    /// the recording was last instantiated: it is current while the count still reads this
-    /// ([`Executable::refresh`]).
-    renewals: u64,
+    /// the recording was last instantiated, or `None` before its first instantiation: it is
+    /// current while the count still reads this ([`Executable::refresh`]).
+    renewals: Option<u64>,
 }
 
 impl Executable {
-    /// Instantiates `recording`: the executable a replay launches, holding `kernels`, every
-    /// kernel it calls.
-    ///
-    /// # Errors
-    ///
-    /// When the device refuses the instantiation.
-    pub(crate) fn instantiate(
-        mut recording: Box<dyn Recording>,
-        kernels: Vec<Arc<Image>>,
-    ) -> Result<Self> {
-        // Read before the recording is instantiated, so that a renewal declared meanwhile
-        // leaves the executable stale rather than counted current.
-        let renewals = crate::profiling::graph_renewals();
-        recording.instantiate()?;
-
-        Ok(Self {
+    /// The executable of `recording`, holding `kernels`, every kernel it calls; the recording
+    /// is instantiated before its first replay ([`Executable::refresh`]).
+    pub(crate) fn new(recording: Box<dyn Recording>, kernels: Vec<Arc<Image>>) -> Self {
+        Self {
             recording,
             _kernels: kernels,
-            renewals,
-        })
+            renewals: None,
+        }
     }
 
     /// Replays the executable through `device` on the stream of the context installed on this
@@ -106,28 +99,37 @@ impl Executable {
         Ok(device.replay(&*self.recording)?)
     }
 
-    /// Instantiates the recording again when the process declared every executable stale since
-    /// this one was instantiated ([`crate::profiling::graph_renewals`]): what a replay needs
-    /// after the process's CUPTI recording changed how graphs are traced, or the storage the
-    /// graph addresses was mapped again. A current executable is left as it is.
+    /// Instantiates the recording when it was never instantiated, or again when the process
+    /// declared every executable stale since it was ([`crate::profiling::graph_renewals`]):
+    /// what a replay needs after the process's CUPTI recording changed how graphs are traced, or
+    /// the storage the graph addresses was mapped again. Returns whether it instantiated; a
+    /// current executable is left as it is.
     ///
-    /// Each executable is renewed before its own next replay, so a renewal costs the
-    /// instantiation of the buckets that run, one at a time as each first runs again, and never
-    /// holds a batch for the instantiation of every bucket the runner captured.
+    /// Each executable is made and renewed before its own next replay, so it costs the
+    /// instantiation of the buckets that run, one at a time as each first runs, and never holds
+    /// a batch for the instantiation of every bucket the runner captured.
     ///
     /// # Errors
     ///
     /// When the device refuses an instantiation; the executable then stays stale, and the next
     /// replay instantiates it again.
-    pub(crate) fn refresh(&mut self) -> Result<()> {
+    pub(crate) fn refresh(&mut self) -> Result<bool> {
+        // Read before the recording is instantiated, so that a renewal declared meanwhile
+        // leaves the executable stale rather than counted current.
         let renewals = crate::profiling::graph_renewals();
-        if renewals == self.renewals {
-            return Ok(());
+        if self.renewals == Some(renewals) {
+            return Ok(false);
         }
 
         self.recording.instantiate()?;
-        self.renewals = renewals;
-        Ok(())
+        self.renewals = Some(renewals);
+        Ok(true)
+    }
+
+    /// The renewal count the recording was last instantiated at, or `None` before its first
+    /// instantiation.
+    pub(crate) fn renewed(&self) -> Option<u64> {
+        self.renewals
     }
 
     /// The kernel nodes one replay launches.

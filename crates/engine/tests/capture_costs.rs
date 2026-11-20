@@ -1,7 +1,8 @@
 //! What a generation's background capture costs on a device, over a layered model of the shape
-//! of a 48-layer dense decoder: each bucket's examination, rehearsal, capture and instantiation
-//! on a thread beside the one that serves, the device memory each executable takes, and the time
-//! of the serving steps while the capture runs beside them against their time without it.
+//! of a 48-layer dense decoder: each bucket's examination, rehearsal and capture on a thread
+//! beside the one that serves, and the time of the serving steps while the capture runs beside
+//! them against their time without it (a graph is instantiated at its first replay, on the
+//! serving thread).
 //!
 //! A measurement, not a check of behavior: it prints one JSON line per measured item and asserts
 //! only that the steps computed what they computed before. Needs GPU 0; its modules compile
@@ -276,7 +277,8 @@ fn capture_bucket(
     Ok(((captured, rehearse), examined, rehearsed, graph))
 }
 
-/// One JSON line of a bucket's capture.
+/// One JSON line of a bucket's capture. Its instantiation is its first replay's
+/// (`Graphs::replay`), which the steps beside the captures time.
 fn print_capture(
     phase: &str,
     bucket: &Bucket,
@@ -287,15 +289,12 @@ fn print_capture(
     let ms = |time: Duration| time.as_secs_f64() * 1e3;
     println!(
         "{{\"phase\":\"{phase}\",\"rows\":{},\"rehearsed\":{},\"examine_ms\":{:.3},\
-         \"rehearse_ms\":{:.3},\"capture_ms\":{:.3},\"instantiate_ms\":{:.3},\"bytes\":{},\
-         \"segments\":{},\"kernel_nodes\":{}}}",
+         \"rehearse_ms\":{:.3},\"capture_ms\":{:.3},\"segments\":{},\"kernel_nodes\":{}}}",
         bucket.rows,
         rehearse,
         ms(examined),
         ms(rehearsed),
         ms(costs.capture),
-        ms(costs.instantiate),
-        costs.bytes,
         costs.segments,
         costs.kernel_nodes,
     );
