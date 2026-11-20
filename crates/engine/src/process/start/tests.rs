@@ -469,6 +469,7 @@ fn a_meta_start_of_a_media_launch_builds_one_engine_whose_close_ends_the_session
         let (open, _) = head.session().unwrap();
         assert!(kv_regions(open).is_empty());
     }
+    assert_eq!(engine.shares_regions, None);
 
     // The close ends the epoch's session.
     let mut outputs = Vec::new();
@@ -679,4 +680,57 @@ fn the_limits_an_engine_reports_are_the_lower_of_the_launch_s_and_its_groups() {
     let limits = lowered(stated, &vision, &ceilings);
     assert_eq!(limits.max_vit_grid_tokens, 1024);
     assert_eq!(limits.max_vision_feature_bytes, 1 << 20);
+}
+
+#[test]
+fn shares_regions_is_none_without_device_kv_regions_and_reports_peer_segments_otherwise() {
+    use storage::Segment;
+    use storage::runtime::Opened;
+
+    let mut args = launch();
+    args.engine_config.device.device = proto::config::DeviceKind::Meta;
+    let text_open = layout(&args, &loaded(&args)).unwrap();
+    let kv = kv_regions(&text_open);
+    assert!(!kv.is_empty());
+
+    // A session with no fixed-unit device KV regions (such as a video deployment whose products
+    // and trajectories have `units == 0`) reports `None` so layout equality decides sharing.
+    let mut no_kv_open = text_open.clone();
+    for class in &mut no_kv_open.classes {
+        class.units = 0;
+    }
+    assert!(kv_regions(&no_kv_open).is_empty());
+
+    let empty = Opened {
+        regions: Vec::new(),
+        segments: vec![Vec::new(); text_open.regions.len()],
+        limits: Vec::new(),
+        registers: Vec::new(),
+        session: 1,
+        version: None,
+    };
+    assert_eq!(super::shares_regions(&no_kv_open, &empty, 2), None);
+    assert_eq!(super::shares_regions(&text_open, &empty, 2), Some(false));
+
+    let mut own = empty.clone();
+    own.segments[kv[0]].push((
+        Segment {
+            epoch: 2,
+            ordinal: 0,
+        },
+        0,
+        64,
+    ));
+    assert_eq!(super::shares_regions(&text_open, &own, 2), Some(false));
+
+    let mut peer = empty;
+    peer.segments[kv[0]].push((
+        Segment {
+            epoch: 1,
+            ordinal: 0,
+        },
+        0,
+        64,
+    ));
+    assert_eq!(super::shares_regions(&text_open, &peer, 2), Some(true));
 }

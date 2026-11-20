@@ -784,7 +784,7 @@ pub(crate) fn start(
     engine.streams = Arc::new(streams);
     engine.head = Some(head);
     engine.video = video;
-    engine.shares_regions = Some(shares_regions);
+    engine.shares_regions = shares_regions;
     if !remotes.is_empty() {
         engine.liveness = Some(liveness);
     }
@@ -795,13 +795,21 @@ pub(crate) fn start(
 /// Whether a device region of the session `open` (as the buffer pool responded to it, `opened`)
 /// holds segments an epoch other than `epoch` created: the region is that epoch's, named alike by
 /// both, and this one maps its memory. A region new to the pool holds none.
-fn shares_regions(open: &Open, opened: &Opened, epoch: u64) -> bool {
-    epoch::kv_regions(open).into_iter().any(|index| {
+///
+/// Returns `None` when the session opens no device KV regions (such as a video deployment whose
+/// products and trajectories live outside segmented device KV planes), leaving region sharing to
+/// the daemon's layout equality check.
+fn shares_regions(open: &Open, opened: &Opened, epoch: u64) -> Option<bool> {
+    let regions = epoch::kv_regions(open);
+    if regions.is_empty() {
+        return None;
+    }
+    Some(regions.into_iter().any(|index| {
         opened
             .segments
             .get(index)
             .is_some_and(|segments| segments.iter().any(|(segment, ..)| segment.epoch != epoch))
-    })
+    }))
 }
 
 /// Where a peer's ranks placed their units, as its response to the relayed session states it
