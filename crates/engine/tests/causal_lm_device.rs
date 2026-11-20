@@ -437,16 +437,19 @@ impl Bench {
         options: &GraphOptions,
         loaded: Option<bool>,
     ) -> TestResult {
-        let models: Option<(Arc<dyn TextModel>, Arc<dyn TextModel>)> = match loaded {
-            Some(drafter) => {
-                let stream = &self.stream;
-                Some((
-                    Arc::new(Tiny::meta(drafter)?),
-                    Arc::new(Tiny::on_device(stream, drafter)?),
-                ))
-            }
-            None => None,
-        };
+        let models: Option<(engine::runner::model::Model, engine::runner::model::Model)> =
+            match loaded {
+                Some(drafter) => {
+                    let stream = &self.stream;
+                    Some((
+                        engine::runner::model::Model::Text(Arc::new(Tiny::meta(drafter)?)),
+                        engine::runner::model::Model::Text(Arc::new(Tiny::on_device(
+                            stream, drafter,
+                        )?)),
+                    ))
+                }
+                None => None,
+            };
         let measure = self
             .runner
             .measure(options, models.as_ref().map(|(meta, _)| meta))?

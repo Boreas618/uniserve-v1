@@ -192,7 +192,7 @@ pub(crate) fn kernels(
             // made for it, before any region is mapped.
             let models = binding
                 .load_models(workers, generation, &options.runners)
-                .context("loading the model the generation's drafts serve with")?;
+                .context("loading the model the generation serves with")?;
             let reshapes = regions(workers, binding, generation, options, (&shapes, models));
             if reshapes.is_err()
                 && let Err(error) = binding.release_models(generation)
@@ -240,7 +240,7 @@ pub(crate) fn measure(
 ) -> Result<Shapes> {
     let models = binding
         .meta_models(workers, options)
-        .context("loading the model the generation's drafts serve with over meta weights")?;
+        .context("loading the model the generation serves with over meta weights")?;
     workers
         .iter()
         .zip(models)
@@ -253,8 +253,8 @@ pub(crate) fn measure(
             let mut shapes = worker
                 .measure(options, model)
                 .with_context(|| format!("measuring the shapes of worker {rank}'s runners"))?;
-            if let Some(Some(causal)) = shapes.first_mut() {
-                causal.extra = causal.extra.saturating_add(weights);
+            if let Some(first) = shapes.iter_mut().flatten().next() {
+                first.extra = first.extra.saturating_add(weights);
             }
             Ok(shapes)
         })
@@ -291,10 +291,7 @@ fn regions(
     binding: &WeightBinding,
     generation: u64,
     options: &Options,
-    (shapes, models): (
-        &Shapes,
-        Vec<Option<Arc<dyn crate::runner::model::TextModel>>>,
-    ),
+    (shapes, models): (&Shapes, Vec<Option<crate::runner::model::Model>>),
 ) -> Result<Vec<Option<Arc<Reshape>>>> {
     let mut reshapes = Vec::with_capacity(workers.len());
     for ((worker, measured), model) in workers.iter().zip(shapes).zip(models) {
@@ -305,7 +302,9 @@ fn regions(
                 continue;
             };
             let region = if shape.peak > shape.region {
-                let runner = RunnerId(u32::try_from(index).unwrap_or(u32::MAX));
+                let runner = binding
+                    .runner_of(worker, shape.region_base)
+                    .unwrap_or_else(|| RunnerId(u32::try_from(index).unwrap_or(u32::MAX)));
                 let opened = binding.open_region(worker, runner, generation, shape.peak);
                 if let Err(error) = &opened
                     && let Err(released) = binding.release_regions(generation)

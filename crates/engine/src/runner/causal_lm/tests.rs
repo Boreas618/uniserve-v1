@@ -2674,7 +2674,7 @@ fn options_the_runner_cannot_serve_in_place_prepare_nothing() {
         drafts: 2,
         package: None,
     };
-    let model: Arc<dyn TextModel> = Arc::new(Tiny::drafting(false));
+    let model = crate::runner::model::Model::Text(Arc::new(Tiny::drafting(false)));
     let refused = worker
         .measure(&drafting, Some(model))
         .unwrap_err()
@@ -2729,8 +2729,9 @@ fn a_generation_of_drafts_from_or_to_none_switches_between_decodes_and_verificat
     assert!(refused.to_string().contains("no drafter"), "{refused}");
 
     let drafter: Arc<dyn TextModel> = Arc::new(Tiny::drafting(false));
+    let drafter_model = crate::runner::model::Model::Text(Arc::clone(&drafter));
     let measured = runner
-        .measure(&options(DRAFTS), Some(&drafter))
+        .measure(&options(DRAFTS), Some(&drafter_model))
         .unwrap()
         .unwrap();
     assert!(measured.storage > 0, "a verifying shape keeps its outputs");
@@ -2739,7 +2740,7 @@ fn a_generation_of_drafts_from_or_to_none_switches_between_decodes_and_verificat
         runner
             .reshape(
                 2,
-                (&options(DRAFTS), Some(&drafter)),
+                (&options(DRAFTS), Some(&drafter_model)),
                 Arc::clone(&kernels),
                 (None, values),
             )
@@ -2777,10 +2778,16 @@ fn a_generation_of_drafts_from_or_to_none_switches_between_decodes_and_verificat
     // drafter, and its commit releases the verifying shape.
     let mut speculating = speculating(false);
     let released: Arc<dyn TextModel> = Arc::new(Tiny::new(false));
+    let released_model = crate::runner::model::Model::Text(Arc::clone(&released));
     let values = CausalLmRunner::input_bytes(&config(), &*released).unwrap();
     assert!(
         speculating
-            .reshape(3, (&options(0), Some(&released)), kernels, (None, values))
+            .reshape(
+                3,
+                (&options(0), Some(&released_model)),
+                kernels,
+                (None, values)
+            )
             .unwrap()
     );
     assert!(speculating.switch_shape(3).unwrap());

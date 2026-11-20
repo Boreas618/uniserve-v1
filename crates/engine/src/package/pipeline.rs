@@ -89,6 +89,7 @@ pub(crate) fn family(
         ))
     })?;
     let model: &'static PackageFamily = Box::leak(Box::new(PackageFamily {
+        package: package.clone(),
         module,
         architecture,
         root: request.root,
@@ -104,6 +105,7 @@ pub(crate) fn family(
 /// A video architecture of a deployment's module, as a family execution opens its checkpoints
 /// through.
 struct PackageFamily {
+    package: proto::config::Package,
     module: Module,
     architecture: String,
     /// The root file its checkpoints declare their pipeline in.
@@ -160,6 +162,7 @@ impl VideoFamily for PackageFamily {
         Ok((
             composed,
             Box::new(PackageCheckpoint {
+                package: self.package.clone(),
                 module: self.module.clone(),
                 architecture: self.architecture.clone(),
                 declarations,
@@ -291,6 +294,7 @@ fn declarations(
 /// component reads its projections, the adapter fused into it, and the rules every rank of it
 /// opens its own of.
 struct PackageCheckpoint {
+    package: proto::config::Package,
     module: Module,
     architecture: String,
     declarations: BTreeMap<String, Declaration>,
@@ -334,6 +338,7 @@ impl VideoCheckpoint for PackageCheckpoint {
             loader,
             rules,
             (placement.capacity, placement.denoiser, placement.tensor),
+            &crate::probes::module_functions(Some(&self.package)),
         )
     }
 }

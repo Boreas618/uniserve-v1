@@ -151,17 +151,18 @@ pub(crate) trait ModelLoad: Send + Sync {
         weights: &dyn nn::RetainedWeights,
     ) -> std::result::Result<(), String>;
 
-    /// The causal language model of `target`, loaded through `weights` as [`ModelLoad::load`]
-    /// loads it: what a kernel generation of other drafts serves its shapes with.
+    /// The model of `target`, loaded through `weights` as [`ModelLoad::load`] loads it: what a
+    /// kernel generation of other drafts or another deployment module serves its shapes with,
+    /// whether the rank serves a causal language model or a video pipeline.
     ///
     /// # Errors
     ///
-    /// Why the checkpoint cannot be this model's, as a sentence; a media rank loads none.
-    fn text(
+    /// Why the checkpoint or module cannot be this model's, as a sentence.
+    fn model(
         &self,
         target: &Target,
         weights: &dyn nn::RetainedWeights,
-    ) -> std::result::Result<Arc<dyn crate::runner::model::TextModel>, String>;
+    ) -> std::result::Result<crate::runner::model::Model, String>;
 
     /// The routed expert layers this rank's model holds, by module path, each with the experts its
     /// router names. A model without routed experts states none.
@@ -1919,6 +1920,24 @@ impl WeightBinding {
 
         tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
         Ok(tables)
+    }
+
+    /// The runner id of `worker`'s rank whose graph pool region starts at `address`, when the
+    /// worker serves a rank of this process and its pool holds that region.
+    pub(crate) fn runner_of(
+        &self,
+        worker: &Arc<Worker>,
+        address: u64,
+    ) -> Option<crate::runner::RunnerId> {
+        let rank = self.ranks.iter().map(|rank| lock(rank)).find(|rank| {
+            rank.worker
+                .upgrade()
+                .is_some_and(|held| Arc::ptr_eq(&held, worker))
+        })?;
+        let graphs = Arc::clone(&rank.graphs);
+        drop(rank);
+
+        lock(&graphs).runner_of(address)
     }
 
     /// Maps on the device of `worker`'s rank a region of `bytes` for its runner `runner`'s shape

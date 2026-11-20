@@ -215,6 +215,18 @@ impl GraphPool {
         })
     }
 
+    /// The runner whose serving region starts at device address `address`, when the pool holds
+    /// one.
+    pub(crate) fn runner_of(&self, address: u64) -> Option<RunnerId> {
+        if address == 0 {
+            return None;
+        }
+        self.regions
+            .iter()
+            .find(|(_, buffer)| DeviceRange::from(buffer).ptr().address() == address)
+            .map(|(runner, _)| *runner)
+    }
+
     /// Maps a region of `bytes` for `runner`'s shape under kernel generation `generation` beside
     /// the runner's own, whose peak the shape's forwards exceed (`Graphs::over`): it stays at its
     /// address until the generation commits, when it becomes the runner's region and the one it

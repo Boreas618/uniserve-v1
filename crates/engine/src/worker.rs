@@ -216,10 +216,10 @@ const COUNT_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 /// computation no option shapes takes the generation in its graphs.
 pub(crate) struct Reshape {
     pub(crate) options: GraphOptions,
-    /// The causal model the generation loaded for its shapes: the serving checkpoint with its
-    /// drafter loaded or released, for options of other drafts that do so; `None` for shapes
-    /// of the serving model.
-    pub(crate) model: Option<Arc<dyn crate::runner::model::TextModel>>,
+    /// The model the generation loaded for its shapes: the serving checkpoint with its drafter
+    /// loaded or released, or opened in another deployment module; `None` for shapes of the
+    /// serving model.
+    pub(crate) model: Option<crate::runner::model::Model>,
     pub(crate) regions: Vec<(Option<platform::DeviceRange>, u64)>,
     /// Whether every bucket of the runners the options shape nothing of is captured again as
     /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
@@ -243,6 +243,9 @@ pub(crate) struct Measured {
     pub(crate) values: u64,
     /// The bytes of the runner's region now: a shape whose peak it holds computes in it.
     pub(crate) region: u64,
+    /// The base device address of the runner's region now, identifying its entry in the rank's
+    /// graph pool (`GraphPool::runner_of`); zero on the meta backend.
+    pub(crate) region_base: u64,
     /// The device bytes the shape takes beside what serves until its generation commits: its
     /// graphs' instantiations at the serving graphs' mean, a rehearsal's memory, the storage it
     /// does not share, and its region when the runner's does not hold it.
@@ -826,7 +829,7 @@ impl Worker {
     pub(crate) fn measure(
         &self,
         options: &GraphOptions,
-        model: Option<Arc<dyn crate::runner::model::TextModel>>,
+        model: Option<crate::runner::model::Model>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
         let measures = self.call("measuring the runners' shapes", move |runners| {
@@ -834,9 +837,14 @@ impl Worker {
                 .iter()
                 .map(|runner| {
                     let graphs = runner.graphs();
-                    Ok(runner
-                        .measure(&asked, model.as_ref())?
-                        .map(|measure| (measure, graphs.region_bytes(), graphs.graph_bytes())))
+                    Ok(runner.measure(&asked, model.as_ref())?.map(|measure| {
+                        (
+                            measure,
+                            graphs.region_bytes(),
+                            graphs.region_base(),
+                            graphs.graph_bytes(),
+                        )
+                    }))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
@@ -844,7 +852,7 @@ impl Worker {
         measures
             .into_iter()
             .map(|measured| {
-                let Some((measure, region, graph)) = measured else {
+                let Some((measure, region, region_base, graph)) = measured else {
                     return Ok(None);
                 };
                 let instance = &*measure.instance;
@@ -866,6 +874,7 @@ impl Worker {
                     peak,
                     values: graphs.input_peak(),
                     region,
+                    region_base,
                     extra,
                 }))
             })

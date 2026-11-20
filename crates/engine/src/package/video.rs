@@ -78,6 +78,7 @@ pub(crate) fn load(
     loader: &WeightLoader<'_>,
     rules: Arc<RankRules>,
     (capacity, split, text): (LayoutCapacity, DenoiserSplit, nn::Split),
+    bracketed: &[String],
 ) -> nn::Result<Arc<dyn VideoModel>> {
     let place = |split: nn::Split| Split {
         parts: split.size(),
@@ -112,12 +113,18 @@ pub(crate) fn load(
         .collect();
 
     // The checkpoint the model opens presents the network the deployment denoises with, and
-    // the student contract of an adapter fused into it.
+    // the student contract of an adapter fused into it. When probes attach to functions of the
+    // module, serve its probed copy so those calls carry the range stamps.
+    let served = match bracketed.is_empty() {
+        true => module.clone(),
+        false => module.probed(bracketed).map_err(refused)?,
+    };
     let files = Files::of(checkpoint).without(rules.unplaced_networks().iter().map(String::as_str));
     let host = TensorHost::new(files)
+        .bracketing(bracketed.to_vec())
         .components(components)
         .declaring(declarations);
-    let mut instance = Instance::new(module, host, Budget::MODEL).map_err(refused)?;
+    let mut instance = Instance::new(&served, host, Budget::MODEL).map_err(refused)?;
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { instance.host_mut().lend_loader(loader) };

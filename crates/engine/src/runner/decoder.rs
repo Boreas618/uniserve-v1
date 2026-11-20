@@ -112,7 +112,8 @@ use crate::memory::lend;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
-use crate::runner::{Forward, Runner};
+use crate::runner::model::Model;
+use crate::runner::{Forward, GraphOptions, Measure, Runner};
 use crate::runner::{address, element_bytes, performed, settle};
 use crate::worker::{Error, Result};
 
@@ -257,6 +258,11 @@ pub(crate) struct DecoderRunner {
     tail: u64,
     raster: u64,
     bytes: u64,
+    /// The pipeline and graphs prepared for a generation of another deployment module, until its
+    /// switch or rollback (`Runner::reshape`).
+    prepared: Option<(u64, Arc<dyn VideoModel>, Graphs)>,
+    /// The pipeline and graphs a switch replaced, kept until the trial commits or rolls back.
+    kept: Option<(u64, Arc<dyn VideoModel>, Graphs)>,
 }
 
 impl DecoderRunner {
@@ -454,7 +460,34 @@ impl DecoderRunner {
             tail,
             raster,
             bytes,
+            prepared: None,
+            kept: None,
         })
+    }
+
+    /// A forward instance of this decoder computing with `model` over `graphs`.
+    fn instance(&self, model: Arc<dyn VideoModel>, graphs: Graphs) -> Result<Box<dyn Forward>> {
+        let buffers = crate::runner::instance_memory(&graphs, self.buffers.as_ref(), self.bytes)?;
+
+        Ok(Box::new(Self {
+            model,
+            splices: self.splices,
+            element: self.element,
+            config: self.config.clone(),
+            graphs,
+            memory: Arc::clone(&self.memory),
+            stream: None,
+            group: None,
+            done: None,
+            layouts: self.layouts.clone(),
+            staged: Cell::new(None),
+            buffers,
+            tail: self.tail,
+            raster: self.raster,
+            bytes: self.bytes,
+            prepared: None,
+            kept: None,
+        }))
     }
 
     /// The bytes of device memory the runner holds beside its graphs' region: its latent, tail
@@ -1181,25 +1214,120 @@ impl Runner for DecoderRunner {
     /// lie beside the runner's graphs, and over buffers of its own for a rehearsal: a decode
     /// writes its tails and rasters there.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
-        let buffers = crate::runner::instance_memory(&graphs, self.buffers.as_ref(), self.bytes)?;
+        self.instance(Arc::clone(&self.model), graphs)
+    }
 
-        Ok(Box::new(Self {
-            model: Arc::clone(&self.model),
-            splices: self.splices,
-            element: self.element,
-            config: self.config.clone(),
-            graphs,
-            memory: Arc::clone(&self.memory),
-            stream: None,
-            group: None,
-            done: None,
-            layouts: self.layouts.clone(),
-            staged: Cell::new(None),
-            buffers,
-            tail: self.tail,
-            raster: self.raster,
-            bytes: self.bytes,
+    fn measure(&self, _options: &GraphOptions, model: Option<&Model>) -> Result<Option<Measure>> {
+        let Some(model) = model.and_then(Model::video) else {
+            return Ok(None);
+        };
+        let graphs = self.graphs.measuring(self.graphs.kernels(), 0)?;
+        Ok(Some(Measure {
+            storage: 0,
+            instance: self.instance(Arc::clone(model), graphs)?,
         }))
+    }
+
+    fn reshape(
+        &mut self,
+        number: u64,
+        (_options, model): (&GraphOptions, Option<&Model>),
+        kernels: Arc<ops::Generation>,
+        (region, values): (Option<platform::DeviceRange>, u64),
+    ) -> Result<bool> {
+        let Some(model) = model.and_then(Model::video) else {
+            return Ok(false);
+        };
+        if self.prepared.is_some() || self.kept.is_some() {
+            return Err(Error::State(
+                "a runner prepares one shape at a time: a generation's shape is held",
+            ));
+        }
+
+        let graphs = self.graphs.over(kernels, region, 0, values)?;
+        self.prepared = Some((number, Arc::clone(model), graphs));
+        Ok(true)
+    }
+
+    fn reshaped(&self) -> Option<(u64, &Graphs)> {
+        self.prepared
+            .as_ref()
+            .map(|(number, _, graphs)| (*number, graphs))
+    }
+
+    fn reshaped_phases(&self) -> &[Phase] {
+        match self.prepared {
+            Some(_) => &self.config.phases,
+            None => &[],
+        }
+    }
+
+    fn reshaped_capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
+        let Some((_, model, _)) = &self.prepared else {
+            return Err(Error::State("the runner prepares no shape"));
+        };
+        self.instance(Arc::clone(model), graphs)
+    }
+
+    fn switch_shape(&mut self, number: u64) -> Result<bool> {
+        let Some((prepared, mut model, mut graphs)) = self.prepared.take() else {
+            return Ok(false);
+        };
+        if prepared != number {
+            self.prepared = Some((prepared, model, graphs));
+            return Err(Error::Invariant(format!(
+                "generation {number} switches, and the runner prepared the shape of generation \
+                 {prepared}"
+            )));
+        }
+
+        graphs.take_over(&self.graphs)?;
+        std::mem::swap(&mut self.model, &mut model);
+        std::mem::swap(&mut self.graphs, &mut graphs);
+        self.kept = Some((number, model, graphs));
+        Ok(true)
+    }
+
+    fn commit_shape(&mut self, number: u64) -> Result<bool> {
+        match self.kept.take() {
+            Some((kept, model, graphs)) if kept == number => {
+                graphs.wait()?;
+                drop(graphs);
+                drop(model);
+                Ok(true)
+            }
+            other => {
+                self.kept = other;
+                Ok(false)
+            }
+        }
+    }
+
+    fn rollback_shape(&mut self, number: u64) -> Result<bool> {
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|(prepared, ..)| *prepared == number)
+        {
+            self.prepared = None;
+            return Ok(false);
+        }
+
+        match self.kept.take() {
+            Some((kept, mut model, mut graphs)) if kept == number => {
+                graphs.take_over(&self.graphs)?;
+                std::mem::swap(&mut self.model, &mut model);
+                std::mem::swap(&mut self.graphs, &mut graphs);
+                graphs.wait()?;
+                drop(graphs);
+                drop(model);
+                Ok(true)
+            }
+            other => {
+                self.kept = other;
+                Ok(false)
+            }
+        }
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
