@@ -151,6 +151,10 @@ pub struct BlockTables {
     /// entry's units were given by `Allocated` since then. The latest change of a position
     /// replaces the earlier ones.
     changed: BTreeMap<(u32, u8, u32), bool>,
+    /// Dense per-`(slot, class)` index of this rank's own run `(unit, units)` by logical block
+    /// position (`(0, 0)` where absent), maintained in lockstep with `entries` for O(1) page-table
+    /// expansion without scanning the `BTreeMap`.
+    dense_runs: HashMap<(u32, u8), Vec<(u32, u32)>>,
     /// The copies no batch has started, oldest first, each with the bytes it moves summed over
     /// the group's ranks.
     queued: VecDeque<(BlockCopy, u64)>,
@@ -227,6 +231,7 @@ impl BlockTables {
             slots: HashMap::new(),
             entries: BTreeMap::new(),
             changed: BTreeMap::new(),
+            dense_runs: HashMap::new(),
             queued: VecDeque::new(),
             destinations: HashMap::new(),
         }
@@ -293,6 +298,25 @@ impl BlockTables {
         self.entries
             .get(&(slot, class, position))
             .is_some_and(|(_, writable, _)| *writable)
+    }
+
+    /// The rank's own run at `position` of `class` in `slot`, together with whether a batch may
+    /// write it, in a single table lookup.
+    pub fn run_and_writable(&self, slot: u32, class: u8, position: u32) -> Option<(Run, bool)> {
+        let (runs, writable, _) = self.entries.get(&(slot, class, position))?;
+        let own = runs
+            .iter()
+            .copied()
+            .find(|run| self.regions.contains(&run.0))?;
+        Some((own, *writable))
+    }
+
+    /// Dense slice of `(first_unit, unit_count)` indexed by logical block position for `slot` and
+    /// `class` in this rank's own memory (`(0, 0)` at vacant positions).
+    pub fn dense_runs(&self, slot: u32, class: u8) -> &[(u32, u32)] {
+        self.dense_runs
+            .get(&(slot, class))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The entries of `slot` in `class` whose block has a run in the rank's own memory, in
@@ -878,9 +902,25 @@ impl BlockTables {
         self.slots.entry(owner).or_insert((slot, false));
 
         for (class, position, runs, writable) in entries {
+            let own = runs
+                .iter()
+                .copied()
+                .find(|run| self.regions.contains(&run.0))
+                .map_or((0, 0), |(_, unit, count)| (unit, count));
             self.entries
                 .insert((slot, class, position), (runs, writable, owner));
             self.changed.insert((slot, class, position), allocated);
+
+            let table = self.dense_runs.entry((slot, class)).or_default();
+            let pos = position as usize;
+            if pos >= table.len() {
+                if own != (0, 0) {
+                    table.resize(pos + 1, (0, 0));
+                    table[pos] = own;
+                }
+            } else {
+                table[pos] = own;
+            }
         }
     }
 
@@ -896,6 +936,12 @@ impl BlockTables {
         for key in left {
             self.entries.remove(&key);
             self.changed.insert(key, false);
+            if let Some(table) = self.dense_runs.get_mut(&(key.0, key.1)) {
+                let pos = key.2 as usize;
+                if pos < table.len() {
+                    table[pos] = (0, 0);
+                }
+            }
         }
     }
 

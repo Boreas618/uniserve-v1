@@ -169,7 +169,9 @@ impl InputBuffer {
         // The destinations are disjoint: the input tensors' block, and one block per input copy
         // that the capture's allocator gave to no other tensor of the forward.
         let mut batch = CopyBatch::new(SourceOrder::Stream);
-        batch.push(inputs, base, column_bytes as usize);
+        if column_bytes > 0 {
+            batch.push(inputs, base, column_bytes as usize);
+        }
         for &(offset, address, bytes) in copies {
             if offset + bytes > self.values {
                 return Err(Error::Invariant(format!(
@@ -181,10 +183,12 @@ impl InputBuffer {
             batch.push(address, values + offset, bytes as usize);
         }
 
-        // SAFETY: the sources are this slot's page-locked bytes, which nothing writes until the
-        // event the caller records behind them has completed (`acquire`); the destinations are the runner's
-        // input tensors and blocks of its region, which its `Graphs` keeps mapped.
-        unsafe { batch.submit(stream) }?;
+        if !batch.is_empty() {
+            // SAFETY: the sources are this slot's page-locked bytes, which nothing writes until the
+            // event the caller records behind them has completed (`acquire`); the destinations are the runner's
+            // input tensors and blocks of its region, which its `Graphs` keeps mapped.
+            unsafe { batch.submit(stream) }?;
+        }
         Ok(())
     }
 

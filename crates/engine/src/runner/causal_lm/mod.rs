@@ -207,7 +207,7 @@ use self::experts::{Member, Regions};
 use self::features::Features;
 use self::readback::{Pending, Readback};
 use self::slots::Slots;
-use self::speculation::{DraftPool, DraftTable, Entry, Kept, Speculation};
+use self::speculation::{DraftPool, Entry, Kept, Speculation};
 use crate::error::Waker;
 use crate::error::{Error, Result};
 use crate::memory::buffers::BufferMemory;
@@ -1473,24 +1473,6 @@ impl CausalLmRunner {
         .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))
     }
 
-    /// The draft pages of each row of `batch`, in row order, from its slot's entries of the
-    /// draft group's class of `tables` ([`DraftPool::table`]); a row on no slot states none.
-    /// Empty for a runner that speculates nothing.
-    fn draft_tables(&self, batch: &Batch, tables: &BlockTables) -> Result<Vec<DraftTable>> {
-        let Some(speculation) = &self.speculation else {
-            return Ok(Vec::new());
-        };
-
-        let mut drafted = Vec::with_capacity(batch.columns.slots.len());
-        for held in &batch.columns.slots {
-            match u32::try_from(*held).ok().filter(|slot| *slot > 0) {
-                Some(slot) => drafted.push(speculation.pool.table(tables, slot)?),
-                None => drafted.push((0, Vec::new(), Vec::new())),
-            }
-        }
-        Ok(drafted)
-    }
-
     /// Prepares the inputs of a step of `batch` in `bucket` over `tables`: its padded columns,
     /// with `mapping` the cache slot each token writes and, for a paired forward, `scratch` the
     /// scratch pages each row takes (`columns::fill`), and the host values the bucket's forward
@@ -1586,14 +1568,13 @@ impl CausalLmRunner {
             )?;
         }
 
-        let drafted = self.draft_tables(batch, tables)?;
         if let Some(speculation) = &self.speculation {
-            speculation::fill_drafter(
+            speculation::fill_drafter_fast(
                 &self.layout,
                 &speculation.pool,
                 vocabulary,
                 &batch.columns,
-                &drafted,
+                tables,
                 bucket,
                 &mut self.inputs,
             )?;
@@ -1609,10 +1590,12 @@ impl CausalLmRunner {
         self.paired.set(false);
         self.verification.set(false);
 
-        self.graphs.prepare_inputs(self, bucket, |block| {
-            block[..self.inputs.len()].copy_from_slice(&self.inputs);
-            Ok(())
-        })
+        let active = self.layout.active_bytes(bucket);
+        self.graphs
+            .prepare_inputs_sized(self, bucket, active, |block| {
+                block.copy_from_slice(&self.inputs[..block.len()]);
+                Ok(())
+            })
     }
 
     /// One step of a member with no batch of its own: the expert layers of the step `batch`

@@ -100,8 +100,8 @@ pub(super) struct State {
 /// The step prepared for a bucket ([`Graphs::prepare_inputs`], [`Graphs::unpaired`]).
 pub(super) enum Prepared {
     /// The bucket's inputs, in this slot of the input buffer, for the graph of the generation
-    /// of this number; `None` for an eager forward.
-    Inputs(Bucket, usize, Option<u64>),
+    /// of this number (`None` for an eager forward), with the leading column bytes to copy.
+    Inputs(Bucket, usize, Option<u64>, u64),
     /// A paired forward of the bucket that its runner prepared no inputs for, with the reason:
     /// it runs nothing, and the operator it was to compare is reported uncompared.
     Unpaired(Bucket, String),
@@ -111,7 +111,7 @@ impl Prepared {
     /// The bucket the step is of.
     pub(super) const fn bucket(&self) -> &Bucket {
         match self {
-            Self::Inputs(bucket, _, _) | Self::Unpaired(bucket, _) => bucket,
+            Self::Inputs(bucket, _, _, _) | Self::Unpaired(bucket, _) => bucket,
         }
     }
 }

@@ -281,6 +281,12 @@ mod headers {
             )
             .structure::<crate::gemm::Call>("UniserveGemmCall"),
             Header::new(
+                committed!("uniserve_mxfp8_gemm.h"),
+                "src/linear/mxfp8/mod.rs",
+                "The call structure of `mxfp8_gemm`'s cuBLASLt MXFP8 kernel",
+            )
+            .structure::<crate::linear::mxfp8::Call>("UniserveMxfp8GemmCall"),
+            Header::new(
                 committed!("uniserve_nvfp4_gemm.h"),
                 "src/fp4/mod.rs",
                 "The call structure of `nvfp4_gemm`'s CuTe DSL kernel",

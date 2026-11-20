@@ -723,7 +723,20 @@ impl Graphs {
         bucket: &Bucket,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
-        let slot = self.fill_slot(fill)?;
+        self.prepare_inputs_sized(runner, bucket, self.inputs, fill)
+    }
+
+    /// As [`Graphs::prepare_inputs`], copying only the leading `bytes` of the input block when
+    /// the bucket reads no further.
+    pub fn prepare_inputs_sized(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        bytes: u64,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let bytes = bytes.min(self.inputs);
+        let slot = self.fill_slot_sized(bytes, fill)?;
 
         // An eager forward writes its host values itself, when it runs.
         let chosen = {
@@ -748,6 +761,7 @@ impl Graphs {
             *bucket,
             slot,
             chosen.map(|(generation, _, _)| generation),
+            bytes,
         ));
         Ok(())
     }
@@ -773,7 +787,7 @@ impl Graphs {
     /// device, or the driver refuses the copies or the launch.
     pub fn replay(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
         let cuda = self.cuda()?;
-        let (slot, generation) = self.take_prepared(bucket)?;
+        let (slot, generation, copy_bytes) = self.take_prepared(bucket)?;
         let generation = generation.ok_or_else(|| {
             Error::Invariant(format!("bucket {bucket} has no captured graph to replay"))
         })?;
@@ -809,12 +823,87 @@ impl Graphs {
             slot,
             &cuda.stream,
             self.inputs_at.get(),
-            self.inputs,
+            copy_bytes,
             &graph.copies,
         )?;
         buffer.release(slot, &cuda.stream)?;
 
         // The backend launches the recording on the stream of the context installed here.
+        let step = step.take();
+        let backend = backend(&cuda.stream)?;
+        let _guard = cuda.launching.enter();
+        bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        cuda.done.record(&cuda.stream)?;
+        *launches += executable.kernel_nodes();
+        *replays += 1;
+        *uses.entry(*bucket).or_default() += 1;
+        *pending.entry((*bucket, Some(generation))).or_default() += 1;
+
+        Ok(graph.outputs.clone())
+    }
+
+    /// Replays `bucket` directly over the input block already copied to the device by an
+    /// immediately preceding replay on the same stream (such as a drafter behind its target).
+    ///
+    /// When the graph has no host-computed input copies, skips both host staging and HtoD
+    /// transfers entirely. When it does have input copies, computes and copies only those values.
+    pub fn replay_same_inputs(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        let cuda = self.cuda()?;
+        let chosen = {
+            let state = self.state.borrow();
+            state
+                .chosen(bucket, state.stamp)
+                .map(|(generation, graph)| {
+                    (
+                        generation,
+                        !graph.copies.is_empty(),
+                        Arc::clone(&graph.kernels),
+                    )
+                })
+        };
+        let (generation, has_copies, kernels) = chosen.ok_or_else(|| {
+            Error::Invariant(format!("bucket {bucket} has no captured graph to replay"))
+        })?;
+
+        let slot = if has_copies {
+            let slot = self.with_buffer(InputBuffer::acquire)?;
+            self.preparing.set_kernels(kernels);
+            self.lend_values(&self.preparing, slot)?;
+            self.meta_forward(&self.preparing, runner, bucket)?;
+            Some(slot)
+        } else {
+            None
+        };
+
+        let mut state = self.state.borrow_mut();
+        let State {
+            graphs,
+            buffer,
+            step,
+            launches,
+            replays,
+            uses,
+            pending,
+            ..
+        } = &mut *state;
+        let graph = graphs.get_mut(&(*bucket, generation)).ok_or_else(|| {
+            Error::Invariant(format!(
+                "bucket {bucket} has no graph of generation {generation} to replay"
+            ))
+        })?;
+        let Some(executable) = graph.executable.as_mut() else {
+            return Err(Error::State("the graph holds no executable to replay"));
+        };
+        Self::refresh_executable(cuda.stream.device(), executable, &mut graph.costs)?;
+
+        if let Some(slot) = slot {
+            let Some(buffer) = buffer.as_mut() else {
+                return Err(Error::State("the graphs hold no input buffer"));
+            };
+            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), 0, &graph.copies)?;
+            buffer.release(slot, &cuda.stream)?;
+        }
+
         let step = step.take();
         let backend = backend(&cuda.stream)?;
         let _guard = cuda.launching.enter();
@@ -839,10 +928,10 @@ impl Graphs {
     /// the driver fails.
     pub fn eager(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Vec<Tensor>> {
         let cuda = self.cuda()?;
-        let (slot, _) = self.take_prepared(bucket)?;
+        let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
 
         self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
+            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
@@ -1106,11 +1195,16 @@ impl Graphs {
         };
 
         // The forward's copies read the slot, and its kernels the memory: both are free once the
-        // stream ran what the forward issued, whether it ran to its end or not.
-        self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
-        cuda.done.record(&cuda.stream)?;
-        cuda.done.synchronize()?;
-        rehearsed.map(drop)
+        // stream ran what the forward issued, whether it ran to its end or not. Preserve any
+        // forward failure ahead of follow-on cleanup errors on a poisoned CUDA context.
+        let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        let recorded = cuda.done.record(&cuda.stream);
+        let synced = cuda.done.synchronize();
+        rehearsed?;
+        released?;
+        recorded?;
+        synced?;
+        Ok(())
     }
 
     /// Releases the memory of the rehearsals, once the generation they served is captured.
@@ -1278,8 +1372,8 @@ impl Graphs {
         bucket: &Bucket,
         (changed, tolerance): (&[String], f32),
     ) -> Result<Option<(usize, f32)>> {
-        let slot = match self.take_step(bucket)? {
-            Prepared::Inputs(_, slot, _) => slot,
+        let (slot, copy_bytes) = match self.take_step(bucket)? {
+            Prepared::Inputs(_, slot, _, copy_bytes) => (slot, copy_bytes),
             Prepared::Unpaired(_, reason) => {
                 self.state.borrow_mut().uncompared.push(format!(
                     "the changed functions in bucket {bucket}: {reason}"
@@ -1302,7 +1396,7 @@ impl Graphs {
         ops::comparison::lock(&comparison).begin(changed.to_vec(), tolerance);
 
         self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
+            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
@@ -1351,8 +1445,8 @@ impl Graphs {
         bucket: &Bucket,
         read: &Read<'_>,
     ) -> Result<Option<(Chosen, Chosen)>> {
-        let slot = match self.take_step(bucket)? {
-            Prepared::Inputs(_, slot, _) => slot,
+        let (slot, copy_bytes) = match self.take_step(bucket)? {
+            Prepared::Inputs(_, slot, _, copy_bytes) => (slot, copy_bytes),
             Prepared::Unpaired(..) => return Ok(None),
         };
         let cuda = self.cuda()?;
@@ -1363,9 +1457,9 @@ impl Graphs {
         // first read.
         let mut chosen = Vec::with_capacity(2);
         for (forward, kernels) in [(reference, kernels.0), (candidate, kernels.1)] {
-            chosen.push(
-                self.run_agreement_side(cuda, slot, forward, kernels, &serving, bucket, read)?,
-            );
+            chosen.push(self.run_agreement_side(
+                cuda, slot, copy_bytes, forward, kernels, &serving, bucket, read,
+            )?);
         }
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
         cuda.done.record(&cuda.stream)?;
@@ -1385,6 +1479,7 @@ impl Graphs {
         &self,
         cuda: &Cuda,
         slot: usize,
+        copy_bytes: u64,
         forward: &dyn Forward,
         kernels: Arc<Generation>,
         serving: &Arc<Generation>,
@@ -1392,7 +1487,7 @@ impl Graphs {
         read: &Read<'_>,
     ) -> Result<Option<Chosen>> {
         self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
+            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
         })?;
         self.lend_values(&cuda.launching, slot)?;
         let load = cuda.launching.expert_load();
@@ -1484,16 +1579,26 @@ impl Graphs {
         operation(buffer)
     }
 
-    /// Takes the next slot of the input buffer and lets `fill` write the columns of the
+    /// Takes the next slot of the input buffer and lets `fill` write the leading `bytes` of the
     /// runner's input tensors into it.
-    fn fill_slot(&self, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<usize> {
-        let inputs = self.inputs as usize;
+    fn fill_slot_sized(
+        &self,
+        bytes: u64,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let len = bytes.min(self.inputs) as usize;
 
         self.with_buffer(|buffer| {
             let slot = buffer.acquire()?;
-            fill(&mut buffer.columns_mut(slot)[..inputs])?;
+            fill(&mut buffer.columns_mut(slot)[..len])?;
             Ok(slot)
         })
+    }
+
+    /// Takes the next slot of the input buffer and lets `fill` write the columns of the
+    /// runner's input tensors into it.
+    fn fill_slot(&self, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<usize> {
+        self.fill_slot_sized(self.inputs, fill)
     }
 
     /// Lends the values area of `slot` to `context` as its input buffer.
@@ -1508,11 +1613,11 @@ impl Graphs {
         Ok(())
     }
 
-    /// The slot holding the inputs prepared for `bucket`, which the caller now issues, and the
-    /// generation of the graph they were prepared for.
-    fn take_prepared(&self, bucket: &Bucket) -> Result<(usize, Option<u64>)> {
+    /// The slot holding the inputs prepared for `bucket`, which the caller now issues, the
+    /// generation of the graph they were prepared for, and the leading column bytes to copy.
+    fn take_prepared(&self, bucket: &Bucket) -> Result<(usize, Option<u64>, u64)> {
         match self.take_step(bucket)? {
-            Prepared::Inputs(_, slot, generation) => Ok((slot, generation)),
+            Prepared::Inputs(_, slot, generation, copy_bytes) => Ok((slot, generation, copy_bytes)),
             Prepared::Unpaired(..) => Err(Error::Invariant(format!(
                 "bucket {bucket}'s step is a paired forward its runner prepared no inputs for"
             ))),

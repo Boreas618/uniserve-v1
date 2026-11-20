@@ -760,11 +760,12 @@ fn the_verification_and_drafter_buckets_are_profiled_and_captured() {
         match bucket.variant {
             Variant::VerifyGreedy | Variant::VerifySampled => {
                 // One forward over every token, one selection, one commit.
-                for operator in ["kv_write", "paged_attention", "logits_shape", "slot_commit"] {
+                for operator in ["kv_write", "paged_attention", "slot_commit"] {
                     assert_eq!(count(&launches, operator), 1, "{operator} in {bucket}");
                 }
                 let greedy = usize::from(bucket.variant.greedy());
-                assert_eq!(count(&launches, "argmax"), greedy, "{bucket}");
+                assert_eq!(count(&launches, "greedy_sample"), greedy, "{bucket}");
+                assert_eq!(count(&launches, "logits_shape"), 1 - greedy, "{bucket}");
                 assert_eq!(
                     count(&launches, "sampling_from_logits"),
                     1 - greedy,

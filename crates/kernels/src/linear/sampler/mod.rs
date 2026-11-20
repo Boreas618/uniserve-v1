@@ -3,10 +3,10 @@
 
 use ops::compute::{self, Arg, File, Source, Value};
 use ops::sampler::{
-    ArgMax, ArgMaxArgs, INDEX, LogSoftmax, LogSoftmaxArgs, LogitsShape, LogprobArgs, LogprobGather,
-    PARAMETER_COLUMNS, SamplingArgs, SamplingFromLogits, ShapeArgs, TOP_LOGPROBS_CHUNK,
-    TOP_LOGPROBS_MAX_CHUNK, TopK, TopKArgs, TopLogprobs, TopLogprobsArgs, ban_words,
-    top_k_workspace, top_logprobs_written,
+    ArgMax, ArgMaxArgs, GreedySample, GreedySampleArgs, INDEX, LogSoftmax, LogSoftmaxArgs,
+    LogitsShape, LogprobArgs, LogprobGather, LogprobScore, LogprobScoreArgs, PARAMETER_COLUMNS,
+    SamplingArgs, SamplingFromLogits, ShapeArgs, TOP_LOGPROBS_CHUNK, TOP_LOGPROBS_MAX_CHUNK, TopK,
+    TopKArgs, TopLogprobs, TopLogprobsArgs, ban_words, top_k_workspace, top_logprobs_written,
 };
 use ops::{Error, Kernel, LaunchGrid, Operand, Registry, Result};
 use tensor::DType;
@@ -42,6 +42,9 @@ const LOG_SOFTMAX: Source = triton!("log_softmax", "_log_softmax_kernel");
 /// `logprob_gather`'s Triton program: one program reads one row's selected entry and ranks it.
 const LOGPROB_GATHER: Source = triton!("logprob_gather", "_logprob_gather_kernel");
 
+/// `logprob_score`'s Triton program: single-pass online log-softmax and rank from raw logits.
+const LOGPROB_SCORE: Source = triton!("logprob_score", "_logprob_score_kernel");
+
 /// `top_logprobs`' Triton program: one program keeps one chunk's largest entries.
 const TOP_LOGPROBS: Source = triton!("top_logprobs", "_top_logprobs_kernel");
 
@@ -55,6 +58,21 @@ const SAMPLING_FROM_LOGITS: Source = Source::Cuda {
         File {
             path: "sampling_from_logits.cu",
             text: include_str!("sampling_from_logits/sampling_from_logits.cu"),
+        },
+    ],
+    module: "build",
+};
+
+/// `greedy_sample`'s CUDA source: fused logit shaping and greedy argmax cubin.
+const GREEDY_SAMPLE: Source = Source::Cuda {
+    files: &[
+        File {
+            path: "build.py",
+            text: include_str!("greedy_sample/build.py"),
+        },
+        File {
+            path: "greedy_sample.cu",
+            text: include_str!("greedy_sample/greedy_sample.cu"),
         },
     ],
     module: "build",
@@ -83,11 +101,13 @@ const SAMPLING_WARPS: i64 = 32;
 
 pub(crate) fn register(registry: &mut Registry) {
     registry.kernel::<LogitsShape, _>(crate::PACKAGE, "", LogitsShapeTriton);
+    registry.kernel::<GreedySample, _>(crate::PACKAGE, "", GreedySampleCuda);
     registry.kernel::<TopK, _>(crate::PACKAGE, "", TopKTriton);
     registry.kernel::<SamplingFromLogits, _>(crate::PACKAGE, "", SamplingCuda);
     registry.kernel::<ArgMax, _>(crate::PACKAGE, "", ArgMaxTriton);
     registry.kernel::<LogSoftmax, _>(crate::PACKAGE, "", LogSoftmaxTriton);
     registry.kernel::<LogprobGather, _>(crate::PACKAGE, "", LogprobGatherTriton);
+    registry.kernel::<LogprobScore, _>(crate::PACKAGE, "", LogprobScoreTriton);
     registry.kernel::<TopLogprobs, _>(crate::PACKAGE, "", TopLogprobsTriton);
 }
 
@@ -234,6 +254,90 @@ impl Kernel<LogitsShape> for LogitsShapeTriton {
                 Arg::I64(rows as i64),
                 Arg::I32(vocabulary as i32),
                 Arg::I32(1),
+            ],
+        )
+    }
+}
+
+/// `greedy_sample` on its fused CUDA block: shapes each row and takes its argmax in one pass.
+struct GreedySampleCuda;
+
+impl Kernel<GreedySample> for GreedySampleCuda {
+    fn launch(&self, args: GreedySampleArgs) -> Result<()> {
+        const NAME: &str = "greedy_sample";
+
+        let dtype = args.logits.dtype;
+        logits_type(NAME, dtype)?;
+        let dtype_name = match dtype {
+            DType::F32 => "fp32",
+            DType::BF16 => "bf16",
+            DType::F16 => "fp16",
+            _ => unreachable!("checked by logits_type"),
+        };
+        let vocabulary = args.logits.last();
+        let rows = args.logits.rows();
+        args.logits.require_row(NAME, dtype, vocabulary)?;
+        args.out.require_shape(NAME, &[rows])?;
+        typed(NAME, "out", &args.out, INDEX)?;
+        args.slots.require_shape(NAME, &[rows])?;
+        typed(NAME, "slots", &args.slots, INDEX)?;
+        args.parameters
+            .require_shape(NAME, &[rows, u64::from(PARAMETER_COLUMNS)])?;
+        typed(NAME, "parameters", &args.parameters, DType::F32)?;
+        args.counts.require_row(NAME, DType::I32, vocabulary)?;
+        args.bias.require_row(NAME, DType::F32, vocabulary)?;
+        if args.bias.rows() != args.counts.rows() {
+            return Err(Error::argument(
+                NAME,
+                format!(
+                    "{} bias rows for {} count rows: both are one row per slot",
+                    args.bias.rows(),
+                    args.counts.rows()
+                ),
+            ));
+        }
+        args.adjustments.require_shape(NAME, &[rows, 2])?;
+        typed(NAME, "adjustments", &args.adjustments, INDEX)?;
+        let words = ban_words(narrow(NAME, "tokens", vocabulary)? as u32);
+        args.bans.require_row(NAME, DType::I32, u64::from(words))?;
+        let extras = match &args.extras {
+            Some(extras) => {
+                extras.require_rank(NAME, 2)?;
+                extras.require_shape(NAME, &[rows, extras.dim(1)])?;
+                typed(NAME, "extra tokens", extras, INDEX)?;
+                extras.dim(1)
+            }
+            None => 0,
+        };
+
+        // 16 warps (512 threads) for high-occupancy large-batch streaming; 32 warps (1024 threads)
+        // for small row counts to maximize per-row memory parallelism.
+        let warps: i64 = if rows <= 32 { 32 } else { 16 };
+        let module = compute::module(
+            &GREEDY_SAMPLE,
+            &[
+                ("dtype", Value::of(dtype_name)),
+                ("extras", (extras as i64).into()),
+                ("warps", warps.into()),
+            ],
+        )?;
+
+        let extra_tokens = args.extras.as_ref().unwrap_or(&args.slots);
+        compute::launch(
+            &module,
+            LaunchGrid::linear(rows)?,
+            &mut [
+                Arg::Read(&args.logits),
+                Arg::Read(&args.counts),
+                Arg::Read(&args.slots),
+                Arg::Read(&args.parameters),
+                Arg::Read(extra_tokens),
+                Arg::Read(&args.bias),
+                Arg::Read(&args.adjustments),
+                Arg::Read(&args.bans),
+                Arg::Write(&args.out),
+                Arg::I64(rows as i64),
+                Arg::I32(narrow(NAME, "tokens", vocabulary)?),
             ],
         )
     }
@@ -503,6 +607,56 @@ impl Kernel<LogprobGather> for LogprobGatherTriton {
             LaunchGrid::linear(rows)?,
             &mut [
                 Arg::Read(&args.logprobabilities),
+                Arg::Read(&args.tokens),
+                Arg::Write(&args.out),
+                Arg::Write(&args.ranks),
+                Arg::I64(rows as i64),
+                Arg::I32(narrow(NAME, "columns", columns)?),
+            ],
+        )
+    }
+}
+
+/// `logprob_score` on its single-pass online-softmax Triton program.
+struct LogprobScoreTriton;
+
+impl Kernel<LogprobScore> for LogprobScoreTriton {
+    fn launch(&self, args: LogprobScoreArgs) -> Result<()> {
+        const NAME: &str = "logprob_score";
+
+        let dtype = args.logits.dtype;
+        logits_type(NAME, dtype)?;
+        let columns = args.logits.last();
+        let rows = args.logits.rows();
+        args.logits.require_row(NAME, dtype, columns)?;
+        args.tokens.require_shape(NAME, &[rows])?;
+        typed(NAME, "tokens", &args.tokens, INDEX)?;
+        args.out.require_shape(NAME, &[rows])?;
+        typed(NAME, "log-probabilities", &args.out, DType::F32)?;
+        args.ranks.require_shape(NAME, &[rows])?;
+        typed(NAME, "ranks", &args.ranks, DType::I32)?;
+
+        let step = step(columns);
+        let module = compute::module(
+            &LOGPROB_SCORE,
+            &[
+                ("logits_ptr", pointer(dtype, false)),
+                ("tokens_ptr", Value::of("*i32")),
+                ("out_ptr", Value::of("*fp32")),
+                ("ranks_ptr", Value::of("*i32")),
+                ("rows", Value::of("i64")),
+                ("columns", Value::of("i32")),
+                ("STEP", step.into()),
+                ("PDL", false.into()),
+                ("num_warps", warps(step).into()),
+            ],
+        )?;
+
+        compute::launch(
+            &module,
+            LaunchGrid::linear(rows)?,
+            &mut [
+                Arg::Read(&args.logits),
                 Arg::Read(&args.tokens),
                 Arg::Write(&args.out),
                 Arg::Write(&args.ranks),

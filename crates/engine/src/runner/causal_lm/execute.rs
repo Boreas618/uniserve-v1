@@ -136,14 +136,17 @@ impl CausalLmRunner {
 
         // The drafter's columns lie in the block the batch's graph was issued with, and its
         // graph reads what that graph kept: the stream's order is their synchronization.
+        // Captured drafter replays reuse the already-copied input block directly without a
+        // redundant host memcpy + HtoD transfer.
         let proposals = match &drafter {
             Some((drafter, true)) => {
                 self.write_inputs(drafter)?;
                 self.graphs.eager(&*self, drafter)?
             }
             Some((drafter, false)) => {
-                self.write_inputs(drafter)?;
-                self.graphs.replay(drafter)?
+                self.paired.set(false);
+                self.verification.set(false);
+                self.graphs.replay_same_inputs(&*self, drafter)?
             }
             None => Vec::new(),
         };

@@ -26,6 +26,20 @@ const VOCAB_UNPAD: Source = Source::Triton {
     kernel: "_vocab_unpad_kernel",
 };
 
+const VOCAB_UNPAD_CUDA: Source = Source::Cuda {
+    files: &[
+        File {
+            path: "build.py",
+            text: include_str!("vocab_unpad/build.py"),
+        },
+        File {
+            path: "vocab_unpad.cu",
+            text: include_str!("vocab_unpad/vocab_unpad.cu"),
+        },
+    ],
+    module: "build",
+};
+
 /// The elements one program copies.
 const BLOCK: u64 = 1024;
 
@@ -131,6 +145,32 @@ impl Kernel<VocabUnpad> for VocabUnpadTriton {
         args.out.require_row(NAME, args.out.dtype, vocabulary)?;
         let padded_word = word(NAME, "a gathered row", padded)?;
         let vocabulary_word = word(NAME, "a vocabulary", vocabulary)?;
+
+        if args.gathered.dtype == args.out.dtype
+            && let Some(dtype_name) = match args.gathered.dtype {
+                DType::F32 => Some("fp32"),
+                DType::BF16 => Some("bf16"),
+                DType::F16 => Some("fp16"),
+                _ => None,
+            }
+        {
+            let width_word = word(NAME, "a shard width", padded / ranks)?;
+            let shard_word = word(NAME, "a vocabulary shard", vocabulary.div_ceil(ranks))?;
+            let module = compute::module(&VOCAB_UNPAD_CUDA, &[("dtype", Value::of(dtype_name))])?;
+            return compute::launch(
+                &module,
+                LaunchGrid::new([rows, ranks, 1])?,
+                &mut [
+                    Arg::Read(&args.gathered),
+                    Arg::Write(&args.out),
+                    Arg::I64(rows as i64),
+                    Arg::I32(width_word as i32),
+                    Arg::I32(shard_word as i32),
+                    Arg::I32(vocabulary_word as i32),
+                    Arg::I32(args.ranks as i32),
+                ],
+            );
+        }
 
         let module = compute::module(
             &VOCAB_UNPAD,

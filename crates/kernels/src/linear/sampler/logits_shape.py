@@ -69,6 +69,7 @@ def _logits_shape_kernel(
     biased = (tl.load(adjustments_ptr + row * 2) != 0) & (slot >= 0)
     mask_row = tl.load(adjustments_ptr + row * 2 + 1).to(tl.int64)
     banning = mask_row >= 0
+    penalizing = (repetition != 1.0) | (frequency != 0.0) | (presence != 0.0)
     words = (vocabulary + 31) // 32
 
     first = tl.program_id(1).to(tl.int64) * BLOCK
@@ -95,11 +96,12 @@ def _logits_shape_kernel(
         )
         banned = ((word >> (columns % 32).to(tl.int32)) & 1) != 0
         current = tl.where(banned, float("-inf"), current)
-        # A padded row names slot -1, which addresses memory before the table: it reads no
-        # counts, and its logits are discarded.
+        # A padded row names slot -1, and a row with neutral penalties
+        # (rep=1, freq=0, pres=0) leaves every logit unchanged, so skip
+        # reading the counts table.
         counts = tl.load(
             counts_ptr + slot * vocabulary + columns,
-            mask=mask & (slot >= 0),
+            mask=mask & (slot >= 0) & penalizing,
             other=0,
         ).to(tl.float32)
         for index in tl.static_range(EXTRAS):
@@ -115,7 +117,7 @@ def _logits_shape_kernel(
             libdevice.sub_rn(repeated, libdevice.mul_rn(frequency, counts)),
             presence,
         )
-        apply = (counts > 0.0) & (current != float("-inf"))
+        apply = penalizing & (counts > 0.0) & (current != float("-inf"))
         penalized = tl.where(apply, adjusted, current)
         if DIVIDE:
             divisor = tl.where(temperature > 0.0, temperature, 1.0)

@@ -261,9 +261,24 @@ impl Sampler {
         bans: &Tensor,
         extras: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let shaped = self.shape(logits, slots, parameters, adjustments, bans, extras)?;
+        let stated = extras.map_or(0, |extras| extras.dims().last().copied().unwrap_or(0));
+        if stated != self.config.extras as usize {
+            return Err(Error::Invalid(format!(
+                "the sampler counts {} extra tokens a row and the batch states {stated}",
+                self.config.extras
+            )));
+        }
 
-        Ok(functional::argmax(&shaped)?)
+        Ok(functional::greedy_sample(
+            logits,
+            &self.counts,
+            slots,
+            parameters,
+            extras,
+            &self.bias,
+            adjustments,
+            bans,
+        )?)
     }
 
     /// Scores one token per row on the raw distribution of `logits`: `[logprobs, ranks]`,
@@ -285,14 +300,16 @@ impl Sampler {
     /// Columns of another shape or element type, more reported candidates than one selection
     /// holds for the vocabulary, or an operator's refusal.
     pub(crate) fn score(&self, logits: &Tensor, tokens: &Tensor) -> Result<Vec<Tensor>> {
+        if self.config.candidates == 0 {
+            let (logprob, rank) = functional::logprob_score(logits, tokens)?;
+            return Ok(vec![logprob, rank]);
+        }
         let logprobs = functional::log_softmax(logits)?;
         let (logprob, rank) = functional::logprob_gather(&logprobs, tokens)?;
 
         let mut scores = vec![logprob, rank];
-        if self.config.candidates > 0 {
-            let (values, ids) = functional::top_logprobs(&logprobs, self.config.candidates)?;
-            scores.extend([values, ids]);
-        }
+        let (values, ids) = functional::top_logprobs(&logprobs, self.config.candidates)?;
+        scores.extend([values, ids]);
         Ok(scores)
     }
 
@@ -1704,7 +1721,7 @@ mod tests {
         sampler
             .greedy(&logits, &slots, &parameters, &adjustments, &bans, None)
             .unwrap();
-        assert_eq!(operators(&context), ["logits_shape", "argmax"]);
+        assert_eq!(operators(&context), ["greedy_sample"]);
 
         context.record_launches();
         let scores = sampler.score(&logits, &tokens).unwrap();
