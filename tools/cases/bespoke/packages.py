@@ -1,20 +1,22 @@
-"""Writes the deployments of case 4's engines (a) and (b) under packages/.
+"""Writes the deployments of case 4's engines (a), (b) and (c) under packages/.
 
-The protocol is artifacts/cases/bespoke/protocol.md. Qwen3.6-35B-A3B BF16
-served by the base's built-in model package, one deployment per configuration
-of the fixed throughput and latency protocol: `qwen-tp1` (one GB200), `qwen-mtp`
-(one GB200, its MTP layer drafting 3 tokens) and `qwen-tp4ep` (four GB200,
-tensor parallel with the experts sharded); `qwen-tp1-module` and
-`qwen-mtp-module`, the first two with the model package in the deployment's
-module, for the interface's own cost; and engine (b)'s MiniMax-H3 and
-FastH3 on four GB200 (`minimax-h3-ulysses4`, `fasth3-ulysses4`): the tree's
-`configs/minimax_h3/ulysses4` layout (Ulysses4 denoiser, TP4 text encoder, one
-decoding unit per rank) composed of the MiniMax-H3 package, with the options
-of the protocol's video points. Run from anywhere: `python3 packages.py`.
+The protocol is artifacts/cases/bespoke/protocol.md. Writes:
+- Engine (a): Qwen3.6-35B-A3B BF16 served by built-in packages (`qwen-tp1`,
+  `qwen-mtp`, `qwen-tp4ep`), the module-boundary cost pair (`qwen-tp1-module`,
+  `qwen-mtp-module`), and the extra-feature packages (`qwen-f16`,
+  `qwen-chunked-delta`);
+- Engine (b): MiniMax-H3 and FastH3 on four GB200 (`minimax-h3-ulysses4`,
+  `fasth3-ulysses4`);
+- Engine (c): DeepSeek-V4.1-Flash on four GB200 (`dsv41-tp4` and `dsv41-probes`
+  with latency probes attached, sharing package name `deepseek-v41-flash` so
+  the inherited-features point hot-updates between them).
+
+Run from anywhere: `python3 packages.py`.
 """
 
 from __future__ import annotations
 
+import re
 import shutil
 from pathlib import Path
 
@@ -28,23 +30,29 @@ CONFIGURATIONS = {
     "qwen-tp4ep": {"ranks": "cuda:0-3", "tp": 4, "draft": 0, "experts": True},
 }
 
-# The interface's own cost: the same configurations with the model package
-# compiled into the deployment's module, so every forward the module computes
-# crosses the module boundary for each operator it calls, against the base's
-# built-in copy of the same package, which is linked natively. Each names the
-# configuration it measures against and the packages its `main` registers.
-MODULE = {
-    "qwen-tp1-module": ("qwen-tp1", ["qwen36"]),
-    "qwen-mtp-module": ("qwen-mtp", ["qwen36-mtp"]),
+# Module deployments for Engine (a): (base config, dependencies, main() calls).
+MODULE: dict[str, tuple[str, list[str], list[str]]] = {
+    "qwen-tp1-module": ("qwen-tp1", ["qwen36"], ["qwen36::register();"]),
+    "qwen-mtp-module": (
+        "qwen-mtp",
+        ["qwen36-mtp"],
+        ["qwen36_mtp::register();"],
+    ),
+    "qwen-f16": (
+        "qwen-tp1",
+        ["qwen36", "f16-weights"],
+        ["qwen36::register();", "f16_weights::register();"],
+    ),
+    "qwen-chunked-delta": (
+        "qwen-tp1",
+        ["qwen36", "chunked-gated-delta"],
+        ["qwen36::register();", "chunked_gated_delta::register(32);"],
+    ),
 }
 
 
 def dependencies(packages: list[str]) -> list[str]:
-    """The dependency lines of a deployment composed of `packages`.
-
-    Each package of the tree's packages/ and the interface crate; none for a
-    deployment of no package.
-    """
+    """The dependency lines of a deployment composed of `packages`."""
     if not packages:
         return []
     lines = [f'{p} = {{ path = "{ROOT}/packages/{p}" }}' for p in packages]
@@ -62,8 +70,6 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
         'edition = "2024"',
         "publish = false",
         "",
-        # A deployment that registers nothing has no module: the base's
-        # built-in packages serve. One that composes packages registers them.
         "[dependencies]",
         *dependencies(packages or []),
         "",
@@ -76,6 +82,9 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
         "[package.metadata.uniserve.admin_config]",
         'host = "127.0.0.1"',
         "port = 18795",
+        "",
+        "[package.metadata.uniserve.storage_config]",
+        'buffer_pool_trace = "/var/tmp/cases-bespoke/trace"',
     ]
     if c["draft"]:
         lines += [
@@ -103,38 +112,67 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
     return "\n".join(lines)
 
 
-# Engine (c)'s deployment (tests/deployments/deepseek-v41) with the latency
-# probes attached: each kernel's device time, the queue's length and the
-# requests' latencies, which locate where its step's time goes.
-PROBED = """# Case 4's engine (c) with the latency probes (../../packages.py).
-[package]
-name = "deepseek-v41-flash"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-[dependencies]
-deepseek-v41 = { path = "ROOT/packages/deepseek-v41" }
-latency = { path = "ROOT/packages/latency" }
-uniserve = { path = "ROOT/crates/uniserve" }
-
-"""
+def with_trace_storage(options: str) -> str:
+    """Adds `buffer_pool_trace` to `storage_config` in copied metadata."""
+    trace = 'buffer_pool_trace = "/var/tmp/cases-bespoke/trace"'
+    if "buffer_pool_trace" in options:
+        return options
+    m = re.search(r"storage_config\s*=\s*\{([^}]*)\}", options)
+    if m:
+        inner = m.group(1).strip()
+        replacement = f"storage_config = {{ {inner}, {trace} }}"
+        return options[: m.start()] + replacement + options[m.end() :]
+    return options.rstrip() + f"\nstorage_config = {{ {trace} }}\n"
 
 
-def probed() -> None:
-    """Writes packages/dsv41-probes from the tree's engine (c) deployment."""
+def dsv41() -> None:
+    """Writes Engine (c)'s deployments (`dsv41-tp4` and `dsv41-probes`)."""
     source = HERE.parents[2] / "tests" / "deployments" / "deepseek-v41"
     toml = (source / "Cargo.toml").read_text()
-    options = toml[toml.index("[package.metadata.uniserve]") :]
-    directory = PACKAGES / "dsv41-probes"
-    if directory.exists():
-        shutil.rmtree(directory)
-    (directory / "src").mkdir(parents=True)
-    head = PROBED.replace("ROOT", ROOT)
-    (directory / "Cargo.toml").write_text(head + options + "\n[workspace]\n")
-    main = (source / "src" / "main.rs").read_text()
-    main = main.replace("fn main() {", "fn main() {\n    latency::register();")
-    (directory / "src" / "main.rs").write_text(main)
+    options = with_trace_storage(
+        toml[toml.index("[package.metadata.uniserve]") :]
+    )
+    src_main = (source / "src" / "main.rs").read_text()
+
+    variants = [
+        ("dsv41-tp4", False),
+        ("dsv41-probes", True),
+    ]
+    for dirname, with_probes in variants:
+        directory = PACKAGES / dirname
+        if directory.exists():
+            shutil.rmtree(directory)
+        (directory / "src").mkdir(parents=True)
+        deps = [
+            f'deepseek-v41 = {{ path = "{ROOT}/packages/deepseek-v41" }}',
+            f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}',
+        ]
+        if with_probes:
+            deps.insert(1, f'latency = {{ path = "{ROOT}/packages/latency" }}')
+        head = "\n".join(
+            [
+                f"# Case 4 engine (c) ({dirname}), written by packages.py.",
+                "[package]",
+                'name = "deepseek-v41-flash"',
+                'version = "0.1.0"',
+                'edition = "2024"',
+                "publish = false",
+                "",
+                "[dependencies]",
+                *deps,
+                "",
+                "",
+            ]
+        )
+        (directory / "Cargo.toml").write_text(
+            head + options.rstrip() + "\n\n[workspace]\n"
+        )
+        main_rs = src_main
+        if with_probes:
+            main_rs = main_rs.replace(
+                "fn main() {", "fn main() {\n    latency::register();"
+            )
+        (directory / "src" / "main.rs").write_text(main_rs)
 
 
 # Engine (b): each checkpoint with the prompt capacity and the longest video its
@@ -204,11 +242,12 @@ def video() -> None:
         )
         (directory / "Cargo.toml").write_text(head + groups + "\n[workspace]\n")
         shutil.copy(source / "src" / "main.rs", directory / "src" / "main.rs")
-        shutil.copy(source / "Cargo.lock", directory / "Cargo.lock")
+        if (source / "Cargo.lock").is_file():
+            shutil.copy(source / "Cargo.lock", directory / "Cargo.lock")
 
 
 def main() -> None:
-    probed()
+    dsv41()
     video()
     for name, configuration in CONFIGURATIONS.items():
         directory = PACKAGES / name
@@ -220,20 +259,16 @@ def main() -> None:
             "//! Case 4's engine (a): the base's built-in packages.\n\n"
             "fn main() {}\n"
         )
-    for name, (measured, packages) in MODULE.items():
+    for name, (measured, packages, calls) in MODULE.items():
         directory = PACKAGES / name
         if directory.exists():
             shutil.rmtree(directory)
         (directory / "src").mkdir(parents=True)
         toml = cargo_toml(name, CONFIGURATIONS[measured], packages)
         (directory / "Cargo.toml").write_text(toml)
-        calls = "".join(
-            f"    {p.replace('-', '_')}::register();\n" for p in packages
-        )
+        body = "".join(f"    {call}\n" for call in calls)
         (directory / "src" / "main.rs").write_text(
-            f"//! Case 4's engine (a), {measured} with its model in the "
-            "module.\n\n"
-            f"fn main() {{\n{calls}}}\n"
+            f"//! Case 4's engine (a), {name}.\n\nfn main() {{\n{body}}}\n"
         )
 
 

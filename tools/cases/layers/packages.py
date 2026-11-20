@@ -92,6 +92,25 @@ CHANGES = [
         },
     ),
     (
+        "04-kernel",
+        "a kernel replaced: chunked gated delta rule for prefill (chunk 32)",
+        lambda s: {
+            **s,
+            "dependencies": {
+                **s["dependencies"],
+                "qwen36": f"{ROOT}/packages/qwen36",
+                "chunked-gated-delta": f"{ROOT}/packages/chunked-gated-delta",
+            },
+            "main": s["main"]
+            + (
+                []
+                if "qwen36::register();" in s["main"]
+                else ["qwen36::register();"]
+            )
+            + ["chunked_gated_delta::register(32);"],
+        },
+    ),
+    (
         "05-schedule",
         "the schedule: pd-schedule in place of the built-in one",
         lambda s: {
@@ -113,7 +132,12 @@ CHANGES = [
                 **s["dependencies"],
                 "qwen36": "../_qwen36-combine",
             },
-            "main": s["main"] + ["qwen36::register();"],
+            "main": s["main"]
+            + (
+                []
+                if "qwen36::register();" in s["main"]
+                else ["qwen36::register();"]
+            ),
         },
     ),
     (
@@ -127,10 +151,11 @@ CHANGES = [
         "the weights in place: the re-saved checkpoint",
         lambda s: {**s, "model_dir": RESAVED},
     ),
-    # Change 8, the weights to NVFP4 (`model_dir = NVFP4`, with the served
-    # checkpoint's request-processing files), enters the chain here once
-    # Qwen3.6's package reads an NVFP4 checkpoint; the packages after it would
-    # serve it.
+    (
+        "09-nvfp4",
+        "the weights to NVFP4: Qwen3.6-35B-A3B-NVFP4-served",
+        lambda s: {**s, "model_dir": NVFP4},
+    ),
     (
         "10-mesh",
         "the device mesh: TP2 x DP1 plus TP1 x DP1 on GPUs 0 to 2",

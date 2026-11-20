@@ -33,11 +33,17 @@ if [ ! -x "$tree/target/release/uniserve" ]; then
   sed -i "s/$version/Versions::new(\1, $((newest + 1)))/" "$raised/crates/storage/src/protocol.rs"
 
   # The two builds run one after the other: each takes about 60 GB of host memory at -j 48.
-  (cd "$tree" && CARGO_TARGET_DIR=$tree/target cargo build --release -p uniserve-cli > build.log 2>&1)
+  (cd "$tree" && CARGO_TARGET_DIR=$tree/target cargo build --release -p uniserve-cli -p eval > build.log 2>&1)
   (cd "$raised" && CARGO_TARGET_DIR=$tree/target/raised cargo build --release -p uniserve-cli > build.log 2>&1)
+  # Keep the cases runner's shared uniserve-eval binary in sync with the tree under test.
+  mkdir -p "$CASES/cargo/release"
+  cp -f "$tree/target/release/uniserve-eval" "$CASES/cargo/release/uniserve-eval"
 fi
 
-# The packages and profiles of cases 3, 4 and 5, inside the export.
+# The packages and profiles of all five cases, inside the export.
+python3 "$tree/tools/cases/iteration/packages.py" "$tree"
+python3 "$tree/tools/cases/iteration/profiles.py" "$tree"
+python3 "$tree/tools/cases/shape/profiles.py" "$tree"
 for case in layers bespoke memory; do
   python3 "$tree/tools/cases/$case/packages.py"
   python3 "$tree/tools/cases/$case/profiles.py" "$tree"
