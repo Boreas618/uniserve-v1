@@ -1674,3 +1674,257 @@ fn two_ranks_exchange_blocks_and_reduce_across_their_group() {
         }
     }
 }
+
+/// Converts an `f32` value (exact representable BF16 inputs) to its BF16 bit pattern.
+fn f32_to_bf16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let round = 0x7fff + ((bits >> 16) & 1);
+    ((bits.wrapping_add(round)) >> 16) as u16
+}
+
+fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), String> {
+    let device = DeviceId(rank);
+    let comm = Communicator::init_local(device, size, rank, &id).map_err(|e| e.to_string())?;
+    let stream = Stream::new(device).map_err(|e| e.to_string())?;
+
+    const HIDDEN: usize = 5120;
+    const MAX_ELEMS: usize = 768 * HIDDEN;
+    let max_f32_bytes = MAX_ELEMS * 4;
+    let max_bf16_bytes = MAX_ELEMS * 2;
+
+    let d_src_f32 = DeviceAllocation::linear(device, max_f32_bytes).map_err(|e| e.to_string())?;
+    let d_dst_f32 = DeviceAllocation::linear(device, max_f32_bytes).map_err(|e| e.to_string())?;
+    let d_bf16 = DeviceAllocation::linear(device, max_bf16_bytes).map_err(|e| e.to_string())?;
+    let h_f32 = PinnedBuffer::new(device, max_f32_bytes).map_err(|e| e.to_string())?;
+    let h_bf16 = PinnedBuffer::new(device, max_bf16_bytes).map_err(|e| e.to_string())?;
+
+    let rank_sum: f32 = (0..size).map(|r| (r + 1) as f32 * 0.25).sum();
+
+    // 1. Mixed-size eager sequence crossing the 1-shot / 2-shot threshold (2.5 MiB)
+    //    without resetting any state between calls; tests both out-of-place (F32)
+    //    and in-place (BF16).
+    for &rows in &[4usize, 16, 64, 128, 192, 512, 768, 32, 4] {
+        let count = rows * HIDDEN;
+        let f32_bytes = count * 4;
+        let bf16_bytes = count * 2;
+
+        let mut host_f32 = vec![0u8; f32_bytes];
+        let mut host_bf16 = vec![0u8; bf16_bytes];
+        for i in 0..count {
+            let v = (rank + 1) as f32 * 0.25 + (i % 11) as f32 * 0.125;
+            host_f32[i * 4..(i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
+            host_bf16[i * 2..(i + 1) * 2].copy_from_slice(&f32_to_bf16_bits(v).to_ne_bytes());
+        }
+        // SAFETY: source slices stay alive through stream synchronization below.
+        unsafe {
+            memcpy_async(
+                d_src_f32.address(),
+                host_f32.as_ptr() as u64,
+                f32_bytes,
+                &stream,
+            )
+            .map_err(|e| e.to_string())?;
+            memcpy_async(
+                d_bf16.address(),
+                host_bf16.as_ptr() as u64,
+                bf16_bytes,
+                &stream,
+            )
+            .map_err(|e| e.to_string())?;
+            memset_d8(d_dst_f32.address(), 0, f32_bytes, &stream).map_err(|e| e.to_string())?;
+        }
+
+        let src_f32 = DeviceRange::new(DevicePtr::from_address(d_src_f32.address()), f32_bytes);
+        let dst_f32 = DeviceRange::new(DevicePtr::from_address(d_dst_f32.address()), f32_bytes);
+        let buf_bf16 = DeviceRange::new(DevicePtr::from_address(d_bf16.address()), bf16_bytes);
+
+        comm.all_reduce(
+            &stream,
+            src_f32,
+            dst_f32,
+            count,
+            platform::DataType::Float32,
+            ReduceOp::Sum,
+        )
+        .map_err(|e| e.to_string())?;
+        comm.all_reduce(
+            &stream,
+            buf_bf16,
+            buf_bf16,
+            count,
+            platform::DataType::Bfloat16,
+            ReduceOp::Sum,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // SAFETY: pinned buffers are synchronized below before reading.
+        unsafe {
+            memcpy_async(h_f32.address(), d_dst_f32.address(), f32_bytes, &stream)
+                .map_err(|e| e.to_string())?;
+            memcpy_async(h_bf16.address(), d_bf16.address(), bf16_bytes, &stream)
+                .map_err(|e| e.to_string())?;
+        }
+        stream.synchronize().map_err(|e| e.to_string())?;
+
+        // SAFETY: stream has been synchronized.
+        let got_f32 = unsafe { &h_f32.as_slice()[..f32_bytes] };
+        // SAFETY: stream has been synchronized.
+        let got_bf16 = unsafe { &h_bf16.as_slice()[..bf16_bytes] };
+        for i in 0..count {
+            let expected = rank_sum + (size as f32) * ((i % 11) as f32 * 0.125);
+            let f_val = f32::from_ne_bytes(got_f32[i * 4..(i + 1) * 4].try_into().unwrap());
+            let b_val = bf16_bits_to_f32(u16::from_ne_bytes(
+                got_bf16[i * 2..(i + 1) * 2].try_into().unwrap(),
+            ));
+            if (f_val - expected).abs() > 0.0 || (b_val - expected).abs() > 0.0 {
+                return Err(format!(
+                    "rank {rank} rows={rows} idx={i}: expected={expected} f32={f_val} bf16={b_val}"
+                ));
+            }
+        }
+    }
+
+    // 2. Fallback paths (non-Sum op, unaligned count) on the same communicator.
+    {
+        let fallback_vals = [(rank + 1) as f32, (rank + 10) as f32, (rank + 20) as f32];
+        // SAFETY: host slice lives until synchronization.
+        unsafe {
+            memcpy_async(
+                d_src_f32.address(),
+                fallback_vals.as_ptr() as u64,
+                12,
+                &stream,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let range = DeviceRange::new(DevicePtr::from_address(d_src_f32.address()), 12);
+        let dst = DeviceRange::new(DevicePtr::from_address(d_dst_f32.address()), 12);
+        comm.all_reduce(
+            &stream,
+            range,
+            dst,
+            3,
+            platform::DataType::Float32,
+            ReduceOp::Max,
+        )
+        .map_err(|e| e.to_string())?;
+        // SAFETY: pinned buffer synchronized below.
+        unsafe {
+            memcpy_async(h_f32.address(), d_dst_f32.address(), 12, &stream)
+                .map_err(|e| e.to_string())?;
+        }
+        stream.synchronize().map_err(|e| e.to_string())?;
+        // SAFETY: stream synchronized.
+        let got = unsafe { &h_f32.as_slice()[..12] };
+        let expected = [size as f32, (size + 9) as f32, (size + 19) as f32];
+        for (i, &exp) in expected.iter().enumerate() {
+            let v = f32::from_ne_bytes(got[i * 4..(i + 1) * 4].try_into().unwrap());
+            if v != exp {
+                return Err(format!(
+                    "fallback Max rank {rank} idx={i}: got {v} != {exp}"
+                ));
+            }
+        }
+    }
+
+    // 3. CUDA graph capture & multi-replay mixing 1-shot (64*5120) and 2-shot (512*5120).
+    {
+        let c1 = 64 * HIDDEN;
+        let c2 = 512 * HIDDEN;
+        let b1 = c1 * 4;
+        let b2 = c2 * 4;
+        let mut init_buf = vec![0u8; b2];
+        for i in 0..c2 {
+            let v = (rank + 1) as f32 * 0.25 + (i % 7) as f32 * 0.125;
+            init_buf[i * 4..(i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        // SAFETY: host slice lives until sync below.
+        unsafe {
+            memcpy_async(d_src_f32.address(), init_buf.as_ptr() as u64, b2, &stream)
+                .map_err(|e| e.to_string())?;
+        }
+        stream.synchronize().map_err(|e| e.to_string())?;
+
+        let capture = Capture::begin(&stream, CaptureMode::Relaxed).map_err(|e| e.to_string())?;
+        let s1 = DeviceRange::new(DevicePtr::from_address(d_src_f32.address()), b1);
+        let r1 = DeviceRange::new(DevicePtr::from_address(d_dst_f32.address()), b1);
+        let s2 = DeviceRange::new(DevicePtr::from_address(d_src_f32.address()), b2);
+        let r2 = DeviceRange::new(DevicePtr::from_address(d_dst_f32.address()), b2);
+        for _ in 0..40 {
+            comm.all_reduce(
+                &stream,
+                s1,
+                r1,
+                c1,
+                platform::DataType::Float32,
+                ReduceOp::Sum,
+            )
+            .map_err(|e| e.to_string())?;
+            comm.all_reduce(
+                &stream,
+                s2,
+                r2,
+                c2,
+                platform::DataType::Float32,
+                ReduceOp::Sum,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let graph = capture.end().map_err(|e| e.to_string())?;
+        let exec = graph.instantiate().map_err(|e| e.to_string())?;
+
+        for replay in 0..2 {
+            exec.launch(&stream).map_err(|e| e.to_string())?;
+            // SAFETY: pinned buffer synchronized below.
+            unsafe { memcpy_async(h_f32.address(), d_dst_f32.address(), b2, &stream) }
+                .map_err(|e| e.to_string())?;
+            stream.synchronize().map_err(|e| e.to_string())?;
+            // SAFETY: stream synchronized.
+            let got = unsafe { &h_f32.as_slice()[..b2] };
+            for i in 0..c2 {
+                let expected = rank_sum + (size as f32) * ((i % 7) as f32 * 0.125);
+                let v = f32::from_ne_bytes(got[i * 4..(i + 1) * 4].try_into().unwrap());
+                if (v - expected).abs() > 0.0 {
+                    return Err(format!(
+                        "graph replay {replay} rank {rank} idx={i}: got {v} != {expected}"
+                    ));
+                }
+            }
+        }
+        drop(exec);
+        drop(graph);
+    }
+
+    comm.destroy().map_err(|e| e.to_string())
+}
+
+/// Local multi-GPU communicator (`Communicator::init_local`) verifying exact
+/// mixed-size FP32/BF16 All-Reduce (eager + 80-call CUDA graph replay) and
+/// NCCL fallback paths on up to 4 GPUs.
+#[test]
+#[ignore = "requires at least two CUDA devices and NCCL"]
+fn local_communicator_reduces_mixed_sizes_eager_and_captured() {
+    let _driver = exclusive_driver();
+    let devices = Device::count().unwrap();
+    assert!(
+        devices >= 2,
+        "local communicator test needs at least 2 CUDA devices, got {devices}"
+    );
+    let size = devices.min(4);
+    let id = UniqueId::new().unwrap();
+    let ranks: Vec<_> = (0..size)
+        .map(|rank| std::thread::spawn(move || local_all_reduce_rank(rank, size, id)))
+        .collect();
+    for (rank, handle) in ranks.into_iter().enumerate() {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("rank {rank}: {error}"),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    reclaim::flush().unwrap();
+}

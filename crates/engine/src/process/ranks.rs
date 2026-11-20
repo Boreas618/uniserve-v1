@@ -1225,6 +1225,10 @@ fn communicator_over(
         return Ok(None);
     }
 
+    let token = process_token();
+    let mut processes = vec![0u8; members * token.len()];
+    host.all_gather_fixed(&token, &mut processes)?;
+
     let mut own = None;
     for (index, group) in collective.groups.iter().enumerate() {
         let Some(&root) = group.first().filter(|_| group.len() > 1) else {
@@ -1247,12 +1251,38 @@ fn communicator_over(
     let (Some((index, rank)), Some(id)) = (mine, own) else {
         return Ok(None);
     };
-    let size = collective.groups[index].len();
+    let group = &collective.groups[index];
+    let all_local = group
+        .iter()
+        .all(|&m| &processes[m * token.len()..(m + 1) * token.len()] == token.as_slice());
+    let size = group.len();
     let size = i32::try_from(size).context("a group wider than NCCL addresses")?;
     let member = i32::try_from(rank).context("a rank past what NCCL addresses")?;
-    let communicator = platform::Communicator::init(device, size, member, &id)
-        .context("joining a communicator")?;
+    let communicator = if all_local {
+        platform::Communicator::init_local(device, size, member, &id)
+    } else {
+        platform::Communicator::init(device, size, member, &id)
+    }
+    .context("joining a communicator")?;
     Ok(Some(communicator))
+}
+
+/// Process-unique 16-byte identity used to detect whether every member of a
+/// collective group resides in this process (enabling intra-process NVSwitch
+/// multicast acceleration without risking cross-process rendezvous stalls).
+fn process_token() -> [u8; 16] {
+    static TOKEN: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        let state = RandomState::new();
+        let lo = state.hash_one((std::process::id(), 0u64)).to_le_bytes();
+        let hi = state.hash_one((std::process::id(), 1u64)).to_le_bytes();
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&lo);
+        out[8..].copy_from_slice(&hi);
+        out
+    })
 }
 
 /// The session's numbers of the deployment's worker groups `groups` and each scheduler's groups,
