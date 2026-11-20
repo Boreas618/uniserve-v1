@@ -117,14 +117,61 @@ pub(crate) fn kept(phase: Phase, start: u32, end: u32, block: u32, interval: u32
     (boundary > start && keeps).then_some(boundary)
 }
 
-/// The position of the recurrent-state checkpoint the first row on a slot restores when it
-/// continues a cached prefix at token `start` (SD §3.4): the block that ends there; `None` when
-/// `start` ends no block, where no checkpoint holds the state.
-pub(crate) fn restored(start: u32, block: u32) -> Option<u32> {
-    start
-        .is_multiple_of(block)
-        .then(|| (start / block).checked_sub(1))
-        .flatten()
+/// The token a call of `request` over `start..end` keeps its recurrent state at: [`kept`]'s
+/// block boundary, or, for the chunk that ends the prompt of a request that transfers its KV, the
+/// prompt's end. A decode replica continues the handoff from that state at the lend's tokens
+/// and computes none of the prompt again (`handoff.rs`); [`fit_chunk`] ends such a prompt's
+/// earlier chunk at its last block boundary, so that the prefix cache keeps that boundary too.
+pub(crate) fn kept_for(
+    request: &Request,
+    phase: Phase,
+    (start, end): (u32, u32),
+    block: u32,
+    interval: u32,
+) -> Option<u32> {
+    kept(phase, start, end, block, interval).or_else(|| {
+        let tail = phase == Phase::Prefill
+            && start < end
+            && end == request.num_prompt_tokens
+            && transfers(request);
+        tail.then_some(end)
+    })
+}
+
+/// The tokens of `request`'s lend when it holds the whole prompt and nothing after it: a prompt a
+/// prefill replica computed for a transfer, which kept the state at the prompt's end
+/// ([`kept_for`]). Another migration's lend (an epoch's, of a request that decoded) holds
+/// checkpoints at block boundaries only.
+pub(crate) fn whole_lend(request: &Request) -> Option<u32> {
+    let input = request.generation()?;
+    let lend = input.lend.as_ref()?;
+    (lend.tokens as usize == input.prompt_token_ids.len()).then_some(lend.tokens)
+}
+
+/// Whether `request` transfers its KV to a decode replica once its prompt is computed
+/// (`handoff.rs`).
+fn transfers(request: &Request) -> bool {
+    request.generation().is_some_and(|input| input.transfer)
+}
+
+/// The position in the state table of the checkpoint that holds the recurrent state after
+/// token `at - 1`: the block that `at` ends, or that holds it when `at` ends none (a handoff's
+/// state at its prompt's end, [`kept_for`]).
+pub(crate) fn state_position(at: u32, block: u32) -> u32 {
+    at.saturating_sub(1) / block.max(1)
+}
+
+/// The position of the recurrent-state checkpoint the first row on a slot restores when
+/// `request` continues at token `start` (SD §3.4): the block that ends there for a cached
+/// prefix; the checkpoint its import brought for a handoff's continuation at its lend's tokens;
+/// `None` otherwise, where no checkpoint holds the state.
+pub(crate) fn restored(request: &Request, start: u32, block: u32) -> Option<u32> {
+    let lent = whole_lend(request) == Some(start);
+    if start.is_multiple_of(block) {
+        (start / block).checked_sub(1)
+    } else {
+        (lent && start > 0).then(|| state_position(start, block))
+    }
 }
 
 /// The counts of a table holding read-only entries `first..shared` and private ones up to `end`,
@@ -653,12 +700,12 @@ fn holds_state(
         .any(|&(attached, _, _, seen)| Some(attached) == group && seen);
     if !seen
         && start > 0
-        && restored(start, block).is_none_or(|position| !held.contains(&Some(position)))
+        && restored(request, start, block).is_none_or(|position| !held.contains(&Some(position)))
     {
         return false;
     }
-    kept(phase, start, end, block, interval).is_none_or(|boundary| {
-        let position = boundary / block - 1;
+    kept_for(request, phase, (start, end), block, interval).is_none_or(|at| {
+        let position = state_position(at, block);
         held.contains(&Some(position)) && position >= blocks.shared
     })
 }
@@ -695,10 +742,20 @@ pub(crate) fn fit_chunk(
             .filter(|boundary| start < *boundary && *boundary <= end)
             .max()
     });
-    match writable {
+    let fitted = match writable {
         Some(boundary) => end.min(boundary + block - 1) - start,
         None => ((start / block + 1) * block - 1).saturating_sub(start),
-    }
+    };
+
+    // A prompt that transfers keeps its last block boundary and its end in two chunks: a chunk
+    // that would reach the end past that boundary stops there ([`kept_for`]).
+    let last = request.num_prompt_tokens / block * block;
+    let tail = phase == Phase::Prefill
+        && transfers(request)
+        && start.saturating_add(fitted) >= request.num_prompt_tokens
+        && last < request.num_prompt_tokens
+        && start < last;
+    if tail { last - start } else { fitted }
 }
 
 /// The first chunk of a prompt computed from token `from` (SD §7.1): the prompt left, at most the
@@ -849,7 +906,7 @@ fn checkpoint_ahead(
     }
 
     let boundary = match phase {
-        Phase::Prefill | Phase::Refill => kept(phase, start, end, block, interval)?,
+        Phase::Prefill | Phase::Refill => kept_for(request, phase, (start, end), block, interval)?,
         _ => {
             // The kept boundaries of decodes are the multiples of both sizes.
             let (mut a, mut b) = (block, interval.max(1));
@@ -861,9 +918,9 @@ fn checkpoint_ahead(
             (next <= end.saturating_add(LOW_WATERMARK * block)).then_some(next)?
         }
     };
-    let position = boundary / block - 1;
+    let position = state_position(boundary, block);
     let beyond = blocks.first == blocks.end || position >= blocks.end;
-    let keeps = kept(phase, start, end, block, interval) == Some(boundary);
+    let keeps = kept_for(request, phase, (start, end), block, interval) == Some(boundary);
     beyond.then_some((position, keeps))
 }
 
@@ -1691,10 +1748,11 @@ impl Kv {
                 let wanted = end.div_ceil(block) + LOW_WATERMARK;
                 (table.asked, wanted.saturating_sub(table.asked))
             } else if kind.is_state() {
-                let Some(boundary) = kept(Phase::Prefill, hit, end, block, interval) else {
+                let Some(at) = kept_for(request, Phase::Prefill, (hit, end), block, interval)
+                else {
                     continue;
                 };
-                (boundary / block - 1, 1)
+                (state_position(at, block), 1)
             } else {
                 let wanted = reach(end, block, longest(request, groups));
                 (table.asked, wanted.saturating_sub(table.asked))
@@ -2079,14 +2137,21 @@ pub(crate) fn settled(request: &Request, groups: &[WorkerGroup], budget: &Budget
         .filter(|((kind, _), _)| !kind.is_draft())
         .all(|(&(kind, block), blocks)| {
             let range = needed(kind, block, hit);
-            let read =
-                range.is_empty() || (blocks.first <= range.start && range.end <= blocks.shared);
+            let read = if kind.is_state()
+                && whole_lend(request) == Some(hit)
+                && !hit.is_multiple_of(block)
+            {
+                // A handoff's continuation from inside a block reads the checkpoint its import
+                // brought, of the state after the lend's tokens: the table's base, its own.
+                (blocks.first..blocks.end).contains(&state_position(hit, block))
+            } else {
+                range.is_empty() || (blocks.first <= range.start && range.end <= blocks.shared)
+            };
             let tail = hit.is_multiple_of(block)
                 || (blocks.shared == hit / block && blocks.end > hit / block);
             let private = if kind.is_state() {
-                kept(Phase::Prefill, hit, end, block, interval).is_none_or(|boundary| {
-                    checkpoints(blocks).contains(&Some(boundary / block - 1))
-                })
+                kept_for(request, Phase::Prefill, (hit, end), block, interval)
+                    .is_none_or(|at| checkpoints(blocks).contains(&Some(state_position(at, block))))
             } else {
                 blocks.end >= reach(end, block, longest(request, groups))
             };
@@ -2131,8 +2196,8 @@ fn finalize(
             let [base, ahead] = checkpoints(table);
             let start = hit.checked_div(block).and_then(|end| end.checked_sub(1));
             let keep = base.filter(|base| Some(*base) == start && table.shared > *base);
-            let wanted = kept(Phase::Prefill, hit, end, block, interval)
-                .map(|boundary| boundary / block - 1);
+            let wanted = kept_for(request, Phase::Prefill, (hit, end), block, interval)
+                .map(|at| state_position(at, block));
             // The first chunk keeps its checkpoint into a private block: a held one at that
             // position serves only when private, and a read-only one there (a checkpoint the
             // expected hit pinned beyond the hit that holds) is given up and allocated again.
@@ -2267,7 +2332,9 @@ fn kept_by(
     let committed = request
         .num_computed_tokens
         .saturating_sub(request.in_flight(Phase::Decode));
-    if boundary > committed {
+    // The state a handoff keeps at its prompt's end ends no block: it is lent, never committed
+    // under a block's key.
+    if boundary > committed || !boundary.is_multiple_of(block) {
         return None;
     }
     (boundary / block).checked_sub(1)
@@ -2729,8 +2796,8 @@ mod tests {
     use super::super::super::{Blocks, Executor, Output, Request, RequestStatus, Scheduler};
     use super::super::{DEVICE, HOST, REMOTE};
     use super::{
-        ahead, commit, count_asked, draft_order, draft_tokens, fit_chunk, holds_blocks_for, run,
-        settled,
+        ahead, commit, count_asked, draft_order, draft_tokens, fit_chunk, holds_blocks_for,
+        kept_for, restored, run, settled, state_position,
     };
 
     const A: GroupId = GroupId(0);
@@ -4045,6 +4112,90 @@ mod tests {
             }
         );
         assert_eq!(session.row(id).blocks[0].first, 0);
+    }
+
+    /// A prompt that transfers its KV keeps the recurrent state at its last block boundary and at its
+    /// end, in two chunks: a chunk that would reach the end past the boundary stops there, and
+    /// the chunk after it keeps the state at the end, inside a block, in the checkpoint of the
+    /// block that holds it. A prompt that does not transfer reaches its end in one chunk and
+    /// keeps the boundary alone.
+    #[test]
+    fn a_prompt_that_transfers_keeps_its_last_boundary_and_its_end() {
+        let state = (CacheGroupKind::State, 4);
+        let mut session = serving(&[full(4), state], KvCacheConfig::default());
+        let id = session.request(1, (1..=18).collect());
+
+        // Computed to 8, holding the checkpoint ending at 8 and the one ending at 16 ahead.
+        session.row_mut(id).num_computed_tokens = 8;
+        session.row_mut(id).blocks[1] = Blocks {
+            first: 1,
+            shared: 2,
+            end: 4,
+            asked: 4,
+        };
+        let chunk = |session: &Session| {
+            fit_chunk(
+                session.row(id),
+                Phase::Prefill,
+                10,
+                &session.scheduler.groups,
+            )
+        };
+        let kept = |session: &Session| kept_for(session.row(id), Phase::Prefill, (16, 18), 4, 4);
+        assert_eq!(chunk(&session), 10);
+        assert_eq!(kept(&session), None);
+
+        if let proto::request::Request::Generation(input) = &mut session.row_mut(id).input {
+            input.transfer = true;
+        }
+        assert_eq!(chunk(&session), 8);
+        assert_eq!(kept(&session), Some(18));
+        assert_eq!(state_position(18, 4), 4);
+        assert_eq!(state_position(16, 4), 3);
+    }
+
+    /// A handoff's continuation from inside a block holds what its import brought: the full
+    /// pages, the partial last page and the checkpoint of the state after the lend's tokens as its
+    /// table's base; with the first call's page it is settled, and its first row restores that
+    /// checkpoint.
+    #[test]
+    fn a_continuation_from_inside_a_block_is_settled_on_its_imported_state() {
+        let state = (CacheGroupKind::State, 4);
+        let mut session = serving(&[full(4), state], KvCacheConfig::default());
+        let id = session.request(1, (1..=18).collect());
+        if let proto::request::Request::Generation(input) = &mut session.row_mut(id).input {
+            input.lend = Some(proto::request::Lend {
+                endpoint: None,
+                session: 1,
+                owner: 7,
+                tokens: 18,
+                stored: 0,
+            });
+        }
+
+        // Pages 0 to 3 committed and page 4 partial, of 18 tokens; the state after 18 tokens in
+        // the checkpoint of page 4; the first call's page ahead.
+        let request = session.row_mut(id);
+        request.num_cached_tokens = 18;
+        request.blocks[0] = Blocks {
+            first: 0,
+            shared: 4,
+            end: 6,
+            asked: 6,
+        };
+        request.blocks[1] = Blocks {
+            first: 4,
+            shared: 4,
+            end: 5,
+            asked: 5,
+        };
+        assert!(settled(
+            session.row(id),
+            &session.scheduler.groups,
+            &session.scheduler.budget
+        ));
+        assert_eq!(restored(session.row(id), 18, 4), Some(4));
+        assert_eq!(restored(session.row(id), 17, 4), None);
     }
 
     #[test]

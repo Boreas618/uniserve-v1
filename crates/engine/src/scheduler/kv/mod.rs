@@ -41,8 +41,8 @@ use super::{Budget, ENCODER_IDENTITIES, Error, WorkerGroup, agreed, differ};
 pub(crate) use cache::{Cached, covered, stamped_groups};
 pub(super) use cache::{DEVICE, HOST, REMOTE};
 pub(super) use tables::{
-    ahead, count_asked, draft_class, draft_order, draft_tokens, fit_chunk, holds_blocks_for, kept,
-    kv_owner, next_call, restored, settled, state_shape,
+    ahead, count_asked, draft_class, draft_order, draft_tokens, fit_chunk, holds_blocks_for,
+    kept_for, kv_owner, next_call, restored, settled, state_position, state_shape,
 };
 
 /// What the scheduler states of itself to a KV decision that prepares a request's calls, borrowed

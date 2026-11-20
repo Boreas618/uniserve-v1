@@ -22,7 +22,9 @@
 //!
 //! The recurrent-state checkpoint that holds the state after cache position `b - 1`, `b` a
 //! multiple of the state group's block size, lies at position `b / block - 1` of the request's
-//! state table: the logical index of the block that ends at `b`, as for every cache group.
+//! state table: the logical index of the block that ends at `b`, as for every cache group. The
+//! state a prompt that transfers its KV keeps at its end `p`, which ends no block, lies at the
+//! position of the block that holds token `p - 1` (`kv::state_position`).
 
 use std::collections::BTreeMap;
 use std::iter;
@@ -42,7 +44,7 @@ use proto::request::{
 };
 
 use super::group::variants;
-use super::kv::{kept, restored};
+use super::kv::{kept_for, restored, state_position};
 use super::{Capacity, Request, Scheduler};
 
 /// The sampler's parameter columns of one row.
@@ -227,15 +229,16 @@ impl Scheduler {
         };
 
         // The recurrent state: the first row on a slot that continues from a cached prefix
-        // restores the checkpoint the prefix ends at; a prompt or refill chunk keeps the state at
-        // the last block boundary it reaches, a decode or a verification only at a multiple of
-        // the state interval.
+        // restores the checkpoint the prefix ends at (a handoff's continuation the one its import
+        // brought); a prompt or refill chunk keeps the state at the last block boundary it
+        // reaches, the chunk that ends a prompt that transfers its KV at the prompt's end, a
+        // decode or a verification only at a multiple of the state interval.
         let (mut restore, mut keep) = (None, None);
         if let (Some(block), Some(interval)) = (state_block(capacity), state_interval(capacity)) {
             if !seen && start > 0 {
-                restore = Some(restored(start, block)?);
+                restore = Some(restored(request, start, block)?);
             }
-            keep = kept(phase, start, end, block, interval);
+            keep = kept_for(request, phase, (start, end), block, interval);
         }
 
         // Each row draws at the rotary position of the token it samples, in its request's
@@ -390,7 +393,7 @@ impl Scheduler {
         if let (Some(boundary), Some(block)) = (keep, state_block(capacity)) {
             columns.state_copies.push(StateCopy {
                 slot,
-                position: boundary / block - 1,
+                position: state_position(boundary, block),
                 direction: StateDirection::Keep,
             });
         }
