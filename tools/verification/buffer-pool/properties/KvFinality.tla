@@ -15,7 +15,8 @@
 (*                                                                         *)
 (* A crossing and an import are named by what they are for, and fairness  *)
 (* is stated per name: a request issued again and again for one owner and *)
-(* position cannot keep another crossing from coming due.                  *)
+(* position cannot keep another crossing from coming due. A crossing's    *)
+(* coming due is strongly fair, as the pool's `settle` gives it.           *)
 (***************************************************************************)
 EXTENDS KvCore
 
@@ -67,9 +68,16 @@ Fairness ==
     /\ \A k \in Keys, kind \in {"prefetch", "put"} :
          WF_vars(\E t \in tasks : t.k = k /\ t.kind = kind /\ Deadline(t))
     \* A crossing comes due once its stamps are reached and nothing else fills
-    \* its memory with the block: a guard another copy or task clears.
+    \* its memory with the block: a guard another copy or task clears, so it
+    \* is enabled again and again rather than without a break. The pool does
+    \* every due work at the end of each input it handles (`settle`, after a
+    \* request, a `completed` word and a task's end), a crossing that waits
+    \* for a fill first among its group's (`wait`); a crossing enabled again
+    \* and again therefore comes due: strong fairness. Weak fairness lets
+    \* another crossing of the block into the same memory, with later
+    \* stamps, come due ahead of it each time and hold the guard.
     /\ \A n \in CrossingNames :
-         WF_vars((\E d \in deferred : DeferredAs(d, n) /\ ReplicateDue(d)) /\ UNCHANGED rare)
+         SF_vars((\E d \in deferred : DeferredAs(d, n) /\ ReplicateDue(d)) /\ UNCHANGED rare)
     \* The Transfer Server ends each task it runs, at the latest once stopped
     \* at its deadline (the device storage model's guarantee to this one).
     /\ \A n \in TaskNames :
