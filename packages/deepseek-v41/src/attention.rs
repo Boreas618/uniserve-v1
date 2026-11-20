@@ -37,8 +37,9 @@ use uniserve::prelude::*;
 
 use crate::config::Config;
 use crate::kernels::{
-    Attend, AttendArgs, Commit, CommitArgs, Compress, CompressArgs, KeyPrepare, KeyPrepareArgs,
-    Place, RopeHeads, RopeHeadsArgs, Rotation, SelectEntries, SelectEntriesArgs, SourceRows,
+    Attend, AttendArgs, Commit, CommitArgs, Compress, CompressArgs, Place, RopeHeads,
+    RopeHeadsArgs, Rotation, SelectEntries, SelectEntriesArgs, SourceRows, SplitQKvNorm,
+    SplitQKvNormArgs,
 };
 use crate::linear::BlockScaled;
 
@@ -198,11 +199,11 @@ struct Indexer {
 
 /// One layer's attention on one rank: its share of the query heads, the whole key head.
 pub struct Attention {
-    wq_a: BlockScaled,
-    q_norm: RmsNorm,
+    /// `[q_lora_rank + head_dim, hidden]` E4M3: `wq_a`'s rows followed by `wkv`'s.
+    wq_kv: BlockScaled,
+    q_norm: Tensor,
     wq_b: BlockScaled,
-    wkv: BlockScaled,
-    kv_norm: RmsNorm,
+    kv_norm: Tensor,
     /// `[groups · o_lora_rank, heads · head_dim / groups]` E4M3, computed per group.
     wo_a: BlockScaled,
     wo_b: BlockScaled,
@@ -217,6 +218,8 @@ pub struct Attention {
     heads: usize,
     groups: usize,
     head_dim: usize,
+    q_lora_rank: usize,
+    eps: f32,
 }
 
 impl Attention {
@@ -282,12 +285,21 @@ impl Attention {
             false => None,
         };
 
+        let whole: Selection<'_> = &[];
+        let wq_kv_weight = Weights::concat(&[
+            (weights.at("wq_a").at("weight"), whole),
+            (weights.at("wkv").at("weight"), whole),
+        ])?;
+        let wq_kv_scale = Weights::concat(&[
+            (weights.at("wq_a").at("scale"), whole),
+            (weights.at("wkv").at("scale"), whole),
+        ])?;
+
         Ok(Self {
-            wq_a: BlockScaled::new(weights.at("wq_a"), Parallel::None)?,
-            q_norm: RmsNorm::new(weights.at("q_norm"), eps)?,
+            wq_kv: BlockScaled::from_parts(wq_kv_weight, Some(wq_kv_scale)),
+            q_norm: weights.at("q_norm").at("weight").tensor(Parallel::None)?,
             wq_b: BlockScaled::new(weights.at("wq_b"), column)?,
-            wkv: BlockScaled::new(weights.at("wkv"), Parallel::None)?,
-            kv_norm: RmsNorm::new(weights.at("kv_norm"), eps)?,
+            kv_norm: weights.at("kv_norm").at("weight").tensor(Parallel::None)?,
             wo_a: BlockScaled::new(weights.at("wo_a"), column)?,
             wo_b: BlockScaled::new(weights.at("wo_b"), row)?,
             sink: weights.at("attn_sink").tensor(column)?,
@@ -299,6 +311,8 @@ impl Attention {
             heads: config.num_attention_heads / parts,
             groups: config.o_groups / parts,
             head_dim: config.head_dim,
+            q_lora_rank: config.q_lora_rank,
+            eps,
         })
     }
 
@@ -317,10 +331,28 @@ impl Attention {
         let rotation = rope.of(self.rows.ratio > 0);
         let place = batch.place();
 
-        let qr = self.q_norm.forward(&self.wq_a.forward(x, DType::Bf16)?)?;
+        // Fused `wq_a` + `wkv` projection, then fused `q_norm` + quantize(`qr`) and `kv_norm` +
+        // RoPE + FP8 round (`keys`) in one kernel launch.
+        let q_kv = self.wq_kv.forward(x, DType::Bf16)?;
+        let mut qr_codes = Tensor::temporary(&[tokens, self.q_lora_rank], DType::Fp8);
+        let mut qr_scales = Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8);
+        let mut keys = Tensor::temporary(&[tokens, dim], DType::Bf16);
+        call::<SplitQKvNorm>(SplitQKvNormArgs {
+            q_kv: &q_kv,
+            q_norm: &self.q_norm,
+            kv_norm: &self.kv_norm,
+            positions: batch.positions,
+            rotation,
+            eps: self.eps,
+            qr_codes: &mut qr_codes,
+            qr_scales: &mut qr_scales,
+            keys: &mut keys,
+        })?;
+        drop(q_kv);
+
         let mut query = self
             .wq_b
-            .forward(&qr, DType::Bf16)?
+            .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
             .reshape(&[tokens, heads, dim])?;
         call::<RopeHeads>(RopeHeadsArgs {
             x: &mut query,
@@ -328,13 +360,6 @@ impl Attention {
             rotation,
             quantize: false,
             inverse: false,
-        })?;
-
-        let mut keys = self.kv_norm.forward(&self.wkv.forward(x, DType::Bf16)?)?;
-        call::<KeyPrepare>(KeyPrepareArgs {
-            kv: &mut keys,
-            positions: batch.positions,
-            rotation,
         })?;
 
         // The step's rows first: its window keys and a pooling source's projections; then the
@@ -371,9 +396,9 @@ impl Attention {
         drop(projections);
 
         if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
-            *selection = Some(indexer.select(&qr, x, batch, rotation, source)?);
+            *selection = Some(indexer.select(&qr_codes, &qr_scales, x, batch, rotation, source)?);
         }
-        drop(qr);
+        drop((qr_codes, qr_scales));
 
         let (list, source) = match (self.source, selection.as_ref()) {
             (Some(source), Some(list)) => (list, Some(source)),
@@ -418,7 +443,8 @@ impl Indexer {
     /// `[tokens, topk]` I32.
     fn select(
         &self,
-        qr: &Tensor,
+        qr_codes: &Tensor,
+        qr_scales: &Tensor,
         x: &Tensor,
         batch: &Lent<'_>,
         rotation: Rotation<'_>,
@@ -427,7 +453,7 @@ impl Indexer {
         let tokens = x.len();
         let mut query = self
             .wq_b
-            .forward(qr, DType::Bf16)?
+            .forward_quantized(qr_codes, qr_scales, 1, DType::Bf16)?
             .reshape(&[tokens, self.heads, self.dim])?;
         call::<RopeHeads>(RopeHeadsArgs {
             x: &mut query,

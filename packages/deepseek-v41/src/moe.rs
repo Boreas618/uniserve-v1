@@ -24,7 +24,7 @@ use crate::kernels::{
     AddRound, AddRoundArgs, Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownArgs,
     ExpertUp, ExpertUpArgs, Grouping, Route, RouteArgs, Swiglu, SwigluArgs,
 };
-use crate::linear::BlockScaled;
+use crate::linear::{BlockScaled, quantize};
 
 /// A layer's routed experts and its shared expert, on one rank.
 pub struct Experts {
@@ -114,14 +114,32 @@ impl Experts {
             ])?,
         );
 
-        // The shared expert's two first maps as one product.
+        // The shared expert is sharded across the tensor-parallel group (column-parallel up/gate,
+        // row-parallel down) so its partial sum adds locally to the routed partial before the
+        // single all-reduce per layer.
         let shared = weights.at("shared_experts");
-        let whole: Selection<'_> = &[];
-        let joined = |tensor: &str| {
-            Weights::concat(&[
-                (shared.at("w1").at(tensor), whole),
-                (shared.at("w3").at(tensor), whole),
-            ])
+        let parts = split.parts as usize;
+        if !intermediate.is_multiple_of(parts) || !(intermediate / 32).is_multiple_of(parts) {
+            return Err(Error::new(format!(
+                "shared expert intermediate {intermediate} over {parts} ranks"
+            )));
+        }
+        let shared_rows = split.range(intermediate);
+        let shared_scales = split.range(intermediate / 32);
+        let shared_w_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&shared_rows))];
+        let shared_s_sel: [(usize, &[Range<usize>]); 1] =
+            [(0, std::slice::from_ref(&shared_scales))];
+        let shared_up_weight = Weights::concat(&[
+            (shared.at("w1").at("weight"), shared_w_sel.as_slice()),
+            (shared.at("w3").at("weight"), shared_w_sel.as_slice()),
+        ])?;
+        let shared_up_scale = Weights::concat(&[
+            (shared.at("w1").at("scale"), shared_s_sel.as_slice()),
+            (shared.at("w3").at("scale"), shared_s_sel.as_slice()),
+        ])?;
+        let row = match parts {
+            1 => Parallel::None,
+            _ => Parallel::Row(split),
         };
 
         Ok(Self {
@@ -129,8 +147,8 @@ impl Experts {
             bias,
             up_gate,
             down,
-            shared_up_gate: BlockScaled::from_parts(joined("weight")?, Some(joined("scale")?)),
-            shared_down: BlockScaled::new(shared.at("w2"), Parallel::None)?,
+            shared_up_gate: BlockScaled::from_parts(shared_up_weight, Some(shared_up_scale)),
+            shared_down: BlockScaled::new(shared.at("w2"), row)?,
             held,
             top: config.num_experts_per_tok,
             scale: config.routed_scaling_factor,
@@ -154,6 +172,9 @@ impl Experts {
         })?;
         drop(logits);
 
+        // Quantize `x` once and share its E4M3 codes/scales between the routed and shared experts.
+        let (x_codes, x_scales) = quantize(x)?;
+
         // The routes to this rank's experts, grouped by expert in whole tiles.
         let grouping = Grouping::new(tokens * top, held);
         let mut aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
@@ -165,25 +186,29 @@ impl Experts {
         })?;
 
         let intermediate = self.down.0.width() * 2;
-        let mut h = Tensor::temporary(&[grouping.capacity, intermediate], DType::Bf16);
+        let mut h_codes = Tensor::temporary(&[grouping.capacity, intermediate], DType::Fp8);
+        let mut h_scales = Tensor::temporary(&[grouping.capacity, intermediate / 32], DType::U8);
         call::<ExpertUp>(ExpertUpArgs {
-            x,
+            codes: &x_codes,
+            scales: &x_scales,
             aligned: &aligned,
             routes: &routes,
             up_gate: &self.up_gate.0,
             scale: &self.up_gate.1,
             limit: self.limit,
-            out: &mut h,
+            h_codes: &mut h_codes,
+            h_scales: &mut h_scales,
         })?;
         let mut products = Tensor::temporary(&[tokens * top, x.width()], DType::Bf16);
         call::<ExpertDown>(ExpertDownArgs {
-            h: &h,
+            h_codes: &h_codes,
+            h_scales: &h_scales,
             aligned: &aligned,
             down: &self.down.0,
             scale: &self.down.1,
             out: &mut products,
         })?;
-        drop((h, aligned));
+        drop((h_codes, h_scales, aligned));
 
         let mut routed = Tensor::temporary(&[tokens, x.width()], DType::F32);
         call::<Combine>(CombineArgs {
@@ -194,24 +219,40 @@ impl Experts {
             out: &mut routed,
         })?;
         drop((products, routes));
-        if self.reduces {
-            collective::all_reduce(Axis::Tensor, &mut routed)?;
-        }
 
-        let shared = self.shared(x)?;
-        let mut out = x.like();
-        call::<AddRound>(AddRoundArgs {
-            sum: &routed,
-            x: &shared,
-            out: &mut out,
-        })?;
-        Ok(out)
+        // Add this rank's shared-expert partial locally to its routed partial in FP32, then
+        // reduce once across the tensor-parallel group in FP32 before rounding to BF16.
+        let shared = self.shared(&x_codes, &x_scales)?;
+        drop((x_codes, x_scales));
+        if self.reduces {
+            let mut total = Tensor::temporary(&x.shape(), DType::F32);
+            call::<AddRound>(AddRoundArgs {
+                sum: &routed,
+                x: &shared,
+                out: &mut total,
+            })?;
+            drop((routed, shared));
+            collective::all_reduce(Axis::Tensor, &mut total)?;
+            total.to_dtype(DType::Bf16)
+        } else {
+            let mut out = x.like();
+            call::<AddRound>(AddRoundArgs {
+                sum: &routed,
+                x: &shared,
+                out: &mut out,
+            })?;
+            drop((routed, shared));
+            Ok(out)
+        }
     }
 
-    /// The shared expert over `x`: `w2(silu(min(w1 x, limit)) · clamp(w3 x, ±limit))`, BF16.
-    fn shared(&self, x: &Tensor) -> Result<Tensor> {
-        let up_gate = self.shared_up_gate.forward(x, DType::Bf16)?;
-        let mut h = Tensor::temporary(&[x.len(), up_gate.width() / 2], DType::Bf16);
+    /// This rank's share of the shared expert over pre-quantized `x`:
+    /// `w2_local(silu(min(w1_local x, limit)) · clamp(w3_local x, ±limit))`, FP32.
+    fn shared(&self, x_codes: &Tensor, x_scales: &Tensor) -> Result<Tensor> {
+        let up_gate = self
+            .shared_up_gate
+            .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
+        let mut h = Tensor::temporary(&[x_codes.len(), up_gate.width() / 2], DType::Bf16);
 
         call::<Swiglu>(SwigluArgs {
             x: &up_gate,
@@ -219,6 +260,6 @@ impl Experts {
             out: &mut h,
         })?;
         drop(up_gate);
-        self.shared_down.forward(&h, DType::Bf16)
+        self.shared_down.local(&h, 1, DType::F32)
     }
 }

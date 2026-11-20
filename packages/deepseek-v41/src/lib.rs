@@ -14,9 +14,9 @@
 //! few source layers write and the layers after them share; a learned sink joins each softmax.
 //! Each block's feed-forward part is 384 routed experts in FP4, top 6 by `sqrt(softplus)`
 //! scores, and one shared expert; two blocks first add an n-gram lookup to their streams. A
-//! request keeps every layer's attention state in one overwritten context (`attention`), and
-//! the base's paged keys of one marking call in an appended one (`model`). The vision tower and
-//! the DSpark drafter of the checkpoint are not part of the text model.
+//! request keeps every layer's attention state in the base's paged appended context (`model`,
+//! `attention`), one row per position, so prefix sharing and the host tier apply automatically.
+//! The vision tower and the DSpark drafter of the checkpoint are not part of the text model.
 
 pub mod attention;
 pub mod config;
