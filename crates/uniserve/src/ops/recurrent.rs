@@ -6,8 +6,8 @@
 //! rule's matrices), lends each request's state to the step that continues it, and keeps its
 //! snapshots at block boundaries.
 
-use crate::compute::Arg;
-use crate::ops::Op;
+use super::core::Op;
+use crate::ops::device::Arg;
 use crate::tensor::Tensor;
 
 /// The depthwise causal convolution of `x`, `[tokens, channels]`, each request continuing from
@@ -51,10 +51,10 @@ impl Op for CausalConv1d {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<CausalConv1dArgs<'a>> {
         let [x, weight, silu, dilation, past, present, layer, out] =
-            crate::ops::listed(Self::NAME, arguments)?;
+            super::core::listed(Self::NAME, arguments)?;
         Ok(CausalConv1dArgs {
             x: x.read()?,
             weight: weight.read()?,
@@ -151,7 +151,7 @@ impl Op for GatedDeltaRule {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<GatedDeltaRuleArgs<'a>> {
         let [
             query,
@@ -166,7 +166,7 @@ impl Op for GatedDeltaRule {
             present,
             layer,
             out,
-        ] = crate::ops::listed(Self::NAME, arguments)?;
+        ] = super::core::listed(Self::NAME, arguments)?;
         Ok(GatedDeltaRuleArgs {
             query: query.read()?,
             key: key.read()?,

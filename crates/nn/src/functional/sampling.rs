@@ -44,10 +44,10 @@ use ops::sampler::{
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K, TOP_P};
 use tensor::{D, DType, Device, Tensor};
 
-use super::nvfp4::integer;
-use super::{ACCUMULATE, Fused, as_rows, compute, like_rows};
 use crate::capability::NO_SLOT;
 use crate::error::{Error, Result};
+use crate::functional::common::{ACCUMULATE, Fused, as_rows, compute, like_rows};
+use crate::functional::nvfp4::integer;
 
 /// The offset of the min-p threshold among a row's parameters. `proto::module::sampler` names
 /// the first three offsets and states this one and the three below by position.
@@ -71,13 +71,13 @@ const MAX_ORDERED: usize = 1 << 21;
 
 /// The kernel argument of `indices`, a `U32` index tensor, read as the `I32` the sampling
 /// kernels are compiled for: the same elements, bit for bit, with [`NO_SLOT`] as `-1`.
-pub(super) fn signed(indices: &Tensor) -> Result<Operand> {
+pub(crate) fn signed(indices: &Tensor) -> Result<Operand> {
     Ok(ops::operand(&indices.view(INDEX)?)?)
 }
 
 /// Checks that `x`, the tensor `name`, holds `dtype` elements in `shape`, where `None` is an
 /// extent the caller does not fix.
-pub(super) fn require(
+pub(crate) fn require(
     owner: &'static str,
     name: &str,
     x: &Tensor,
@@ -769,7 +769,7 @@ fn draw_from(row: &[f32], top_k: f32, top_p: f32, min_p: f32, draw: f32) -> Opti
 pub fn softmax(x: &Tensor) -> Result<Tensor> {
     const OWNER: &str = SoftmaxCall::OWNER;
 
-    super::columns(OWNER, x)?;
+    crate::functional::common::columns(OWNER, x)?;
 
     compute(SoftmaxCall { x })
 }

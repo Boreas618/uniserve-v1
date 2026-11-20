@@ -109,26 +109,26 @@ pub struct RotaryFactorsArgs<'a> {
     pub sin: &'a mut crate::tensor::Tensor,
 }
 
-impl crate::ops::Op for RotaryFactors {
+impl super::core::Op for RotaryFactors {
     const NAME: &'static str = "rotary_factors";
     type Args<'a> = RotaryFactorsArgs<'a>;
 
-    fn arguments<'a>(arguments: &'a mut RotaryFactorsArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
+    fn arguments<'a>(arguments: &'a mut RotaryFactorsArgs<'_>) -> Vec<crate::ops::device::Arg<'a>> {
         vec![
-            crate::compute::Arg::Read(arguments.positions),
-            crate::compute::Arg::Read(arguments.inv_freq),
-            crate::compute::Arg::Text(arguments.sections),
-            crate::compute::Arg::Integer(arguments.interleaved),
-            crate::compute::Arg::Output(arguments.cos),
-            crate::compute::Arg::Output(arguments.sin),
+            crate::ops::device::Arg::Read(arguments.positions),
+            crate::ops::device::Arg::Read(arguments.inv_freq),
+            crate::ops::device::Arg::Text(arguments.sections),
+            crate::ops::device::Arg::Integer(arguments.interleaved),
+            crate::ops::device::Arg::Output(arguments.cos),
+            crate::ops::device::Arg::Output(arguments.sin),
         ]
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<RotaryFactorsArgs<'a>> {
         let [positions, inv_freq, sections, interleaved, cos, sin] =
-            crate::ops::listed(Self::NAME, arguments)?;
+            super::core::listed(Self::NAME, arguments)?;
         Ok(RotaryFactorsArgs {
             positions: positions.read()?,
             inv_freq: inv_freq.read()?,
@@ -364,23 +364,23 @@ pub struct StitchTilesArgs<'a> {
     pub out: &'a mut crate::tensor::Tensor,
 }
 
-impl crate::ops::Op for StitchTiles {
+impl super::core::Op for StitchTiles {
     const NAME: &'static str = "stitch_tiles";
     type Args<'a> = StitchTilesArgs<'a>;
 
-    fn arguments<'a>(arguments: &'a mut StitchTilesArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
+    fn arguments<'a>(arguments: &'a mut StitchTilesArgs<'_>) -> Vec<crate::ops::device::Arg<'a>> {
         vec![
-            crate::compute::Arg::Read(arguments.rasters),
-            crate::compute::Arg::Text(arguments.rows),
-            crate::compute::Arg::Text(arguments.columns),
-            crate::compute::Arg::Output(arguments.out),
+            crate::ops::device::Arg::Read(arguments.rasters),
+            crate::ops::device::Arg::Text(arguments.rows),
+            crate::ops::device::Arg::Text(arguments.columns),
+            crate::ops::device::Arg::Output(arguments.out),
         ]
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<StitchTilesArgs<'a>> {
-        let [rasters, rows, columns, out] = crate::ops::listed(Self::NAME, arguments)?;
+        let [rasters, rows, columns, out] = super::core::listed(Self::NAME, arguments)?;
         Ok(StitchTilesArgs {
             rasters: rasters.read()?,
             rows: rows.text()?,
@@ -499,12 +499,12 @@ pub struct Conv3dArgs<'a> {
     pub out: &'a mut crate::tensor::Tensor,
 }
 
-impl crate::ops::Op for Conv3d {
+impl super::core::Op for Conv3d {
     const NAME: &'static str = "conv3d";
     type Args<'a> = Conv3dArgs<'a>;
 
-    fn arguments<'a>(arguments: &'a mut Conv3dArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
-        use crate::compute::Arg;
+    fn arguments<'a>(arguments: &'a mut Conv3dArgs<'_>) -> Vec<crate::ops::device::Arg<'a>> {
+        use crate::ops::device::Arg;
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
@@ -517,10 +517,10 @@ impl crate::ops::Op for Conv3d {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<Conv3dArgs<'a>> {
         let [x, weight, bias, config, groups, precision, out] =
-            crate::ops::listed(Self::NAME, arguments)?;
+            super::core::listed(Self::NAME, arguments)?;
         Ok(Conv3dArgs {
             x: x.read()?,
             weight: weight.read()?,
@@ -549,12 +549,12 @@ pub struct CausalPadArgs<'a> {
     pub out: &'a mut crate::tensor::Tensor,
 }
 
-impl crate::ops::Op for CausalPad {
+impl super::core::Op for CausalPad {
     const NAME: &'static str = "causal_pad";
     type Args<'a> = CausalPadArgs<'a>;
 
-    fn arguments<'a>(arguments: &'a mut CausalPadArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
-        use crate::compute::Arg;
+    fn arguments<'a>(arguments: &'a mut CausalPadArgs<'_>) -> Vec<crate::ops::device::Arg<'a>> {
+        use crate::ops::device::Arg;
         vec![
             Arg::Read(arguments.x),
             Arg::Text(arguments.spatial),
@@ -565,9 +565,9 @@ impl crate::ops::Op for CausalPad {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<CausalPadArgs<'a>> {
-        let [x, spatial, front, padding, out] = crate::ops::listed(Self::NAME, arguments)?;
+        let [x, spatial, front, padding, out] = super::core::listed(Self::NAME, arguments)?;
         Ok(CausalPadArgs {
             x: x.read()?,
             spatial: spatial.text()?,
@@ -597,12 +597,12 @@ pub struct FrameNormPadArgs<'a> {
     pub out: &'a mut crate::tensor::Tensor,
 }
 
-impl crate::ops::Op for FrameNormPad {
+impl super::core::Op for FrameNormPad {
     const NAME: &'static str = "frame_norm_pad";
     type Args<'a> = FrameNormPadArgs<'a>;
 
-    fn arguments<'a>(arguments: &'a mut FrameNormPadArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
-        use crate::compute::Arg;
+    fn arguments<'a>(arguments: &'a mut FrameNormPadArgs<'_>) -> Vec<crate::ops::device::Arg<'a>> {
+        use crate::ops::device::Arg;
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
@@ -617,10 +617,10 @@ impl crate::ops::Op for FrameNormPad {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<FrameNormPadArgs<'a>> {
         let [x, weight, bias, groups, eps, spatial, front, padding, out] =
-            crate::ops::listed(Self::NAME, arguments)?;
+            super::core::listed(Self::NAME, arguments)?;
         Ok(FrameNormPadArgs {
             x: x.read()?,
             weight: weight.read()?,

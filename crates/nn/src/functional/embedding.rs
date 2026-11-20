@@ -9,9 +9,9 @@
 use ops::embedding::{Args, Embedding};
 use tensor::{Device, Tensor};
 
-use super::{Fused, columns, compute};
 use crate::collective::Split;
 use crate::error::{Error, Result};
+use crate::functional::common::{Fused, columns, compute};
 
 /// The rows of a `vocabulary`-row table `split`'s rank holds, as `(first id, rows)`.
 ///

@@ -18,8 +18,8 @@
 //! base reads the block's expert order, writes each route as its slot, and counts the routes of
 //! the block's live tokens into its expert load, by the block's name.
 
-use crate::compute::Arg;
-use crate::ops::Op;
+use super::core::Op;
+use crate::ops::device::Arg;
 use crate::tensor::Tensor;
 
 /// Each token's `top` experts and their weights: the softmax of its router scores over the
@@ -57,10 +57,10 @@ impl Op for TopkSoftmax {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<TopkSoftmaxArgs<'a>> {
         let [scores, top, renormalize, block, ids, weights] =
-            crate::ops::listed(Self::NAME, arguments)?;
+            super::core::listed(Self::NAME, arguments)?;
         Ok(TopkSoftmaxArgs {
             scores: scores.read()?,
             top: top.integer()?,
@@ -108,9 +108,10 @@ impl Op for MoeSort {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<MoeSortArgs<'a>> {
-        let [ids, weights, experts, first, held, maps] = crate::ops::listed(Self::NAME, arguments)?;
+        let [ids, weights, experts, first, held, maps] =
+            super::core::listed(Self::NAME, arguments)?;
         Ok(MoeSortArgs {
             ids: ids.read()?,
             weights: weights.read()?,
@@ -161,10 +162,10 @@ impl Op for GatherGemm {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<GatherGemmArgs<'a>> {
         let [hidden, up_gate, ids, maps, activation, out] =
-            crate::ops::listed(Self::NAME, arguments)?;
+            super::core::listed(Self::NAME, arguments)?;
         Ok(GatherGemmArgs {
             hidden: hidden.read()?,
             up_gate: up_gate.read()?,
@@ -210,9 +211,9 @@ impl Op for RouteGemm {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<RouteGemmArgs<'a>> {
-        let [gated, down, ids, maps, out] = crate::ops::listed(Self::NAME, arguments)?;
+        let [gated, down, ids, maps, out] = super::core::listed(Self::NAME, arguments)?;
         Ok(RouteGemmArgs {
             gated: gated.read()?,
             down: down.read()?,
@@ -251,9 +252,9 @@ impl Op for MoeUnpermute {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<MoeUnpermuteArgs<'a>> {
-        let [products, maps, weights, out] = crate::ops::listed(Self::NAME, arguments)?;
+        let [products, maps, weights, out] = super::core::listed(Self::NAME, arguments)?;
         Ok(MoeUnpermuteArgs {
             products: products.read()?,
             maps: maps.read()?,
@@ -307,7 +308,7 @@ impl Op for ExpertExchange {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<ExpertExchangeArgs<'a>> {
         let [
             hidden,
@@ -318,7 +319,7 @@ impl Op for ExpertExchange {
             experts,
             activation,
             out,
-        ] = crate::ops::listed(Self::NAME, arguments)?;
+        ] = super::core::listed(Self::NAME, arguments)?;
         Ok(ExpertExchangeArgs {
             hidden: hidden.read()?,
             ids: ids.read()?,
@@ -358,9 +359,9 @@ impl Op for SigmoidGatedAdd {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<SigmoidGatedAddArgs<'a>> {
-        let [update, gate, target] = crate::ops::listed(Self::NAME, arguments)?;
+        let [update, gate, target] = super::core::listed(Self::NAME, arguments)?;
         Ok(SigmoidGatedAddArgs {
             update: update.read()?,
             gate: gate.read()?,

@@ -66,22 +66,20 @@
 //! | [`causal_lm`] | What causal language model families share: how a checkpoint opens and loads, and the routed experts of their decoder layers |
 //! | [`collective`], [`profiler`] | The model-facing forms of the device side's collectives and profiler ranges |
 
-pub mod adapter;
 pub mod capability;
 pub mod causal_lm;
-pub mod checkpoint;
 pub mod collective;
 pub mod config;
 pub mod diffusion;
 pub mod error;
 pub mod family;
 pub mod functional;
+mod load;
 pub mod modules;
 pub mod profiler;
-pub mod quantization;
 pub mod vae;
-pub mod var_builder;
-pub mod weights;
+
+pub use load::{adapter, checkpoint, quantization, var_builder, weights};
 
 pub use adapter::{Adapter, Fusion};
 pub use capability::{

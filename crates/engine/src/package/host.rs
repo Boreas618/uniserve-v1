@@ -919,7 +919,7 @@ impl TensorHost {
                 ),
                 false => (None, None),
             };
-            let names = loader.representation().names();
+            let names = loader.names();
             let stack = |name: &str, projections: &[&str], share| {
                 loader
                     .weight_only_stack(name, list, projections, window, scheme, names, share)
@@ -935,7 +935,7 @@ impl TensorHost {
         }
 
         if packed {
-            let representation = loader.representation().names();
+            let representation = loader.names();
             let count = u64::from(columns.end - columns.start);
             let padded = u64::from(packed_width(columns.end - columns.start));
             // A packed block holds whole block scales of sixteen, and the exchange's launch

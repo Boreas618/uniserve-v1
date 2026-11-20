@@ -1,10 +1,14 @@
 //! A request, as packages see it: a read-only view of the record the base holds.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::base::{self, RequestField};
-use crate::schedule::GroupId;
 use crate::time::Instant;
+
+/// A group: one data-parallel copy of the model's ranks.
+pub type GroupId = usize;
 
 /// What a handler asks of the base for an HTTP request: a new request to compute, or an
 /// operation on the record of a background request.
@@ -22,6 +26,50 @@ pub enum Action {
     Cancel(String),
     /// A background request's media.
     Content(String),
+}
+
+/// What a request computes next: a function of the model and the tokens that wait for it. How
+/// many of them a step computes is the schedule's decision.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Call {
+    function: Cow<'static, str>,
+    tokens: u32,
+}
+
+impl Call {
+    /// `tokens` tokens waiting for the model's function `function`.
+    pub fn new(function: &'static str, tokens: u32) -> Self {
+        Self {
+            function: Cow::Borrowed(function),
+            tokens,
+        }
+    }
+
+    /// `tokens` tokens waiting for the function named `function`, a name the base read.
+    pub fn named(function: String, tokens: u32) -> Self {
+        Self {
+            function: Cow::Owned(function),
+            tokens,
+        }
+    }
+
+    /// The same tokens for another function of the model.
+    pub fn function(&self, function: &'static str) -> Self {
+        Self {
+            function: Cow::Borrowed(function),
+            tokens: self.tokens,
+        }
+    }
+
+    /// The function the call names.
+    pub fn name(&self) -> &str {
+        &self.function
+    }
+
+    /// The tokens that wait.
+    pub fn tokens(&self) -> u32 {
+        self.tokens
+    }
 }
 
 /// The identifier of a request.
@@ -164,37 +212,37 @@ impl Request {
 
     /// The priority the client stated; lower is served first.
     pub fn priority(&self) -> i32 {
-        base::request_field(self, RequestField::Priority) as i64 as i32
+        base::request_field(self.id.0, RequestField::Priority) as i64 as i32
     }
 
     /// When the request arrived.
     pub fn arrived_at(&self) -> Instant {
-        base::instant(base::request_field(self, RequestField::ArrivedAt))
+        Instant::from_nanos(base::request_field(self.id.0, RequestField::ArrivedAt))
     }
 
     /// When the request last emitted output, or when it arrived if it has emitted none.
     pub fn emitted_at(&self) -> Instant {
-        base::instant(base::request_field(self, RequestField::EmittedAt))
+        Instant::from_nanos(base::request_field(self.id.0, RequestField::EmittedAt))
     }
 
     /// The tokens the request has generated.
     pub fn generated(&self) -> u32 {
-        base::request_field(self, RequestField::Generated) as u32
+        base::request_field(self.id.0, RequestField::Generated) as u32
     }
 
     /// The tokens of the request's prompt.
     pub fn prompt(&self) -> u32 {
-        base::request_field(self, RequestField::Prompt) as u32
+        base::request_field(self.id.0, RequestField::Prompt) as u32
     }
 
     /// When the request was admitted, its first step computed; when it arrived if it waits.
     pub fn admitted_at(&self) -> Instant {
-        base::instant(base::request_field(self, RequestField::AdmittedAt))
+        Instant::from_nanos(base::request_field(self.id.0, RequestField::AdmittedAt))
     }
 
     /// The tokens waiting to be computed by the function `Model::next` named for the request.
     pub fn pending(&self) -> u32 {
-        base::request_field(self, RequestField::Pending) as u32
+        base::request_field(self.id.0, RequestField::Pending) as u32
     }
 
     /// The group that holds the request's private contexts; `None` for a waiting request.
@@ -208,7 +256,7 @@ impl Request {
     pub fn extra(&self, name: &str) -> Option<String> {
         match self.extras.iter().find(|(field, _)| field == name) {
             Some((_, value)) => Some(value.clone()),
-            None if self.extras.is_empty() => base::request_extra(self, name),
+            None if self.extras.is_empty() => base::request_extra(self.id.0, name),
             None => None,
         }
     }
@@ -216,6 +264,6 @@ impl Request {
     /// The output named `name` of the request's last step, as the model's function stated it
     /// with [`Outputs::with`](crate::model::Outputs::with); empty when the step stated none.
     pub fn output(&self, name: &str) -> Vec<f32> {
-        base::request_output(self, name)
+        base::request_output(self.id.0, name)
     }
 }

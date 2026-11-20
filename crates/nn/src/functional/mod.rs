@@ -46,44 +46,33 @@
 //! an operator states the same key.
 
 mod activation;
-mod activation1d;
 mod attention;
-mod commit;
-mod conv;
+pub(crate) mod common;
 mod embedding;
-mod frame;
-mod indexed;
 mod linear;
 mod logits;
 mod moe;
-mod noise;
 mod norm;
 mod nvfp4;
-mod pool;
-mod recurrent;
-mod residual_norm;
-mod rotary;
-mod rows;
 mod sampling;
-mod sparse;
-mod vsa;
-
-use tensor::{DType, Device, Shape, Tensor};
-
-use crate::error::{Error, Result};
+mod sequence;
+mod state;
 
 pub use activation::{
-    Activation, Rounding, act_and_mul, gelu, gelu_tanh, silu, snake, swiglu, value_first_swiglu,
+    Activation, Rounding, act_and_mul, activation1d, gelu, gelu_tanh, silu, snake, swiglu,
+    value_first_swiglu,
 };
-pub use activation1d::activation1d;
-pub use attention::{
+pub use attention::dense::{
     dense_attention, dense_attention_varlen, kv_write_, paged_attention, zero_arrival_counters_,
 };
-pub use commit::slot_commit_;
-pub use conv::{Padding, ProductPrecision, causal_pad, conv_transpose1d, conv1d, conv3d};
+pub use attention::indexed::{index_scores, indexed_attention};
+pub use attention::rotary::{grid_positions, qk_norm_rope, qk_norm_rope_, rotary, rotary_factors};
+pub use attention::sparse::sparse_attention;
+pub use attention::vsa::{
+    VSA_BLOCK_ROWS, vsa_add_gated_tiles_, vsa_compose_gated_rows, vsa_compress_pooled,
+    vsa_prepare_tiles_, vsa_scores, vsa_select_tiles, vsa_zero_padding_,
+};
 pub use embedding::{embedding, vocabulary_shard};
-pub use frame::frame_norm_pad;
-pub use indexed::{index_scores, indexed_attention};
 pub use linear::{WeightOrder, dynamic_scales, linear, linear_dequant, linear_fp8, linear_nvfp4};
 pub use logits::{LOGITS, vocab_unpad};
 pub use moe::{
@@ -93,127 +82,19 @@ pub use moe::{
     moe_unpermute, route_dequant_gemm, route_gemm, route_gemm_nvfp4, sigmoid_gated_add_,
     topk_softmax,
 };
-pub use noise::{philox_normal, philox_normal_like, philox_normal_rows};
-pub use norm::{add_rms_norm, gated_rms_norm, layer_norm, rms_norm};
-pub use nvfp4::nvfp4_quantize;
-pub use pool::adaptive_avg_pool2d;
-pub use recurrent::{StateAxes, causal_conv1d, gated_delta_rule};
-pub use residual_norm::{
-    modulated_rms_norm, modulated_rms_norm_, scaled_residual_layer_norm, scaled_residual_rms_norm_,
+pub use norm::{
+    add_rms_norm, gated_rms_norm, layer_norm, modulated_rms_norm, modulated_rms_norm_, rms_norm,
+    scaled_residual_layer_norm, scaled_residual_rms_norm_,
 };
-pub use rotary::{grid_positions, qk_norm_rope, qk_norm_rope_, rotary, rotary_factors};
-pub use rows::place_rows_;
+pub use nvfp4::nvfp4_quantize;
 pub use sampling::{
     argmax, log_softmax, logits_shape, logprob_gather, sampling_from_logits, softmax, top_k,
     top_logprobs,
 };
-pub use sparse::sparse_attention;
-pub use vsa::{
-    VSA_BLOCK_ROWS, vsa_add_gated_tiles_, vsa_compose_gated_rows, vsa_compress_pooled,
-    vsa_prepare_tiles_, vsa_scores, vsa_select_tiles, vsa_zero_padding_,
-};
-
-/// The accumulation element type of every floating-point operator here.
-pub(crate) const ACCUMULATE: DType = DType::F32;
-
-/// One checked call of a fused operator, with its implementation on each kind of device.
-///
-/// A function checks its arguments once, then states the call as a value of a type implementing
-/// this trait and hands it to [`compute`]. Both implementations keep the function's specification: the
-/// same output shapes and element types, and the same rounding points.
-pub(crate) trait Fused {
-    /// What the call returns.
-    type Output;
-
-    /// The device the call's tensors are on.
-    fn device(&self) -> &Device;
-
-    /// The call on CPU tensors: the operator's formula in the tensor library's operations.
-    fn cpu(self) -> Result<Self::Output>;
-
-    /// The call on tensors of the device backend: the operator's launches over outputs from the
-    /// context's allocator.
-    fn launch(self) -> Result<Self::Output>;
-}
-
-/// Computes `call` by the implementation of its tensors' device: the one place a fused operator's
-/// implementation is chosen.
-pub(crate) fn compute<F: Fused>(call: F) -> Result<F::Output> {
-    match call.device() {
-        Device::Cpu => call.cpu(),
-        Device::Backend(_) => call.launch(),
-    }
-}
-
-/// The width of `x`'s rows, its last extent, as a kernel's key states it.
-pub(crate) fn columns(owner: &'static str, x: &Tensor) -> Result<u32> {
-    let Some(last) = x.dims().last() else {
-        return Err(Error::shape(
-            owner,
-            "a scalar has no rows to compute on".to_owned(),
-        ));
-    };
-
-    u32::try_from(*last)
-        .ok()
-        .filter(|columns| *columns > 0)
-        .ok_or_else(|| Error::shape(owner, format!("rows of {last} elements")))
-}
-
-/// `x` as its rows, `[rows, columns]`: itself when it has two axes, and a view of the same
-/// elements otherwise (a copy when `x` is a strided view that has no such view).
-pub(crate) fn as_rows(owner: &'static str, x: &Tensor) -> Result<Tensor> {
-    let width = columns(owner, x)? as usize;
-
-    if x.rank() == 2 {
-        Ok(x.clone())
-    } else {
-        Ok(x.reshape((x.elem_count() / width, width))?)
-    }
-}
-
-/// `rows`, `[rows, width]`, under the leading axes of `like`: the shape a row-wise function
-/// returns for an input of `like`'s shape.
-pub(crate) fn like_rows(rows: Tensor, like: &Tensor) -> Result<Tensor> {
-    if like.rank() == 2 {
-        return Ok(rows);
-    }
-
-    let width = rows.dims().last().copied().unwrap_or(0);
-    let mut dims = like.dims().to_vec();
-    if let Some(last) = dims.last_mut() {
-        *last = width;
-    }
-    Ok(rows.reshape(Shape::from(dims))?)
-}
-
-/// Checks that `vector`, the per-channel parameter `name`, is one vector of `width` elements.
-pub(crate) fn vector(owner: &'static str, name: &str, vector: &Tensor, width: u32) -> Result<()> {
-    if vector.dims() != [width as usize] {
-        return Err(Error::shape(
-            owner,
-            format!(
-                "the {name} is {:?}, and rows of {width} elements take one vector of {width}",
-                vector.dims()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Checks that `other`, the tensor `name`, has the shape and element type of `x`.
-pub(crate) fn same_rows(owner: &'static str, name: &str, other: &Tensor, x: &Tensor) -> Result<()> {
-    if other.dims() != x.dims() || other.dtype() != x.dtype() {
-        return Err(Error::shape(
-            owner,
-            format!(
-                "the {name} is {} {:?} against rows of {} {:?}",
-                ops::abi::name(other.dtype()),
-                other.dims(),
-                ops::abi::name(x.dtype()),
-                x.dims()
-            ),
-        ));
-    }
-    Ok(())
-}
+pub use sequence::conv::{Padding, ProductPrecision, causal_pad, conv_transpose1d, conv1d, conv3d};
+pub use sequence::frame::frame_norm_pad;
+pub use sequence::noise::{philox_normal, philox_normal_like, philox_normal_rows};
+pub use sequence::pool::adaptive_avg_pool2d;
+pub use sequence::recurrent::{StateAxes, causal_conv1d, gated_delta_rule};
+pub use state::commit::slot_commit_;
+pub use state::rows::place_rows_;

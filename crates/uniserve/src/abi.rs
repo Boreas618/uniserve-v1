@@ -33,11 +33,9 @@
 //!   to the typed arguments in the module's memory (which a kernel registered in the module
 //!   reads), and the arguments as a list of [`ArgEntry`] (which a kernel of the base reads).
 
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-
-use crate::tensor::DType;
 use crate::{Error, Result};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 /// The module the base's functions are imported from.
 pub const IMPORTS: &str = "uniserve";
@@ -152,6 +150,50 @@ pub struct ArgEntry {
 
 /// The bytes of one [`ArgEntry`].
 pub const ARG_ENTRY: usize = 16;
+
+/// One part of a read of a checkpoint's tensors ([`crate::base::checkpoint_select`]): the
+/// tensor's name, and along each axis the selection lists, its runs `(start, length)` in their
+/// order.
+pub type Part = (String, Vec<(u32, Vec<(u64, u64)>)>);
+
+/// The element type of a tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DType {
+    Bf16,
+    F16,
+    F32,
+    Fp8,
+    I32,
+    I64,
+    U32,
+    U8,
+}
+
+impl DType {
+    /// The bytes of one element.
+    pub fn size(self) -> usize {
+        match self {
+            Self::Fp8 | Self::U8 => 1,
+            Self::Bf16 | Self::F16 => 2,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::I64 => 8,
+        }
+    }
+
+    /// The type's name as a key path writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+            Self::Fp8 => "fp8",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::U32 => "u32",
+            Self::U8 => "u8",
+        }
+    }
+}
 
 /// The code of an element type at the boundary.
 pub fn dtype_code(dtype: DType) -> u32 {

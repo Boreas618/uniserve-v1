@@ -1,0 +1,807 @@
+//! Safetensors checkpoints: shard sets, pipeline composition, and adapter attachment.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use tensor::DType;
+
+use super::adapter::{Adapter, Fusion};
+use super::shards::Shards;
+pub use super::shards::{
+    CheckpointFile, FileIdentity, Library, Snapshot, Source, Sources, TensorLocation,
+};
+use crate::error::{Error, Result};
+
+/// A pipeline's index, as diffusers writes it: the pipeline's class and each component's
+/// library, class and directory.
+///
+/// A component is a key whose value is `[library, class]` or `[library, class, options]`; its
+/// directory is the options' `subfolder` when stated and the key otherwise. A key beginning with
+/// `_` is the index's own metadata, a key of another value an attribute of the pipeline's
+/// configuration, and a component declared `[null, null]` is declared absent.
+///
+/// The index states each component's layout, not which directory holds it: a modular index's
+/// `pretrained_model_name_or_path` is its exporter's free text, and the released exports name the
+/// base release there for components they hold themselves. Which source holds each component is
+/// the model family's statement, read from the pipeline's manifests ([`Checkpoint::compose`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineIndex {
+    /// The file the index was read from, which refusals name.
+    path: PathBuf,
+    /// The pipeline class it declares (`_class_name`).
+    class: String,
+    /// Each component it declares, by name.
+    components: BTreeMap<String, Component>,
+}
+
+/// One component a pipeline index declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Component {
+    /// The library that names its files (`transformers`, `diffusers`).
+    library: String,
+    /// Its directory below the pipeline's root.
+    directory: String,
+}
+
+impl PipelineIndex {
+    /// The index of the pipeline at `source`, read from `file`, the root file its family
+    /// declares its checkpoints name their class in ([`processing::RootFile`]); no other file
+    /// is read in its place.
+    ///
+    /// # Errors
+    ///
+    /// When the directory publishes no such index, or the index is not one.
+    pub fn read(source: &Source, file: processing::RootFile) -> Result<Self> {
+        let name = file.name();
+        match source.sidecar(name)? {
+            Some(value) => Self::parse(&source.directory().join(name), &value),
+            None => Err(Error::Checkpoint {
+                path: source.directory().to_path_buf(),
+                problem: format!("declares no pipeline: it publishes no {name}"),
+            }),
+        }
+    }
+
+    /// The index `value`, read from the file `path`.
+    ///
+    /// # Errors
+    ///
+    /// When `value` is not an object, states no `_class_name`, or declares a component that is
+    /// not `[library, class, options?]`.
+    pub fn parse(path: &Path, value: &serde_json::Value) -> Result<Self> {
+        let refuse = |problem: String| Error::Checkpoint {
+            path: path.to_path_buf(),
+            problem,
+        };
+        let object = value
+            .as_object()
+            .ok_or_else(|| refuse("a pipeline index is a JSON object".to_owned()))?;
+        let class = object
+            .get("_class_name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| refuse("states no pipeline class `_class_name`".to_owned()))?
+            .to_owned();
+
+        let mut components = BTreeMap::new();
+        for (name, declared) in object.iter().filter(|(name, _)| !name.starts_with('_')) {
+            // A key whose value is not an array is an attribute of the pipeline's own
+            // configuration (`force_zeros_for_empty_prompt`), not a component.
+            let Some(parts) = declared.as_array() else {
+                continue;
+            };
+            let malformed = || {
+                refuse(format!(
+                    "declares `{name}` as {declared}, not [library, class, options?]"
+                ))
+            };
+            let (library, class) = match parts.as_slice() {
+                [library, class] | [library, class, _] => (library, class),
+                _ => return Err(malformed()),
+            };
+            if library.is_null() && class.is_null() {
+                continue;
+            }
+            let library = library.as_str().ok_or_else(malformed)?.to_owned();
+            class.as_str().ok_or_else(malformed)?;
+
+            let directory = match parts.get(2).and_then(|options| options.get("subfolder")) {
+                None | Some(serde_json::Value::Null) => name.clone(),
+                Some(subfolder) => subfolder.as_str().ok_or_else(malformed)?.to_owned(),
+            };
+            components.insert(name.clone(), Component { library, directory });
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            class,
+            components,
+        })
+    }
+
+    /// The pipeline class the index declares.
+    pub fn class(&self) -> &str {
+        &self.class
+    }
+
+    /// Whether the index declares the component `name`.
+    pub fn declares(&self, name: &str) -> bool {
+        self.components.contains_key(name)
+    }
+
+    /// The directory below `source` that the component `name` lies in, whether or not `source`
+    /// holds it.
+    ///
+    /// # Errors
+    ///
+    /// When the index does not declare the component.
+    pub fn place(&self, name: &str, source: &Source) -> Result<Source> {
+        Ok(source.join(&self.component(name)?.directory))
+    }
+
+    /// The component `name`'s directory under `source`, which holds only configuration.
+    ///
+    /// # Errors
+    ///
+    /// When the index does not declare the component, or `source` does not hold its directory.
+    pub fn directory(&self, name: &str, source: &Source) -> Result<Source> {
+        let directory = self.place(name, source)?;
+        if !directory.directory().is_dir() {
+            return Err(Error::Checkpoint {
+                path: directory.directory().to_path_buf(),
+                problem: format!(
+                    "is the directory {} declares for `{name}`, and it is not here",
+                    self.path.display()
+                ),
+            });
+        }
+        Ok(directory)
+    }
+
+    /// The component `name`'s shard set under `source`, read by the names its library declares.
+    ///
+    /// # Errors
+    ///
+    /// When the index does not declare the component, declares it with a library whose shard set
+    /// this loader does not read, or its directory under `source` declares no shard set.
+    pub fn stage(&self, name: &str, source: &Source) -> Result<Checkpoint> {
+        let component = self.component(name)?;
+        let library = Library::named(&component.library).ok_or_else(|| Error::Checkpoint {
+            path: self.path.clone(),
+            problem: format!(
+                "declares `{name}` of the library `{}`, whose shard set this loader does not read",
+                component.library
+            ),
+        })?;
+        Checkpoint::shards(&source.join(&component.directory), library)
+    }
+
+    /// The component `name` as the index declares it.
+    fn component(&self, name: &str) -> Result<&Component> {
+        self.components.get(name).ok_or_else(|| Error::Checkpoint {
+            path: self.path.clone(),
+            problem: format!("declares no component `{name}`"),
+        })
+    }
+}
+
+/// A checkpoint: its mapped shards and the tensors they hold, or a pipeline of components.
+///
+/// A flat checkpoint is one shard set ([`Checkpoint::open`], [`Checkpoint::shards`]). A
+/// *pipeline* is composed of components ([`Checkpoint::compose`]): the stages that hold weights,
+/// each a flat checkpoint with its own shards and therefore its own file identities, and the
+/// directories that hold only configuration (a processor, a scheduler). Which components a
+/// pipeline has, and where each comes from, is its model family's statement read from the
+/// pipeline's index ([`PipelineIndex`]) and its manifests; nothing is discovered by scanning.
+pub struct Checkpoint {
+    shards: Shards,
+    /// A pipeline's stages, by component name.
+    stages: BTreeMap<String, Checkpoint>,
+    /// A pipeline's components that hold no weights, by component name, each with its directory.
+    directories: BTreeMap<String, Source>,
+    /// The tensors a `read` has asked this checkpoint for, so [`Checkpoint::reading`] can tell the
+    /// other half of the question: what the load never touched.
+    read: Mutex<BTreeSet<String>>,
+    /// The adapter fused into this shard set's tensors ([`Checkpoint::attach`]).
+    adapter: Option<Fusion>,
+}
+
+impl Checkpoint {
+    /// Open the transformers checkpoint in the local directory `root`: the shard set it declares
+    /// as `model.safetensors` or `model.safetensors.index.json` ([`Library`]). A checkpoint whose
+    /// caller resolved another source is opened with [`Checkpoint::shards`].
+    ///
+    /// # Errors
+    ///
+    /// When the directory declares no shard set, or a shard does not parse.
+    pub fn open(root: &Path) -> Result<Self> {
+        Self::shards(&Source::Local(root.to_path_buf()), Library::Transformers)
+    }
+
+    /// Open the shard set the directory `source` declares under `library`'s names.
+    ///
+    /// # Errors
+    ///
+    /// When the directory declares no shard set, or a shard does not parse.
+    pub fn shards(source: &Source, library: Library) -> Result<Self> {
+        let paths = library.shards(source.directory())?;
+        Self::from_shards(source, paths)
+    }
+
+    /// Open the one safetensors file `path` as a flat checkpoint of the local directory it lies
+    /// in.
+    ///
+    /// # Errors
+    ///
+    /// When the file does not parse.
+    pub fn open_file(path: &Path) -> Result<Self> {
+        let directory = path.parent().unwrap_or(Path::new("."));
+        Self::from_shards(
+            &Source::Local(directory.to_path_buf()),
+            vec![path.to_path_buf()],
+        )
+    }
+
+    /// The pipeline whose own statements lie at `root`, composed of `stages` (each component
+    /// that holds weights, opened from the one source its family states) and `directories`
+    /// (each component that holds only configuration, with its directory).
+    ///
+    /// # Errors
+    ///
+    /// When one name is both a stage and a directory, or the pipeline has no stage.
+    pub fn compose(
+        root: Source,
+        stages: BTreeMap<String, Checkpoint>,
+        directories: BTreeMap<String, Source>,
+    ) -> Result<Self> {
+        if let Some(name) = stages.keys().find(|name| directories.contains_key(*name)) {
+            return Err(Error::Checkpoint {
+                path: root.directory().to_path_buf(),
+                problem: format!(
+                    "the component `{name}` is composed both as a stage and as a directory"
+                ),
+            });
+        }
+        if stages.is_empty() {
+            return Err(Error::Checkpoint {
+                path: root.directory().to_path_buf(),
+                problem: "a pipeline is composed of no stage".to_owned(),
+            });
+        }
+
+        Ok(Self {
+            shards: Shards::empty(root),
+            stages,
+            directories,
+            read: Mutex::new(BTreeSet::new()),
+            adapter: None,
+        })
+    }
+
+    /// Open the shard set `paths`, files of the directory `source`, as one flat checkpoint.
+    pub(crate) fn from_shards(source: &Source, paths: Vec<PathBuf>) -> Result<Self> {
+        Ok(Self {
+            shards: Shards::from_shards(source, paths)?,
+            stages: BTreeMap::new(),
+            directories: BTreeMap::new(),
+            read: Mutex::new(BTreeSet::new()),
+            adapter: None,
+        })
+    }
+
+    /// The directory this checkpoint was opened at: a pipeline's, the directory of its own
+    /// statements.
+    pub fn root(&self) -> &Path {
+        self.shards.source.directory()
+    }
+
+    /// The directory of the pipeline component `name`, wherever its source put it: a stage's,
+    /// or that of a component that holds no weights; `None` for a name the pipeline composes no
+    /// component of.
+    pub fn component(&self, name: &str) -> Option<&Path> {
+        self.stages
+            .get(name)
+            .map(Checkpoint::root)
+            .or_else(|| self.directories.get(name).map(Source::directory))
+    }
+
+    /// The names of the pipeline's components, those that hold weights and those that hold
+    /// none.
+    pub fn components(&self) -> impl Iterator<Item = &str> {
+        self.stages
+            .keys()
+            .chain(self.directories.keys())
+            .map(String::as_str)
+    }
+
+    /// Whether this checkpoint is a pipeline of components rather than one model's shards.
+    pub fn is_pipeline(&self) -> bool {
+        !self.stages.is_empty()
+    }
+
+    /// The stage `name`, with its own shards and file identities.
+    pub fn stage(&self, name: &str) -> Result<&Checkpoint> {
+        self.stages.get(name).ok_or_else(|| Error::Checkpoint {
+            path: PathBuf::from(name),
+            problem: format!(
+                "this checkpoint has no stage `{name}`; it holds {}",
+                self.stages
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        })
+    }
+
+    /// The names of the stages, in order.
+    pub fn stages(&self) -> impl Iterator<Item = &str> {
+        self.stages.keys().map(String::as_str)
+    }
+
+    /// Every element type the checkpoint or one of its stages holds, each once.
+    pub fn dtypes(&self) -> Vec<DType> {
+        let mut dtypes: Vec<DType> = Vec::new();
+        for dtype in self
+            .shards
+            .tensors
+            .values()
+            .map(|location| location.dtype)
+            .chain(self.stages.values().flat_map(Checkpoint::dtypes))
+        {
+            if !dtypes.contains(&dtype) {
+                dtypes.push(dtype);
+            }
+        }
+        dtypes
+    }
+
+    /// The floating-point element types this checkpoint's own tensors are stored in, each once and
+    /// with the name of one tensor that carries it.
+    ///
+    /// Integer tensors (a table, an index) are not weights a precision describes and do not count.
+    /// A stage lists its own shards'; a pipeline root with no shards of its own lists
+    /// none.
+    pub fn stored_types(&self) -> Vec<(DType, String)> {
+        let mut found: Vec<(DType, String)> = Vec::new();
+        for (name, location) in &self.shards.tensors {
+            if location.dtype.is_float() && !found.iter().any(|(dtype, _)| *dtype == location.dtype)
+            {
+                found.push((location.dtype, name.clone()));
+            }
+        }
+        found
+    }
+
+    /// The one floating-point element type this checkpoint's weights are stored in.
+    ///
+    /// A loader that converts nothing keeps each weight in its stored type, so a consumer that
+    /// takes one element type for a whole stage (a block whose activations follow its
+    /// weights) asks this. A checkpoint of several stored types is legal — each weight loads in its
+    /// own — and is refused here only because the caller asked for one, with every type named.
+    ///
+    /// # Errors
+    ///
+    /// When the checkpoint holds no floating-point tensor, or more than one floating-point type.
+    pub fn stored_dtype(&self) -> Result<DType> {
+        let found = self.stored_types();
+        match found.as_slice() {
+            [(dtype, _)] => Ok(*dtype),
+            [] => Err(Error::Checkpoint {
+                path: self.root().to_path_buf(),
+                problem: "holds no floating-point tensor, so no element type describes its weights"
+                    .to_owned(),
+            }),
+            several => Err(Error::Checkpoint {
+                path: self.root().to_path_buf(),
+                problem: format!(
+                    "stores {} floating-point types ({}), and the consumer that asked takes one \
+                     element type for the whole checkpoint; each weight still loads in its own \
+                     stored type, so this is a limit of that consumer, not of the export",
+                    several.len(),
+                    several
+                        .iter()
+                        .map(|(dtype, example)| format!(
+                            "{dtype} (such as `{example}`)",
+                            dtype = ops::abi::name(*dtype)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }),
+        }
+    }
+
+    /// The JSON document at the checkpoint-relative path `relative`, or `None` when it is absent.
+    ///
+    /// A checkpoint's configuration lives beside its shards rather than in them (`config.json`, a
+    /// stage's `vae/config.json`, a quantization declaration). A path whose first directory names
+    /// a component of a pipeline is read from that component's directory, wherever its source
+    /// put it; any other path from the checkpoint's own directory. Whether an absent document is a
+    /// refusal is the reader's question, so absence is `None`.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists and cannot be read or is not JSON.
+    pub fn sidecar(&self, relative: &str) -> Result<Option<serde_json::Value>> {
+        if let Some((component, file)) = relative.split_once('/') {
+            if let Some(stage) = self.stages.get(component) {
+                return stage.shards.source.sidecar(file);
+            }
+            if let Some(directory) = self.directories.get(component) {
+                return directory.sidecar(file);
+            }
+        }
+        self.shards.source.sidecar(relative)
+    }
+
+    /// The checkpoint's shards.
+    pub fn files(&self) -> &[CheckpointFile] {
+        self.shards.files()
+    }
+
+    /// The location of the tensor named `name`.
+    pub fn tensor(&self, name: &str) -> Option<&TensorLocation> {
+        self.shards.tensors.get(name)
+    }
+
+    /// Every tensor's name, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.shards.tensors.keys().map(String::as_str)
+    }
+
+    /// How many tensors the checkpoint holds.
+    pub fn len(&self) -> usize {
+        self.shards.tensors.len()
+    }
+
+    /// Whether the checkpoint holds no tensor.
+    pub fn is_empty(&self) -> bool {
+        self.shards.tensors.is_empty()
+    }
+
+    /// The identity of the file that holds `tensor`.
+    ///
+    /// An adapter-fused tensor is produced from the base shard and the adapter together, and its
+    /// identity names both ([`Checkpoint::attach`]).
+    pub fn identity(&self, tensor: &str) -> Option<&FileIdentity> {
+        if let Some(delta) = self
+            .adapter
+            .as_ref()
+            .and_then(|fusion| fusion.delta(tensor))
+        {
+            return Some(&delta.identity);
+        }
+        let location = self.shards.tensors.get(tensor)?;
+        Some(self.shards.files[location.file].identity())
+    }
+
+    /// The location of the tensor named `name`, as its shard's header states it.
+    ///
+    /// Unlike [`Checkpoint::tensor`], an absent name is an error. No payload byte is touched.
+    pub fn locate(&self, name: &str) -> Result<&TensorLocation> {
+        self.shards
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::MissingTensor(name.to_owned()))
+    }
+
+    /// Reads the bytes of the tensor named `name` into host memory, row-major, in the element
+    /// type and extents [`Checkpoint::locate`] states for it; the fused value of a tensor an
+    /// attached adapter edits.
+    ///
+    /// # Errors
+    ///
+    /// When the checkpoint holds no tensor of the name.
+    pub fn read(&self, name: &str) -> Result<Vec<u8>> {
+        let location = self.locate(name)?;
+        if let Ok(mut read) = self.read.lock() {
+            read.insert(name.to_owned());
+        }
+
+        let length = usize::try_from(location.bytes.1 - location.bytes.0)
+            .map_err(|_| Error::weight(name, "the tensor's bytes are past usize::MAX"))?;
+        self.payload(location, &[(0, length)])
+    }
+
+    /// The bytes `ranges` name of the tensor at `location`, concatenated in order: the shard's own
+    /// bytes, or the fused value of a tensor an attached adapter edits.
+    ///
+    /// Each range is a half-open byte range within the tensor's own bytes. Every weight a load
+    /// publishes and every tensor [`Checkpoint::read`] returns is taken through here, so an
+    /// adapter's edit reaches every reader of the tensor, and a tensor no adapter edits is copied
+    /// from its mapping unchanged.
+    pub(crate) fn payload(
+        &self,
+        location: &TensorLocation,
+        ranges: &[(usize, usize)],
+    ) -> Result<Vec<u8>> {
+        if let Some(delta) = self
+            .adapter
+            .as_ref()
+            .and_then(|fusion| fusion.delta(&location.tensor))
+        {
+            return super::adapter::fused(&self.shards, location, delta, ranges);
+        }
+        let bytes = self.bytes(location)?;
+        let total = ranges
+            .iter()
+            .map(|(from, to)| to.saturating_sub(*from))
+            .sum();
+        let mut gathered = Vec::with_capacity(total);
+        for &(from, to) in ranges {
+            let range = bytes.get(from..to).ok_or_else(|| {
+                Error::weight(
+                    &location.tensor,
+                    format!(
+                        "bytes {from}..{to} reach past the tensor's {} bytes",
+                        bytes.len()
+                    ),
+                )
+            })?;
+            gathered.extend_from_slice(range);
+        }
+        Ok(gathered)
+    }
+
+    /// Fuse `adapter` into this flat checkpoint's tensors and return the adapted checkpoint.
+    ///
+    /// From then on every byte read of a tensor the adapter edits is its fused value, a tensor the
+    /// adapter assigns is one of the checkpoint's tensors, and every other tensor reads as it did
+    /// ([`crate::adapter`]). Which stage of a pipeline an adapter edits is its model family's
+    /// statement, so the family fuses it into that stage before composing the pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the checkpoint is a pipeline or already holds an adapter, when the adapter edits
+    /// a tensor the checkpoint does not hold, a non-floating-point tensor, or one whose extents its
+    /// delta does not match, or when it assigns a tensor the checkpoint already holds.
+    pub fn attach(mut self, adapter: Adapter) -> Result<Self> {
+        if self.adapter.is_some() || self.is_pipeline() {
+            return Err(Error::Checkpoint {
+                path: self.root().to_path_buf(),
+                problem: "an adapter is fused into one shard set that holds none yet".to_owned(),
+            });
+        }
+        let fusion = adapter.fuse_into(&mut self.shards)?;
+        self.adapter = Some(fusion);
+        Ok(self)
+    }
+
+    /// The adapter fused into this shard set, when one is.
+    pub fn adapter(&self) -> Option<&Fusion> {
+        self.adapter.as_ref()
+    }
+
+    /// The tensors a load has read from this checkpoint, and the tensors it has left alone, each
+    /// list in name order so two loads can be compared.
+    ///
+    /// A stage of a multi-stage export legitimately reads a subset of what its shards hold
+    /// (a second calibration scheme's per-layer `scale1`/`scale2`, a tied head, the calibration
+    /// fields of a layer the model runs dense), so a non-empty second list is never a refusal. It
+    /// says, when the numbers are wrong, which tensors nobody asked for. It reads no tensor's
+    /// values.
+    ///
+    /// A pipeline root holds no tensors of its own, so its lists are its stages', each name
+    /// qualified `stage/name`: two stages may hold one name each.
+    pub fn reading(&self) -> (Vec<String>, Vec<String>) {
+        let (mut read, mut unread) = (Vec::new(), Vec::new());
+
+        if !self.stages.is_empty() {
+            for (name, stage) in &self.stages {
+                let (stage_read, stage_unread) = stage.reading();
+                read.extend(stage_read.iter().map(|tensor| format!("{name}/{tensor}")));
+                unread.extend(stage_unread.iter().map(|tensor| format!("{name}/{tensor}")));
+            }
+            read.sort();
+            unread.sort();
+            return (read, unread);
+        }
+
+        let asked = self
+            .read
+            .lock()
+            .map(|held| held.clone())
+            .unwrap_or_default();
+        for name in self.shards.tensors.keys() {
+            if asked.contains(name) {
+                read.push(name.clone());
+            } else {
+                unread.push(name.clone());
+            }
+        }
+        (read, unread)
+    }
+
+    /// Borrow the bytes of `location` inside its mapped shard.
+    pub fn bytes(&self, location: &TensorLocation) -> Result<&[u8]> {
+        self.shards.bytes(location)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use safetensors::Dtype as FormatDtype;
+    use safetensors::tensor::TensorView;
+
+    /// Writes the checkpoint of one shard of `tensors`, each `(name, format type, extents,
+    /// bytes)`, into `directory`, as its declared file `model.safetensors`.
+    ///
+    /// The format's own writer composes the file, so the test states tensors in the format's
+    /// types (one the operator ABI refuses among them) and checks this crate's reading of them.
+    /// The integration tests share a writer of `nn` element types (`nn-testing`); a unit test
+    /// of this crate cannot link a crate that depends on it.
+    fn shard(directory: &Path, tensors: &[(&str, FormatDtype, &[usize], &[u8])]) {
+        let views = tensors.iter().map(|(name, dtype, shape, bytes)| {
+            let view = TensorView::new(*dtype, shape.to_vec(), bytes)
+                .unwrap_or_else(|error| panic!("the fixture's `{name}`: {error}"));
+            (*name, view)
+        });
+        let file = safetensors::serialize(views, None).expect("a shard");
+
+        std::fs::write(directory.join("model.safetensors"), file).expect("a shard");
+    }
+
+    /// A tensor's name is matched exactly as the checkpoint stores it.
+    ///
+    /// A layout states the names a checkpoint holds, so a name that differs by a `model.` prefix is a
+    /// different name: the map is keyed by the stored spelling and a load asks for that spelling. The
+    /// audit over a deployment may normalize the prefix, because it compares the checkpoint's names
+    /// against the model's key rules; this is the load's side of that distinction, and it is what makes
+    /// the audit's normalized count a statement a reader can check.
+    #[test]
+    fn a_tensor_name_is_matched_exactly_as_the_checkpoint_stores_it() {
+        let root = tempfile::tempdir().expect("a temp directory");
+        // Four BF16 elements, eight bytes.
+        let halfs = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        shard(
+            root.path(),
+            &[(
+                "layers.0.attention.q_proj.weight",
+                FormatDtype::BF16,
+                &[2, 2],
+                &halfs,
+            )],
+        );
+
+        let checkpoint = Checkpoint::open(root.path()).expect("the shard opens");
+        assert!(
+            checkpoint
+                .tensor("layers.0.attention.q_proj.weight")
+                .is_some(),
+            "the stored spelling resolves"
+        );
+        assert!(
+            checkpoint
+                .tensor("model.layers.0.attention.q_proj.weight")
+                .is_none(),
+            "a name that differs by the prefix is a different name, not a fallback"
+        );
+    }
+
+    /// A shard's tensors read back **byte for byte at the payload-relative offsets the header
+    /// states**, each with its own element type and extents, and a non-float tensor is named.
+    ///
+    /// The trap this pins is the one the crate's `read_metadata` makes easy to fall into: the
+    /// payload starts *after* the header's length, so a reader that adds the wrong offset returns a
+    /// slice of the right length for every tensor and every shape agrees. The bytes are therefore
+    /// unlike the header's own text and unlike each other, and the integer tensor is checked because
+    /// `names()` must keep its meaning for it: a parser that filtered to float types would make a
+    /// mixed stage look uniform.
+    #[test]
+    fn a_shards_tensors_read_back_at_their_own_offsets_and_types() {
+        let root = tempfile::tempdir().expect("a temp directory");
+        // Two elements of BF16: 2 × 3 extents, twelve bytes.
+        let halfs: [u8; 12] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+        ];
+        // Four I32 elements, sixteen bytes.
+        let words: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ];
+        shard(
+            root.path(),
+            &[
+                ("halfs", FormatDtype::BF16, &[2, 3], &halfs),
+                ("words", FormatDtype::I32, &[4], &words),
+            ],
+        );
+
+        let checkpoint = Checkpoint::open(root.path()).expect("the shard opens");
+        let mut names = checkpoint.names().collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec!["halfs", "words"],
+            "a non-float tensor is named like any other"
+        );
+
+        let located = checkpoint.locate("halfs").expect("halfs");
+        assert_eq!(located.dtype, DType::BF16, "the tensor's own type");
+        assert_eq!(located.shape.dims(), [2, 3], "its own extents");
+        assert_eq!(
+            checkpoint.read("halfs").expect("halfs"),
+            halfs,
+            "the bytes the header points at"
+        );
+
+        let located = checkpoint.locate("words").expect("words");
+        assert_eq!(located.dtype, DType::I32, "an integer keeps its type");
+        assert_eq!(located.shape.dims(), [4]);
+        assert_eq!(
+            checkpoint.read("words").expect("words"),
+            words,
+            "and its own bytes"
+        );
+    }
+
+    /// Every format type the operator ABI numbers is read as that element type, the unsigned
+    /// 32-bit integers of an index table and the FP64 values of a schedule among them.
+    #[test]
+    fn a_tensor_of_every_element_type_the_abi_numbers_keeps_its_type() {
+        let root = tempfile::tempdir().expect("a temp directory");
+        // Sixteen bytes: two FP64 or I64 elements, four of 32 bits, eight of 16 bits, sixteen
+        // of one byte and thirty-two of four bits.
+        let bytes: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ];
+        // Each tensor is named by its format type's spelling.
+        let stored: [(&str, FormatDtype, DType, usize); 11] = [
+            ("U8", FormatDtype::U8, DType::U8, 16),
+            ("U32", FormatDtype::U32, DType::U32, 4),
+            ("I16", FormatDtype::I16, DType::I16, 8),
+            ("I32", FormatDtype::I32, DType::I32, 4),
+            ("I64", FormatDtype::I64, DType::I64, 2),
+            ("F16", FormatDtype::F16, DType::F16, 8),
+            ("BF16", FormatDtype::BF16, DType::BF16, 8),
+            ("F32", FormatDtype::F32, DType::F32, 4),
+            ("F64", FormatDtype::F64, DType::F64, 2),
+            ("F8_E4M3", FormatDtype::F8_E4M3, DType::F8E4M3, 16),
+            ("F4", FormatDtype::F4, DType::F4, 32),
+        ];
+        let shapes: Vec<[usize; 1]> = stored.iter().map(|(.., count)| [*count]).collect();
+        let tensors: Vec<(&str, FormatDtype, &[usize], &[u8])> = stored
+            .iter()
+            .zip(&shapes)
+            .map(|((name, format, ..), shape)| (*name, *format, &shape[..], &bytes[..]))
+            .collect();
+        shard(root.path(), &tensors);
+
+        let checkpoint = Checkpoint::open(root.path()).expect("the shard opens");
+        for (name, _, dtype, count) in stored {
+            let located = checkpoint.locate(name).expect(name);
+            assert_eq!(located.dtype, dtype, "{name}");
+            assert_eq!(located.shape.dims(), [count], "{name}");
+            assert_eq!(checkpoint.read(name).expect(name), bytes, "{name}");
+
+            // The ABI numbers every type a checkpoint may hold.
+            assert!(ops::abi::code(dtype).is_ok(), "{name}");
+        }
+    }
+
+    /// A shard whose tensor is a real format type the operator ABI does not speak is refused **at
+    /// open**, naming the tensor and the type, rather than read as one of ours.
+    #[test]
+    fn a_tensor_of_an_unknown_element_type_is_refused_by_name() {
+        let root = tempfile::tempdir().expect("a temp directory");
+        // `F8_E5M2` is eight bits an element, so two elements are two bytes and the crate's own
+        // header validation is satisfied: what refuses is this loader's type match.
+        shard(
+            root.path(),
+            &[("wide", FormatDtype::F8_E5M2, &[2], &[0x00, 0x01])],
+        );
+
+        let problem = Checkpoint::open(root.path())
+            .err()
+            .expect("a type the ABI has no name for is refused");
+        let message = problem.to_string();
+        assert!(
+            message.contains("wide") && message.contains("F8_E5M2"),
+            "the refusal names the tensor and the type: {message}"
+        );
+    }
+}

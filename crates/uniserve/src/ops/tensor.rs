@@ -5,10 +5,11 @@
 //! Every method returns a tensor the kernel makes ([`Arg::Output`]): its shape and element type
 //! are the operation's, as PyTorch's are.
 
+use super::core::{Contiguous, ContiguousArgs, Op, call};
+use super::functional::{Affine, AffineArgs};
 use crate::Result;
 use crate::abi;
-use crate::compute::Arg;
-use crate::ops::{Affine, AffineArgs, Contiguous, ContiguousArgs, Op, call};
+use crate::ops::device::Arg;
 use crate::tensor::{DType, Tensor};
 
 operator! {
@@ -215,9 +216,9 @@ impl Op for BroadcastAs {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<BroadcastAsArgs<'a>> {
-        let [x, shape, out] = crate::ops::listed(Self::NAME, arguments)?;
+        let [x, shape, out] = super::core::listed(Self::NAME, arguments)?;
         Ok(BroadcastAsArgs {
             x: x.read()?,
             shape: shape.text()?,
@@ -253,8 +254,10 @@ impl Op for Zeros {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<crate::compute::Arg<'a>>) -> crate::Result<ZerosArgs<'a>> {
-        let [like, shape, dtype, out] = crate::ops::listed(Self::NAME, arguments)?;
+    fn from_arguments<'a>(
+        arguments: Vec<crate::ops::device::Arg<'a>>,
+    ) -> crate::Result<ZerosArgs<'a>> {
+        let [like, shape, dtype, out] = super::core::listed(Self::NAME, arguments)?;
         Ok(ZerosArgs {
             like: like.read()?,
             shape: shape.text()?,
@@ -297,9 +300,9 @@ impl Op for Permute {
     }
 
     fn from_arguments<'a>(
-        arguments: Vec<crate::compute::Arg<'a>>,
+        arguments: Vec<crate::ops::device::Arg<'a>>,
     ) -> crate::Result<PermuteArgs<'a>> {
-        let [x, dims, out] = crate::ops::listed(Self::NAME, arguments)?;
+        let [x, dims, out] = super::core::listed(Self::NAME, arguments)?;
         Ok(PermuteArgs {
             x: x.read()?,
             dims: dims.text()?,

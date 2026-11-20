@@ -4,44 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, base};
 
-/// The element type of a tensor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DType {
-    Bf16,
-    F16,
-    F32,
-    Fp8,
-    I32,
-    I64,
-    U32,
-    U8,
-}
-
-impl DType {
-    /// The bytes of one element.
-    pub fn size(self) -> usize {
-        match self {
-            Self::Fp8 | Self::U8 => 1,
-            Self::Bf16 | Self::F16 => 2,
-            Self::F32 | Self::I32 | Self::U32 => 4,
-            Self::I64 => 8,
-        }
-    }
-
-    /// The type's name as a key path writes it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Bf16 => "bf16",
-            Self::F16 => "f16",
-            Self::F32 => "f32",
-            Self::Fp8 => "fp8",
-            Self::I32 => "i32",
-            Self::I64 => "i64",
-            Self::U32 => "u32",
-            Self::U8 => "u8",
-        }
-    }
-}
+pub use crate::abi::DType;
 
 /// An element type whose values a package computes on the host: what [`Tensor::host`] takes.
 pub trait Element: Copy {
@@ -125,12 +88,12 @@ impl Tensor {
 
     /// The extents of the tensor's axes.
     pub fn shape(&self) -> Vec<usize> {
-        base::tensor_shape(self)
+        base::tensor_shape(self.id)
     }
 
     /// The tensor's element type.
     pub fn dtype(&self) -> DType {
-        base::tensor_dtype(self)
+        base::tensor_dtype(self.id)
     }
 
     /// The extent of the first axis: the tokens of a batch's hidden states.
@@ -153,7 +116,7 @@ impl Tensor {
     /// read and the kernel that wrote it), so another rank, engine or start maps it instead of
     /// computing it again.
     pub fn new(shape: &[usize], dtype: DType) -> Self {
-        base::tensor_new(shape, dtype)
+        Self::from_handle(base::tensor_new(shape, dtype))
     }
 
     /// A tensor on the host holding `values`, of the extents `shape`: what a model computes on
@@ -172,7 +135,7 @@ impl Tensor {
         }
         let bytes: Vec<u8> = values.iter().flat_map(|value| value.bytes()).collect();
 
-        base::tensor_host(&bytes, shape, T::DTYPE)
+        base::tensor_host(&bytes, shape, T::DTYPE).map(Self::from_handle)
     }
 
     /// A host tensor of extents `shape` holding `bytes`, the little-endian elements of
@@ -190,13 +153,13 @@ impl Tensor {
             )));
         }
 
-        base::tensor_host(bytes, shape, dtype)
+        base::tensor_host(bytes, shape, dtype).map(Self::from_handle)
     }
 
     /// A tensor of the step's workspace. Its storage is made by the first kernel that writes
     /// it, and returns to the workspace when the tensor is dropped.
     pub fn temporary(shape: &[usize], dtype: DType) -> Self {
-        base::tensor_temporary(shape, dtype)
+        Self::from_handle(base::tensor_temporary(shape, dtype))
     }
 
     /// A temporary of this tensor's shape and element type.
@@ -210,7 +173,7 @@ impl Tensor {
     ///
     /// A shape of another number of elements, or a tensor whose layout cannot be viewed so.
     pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
-        base::tensor_reshape(self, shape)
+        base::tensor_reshape(self.id, shape).map(Self::from_handle)
     }
 
     /// `len` entries along `axis` from `start`, viewed in place.
@@ -219,7 +182,7 @@ impl Tensor {
     ///
     /// A range beyond the axis.
     pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
-        base::tensor_narrow(self, axis, start, len)
+        base::tensor_narrow(self.id, axis, start, len).map(Self::from_handle)
     }
 }
 

@@ -30,23 +30,25 @@ pub struct Window {
 impl Window {
     /// The 99th percentile of the values recorded in the span.
     pub fn p99(&self) -> f64 {
-        base::series_quantile(&self.series, self.span, 0.99)
+        base::series_quantile(self.series.id, self.span.as_nanos() as u64, 0.99)
     }
 
     /// The median of the values recorded in the span.
     pub fn p50(&self) -> f64 {
-        base::series_quantile(&self.series, self.span, 0.5)
+        base::series_quantile(self.series.id, self.span.as_nanos() as u64, 0.5)
     }
 
     /// The increase per second of a counter over the span.
     pub fn rate(&self) -> f64 {
-        base::series_rate(&self.series, self.span)
+        base::series_rate(self.series.id, self.span.as_nanos() as u64)
     }
 }
 
 /// The time series named `name`.
 pub fn stats(name: &str) -> Series {
-    base::series(name)
+    Series {
+        id: base::series(name),
+    }
 }
 
 /// One observation of a metric: a number, or a duration in seconds.

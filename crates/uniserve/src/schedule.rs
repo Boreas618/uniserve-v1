@@ -6,14 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::base;
 use crate::interface;
-use crate::model::Call;
 use crate::options::Options;
-use crate::request::{Request, RequestId};
+pub use crate::request::GroupId;
+use crate::request::{Call, Request, RequestId};
 use crate::stats::Series;
 use crate::time::Instant;
-
-/// A group: one data-parallel copy of the model's ranks.
-pub type GroupId = usize;
 
 /// A schedule. A step's work is a set of (request, group, tokens): once those are decided,
 /// nothing else about the step is open.
@@ -179,12 +176,17 @@ impl Queue {
 
     /// The options that serve.
     pub fn options(&self) -> Options {
-        base::queue_options(self)
+        match crate::abi::decode(&base::queue_options()) {
+            Ok(options) => options,
+            Err(error) => panic!("the base's options: {error}"),
+        }
     }
 
     /// The time series named `name`.
     pub fn stats(&self, name: &str) -> Series {
-        base::series(name)
+        Series {
+            id: base::series(name),
+        }
     }
 }
 
@@ -220,7 +222,7 @@ impl Group {
     /// How many of the positions `request` reads next the group already holds: what a routing
     /// decision gains by choosing it.
     pub fn hit(&self, request: &Request) -> u32 {
-        base::group_hit(self, request)
+        base::group_hit(self.id as u32, request.id().0)
     }
 }
 

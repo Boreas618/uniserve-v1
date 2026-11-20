@@ -96,7 +96,7 @@ pub trait Host: Send + 'static {
     fn checkpoint_select(
         &mut self,
         checkpoint: u32,
-        parts: &[crate::base::Part],
+        parts: &[crate::abi::Part],
     ) -> Result<u32, String> {
         let _ = (checkpoint, parts);
         Err(self.absent("checkpoint_select"))

@@ -24,8 +24,8 @@ use float8::F8E4M3;
 use ops::fp4::{BLOCK_ELEMENTS, Nvfp4Quantize, QuantizeArgs, ScaleLayout};
 use tensor::{D, DType, Device, Tensor};
 
-use super::{ACCUMULATE, Fused, as_rows, columns, compute};
 use crate::error::{Error, Result};
+use crate::functional::common::{ACCUMULATE, Fused, as_rows, columns, compute};
 
 /// The eight magnitudes an E2M1 code states, then the same negated: a code's fourth bit is its
 /// sign.
@@ -214,7 +214,7 @@ impl Fused for Nvfp4QuantizeCall<'_> {
 ///
 /// The results are the caller's: a packed product takes them at its row class, a routed product
 /// keeps the row factors beside the codes, and an expert exchange lends the rows its peers read.
-pub(super) fn launch_quantize(
+pub(crate) fn launch_quantize(
     rows: &Tensor,
     global_scale: &Tensor,
     layout: ScaleLayout,
@@ -237,7 +237,7 @@ pub(super) fn launch_quantize(
 /// as `[m, k / 16, 16]` and each block's E4M3 scale as `[m, k / 16]`.
 ///
 /// The decoded activation is `codes · scale · (1 / global_scale)`.
-pub(super) fn encoded(rows: &Tensor, global_scale: &Tensor) -> Result<(Tensor, Tensor)> {
+pub(crate) fn encoded(rows: &Tensor, global_scale: &Tensor) -> Result<(Tensor, Tensor)> {
     let (m, k) = (rows.dims()[0], rows.dims()[1]);
     let blocks = k / BLOCK_ELEMENTS as usize;
     let global = global_scale.reshape(())?;
@@ -265,7 +265,7 @@ pub(super) fn encoded(rows: &Tensor, global_scale: &Tensor) -> Result<(Tensor, T
 /// `[rows, k / 2]` U8, or a stack `[experts, rows, k / 2]` of them, two E2M1 codes a byte with
 /// the even element in the low nibble; `scales` its E4M3 block scales in `layout`, one table per
 /// matrix. The result is `code · block scale`, `[rows, k]` or `[experts, rows, k]`.
-pub(super) fn decoded(values: &Tensor, scales: &Tensor, layout: ScaleLayout) -> Result<Tensor> {
+pub(crate) fn decoded(values: &Tensor, scales: &Tensor, layout: ScaleLayout) -> Result<Tensor> {
     let (experts, rows, packed) = match *values.dims() {
         [rows, packed] => (1, rows, packed),
         [experts, rows, packed] => (experts, rows, packed),
@@ -306,7 +306,7 @@ pub(super) fn decoded(values: &Tensor, scales: &Tensor, layout: ScaleLayout) -> 
 /// The FP32 matrix a weight-only product reads of `values` and `scales`, `[rows, k]` or
 /// `[experts, rows, k]`, every block scale applied and no tensor scale: NVFP4 codes times their
 /// linear block scales, or E4M3 codes times their FP32 block's scale.
-pub(super) fn weight_only_decoded(
+pub(crate) fn weight_only_decoded(
     values: &Tensor,
     scales: &Tensor,
     packing: ops::dequant::Packing,
@@ -379,7 +379,7 @@ fn e4m3_values(scales: &Tensor) -> Result<Tensor> {
 
 /// `value` as a one-element tensor of `like`'s integer element type, for integer arithmetic,
 /// which the scalar operators of the tensor library evaluate in floating point.
-pub(super) fn integer(value: u32, like: &Tensor) -> Result<Tensor> {
+pub(crate) fn integer(value: u32, like: &Tensor) -> Result<Tensor> {
     Ok(Tensor::new(value, &Device::Cpu)?.to_dtype(like.dtype())?)
 }
 

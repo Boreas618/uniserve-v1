@@ -8,8 +8,8 @@
 use ops::logits::{UnpadArgs, VocabUnpad};
 use tensor::{DType, Device, Tensor};
 
-use super::{Fused, compute};
 use crate::error::{Error, Result};
+use crate::functional::common::{Fused, compute};
 
 /// The element type of the logits a head returns: the sampler reads FP32.
 pub const LOGITS: DType = DType::F32;
