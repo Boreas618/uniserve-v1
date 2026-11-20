@@ -140,6 +140,20 @@ enum Completed {
         config: Box<proto::config::EngineConfig>,
         result: Result<()>,
     },
+    InstallProgram {
+        front: usize,
+        id: u64,
+        package: Option<proto::config::Package>,
+        module: Option<registry::Module>,
+        wasm: Vec<u8>,
+    },
+    ProgramInstalled {
+        front: usize,
+        id: u64,
+        package: Option<proto::config::Package>,
+        wasm: Vec<u8>,
+        result: Result<()>,
+    },
     Noop,
 }
 
@@ -171,11 +185,10 @@ pub(crate) enum Input {
 }
 
 /// A prepared generation's graph options where they differ from the serving ones, with the
-/// bounds they hold the engine to ([`shapes::Bounds`]) and whether workers reshaped their graphs.
+/// bounds they hold the engine to ([`shapes::Bounds`]).
 struct Shaped {
     options: proto::config::GraphOptions,
     bounds: shapes::Bounds,
-    reshaped: bool,
 }
 
 /// What a preparation made ready: the deployment's module the generation's schedulers serve
@@ -1006,6 +1019,20 @@ impl MainProcess {
                 }
                 self.operated(front, id, result.map(|()| None));
             }
+            Completed::InstallProgram {
+                front,
+                id,
+                package,
+                module,
+                wasm,
+            } => self.install_program(front, id, package, module, wasm),
+            Completed::ProgramInstalled {
+                front,
+                id,
+                package,
+                wasm,
+                result,
+            } => self.program_installed(front, id, package, wasm, result),
             Completed::Noop => {}
         }
     }
@@ -1587,19 +1614,6 @@ impl MainProcess {
         // graph again, with the stamps moved.
         let recapture = crate::probes::device(stated.package.as_ref())
             != crate::probes::device(self.options.package.as_ref());
-        // When only CPU-side package code (`Schedule`, `Handler`, host-only `Probe`s) changed,
-        // skip device model reload, KV cache yielding, and CUDA graph recapture while still
-        // updating `self.options`, host probes, handlers, and routing schedule at switch time.
-        if reports::device_graphs_unchanged(&self.options, &stated, recapture)? {
-            return Ok(Some((
-                None,
-                Shaped {
-                    options: stated,
-                    bounds,
-                    reshaped: false,
-                },
-            )));
-        }
         let compared = compared(&self.options, &stated, &self.launch.engine_config)?;
         Ok(Some((
             Some(generation::Options {
@@ -1611,9 +1625,75 @@ impl MainProcess {
             Shaped {
                 options: stated,
                 bounds,
-                reshaped: true,
             },
         )))
+    }
+
+    /// Runs the step-boundary schedule swap for an [`proto::reload::Effect::Program`] update on
+    /// the operations thread so it serializes cleanly with `Drain`, `Switch`, and `Flush`.
+    fn install_program(
+        &mut self,
+        front: usize,
+        id: u64,
+        package: Option<proto::config::Package>,
+        module: Option<registry::Module>,
+        wasm: Vec<u8>,
+    ) {
+        if let Some(refusal) = self.lifecycle.boundary_refusal() {
+            return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
+        }
+        if self.update != Update::Steady {
+            return self.operated(
+                front,
+                id,
+                Err(anyhow::anyhow!(
+                    "a generation update is already in progress"
+                )),
+            );
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return self.operated(front, id, Err(starting()));
+        };
+        let schedulers = engine.inboxes();
+        self.serial(Box::new(move || {
+            let result = generation::swap_schedule(&schedulers, &module);
+            Completed::ProgramInstalled {
+                front,
+                id,
+                package,
+                wasm,
+                result,
+            }
+        }));
+    }
+
+    /// Finalizes an [`proto::reload::Effect::Program`] swap once every scheduler switched cleanly.
+    fn program_installed(
+        &mut self,
+        front: usize,
+        id: u64,
+        package: Option<proto::config::Package>,
+        wasm: Vec<u8>,
+        result: Result<()>,
+    ) {
+        if let Err(error) = result {
+            return self.operated(front, id, Err(error));
+        }
+        self.options.package.clone_from(&package);
+        self.launch.engine_config.package = package;
+        crate::probes::serve(self.options.package.as_ref());
+        *service::lock(&self.handler) = None;
+        service::lock(&self.router).clear();
+        self.operated(
+            front,
+            id,
+            Ok(Some(wire::operated::Reports::ProgramApplied(
+                wire::ProgramApplied {
+                    swapped: true,
+                    wasm,
+                },
+            ))),
+        );
     }
 
     fn prepared(&mut self, generation: u64, prepared: Result<(Prepared, Vec<String>)>) {
@@ -1703,15 +1783,12 @@ impl MainProcess {
         let route = engine.groups.clone();
         let served = Arc::clone(&engine.served);
         let workers = engine.workers.clone();
-        let limits = shaped
-            .as_ref()
-            .filter(|shaped| shaped.reshaped)
-            .map(|shaped| {
-                (
-                    Arc::clone(&shaped.bounds.scheduling),
-                    Arc::clone(&engine.graphs),
-                )
-            });
+        let limits = shaped.as_ref().map(|shaped| {
+            (
+                Arc::clone(&shaped.bounds.scheduling),
+                Arc::clone(&engine.graphs),
+            )
+        });
         self.serial(Box::new(move || {
             let switched = generation::switch(
                 &schedulers,
@@ -1753,7 +1830,6 @@ impl MainProcess {
             let kept = Shaped {
                 options: std::mem::replace(&mut self.options, shaped.options),
                 bounds: engine.bounds(),
-                reshaped: shaped.reshaped,
             };
             engine.set_bounds(shaped.bounds);
             self.kept_options = Some(kept);
@@ -1852,7 +1928,6 @@ impl MainProcess {
         let limits = self
             .kept_options
             .as_ref()
-            .filter(|kept| kept.reshaped)
             .map(|kept| Arc::clone(&kept.bounds.scheduling));
         self.serial(Box::new(move || {
             let rolled = generation::rollback(
@@ -2156,6 +2231,7 @@ impl MainProcess {
             Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::FormatEvents(format) => self.format_events(front, format),
+            Kind::ApplyProgram(program) => self.apply_program(front, program),
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::MeasureRoom(measure) => self.measure_room(front, measure),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
@@ -2202,10 +2278,9 @@ impl MainProcess {
         }
     }
 
-    /// Takes the step values of the engine's snapshot this control thread reads itself, once per
-    /// revision they arrive at: its watchdog's bound, the period of its metrics (the next report
-    /// is due within the new period), the comparison bound of its next preparation, and its NVTX
-    /// ranges, which a running timeline session keeps on until it ends.
+    /// Takes every step value of the engine's snapshot that this control thread, the request
+    /// router, or the next generation preparation reads: watchdog bound, report period, comparison
+    /// timeout/tolerance, NVTX ranges, scheduler/KV limits, and per-group queue depths.
     fn retune(&mut self) {
         let Some(tuning) = self.engine.as_ref().map(|engine| engine.tuning.load_full()) else {
             return;
@@ -2220,11 +2295,37 @@ impl MainProcess {
         if let Err(error) = self.watchdog.set_bound(tuning.watchdog_timeout) {
             tracing::warn!(%error, "the watchdog keeps its bound");
         }
-        let worker = &mut self.launch.engine_config.worker;
-        worker.watchdog_timeout = tuning.watchdog_timeout;
-        worker.report_period = tuning.report_period;
-        worker.compare_timeout = tuning.compare_timeout;
-        self.launch.engine_config.profiling.nvtx_ranges = tuning.nvtx_ranges;
+        let config = &mut self.launch.engine_config;
+        config.max_num_batched_tokens = tuning.max_num_batched_tokens;
+        config.scheduler.chunked_prefill_size = tuning.chunked_prefill_size;
+        config.scheduler.max_batch = tuning.max_batch;
+        config.scheduler.max_queued_requests = tuning.max_queued_requests;
+        config.scheduler.schedule_fuel = tuning.schedule_fuel;
+        config.scheduler.starvation_timeout = tuning.starvation_timeout;
+        config.scheduler.prefetch_min_tokens = tuning.prefetch_min_tokens;
+        config.scheduler.prefetch_timeout_base = tuning.prefetch_timeout_base;
+        config.scheduler.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
+        config.scheduler.report_period = tuning.report_period;
+        config.scheduler.lease = tuning.lease;
+        config.kv_cache.prefix_caching = tuning.prefix_caching;
+        config.kv_cache.host_tier = tuning.host_tier;
+        config.kv_cache.boundary_interval = tuning.boundary_interval;
+        config.kv_cache.state_interval = tuning.state_interval;
+        config.kv_cache.prefetch_timeout_base = tuning.prefetch_timeout_base;
+        config.kv_cache.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
+        config.kv_cache.lease = tuning.lease;
+        config.worker.watchdog_timeout = tuning.watchdog_timeout;
+        config.worker.report_period = tuning.report_period;
+        config.worker.compare_timeout = tuning.compare_timeout;
+        config.worker.compare_tolerance = tuning.compare_tolerance;
+        config.worker.copy_budget = tuning.copy_budget;
+        config.profiling.nvtx_ranges = tuning.nvtx_ranges;
+        config.kv_events.clone_from(&tuning.kv_events);
+        for group in &mut config.parallel.worker_groups {
+            if let Some(depth) = tuning.queue_depths.get(group.id.0.as_str()) {
+                group.queue_depth = depth.get();
+            }
+        }
         self.next_metrics = self.next_metrics.min(Instant::now() + tuning.report_period);
         crate::profiling::ranges::set_enabled(tuning.nvtx_ranges);
         self.tuned = Some(tuning);

@@ -77,6 +77,10 @@ pub(crate) enum Convergence {
     /// The replicas took the options that changed in place: at their engines' next step, or
     /// from the daemon's next request on.
     InPlace,
+    /// Host-only package programs (`Schedule`, `Handler`, `Controller`, `Processor`, host-only
+    /// `Probe`s) were swapped atomically at the next step boundary without touching device graphs
+    /// or running a generation trial (`Effect::Program`).
+    Program,
     /// The daemon's own options change: the daemon executes its image again serving `config`,
     /// the current configuration with the target's daemon options, and the next image applies
     /// the change again for the rest: the daemon changes before what it updates.

@@ -124,6 +124,34 @@ fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Resul
     Ok(stage_pkg)
 }
 
+static MODULES: OnceLock<Mutex<HashMap<proto::config::Package, Module>>> = OnceLock::new();
+
+/// Installs precompiled `.wasm` bytecode for `package` into both the in-process module cache and
+/// the digest-keyed on-disk `.wasm` cache, avoiding redundant `cargo build` invocations on sibling
+/// replicas and peer nodes.
+///
+/// # Errors
+///
+/// Fails if the wasm bytecode does not compile or link.
+pub(crate) fn install_wasm(package: &proto::config::Package, bytes: &[u8]) -> nn::Result<Module> {
+    {
+        let modules = lock(MODULES.get_or_init(Mutex::default));
+        if let Some(module) = modules.get(package) {
+            return Ok(module.clone());
+        }
+    }
+    let module = Module::new(bytes).map_err(refused)?;
+    if let Ok(cache_root) = service::cache_directory() {
+        let cache = cache_root.join("packages");
+        if let Some(path) = cached_wasm_path(&cache, &package.digest) {
+            let _ = write_atomic(&path, bytes);
+        }
+    }
+    let mut modules = lock(MODULES.get_or_init(Mutex::default));
+    modules.insert(package.clone(), module.clone());
+    Ok(module)
+}
+
 /// The deployment's module built from the root package `package`, compiled once per process for
 /// each digest of its source, so an edit in the same directory builds and loads again.
 ///
@@ -135,8 +163,6 @@ fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Resul
 ///
 /// A crate that does not build, or a module that does not compile.
 pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
-    static MODULES: OnceLock<Mutex<HashMap<proto::config::Package, Module>>> = OnceLock::new();
-
     {
         let modules = lock(MODULES.get_or_init(Mutex::default));
         if let Some(module) = modules.get(package) {
@@ -227,18 +253,22 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
         .collect())
 }
 
-/// Whether `package`'s module registers any device-side `Model` or `Kernel` implementation.
+/// Whether `package`'s module registers any device-side or graph-shaping interface
+/// (`Model`, `Kernel`, `Runner`, or `Tier`).
 ///
-/// Packages that register only CPU-side interfaces (`Schedule`, `Handler`, or host-only `Probe`s)
-/// do not alter the serving model or its captured CUDA graphs, so switching between them skips
-/// `meta_models` reload, KV cache yielding, and CUDA graph recapture.
-pub(crate) fn registers_device_code(package: Option<&proto::config::Package>) -> nn::Result<bool> {
+/// Packages that register only host/CPU interfaces (`Schedule`, `Handler`, `Controller`,
+/// `Processor`, `KvPolicy`, or host-only `Probe`s) do not touch the serving model or its captured
+/// CUDA graphs, so switching between them takes [`proto::reload::Effect::Program`] at the next
+/// step boundary rather than a full [`proto::reload::Effect::Generation`].
+pub(crate) fn affects_device_graphs(package: Option<&proto::config::Package>) -> nn::Result<bool> {
     let Some(package) = package else {
         return Ok(false);
     };
     let module = module(package)?;
     let table = module.registrations(Budget::MODEL).map_err(refused)?;
-    Ok(table.all("Model").next().is_some() || table.all("Kernel").next().is_some())
+    Ok(["Model", "Kernel", "Runner", "Tier"]
+        .into_iter()
+        .any(|interface| table.all(interface).next().is_some()))
 }
 
 #[cfg(test)]

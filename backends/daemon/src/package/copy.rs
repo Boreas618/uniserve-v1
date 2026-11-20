@@ -30,6 +30,30 @@ use super::Package;
 /// existing copy; skipped by [`read_at`].
 const STAGING_PREFIX: &str = ".uniserve-tmp-";
 
+/// Keeps the leader's copy of the source `package`'s module is built from, using `files` already
+/// collected by [`super::Package::read_and_keep`] so the package tree and `cargo metadata` are
+/// never resolved twice for one submission.
+///
+/// # Errors
+///
+/// Fails when the copy cannot be written.
+pub(super) fn keep_source(
+    package: &Package,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+) -> anyhow::Result<()> {
+    let Some(module) = &package.config.package else {
+        return Ok(());
+    };
+    if package.config.hosts.len() < 2 || held(&module.digest, &package.source.directory)? {
+        return Ok(());
+    }
+    let files = files
+        .into_iter()
+        .map(|(path, contents)| (path.to_string_lossy().into_owned(), contents))
+        .collect();
+    write(&module.digest, &files)
+}
+
 /// Keeps the leader's copy of the source `package`'s module is built from, when the package
 /// has a module and its deployment several nodes, which the leader sends the other nodes: the
 /// source read again from its directory, which must still be of the package's digest.
@@ -57,11 +81,7 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
         package.source.directory.display(),
         module.digest
     );
-    let files = files
-        .into_iter()
-        .map(|(path, contents)| (path.to_string_lossy().into_owned(), contents))
-        .collect();
-    write(&digest, &files)
+    keep_source(package, files)
 }
 
 /// Whether this node holds the copy of the source of digest `digest` placed at `directory`.

@@ -574,6 +574,11 @@ impl Scheduler {
                 self.set_graphs(&limits);
                 let _ = reply.send(());
             }
+            Message::Retune => {
+                let tuning = self.tuning.load();
+                self.budget = Budget::of(&tuning, &self.ceilings, &self.config);
+                self.retune(&tuning);
+            }
             Message::Flush(reply) => {
                 self.flush();
                 let _ = reply.send(());
@@ -696,15 +701,26 @@ impl Scheduler {
         }
     }
 
-    /// Takes the step values of `tuning` the scheduler keeps beside the step's budget: the
-    /// report period of its statistics, and each group's queue depth with the call window it
-    /// bounds a request's unresolved calls to (`crate::memory::division::call_window`, of the
-    /// group's widest bucket, as its ranks stated it). A group that has more batches in flight
-    /// than its new depth submits none until they end.
+    /// Takes every step-level policy value of `tuning` the scheduler keeps beside the step's
+    /// budget: report period, starvation timeout, prefetch threshold and timeouts, handoff lease,
+    /// schedule fuel, KV checkpoint/boundary intervals, KV events publishing, and each group's
+    /// queue depth with its call window (`crate::memory::division::call_window`). A group that has
+    /// more batches in flight than its new depth submits none until they end.
     fn retune(&mut self, tuning: &Tuning) {
         self.config.report_period = tuning.report_period;
+        self.config.starvation_timeout = tuning.starvation_timeout;
+        self.config.prefetch_min_tokens = tuning.prefetch_min_tokens;
+        self.config.schedule_fuel = tuning.schedule_fuel;
+        self.schedule.set_fuel(tuning.schedule_fuel.get());
+        self.config.prefetch_timeout_base = tuning.prefetch_timeout_base;
+        self.config.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
+        self.config.lease = tuning.lease;
         self.kv.configure_events(&tuning.kv_events);
         for group in &mut self.groups {
+            if let Some(kv) = group.capacity.kv_cache.as_mut() {
+                kv.boundary_interval = tuning.boundary_interval;
+                kv.state_interval = tuning.state_interval;
+            }
             let Some(depth) = tuning.queue_depths.get(group.config.id.0.as_str()) else {
                 continue;
             };

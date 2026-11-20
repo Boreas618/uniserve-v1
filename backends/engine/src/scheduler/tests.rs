@@ -1268,8 +1268,17 @@ pub(crate) fn tuned() -> Arc<ArcSwap<Tuning>> {
         report_period: proto::config::DEFAULT_REPORT_PERIOD,
         watchdog_timeout: proto::config::DEFAULT_WATCHDOG_TIMEOUT,
         compare_timeout: proto::config::DEFAULT_COMPARE_TIMEOUT,
+        compare_tolerance: proto::config::DEFAULT_COMPARE_TOLERANCE,
         nvtx_ranges: false,
         kv_events: Default::default(),
+        starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
+        prefetch_min_tokens: proto::config::DEFAULT_PREFETCH_MIN_TOKENS,
+        schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
+        prefetch_timeout_base: proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE,
+        prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
+        lease: proto::config::DEFAULT_LEASE,
+        boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
+        state_interval: proto::config::DEFAULT_STATE_INTERVAL,
     }))
 }
 
@@ -1374,4 +1383,61 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
     assert_eq!(scheduler.ceilings.rows, 8);
     assert_eq!(scheduler.config.draft_tokens, 0);
     assert_eq!(scheduler.config.storage, storage_endpoint);
+}
+
+/// Updating the shared `Tuning` snapshot and sending `Message::Retune` updates every step-scoped
+/// scheduler setting immediately so the very next step observes the new limits, timeouts, fuel,
+/// queue depths, and KV checkpoint intervals without waiting for a generation or epoch update.
+#[test]
+fn step_tuning_applies_immediately_on_retune() {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    let mut bench = bench(1024);
+    let scheduler = &mut bench.scheduler;
+    scheduler.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    scheduler.groups[0].capacity.buckets = vec![
+        Shape::decode(8, true),
+        Shape::prefill(8, 512, StepMode::PREFILL_GREEDY),
+    ];
+
+    let mut updated = Tuning::clone(&scheduler.tuning.load());
+    updated.revision = 7;
+    updated.chunked_prefill_size = NonZeroUsize::new(128);
+    updated.starvation_timeout = Duration::from_secs(7);
+    updated.prefetch_min_tokens = 1024;
+    updated.schedule_fuel = NonZeroU64::new(50_000).unwrap();
+    updated.prefetch_timeout_base = Duration::from_secs(9);
+    updated.prefetch_timeout_per_ki_token = Duration::from_millis(750);
+    updated.lease = Duration::from_secs(45);
+    updated.boundary_interval = NonZeroU32::new(4).unwrap();
+    updated.state_interval = NonZeroU32::new(8).unwrap();
+    updated.queue_depths.insert(
+        scheduler.groups[0].config.id.0.clone(),
+        NonZeroUsize::new(4).unwrap(),
+    );
+    scheduler.tuning.store(Arc::new(updated));
+
+    scheduler.apply(Message::Retune);
+
+    assert_eq!(scheduler.budget.revision, 7);
+    assert_eq!(scheduler.budget.chunk, 128);
+    assert_eq!(scheduler.config.starvation_timeout, Duration::from_secs(7));
+    assert_eq!(scheduler.config.prefetch_min_tokens, 1024);
+    assert_eq!(
+        scheduler.config.schedule_fuel,
+        NonZeroU64::new(50_000).unwrap()
+    );
+    assert_eq!(
+        scheduler.config.prefetch_timeout_base,
+        Duration::from_secs(9)
+    );
+    assert_eq!(
+        scheduler.config.prefetch_timeout_per_ki_token,
+        Duration::from_millis(750)
+    );
+    assert_eq!(scheduler.config.lease, Duration::from_secs(45));
+    assert_eq!(scheduler.groups[0].capacity.call_window, 4);
+    let kv = scheduler.groups[0].capacity.kv_cache.as_ref().unwrap();
+    assert_eq!(kv.boundary_interval, NonZeroU32::new(4).unwrap());
+    assert_eq!(kv.state_interval, NonZeroU32::new(8).unwrap());
 }

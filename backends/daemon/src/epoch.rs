@@ -150,6 +150,15 @@ impl Epochs {
         });
     }
 
+    /// Updates the package recorded on serving epoch `epoch` after an in-place
+    /// [`proto::reload::Effect::Program`] swap so subsequent changes compare against the newly
+    /// served module digest.
+    pub fn set_package(&self, epoch: EpochId, package: Option<proto::config::Package>) {
+        self.change_record(epoch, |record| {
+            record.config.package = package;
+        });
+    }
+
     /// Records epoch `epoch` as serving the `deployment` this node started:
     /// its build configuration and the generation its engines numbered for it. The epoch is recorded
     /// under the number its launch gave it, as an update's target and an
@@ -450,9 +459,6 @@ mod tests {
 
         // The frontend's own options: a `Host` change.
         let host_frontend: Vec<Case> = vec![
-            ("server_config.request_id_headers", |config: &mut Config| {
-                config.server_config.request_id_headers = true
-            }),
             ("chat_config", |config: &mut Config| {
                 config.chat_config.template = Some(proto::config::ChatTemplateSource::Inline(
                     "{{messages}}".to_owned(),
@@ -465,14 +471,10 @@ mod tests {
             }),
         ];
         // The daemon's own options: a `Host` change.
-        let host_daemon: Vec<Case> = vec![
-            ("logging_config.log_requests", |config: &mut Config| {
+        let host_daemon: Vec<Case> =
+            vec![("logging_config.log_requests", |config: &mut Config| {
                 config.logging_config.log_requests = true
-            }),
-            ("update_config", |config: &mut Config| {
-                config.update_config.transfer_slowdown = Some(0.25)
-            }),
-        ];
+            })];
         // The values that build an engine: an `Epoch` change.
         let epoch: Vec<Case> = vec![
             ("max_running_requests", |config: &mut Config| {
@@ -487,9 +489,6 @@ mod tests {
             }),
             ("lora", |config: &mut Config| {
                 config.lora = Some("org/adapter".to_owned())
-            }),
-            ("worker_config.compare_tolerance", |config: &mut Config| {
-                config.worker_config.compare_tolerance = 1e-3
             }),
         ];
         // The package backends and the package parameters: a `Generation` change.
@@ -513,7 +512,7 @@ mod tests {
             }),
         ];
 
-        // The step values: in place, at the schedulers' next step.
+        // The step values: in place, at the schedulers' next step or daemon's next request.
         let step: Vec<Case> = vec![
             (
                 "scheduler_config.chunked_prefill_size",
@@ -530,6 +529,20 @@ mod tests {
                     config.scheduler_config.max_queued_requests = NonZeroUsize::new(8)
                 },
             ),
+            ("scheduler_config.schedule_fuel", |config: &mut Config| {
+                config.scheduler_config.schedule_fuel =
+                    std::num::NonZeroU64::new(50_000_000).unwrap()
+            }),
+            (
+                "scheduler_config.starvation_timeout",
+                |config: &mut Config| {
+                    config.scheduler_config.starvation_timeout = std::time::Duration::from_secs(15)
+                },
+            ),
+            (
+                "scheduler_config.prefetch_min_tokens",
+                |config: &mut Config| config.scheduler_config.prefetch_min_tokens = 512,
+            ),
             ("max_num_batched_tokens", |config: &mut Config| {
                 config.max_num_batched_tokens = NonZeroUsize::new(4096)
             }),
@@ -544,6 +557,9 @@ mod tests {
             ("worker_config.compare_timeout", |config: &mut Config| {
                 config.worker_config.compare_timeout = std::time::Duration::from_secs(60)
             }),
+            ("worker_config.compare_tolerance", |config: &mut Config| {
+                config.worker_config.compare_tolerance = 1e-3
+            }),
             ("worker_config.report_period", |config: &mut Config| {
                 config.worker_config.report_period = std::time::Duration::from_millis(250)
             }),
@@ -556,6 +572,33 @@ mod tests {
             ("profiling_config.nvtx_ranges", |config: &mut Config| {
                 config.profiling_config.nvtx_ranges = true
             }),
+            // KV cache scheduling policies read per step.
+            (
+                "kv_cache_config.boundary_interval",
+                |config: &mut Config| {
+                    config.kv_cache_config.boundary_interval = NonZeroU32::new(32).unwrap()
+                },
+            ),
+            ("kv_cache_config.state_interval", |config: &mut Config| {
+                config.kv_cache_config.state_interval = NonZeroU32::new(128).unwrap()
+            }),
+            (
+                "kv_cache_config.prefetch_timeout_base",
+                |config: &mut Config| {
+                    config.kv_cache_config.prefetch_timeout_base =
+                        std::time::Duration::from_millis(500)
+                },
+            ),
+            (
+                "kv_cache_config.prefetch_timeout_per_ki_token",
+                |config: &mut Config| {
+                    config.kv_cache_config.prefetch_timeout_per_ki_token =
+                        std::time::Duration::from_millis(100)
+                },
+            ),
+            ("kv_cache_config.lease", |config: &mut Config| {
+                config.kv_cache_config.lease = std::time::Duration::from_secs(10)
+            }),
             // Switched off, a capability the epoch laid out storage for goes unused.
             ("kv_cache_config.prefix_caching", |config: &mut Config| {
                 config.kv_cache_config.prefix_caching = false
@@ -566,6 +609,16 @@ mod tests {
             // A smaller share of the GPUs is given back by the serving engines' caches.
             ("mem_fraction_static", |config: &mut Config| {
                 config.mem_fraction_static = 0.5
+            }),
+            // Daemon-local policies read live on the next request or update.
+            ("server_config.request_id_headers", |config: &mut Config| {
+                config.server_config.request_id_headers = true
+            }),
+            ("update_config", |config: &mut Config| {
+                config.update_config.transfer_slowdown = Some(0.25)
+            }),
+            ("migration_config.max_migrations", |config: &mut Config| {
+                config.migration_config.max_migrations = 8
             }),
         ];
 

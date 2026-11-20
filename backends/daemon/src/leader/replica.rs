@@ -21,7 +21,9 @@ use super::migration::{Migrator, Next, RequestEvents};
 use super::prepare::stats_sink;
 use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
 use crate::config::Config;
-use crate::engine::client::{EngineClient, EngineOp, EngineState, StateSeeds, SubmitError};
+use crate::engine::client::{
+    EngineClient, EngineOp, EngineReply, EngineState, StateSeeds, SubmitError,
+};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::engine::hold::{HoldChanges, HoldState, HoldTarget, RequestHold};
 use crate::epoch::Epochs;
@@ -84,6 +86,8 @@ pub(crate) struct Standby {
     /// Each host's standby engine and the launch generation it was started under, from the
     /// deployment's one allocator, in the world's order.
     generations: Vec<(String, u64)>,
+    /// The package module this standby currently has loaded.
+    package: Option<proto::config::Package>,
 }
 
 /// A replica's engine as an exec hands it over (`Leader::engine_handoff`).
@@ -646,6 +650,11 @@ impl Replica {
         self.hold.changes()
     }
 
+    /// Updates the live per-request migration ceiling applied by this replica's migrator.
+    pub(super) fn set_max_migrations(&self, max_migrations: u32) {
+        self.migrator.set_max_migrations(max_migrations);
+    }
+
     /// Retains at least `span` of scheduler reports on this replica's observer.
     pub(super) fn retain_observer_span(&self, span: Duration) {
         self.observer.retain(span);
@@ -1184,6 +1193,7 @@ impl Replica {
             .iter()
             .map(|(_, generation)| *generation)
             .collect();
+        let package = args.engine_config.package.clone();
         let started = tokio::task::spawn_blocking(move || {
             control.start(args, LaunchNumbers::Exact(&numbers), sink)
         })
@@ -1208,8 +1218,48 @@ impl Replica {
         *service::lock(&self.standby) = Some(Standby {
             client,
             generations,
+            package,
         });
         Ok(())
+    }
+
+    /// Applies a host-only program update to this replica's parked standby in place when one is
+    /// parked, avoiding an unnecessary standby restart. Falls back to restarting the standby if
+    /// the in-place swap is declined or fails.
+    pub(super) async fn sync_standby_program(
+        self: &Arc<Self>,
+        package: Option<proto::config::Package>,
+        wasm: Vec<u8>,
+    ) {
+        let client = service::lock(&self.standby)
+            .as_ref()
+            .map(|standby| Arc::clone(&standby.client));
+        let Some(client) = client else {
+            return;
+        };
+        match client
+            .operate(EngineOp::ApplyProgram {
+                package: package.clone(),
+                wasm,
+            })
+            .await
+        {
+            Ok(EngineReply::ProgramApplied { swapped: true, .. }) => {
+                if let Some(standby) = service::lock(&self.standby).as_mut()
+                    && Arc::ptr_eq(&standby.client, &client)
+                {
+                    standby.package = package;
+                }
+            }
+            Ok(_) => {
+                warn!("parked standby declined host program swap; restarting standby");
+                self.restart_standby();
+            }
+            Err(error) => {
+                warn!(%error, "updating parked standby host programs failed; restarting standby");
+                self.restart_standby();
+            }
+        }
     }
 
     /// Marks the standby of `generations` lost.
@@ -1293,6 +1343,17 @@ impl Replica {
                     let tuning = proto::config::Tuning::of(&served.engine_config, served.revision);
                     if let Err(error) = standby.client.operate(EngineOp::Tune(tuning)).await {
                         warn!(%error, "the promoted standby keeps its launch's step values");
+                    }
+                    if standby.package != served.engine_config.package
+                        && let Err(error) = standby
+                            .client
+                            .operate(EngineOp::ApplyProgram {
+                                package: served.engine_config.package.clone(),
+                                wasm: Vec::new(),
+                            })
+                            .await
+                    {
+                        warn!(%error, "the promoted standby keeps its launch's host programs");
                     }
                 }
                 *service::lock(&self.domain) = None;

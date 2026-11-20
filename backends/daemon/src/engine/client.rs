@@ -99,6 +99,13 @@ pub enum EngineOp {
         session: Vec<u8>,
         events: Vec<wire::TimedEvent>,
     },
+    /// Replaces host-only package programs (`Schedule`, `Handler`, `Controller`, `Processor`,
+    /// host-only `Probe`s) at the next step boundary (`Effect::Program`), or reports that device
+    /// code / device probes changed (`swapped = false`) so a full `Effect::Generation` runs.
+    ApplyProgram {
+        package: Option<proto::config::Package>,
+        wasm: Vec<u8>,
+    },
 }
 
 /// The payload returned by [`EngineClient::operate`].
@@ -128,6 +135,10 @@ pub enum EngineReply {
         finished: bool,
         failed: bool,
         samples: Vec<proto::report::Sample>,
+    },
+    ProgramApplied {
+        swapped: bool,
+        wasm: Vec<u8>,
     },
 }
 
@@ -958,6 +969,7 @@ impl EngineClient {
                 .await
             }
             EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
+            EngineOp::ApplyProgram { package, wasm } => self.apply_program(package, wasm).await,
         }
     }
 
@@ -1097,6 +1109,36 @@ impl EngineClient {
         {
             None => Ok(EngineReply::Empty),
             other => Err(unexpected("tune", other)),
+        }
+    }
+
+    async fn apply_program(
+        &self,
+        package: Option<proto::config::Package>,
+        wasm: Vec<u8>,
+    ) -> Result<EngineReply, String> {
+        let (directory, digest) = match package {
+            Some(pkg) => (Some(pkg.directory), pkg.digest),
+            None => (None, String::new()),
+        };
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::ApplyProgram(wire::ApplyProgram {
+                    id,
+                    directory,
+                    digest,
+                    wasm,
+                })
+            })
+            .await?
+        {
+            Some(wire::operated::Reports::ProgramApplied(applied)) => {
+                Ok(EngineReply::ProgramApplied {
+                    swapped: applied.swapped,
+                    wasm: applied.wasm,
+                })
+            }
+            other => Err(unexpected("apply_program", other)),
         }
     }
 

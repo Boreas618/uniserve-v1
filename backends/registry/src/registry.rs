@@ -100,6 +100,12 @@ impl Registry {
         self.store.data_mut().observer = Some(Box::new(observer));
     }
 
+    /// Updates the per-call wasmtime instruction fuel budget for subsequent invocations without
+    /// rebuilding or re-instantiating the loaded modules.
+    pub fn set_fuel(&mut self, fuel: u64) {
+        self.budget.fuel = fuel;
+    }
+
     /// Whether an implementation of `interface` covers `key`.
     pub fn resolves(&self, interface: &str, key: &str) -> bool {
         self.store.data().table.resolve(interface, key).is_some()

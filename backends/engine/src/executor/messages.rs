@@ -237,35 +237,21 @@ pub enum DataOperation {
         count: Option<u32>,
     },
     /// Responds to the segment table of device region `region` of every rank of `groups`.
-    SegmentTables {
-        groups: Vec<GroupId>,
-        region: u8,
-    },
+    SegmentTables { groups: Vec<GroupId>, region: u8 },
     /// Responds how many of the segments of device region `region` the ranks of `groups` gave
     /// back every such rank has room for; none when no such rank splits its memory of it.
-    FittingSegments {
-        groups: Vec<GroupId>,
-        region: u8,
-    },
+    FittingSegments { groups: Vec<GroupId>, region: u8 },
     /// Responds to the room of the device of every rank of `groups` whose memory of device region
     /// `region` is split.
-    DeviceRooms {
-        groups: Vec<GroupId>,
-        region: u8,
-    },
+    DeviceRooms { groups: Vec<GroupId>, region: u8 },
     /// Responds how many of the segments of device region `region` the ranks of `groups` hold
     /// every such rank holds beside its warm process in its GPU's quota; none when no such rank
     /// splits its memory of it.
-    WarmSegments {
-        groups: Vec<GroupId>,
-        region: u8,
-    },
+    WarmSegments { groups: Vec<GroupId>, region: u8 },
     /// Responds to the room each GPU of the ranks that hold `regions` (each region's worker groups
     /// and number) must hold for the process's warm process beside its own segments past each
     /// region's first (`WeightBinding::warm_rooms`).
-    WarmRooms {
-        regions: Vec<(Vec<GroupId>, u8)>,
-    },
+    WarmRooms { regions: Vec<(Vec<GroupId>, u8)> },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -345,6 +331,13 @@ pub enum RankOperation {
     /// Reads the spans the process keeps in its rings that ended at or after `since`
     /// (nanoseconds since the Unix epoch). Responds with [`RankReports::Spans`].
     ReadSpans { since: u64 },
+    /// Replaces host-only probes on a peer process for an [`proto::reload::Effect::Program`]
+    /// swap, installing the precompiled `.wasm` bytes directly so the peer never runs `cargo`.
+    /// Responds with [`RankReports::None`].
+    ServeProbes {
+        package: Option<proto::config::Package>,
+        wasm: Vec<u8>,
+    },
 }
 
 /// What the ranks report of a [`RankOperation`], every rank's in rank order, the main process's

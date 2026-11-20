@@ -498,7 +498,10 @@ pub(crate) async fn run_with_admin(
     };
 
     drop(service::lock(&node.listeners).take());
-    let deadline = tokio::time::Instant::now() + node.server.shutdown_timeout;
+    let shutdown_timeout = node.live().map_or(node.server.shutdown_timeout, |live| {
+        live.leader.server_config().shutdown_timeout
+    });
+    let deadline = tokio::time::Instant::now() + shutdown_timeout;
     node.accepting.cancel();
     node.shutdown.cancel();
     if let Some(task) = own.take()
@@ -515,7 +518,7 @@ pub(crate) async fn run_with_admin(
             .context("connection server failed"),
         Err(_) => {
             warn!(
-                timeout = ?node.server.shutdown_timeout,
+                timeout = ?shutdown_timeout,
                 "graceful shutdown deadline elapsed; remaining connections close"
             );
             server.abort();
@@ -528,7 +531,7 @@ pub(crate) async fn run_with_admin(
         Ok(Err(error)) => warn!(%error, "admin connection server task did not complete"),
         Err(_) => {
             warn!(
-                timeout = ?node.server.shutdown_timeout,
+                timeout = ?shutdown_timeout,
                 "graceful shutdown deadline elapsed; remaining admin connections close"
             );
             admin_server.abort();
@@ -622,15 +625,10 @@ impl Node {
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> Result<Record, String> {
-        let package = tokio::task::spawn_blocking(move || {
-            let package = Package::read(&address)?;
-            crate::package::copy::keep(&package)
-                .context("keeping the source of the package's module")?;
-            anyhow::Ok(package)
-        })
-        .await
-        .map_err(|error| format!("reading the package did not complete: {error}"))?
-        .map_err(|error| format!("{error:#}"))?;
+        let package = tokio::task::spawn_blocking(move || Package::read_and_keep(&address))
+            .await
+            .map_err(|error| format!("reading the package did not complete: {error}"))?
+            .map_err(|error| format!("{error:#}"))?;
         if package.name != self.deployment {
             return Err(format!(
                 "the package is named {}, and this daemon serves {}",
@@ -1315,7 +1313,7 @@ impl Node {
             let task_conns = Arc::clone(&self.connections);
             let task_streams = Arc::clone(&self.active_streams);
             let permit = in_flight.acquire_unbounded();
-            let request_timeout = config.server_config.request_timeout;
+            let request_timeout = leader.server_config().request_timeout;
             tokio::spawn(resume_compute_request(
                 stream,
                 task_leader,
@@ -1418,7 +1416,7 @@ impl Node {
         }
         video_jobs.cancel_all();
         status::node(&self.recorder, NodeState::Stopping, &name, None);
-        let drained = tokio::time::timeout(config.server_config.shutdown_timeout, async {
+        let drained = tokio::time::timeout(leader.server_config().shutdown_timeout, async {
             leader.drained().await;
             in_flight.drained().await;
             self.connections.flush_outbound().await;
@@ -1537,11 +1535,13 @@ impl Node {
         };
         let held = submission.map(|submission| submission.held.clone());
         let ended = match applied {
-            Ok(Convergence::Unchanged) => Ok(()),
-            Ok(Convergence::InPlace) => match &held {
-                Some(held) => Box::pin(self.hold(live, &package, number, held)).await,
-                None => Ok(()),
-            },
+            Ok(Convergence::Unchanged | Convergence::InPlace) => Ok(()),
+            Ok(Convergence::Program) => {
+                self.revisions
+                    .mark_program_effect(number)
+                    .map_err(ChangeError::state)?;
+                Ok(())
+            }
             Ok(Convergence::Update(_)) => loop {
                 phases.borrow_and_update();
                 match leader.update_phase(id) {
@@ -1655,38 +1655,6 @@ impl Node {
         }
         ended?;
         self.revisions.record(number).map_err(ChangeError::state)
-    }
-
-    async fn hold(
-        &self,
-        live: &LiveDeployment,
-        package: &Package,
-        number: u64,
-        held: &CancellationToken,
-    ) -> Result<(), ChangeError> {
-        let trial = package.config.update_config.trial;
-        tokio::select! {
-            () = tokio::time::sleep(trial) => return Ok(()),
-            () = held.cancelled() => {}
-        }
-        let current = self.revisions.current().map_err(ChangeError::state)?;
-        if let Some(current) = current {
-            let (serving, _) = self.revisions.load(current).map_err(ChangeError::state)?;
-            let restored =
-                Box::pin(
-                    live.leader
-                        .apply(serving.config, serving.stated, true, number, current),
-                )
-                .await;
-            if let Err(error) = restored {
-                warn!(
-                    revision = current,
-                    "setting the current revision's options back failed: {:#}",
-                    anyhow::Error::from(error)
-                );
-            }
-        }
-        Err(ChangeError::new(INTERRUPTED))
     }
 
     fn listeners(&self) -> anyhow::Result<[(ListenerHandoff, Vec<OwnedFd>); 3]> {
@@ -1806,34 +1774,16 @@ impl Node {
         let live = self
             .live()
             .ok_or_else(|| ChangeError::new("the deployment does not serve"))?;
-        let began = Instant::now();
         live.leader.replicas()[0].start_standby();
         let (stored, _) = self.revisions.load(number).map_err(ChangeError::state)?;
         let held = command.map_or_else(CancellationToken::new, command::Connection::held);
         let submission = Submission {
-            held: held.clone(),
+            held,
             image: None,
             connection: None,
             executed: true,
         };
-        let trial = stored.config.update_config.trial;
-        let converged =
-            Box::pin(self.converge(&live, number, stored, force, Some(&submission), None)).await;
-        let record = converged?;
-        if live.leader.update_phase(number).is_none() {
-            tokio::select! {
-                () = tokio::time::sleep(trial) => {}
-                () = held.cancelled() => {
-                    let seconds = began.elapsed().as_secs_f64();
-                    self.revisions
-                        .ended(number, Status::RolledBack, INTERRUPTED.to_owned(), seconds)
-                        .map_err(ChangeError::state)?;
-                    self.observe_revision(number);
-                    return Err(ChangeError::new(INTERRUPTED));
-                }
-            }
-        }
-        Ok(record)
+        Box::pin(self.converge(&live, number, stored, force, Some(&submission), None)).await
     }
 
     fn observe_revision(&self, number: u64) {
