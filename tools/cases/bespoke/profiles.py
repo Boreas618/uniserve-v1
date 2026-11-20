@@ -101,7 +101,17 @@ def main() -> None:
         'root = "."',
         "",
     ]
-    for name in ["qwen-tp1", "qwen-mtp", "qwen-tp4ep"]:
+    # Each configuration and the vLLM configuration whose load, sampling and
+    # metrics its points take: the module configurations measure the
+    # interface's own cost against the same load as the built-in ones.
+    configurations = {
+        "qwen-tp1": "qwen-tp1",
+        "qwen-mtp": "qwen-mtp",
+        "qwen-tp4ep": "qwen-tp4ep",
+        "qwen-tp1-module": "qwen-tp1",
+        "qwen-mtp-module": "qwen-mtp",
+    }
+    for name, measured in configurations.items():
         lines += [
             f"[servers.uniserve-{name}]",
             'host = "127.0.0.1"',
@@ -116,7 +126,7 @@ def main() -> None:
         for rate in ["r4", "r16", "inf"]:
             # The vLLM point's tables, renamed: the same load, sampling and
             # metrics.
-            prefix = f"[benchmarks.vllm-{name}-{rate}"
+            prefix = f"[benchmarks.vllm-{measured}-{rate}"
             tables = re.split(r"\n(?=\[)", text)
             block = "\n".join(
                 t
@@ -124,10 +134,13 @@ def main() -> None:
                 if t.startswith(prefix + "]") or t.startswith(prefix + ".")
             )
             block = block.replace(
-                f"vllm-{name}-{rate}", f"uniserve-{name}-{rate}"
+                f"vllm-{measured}-{rate}", f"uniserve-{name}-{rate}"
             )
             block = block.replace(
-                f'server = "vllm-{name}"', f'server = "uniserve-{name}"'
+                f'server = "vllm-{measured}"', f'server = "uniserve-{name}"'
+            )
+            block = block.replace(
+                f'configuration = "{measured}"', f'configuration = "{name}"'
             )
             block = re.sub(
                 r'system = "vllm 0\.34\.0"',
@@ -179,7 +192,7 @@ def main() -> None:
         "",
     ]
     lines += video_points(tree, case)
-    for name in ["qwen-tp1", "qwen-mtp", "qwen-tp4ep"]:
+    for name in configurations:
         points = ", ".join(
             f'"uniserve-{name}-{r}"' for r in ["r4", "r16", "inf"]
         )
