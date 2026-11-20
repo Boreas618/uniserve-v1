@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::observation::record::Recorder;
 use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::{MatchedPath, Request};
+use axum::extract::Request;
 use axum::http::header::{HeaderName, RETRY_AFTER};
 use axum::http::{HeaderValue, Method};
 use axum::middleware::Next;
@@ -188,21 +188,6 @@ impl ConcurrencyLimit {
         }
     }
 
-    /// Admits `request` under a permit, or responds to it with the response
-    /// `overloaded` renders from the shedding message, in the error shape of
-    /// the route.
-    pub(crate) async fn admit(
-        self,
-        overloaded: fn(String) -> Response,
-        request: Request,
-        next: Next,
-    ) -> Response {
-        match self.permit() {
-            Some(permit) => guard_body(next.run(request).await, permit),
-            None => self.shed(overloaded),
-        }
-    }
-
     /// A permit, which a response holds until its body is dropped ([`guard_body`]); `None`
     /// when every permit is taken.
     pub(crate) fn permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -228,35 +213,13 @@ impl ConcurrencyLimit {
 /// Records each request of the API server into the observation store
 /// (`uniserve_http_requests_total`, `uniserve_http_request_duration_seconds`).
 ///
-/// It wraps the API's routes alone (the router's fallback is outside it), so
-/// every request it sees matched a route's path: the `handler` label is that
-/// route's template, a method the route does not serve included, and the
-/// `method` label the request method, `other` for a method outside the
-/// standard set, which keeps the label set bounded. The `status` label is the status class of the
-/// response head, so a stream that fails after its head was sent still counts
-/// under that class. The duration is measured until the response body is
-/// dropped: an SSE handler returns its body at once, so observing at handler
-/// return would record a near-zero duration.
-pub(crate) async fn track_http_metrics(
-    recorder: Recorder,
-    request: Request,
-    next: Next,
-) -> Response {
-    #[expect(
-        clippy::expect_used,
-        reason = "the layer wraps the API's routes, and the router names the route of every \
-                  request it hands one"
-    )]
-    let handler = request
-        .extensions()
-        .get::<MatchedPath>()
-        .expect("a matched route")
-        .as_str()
-        .to_owned();
-    record_http_metrics(recorder, handler, request, next).await
-}
-
-/// [`track_http_metrics`] for a request served at the handler path `handler`.
+/// The `handler` label is the path of the handler that serves the request (`unmatched` for a
+/// path no handler covers), a method the handler refuses included, which keeps the label set
+/// bounded; the `method` label is the request method, `other` for a method outside the
+/// standard set. The `status` label is the status class of the response head, so a stream that
+/// fails after its head was sent still counts under that class. The duration is measured until
+/// the response body is dropped: an SSE response returns its body at once, so observing at
+/// handler return would record a near-zero duration.
 pub(crate) async fn record_http_metrics(
     recorder: Recorder,
     handler: String,

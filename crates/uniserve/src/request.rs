@@ -6,6 +6,24 @@ use crate::base::{self, RequestField};
 use crate::schedule::GroupId;
 use crate::time::Instant;
 
+/// What a handler asks of the base for an HTTP request: a new request to compute, or an
+/// operation on the record of a background request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Action {
+    /// A chat completion request in OpenAI's schema.
+    Chat(Vec<u8>),
+    /// A video request, of its media type.
+    Video { content_type: String, body: Vec<u8> },
+    /// The record of a background request.
+    Retrieve(String),
+    /// The records of every background request.
+    List,
+    /// A background request cancelled and its record removed.
+    Cancel(String),
+    /// A background request's media.
+    Content(String),
+}
+
 /// The identifier of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub u64);
@@ -16,14 +34,17 @@ pub struct RequestId(pub u64);
 pub struct Request {
     pub(crate) id: RequestId,
     pub(crate) group: Option<GroupId>,
-    /// A new request's parsed request as a handler states it: a chat completion request in
-    /// OpenAI's schema; `None` for the view of a request the base already records.
+    /// What a handler asks of the base; `None` for the view of a request the base already
+    /// records.
     #[serde(default)]
-    pub(crate) chat: Option<Vec<u8>>,
+    pub(crate) action: Option<Action>,
     /// Whether the handler that accepted the request responds to each step's outputs as they
     /// come rather than once at its end.
     #[serde(default)]
     pub(crate) streamed: bool,
+    /// Whether the base computes the request apart from its connection and keeps its record.
+    #[serde(default)]
+    pub(crate) background: bool,
     /// The extra fields the handler that accepted the request stored with it.
     #[serde(default)]
     pub(crate) extras: Vec<(String, String)>,
@@ -35,9 +56,18 @@ impl Request {
         Self {
             id,
             group,
-            chat: None,
+            action: None,
             streamed: false,
+            background: false,
             extras: Vec::new(),
+        }
+    }
+
+    /// A request asking `action` of the base.
+    fn asking(action: Action) -> Self {
+        Self {
+            action: Some(action),
+            ..Self::new(RequestId(0), None)
         }
     }
 
@@ -45,13 +75,45 @@ impl Request {
     /// OpenAI's schema (`messages`, `max_tokens`, the sampling fields, `logprobs`), which the
     /// base parses into the request's record and computes as any chat request.
     pub fn chat(body: Vec<u8>) -> Self {
-        Self {
-            id: RequestId(0),
-            group: None,
-            chat: Some(body),
-            streamed: false,
-            extras: Vec::new(),
-        }
+        Self::asking(Action::Chat(body))
+    }
+
+    /// A new video generation: `body` is a video request (`model`, `prompt`, `size`, `seconds`,
+    /// `input_references`, ...) of the media type `content_type`, JSON or a
+    /// `multipart/form-data` form of text parts, which the base parses and computes.
+    pub fn video(content_type: impl Into<String>, body: Vec<u8>) -> Self {
+        Self::asking(Action::Video {
+            content_type: content_type.into(),
+            body,
+        })
+    }
+
+    /// The record of the background request `id`.
+    pub fn retrieve(id: impl Into<String>) -> Self {
+        Self::asking(Action::Retrieve(id.into()))
+    }
+
+    /// The records of every background request the base keeps.
+    pub fn list() -> Self {
+        Self::asking(Action::List)
+    }
+
+    /// The background request `id` cancelled and its record removed.
+    pub fn cancel(id: impl Into<String>) -> Self {
+        Self::asking(Action::Cancel(id.into()))
+    }
+
+    /// The media the background request `id` generated.
+    pub fn content(id: impl Into<String>) -> Self {
+        Self::asking(Action::Content(id.into()))
+    }
+
+    /// The request, computed apart from its connection: the base keeps its record, which
+    /// [`Self::retrieve`] reads, and responds once at once with it.
+    #[must_use]
+    pub fn background(mut self) -> Self {
+        self.background = true;
+        self
     }
 
     /// The request, responded to as each step produces outputs rather than once at its end
@@ -70,10 +132,14 @@ impl Request {
         self
     }
 
-    /// The chat completion request a handler stated for a new request; `None` for a request
-    /// the base already records.
-    pub fn body(&self) -> Option<&[u8]> {
-        self.chat.as_deref()
+    /// What the handler asked of the base; `None` for a request the base already records.
+    pub fn action(&self) -> Option<&Action> {
+        self.action.as_ref()
+    }
+
+    /// Whether the base computes the request apart from its connection.
+    pub fn is_background(&self) -> bool {
+        self.background
     }
 
     /// Whether the handler responds to the request's outputs as each step produces them.
@@ -81,11 +147,13 @@ impl Request {
         self.streamed
     }
 
-    /// The request without its stated chat completion request: what the base hands the
-    /// handler back at each response, its extra fields kept.
+    /// The request without the body it stated: what the base hands the handler back at each
+    /// response, its action's kind and extra fields kept.
     #[must_use]
     pub fn accepted(mut self) -> Self {
-        self.chat = None;
+        if let Some(Action::Chat(body) | Action::Video { body, .. }) = &mut self.action {
+            body.clear();
+        }
         self
     }
 

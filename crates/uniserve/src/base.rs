@@ -91,6 +91,7 @@ mod imports {
         pub(super) fn queue_options() -> u64;
         pub(super) fn models() -> u64;
         pub(super) fn now() -> u64;
+        pub(super) fn capabilities() -> u64;
         pub(super) fn group_hit(group: u32, request: u64) -> u32;
         pub(super) fn series(name: *const u8, len: usize) -> u32;
         pub(super) fn series_quantile(series: u32, window_ns: u64, quantile: f64) -> f64;
@@ -812,6 +813,20 @@ pub fn request_extra(request: &Request, name: &str) -> Option<String> {
         native::expect("request_extra", |host| {
             Ok(host.request_extra(request.id().0, name))
         })
+    }
+}
+
+/// What the base serves a video model with, as JSON; empty for any other model.
+pub fn capabilities() -> Vec<u8> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import with no arguments; it hands over the document's bytes.
+        crate::abi::guest::take(unsafe { imports::capabilities() })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::expect("capabilities", |host| Ok(host.capabilities()))
     }
 }
 

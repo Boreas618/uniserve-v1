@@ -301,6 +301,11 @@ pub trait Host: Send + 'static {
         Vec::new()
     }
 
+    /// What the base serves a video model with, as JSON; empty for any other model.
+    fn capabilities(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
     /// The message of the options that serve.
     fn queue_options(&mut self) -> Vec<u8> {
         Vec::new()

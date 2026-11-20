@@ -28,11 +28,13 @@ use proto::handoff::stream::Application;
 use thiserror_ext::AsReport as _;
 use tracing::error;
 use uniserve::handler::{Failure, Logprob, Output, Stop, Usage, http};
+use uniserve::request::Action;
 use validator::Validate as _;
 
 use crate::api::body::{Document, Opening, Session, Step};
 use crate::api::events::{Events, Next as EventStep, Stats};
 use crate::api::input::Processor;
+use crate::api::openai::video_jobs::VideoJobs;
 use crate::api::openai::{ApiError, RequestId, Trace};
 use crate::api::output::chat::AssistantBlockKind;
 use crate::api::output::{OutputProcessor, RequestOutput, finish_reason_name};
@@ -41,6 +43,8 @@ use crate::api::protocol::ChatCompletionRequest;
 use crate::http::middleware::{ConcurrencyLimit, guard_body};
 use crate::http::state::AppState;
 use crate::leader::Task;
+
+mod video;
 
 /// Serves a request at the path of the handler that covers it.
 pub(crate) async fn serve(
@@ -62,6 +66,7 @@ pub(crate) async fn serve(
         return ApiError::server_error("the request was not given its identity").into_response();
     };
     let limit = extensions.get::<ConcurrencyLimit>();
+    let jobs = extensions.get::<Arc<VideoJobs>>();
 
     // The request's receipt ends with its body read; its latencies count from here.
     service::span::end(service::span::Stage::Receive, trace);
@@ -90,12 +95,30 @@ pub(crate) async fn serve(
     let models = std::iter::once(app.leader.served_model_name().to_string())
         .chain(app.leader.adapter_names())
         .collect();
+    let videos = app
+        .leader
+        .supported_tasks()
+        .contains(&Task::VideoGeneration);
+    let capabilities = match jobs.filter(|_| videos) {
+        Some(jobs) => serde_json::json!({
+            "video": app.leader.processor().video_capabilities(),
+            "video_jobs": {
+                "max_retained_bytes": jobs.settings().max_bytes,
+                "retention_seconds": jobs.settings().retention.as_secs(),
+            },
+        })
+        .to_string()
+        .into_bytes(),
+        None => Vec::new(),
+    };
 
     // The handler's calls run in the registry, one at a time, off the runtime's threads.
     let accepting = Arc::clone(&processors);
     let handled = path.clone();
-    let accepted =
-        tokio::task::spawn_blocking(move || accepting.accept(&handled, &http, models)).await;
+    let accepted = tokio::task::spawn_blocking(move || {
+        accepting.accept(&handled, &http, models, capabilities)
+    })
+    .await;
     let request = match accepted {
         Ok(Ok(Ok(request))) => request,
         Ok(Ok(Err(response))) => return response_of(response),
@@ -108,22 +131,33 @@ pub(crate) async fn serve(
         }
     };
 
-    let Some(stated) = request.body() else {
-        return ApiError::server_error(format!(
-            "the handler of {path} returned a request that states nothing to compute"
-        ))
-        .into_response();
+    // A chat request is served by a model that generates tokens, every other action by one
+    // that generates video.
+    let (stated, task) = match request.action() {
+        Some(Action::Chat(stated)) => (Some(stated.clone()), Task::Generate),
+        Some(_) => (None, Task::VideoGeneration),
+        None => {
+            return ApiError::server_error(format!(
+                "the handler of {path} returned a request that asks nothing of the base"
+            ))
+            .into_response();
+        }
     };
-    if !app.leader.supported_tasks().contains(&Task::Generate) {
+    let (true, Some(jobs)) = (app.leader.supported_tasks().contains(&task), jobs) else {
         return ApiError::not_found(
             "route_not_found",
             format!("no route serves {method} {path}"),
         )
         .into_response();
-    }
+    };
 
-    // A request that computes holds a permit of the in-flight limit until its body is dropped.
-    let permit = match limit {
+    // A request that computes while its connection waits holds a permit of the in-flight limit
+    // until its body is dropped.
+    let computes = matches!(
+        request.action(),
+        Some(Action::Chat(_) | Action::Video { .. })
+    ) && !request.is_background();
+    let permit = match limit.filter(|_| computes) {
         Some(limit) => match limit.permit() {
             Some(permit) => Some(permit),
             None => {
@@ -134,7 +168,11 @@ pub(crate) async fn serve(
         },
         None => None,
     };
-    let chat = match parse(stated, trace) {
+    let Some(stated) = stated else {
+        let response = video::serve(&app, jobs, &processors, &path, &base_id, trace, request).await;
+        return guard_body(response, permit);
+    };
+    let chat = match parse(&stated, trace) {
         Ok(chat) => chat,
         Err(error) => return error.into_response(),
     };
@@ -209,7 +247,7 @@ fn is_event_stream(headers: &[(String, String)]) -> bool {
 
 /// The status and headers a handler responded, as the connection writes them; a header that is
 /// not one is left out.
-fn head_of(response: &http::Response) -> (StatusCode, Vec<(HeaderName, HeaderValue)>) {
+pub(super) fn head_of(response: &http::Response) -> (StatusCode, Vec<(HeaderName, HeaderValue)>) {
     let status =
         StatusCode::from_u16(response.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let headers = response
@@ -226,7 +264,7 @@ fn head_of(response: &http::Response) -> (StatusCode, Vec<(HeaderName, HeaderVal
 }
 
 /// A handler's whole response as the connection writes it.
-fn response_of(response: http::Response) -> Response {
+pub(super) fn response_of(response: http::Response) -> Response {
     let (status, headers) = head_of(&response);
     let mut written = Response::new(Body::from(response.into_body()));
     *written.status_mut() = status;
@@ -235,7 +273,7 @@ fn response_of(response: http::Response) -> Response {
 }
 
 /// The failure a handler is told of for `error`.
-fn failure(error: &ApiError) -> Failure {
+pub(super) fn failure(error: &ApiError) -> Failure {
     let document = error.to_error_response();
     Failure {
         status: error.status_code().as_u16(),

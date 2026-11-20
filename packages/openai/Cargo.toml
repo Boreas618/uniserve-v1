@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The built-in endpoints of the OpenAI API: chat completions, the model listing and the video routes, each a handler at its path."
+description = "The built-in endpoints of the OpenAI API: chat completions, the model listing, video generation and video jobs, each a handler at its path."
 
 [dependencies]
 serde.workspace = true

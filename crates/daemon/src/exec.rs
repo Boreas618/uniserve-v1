@@ -55,12 +55,13 @@ use service::SocketHandoff;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::api::openai::video_jobs::{VideoJob, VideoJobs};
+use crate::api::openai::video_jobs::VideoJobs;
 use crate::config::Stated;
 use crate::engine::control::EngineControl;
 use crate::http::listener::{Listener, ListenerHandoff};
 use crate::leader::{Leader, stats_sink};
 use crate::supervision::{Daemon, ServiceHandoff};
+use uniserve::handler::Job;
 
 /// The formats of the handoff this build writes and reads.
 pub(crate) const FORMATS: service::Versions = service::Versions::one(1);
@@ -125,7 +126,7 @@ pub(crate) struct Handoff {
     commanded: Option<usize>,
     streams: Vec<Indexed<streams::StreamHandoff>>,
     idle: Vec<Indexed<Vec<u8>>>,
-    jobs: Vec<(VideoJob, Option<(u64, usize)>)>,
+    jobs: Vec<(Job, Option<(u64, usize)>)>,
     /// The change the next image converges.
     then: Option<Change>,
     /// Whether the leader's admissions were paused (new requests waited).

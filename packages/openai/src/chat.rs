@@ -336,7 +336,8 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                 events.push(Event::Done);
             }
             Output::Failed(failed) => events.push(Event::Failed(failed.clone())),
-            Output::Text(_) | Output::Reasoning(_) => {}
+            // A chat completion has no record or media; text left empty adds nothing.
+            Output::Text(_) | Output::Reasoning(_) | Output::Job(_) | Output::Media { .. } => {}
         }
     }
     events
@@ -396,6 +397,7 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
                 usage,
             } => finished = Some((reason, stop, *tool_calls, usage)),
             Output::Failed(failed) => return failure(failed),
+            Output::Job(_) | Output::Media { .. } => {}
         }
     }
 

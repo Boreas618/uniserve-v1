@@ -1,7 +1,7 @@
 //! Process-local video jobs and immutable retained artifacts.
 //!
-//! `VideoJobs` is the job store behind the asynchronous video routes in
-//! `openai::videos`. It holds each job's public record, its generated
+//! `VideoJobs` is the job store behind the video jobs of the built-in package
+//! `openai` (`api::handlers`): the base's background requests. It holds each job's public record, its generated
 //! artifact once complete, and the cancellation token of its detached
 //! generation task, and it tracks those tasks so server shutdown can wait for
 //! them. Server shutdown cancels every job; an exec hands them over (below).
@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use proto::request::ArtifactMedia;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -34,58 +33,7 @@ use tokio_util::task::TaskTracker;
 use crate::api::output::RequestOutput;
 use crate::api::output::video::VideoStreamError;
 use proto::config::VideoJobConfig;
-
-/// Public job record, serialized in the responses of the video job routes.
-///
-/// Timestamps are Unix seconds since the epoch.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VideoJob {
-    pub id: String,
-    pub object: String,
-    pub model: String,
-    pub created_at: u64,
-    pub completed_at: Option<u64>,
-    /// Set with `completed_at`, to the store's retention after it.
-    pub expires_at: Option<u64>,
-    /// Duration in seconds of the frames the model generates, `num_frames` at
-    /// `fps`, as a decimal string as the OpenAI video record states it.
-    pub seconds: String,
-    /// Frames the model generates.
-    pub num_frames: u32,
-    /// The output's frame rate.
-    pub fps: u32,
-    /// The generated raster, `WxH` in pixels.
-    pub size: String,
-    pub status: JobStatus,
-    /// The generation phase the engine last reported, while the job is in progress: a phase of
-    /// the model's own pipeline, which the engine names.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    /// Completed inference steps; set to `total_steps` on success.
-    pub completed_steps: u32,
-    pub total_steps: u32,
-    /// Seconds from scheduling until the runtime reported completion; set
-    /// on a successful finish.
-    pub inference_time_s: Option<f64>,
-    /// Seconds each generation phase lasted; set with `inference_time_s`.
-    pub stage_durations: Option<BTreeMap<String, f64>>,
-    pub error: Option<VideoFailure>,
-}
-
-/// Where a job is: `queued` when the video routes create its record, `in_progress` from the
-/// engine's first report on, and `completed` or `failed` once it finished.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JobStatus {
-    /// Created; the engine has reported nothing yet.
-    Queued,
-    /// The engine reports progress.
-    InProgress,
-    /// Generated; the artifact is retained.
-    Completed,
-    /// Ended without an artifact; the record states the failure.
-    Failed,
-}
+use uniserve::handler::{Failure, Job, JobStatus};
 
 /// The phase a generation is in from its scheduling until the engine reports the first phase
 /// of the model's pipeline.
@@ -163,28 +111,20 @@ impl StageClock {
     }
 }
 
-/// Failure reported on a `failed` job.
-///
-/// The code is the video stream error's (`VideoStreamError::code`), or
-/// `artifact_capacity_exceeded` from `VideoJobs::finish`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VideoFailure {
-    pub code: String,
-    pub message: String,
-}
-
-impl From<VideoStreamError> for VideoFailure {
-    fn from(error: VideoStreamError) -> Self {
-        Self {
-            code: error.code().to_owned(),
-            message: error.to_string(),
-        }
+/// The failure of a job a video stream ended with: the stream error's code
+/// (`VideoStreamError::code`) and its text.
+pub fn stream_failure(error: &VideoStreamError) -> Failure {
+    Failure {
+        status: 500,
+        code: error.code().to_owned(),
+        message: error.to_string(),
+        param: None,
     }
 }
 
 /// One entry of the job table.
 struct RetainedJob {
-    record: VideoJob,
+    record: Job,
     /// The generated artifact; set only on successful completion.
     media: Option<Arc<RetainedMedia>>,
     /// Shared with the job's generation task and its expiry timer; a child
@@ -224,7 +164,7 @@ impl AsRef<[u8]> for RetainedMedia {
 
 /// Where a daemon an exec replaced sends each change of a job it
 /// still generates: the record, and the artifact once it completed.
-pub type Relay = Box<dyn Fn(&VideoJob, Option<&Arc<RetainedMedia>>) + Send + Sync>;
+pub type Relay = Box<dyn Fn(&Job, Option<&Arc<RetainedMedia>>) + Send + Sync>;
 
 /// Process-local job table, its byte budget, and its generation tasks.
 pub struct VideoJobs {
@@ -271,7 +211,7 @@ impl VideoJobs {
     /// The token is cancelled when the job is deleted or the server shuts
     /// down; the task must then end. Record IDs are server-generated UUIDs,
     /// so an insert never replaces another job.
-    pub fn start<F>(&self, record: VideoJob, generation: impl FnOnce(CancellationToken) -> F)
+    pub fn start<F>(&self, record: Job, generation: impl FnOnce(CancellationToken) -> F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -294,13 +234,13 @@ impl VideoJobs {
         self.tasks.wait().await;
     }
 
-    pub fn get(&self, id: &str) -> Option<VideoJob> {
+    pub fn get(&self, id: &str) -> Option<Job> {
         self.entries().get(id).map(|job| job.record.clone())
     }
 
     /// Returns a snapshot of every retained record, newest first, with ties on
     /// `created_at` ordered by descending ID.
-    pub fn list(&self) -> Vec<VideoJob> {
+    pub fn list(&self) -> Vec<Job> {
         let entries = self.entries();
         let mut records: Vec<_> = entries.values().map(|job| job.record.clone()).collect();
         records.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
@@ -324,7 +264,7 @@ impl VideoJobs {
     /// `try_acquire_many_owned` takes a `u32` count and does not wait, so an artifact larger
     /// than `u32::MAX` bytes and an exhausted budget both fail with
     /// `artifact_capacity_exceeded`.
-    fn retain(&self, media: Arc<dyn ArtifactMedia>) -> Result<Arc<RetainedMedia>, VideoFailure> {
+    fn retain(&self, media: Arc<dyn ArtifactMedia>) -> Result<Arc<RetainedMedia>, Failure> {
         u32::try_from(media.bytes().len())
             .ok()
             .and_then(|bytes| Arc::clone(&self.bytes).try_acquire_many_owned(bytes).ok())
@@ -334,12 +274,14 @@ impl VideoJobs {
                     _bytes: permit,
                 })
             })
-            .ok_or_else(|| VideoFailure {
+            .ok_or_else(|| Failure {
+                status: 507,
                 code: "artifact_capacity_exceeded".to_owned(),
                 message: format!(
                     "retained videos and active downloads exceed the {}-byte limit",
                     self.settings.max_bytes
                 ),
+                param: None,
             })
     }
 
@@ -375,7 +317,7 @@ impl VideoJobs {
     pub fn finish(
         self: &Arc<Self>,
         id: &str,
-        result: Result<Arc<dyn ArtifactMedia>, VideoFailure>,
+        result: Result<Arc<dyn ArtifactMedia>, Failure>,
         timing: Option<GenerationTiming>,
     ) {
         let mut entries = self.entries();
@@ -411,7 +353,7 @@ impl VideoJobs {
     /// Every record and artifact, for the next image of an exec to go
     /// on with ([`Self::adopt`]); each later change of a job, which this
     /// store's generation tasks still make, goes to `relay`.
-    pub fn hand_over(&self, relay: Relay) -> Vec<(VideoJob, Option<Arc<RetainedMedia>>)> {
+    pub fn hand_over(&self, relay: Relay) -> Vec<(Job, Option<Arc<RetainedMedia>>)> {
         let entries = self.entries();
         *::service::lock(&self.relay) = Some(relay);
         entries
@@ -422,7 +364,7 @@ impl VideoJobs {
 
     /// Sends a job's change to the next image, once the store was passed
     /// over.
-    fn relay(&self, record: &VideoJob, media: Option<&Arc<RetainedMedia>>) {
+    fn relay(&self, record: &Job, media: Option<&Arc<RetainedMedia>>) {
         if let Some(relay) = ::service::lock(&self.relay).as_ref() {
             relay(record, media);
         }
@@ -436,7 +378,7 @@ impl VideoJobs {
     /// forgets it.
     ///
     /// Must run inside a Tokio runtime, because it spawns the timer task.
-    pub fn adopt(self: &Arc<Self>, mut record: VideoJob, media: Option<Arc<dyn ArtifactMedia>>) {
+    pub fn adopt(self: &Arc<Self>, mut record: Job, media: Option<Arc<dyn ArtifactMedia>>) {
         let media = match media.map(|media| self.retain(media)).transpose() {
             Ok(media) => media,
             Err(failure) => {
@@ -492,10 +434,9 @@ mod tests {
 
     use super::*;
 
-    fn record(id: &str) -> VideoJob {
-        VideoJob {
+    fn record(id: &str) -> Job {
+        Job {
             id: id.to_owned(),
-            object: "video".to_owned(),
             model: "FastH3".to_owned(),
             created_at: crate::api::since_epoch().as_secs(),
             completed_at: None,
@@ -552,9 +493,11 @@ mod tests {
         // A completion racing the deletion must not recreate the record.
         jobs.finish(
             "video-a",
-            Err(VideoFailure {
+            Err(Failure {
+                status: 500,
                 code: "cancelled".to_owned(),
                 message: "cancelled".into(),
+                param: None,
             }),
             None,
         );
@@ -575,9 +518,11 @@ mod tests {
 
         jobs.finish(
             "video-0",
-            Err(VideoFailure {
+            Err(Failure {
+                status: 500,
                 code: "generation_failed".to_owned(),
                 message: "decoder failed".into(),
+                param: None,
             }),
             None,
         );

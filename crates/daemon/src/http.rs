@@ -35,7 +35,6 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 use crate::api::openai::video_jobs::VideoJobs;
-use crate::api::openai::{ApiError, videos};
 use crate::config::{Config, MediaConfig, ServerConfig};
 use crate::http::listener::Listener;
 use crate::http::middleware::ConcurrencyLimit;
@@ -264,19 +263,18 @@ async fn member(
 /// `handoff`, the node's registry of the responses an exec hands over.
 ///
 /// Every engine serves the operational route `/health`, which takes no API key
-/// and is not recorded, and `/version`, which takes the key but is not
-/// recorded. `GET /v1/models` and the routes of
-/// each served task (`Leader::supported_tasks`) take the key and are counted.
-/// The generation routes (chat completions, image generation and synchronous
-/// video) share the in-flight limit. A path no route serves is served by the deployment's
-/// handler that covers it (`api::handlers`), behind the same key, and otherwise gets the API's
-/// error document, a 404 whose code is `route_not_found`.
+/// and is not recorded, and `/version` and `/metrics`, which take the key but are not
+/// recorded. Every other path is the API's: it is served by the handler that covers it
+/// (`api::handlers`, the built-in package `openai` and the deployment's), behind the same key,
+/// and is counted; a request that computes while its connection waits is admitted under the
+/// in-flight limit; a path no handler covers, or an action the served model does not perform
+/// (`Leader::supported_tasks`), gets the API's error document, a 404 whose code is
+/// `route_not_found`.
 ///
 /// Layers apply from the outside in: request ID (which also sets the
 /// `X-Request-Id` response header when enabled), tracing, body limit, API
-/// key, the HTTP record (`middleware::track_http_metrics`), the concurrency
-/// limit, and the request timeout, so a shed or timed-out request is recorded
-/// and carries its request ID.
+/// key, the HTTP record (`middleware::record_http_metrics`) and the request timeout, so a shed
+/// or timed-out request is recorded and carries its request ID.
 pub(crate) fn router(
     engine: Arc<Leader>,
     jobs: Arc<VideoJobs>,
@@ -284,63 +282,39 @@ pub(crate) fn router(
     video_body_limit: usize,
     handoff: Arc<handoff::Handoff>,
 ) -> Router {
-    // Every route is recorded into the deployment's own observation store.
-    let recorder = engine.recorder().clone();
-    let timeout = |router: Router| match server.request_timeout {
-        Some(timeout) => router.layer(from_fn(move |request: Request, next: Next| {
-            middleware::enforce_timeout(timeout, request, next)
-        })),
-        None => router,
-    };
     let limit = server
         .max_concurrent_requests
         .map(|limit| ConcurrencyLimit::new(limit, server.retry_after));
-    let limited = |router: Router, overloaded: fn(String) -> Response| match &limit {
-        Some(limit) => {
-            let limit = limit.clone();
-            router.route_layer(from_fn(move |request: Request, next: Next| {
-                limit.clone().admit(overloaded, request, next)
-            }))
-        }
-        None => router,
-    };
 
     let app = state::AppState::shared(
         Arc::clone(&engine),
         Arc::clone(&handoff),
         server.stream_keep_alive,
     );
-    // The video routes, of a video model alone; their generation route is admitted under the
-    // in-flight limit.
-    let overloaded =
-        |message| ApiError::service_unavailable("server_overloaded", message).into_response();
-    let mut api = Router::new();
-    if engine.supported_tasks().contains(&Task::VideoGeneration) {
-        let generation = videos::generation_router(Arc::clone(&app), video_body_limit);
-        let jobs = videos::job_router(Arc::clone(&app), Arc::clone(&jobs), video_body_limit);
-        api = timeout(jobs).merge(limited(timeout(generation), overloaded));
-    }
-    let routed = recorder.clone();
-    let api = api.layer(from_fn(move |request: Request, next: Next| {
-        middleware::track_http_metrics(routed.clone(), request, next)
-    }));
-
-    // Every other path is served by the handler that covers it (`api::handlers`): the built-in
-    // endpoints and the deployment's. A handled request that computes is admitted under the
-    // in-flight limit, which the handler path reads; every handled request is recorded under the
-    // path of the handler that serves it.
+    // Every API path is served by the handler that covers it (`api::handlers`): the built-in
+    // endpoints and the deployment's. A handled request that computes while its connection
+    // waits is admitted under the in-flight limit, which the handler path reads with the job
+    // store; every handled request is recorded under the path of the handler that serves it. A
+    // video model's requests may carry condition media inline, so their body limit is the media
+    // total.
     let mut handled = Router::new()
         .fallback(crate::api::handlers::serve)
-        .with_state(Arc::clone(&app));
+        .with_state(Arc::clone(&app))
+        .layer(axum::Extension(Arc::clone(&jobs)));
     if let Some(limit) = &limit {
         handled = handled.layer(axum::Extension(limit.clone()));
+    }
+    if engine.supported_tasks().contains(&Task::VideoGeneration) {
+        handled = handled.layer(DefaultBodyLimit::max(video_body_limit));
     }
     if let Some(timeout) = server.request_timeout {
         handled = handled.layer(from_fn(move |request: Request, next: Next| {
             middleware::enforce_timeout(timeout, request, next)
         }));
     }
+    // Every handled request is recorded into the deployment's own observation store.
     let handlers = Arc::clone(&engine);
+    let recorder = engine.recorder().clone();
     handled = handled.layer(from_fn(move |request: Request, next: Next| {
         let path = handlers
             .processor()
@@ -355,13 +329,10 @@ pub(crate) fn router(
             middleware::require_api_key(Arc::clone(&key), request, next)
         }));
     }
-    let mut authenticated = Router::new()
-        .route("/version", get(version))
-        .route(
-            "/metrics",
-            get(metrics).with_state(engine.recorder().clone()),
-        )
-        .merge(api);
+    let mut authenticated = Router::new().route("/version", get(version)).route(
+        "/metrics",
+        get(metrics).with_state(engine.recorder().clone()),
+    );
     if let Some(key) = &server.api_key {
         let key: Arc<str> = Arc::from(key.as_str());
         authenticated = authenticated.layer(from_fn(move |request: Request, next: Next| {

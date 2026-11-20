@@ -9,18 +9,25 @@
 //! [`ChatCompletions`].
 //!
 //! - `POST /v1/chat/completions`: [`ChatCompletions`];
-//! - `GET /v1/models`: [`Models`].
+//! - `GET /v1/models`: [`Models`];
+//! - `/v1/videos` and every path below it (`/v1/videos/sync`, `/v1/videos/{id}`,
+//!   `/v1/videos/{id}/content`): [`Videos`];
+//! - `GET /v1/capabilities`: [`Capabilities`].
 
 mod chat;
 mod error;
 mod models;
+mod videos;
 
 pub use chat::ChatCompletions;
 pub use error::failure;
 pub use models::Models;
+pub use videos::{Capabilities, Videos};
 
 /// Registers every endpoint at its path.
 pub fn register() {
     uniserve::register::handler("/v1/chat/completions", ChatCompletions);
     uniserve::register::handler("/v1/models", Models);
+    uniserve::register::handler("/v1/videos", Videos);
+    uniserve::register::handler("/v1/capabilities", Capabilities);
 }
