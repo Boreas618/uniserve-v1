@@ -18,8 +18,8 @@
 //! recent raw keys and their rotary coordinates, written at `position mod capacity`, whose
 //! snapshots keep whole groups of `group` rows.
 
-use crate::compute::Arg;
-use crate::ops::Op;
+use super::core::Op;
+use crate::ops::device::Arg;
 use crate::tensor::Tensor;
 
 /// Writes a step's `key` and `value`, `[tokens, kv_heads, head_dim]`, into layer `layer` of the

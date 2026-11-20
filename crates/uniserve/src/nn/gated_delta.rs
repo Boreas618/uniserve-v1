@@ -17,10 +17,10 @@
 
 use std::ops::Range;
 
+use super::layers::Linear;
 use crate::checkpoint::Weights;
 use crate::context::Context;
 use crate::mesh::{DeviceMesh, Parallel};
-use crate::nn::Linear;
 use crate::ops::{
     CausalConv1d, CausalConv1dArgs, GatedDeltaRule, GatedDeltaRuleArgs, GatedRmsNorm,
     GatedRmsNormArgs, call,

@@ -398,8 +398,7 @@ impl Linear {
         local_out: u64,
         parallel: Parallel,
     ) -> Result<Self> {
-        let representation = vb.loader().representation();
-        let spelling = representation.names();
+        let spelling = vb.loader().names();
         let values = weight_source(
             &vb.name(spelling.values),
             inputs / 2,
@@ -418,7 +417,7 @@ impl Linear {
 
         let global_scale = vb.tensor_scale(spelling.tensor_scale)?;
 
-        let stated = representation.activation_scale(vb.path())?;
+        let stated = vb.loader().activation_scale(vb.path())?;
         let activation_scale = match stated {
             // Two statements of one calibration are two numbers a loader would have to choose
             // between.
@@ -489,7 +488,7 @@ impl Linear {
                     "a share of {local_in} contraction elements is not whole sixteen-element blocks"
                 )));
             }
-            let spelling = vb.loader().representation().names();
+            let spelling = vb.loader().names();
             let values = weight_source(
                 &vb.name(spelling.values),
                 inputs / 2,

@@ -1179,10 +1179,8 @@ impl Modulation {
         let output = projection(weights.at("norm_out").at("linear"))?;
 
         // One row per distinct level, in the projection's element type.
-        let table = |projection: &Linear| {
-            let like = projection.weight();
-            like.zeros_on(&[times.len(), projection.features()], like.dtype())
-        };
+        let table =
+            |projection: &Linear| projection.zeros_like(&[times.len(), projection.features()]);
         let tables = (
             blocks.iter().map(table).collect::<Result<Vec<_>>>()?,
             table(&output)?,
@@ -1191,14 +1189,13 @@ impl Modulation {
         // The levels' sinusoid is computed on the host when the model opens, a constant of the
         // model, as the reference computes it at load.
         let levels = Tensor::host(&times, &[times.len()])?;
-        let sinusoid = made(|out| {
+        let sinusoid = output.to_device(&made(|out| {
             call::<Sinusoidal>(SinusoidalArgs {
                 times: &levels,
                 dim: transformer.frequency_dim as usize,
                 out,
             })
-        })?
-        .to_device(output.weight())?;
+        })?)?;
 
         Ok(Self {
             time: uniserve::nn::TimestepEmbedding::new(weights.at("time_embedder"), DType::F32)?,

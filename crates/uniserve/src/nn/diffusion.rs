@@ -3,10 +3,10 @@
 //! embeddings over several coordinate axes, timestep embeddings, the modulated norms of an
 //! adaptive-layer-norm block and video sparse attention.
 
+use super::layers::{Linear, RmsNorm};
 use crate::Result;
 use crate::checkpoint::Weights;
 use crate::mesh::{Axis, Parallel, Split};
-use crate::nn::{Linear, RmsNorm};
 use crate::ops::{
     ActAndMul, ActAndMulArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, ModulatedRmsNorm,
     ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, Silu, SiluArgs,
@@ -555,7 +555,7 @@ impl VsaAttention {
             let mut whole = part.shape();
             whole[0] *= ranks;
             let mut gathered = Tensor::temporary(&whole, part.dtype());
-            crate::compute::collective::all_gather(Axis::Gather, part, &mut gathered)?;
+            crate::runtime::collective::all_gather(Axis::Gather, part, &mut gathered)?;
             Ok(gathered)
         };
         let (keys, values) = (gathered(&key)?, gathered(&value)?);

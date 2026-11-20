@@ -19,15 +19,15 @@
 
 use std::ops::Range;
 
+use super::layers::Linear;
 use crate::Result;
-use crate::compute::collective;
 use crate::mesh::{Axis, DeviceMesh};
-use crate::nn::Linear;
 use crate::ops::{
     ExpertExchange, ExpertExchangeArgs, GatherGemm, GatherGemmArgs, MoeSort, MoeSortArgs,
     MoeUnpermute, MoeUnpermuteArgs, RouteGemm, RouteGemmArgs, SigmoidGatedAdd, SigmoidGatedAddArgs,
     TopkSoftmax, TopkSoftmaxArgs, activation, call,
 };
+use crate::runtime::collective;
 use crate::tensor::{DType, Tensor};
 
 /// How a block routes: its experts, the experts each token takes, whether their weights are
@@ -202,14 +202,18 @@ impl Moe {
 /// `SparseMoeBlock`): `routed(x) + sigmoid(shared_expert_gate(x)) · shared_expert(x)`.
 pub struct SparseMoe {
     experts: Moe,
-    shared_expert: crate::nn::Mlp,
+    shared_expert: super::layers::Mlp,
     /// `[1, hidden]`: one logit a token, the shared expert's gate.
     shared_expert_gate: Linear,
 }
 
 impl SparseMoe {
     /// The block of the routed `experts`, the `shared_expert` and its gate.
-    pub fn new(experts: Moe, shared_expert: crate::nn::Mlp, shared_expert_gate: Linear) -> Self {
+    pub fn new(
+        experts: Moe,
+        shared_expert: super::layers::Mlp,
+        shared_expert_gate: Linear,
+    ) -> Self {
         Self {
             experts,
             shared_expert,

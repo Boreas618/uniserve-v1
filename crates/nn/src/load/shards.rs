@@ -1,0 +1,666 @@
+//! A checkpoint: its safetensors shards, the tensors they hold, and the identity of every file.
+//!
+//! The loader never converts a checkpoint's weights in place and never holds a whole shard in host
+//! memory: each shard is mapped read-only with `memmap2`, the `safetensors` crate parses its header
+//! through `read_metadata`, and one tensor's bytes are copied when a weight is converted. A shard is
+//! mapped for the life of the [`Checkpoint`], which is the model's life; the mapping costs virtual
+//! address space, not resident memory.
+//!
+//! **The format is read by the format's own crate, and the element type is ours.** `safetensors`
+//! parses the header and checks each tensor's byte range against its extents and element width,
+//! and the optional metadata block is kept per file as text; its `Dtype` now names every type this
+//! checkpoint set carries, FP8 and FP4 included. What stays here is the map from that `Dtype` onto the operator ABI's
+//! [`DType`], because the ABI names a subset: a format type it cannot express is refused at open
+//! with the tensor and the type in the message, rather than reach a launch that would misread its
+//! bytes. The match names every variant of the crate's enum, and the catch-all that its
+//! `#[non_exhaustive]` makes the language require **refuses and prints the variant it saw**, so a
+//! type a future release adds is a shard this loader will not open, never a number read as another.
+//!
+//! ## File identity
+//!
+//! Retained weights are keyed by the identity of the files they were read from, so a
+//! checkpoint edited after it was loaded cannot serve the old retained bytes. The caller states
+//! where a checkpoint's files come from ([`Source`]), and that statement decides the identity:
+//!
+//! - a file of a Hugging Face snapshot is named by the repository, the commit the snapshot holds
+//!   and the file's path within it, because a commit's files never change;
+//! - a local file is named by its status: device, inode, modification and status-change times,
+//!   a link followed. Rewriting the file changes its times, at the filesystem's timestamp
+//!   granularity, so a load after the rewrite is keyed apart from the bytes retained before it.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use memmap2::Mmap;
+use safetensors::Dtype as FormatDtype;
+use safetensors::SafeTensors;
+use safetensors::tensor::Metadata;
+use tensor::nditer::MAX_DIMS;
+use tensor::{DType, Shape};
+
+use crate::error::{Error, Result};
+
+/// The bytes of a shard before its header's JSON body: the body's length, as a `u64`.
+const HEADER_PREFIX: u64 = 8;
+
+/// Where a directory of checkpoint files comes from, as the caller resolved it: the statement
+/// that decides each file's [`FileIdentity`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A directory of the local filesystem, as a deployment names it.
+    Local(PathBuf),
+    /// A directory of a Hugging Face snapshot: a repository's files at one commit.
+    Snapshot(Snapshot),
+}
+
+/// A directory of a Hugging Face repository's snapshot at one commit, as the asset resolver
+/// fetched it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The repository id, `<owner>/<name>`.
+    repository: String,
+    /// The commit the snapshot holds.
+    revision: String,
+    /// Where the directory lies on this host.
+    directory: PathBuf,
+    /// The directory's path within the snapshot, empty for the snapshot's root.
+    within: PathBuf,
+}
+
+impl Snapshot {
+    /// The repository id, `<owner>/<name>`.
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    /// The commit the snapshot holds.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+}
+
+impl Source {
+    /// The root of the snapshot of `repository` at the commit `revision`, which lies at
+    /// `directory`.
+    pub fn snapshot(
+        repository: impl Into<String>,
+        revision: impl Into<String>,
+        directory: impl Into<PathBuf>,
+    ) -> Self {
+        Self::Snapshot(Snapshot {
+            repository: repository.into(),
+            revision: revision.into(),
+            directory: directory.into(),
+            within: PathBuf::new(),
+        })
+    }
+
+    /// Where the directory lies on this host.
+    pub fn directory(&self) -> &Path {
+        match self {
+            Self::Local(directory) => directory,
+            Self::Snapshot(snapshot) => &snapshot.directory,
+        }
+    }
+
+    /// The directory `name` below this one, from the same place.
+    pub(crate) fn join(&self, name: impl AsRef<Path>) -> Self {
+        let name = name.as_ref();
+        match self {
+            Self::Local(directory) => Self::Local(directory.join(name)),
+            Self::Snapshot(snapshot) => Self::Snapshot(Snapshot {
+                directory: snapshot.directory.join(name),
+                within: snapshot.within.join(name),
+                ..snapshot.clone()
+            }),
+        }
+    }
+
+    /// The JSON document at `relative` below this directory, or `None` when it is absent.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists and cannot be read or is not JSON.
+    pub fn sidecar(&self, relative: &str) -> Result<Option<serde_json::Value>> {
+        let path = self.directory().join(relative);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path).map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?;
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|error| Error::Checkpoint {
+                path,
+                problem: format!("is not JSON: {error}"),
+            })
+    }
+
+    /// The identity of `file`, a file of this directory or of a directory below it.
+    ///
+    /// # Errors
+    ///
+    /// When a local file's status cannot be read, or `file` lies outside a snapshot's directory.
+    pub fn identity(&self, file: &Path) -> Result<FileIdentity> {
+        match self {
+            Self::Local(_) => FileIdentity::of(file),
+            Self::Snapshot(snapshot) => {
+                let relative =
+                    file.strip_prefix(&snapshot.directory)
+                        .map_err(|_| Error::Checkpoint {
+                            path: file.to_path_buf(),
+                            problem: format!(
+                                "lies outside the snapshot directory {} it is read from",
+                                snapshot.directory.display()
+                            ),
+                        })?;
+                Ok(FileIdentity(format!(
+                    "{}@{}/{}",
+                    snapshot.repository,
+                    snapshot.revision,
+                    snapshot.within.join(relative).display()
+                )))
+            }
+        }
+    }
+}
+
+/// What a deployment names of one model's files, each where its caller resolved it: the
+/// checkpoint, the base release the checkpoint continues, and the adapter fused into it. A model
+/// family composes them into one [`Checkpoint`] by what the checkpoint's manifests declare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sources {
+    /// The checkpoint the deployment serves.
+    pub checkpoint: Source,
+    /// The base release the checkpoint continues, `None` when the deployment states none.
+    pub base: Option<Source>,
+    /// The directory of the adapter fused into the checkpoint, `None` when the deployment states
+    /// none.
+    pub adapter: Option<Source>,
+}
+
+/// The identity of one checkpoint file, as retained weights are keyed by it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct FileIdentity(String);
+
+impl FileIdentity {
+    /// The identity of the local file `path`: its device, inode, modification and status-change
+    /// times, a link followed.
+    ///
+    /// # Errors
+    ///
+    /// When the file's status cannot be read.
+    pub fn of(path: &Path) -> Result<Self> {
+        let resolved = std::fs::canonicalize(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let status = std::fs::metadata(&resolved).map_err(|source| Error::Io {
+            path: resolved.clone(),
+            source,
+        })?;
+
+        // Each time in nanoseconds since the epoch: its seconds and its nanosecond remainder.
+        let mtime = status.mtime() as i128 * 1_000_000_000 + i128::from(status.mtime_nsec());
+        let ctime = status.ctime() as i128 * 1_000_000_000 + i128::from(status.ctime_nsec());
+        Ok(Self(format!(
+            "{}:{}:{}:{}",
+            status.dev(),
+            status.ino(),
+            mtime,
+            ctime
+        )))
+    }
+
+    /// The identity of a value produced from the files `base` and `adapter` names together: an
+    /// adapter-fused parameter, which neither file holds alone.
+    pub(crate) fn joined(base: &Self, adapter: &Self) -> Self {
+        Self(format!("{}+adapter:{}", base.0, adapter.0))
+    }
+
+    /// The identity as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for FileIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// One mapped safetensors shard.
+pub struct CheckpointFile {
+    path: PathBuf,
+    identity: FileIdentity,
+    /// Bytes of the file before the tensor payload.
+    header: u64,
+    /// The header's `__metadata__` block: the exporter's free-form statements about the file.
+    metadata: BTreeMap<String, String>,
+    map: Mmap,
+}
+
+impl CheckpointFile {
+    /// The shard's identity.
+    pub fn identity(&self) -> &FileIdentity {
+        &self.identity
+    }
+
+    /// The shard's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The header's `__metadata__` block, empty when the exporter wrote none.
+    ///
+    /// No weight reads it; an adapter states its format, rank and provenance there
+    /// ([`crate::adapter::Adapter::open`]).
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
+    }
+}
+
+/// Where one tensor lives: which shard, which element type and extents, and which bytes.
+#[derive(Clone, Debug)]
+pub struct TensorLocation {
+    /// Index into [`Checkpoint::files`].
+    pub file: usize,
+    /// The tensor's name in the checkpoint.
+    pub tensor: String,
+    /// Its element type.
+    pub dtype: DType,
+    /// Its extents.
+    pub shape: Shape,
+    /// Its bytes within the shard's payload, as a half-open range.
+    pub bytes: (u64, u64),
+}
+
+/// The library whose file names a shard set follows, as a pipeline index states it for each
+/// component (`["diffusers", "AutoencoderKL…", …]`).
+///
+/// A directory declares its shard set by the library's names alone: one shard as
+/// `<stem>.safetensors`, or several named by `<stem>.safetensors.index.json`, the stem being
+/// `model` for transformers and `diffusion_pytorch_model` for diffusers. A directory that holds
+/// neither name, or both, declares no shard set and is refused; no other file is read as one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Library {
+    /// Hugging Face transformers: `model.safetensors[.index.json]`.
+    Transformers,
+    /// Hugging Face diffusers: `diffusion_pytorch_model.safetensors[.index.json]`.
+    Diffusers,
+}
+
+impl Library {
+    /// The library a pipeline index names `name`, or `None` for a library whose components hold
+    /// no shard set this loader reads.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        match name {
+            "transformers" => Some(Self::Transformers),
+            "diffusers" => Some(Self::Diffusers),
+            _ => None,
+        }
+    }
+
+    /// The stem of the library's weights files.
+    fn stem(self) -> &'static str {
+        match self {
+            Self::Transformers => "model",
+            Self::Diffusers => "diffusion_pytorch_model",
+        }
+    }
+
+    /// The file a shard set of one shard holds its tensors in under this library's names:
+    /// `model.safetensors` or `diffusion_pytorch_model.safetensors`.
+    pub fn single_shard(self) -> String {
+        format!("{}.safetensors", self.stem())
+    }
+
+    /// The index that names each tensor's shard in a shard set of several under this
+    /// library's names: `model.safetensors.index.json` or
+    /// `diffusion_pytorch_model.safetensors.index.json`.
+    pub fn shard_index(self) -> String {
+        format!("{}.safetensors.index.json", self.stem())
+    }
+
+    /// The shard files the directory `directory` declares under this library's names, in order
+    /// of first mention in its index.
+    ///
+    /// # Errors
+    ///
+    /// When the directory holds neither the single shard's name nor the index's, or both, or its
+    /// index does not parse or names no file.
+    pub(super) fn shards(self, directory: &Path) -> Result<Vec<PathBuf>> {
+        let single = directory.join(self.single_shard());
+        let index = directory.join(self.shard_index());
+
+        match (single.is_file(), index.is_file()) {
+            (true, false) => Ok(vec![single]),
+            (false, true) => shards_from_index(&index),
+            (true, true) => Err(Error::Checkpoint {
+                path: directory.to_path_buf(),
+                problem: format!(
+                    "declares its shard set twice, as {} and as {}",
+                    single.display(),
+                    index.display()
+                ),
+            }),
+            (false, false) => Err(Error::Checkpoint {
+                path: directory.to_path_buf(),
+                problem: format!(
+                    "declares no {self:?} shard set: it holds neither {} nor {}",
+                    single.display(),
+                    index.display()
+                ),
+            }),
+        }
+    }
+}
+
+/// Raw mapped safetensors shards and their tensor index, before any adapter fusion or pipeline
+/// composition.
+pub(crate) struct Shards {
+    pub(crate) source: Source,
+    pub(crate) files: Vec<CheckpointFile>,
+    pub(crate) tensors: BTreeMap<String, TensorLocation>,
+}
+
+impl Shards {
+    /// An empty shard set anchored at `source` (used by composed pipeline roots).
+    pub(crate) fn empty(source: Source) -> Self {
+        Self {
+            source,
+            files: Vec::new(),
+            tensors: BTreeMap::new(),
+        }
+    }
+
+    /// Open the shard set `paths`, files of the directory `source`.
+    pub(crate) fn from_shards(source: &Source, paths: Vec<PathBuf>) -> Result<Self> {
+        let mut files = Vec::with_capacity(paths.len());
+        let mut locations = BTreeMap::new();
+        for path in paths {
+            let file_index = files.len();
+            let file = File::open(&path).map_err(|source| Error::Io {
+                path: path.clone(),
+                source,
+            })?;
+            // SAFETY: the mapping is read-only and the file is not written through it; another
+            // process truncating the checkpoint while it is mapped is the operator's error, and
+            // the loading boundary reports it as such rather than reading past the mapping.
+            let map = unsafe { Mmap::map(&file) }.map_err(|source| Error::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let identity = source.identity(&path)?;
+            let (length, stated) =
+                SafeTensors::read_metadata(&map).map_err(|problem| Error::Checkpoint {
+                    path: path.clone(),
+                    problem: format!("the safetensors header does not parse: {problem}"),
+                })?;
+
+            let header = HEADER_PREFIX + length as u64;
+            let payload = map.len() as u64 - header;
+
+            let metadata = stated
+                .metadata()
+                .as_ref()
+                .map(|block| block.clone().into_iter().collect())
+                .unwrap_or_default();
+            for location in header_tensors(&path, &stated, file_index, payload)? {
+                if locations
+                    .insert(location.tensor.clone(), location)
+                    .is_some()
+                {
+                    return Err(Error::Checkpoint {
+                        path: path.clone(),
+                        problem: "two shards hold a tensor of the same name".to_owned(),
+                    });
+                }
+            }
+            files.push(CheckpointFile {
+                path,
+                identity,
+                header,
+                metadata,
+                map,
+            });
+        }
+
+        Ok(Self {
+            source: source.clone(),
+            files,
+            tensors: locations,
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        self.source.directory()
+    }
+
+    pub(crate) fn files(&self) -> &[CheckpointFile] {
+        &self.files
+    }
+
+    pub(crate) fn tensor(&self, name: &str) -> Option<&TensorLocation> {
+        self.tensors.get(name)
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    pub(crate) fn locate(&self, name: &str) -> Result<&TensorLocation> {
+        self.tensors
+            .get(name)
+            .ok_or_else(|| Error::MissingTensor(name.to_owned()))
+    }
+
+    pub(crate) fn adopt(&mut self, files: Vec<CheckpointFile>) -> usize {
+        let first = self.files.len();
+        self.files.extend(files);
+        first
+    }
+
+    pub(crate) fn place(&mut self, location: TensorLocation) {
+        self.tensors.insert(location.tensor.clone(), location);
+    }
+
+    pub(crate) fn into_shards(self) -> (Vec<CheckpointFile>, BTreeMap<String, TensorLocation>) {
+        (self.files, self.tensors)
+    }
+
+    /// Borrow the bytes of `location` inside its mapped shard.
+    pub(crate) fn bytes(&self, location: &TensorLocation) -> Result<&[u8]> {
+        let file = &self.files[location.file];
+        let start = file
+            .header
+            .checked_add(location.bytes.0)
+            .ok_or_else(|| Error::Checkpoint {
+                path: file.path.clone(),
+                problem: format!("tensor `{}` starts past u64::MAX", location.tensor),
+            })?;
+        let end = file
+            .header
+            .checked_add(location.bytes.1)
+            .ok_or_else(|| Error::Checkpoint {
+                path: file.path.clone(),
+                problem: format!("tensor `{}` ends past u64::MAX", location.tensor),
+            })?;
+        let range = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(end).ok())
+            .and_then(|(start, end)| file.map.get(start..end));
+        range.ok_or_else(|| Error::Checkpoint {
+            path: file.path.clone(),
+            problem: format!(
+                "tensor `{}` claims bytes {start}..{end} of a {}-byte shard",
+                location.tensor,
+                file.map.len()
+            ),
+        })
+    }
+}
+
+/// The shard paths an index file names, in order of first mention.
+fn shards_from_index(index: &Path) -> Result<Vec<PathBuf>> {
+    let text = std::fs::read_to_string(index).map_err(|source| Error::Io {
+        path: index.to_path_buf(),
+        source,
+    })?;
+    let parsed: IndexFile = serde_json::from_str(&text).map_err(|error| Error::Checkpoint {
+        path: index.to_path_buf(),
+        problem: format!("the shard index is not valid JSON: {error}"),
+    })?;
+    let root = index.parent().unwrap_or(Path::new("."));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut paths = Vec::new();
+    for shard in parsed.weight_map.into_values() {
+        if seen.insert(shard.clone()) {
+            paths.push(root.join(shard));
+        }
+    }
+    if paths.is_empty() {
+        return Err(Error::Checkpoint {
+            path: index.to_path_buf(),
+            problem: "the shard index names no file".to_owned(),
+        });
+    }
+    Ok(paths)
+}
+
+/// The index file's shape: the metadata block is not read.
+#[derive(serde::Deserialize)]
+struct IndexFile {
+    weight_map: BTreeMap<String, String>,
+}
+
+/// Every tensor the header `stated` of shard `file` names, in name order, each with its element
+/// type, its extents and its byte range in a payload of `payload` bytes.
+///
+/// The format's own crate parsed the header and checked every tensor's byte range against its
+/// extents and element width. **What stays this crate's is the element type**, because the
+/// format crate's `Dtype` is the format's and the tensor library's is what a kernel computes on:
+/// a type that cannot be expressed is refused here, at open, with the tensor in the message,
+/// before it could reach a launch that would misread its bytes.
+fn header_tensors(
+    path: &Path,
+    stated: &Metadata,
+    file: usize,
+    payload: u64,
+) -> Result<Vec<TensorLocation>> {
+    // The crate lists its tensors in a hash map's order; the checkpoint keys them by name and two
+    // loads' readings are compared, so they are taken in name order here.
+    let mut entries = stated.tensors().into_iter().collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut tensors = Vec::with_capacity(entries.len());
+    for (name, info) in entries {
+        let dtype = element_type(path, &name, info.dtype)?;
+        let shape = extents(path, &name, &info.shape)?;
+        let start = info.data_offsets.0 as u64;
+        let end = info.data_offsets.1 as u64;
+
+        if start > end || end > payload {
+            return Err(Error::Checkpoint {
+                path: path.to_path_buf(),
+                problem: format!(
+                    "tensor `{name}` claims bytes {start}..{end} of a {payload}-byte payload"
+                ),
+            });
+        }
+        tensors.push(TensorLocation {
+            file,
+            tensor: name,
+            dtype,
+            shape,
+            bytes: (start, end),
+        });
+    }
+    Ok(tensors)
+}
+
+/// The operator ABI element type the format's `Dtype` names.
+///
+/// **Every variant of the crate's enum is named here and there is no catch-all.** A variant the
+/// crate adds must be a compile error in this file, because the alternative is a `_` arm that reads
+/// a future element type as whatever the arm says, and a silent default in a checkpoint parser is a
+/// wrong number with a right shape. The variants the ABI has no type for are refused by name: they
+/// are real format types this operator set does not speak, and reading one as another type would be
+/// worse than refusing the shard.
+fn element_type(path: &Path, tensor: &str, dtype: FormatDtype) -> Result<DType> {
+    let refuses = |kind: &str| {
+        Err(Error::Checkpoint {
+            path: path.to_path_buf(),
+            problem: format!(
+                "tensor `{tensor}` is `{kind}`, which the operator ABI has no type for"
+            ),
+        })
+    };
+    match dtype {
+        FormatDtype::U8 => Ok(DType::U8),
+        FormatDtype::U32 => Ok(DType::U32),
+        FormatDtype::I16 => Ok(DType::I16),
+        FormatDtype::I32 => Ok(DType::I32),
+        FormatDtype::I64 => Ok(DType::I64),
+        FormatDtype::F16 => Ok(DType::F16),
+        FormatDtype::BF16 => Ok(DType::BF16),
+        FormatDtype::F32 => Ok(DType::F32),
+        FormatDtype::F64 => Ok(DType::F64),
+        FormatDtype::F8_E4M3 => Ok(DType::F8E4M3),
+        FormatDtype::F4 => Ok(DType::F4),
+        FormatDtype::BOOL => refuses("BOOL"),
+        FormatDtype::I8 => refuses("I8"),
+        FormatDtype::U16 => refuses("U16"),
+        FormatDtype::U64 => refuses("U64"),
+        FormatDtype::C64 => refuses("C64"),
+        FormatDtype::F6_E2M3 => refuses("F6_E2M3"),
+        FormatDtype::F6_E3M2 => refuses("F6_E3M2"),
+        FormatDtype::F8_E5M2 => refuses("F8_E5M2"),
+        FormatDtype::F8_E8M0 => refuses("F8_E8M0"),
+        FormatDtype::F8_E4M3FNUZ => refuses("F8_E4M3FNUZ"),
+        FormatDtype::F8_E5M2FNUZ => refuses("F8_E5M2FNUZ"),
+        // The crate marks `Dtype` `#[non_exhaustive]`, so the language requires a catch-all: a
+        // release may name an element type this build has never heard of. It **refuses** and prints
+        // the variant it saw rather than reading it as one of ours, so the arm the exhaustiveness
+        // rule forces is the one that cannot become a silent default.
+        other => refuses(&format!("{other:?}")),
+    }
+}
+
+/// The extents of a tensor a kernel argument can carry.
+///
+/// The format allows any rank; a tensor's strided operations and a kernel argument take at most
+/// [`MAX_DIMS`](tensor::nditer::MAX_DIMS) axes, so a shard of deeper tensors is refused by name
+/// instead of truncated to the axes that fit.
+fn extents(path: &Path, tensor: &str, dims: &[usize]) -> Result<Shape> {
+    if dims.len() > MAX_DIMS {
+        return Err(Error::Checkpoint {
+            path: path.to_path_buf(),
+            problem: format!(
+                "tensor `{tensor}` has {} axes, more than a kernel argument's {MAX_DIMS}",
+                dims.len()
+            ),
+        });
+    }
+    Ok(Shape::from(dims))
+}
+
+/// The element count of `shape`, in the width a load's byte arithmetic runs in.
+pub(crate) fn numel(shape: &Shape) -> u64 {
+    shape.elem_count() as u64
+}
+
+/// The extent of `axis` of `shape`, or zero for an axis the shape does not have.
+pub(crate) fn dim(shape: &Shape, axis: usize) -> u64 {
+    shape.dims().get(axis).map_or(0, |extent| *extent as u64)
+}
+
+/// The extent of the last axis of `shape`, or zero for a shape of no axes.
+pub(crate) fn last(shape: &Shape) -> u64 {
+    shape.dims().last().map_or(0, |extent| *extent as u64)
+}

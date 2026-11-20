@@ -146,6 +146,60 @@ impl<const N: usize> ConvConfig<N> {
     }
 }
 
+impl ConvConfig<1> {
+    /// Applies a 1D convolution with this configuration's stride, padding, dilation, groups, and
+    /// precision.
+    fn conv1d(&self, x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+        functional::conv1d(
+            x,
+            weight,
+            bias,
+            self.stride[0],
+            self.padding[0],
+            self.dilation[0],
+            self.groups,
+            self.precision,
+        )
+    }
+
+    /// Applies a 1D transposed convolution with this configuration's stride, padding, dilation,
+    /// groups, and precision.
+    fn conv_transpose1d(
+        &self,
+        x: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        functional::conv_transpose1d(
+            x,
+            weight,
+            bias,
+            self.stride[0],
+            self.padding[0],
+            self.dilation[0],
+            self.groups,
+            self.precision,
+        )
+    }
+}
+
+impl ConvConfig<3> {
+    /// Applies a 3D convolution with this configuration's stride, padding, dilation, groups, and
+    /// precision.
+    fn conv3d(&self, x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+        functional::conv3d(
+            x,
+            weight,
+            bias,
+            self.stride,
+            self.padding,
+            self.dilation,
+            self.groups,
+            self.precision,
+        )
+    }
+}
+
 /// A one-dimensional convolution: torch's `Conv1d` ([`functional::conv1d`]).
 pub struct Conv1d {
     weight: Tensor,
@@ -192,18 +246,7 @@ impl Conv1d {
     /// A sequence of other channels, one too short to leave an output, or the operator's
     /// refusal.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let config = &self.config;
-
-        functional::conv1d(
-            x,
-            &self.weight,
-            self.bias.as_ref(),
-            config.stride[0],
-            config.padding[0],
-            config.dilation[0],
-            config.groups,
-            config.precision,
-        )
+        self.config.conv1d(x, &self.weight, self.bias.as_ref())
     }
 }
 
@@ -244,18 +287,8 @@ impl ConvTranspose1d {
     ///
     /// A sequence of other channels, or the operator's refusal.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let config = &self.config;
-
-        functional::conv_transpose1d(
-            x,
-            &self.weight,
-            self.bias.as_ref(),
-            config.stride[0],
-            config.padding[0],
-            config.dilation[0],
-            config.groups,
-            config.precision,
-        )
+        self.config
+            .conv_transpose1d(x, &self.weight, self.bias.as_ref())
     }
 }
 
@@ -312,18 +345,7 @@ impl Conv3d {
     ///
     /// A frame of other channels, one too small to leave an output, or the operator's refusal.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let config = &self.config;
-
-        functional::conv3d(
-            x,
-            &self.weight,
-            self.bias.as_ref(),
-            config.stride,
-            config.padding,
-            config.dilation,
-            config.groups,
-            config.precision,
-        )
+        self.config.conv3d(x, &self.weight, self.bias.as_ref())
     }
 }
 

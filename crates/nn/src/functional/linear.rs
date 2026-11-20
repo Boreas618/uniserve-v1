@@ -30,9 +30,9 @@ use ops::gemm::{Args, Gemm};
 use ops::reduce::{self, Function, Reduce};
 use tensor::{D, DType, Device, Tensor};
 
-use super::nvfp4::{decoded, encoded, launch_quantize, weight_only_decoded};
-use super::{ACCUMULATE, Fused, as_rows, columns, compute, like_rows, vector};
 use crate::error::{Error, Result};
+use crate::functional::common::{ACCUMULATE, Fused, as_rows, columns, compute, like_rows, vector};
+use crate::functional::nvfp4::{decoded, encoded, launch_quantize, weight_only_decoded};
 
 pub use ops::gemm::WeightOrder;
 

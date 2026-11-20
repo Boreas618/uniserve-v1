@@ -30,31 +30,111 @@ extern crate self as uniserve;
 
 pub mod abi;
 pub mod base;
-pub mod checkpoint;
-pub mod compute;
-pub mod context;
-pub mod controller;
-pub mod error;
-pub mod handler;
 pub mod host;
-pub mod interface;
 pub mod mesh;
-pub mod model;
 pub mod nn;
 pub mod ops;
-pub mod options;
-pub mod phase;
 pub mod prelude;
-pub mod probe;
 pub mod register;
 pub mod request;
-pub mod runner;
+mod runtime;
 pub mod schedule;
-pub mod speculative;
 pub mod stats;
 pub mod tensor;
-pub mod time;
-pub mod video;
+mod wire;
+
+pub mod error {
+    //! The error of a package's call.
+
+    use std::fmt;
+
+    use serde::{Deserialize, Serialize};
+
+    /// Why a call of a package, or a call it made to the base, failed. It crosses the module
+    /// boundary as its message.
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct Error {
+        message: String,
+    }
+
+    impl Error {
+        /// An error that states `message`.
+        pub fn new(message: impl Into<String>) -> Self {
+            Self {
+                message: message.into(),
+            }
+        }
+    }
+
+    impl fmt::Display for Error {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for Error {}
+
+    /// The result of a package's call.
+    pub type Result<T> = std::result::Result<T, Error>;
+
+    impl From<serde_json::Error> for Error {
+        fn from(error: serde_json::Error) -> Self {
+            Error::new(error.to_string())
+        }
+    }
+}
+
+pub mod time {
+    //! The base's clock.
+
+    use std::ops::Sub;
+
+    use serde::{Deserialize, Serialize};
+
+    pub use std::time::Duration;
+
+    /// An instant of the base's clock: nanoseconds since the UNIX epoch, the one clock of every
+    /// process and host of a deployment, so an instant one process states and one another states
+    /// compare.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub struct Instant(pub(crate) u64);
+
+    impl Instant {
+        /// The instant `nanos` nanoseconds after the UNIX epoch.
+        pub const fn from_nanos(nanos: u64) -> Self {
+            Self(nanos)
+        }
+
+        /// Nanoseconds since the UNIX epoch.
+        pub const fn as_nanos(self) -> u64 {
+            self.0
+        }
+
+        /// The base's clock now.
+        pub fn now() -> Self {
+            Self(crate::base::now())
+        }
+    }
+
+    impl Sub for Instant {
+        type Output = Duration;
+
+        fn sub(self, earlier: Self) -> Duration {
+            Duration::from_nanos(self.0.saturating_sub(earlier.0))
+        }
+    }
+
+    /// `seconds` whole seconds.
+    pub const fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+}
+
+pub use runtime::{
+    checkpoint, compute, context, controller, handler, model, probe, runner, speculative, video,
+};
+pub use wire::{interface, options, phase};
 
 pub use error::{Error, Result};
 pub use uniserve_macros::{State, interface};

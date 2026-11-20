@@ -459,7 +459,7 @@ impl MoE {
         share: Option<(u64, u64, u64)>,
     ) -> Result<Experts> {
         let loader = vb.loader();
-        let names = loader.representation().names();
+        let names = loader.names();
         let list = vb.pp(config.list);
         // Each stack in the arrangements its reading operator declares: the fused exchange's,
         // or the routed products'.
