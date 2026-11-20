@@ -142,21 +142,40 @@ fn values_are_typed_by_the_tools_schema() {
     );
 }
 
-/// A value its schema accepts neither as text nor as JSON is a malformed call.
+/// A value its declared type does not read as JSON is converted as vLLM's parser of the format
+/// converts it: a Python boolean or literal by its Python reading, a boolean type's other text
+/// as `false`, `null` in any case as null, and text no conversion reads as the text itself.
 #[test]
-fn a_value_its_schema_refuses_is_malformed() {
-    for (name, value) in [
-        ("count", "many"),
-        ("count", "2.5"),
-        ("exact", "True"),
-        ("exact", "yes"),
-        ("values", "[1, \"two\"]"),
-        ("limits", "{'low': 1}"),
-        ("label", "None"),
+fn values_are_converted_as_the_formats_reference_parser_converts_them() {
+    for (name, value, converted) in [
+        ("exact", "True", json!(true)),
+        ("exact", "False", json!(false)),
+        ("exact", "yes", json!(false)),
+        (
+            "limits",
+            "{'low': 1, 'open': None}",
+            json!({"low": 1, "open": null}),
+        ),
+        ("values", "[1, \"two\"]", json!([1, "two"])),
+        ("count", "many", json!("many")),
+        ("count", "2.5", json!("2.5")),
+        ("ratio", "3", json!(3)),
+        ("label", "None", json!(null)),
+        ("label", "NULL", json!(null)),
+        ("path", "[\"favorability\"]", json!("[\"favorability\"]")),
     ] {
-        let text = call("compute", &[(name, value)]);
-        let error = parse_whole(&mut parser(), &text).unwrap_err();
-        assert!(is_malformed(&error), "{name}={value}: {error}");
+        let tool = if name == "path" {
+            "write_file"
+        } else {
+            "compute"
+        };
+        let text = call(tool, &[(name, value)]);
+        let output = parse_whole(&mut parser(), &text).unwrap();
+        assert_eq!(
+            calls(&output),
+            [(0, tool.to_owned(), json!({ name: converted }))],
+            "{name}={value}"
+        );
     }
 }
 
@@ -286,8 +305,6 @@ fn chunks_of_any_size_give_the_whole_response() {
 #[test]
 fn text_that_breaks_the_grammar_is_malformed() {
     for text in [
-        // A parameter that never ends before the function does.
-        "<tool_call>\n<function=compute>\n<parameter=count>\n4\n</function>\n</tool_call>",
         // Text between the tags of a region.
         "<tool_call>\nsure\n<function=list_files>\n</function>\n</tool_call>",
         // A parameter outside a call.
@@ -302,19 +319,53 @@ fn text_that_breaks_the_grammar_is_malformed() {
     }
 }
 
-/// Text that ends inside a region is a malformed call; text that ends in a partial start
-/// delimiter is text.
+/// Text that ends inside a region is read as the format's reference parser reads it: the open
+/// call's last argument runs to the end of the text and the call is closed, and a region that
+/// opened no call is text; text that ends in a partial start delimiter is text.
 #[test]
-fn text_that_ends_inside_a_region_is_malformed() {
-    for text in [
-        "<tool_call>\n<function=write_file>\n<parameter=content>\ncut",
-        "<tool_call>\n<function=list_files>\n</function>\n",
-        "<tool_call>",
-    ] {
-        let error = parse_whole(&mut parser(), text).unwrap_err();
-        assert!(is_malformed(&error), "{text:?}: {error}");
+fn text_that_ends_inside_a_region_closes_its_open_call() {
+    let cases = [
+        (
+            "<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\ncut",
+            json!({"path": "a.txt", "content": "cut"}),
+        ),
+        (
+            "<tool_call>\n<function=compute>\n<parameter=count>\n3\n<parameter=exact>\nTrue",
+            json!({"count": 3, "exact": true}),
+        ),
+        ("<tool_call>\n<function=list_files>\n", json!({})),
+        // A parameter that ends at its function's end tag.
+        (
+            "<tool_call>\n<function=compute>\n<parameter=count>\n4\n</function>\n</tool_call>",
+            json!({"count": 4}),
+        ),
+    ];
+    for (text, arguments) in cases {
+        let name = text
+            .split("<function=")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .unwrap();
+        for output in [
+            parse_whole(&mut parser(), text).unwrap(),
+            parse_chunks(&mut parser(), chunks_of(text, 3).iter().map(String::as_str)).unwrap(),
+        ] {
+            assert_eq!(output.normal_text(), "", "{text:?}");
+            assert_eq!(
+                calls(&output),
+                [(0, name.to_owned(), arguments.clone())],
+                "{text:?}"
+            );
+        }
     }
 
+    // A call closed before the region's end leaves nothing open.
+    let text = "<tool_call>\n<function=list_files>\n</function>\n";
+    let output = parse_whole(&mut parser(), text).unwrap();
+    assert_eq!(calls(&output), [(0, "list_files".to_owned(), json!({}))]);
+
+    let output = parse_whole(&mut parser(), "<tool_call>").unwrap();
+    assert_eq!(output.normal_text(), "<tool_call>");
     let output = parse_whole(&mut parser(), "see <tool_").unwrap();
     assert_eq!(output.normal_text(), "see <tool_");
 }
