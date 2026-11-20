@@ -77,6 +77,7 @@ use crate::memory::division;
 use crate::memory::encoders;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::latent;
+use crate::memory::reload::MetaWeights;
 use crate::memory::room::RoomAsk;
 use crate::memory::tables::BlockTables;
 use crate::memory::weights::WeightStore;
@@ -765,10 +766,33 @@ fn load_rank(
     let kernels =
         Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
 
-    // Step 10: the weights, retained at the Storage Server and mapped on the device. A
-    // publication the GPU's quota refuses asks the serving epoch for room and is published again.
+    // Step 10: the weights, retained at the Storage Server and mapped on the device. A start
+    // beside a serving epoch asks it at once for the room of every weight the load adds, which a
+    // meta load of the model states; a publication the GPU's quota still refuses asks for its
+    // own room and is published again.
     let store =
         Arc::new(WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room)));
+    let planned = MetaWeights::new();
+    model_runner
+        .load_text(&planned, &experts)
+        .context("stating the weights the epoch's model loads")?;
+    let available = {
+        let (quota, _) = client.usage(device)?;
+        let room = binding::Room::of(&quota, device.memory_info()?.free, client.epoch());
+        room.quota.min(room.free)
+    };
+    let asked = store
+        .ask_room(&planned.into_loads(), available)
+        .context("making room for the epoch's weights")?;
+    if asked > 0 {
+        tracing::info!(
+            rank = model_runner.rank(),
+            device = %device,
+            asked,
+            available,
+            "the serving epoch made room for the weights the rank's load adds"
+        );
+    }
     let model = model_runner
         .load_text(store.as_ref(), &experts)
         .context("loading the epoch's model")?;

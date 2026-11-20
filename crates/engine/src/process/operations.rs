@@ -242,11 +242,11 @@ pub(crate) fn make_room(
 
             let scheduler = epoch::scheduler_of(opened, number)?;
             let kept = start.saturating_sub(stated.reserved);
-            releases.push((index, number, scheduler, first, kept));
+            releases.push((index, number, scheduler, (first, held), kept));
         }
     }
 
-    for (index, number, scheduler, first, kept) in releases {
+    for (index, number, scheduler, (first, held), kept) in releases {
         // The region gives back its units from the segment's first on; the requests that hold
         // some of them run on, and the scheduler responds once the region reached the units it
         // keeps, which it does as they let them go.
@@ -276,21 +276,36 @@ pub(crate) fn make_room(
             );
         }
 
-        let (from, withdrawn, groups) = {
-            let mut head = lock(head);
-            let (from, withdrawn) = epoch::withdraw_from(&mut head, index, first);
-            (
-                from,
-                withdrawn,
-                epoch::groups_of(epoch::session(&head)?.0, index),
-            )
-        };
-        // What the head withdrew is released whatever stopped the withdrawals.
-        binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;
-        withdrawn.context("withdrawing the KV cache's tail segments")?;
+        // The tail is given back from its end, at most `RELEASE_SEGMENTS` segments at a time:
+        // each release is one job of every rank of the region, which holds the rank's worker
+        // while it unmaps the segments' planes, so the serving batches run between them.
+        let mut end = held;
+        while end > first {
+            let start = end.saturating_sub(RELEASE_SEGMENTS).max(first);
+            let (from, withdrawn, groups) = {
+                let mut head = lock(head);
+                let (from, withdrawn) = epoch::withdraw_from(&mut head, index, start);
+                (
+                    from,
+                    withdrawn,
+                    epoch::groups_of(epoch::session(&head)?.0, index),
+                )
+            };
+            // What the head withdrew is released whatever stopped the withdrawals.
+            binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;
+            withdrawn.context("withdrawing the KV cache's tail segments")?;
+            end = start;
+        }
     }
     Ok(())
 }
+
+/// The most KV cache segments one release of [`make_room`] gives back on a rank. A segment's
+/// release unmaps every plane's part of it on the device, which waits for the device (about 90
+/// ms a segment of Qwen3.6-35B-A3B's planes on a GB200 beside a starting epoch's weight copies):
+/// sixteen keep a release, and the batches of the worker it holds, within about 1.5 s, far below
+/// the worker's stall bound however much room is asked.
+const RELEASE_SEGMENTS: usize = 16;
 
 /// Lowers every rank's share of its GPU to `fractions`'s, by the rank's number
 /// (`ResizeCache { Fraction }`, `mem_fraction_static` lowered): each GPU's cache gives back its
