@@ -151,17 +151,39 @@ pub(crate) fn watch(leader: &Arc<Leader>, recorder: Recorder, stop: &Cancellatio
     });
 
     let weak = Arc::downgrade(leader);
-    let stopped = stop.clone();
+    let wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    {
+        let stopped = stop.clone();
+        let wake = Arc::clone(&wake);
+        tokio::spawn(async move {
+            stopped.cancelled().await;
+            let (lock, condvar) = &*wake;
+            *service::lock(lock) = true;
+            condvar.notify_all();
+        });
+    }
     let sampling = std::thread::Builder::new()
         .name("status".to_owned())
         .spawn(move || {
-            while !stopped.is_cancelled() {
+            loop {
+                let (lock, condvar) = &*wake;
+                if *service::lock(lock) {
+                    return;
+                }
                 let Some(leader) = weak.upgrade() else {
                     return;
                 };
                 sample(&leader, &recorder);
                 drop(leader);
-                std::thread::sleep(PERIOD);
+
+                // Wait for the next sample period, waking immediately when `stop` is cancelled.
+                let guard = service::lock(lock);
+                let (guard, _) = condvar
+                    .wait_timeout_while(guard, PERIOD, |done| !*done)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *guard {
+                    return;
+                }
             }
         });
     if let Err(error) = sampling {
