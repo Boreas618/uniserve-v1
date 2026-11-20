@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
-use crate::check::{
+use super::check::{
     Request, bundle, change_list, changes_of, control_label, display, ended_on, first_outputs,
     item, metric_total, moves, near_tie_mismatch, number,
 };
@@ -344,7 +344,7 @@ pub fn case_report(run: &Path, options: &Options) -> Result<Value> {
     let (all, timeline) = match bundle(run) {
         Ok(loaded) => loaded,
         Err(_) if !run.join("timeline.json").exists() => {
-            (crate::check::records(run, 0.0)?, Map::new())
+            (super::check::records(run, 0.0)?, Map::new())
         }
         Err(error) => return Err(error),
     };
@@ -485,7 +485,7 @@ pub fn case_report(run: &Path, options: &Options) -> Result<Value> {
 fn bundle_records(path: &Path) -> Result<Vec<Request>> {
     match bundle(path) {
         Ok((records, _)) => Ok(records),
-        Err(_) => crate::check::records(path, 0.0),
+        Err(_) => super::check::records(path, 0.0),
     }
 }
 
@@ -576,7 +576,7 @@ pub fn render(report: &Value) -> String {
         format!(
             "Run `{run}` against the control `{}`. Verdict: **{}**.",
             report["control"].as_str().unwrap_or_default(),
-            crate::check::verdict(report["pass"].as_bool() == Some(true))
+            super::check::verdict(report["pass"].as_bool() == Some(true))
         ),
         String::new(),
     ];
@@ -628,7 +628,7 @@ pub fn render(report: &Value) -> String {
         };
         lines.push(format!(
             "| {title} | {} | {detail} |",
-            crate::check::verdict(item["pass"].as_bool() == Some(true))
+            super::check::verdict(item["pass"].as_bool() == Some(true))
         ));
     }
     let goodput = report["targets_ms"].is_object();
@@ -675,6 +675,6 @@ pub fn render(report: &Value) -> String {
         lines.extend(window_rows(&report["mixes"], goodput));
     }
     lines.push(String::new());
-    lines.extend(crate::check::change_lines(&report["changes"]));
+    lines.extend(super::check::change_lines(&report["changes"]));
     lines.join("\n") + "\n"
 }

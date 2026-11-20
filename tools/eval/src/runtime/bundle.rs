@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::record::{DecodedImage, canonical};
+use crate::record::{DecodedImage, canonical, hex};
 
 /// One bundle's directory and its `samples/`.
 pub struct Bundle {
-    pub directory: PathBuf,
+    directory: PathBuf,
     samples: PathBuf,
 }
 
@@ -116,6 +117,39 @@ impl Bundle {
         }
         write_atomic(&path, &image.data)?;
         Ok(path)
+    }
+
+    /// The path of a named artifact in this bundle's directory.
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.directory.join(name)
+    }
+
+    /// Writes a video body to `<media_dir>/<request_id>.mp4` when a media
+    /// directory is stated, or content-addressed under `samples/<sha256>.mp4`,
+    /// returning its path and SHA-256 hex digest.
+    pub fn write_video(
+        &self,
+        media_dir: Option<&str>,
+        request_id: &str,
+        body: &[u8],
+    ) -> Result<(PathBuf, String)> {
+        let checksum = hex(&Sha256::digest(body));
+        let path = match media_dir.filter(|media| !media.is_empty()) {
+            Some(media) => {
+                ensure!(
+                    Path::new(request_id)
+                        .file_name()
+                        .is_some_and(|file| file == request_id)
+                        && request_id != "."
+                        && request_id != "..",
+                    "media request ID must be a single file name"
+                );
+                Path::new(media).join(format!("{request_id}.mp4"))
+            }
+            None => self.samples.join(format!("{checksum}.mp4")),
+        };
+        Self::write_original(&path, body)?;
+        Ok((path, checksum))
     }
 
     /// A response body kept as it arrived, even one inspection rejected, at a

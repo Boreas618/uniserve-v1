@@ -386,7 +386,7 @@ pub(crate) fn metric_total(totals: &Value, name: &str) -> Option<f64> {
         totals
             .as_object()?
             .iter()
-            .filter(|(series, _)| crate::telemetry::metric(series) == name)
+            .filter(|(series, _)| crate::runtime::telemetry::metric(series) == name)
             .filter_map(|(_, total)| total.as_f64())
             .sum(),
     )

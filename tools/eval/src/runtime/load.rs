@@ -21,7 +21,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::pyrandom::Random;
-use crate::record::{Clock, Example, Record};
+use crate::record::{Clock, Example, Record, wall};
 use crate::spec::{Change, Load, SIGNALS};
 
 /// Sends one row's request; `scheduled` is its arrival, `None` for warm-up.
@@ -48,13 +48,17 @@ pub struct WarmupFailure {
 
 impl std::fmt::Display for WarmupFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let first = self.records.iter().find(|record| !record.success);
+        let detail = self
+            .records
+            .iter()
+            .find(|record| !record.is_success())
+            .map_or_else(
+                || "First classifier: None; status: None; error: None".to_owned(),
+                Record::failure_summary,
+            );
         write!(
             formatter,
-            "Warmup failed -- check the benchmark arguments and server. First classifier: {:?}; status: {:?}; error: {:?}",
-            first.map(|record| &record.classifier),
-            first.and_then(|record| record.status_code),
-            first.and_then(|record| record.error.as_ref()),
+            "Warmup failed -- check the benchmark arguments and server. {detail}",
         )
     }
 }
@@ -106,7 +110,7 @@ async fn warm_up(
         records.push(task.await?);
     }
     inspect(&mut records);
-    if !records.iter().all(|record| record.success) {
+    if !records.iter().all(Record::is_success) {
         return Err(WarmupFailure { records }.into());
     }
     Ok(records)
@@ -121,18 +125,15 @@ fn window(warmup: Vec<Record>, measured: Vec<Record>, clock_offset: f64) -> Resu
             ..Measurement::default()
         });
     }
+    let mut first = f64::MAX;
     let mut last = f64::MIN;
     for record in &measured {
-        last = last.max(
-            record
-                .final_event_time
-                .context("request dispatch returned an unclosed record")?,
-        );
+        let (start, end) = record
+            .window_bounds()
+            .context("request dispatch returned an unclosed record")?;
+        first = first.min(start);
+        last = last.max(end);
     }
-    let first = measured
-        .iter()
-        .map(|record| record.start_time)
-        .fold(f64::MAX, f64::min);
     Ok(Measurement {
         warmup,
         measured,
@@ -140,14 +141,6 @@ fn window(warmup: Vec<Record>, measured: Vec<Record>, clock_offset: f64) -> Resu
         window_start: clock_offset + first,
         window_end: clock_offset + last,
     })
-}
-
-/// The wall clock in seconds since the Unix epoch.
-pub fn wall() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs_f64())
-        .unwrap_or_default()
 }
 
 /// What a load is given beside its rows.
@@ -336,7 +329,7 @@ pub async fn timeline(
     // Before t = 0, so that the search is no part of the measured load.
     let targets: BTreeMap<String, Option<(u32, String)>> = changes
         .iter()
-        .filter(|change| change.signal.is_some() && change.host.is_none())
+        .filter(|change| change.is_local_signal())
         .map(|change| {
             let target = deployment
                 .as_deref()
@@ -489,8 +482,7 @@ pub async fn timeline(
                             }
                         };
                         lock(&state.flight).remove(&index);
-                        let failed =
-                            !output.success && output.classifier != crate::record::CANCELLED;
+                        let failed = !output.is_success() && !output.is_cancelled();
                         lock(&outputs).insert(index, output);
                         if failed {
                             tokio::time::sleep(Duration::from_secs_f64(failure_delay)).await;
@@ -499,23 +491,14 @@ pub async fn timeline(
                 }));
             }
         } else {
-            let schedule = Schedule::new(&load, &rows)?;
-            // Request `n` of a mix takes that mix's row `n mod rows`.
-            let mut issued = vec![0usize; schedule.mixes.len()];
-            let mut current = None;
+            let mut schedule = Schedule::new(&load, &rows)?;
             while issuing() {
                 let now = since();
-                let (mix, rate) = schedule.at(now);
-                if current != Some(mix) {
-                    current = Some(mix);
-                    if let Some(name) = schedule.name(mix) {
-                        mark_mix(&record, name, now);
-                    }
+                let (row, rate, switched_mix) = schedule.next(now);
+                if let Some(name) = switched_mix {
+                    mark_mix(&record, name, now);
                 }
                 let index = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let mix_rows = &schedule.rows[mix];
-                let row = mix_rows[issued[mix] % mix_rows.len()].clone();
-                issued[mix] += 1;
                 let limit = Arc::clone(&limit);
                 let outputs = Arc::clone(&outputs);
                 requests.push(tokio::spawn(async move {
@@ -525,7 +508,7 @@ pub async fn timeline(
                 let gap = context.arrivals.exponential(1.0 / rate);
                 tokio::time::sleep(Duration::from_secs_f64(gap)).await;
             }
-            if current.is_some() {
+            if schedule.has_started() {
                 end_mix(&record, since());
             }
         }
@@ -562,6 +545,10 @@ struct Schedule {
     rows: Vec<Vec<Example>>,
     /// The length of one turn through the mixes, in seconds.
     cycle: f64,
+    /// Per mix, how many requests have been issued so far.
+    issued: Vec<usize>,
+    /// The index of the active mix, once issuing begins.
+    current: Option<usize>,
 }
 
 impl Schedule {
@@ -571,6 +558,8 @@ impl Schedule {
                 mixes: vec![(String::new(), f64::INFINITY, load.request_rate)],
                 rows: vec![rows.to_vec()],
                 cycle: f64::INFINITY,
+                issued: vec![0],
+                current: None,
             });
         }
         let mut mixes = Vec::new();
@@ -590,11 +579,33 @@ impl Schedule {
             selected.push(matching);
         }
         let cycle = load.mix.iter().map(|mix| mix.duration_s).sum();
+        let count = mixes.len();
         Ok(Self {
             mixes,
             rows: selected,
             cycle,
+            issued: vec![0; count],
+            current: None,
         })
+    }
+
+    /// Selects the next row, arrival rate, and newly entered stated mix name
+    /// (if a transition occurred) at `at` seconds after the load's start.
+    fn next(&mut self, at: f64) -> (Example, f64, Option<&str>) {
+        let (mix, rate) = self.at(at);
+        let switched = self.current != Some(mix);
+        if switched {
+            self.current = Some(mix);
+        }
+        let mix_rows = &self.rows[mix];
+        let row = mix_rows[self.issued[mix] % mix_rows.len()].clone();
+        self.issued[mix] += 1;
+        let started_mix = switched.then(|| self.name(mix)).flatten();
+        (row, rate, started_mix)
+    }
+
+    fn has_started(&self) -> bool {
+        self.current.is_some()
     }
 
     /// The mix in force `at` seconds after the load's start, and its rate.
@@ -1105,7 +1116,7 @@ async fn read_events(
     let mut after: Option<u64> = None;
     let mut failing = false;
     loop {
-        let error = match crate::admin::Subscription::open(socket, EVENTS, after).await {
+        let error = match super::admin::Subscription::open(socket, EVENTS, after).await {
             Ok(mut subscription) => loop {
                 match subscription.next().await {
                     Ok(Some(message)) => {

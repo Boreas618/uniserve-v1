@@ -9,7 +9,6 @@
 //! answer, never a request failure: every measured row stays in the denominator.
 
 use regex::Regex;
-use serde_json::Value;
 
 use crate::record::Record;
 
@@ -125,13 +124,7 @@ pub fn extract(text: &str) -> Option<Number> {
 /// The gold value of the row a request was built from: its
 /// `metadata.answer`, when that parses.
 pub fn reference_answer(record: &Record) -> Option<Number> {
-    record
-        .example
-        .as_ref()
-        .and_then(|example| example.get("metadata"))
-        .and_then(|metadata| metadata.get("answer"))
-        .and_then(Value::as_str)
-        .and_then(extract)
+    record.reference_answer_text().and_then(extract)
 }
 
 /// The result counts of one run over its measured rows. Each count of a form
@@ -164,8 +157,8 @@ pub fn score(records: &[&Record]) -> Score {
         total: records.len(),
         ..Score::default()
     };
-    for record in records.iter().filter(|record| record.success) {
-        let answer = extract_form(&record.generated_text);
+    for record in records.iter().filter(|record| record.is_success()) {
+        let answer = record.with_generated_text(extract_form);
         match answer.form {
             Form::Marker => score.by_marker += 1,
             Form::Boxed => score.by_boxed += 1,

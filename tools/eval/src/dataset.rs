@@ -17,100 +17,10 @@ use serde_json::{Map, Value};
 
 use crate::pyrandom::Random;
 use crate::record::Example;
-use crate::spec::Point;
+use crate::spec::{DatasetKind as Kind, Point};
 
 /// The question an i2t row asks when the point states none.
 pub const DEFAULT_I2T_QUESTION: &str = "Describe this image in detail.";
-
-/// A dataset format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// JSON Lines objects in file order, each with `id`, `prompt` and the
-    /// optional fields of [`Example`].
-    Jsonl,
-    /// ShareGPT's first two turns of each conversation, seeded, with their
-    /// token counts under the point's tokenizer.
-    ShareGpt,
-    /// GSM8K's test split in file order, with each row's reference answer.
-    Gsm8k,
-    /// MJHQ-30K's prompts, seeded.
-    Mjhq,
-    /// PIE-Bench's image-editing pairs, seeded, as PNG.
-    PieBench,
-    /// Beans' photographs, seeded, as JPEG, each asked the point's question.
-    Beans,
-    /// UEval's prompts, seeded.
-    Ueval,
-    /// One prompt of exactly `video.prompt_tokens` tokens under the point's
-    /// tokenizer, built from the base and filler texts of the file
-    /// `dataset_path` names, repeated `num_prompts` times.
-    FixedLength,
-}
-
-impl Kind {
-    /// The format a point names.
-    ///
-    /// # Errors
-    ///
-    /// For an unknown name.
-    pub fn of(name: &str) -> Result<Self> {
-        Ok(match name {
-            "jsonl" => Self::Jsonl,
-            "sharegpt" => Self::ShareGpt,
-            "gsm8k" => Self::Gsm8k,
-            "mjhq" => Self::Mjhq,
-            "pie-bench" => Self::PieBench,
-            "beans" => Self::Beans,
-            "ueval" => Self::Ueval,
-            "fixed-length" => Self::FixedLength,
-            _ => bail!(
-                "unknown dataset {name:?}; known: beans, fixed-length, gsm8k, jsonl, mjhq, pie-bench, sharegpt, ueval"
-            ),
-        })
-    }
-
-    fn requires_tokenizer(self) -> bool {
-        matches!(self, Self::ShareGpt | Self::FixedLength)
-    }
-
-    fn requires_path(self) -> bool {
-        matches!(self, Self::Jsonl | Self::FixedLength)
-    }
-
-    /// The point's path and tokenizer as this format needs them; an empty
-    /// string counts as unset.
-    pub(crate) fn check_point(
-        self,
-        tokenizer: Option<&str>,
-        dataset_path: Option<&str>,
-        context: &str,
-    ) -> Result<()> {
-        ensure!(
-            !self.requires_tokenizer() || tokenizer.is_some_and(|tokenizer| !tokenizer.is_empty()),
-            "{context}.tokenizer is required for dataset {}",
-            self.name()
-        );
-        ensure!(
-            !self.requires_path() || dataset_path.is_some_and(|path| !path.is_empty()),
-            "{context}.dataset_path is required for dataset {}",
-            self.name()
-        );
-        Ok(())
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Jsonl => "jsonl",
-            Self::ShareGpt => "sharegpt",
-            Self::Gsm8k => "gsm8k",
-            Self::Mjhq => "mjhq",
-            Self::PieBench => "pie-bench",
-            Self::Beans => "beans",
-            Self::Ueval => "ueval",
-            Self::FixedLength => "fixed-length",
-        }
-    }
-}
 
 /// The point's rows: exactly `load.num_prompts` of them.
 ///

@@ -28,7 +28,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
-use crate::check::{Request, bundle, item, request_fault, verdict};
+use super::check::{Request, bundle, item, request_fault, verdict};
 use crate::metrics::percentile;
 
 /// The scheduler's statistics period in seconds: each report counts the calls
@@ -372,7 +372,7 @@ fn left_out(
             let bucket = *time as f64 / 1e9 - start;
             let place = format!(
                 "{origin}: +{} in the bucket from {bucket:.3} s",
-                crate::pipeline::general(rise),
+                crate::metrics::general(rise),
             );
             let explaining = windows.iter().position(|window| {
                 bucket + BUCKET_S >= window["window_s"][0].as_f64().unwrap_or(0.0)
@@ -565,7 +565,7 @@ pub fn render(report: &Value) -> String {
             window["most_tokens"],
             window["in_flight"],
             ms(&window["longest_wait_ms"]),
-            crate::pipeline::general(rise.as_f64().unwrap_or(0.0)),
+            crate::metrics::general(rise.as_f64().unwrap_or(0.0)),
         ));
     }
     let (run_measures, control_measures) =
@@ -575,7 +575,7 @@ pub fn render(report: &Value) -> String {
         format!(
             "Counter `{}`: rose by {} over the run, in {} buckets; headroom {} tokens.",
             report["counter"].as_str().unwrap_or_default(),
-            crate::pipeline::general(left["total_rise"].as_f64().unwrap_or(0.0)),
+            crate::metrics::general(left["total_rise"].as_f64().unwrap_or(0.0)),
             left["buckets"],
             report["headroom_tokens"]
         ),
