@@ -22,7 +22,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use proto::config::{CompileConfig, PeakMemory};
@@ -35,8 +35,66 @@ use crate::source::{Constant, Kind, Source};
 use crate::target::Target;
 use crate::{Error, Result};
 
-/// How long a job waits before it looks again for a free slot or for room in the host's memory.
+/// How long a job waits on the slot gate before re-probing cross-process locks or host memory.
 const WAIT: Duration = Duration::from_millis(200);
+
+/// Intra-process wakeup gate for compile job slots: releasing a slot increments `generation` and
+/// wakes every waiting worker thread immediately, while bounded timeouts still re-probe cross-
+/// process `flock` files and OS `MemAvailable` changes.
+struct SlotGate {
+    generation: Mutex<u64>,
+    ready: Condvar,
+}
+
+impl SlotGate {
+    fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        self.ready.notify_all();
+    }
+
+    fn wait_since(&self, seen: u64, timeout: Duration) {
+        let guard = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self
+            .ready
+            .wait_timeout_while(guard, timeout, |current| *current == seen);
+    }
+}
+
+/// Held host job slot: unlocks its `flock` file on drop and notifies intra-process waiters.
+struct SlotGuard<'a> {
+    file: Option<File>,
+    gate: &'a SlotGate,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        // Release the OS file lock before notifying waiters so the next thread acquires it
+        // immediately without an extra round-trip.
+        drop(self.file.take());
+        self.gate.notify();
+    }
+}
 
 /// The reservation of one compile job of toolchain `kind` under `peak_memory`.
 const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
@@ -87,6 +145,8 @@ pub struct Jobs {
     /// The host's directory of job slots, on a file system of this host alone: every process of
     /// the host that compiles shares the slots it holds.
     slots: PathBuf,
+    /// Wakeup gate signaled whenever a compile job in this process releases a host slot.
+    gate: SlotGate,
     /// The cache of pinned third-party sources a build module fetches into.
     pins: PathBuf,
     target: Target,
@@ -158,6 +218,7 @@ impl Jobs {
             host_reserve: config.host_reserve,
             peak_memory: config.peak_memory,
             slots,
+            gate: SlotGate::new(),
             pins,
             target,
             build,
@@ -371,27 +432,65 @@ impl Jobs {
         })
     }
 
-    /// One of the host's job slots, held until the returned file drops, taken once the host's
-    /// memory holds one job of `kind` beside its reserve.
-    fn slot(&self, kind: Kind) -> Result<File> {
-        let needed = self.host_reserve + peak(&self.peak_memory, kind);
-        loop {
-            for index in 0..self.max_jobs.max(1) {
-                let path = self.slots.join(format!("{index}.lock"));
-                let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
-                if file.try_lock().is_err() {
-                    continue;
-                }
-                // A memory reading that fails says nothing is known to be short.
-                let available = available_memory().unwrap_or(u64::MAX);
-                if available >= needed {
-                    return Ok(file);
-                }
-                drop(file);
-                break;
+    /// One of the host's job slots, held until the returned guard drops, taken once the host's
+    /// memory holds one job of `kind` beside its reserve. When `/proc/meminfo` cannot be read,
+    /// fails closed by serializing compilations to slot 0 (single-job mode) rather than assuming
+    /// unbounded memory.
+    fn slot(&self, kind: Kind) -> Result<SlotGuard<'_>> {
+        let needed = self
+            .host_reserve
+            .saturating_add(peak(&self.peak_memory, kind));
+        acquire_slot(
+            &self.slots,
+            self.max_jobs,
+            needed,
+            &self.gate,
+            WAIT,
+            available_memory,
+        )
+    }
+}
+
+/// Acquires a bounded host compile slot from `slots`, gating concurrency on `read_memory` and
+/// waking via `gate` whenever an in-process job releases its slot.
+fn acquire_slot<'a>(
+    slots: &Path,
+    max_jobs: usize,
+    needed: u64,
+    gate: &'a SlotGate,
+    wait: Duration,
+    mut read_memory: impl FnMut() -> Option<u64>,
+) -> Result<SlotGuard<'a>> {
+    loop {
+        let seen = gate.generation();
+        let available = read_memory();
+        // Fail closed when host memory cannot be measured: serialize all compilations through
+        // slot 0 rather than admitting parallel jobs with an unknown memory floor.
+        let limit = match available {
+            Some(_) => max_jobs.max(1),
+            None => 1,
+        };
+
+        for index in 0..limit {
+            let path = slots.join(format!("{index}.lock"));
+            let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
+            if file.try_lock().is_err() {
+                continue;
             }
-            std::thread::sleep(WAIT);
+            let permitted = match available {
+                Some(bytes) => bytes >= needed,
+                None => index == 0,
+            };
+            if permitted {
+                return Ok(SlotGuard {
+                    file: Some(file),
+                    gate,
+                });
+            }
+            drop(file);
+            break;
         }
+        gate.wait_since(seen, wait);
     }
 }
 
@@ -420,4 +519,104 @@ fn available_memory() -> Option<u64> {
         .parse()
         .ok()?;
     Some(kilobytes * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{SlotGate, acquire_slot};
+
+    #[test]
+    fn unreadable_meminfo_serializes_to_single_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(SlotGate::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let path = dir.path().to_path_buf();
+                let gate = Arc::clone(&gate);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                scope.spawn(move || {
+                    let _guard =
+                        acquire_slot(&path, 4, 1 << 30, &gate, Duration::from_secs(5), || None)
+                            .unwrap();
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn slot_release_wakes_waiter_via_condvar() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(SlotGate::new());
+        let held = acquire_slot(dir.path(), 1, 1024, &gate, Duration::from_secs(5), || {
+            Some(1024 * 1024)
+        })
+        .unwrap();
+
+        let started = Arc::new(AtomicU64::new(0));
+        let path = dir.path().to_path_buf();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_started = Arc::clone(&started);
+        let handle = std::thread::spawn(move || {
+            waiter_started.store(1, Ordering::Release);
+            let began = Instant::now();
+            let _guard = acquire_slot(&path, 1, 1024, &waiter_gate, Duration::from_secs(5), || {
+                Some(1024 * 1024)
+            })
+            .unwrap();
+            began.elapsed()
+        });
+
+        while started.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let dropped_at = Instant::now();
+        drop(held);
+
+        let total = handle.join().unwrap();
+        let wake_delay = dropped_at.elapsed();
+        assert!(
+            total < Duration::from_secs(1) && wake_delay < Duration::from_secs(1),
+            "expected immediate condvar wake, waited {total:?} (wake delay {wake_delay:?})"
+        );
+    }
+
+    #[test]
+    fn low_memory_waits_until_memory_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(SlotGate::new());
+        let available = Arc::new(AtomicU64::new(512));
+
+        let path = dir.path().to_path_buf();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_mem = Arc::clone(&available);
+        let handle = std::thread::spawn(move || {
+            let _guard = acquire_slot(&path, 2, 1024, &waiter_gate, Duration::from_secs(5), || {
+                Some(waiter_mem.load(Ordering::Acquire))
+            })
+            .unwrap();
+            waiter_mem.load(Ordering::Acquire)
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        available.store(2048, Ordering::Release);
+        gate.notify();
+
+        let observed = handle.join().unwrap();
+        assert_eq!(observed, 2048);
+    }
 }

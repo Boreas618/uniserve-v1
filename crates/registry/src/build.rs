@@ -25,8 +25,10 @@ const WASM_RUSTFLAGS_CONFIG: &str =
     r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#;
 
 /// The channel of the toolchain the base is built with ([`TOOLCHAIN_FILE`]).
-fn toolchain() -> &'static str {
-    channel(TOOLCHAIN_FILE).expect("the repository's rust-toolchain.toml states its channel")
+fn toolchain() -> Result<&'static str> {
+    channel(TOOLCHAIN_FILE).ok_or_else(|| {
+        Error::Load("the repository's rust-toolchain.toml states no channel".to_owned())
+    })
 }
 
 /// The value of a `rust-toolchain.toml`'s `channel = "..."` line.
@@ -83,7 +85,7 @@ fn binary(directory: &Path, target: &Path) -> Result<PathBuf> {
 
     let mut command = std::process::Command::new(cargo);
     if !pins_toolchain(directory) {
-        command.env("RUSTUP_TOOLCHAIN", toolchain());
+        command.env("RUSTUP_TOOLCHAIN", toolchain()?);
     }
     let output = command
         .current_dir(directory)

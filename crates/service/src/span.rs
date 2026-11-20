@@ -28,9 +28,9 @@
 //! message of its interface takes, and the end the next page starts from. A process reads its
 //! rings again for each page, so a page holds what its rings keep then.
 
-use std::cell::Cell;
-use std::sync::Mutex;
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -280,20 +280,20 @@ pub struct Ring {
 }
 
 /// Every ring of the process, which [`records`] reads.
-static RINGS: Mutex<Vec<&'static Ring>> = Mutex::new(Vec::new());
+static RINGS: Mutex<Vec<Arc<Ring>>> = Mutex::new(Vec::new());
 
 impl Ring {
     /// A ring of `capacity` records (at least one) of the place `label`, registered with the
-    /// process's rings for as long as the process lives. Its storage is zeroed by the allocator,
-    /// so the pages of a ring that has not wrapped yet are not taken.
-    pub fn new(capacity: usize, label: Label) -> &'static Self {
-        let ring: &'static Self = Box::leak(Box::new(Self {
+    /// process's rings. Its storage is zeroed by the allocator, so the pages of a ring that has
+    /// not wrapped yet are not taken.
+    pub fn new(capacity: usize, label: Label) -> Arc<Self> {
+        let ring = Arc::new(Self {
             slots: zeroed(2 * capacity.max(1)),
             head: AtomicU64::new(0),
             label: AtomicU64::new(label.word()),
             claimed: AtomicBool::new(true),
-        }));
-        lock(&RINGS).push(ring);
+        });
+        lock(&RINGS).push(Arc::clone(&ring));
         ring
     }
 
@@ -375,26 +375,23 @@ fn zeroed(words: usize) -> Box<[AtomicU64]> {
 }
 
 /// The ring a thread writes, claimed at its first record and freed as the thread exits.
-struct Claim(Cell<Option<&'static Ring>>);
+struct Claim(OnceCell<Arc<Ring>>);
 
 impl Claim {
-    fn ring(&self) -> &'static Ring {
-        if let Some(ring) = self.0.get() {
-            return ring;
-        }
-        let free = lock(&RINGS)
-            .iter()
-            .copied()
-            .find(|ring| ring.capacity() == THREAD_RECORDS && ring.try_claim());
-        let ring = match free {
-            Some(ring) => {
-                ring.label(Label::None);
-                ring
+    fn ring(&self) -> &Arc<Ring> {
+        self.0.get_or_init(|| {
+            let free = lock(&RINGS)
+                .iter()
+                .find(|ring| ring.capacity() == THREAD_RECORDS && ring.try_claim())
+                .cloned();
+            match free {
+                Some(ring) => {
+                    ring.label(Label::None);
+                    ring
+                }
+                None => Ring::new(THREAD_RECORDS, Label::None),
             }
-            None => Ring::new(THREAD_RECORDS, Label::None),
-        };
-        self.0.set(Some(ring));
-        ring
+        })
     }
 }
 
@@ -407,7 +404,7 @@ impl Drop for Claim {
 }
 
 thread_local! {
-    static CLAIM: Claim = const { Claim(Cell::new(None)) };
+    static CLAIM: Claim = const { Claim(OnceCell::new()) };
 }
 
 /// The host's `CLOCK_REALTIME`, in nanoseconds since the Unix epoch.
@@ -509,7 +506,7 @@ impl Drop for Guard {
 
 /// The records of every ring of the process, each ring's with its place, oldest first.
 pub fn records() -> Vec<(Label, Vec<Record>)> {
-    let rings: Vec<&'static Ring> = lock(&RINGS).clone();
+    let rings: Vec<Arc<Ring>> = lock(&RINGS).clone();
     rings
         .into_iter()
         .map(|ring| (Label::of(ring.label.load(Ordering::Relaxed)), ring.read()))
@@ -775,6 +772,7 @@ mod tests {
         let ring = Ring::new(64, Label::None);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let writer = {
+            let ring = Arc::clone(&ring);
             let stop = std::sync::Arc::clone(&stop);
             std::thread::spawn(move || {
                 let mut time = 0;
@@ -806,7 +804,7 @@ mod tests {
         let ring_of = || {
             std::thread::spawn(|| {
                 begin(Stage::Receive, 1);
-                CLAIM.with(|claim| claim.ring() as *const Ring as usize)
+                CLAIM.with(|claim| Arc::as_ptr(claim.ring()) as usize)
             })
             .join()
             .unwrap()
